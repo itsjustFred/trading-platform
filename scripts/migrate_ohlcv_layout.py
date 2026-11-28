@@ -473,10 +473,12 @@ def migrate(
                 merged = _merge_side_frames(side_frames)
                 # The same pre-write checks write_frame runs before touching
                 # disk, so --dry-run proves a clean real run apart from I/O.
+                # This call IS the dry-run contract — do not drop it as
+                # redundant with write_frame's own validation.
                 ohlcv_store.data_path(
                     data_root, source, symbol, timeframe, segment=segment
                 )
-                ohlcv_store.validate_write_frame(merged)
+                merged = ohlcv_store.validate_write_frame(merged)
             except Exception as exc:
                 report.failures.append(f"{source}: {symbol}/{timeframe}: {exc}")
                 report.per_source[source]["failed"] += 1
