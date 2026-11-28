@@ -266,6 +266,39 @@ def test_strategy_target_rejects_reserved_aux_dir_name(tmp_path: Path) -> None:
         strategy_target("reference", strategies_dir=root)
 
 
+def test_strategy_target_rejects_symlinked_strategy_dir(tmp_path: Path) -> None:
+    """A strategy dir symlinked outside the tree must not be promoted.
+
+    Discovery resolves candidates and skips anything escaping the strategies
+    tree; promotion must apply the same containment before loading code.
+    """
+    from live_runner.promotion import PromotionTargetError, strategy_target
+
+    root = tmp_path / "strategies"
+    root.mkdir()
+    outside = tmp_path / "outside" / "evil"
+    outside.mkdir(parents=True)
+    (outside / "evil.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
+    (root / "evil").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(PromotionTargetError, match="strategies tree"):
+        strategy_target("evil", strategies_dir=root)
+
+
+def test_strategy_target_rejects_dir_symlinked_into_aux_dir(tmp_path: Path) -> None:
+    """A strategy dir aliasing auxiliary material must not be promoted."""
+    from live_runner.promotion import PromotionTargetError, strategy_target
+
+    root = tmp_path / "strategies"
+    aux = root / "foo" / "reference"
+    aux.mkdir(parents=True)
+    (aux / "sneaky.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
+    (root / "sneaky").symlink_to(aux, target_is_directory=True)
+
+    with pytest.raises(PromotionTargetError, match="auxiliary"):
+        strategy_target("sneaky", strategies_dir=root)
+
+
 def use_strategies_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A throwaway strategy tree with STRATEGY_NAME, used by the enforcement."""
     root = tmp_path / "strategies"

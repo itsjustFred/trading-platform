@@ -295,6 +295,19 @@ def strategy_target(
         raise PromotionTargetError(
             f"no strategy file for '{name}' (expected strategies/{name}/{name}.py)"
         )
+    # Mirror discovery containment: the file must resolve inside the
+    # strategies tree and outside every auxiliary dir, so a symlinked
+    # strategy directory cannot smuggle in code iter_strategy_files skips.
+    try:
+        resolved_parts = path.resolve().relative_to(root.resolve()).parts[:-1]
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PromotionTargetError(
+            f"strategy '{name}' does not resolve inside the strategies tree"
+        ) from exc
+    if any(is_ignored_strategy_dir_name(part) for part in resolved_parts):
+        raise PromotionTargetError(
+            f"'{name}' resolves into a reserved auxiliary directory"
+        )
     try:
         meta = load_strategy_meta(path, root)
     except Exception as exc:  # except-kind: money-decision
