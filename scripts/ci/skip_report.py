@@ -34,6 +34,14 @@ GITHUB_STEP_SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # skip messages; normalising it keeps one logical reason in one table row.
 _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 
+#: Leaf module names of the shared broker fakes' contract tests, used when
+#: a JUnit classname loses its package (``fakes.test_alpaca`` emitted as
+#: ``test_alpaca``). ``fakes`` itself is matched as a dotted segment in
+#: ``_is_fakes_module`` and in the money-path pattern below — both derive
+#: from this one tuple, so a new broker fake's contract module inherits
+#: the gate by being added here.
+FAKES_TEST_MODULES = ("test_alpaca", "test_ctrader")
+
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
 #: matched against the JUnit ``classname`` — pytest's dotted module path, e.g.
 #: ``tests.live_runner.test_account_order_lock`` (a class-based testcase keeps
@@ -68,9 +76,11 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # the real live adapters; a silent skip would hide adapter breakage.
         # ``fakes`` is matched as a dotted segment so a different
         # rootdir/import-mode classname (``fakes.test_alpaca``) still
-        # gates; the leaf fallback covers a package-less classname
-        # (``test_alpaca``). ``(\.|$)`` also matches the bare package.
-        r"(?:^|\.)fakes(?:\.|$)|(?:^|\.)test_(?:alpaca|ctrader)$",
+        # gates; the FAKES_TEST_MODULES leaf fallback covers a
+        # package-less classname (``test_alpaca``). ``(\.|$)`` also
+        # matches the bare package.
+        rf"(?:^|\.)fakes(?:\.|$)|(?:^|\.)"
+        rf"(?:{'|'.join(re.escape(m) for m in FAKES_TEST_MODULES)})$",
         # risk/ engine and its parity/validation coverage.
         r"^tests\.test_risk",
         r"^tests\.validation\.test_.*risk",
@@ -184,7 +194,7 @@ def _is_fakes_module(module: str) -> bool:
     # leaf names cover a fully package-less classname. Both directions
     # fail closed: an over-match only makes the gate stricter.
     parts = module.split(".")
-    return "fakes" in parts or parts[-1] in {"test_alpaca", "test_ctrader"}
+    return "fakes" in parts or parts[-1] in FAKES_TEST_MODULES
 
 
 def is_money_path(module: str) -> bool:
