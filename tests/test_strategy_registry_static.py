@@ -161,6 +161,45 @@ def test_iter_strategy_files_skips_symlinked_auxiliary_code(tmp_path: Path) -> N
     assert iter_strategy_files(strategies_dir) == []
 
 
+def test_iter_strategy_files_skips_symlink_out_of_aux_dir(tmp_path: Path) -> None:
+    """A symlink inside an aux dir resolving outside it must not be discovered.
+
+    ``foo/reference/reference.py`` -> ``../foo.py`` resolves to ``foo/foo.py``,
+    whose parents hold no ignored dir; only the candidate's own path reveals
+    the auxiliary location.
+    """
+    from shared.strategy_registry import iter_strategy_files
+
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "foo"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "foo.py").write_text("STRATEGY_META = {}\n", encoding="utf-8")
+    aux_dir = strategy_dir / "reference"
+    aux_dir.mkdir()
+    (aux_dir / "reference.py").symlink_to(strategy_dir / "foo.py")
+
+    files = iter_strategy_files(strategies_dir)
+
+    assert [path.name for path in files] == ["foo.py"]
+
+
+def test_iter_strategy_files_survives_symlink_loop(tmp_path: Path) -> None:
+    """A self-referential symlink must not abort discovery of other strategies."""
+    from shared.strategy_registry import iter_strategy_files
+
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "foo"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "foo.py").write_text("STRATEGY_META = {}\n", encoding="utf-8")
+    bad_dir = strategies_dir / "bar"
+    bad_dir.mkdir()
+    (bad_dir / "bar.py").symlink_to(bad_dir / "bar.py")
+
+    files = iter_strategy_files(strategies_dir)
+
+    assert [path.name for path in files] == ["foo.py"]
+
+
 def test_auxiliary_dir_exclusions_cover_ignore_set() -> None:
     """Wheel, ruff and mypy excludes must cover ``_STRATEGY_IGNORED_DIRS``.
 

@@ -172,10 +172,23 @@ def iter_strategy_files(strategies_dir: Path = DEFAULT_STRATEGIES_DIR) -> list[P
         try:
             # Resolve before the ignore check: a strategy-named symlink into an
             # auxiliary dir (or outside the tree) must not be discovered.
-            relative_parts = path.resolve().relative_to(root).parts[:-1]
-        except (OSError, ValueError):
+            # ``resolve()`` is load-bearing here — dropping it re-opens the
+            # symlink bypass pinned by the tests below. RuntimeError covers
+            # symlink loops (ELOOP) on Python 3.12.
+            resolved_parts = path.resolve().relative_to(root).parts[:-1]
+        except (OSError, RuntimeError, ValueError):
             continue
-        if _STRATEGY_IGNORED_DIRS.intersection(relative_parts):
+        try:
+            # The resolved target can also hide the auxiliary location: a
+            # symlink inside ``foo/reference/`` pointing at ``foo/foo.py``
+            # resolves to parents with no ignored dir. Check the candidate's
+            # own path as well.
+            candidate_parts = path.relative_to(strategies_dir).parts[:-1]
+        except ValueError:
+            candidate_parts = ()
+        if _STRATEGY_IGNORED_DIRS.intersection(resolved_parts) or (
+            _STRATEGY_IGNORED_DIRS.intersection(candidate_parts)
+        ):
             continue
         if path.parent != strategies_dir and path.parent.name != path.stem:
             continue
