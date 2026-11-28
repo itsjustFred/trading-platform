@@ -417,7 +417,9 @@ the first scheduled run:
 
 1. Move the old-layout directories out of `$DATA_DIR/ohlcv/dukascopy/`
    (e.g. to `$DATA_DIR/ohlcv-legacy/dukascopy/`), or delete them once their
-   contents are confirmed superseded by the canonical tree.
+   contents are confirmed superseded by the canonical tree. Then remove the
+   now-empty directory (`rmdir $DATA_DIR/ohlcv/dukascopy`); otherwise the
+   `mv` in step 2 nests the dataset as `ohlcv/dukascopy/dukascopy/`.
 2. Move the canonical dataset into place, e.g.
    `mv /mnt/block-volume-data/dukascopy /mnt/block-volume-data/ohlcv/dukascopy`
    (adjust for the actual `$DATA_DIR`).

@@ -1671,15 +1671,21 @@ def test_parquet_without_manifest_refuses_to_run(tmp_path):
     silent since-2015 refetch."""
     data = tmp_path / "data"
     root = ohlcv_store.source_dir(data, "dukascopy")
-    sym = root / "EURUSD"
-    sym.mkdir(parents=True)
-    _valid_frame().to_parquet(sym / "EURUSD_M1.parquet", index=False)
     # The old JForex layout nests symbol dirs under an asset-class dir —
-    # deeper than one level — and must still trip the guard.
+    # deeper than one level. That alone (the production host's state) must
+    # trip the guard.
     legacy = root / "forex" / "EURUSD"
     legacy.mkdir(parents=True)
     _valid_frame().to_parquet(legacy / "EURUSD_1h.parquet", index=False)
+    with pytest.raises(pipeline.CutoverRefusedError, match="bootstrap"):
+        pipeline.update_dataset(
+            data, symbols=["EURUSD"], raw_dir=tmp_path / "raw",
+            fetcher=FakeFetcher({}),
+        )
 
+    sym = root / "EURUSD"
+    sym.mkdir(parents=True)
+    _valid_frame().to_parquet(sym / "EURUSD_M1.parquet", index=False)
     with pytest.raises(pipeline.CutoverRefusedError, match="bootstrap"):
         pipeline.update_dataset(
             data, symbols=["EURUSD"], raw_dir=tmp_path / "raw",
