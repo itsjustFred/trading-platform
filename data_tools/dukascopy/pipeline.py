@@ -174,8 +174,9 @@ def _read_parquet(path: Path) -> pd.DataFrame | None:
 
 #: Plain OHLCV columns a single-side store writer (viewer JForex/native
 #: downloads via ``downloaders/base._merge_and_store_single_file``) leaves
-#: beside the two-sided ``bid_*``/``ask_*`` columns.
-_PLAIN_OHLCV_COLUMNS = ["open", "high", "low", "close", "volume"]
+#: beside the two-sided ``bid_*``/``ask_*`` columns. Derived from
+#: ``convert.OHLCV`` so the two lists can never drift apart.
+_PLAIN_OHLCV_COLUMNS = list(convert.OHLCV)
 
 
 def _canonical_stored_m1(df: pd.DataFrame, *, context: str) -> pd.DataFrame:
