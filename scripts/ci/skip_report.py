@@ -55,7 +55,10 @@ if not _FAKES_TEST_DIR.is_dir():
         "tests/fakes is missing: broker-fake contract tests lost their "
         "money-path gate"
     )
-_discovered_fakes = {p.stem for p in _FAKES_TEST_DIR.glob("test_*.py")}
+# Recursive and not ``test_``-prefixed: a contract module in a subdirectory
+# or under another name still lands in the gated leaf set — over-inclusion
+# only ever makes the gate stricter.
+_discovered_fakes = {p.stem for p in _FAKES_TEST_DIR.rglob("*.py")}
 if not _FAKES_FLOOR <= _discovered_fakes:
     raise RuntimeError(
         "a known broker-fake contract module is missing from tests/fakes: "

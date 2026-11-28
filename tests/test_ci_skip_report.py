@@ -235,13 +235,19 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     fakes_test_dir = (
         Path(__file__).resolve().parents[1] / "tests" / "fakes"
     )
-    on_disk = {p.stem for p in fakes_test_dir.glob("test_*.py")}
+    # Recursive: a contract module in a subdirectory is discovered too.
+    test_modules = {
+        p.stem for p in fakes_test_dir.rglob("test_*.py")
+    }
     # Exact set, not just non-empty: a renamed contract module (``test_x``
     # that no longer matches ``test_*.py``, or a move out of tests/fakes)
     # must fail here rather than slip past a vacuous subset check. Adding
     # a broker fake is a deliberate act — update this set with it.
-    assert on_disk == {"test_alpaca", "test_ctrader"}
-    assert on_disk <= set(FAKES_TEST_MODULES)
+    assert test_modules == {"test_alpaca", "test_ctrader"}
+    # Every .py under tests/fakes — test module or helper — is in the
+    # gated leaf set, matching the recursive discovery in skip_report.
+    all_modules = {p.stem for p in fakes_test_dir.rglob("*.py")}
+    assert all_modules <= set(FAKES_TEST_MODULES)
     # Pin the pattern itself: dropping the fakes entry while keeping
     # is_money_path green for other modules would silently un-gate them.
     assert any("fakes" in p.pattern for p in MUST_NOT_SKIP_PATTERNS)
@@ -253,7 +259,14 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         for module in ("tests.fakes.test_alpaca", "tests.fakes.test_ctrader")
     )
     # The fakes carve-out in is_allowed_skip is an invariant, not a side
-    # effect of the current pairs: no reason may exempt them.
+    # effect of the current pairs: no reason may exempt them. One verbatim
+    # reason per ALLOWED_SKIPS pair — extend this list with the pairs.
+    allowed_reasons = (
+        "set TP_TEST_OHLCV_DIR=/data to run this real-data smoke test",
+        "the differential real-data slice is missing at /x",
+        "documented: vectorbt has no protective exits without intrabar data",
+    )
+    assert len(allowed_reasons) == len(ALLOWED_SKIPS)
     for module in (
         "tests.fakes.test_alpaca",
         "tests.fakes.test_ctrader",
@@ -261,7 +274,8 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "test_alpaca",
         "test_alpaca.TestBracket",
     ):
-        assert not is_allowed_skip(module, "set TP_TEST_OHLCV_DIR=/data")
+        for reason in allowed_reasons:
+            assert not is_allowed_skip(module, reason)
     # A pytest marker on a fakes test lets a negating ``-m`` expression
     # deselect it under ``-m "not <mark>"`` — invisible to the JUnit skip
     # gate — and ``collect_ignore`` hides it from collection outright.

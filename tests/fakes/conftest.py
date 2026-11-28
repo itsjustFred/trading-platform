@@ -17,6 +17,11 @@ import pytest
 # plugin contributed it — enumerating spellings cannot keep up with new
 # runners, but "worker"/"process"/"parallel"/"concurrency" in the name can.
 _SUSPECT_OPTION = re.compile(r"worker|process|parallel|concurren", re.IGNORECASE)
+# Same idea for environment: a runner configured purely through env vars
+# (or an xdist worker already spawned) still trips the guard.
+_SUSPECT_ENV = re.compile(
+    r"PYTEST.*(?:XDIST|WORKER|PARALLEL|CONCURREN)", re.IGNORECASE
+)
 
 
 def _asks_for_workers(config: pytest.Config) -> bool:
@@ -44,7 +49,8 @@ def _asks_for_workers(config: pytest.Config) -> bool:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    if os.environ.get("PYTEST_XDIST_WORKER") or _asks_for_workers(config):
+    parallel_env = any(_SUSPECT_ENV.search(key) for key in os.environ)
+    if parallel_env or _asks_for_workers(config):
         raise pytest.UsageError(
             "tests/fakes must run serially: the fakes patch sys.modules "
             "and keep per-instance broker state (see README.md)"
