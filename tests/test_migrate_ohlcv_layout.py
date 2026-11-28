@@ -213,6 +213,93 @@ def test_equity_etf_index_collision_resolves_to_etf(tmp_path: Path) -> None:
     assert qqq.rows == 8
 
 
+def test_cross_region_etf_collision_fails_loudly(tmp_path: Path) -> None:
+    """etf copies in two regions must not be silently resolved to one.
+
+    The {equity, etf, index} ⊇ classes ∋ etf → etf rule only applies when
+    every colliding copy shares ONE region; a ticker filed under etf/US,
+    etf/EU and equity/US is a real cross-region collision and must be
+    reported, not resolved (SPEC: "fails loudly on a collision, e.g. the
+    same ticker in two regions").
+    """
+    src = tmp_path / "old" / "ohlcv"
+    _write_old(
+        src, "yfinance", "etf", "US", "XREG", "1d.parquet", frame=_frame(freq="D")
+    )
+    _write_old(
+        src, "yfinance", "etf", "EU", "XREG", "1d.parquet", frame=_frame(freq="D")
+    )
+    _write_old(
+        src, "yfinance", "equity", "US", "XREG", "1d.parquet",
+        frame=_frame(freq="D"),
+    )
+
+    dst = tmp_path / "new" / "ohlcv"
+    report = migrate(src, dst, sources=["yfinance"])
+
+    assert report.resolved == []
+    assert any(
+        "XREG" in item and "multiple layouts" in item for item in report.collisions
+    )
+    assert report.per_source["yfinance"]["collisions"] == 1
+    assert not (dst / "yfinance" / "XREG").exists()
+
+
+def test_schema_violation_fails_dry_run_and_real_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Schema violations are failures in BOTH modes.
+
+    ``--dry-run`` must run the same pre-write checks as the real run, so a
+    frame ``write_frame`` would reject (here: duplicate timestamps) is a
+    reported failure — not a would-be "written" — and both modes exit
+    non-zero instead of reporting it under "skipped" with exit 0.
+    """
+    from scripts import migrate_ohlcv_layout
+
+    src = tmp_path / "old" / "ohlcv"
+    bad = _frame(periods=3, freq="D")
+    bad.loc[2, "timestamp"] = bad.loc[1, "timestamp"]
+    _write_old(src, "yfinance", "equity", "US", "DUP", "1d.parquet", frame=bad)
+
+    for dry, dst in ((True, tmp_path / "dry" / "ohlcv"), (False, tmp_path / "real" / "ohlcv")):
+        argv = ["--src", str(src), "--dst", str(dst)]
+        if dry:
+            argv.append("--dry-run")
+        code = migrate_ohlcv_layout.main(argv)
+        out = capsys.readouterr().out
+        assert code == 1
+        assert "DUP" in out
+        assert "failed" in out
+        assert not (dst / "yfinance" / "DUP").exists()
+
+
+def test_write_failure_makes_cli_exit_nonzero(
+    old_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A ``write_frame`` failure is a run failure: non-zero exit + summary."""
+    from scripts import migrate_ohlcv_layout
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(ohlcv_store, "write_frame", _boom)
+    code = migrate_ohlcv_layout.main(
+        [
+            "--src", str(old_tree),
+            "--dst", str(tmp_path / "new" / "ohlcv"),
+            "--source", "yfinance",
+            "--source", "dolthub",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "failed" in out
+
+
 def test_non_equity_etf_index_collision_still_fails_loudly(tmp_path: Path) -> None:
     """Collisions outside {equity, etf, index} — and {equity, index} with no
     etf copy — are still reported and skipped."""

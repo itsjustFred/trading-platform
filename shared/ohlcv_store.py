@@ -60,6 +60,7 @@ __all__ = [
     "tf_token",
     "timestamp_bounds",
     "validate_manifest",
+    "validate_write_frame",
     "write_frame",
     "write_manifest",
 ]
@@ -982,6 +983,18 @@ def _validate_write_frame(
     if not timestamps.is_monotonic_increasing:
         raise ValueError("write_frame timestamps must be sorted ascending")
     return frame, timestamps
+
+
+def validate_write_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """The :func:`write_frame` column/timestamp contract, without writing.
+
+    Returns the lowercased frame ``write_frame`` would store and raises
+    ``ValueError`` on the same violations, so callers (the layout
+    migration's ``--dry-run``) can prove a frame is writable without
+    touching disk.
+    """
+    checked, _timestamps = _validate_write_frame(frame)
+    return checked
 
 
 def write_frame(

@@ -16,13 +16,18 @@ New layout (written through :func:`shared.ohlcv_store.write_frame`)::
 ``_bid``/``_ask`` split files are merged into ONE two-sided frame
 (``bid_*``/``ask_*`` columns) before writing. ``asset_class``/``region`` are
 taken from the old path. A symbol that appears under more than one
-(asset_class, region) pair within a source is a collision. A collision whose
-asset classes include ``etf`` and are otherwise only ``equity``/``index``
-(e.g. SPY filed under all three) is resolved by keeping the copy with the
-longest coverage (earliest first timestamp, then most rows) and writing it
-with ``asset_class="etf"``; every other collision is skipped and reported,
-never silently merged — the new layout keys symbols uniquely per source.
-Nothing is ever deleted; ``--dry-run`` reports without writing.
+(asset_class, region) pair within a source is a collision. A collision is
+resolved only when every copy shares ONE region and the asset classes
+include ``etf`` with no class outside ``equity``/``etf``/``index`` (e.g.
+SPY filed under all three in the US tree): the copy with the longest
+coverage (earliest first timestamp, then most rows) is kept and written
+with ``asset_class="etf"``. Every other collision — including a
+cross-region one — is skipped and reported, never silently merged: the
+new layout keys symbols uniquely per source. Any target that cannot be
+read, merged, validated or written is a failure: it is reported and the
+run exits non-zero. ``--dry-run`` runs the same read/merge/validation
+checks, so a clean dry run implies a clean real run apart from I/O errors.
+Nothing is ever deleted.
 
 Usage::
 
@@ -97,6 +102,7 @@ class MigrationReport:
     skipped: list[str] = field(default_factory=list)
     collisions: list[str] = field(default_factory=list)
     resolved: list[str] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
     per_source: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def summary_lines(self) -> list[str]:
@@ -107,15 +113,22 @@ class MigrationReport:
                 f"  {source}: written={counts.get('written', 0)} "
                 f"skipped={counts.get('skipped', 0)} "
                 f"collisions={counts.get('collisions', 0)} "
-                f"resolved={counts.get('resolved', 0)}"
+                f"resolved={counts.get('resolved', 0)} "
+                f"failed={counts.get('failed', 0)}"
             )
         for kind, items in (
             ("collision", self.collisions),
             ("resolved", self.resolved),
             ("skipped", self.skipped),
+            ("failed", self.failures),
         ):
             lines.extend(f"  {kind}: {item}" for item in items)
-        if not self.written and not self.skipped and not self.collisions:
+        if (
+            not self.written
+            and not self.skipped
+            and not self.collisions
+            and not self.failures
+        ):
             lines.append("  (nothing to migrate)")
         return lines
 
@@ -366,7 +379,7 @@ def migrate(
     report = MigrationReport()
 
     if not src.is_dir():
-        report.skipped.append(f"source root missing: {src}")
+        report.failures.append(f"source root missing: {src}")
         return report
 
     source_names = sorted(
@@ -380,15 +393,17 @@ def migrate(
     for source in source_names:
         targets, skipped = _collect_source(src, source)
         report.per_source.setdefault(
-            source, {"written": 0, "skipped": 0, "collisions": 0, "resolved": 0}
+            source,
+            {"written": 0, "skipped": 0, "collisions": 0, "resolved": 0, "failed": 0},
         )
         report.skipped.extend(f"{item}" for item in skipped)
         report.per_source[source]["skipped"] += len(skipped)
 
         # Collisions: one symbol mapping to more than one (asset_class, region).
-        # Collisions whose classes include "etf" and are otherwise only
-        # equity/index resolve to the longest-coverage copy, canonicalised to
-        # asset_class "etf"; anything else fails loudly.
+        # Collisions resolve to the longest-coverage copy only when every
+        # copy shares ONE region and the asset classes include "etf" with
+        # nothing outside equity/index — canonicalised to asset_class "etf".
+        # Anything else, cross-region collisions included, fails loudly.
         symbol_meta: dict[str, set[tuple[str, str]]] = {}
         for target in targets.values():
             symbol_meta.setdefault(str(target["symbol"]), set()).add(
@@ -401,7 +416,12 @@ def migrate(
         for symbol in sorted(collided):
             metas = symbol_meta[symbol]
             classes = {asset_class for asset_class, _region in metas}
-            if "etf" in classes and classes <= {"equity", "etf", "index"}:
+            regions = {region for _asset_class, region in metas}
+            if (
+                "etf" in classes
+                and classes <= {"equity", "etf", "index"}
+                and len(regions) == 1
+            ):
                 winner = _collision_winner(targets, symbol, metas)
                 resolved_winners[symbol] = winner
                 report.resolved.append(
@@ -430,18 +450,24 @@ def migrate(
             segment = str(target["segment"])
             slots = target["frames"]
             assert isinstance(slots, dict)
-            side_frames = _SideFrames(
-                plain=_read_old_frame(slots["plain"]) if "plain" in slots else None,
-                bid=_read_old_frame(slots["bid"]) if "bid" in slots else None,
-                ask=_read_old_frame(slots["ask"]) if "ask" in slots else None,
-            )
-            try:
-                merged = _merge_side_frames(side_frames)
-            except (ValueError, KeyError) as exc:
-                report.skipped.append(f"{source}: {symbol}/{timeframe}: {exc}")
-                report.per_source[source]["skipped"] += 1
-                continue
             label = f"{source}/{symbol}/{timeframe}" + (f"_{segment}" if segment else "")
+            try:
+                side_frames = _SideFrames(
+                    plain=_read_old_frame(slots["plain"]) if "plain" in slots else None,
+                    bid=_read_old_frame(slots["bid"]) if "bid" in slots else None,
+                    ask=_read_old_frame(slots["ask"]) if "ask" in slots else None,
+                )
+                merged = _merge_side_frames(side_frames)
+                # The same pre-write checks write_frame runs before touching
+                # disk, so --dry-run proves a clean real run apart from I/O.
+                ohlcv_store.data_path(
+                    data_root, source, symbol, timeframe, segment=segment
+                )
+                ohlcv_store.validate_write_frame(merged)
+            except Exception as exc:
+                report.failures.append(f"{source}: {symbol}/{timeframe}: {exc}")
+                report.per_source[source]["failed"] += 1
+                continue
             if dry_run:
                 report.written.append(f"{label} (dry-run)")
                 report.per_source[source]["written"] += 1
@@ -458,8 +484,8 @@ def migrate(
                     segment=segment,
                 )
             except (ValueError, OSError) as exc:
-                report.skipped.append(f"{source}: {symbol}/{timeframe}: {exc}")
-                report.per_source[source]["skipped"] += 1
+                report.failures.append(f"{source}: {symbol}/{timeframe}: {exc}")
+                report.per_source[source]["failed"] += 1
                 continue
             report.written.append(label)
             report.per_source[source]["written"] += 1
@@ -497,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         print(line)
     for label in report.written:
         print(f"  wrote: {label}")
-    return 1 if report.collisions else 0
+    return 1 if report.collisions or report.failures else 0
 
 
 if __name__ == "__main__":
