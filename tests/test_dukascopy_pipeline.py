@@ -23,6 +23,7 @@ from data_tools.dukascopy import calendar as duk_calendar
 from data_tools.dukascopy import convert, pipeline, upload, validate
 from data_tools.dukascopy import fetch as fetch_mod
 from data_tools.dukascopy.fetch import FetchStats
+from shared import ohlcv_store
 
 UTC = timezone.utc
 FACTOR = 100000
@@ -400,7 +401,8 @@ def test_year_end_sunday_is_closed_for_fx():
 
 
 def test_incremental_update_appends_without_duplicate_or_missing_bars(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     start = date(2026, 11, 16)  # Monday; 7 days covers a full Sunday-start week
     days1 = _fixture_days(start, 4)
@@ -410,14 +412,14 @@ def test_incremental_update_appends_without_duplicate_or_missing_bars(tmp_path):
 
     # First publish: explicit start so the window is small.
     rep1 = pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-20",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-20",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep1.ok and rep1.manifest_written
     # Second run: no start -> resumes from manifest last (2026-11-19 last day
     # fetched; its bars end 23:59). Fetcher now also serves 3 more days.
     rep2 = pipeline.update_dataset(
-        root, symbols=["EURUSD"], end="2026-11-23",
+        data, symbols=["EURUSD"], end="2026-11-23",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep2.ok
@@ -448,21 +450,22 @@ def test_incremental_update_appends_without_duplicate_or_missing_bars(tmp_path):
     assert entry["dukascopy_symbol"] == "EURUSD"
     assert entry["files"]["EURUSD_M1.parquet"]["rows"] == len(m1)
     assert entry["files"]["EURUSD_M1.parquet"]["last"] == str(m1["timestamp"].iloc[-1])
-    assert pipeline.verify_manifest(root) == []
+    assert pipeline.verify_manifest(data) == []
 
 
 def test_incremental_update_is_idempotent_when_up_to_date(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 3)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     before = {p: p.read_bytes() for p in (root / "EURUSD").glob("*.parquet")}
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], end="2026-11-19",
+        data, symbols=["EURUSD"], end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     (sym,) = rep.symbols
@@ -474,7 +477,8 @@ def test_incremental_update_is_idempotent_when_up_to_date(tmp_path):
 
 
 def test_refetched_day_wins_over_stored_m1_on_timestamp_ties(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     day = date(2026, 11, 16)
     minutes = _trading_minutes(day)
@@ -490,12 +494,12 @@ def test_refetched_day_wins_over_stored_m1_on_timestamp_ties(tmp_path):
     days = {day: payloads(1.10)}
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-17",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-17",
         raw_dir=raw, fetcher=fetcher,
     )
     days[day] = payloads(1.11)
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], end="2026-11-17", raw_dir=raw, fetcher=fetcher,
+        data, symbols=["EURUSD"], end="2026-11-17", raw_dir=raw, fetcher=fetcher,
     )
     assert rep.ok
     m1 = _read(root, "EURUSD", "M1")
@@ -504,7 +508,8 @@ def test_refetched_day_wins_over_stored_m1_on_timestamp_ties(tmp_path):
 
 
 def test_failed_validation_publishes_nothing(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 2)
     # Corrupt the ASK side of the second day: ask below bid.
@@ -521,7 +526,7 @@ def test_failed_validation_publishes_nothing(tmp_path):
     fetcher = FakeFetcher(days)
     with pytest.raises(pipeline.IncompleteFetchError):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
+            data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
             raw_dir=raw, fetcher=fetcher,
         )
     # Nothing published: no symbol dir files, no manifest.
@@ -533,21 +538,23 @@ def test_failed_validation_publishes_nothing(tmp_path):
 
 
 def test_incomplete_fetch_publishes_nothing(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 2)
     fetcher = FakeFetcher(days)
     fetcher.fail_urls = ["http://datafeed.dukascopy.com/datafeed/EURUSD/x"]
     with pytest.raises(pipeline.IncompleteFetchError, match="failed"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
+            data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
             raw_dir=raw, fetcher=fetcher,
         )
     assert not (root / "manifest.json").exists()
 
 
 def test_missing_day_files_are_recorded_in_manifest(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     # Fri 20 .. Sun 22; Saturday has no data (market closed): empty files, no
     # bars, so the two-sided join never sees a NaN and no gap is raised.
@@ -556,7 +563,7 @@ def test_missing_day_files_are_recorded_in_manifest(tmp_path):
     days[sat] = {"BID": None, "ASK": None}
     fetcher = FakeFetcher(days)
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-20", end="2026-11-23",
+        data, symbols=["EURUSD"], start="2026-11-20", end="2026-11-23",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep.ok
@@ -686,7 +693,8 @@ def test_validate_frame_rejects_partial_and_double_sided_nan():
 
 def test_incremental_update_tolerates_one_sided_minutes(tmp_path):
     """SP500-style fixture: a minute where only one side traded must publish."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     day = date(2026, 11, 16)
     minutes = _trading_minutes(day)
@@ -704,7 +712,7 @@ def test_incremental_update_tolerates_one_sided_minutes(tmp_path):
         }
     }
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-17",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-17",
         raw_dir=raw, fetcher=FakeFetcher(days),
     )
     assert rep.ok
@@ -717,7 +725,8 @@ def test_incremental_update_tolerates_one_sided_minutes(tmp_path):
 
 
 def test_manifest_entries_carry_asset_class_region_source_symbol(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     # Pre-seed a manifest entry for a symbol that will NOT be updated.
     (root / "GBPUSD").mkdir(parents=True)
@@ -728,7 +737,7 @@ def test_manifest_entries_carry_asset_class_region_source_symbol(tmp_path):
     )
     days = _fixture_days(date(2026, 11, 16), 2)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
         raw_dir=raw, fetcher=FakeFetcher(days),
     )
     manifest = json.loads((root / "manifest.json").read_text())
@@ -743,13 +752,14 @@ def test_manifest_entries_carry_asset_class_region_source_symbol(tmp_path):
 
 
 def test_index_symbol_gets_indices_asset_class(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 1, duk="USA500IDXUSD")
     # Fixture prices are FX-scale; SP500 factor is 1000 so prices will be huge
     # but still valid OHLC — validation only checks internal consistency.
     pipeline.update_dataset(
-        root, symbols=["SP500"], start="2026-11-16", end="2026-11-17",
+        data, symbols=["SP500"], start="2026-11-16", end="2026-11-17",
         raw_dir=raw, fetcher=FakeFetcher(days),
     )
     manifest = json.loads((root / "manifest.json").read_text())
@@ -760,7 +770,8 @@ def test_index_symbol_gets_indices_asset_class(tmp_path):
 
 def test_weekday_gap_fails_the_run(tmp_path):
     """An empty both-sides day on an open weekday must fail and publish nothing."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     start = date(2026, 11, 16)  # Monday
     days = _fixture_days(start, 7)  # Mon 16 .. Sun 22
@@ -769,21 +780,22 @@ def test_weekday_gap_fails_the_run(tmp_path):
     fetcher = FakeFetcher(days)
     with pytest.raises(pipeline.IncompleteFetchError, match="gap"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-23",
+            data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-23",
             raw_dir=raw, fetcher=fetcher,
         )
     assert not (root / "manifest.json").exists()
 
 
 def test_saturday_gap_is_accepted_and_recorded(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     start = date(2026, 11, 16)
     days = _fixture_days(start, 7)
     sat = date(2026, 11, 21)
     days[sat] = {"BID": None, "ASK": None}
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-23",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-23",
         raw_dir=raw, fetcher=FakeFetcher(days),
     )
     assert rep.ok
@@ -794,7 +806,8 @@ def test_saturday_gap_is_accepted_and_recorded(tmp_path):
 
 def test_one_sided_day_fails_when_market_open(tmp_path):
     """BID has bars, ASK file empty on a weekday -> not a silent one-sided day."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     start = date(2026, 11, 16)
     days = _fixture_days(start, 2)
@@ -802,7 +815,7 @@ def test_one_sided_day_fails_when_market_open(tmp_path):
     days[tue] = {"BID": days[tue]["BID"], "ASK": None}
     with pytest.raises(pipeline.IncompleteFetchError, match="one-sided"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
+            data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
             raw_dir=raw, fetcher=FakeFetcher(days),
         )
     assert not (root / "manifest.json").exists()
@@ -810,7 +823,8 @@ def test_one_sided_day_fails_when_market_open(tmp_path):
 
 def test_late_arriving_day_is_picked_up_on_next_run(tmp_path):
     """A 0-byte cached day inside the fetch window is refetched, not final."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     start = date(2026, 12, 21)  # Monday; year-end window keeps empty days closed
     days = _fixture_days(start, 7)  # Mon 21 .. Sun 27
@@ -820,7 +834,7 @@ def test_late_arriving_day_is_picked_up_on_next_run(tmp_path):
     days[sun] = {"BID": None, "ASK": None}
     fetcher = FakeFetcher(days)
     rep1 = pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-12-21", end="2026-12-28",
+        data, symbols=["EURUSD"], start="2026-12-21", end="2026-12-28",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep1.ok
@@ -829,7 +843,7 @@ def test_late_arriving_day_is_picked_up_on_next_run(tmp_path):
     late = _fixture_days(sat, 1)[sat]
     days[sat] = late
     rep2 = pipeline.update_dataset(
-        root, symbols=["EURUSD"], end="2026-12-28",
+        data, symbols=["EURUSD"], end="2026-12-28",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep2.ok
@@ -839,13 +853,14 @@ def test_late_arriving_day_is_picked_up_on_next_run(tmp_path):
 
 
 def test_missing_m1_file_fails_and_only_full_rebuilds(tmp_path, monkeypatch):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     monkeypatch.setattr(pipeline, "DATASET_START", date(2026, 11, 16))
     days = _fixture_days(date(2026, 11, 16), 3)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     (root / "EURUSD" / "EURUSD_M1.parquet").unlink()
@@ -853,26 +868,27 @@ def test_missing_m1_file_fails_and_only_full_rebuilds(tmp_path, monkeypatch):
     # would silently truncate the dataset.
     with pytest.raises(pipeline.IncompleteFetchError, match="M1"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], end="2026-11-19",
+            data, symbols=["EURUSD"], end="2026-11-19",
             raw_dir=raw, fetcher=fetcher,
         )
     # --full rebuilds from scratch and restores a consistent dataset.
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], full=True, end="2026-11-19",
+        data, symbols=["EURUSD"], full=True, end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep.ok
-    assert pipeline.verify_manifest(root) == []
+    assert pipeline.verify_manifest(data) == []
 
 
 def test_full_ignores_stored_m1_and_refuses_shrinking_coverage(tmp_path, monkeypatch):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     monkeypatch.setattr(pipeline, "DATASET_START", date(2026, 11, 16))
     days = _fixture_days(date(2026, 11, 16), 3)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     # Poison the stored M1 with an extra stale row and a matching manifest lie
@@ -889,7 +905,7 @@ def test_full_ignores_stored_m1_and_refuses_shrinking_coverage(tmp_path, monkeyp
     (root / "manifest.json").write_text(json.dumps(manifest))
     fetcher.calls.clear()
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], full=True, end="2026-11-19",
+        data, symbols=["EURUSD"], full=True, end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep.ok
@@ -897,17 +913,18 @@ def test_full_ignores_stored_m1_and_refuses_shrinking_coverage(tmp_path, monkeyp
     assert fetcher.calls[0][1] == date(2026, 11, 16)
     m1 = _read(root, "EURUSD", "M1")
     assert "2015-06-01" not in set(m1["timestamp"].dt.strftime("%Y-%m-%d"))
-    assert pipeline.verify_manifest(root) == []
+    assert pipeline.verify_manifest(data) == []
 
 
 def test_full_refuses_rebuild_that_shrinks_the_published_span(tmp_path, monkeypatch):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     monkeypatch.setattr(pipeline, "DATASET_START", date(2026, 11, 16))
     days = _fixture_days(date(2026, 11, 16), 3)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     # The manifest claims data through next week; the rebuild cannot cover it.
@@ -918,19 +935,20 @@ def test_full_refuses_rebuild_that_shrinks_the_published_span(tmp_path, monkeypa
     (root / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(pipeline.IncompleteFetchError, match="span"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], full=True, end="2026-11-19",
+            data, symbols=["EURUSD"], full=True, end="2026-11-19",
             raw_dir=raw, fetcher=fetcher,
         )
 
 
 def test_full_refuses_rebuild_below_coverage_floor(tmp_path, monkeypatch):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     monkeypatch.setattr(pipeline, "DATASET_START", date(2026, 11, 16))
     days = _fixture_days(date(2026, 11, 16), 3)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     m1 = _read(root, "EURUSD", "M1")
@@ -941,35 +959,36 @@ def test_full_refuses_rebuild_below_coverage_floor(tmp_path, monkeypatch):
     (root / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(pipeline.IncompleteFetchError, match="coverage floor"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], full=True, start="2026-11-16",
+            data, symbols=["EURUSD"], full=True, start="2026-11-16",
             end="2026-11-19", raw_dir=raw, fetcher=fetcher,
         )
 
 
 def test_start_after_manifest_last_is_rejected(tmp_path):
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 3)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     with pytest.raises(ValueError, match="start"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], start="2026-12-01", end="2026-12-05",
+            data, symbols=["EURUSD"], start="2026-12-01", end="2026-12-05",
             raw_dir=raw, fetcher=fetcher,
         )
 
 
 def test_stale_higher_tf_is_repaired_on_rerun(tmp_path):
     """Stored higher TFs drifted behind the manifest: rerun rebuilds them."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 3)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     # Simulate the crash: H1 on disk is an older, shorter file while the
@@ -978,11 +997,11 @@ def test_stale_higher_tf_is_repaired_on_rerun(tmp_path):
     h1 = pd.read_parquet(h1_path)
     h1.iloc[:-3].to_parquet(h1_path, index=False)
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], end="2026-11-19",
+        data, symbols=["EURUSD"], end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep.ok
-    assert pipeline.verify_manifest(root) == []
+    assert pipeline.verify_manifest(data) == []
     fixed = pd.read_parquet(h1_path)
     assert len(fixed) == len(h1)
 
@@ -998,13 +1017,14 @@ def test_crash_after_m1_rename_is_repaired_without_full(tmp_path, monkeypatch):
     """
     import os
 
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days1 = _fixture_days(date(2026, 11, 16), 3)  # Mon 16 .. Wed 18
     days2 = _fixture_days(date(2026, 11, 19), 3)  # Thu 19 .. Sat 21
     fetcher = FakeFetcher({**days1, **days2})
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
 
@@ -1021,18 +1041,18 @@ def test_crash_after_m1_rename_is_repaired_without_full(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "replace", flaky_replace)
     with pytest.raises(OSError, match="simulated crash"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], end="2026-11-22",
+            data, symbols=["EURUSD"], end="2026-11-22",
             raw_dir=raw, fetcher=fetcher,
         )
     crash["armed"] = False
 
     # The stored M1 is newer than the manifest; the rerun must repair, not fail.
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], end="2026-11-22",
+        data, symbols=["EURUSD"], end="2026-11-22",
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep.ok
-    assert pipeline.verify_manifest(root) == []
+    assert pipeline.verify_manifest(data) == []
 
     manifest = json.loads((root / "manifest.json").read_text())
     m1 = _read(root, "EURUSD", "M1")
@@ -1051,12 +1071,13 @@ def test_crash_after_m1_rename_is_repaired_without_full(tmp_path, monkeypatch):
 
 def test_shrunk_or_invalid_stored_m1_still_requires_full(tmp_path):
     """An M1 that does NOT extend the manifest must keep failing loudly."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 3)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     # Truncate stored M1: fewer rows than the manifest claims -> not an
@@ -1066,19 +1087,20 @@ def test_shrunk_or_invalid_stored_m1_still_requires_full(tmp_path):
     m1.iloc[:-10].to_parquet(m1_path, index=False)
     with pytest.raises(pipeline.IncompleteFetchError, match="--full"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], end="2026-11-19",
+            data, symbols=["EURUSD"], end="2026-11-19",
             raw_dir=raw, fetcher=fetcher,
         )
 
 
 def test_drifted_higher_tf_is_fully_resampled_when_new_data_arrives(tmp_path):
     """tf_rebuild must resample all M1, not just the incremental tail."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 4)  # Mon 16 .. Thu 19
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     h1_path = root / "EURUSD" / "EURUSD_H1.parquet"
@@ -1089,7 +1111,7 @@ def test_drifted_higher_tf_is_fully_resampled_when_new_data_arrives(tmp_path):
         h1_path, index=False
     )
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], end="2026-11-20", raw_dir=raw, fetcher=fetcher,
+        data, symbols=["EURUSD"], end="2026-11-20", raw_dir=raw, fetcher=fetcher,
     )
     assert rep.ok
     expected = _expected_frames(days)
@@ -1098,12 +1120,13 @@ def test_drifted_higher_tf_is_fully_resampled_when_new_data_arrives(tmp_path):
         expected["H1"].reset_index(drop=True),
         check_dtype=False,
     )
-    assert pipeline.verify_manifest(root) == []
+    assert pipeline.verify_manifest(data) == []
 
 
 def test_missing_higher_tf_is_rebuilt_from_full_m1_not_the_fetch_tail(tmp_path):
     """A deleted higher-TF parquet with no manifest entry must not truncate."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     # Three weeks of fixture: the incremental tail slice starts at the W1
     # week floor, so anything older would be silently dropped from a rebuilt
@@ -1111,7 +1134,7 @@ def test_missing_higher_tf_is_rebuilt_from_full_m1_not_the_fetch_tail(tmp_path):
     days = _fixture_days(date(2026, 11, 2), 20)  # Mon Nov 2 .. Sat Nov 21
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-02", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-02", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     # Delete M5 and its manifest entry so the drift check stays quiet; the
@@ -1122,7 +1145,7 @@ def test_missing_higher_tf_is_rebuilt_from_full_m1_not_the_fetch_tail(tmp_path):
     del manifest["EURUSD"]["files"]["EURUSD_M5.parquet"]
     (root / "manifest.json").write_text(json.dumps(manifest))
     rep = pipeline.update_dataset(
-        root, symbols=["EURUSD"], end="2026-11-22", raw_dir=raw, fetcher=fetcher,
+        data, symbols=["EURUSD"], end="2026-11-22", raw_dir=raw, fetcher=fetcher,
     )
     assert rep.ok
     expected = _expected_frames(days)
@@ -1131,17 +1154,18 @@ def test_missing_higher_tf_is_rebuilt_from_full_m1_not_the_fetch_tail(tmp_path):
         expected["M5"].reset_index(drop=True),
         check_dtype=False,
     )
-    assert pipeline.verify_manifest(root) == []
+    assert pipeline.verify_manifest(data) == []
 
 
 def test_incremental_update_validates_rebuilt_higher_tfs(tmp_path):
     """A corrupted stored H1 head must fail validation instead of publishing."""
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 4)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
     h1_path = root / "EURUSD" / "EURUSD_H1.parquet"
@@ -1152,18 +1176,19 @@ def test_incremental_update_validates_rebuilt_higher_tfs(tmp_path):
     h1.to_parquet(h1_path, index=False)
     with pytest.raises(pipeline.IncompleteFetchError, match="OHLC inconsistent"):
         pipeline.update_dataset(
-            root, symbols=["EURUSD"], end="2026-11-20", raw_dir=raw, fetcher=fetcher,
+            data, symbols=["EURUSD"], end="2026-11-20", raw_dir=raw, fetcher=fetcher,
         )
 
 
 def test_published_parquet_is_world_readable(tmp_path):
     import stat as stat_mod
 
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
     days = _fixture_days(date(2026, 11, 16), 1)
     pipeline.update_dataset(
-        root, symbols=["EURUSD"], start="2026-11-16", end="2026-11-17",
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-17",
         raw_dir=raw, fetcher=FakeFetcher(days),
     )
     for p in (root / "EURUSD").glob("*.parquet"):
@@ -1218,7 +1243,8 @@ def test_verify_manifest_checks_span_without_column_statistics(tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    root = tmp_path / "dukascopy"
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
     sym = root / "EURUSD"
     sym.mkdir(parents=True)
     df = _valid_frame()
@@ -1236,18 +1262,18 @@ def test_verify_manifest_checks_span_without_column_statistics(tmp_path):
         }
     }
     (root / "manifest.json").write_text(json.dumps(manifest))
-    assert pipeline.verify_manifest(root) == []
+    assert pipeline.verify_manifest(data) == []
     # Drift the claimed span: the stats-free footer must still catch it.
     manifest["EURUSD"]["files"]["EURUSD_M1.parquet"]["last"] = (
         "2027-01-01 00:00:00+00:00"
     )
     (root / "manifest.json").write_text(json.dumps(manifest))
-    assert any("span" in p for p in pipeline.verify_manifest(root))
+    assert any("span" in p for p in pipeline.verify_manifest(data))
 
 
 def test_empty_symbol_list_processes_nothing(tmp_path):
     rep = pipeline.update_dataset(
-        tmp_path / "dukascopy", symbols=[], end="2026-11-19",
+        tmp_path / "data", symbols=[], end="2026-11-19",
         raw_dir=tmp_path / "raw",
     )
     assert rep.symbols == []
@@ -1386,7 +1412,7 @@ def test_update_cli_failure_emits_alert(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_close_alert_sink", lambda: None)
     # shared.constants must be imported so .env is loaded before alerts/upload.
     rc = cli.main(
-        ["update", "--root", str(tmp_path / "ds2"), "--symbols", "NOTASYMBOL"]
+        ["update", "--data-dir", str(tmp_path / "ds2"), "--symbols", "NOTASYMBOL"]
     )
     assert rc == 1
     assert alerts

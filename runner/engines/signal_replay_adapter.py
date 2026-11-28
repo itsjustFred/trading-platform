@@ -18,9 +18,11 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal as RiskTradeSignal
 from risk.models import realized_risk_amount, realized_risk_percent
 from runner.engines import contract
+from runner.engines._shared import frame_has_ask_side
 from runner.fees import resolve_fee_model
 from runner.slippage import BarSpreadSlippage, resolve_slippage_model
 from runner.stats import compute_stats_for_result
+from shared import ohlcv_store
 from shared.constants import DATA_DIR, VALID_TIMEFRAMES, normalize_timeframe
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 from shared.trailing import (
@@ -705,13 +707,12 @@ class SignalReplayAdapter:
                 slippage_params, asset_class=asset_class
             )
             self._slippage_models[replay_symbol] = model
-            # #130: same price-basis rule as the native adapter —
-            # "bid_ask" only when the bar-spread model can use the ask
-            # columns; fixed/none models fill on the canonical (bid)
-            # series even when ask columns happen to be present.
-            has_two_sided = any(
-                str(col).startswith("ask_") for col in replay_frame.columns
-            )
+            # #130: replay fills stay on the canonical (bid) series — unlike
+            # native (#472), which reports "bid_ask" whenever the frame
+            # carries usable ask columns. Here "bid_ask" means the resolved
+            # bar-spread model can actually use the ask columns; a fixed or
+            # none model on the same data fills on the bid.
+            has_two_sided = frame_has_ask_side(replay_frame)
             price_basis = (
                 "bid_ask"
                 if has_two_sided and isinstance(model, BarSpreadSlippage)
@@ -1151,37 +1152,36 @@ class SignalReplayEngine:
         if not normalized_symbol:
             return None
 
-        ohlcv_root = self.data_dir / "ohlcv"
-        matches = sorted(ohlcv_root.rglob(f"**/{normalized_symbol}/{normalized_timeframe}.parquet"))
-        if not matches:
+        # The replay historically merged every source's copy of the symbol at
+        # this timeframe; the manifest store keeps one entry per source, so
+        # merge them all in deterministic path order (first entry's asset
+        # class wins, same "first match" convention as before).
+        entries = sorted(
+            ohlcv_store.list_datasets(
+                self.data_dir,
+                symbol=normalized_symbol,
+                timeframe=normalized_timeframe,
+            ),
+            key=lambda entry: entry.path.as_posix(),
+        )
+        if not entries:
             return None
-        # #130: classify the instrument from the OHLCV layout so the
-        # slippage defaults apply per asset class (first match wins, same
-        # convention as the native adapter).
-        self._asset_class_by_symbol[normalized_symbol] = contract.ohlcv_path_metadata(
-            matches[0]
-        )["asset_class"]
+        # #130: classify the instrument from the manifest entry so the
+        # slippage defaults apply per asset class.
+        self._asset_class_by_symbol[normalized_symbol] = entries[0].asset_class or ""
 
-        frames: list[pd.DataFrame] = []
-        for path in matches:
-            try:
-                frame = pd.read_parquet(path)
-            except (ValueError, OSError):
-                continue
-            frame.columns = [str(column).lower() for column in frame.columns]
-            frame = contract.normalize_ohlcv_frame(frame)
-            if "timestamp" not in frame.columns:
-                continue
-            frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
-            frame = frame.dropna(subset=["timestamp"])
-            if not frame.empty:
-                frames.append(frame)
-
+        frames = [
+            frame
+            for entry in entries
+            if not (frame := ohlcv_store.read_frame(entry)).empty
+        ]
         if not frames:
             return None
 
         merged = pd.concat(frames, ignore_index=True, sort=False)
-        merged = merged.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp")
+        merged = merged.drop_duplicates(subset=["timestamp"], keep="last").sort_values(
+            "timestamp"
+        )
         merged = merged.reset_index(drop=True)
         # Conformance (Cleanup 16-A, F9): shared date-filter convention — a
         # date-only end boundary is inclusive of the full day. This must be

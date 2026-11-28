@@ -1,6 +1,6 @@
 """CLI for the Dukascopy dataset pipeline.
 
-    python -m data_tools.dukascopy update --root /path/to/dukascopy [--upload]
+    python -m data_tools.dukascopy update --data-dir /path/to/data [--upload]
     python -m data_tools.dukascopy download --symbols EURUSD --timeframes d1 ...
 
 ``update`` runs the incremental (or ``--full``) pipeline and optionally
@@ -59,7 +59,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     )
     try:
         report = pipeline.update_dataset(
-            args.root,
+            args.data_dir,
             symbols=symbols,
             full=args.full,
             start=args.start,
@@ -67,7 +67,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             raw_dir=args.raw_dir,
             concurrency=args.concurrency,
         )
-        problems = pipeline.verify_manifest(args.root)
+        problems = pipeline.verify_manifest(args.data_dir)
         if problems:
             _emit_alert(
                 "Dukascopy manifest inconsistent after publish",
@@ -76,7 +76,10 @@ def cmd_update(args: argparse.Namespace) -> int:
             print(f"MANIFEST_INCONSISTENT: {problems[:5]}", file=sys.stderr)
             return 1
         if args.upload:
-            uploaded = upload.upload_dataset(args.root)
+            from shared import ohlcv_store
+
+            src_dir = ohlcv_store.source_dir(args.data_dir, pipeline.SOURCE)
+            uploaded = upload.upload_dataset(src_dir)
             print(f"uploaded {len(uploaded)} objects to R2")
         for s in report.symbols:
             print(f"{s.symbol}: {s.status} (+{s.new_m1_rows} M1 rows)")
@@ -98,7 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     up = sub.add_parser("update", help="Incremental dataset update")
-    up.add_argument("--root", required=True, help="Dataset root (contains manifest.json)")
+    up.add_argument(
+        "--data-dir",
+        required=True,
+        help="OHLCV store root (DATA_DIR); dataset lives at <data-dir>/ohlcv/dukascopy",
+    )
     up.add_argument("--symbols", help="Comma-separated canonical names or Dukascopy codes")
     up.add_argument("--full", action="store_true", help="Rebuild all history from 2015-01-01")
     up.add_argument("--start", help="Fetch start date YYYY-MM-DD (default: manifest last)")

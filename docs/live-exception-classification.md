@@ -1,11 +1,15 @@
-# Live broad-exception classification
+# Broad-exception classification
 
-Every `except Exception`, bare `except`, and `except BaseException` in `live_runner/` must carry a trailing `# except-kind:` marker so reviewers can see whether the handler is allowed to keep the process alive or must fail closed around a money decision.
+Every `except Exception`, bare `except`, and `except BaseException` in `live_runner/`, `runner/` (including `runner/engines/`) and `risk/` must carry a trailing `# except-kind:` marker so reviewers can see whether the handler is allowed to keep the process alive or must fail closed around a money decision.
 
-- `loop-survival`: log and continue/retry; used for transport, listener, cleanup, and snapshot paths where the next pass is safe.
+- `loop-survival`: log and continue/retry; used for transport, listener, cleanup, batch fan-out, and snapshot paths where the next pass is safe.
 - `money-decision`: the handler touches order submission, cancellation, flatten/restore, reconciliation, sizing, or fill persistence; unknown state must not produce a success-shaped continuation.
+- `best-effort`: an optional enrichment or persistence whose failure degrades to a documented default (stats fallbacks, SQLite persist, catalog/meta reads).
+- `propagate`: the handler classifies, records or enriches the error and always re-raises; nothing is swallowed.
 
-`tests/live_runner/test_except_classification.py` fails when a broad handler in `live_runner/` lacks a valid marker.
+`live_runner/` accepts only `loop-survival`, `money-decision`, and `propagate`; `runner/` and `risk/` additionally accept `best-effort`.
+
+`tests/test_except_kind_gate.py` fails when a broad handler in a gated package lacks a valid marker, and a `propagate` marker whose handler never raises or hands the exception to the caller also fails.
 
 Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, and #323 are classified here but intentionally left unchanged; the `Current behavior` column marks them `no — after PR #N` (#274, #277).
 
@@ -64,7 +68,6 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/ctrader_adapter.py` | 3878 | `listen_executions` | money decision (must fail closed) | yes — requeue or raise |
 | `live_runner/ctrader_adapter.py` | 3908 | `_run_pending_reconciliation` | money decision (must fail closed) | yes — retry scheduled, flag kept |
 | `live_runner/daemon.py` | 615 | `_live_account_broker_login` | money decision (must fail closed) | yes — returns empty broker login |
-| `live_runner/daemon.py` | 708 | `_mark_discord_deployment_service_unhealthy` | loop survival (log and continue) | yes — refusal already happened |
 | `live_runner/daemon.py` | 1145 | `_check_entry_deviation` | money decision (must fail closed) | yes — raises, entry refused |
 | `live_runner/daemon.py` | 1291 | `_resolve_live_pip_value` | money decision (must fail closed) | yes — raises, entry refused |
 | `live_runner/daemon.py` | 1364 | `_position_qty_tolerance` | money decision (must fail closed) | yes — strict default |
@@ -78,10 +81,6 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/daemon.py` | 3297 | `_create_adapter_for_account` | money decision (must fail closed) | yes — no adapter |
 | `live_runner/daemon.py` | 3325 | `_create_adapter_for_account` | money decision (must fail closed) | yes — no adapter |
 | `live_runner/daemon.py` | 3365 | `_disconnect_adapter` | loop survival (log and continue) | yes — disconnect cleanup |
-| `live_runner/daemon.py` | 3425 | `_run_discord_listener_with_retries` | loop survival (log and continue) | yes — listener retry/terminal block |
-| `live_runner/daemon.py` | 3481 | `_run_discord_bot_service_listener` | loop survival (log and continue) | yes — listener retry/terminal block |
-| `live_runner/daemon.py` | 3638 | `_reconnect_discord_bot_source` | loop survival (log and continue) | yes — reconnect backoff/terminal block |
-| `live_runner/daemon.py` | 3881 | `_sync_discord_bot_services` | loop survival (log and continue) | yes — sibling services continue |
 | `live_runner/daemon.py` | 3936 | `sync_services_loop` | loop survival (log and continue) | yes — next tick retries |
 | `live_runner/daemon.py` | 4008 | `_poll_adapter_balance` | loop survival (log and continue) | yes — snapshot only, terminal auth handled |
 | `live_runner/daemon.py` | 4105 | `_backfill_one` | money decision (must fail closed) | yes — stays unknown, next pass retries |
@@ -103,10 +102,6 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/preflight.py` | 737 | `_crash_redaction` | money decision (must fail closed) | yes — type-only crash message |
 | `live_runner/preflight.py` | 813 | `main` | money decision (must fail closed) | yes — failed result, exit 1 |
 | `live_runner/promotion.py` | 291 | `strategy_target` | money decision (must fail closed) | yes — PromotionTargetError |
-| `live_runner/signal_sources/discord_source.py` | 1606 | `_set_service_status` | loop survival (log and continue) | yes — status write best-effort |
-| `live_runner/signal_sources/discord_source.py` | 2053 | `_prime_cursors` | loop survival (log and continue) | yes — per-channel continue |
-| `live_runner/signal_sources/discord_source.py` | 2112 | `_poll_loop` | loop survival (log and continue) | yes — per-channel continue |
-| `live_runner/signal_sources/discord_source.py` | 2166 | `connect` | loop survival (log and continue) | yes — background loop + FAILED status |
 | `live_runner/trailing_stops.py` | 111 | `adapter_live_trailing_modes` | money decision (must fail closed) | yes — none only |
 | `live_runner/trailing_stops.py` | 129 | `adapter_live_trailing_timeframes` | money decision (must fail closed) | yes — empty set |
 | `live_runner/trailing_stops.py` | 296 | `run_once` | money decision (must fail closed) | yes — outage recorded, stops unchanged |
@@ -118,7 +113,7 @@ Total: 88 broad handlers.
 
 ## Handlers added after this table was generated
 
-These broad handlers landed on main while this classification was in review, and are classified by the same rule (a handler that only keeps the loop alive and logs is `loop-survival`; one whose failure changes whether an order/stop/position action happens is `money-decision` and fails closed). Their line numbers move; the marker in the source and `tests/live_runner/test_except_classification.py` are authoritative.
+These broad handlers landed on main while this classification was in review, and are classified by the same rule (a handler that only keeps the loop alive and logs is `loop-survival`; one whose failure changes whether an order/stop/position action happens is `money-decision` and fails closed). Their line numbers move; the marker in the source and `tests/test_except_kind_gate.py` are authoritative.
 
 | File | Handler | Kind | Why |
 |---|---|---|---|
@@ -134,7 +129,6 @@ These broad handlers landed on main while this classification was in review, and
 | `daemon.py` | trailing-mode check at deployment load | loop-survival | signal-time gates still refuse |
 | `daemon.py` | submission-lease release in a refusal path | loop-survival | the lease expires on its own |
 | `kill_switch.py` | halt-state read; order-cancel, flatten and protection sweeps | money-decision | entries refused / sweep retried next tick, nothing liquidated on an error |
-| `signal_archive.py`, `signal_sources/discord_source.py` | archive enqueue/serialize/write/record, outcome sink, per-message emission failure | loop-survival | archive is observational; a dropped message trades nothing |
 | `daemon.py` | loss-breaker equity read in the balance poll | loop-survival | observation skipped, the entry gate still fails closed |
 | `daemon.py` | account equity read in the loss-breaker entry gate | money-decision | raises `LossBreakerBreachError`, entry refused |
 | `loss_breaker.py` | breach-latch write, state read, deployment pip-value/quote/flows reads | money-decision | unmeasurable loss = entries refused |
@@ -151,3 +145,24 @@ These broad handlers landed on main while this classification was in review, and
 | `daemon.py` | startup failure in `_run_daemon_locked` (logs and re-raises) | money-decision | ERROR record for the alert sink, exception propagates |
 | `daemon.py` | crash handler in `_run_daemon_locked` (logs, captures, re-raises) | money-decision | ERROR record + Sentry capture, exception propagates |
 | `daemon.py` | signal-archive close in the `_run_daemon_locked` shutdown `finally` | loop-survival | WARNING logged during shutdown, nothing trades after |
+| `signal_archive.py` | archive enqueue/serialize/write/record, outcome sink | loop-survival | archive is observational; a dropped record trades nothing |
+
+## `runner/` and `risk/` handlers
+
+`risk/` currently has no broad handlers; it is gated so future ones must be classified. The `runner/` handlers (batch backtests, stats, engines, CLI, LLM providers) are classified as `loop-survival` (one cell/strategy/symbol failure is recorded and the batch continues), `best-effort` (optional enrichment or persistence degrades to a documented default) or `propagate` (the handler enriches and always re-raises). Line numbers move; the marker in the source is authoritative.
+
+| File | Kind | Why |
+|---|---|---|
+| `runner/agent_backtest_target.py` | best-effort | corrupt `catalog.json` falls back to the OHLCV directory scan (debug-logged) |
+| `runner/backtest_grid.py` | loop-survival / best-effort | cell failures become `failed` rows with traceback; SQLite persist is secondary to the saved JSON (warning + traceback) |
+| `runner/backtest_matrix.py` | loop-survival | per-cell and per-strategy failures are logged and recorded as error/failed rows; unloadable strategy meta becomes `skipped_unavailable` |
+| `runner/cli.py` | loop-survival / best-effort | an unreadable OHLCV file is logged with traceback and the all-symbols check refuses to fabricate a date range; SQLite persist is secondary to the saved JSON |
+| `runner/engines/base.py` | best-effort | strategy-meta read failure falls back to overrides only (warning + traceback; flagged for maintainer review — failing closed would change runs) |
+| `runner/engines/native_adapter.py` | best-effort | unparseable config dates degrade to `duration_days=0` in run meta |
+| `runner/engines/vectorbt_adapter.py` | propagate | per-symbol failures are collected and re-raised as one aggregate `RuntimeError` with per-symbol tracebacks |
+| `runner/grid_tester.py` | loop-survival | a failing grid cell returns an `error` row; the grid continues |
+| `runner/llm_providers/copilot_sdk_provider.py` | propagate | auth/model errors are classified and re-raised wrapped; the thread bridge stores the error for the caller to re-raise |
+| `runner/llm_providers/nim_provider.py` | propagate | error metadata is recorded, then the exception re-raises |
+| `runner/portfolio_optimizer.py` | propagate | equity-curve load failure is wrapped in `ValueError` naming the backtest id |
+| `runner/slippage.py` | best-effort | an undescribable slippage model is treated as cost-declaring (conservative) |
+| `runner/stats.py` | best-effort | metric fallbacks degrade to documented sentinels (`None`, `0.0`, `1.0`) with debug-level tracebacks; the plausible-number defaults (`_safe_qs` → `0.0`, `_one_sided_p_value` → `1.0`) are flagged for maintainer review |

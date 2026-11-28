@@ -1,9 +1,16 @@
 """Incremental update of the canonical Dukascopy dataset.
 
-Layout (mirrored to the ``tp-ohlcv`` R2 bucket)::
+The dataset is the ``dukascopy`` source of the shared OHLCV store
+(:mod:`shared.ohlcv_store`): ``update_dataset`` takes the store's
+``data_root`` and reads/writes ``<data_root>/ohlcv/dukascopy/`` — the same
+tree mirrored to the ``tp-ohlcv`` R2 bucket::
 
-    <root>/manifest.json
-    <root>/<SYM>/<SYM>_<TF>.parquet     TF in M1 M5 M15 H1 H4 D1 W1
+    <data_root>/ohlcv/dukascopy/manifest.json
+    <data_root>/ohlcv/dukascopy/<SYM>/<SYM>_<TF>.parquet   TF in M1 M5 M15 H1 H4 D1 W1
+
+All path and manifest access goes through ``shared.ohlcv_store``; the only
+manifest write is the final atomic publish under the per-source manifest
+lock.
 
 Each run reads ``manifest.json``, verifies every published file still matches
 its manifest entry (a crash between renames and the manifest write is
@@ -22,7 +29,6 @@ fails validation, fetch or gap check.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import stat as stat_mod
@@ -41,8 +47,12 @@ if TYPE_CHECKING:
 from data_tools.dukascopy import calendar as duk_calendar
 from data_tools.dukascopy import convert, fetch, validate
 from data_tools.dukascopy.convert import CANONICAL_SYMBOLS, INSTRUMENTS, TIMEFRAMES
+from shared import ohlcv_store
 
 logger = logging.getLogger(__name__)
+
+#: The OHLCV store source this pipeline owns.
+SOURCE = "dukascopy"
 
 #: First day of the published dataset (matches the R2 mirror).
 DATASET_START = date(2015, 1, 1)
@@ -52,19 +62,6 @@ MANIFEST_NAME = "manifest.json"
 #: fraction of the rows the manifest claimed — a guard against a truncated
 #: fetch silently shrinking the dataset.
 FULL_MIN_ROW_RATIO = 0.9
-
-ASSET_CLASSES: dict[str, frozenset[str]] = {
-    "forex": frozenset({"EURUSD", "GBPUSD", "USDJPY", "USDCHF", "USDCAD", "AUDUSD"}),
-    "metals": frozenset({"XAUUSD", "XAGUSD"}),
-    "indices": frozenset({"NAS100", "SP500", "US30", "DAX", "EURO50", "FTSE100"}),
-    "energy": frozenset({"BRENT", "CRUDE"}),
-}
-
-_ASSET_CLASS_BY_SYMBOL = {
-    symbol: asset_class
-    for asset_class, symbols in ASSET_CLASSES.items()
-    for symbol in symbols
-}
 
 FetchFn = Callable[[Path, str, date, date], "fetch.FetchStats"]
 
@@ -99,20 +96,27 @@ class UpdateReport:
 
 
 def asset_class_for(symbol: str) -> str:
-    return _ASSET_CLASS_BY_SYMBOL.get(symbol, "")
+    """Canonical asset class for ``symbol`` (the store's dukascopy table)."""
+    return ohlcv_store.default_asset_class(SOURCE, symbol)
 
 
-def _read_manifest(root: Path) -> dict:
-    path = root / MANIFEST_NAME
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError) as exc:
-        raise RuntimeError(f"Could not read {path}: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise RuntimeError(f"{path}: manifest is not a JSON object")
-    return payload
+def _source_dir(data_root: Path) -> Path:
+    return ohlcv_store.source_dir(data_root, SOURCE)
+
+
+def _file_path(data_root: Path, symbol: str, tf: str) -> Path:
+    """Store path for ``{symbol}_{tf}.parquet`` (``tf`` is a file token)."""
+    return ohlcv_store.data_path(
+        data_root, SOURCE, symbol, ohlcv_store.platform_timeframe(tf)
+    )
+
+
+def _manifest_file_path(data_root: Path, symbol: str, fname: str) -> Path | None:
+    """Store path for a manifest ``files`` key, or None for foreign names."""
+    for tf in TIMEFRAMES:
+        if fname == f"{symbol}_{tf}.parquet":
+            return _file_path(data_root, symbol, tf)
+    return None
 
 
 def _m1_last_ts(entry: dict, symbol: str) -> pd.Timestamp | None:
@@ -201,11 +205,16 @@ def _edge_timestamps(pf: pq.ParquetFile) -> dict[str, str]:
     }
 
 
-def _entry_file_problems(root: Path, symbol: str, entry: dict) -> list[tuple[str, str]]:
+def _entry_file_problems(
+    data_root: Path, symbol: str, entry: dict
+) -> list[tuple[str, str]]:
     """``(filename, problem)`` for every manifest file that is missing or drifted."""
     problems: list[tuple[str, str]] = []
     for fname, info in (entry.get("files") or {}).items():
-        path = root / symbol / fname
+        path = _manifest_file_path(data_root, symbol, str(fname))
+        if path is None:
+            problems.append((str(fname), "unrecognized file name"))
+            continue
         if not path.exists():
             problems.append((fname, "missing file"))
             continue
@@ -456,7 +465,7 @@ def _normalize_entry(
 
 def _stage_changed(
     frames: dict[str, pd.DataFrame],
-    sym_dir: Path,
+    data_root: Path,
     symbol: str,
     existing_frames: dict[str, pd.DataFrame | None],
     existing_fps: dict[str, int | None],
@@ -464,7 +473,7 @@ def _stage_changed(
 ) -> None:
     """Stage every frame whose content differs from what is on disk."""
     for tf, df in frames.items():
-        final = sym_dir / f"{symbol}_{tf}.parquet"
+        final = _file_path(data_root, symbol, tf)
         fp = _fingerprint(df)
         existing_fp = existing_fps.get(tf)
         if existing_fp is None:
@@ -481,10 +490,10 @@ def _stage_changed(
 
 
 def _existing_m1_state(
-    sym_dir: Path, symbol: str, full: bool
+    data_root: Path, symbol: str, full: bool
 ) -> tuple[pd.DataFrame | None, int | None, pd.Timestamp | None, set[date], set[date]]:
     """Stored M1 frame plus fingerprint, last timestamp and per-side bar days."""
-    existing = None if full else _read_parquet(sym_dir / f"{symbol}_M1.parquet")
+    existing = None if full else _read_parquet(_file_path(data_root, symbol, "M1"))
     if existing is None or existing.empty:
         return None, None, None, set(), set()
     return (
@@ -512,7 +521,7 @@ def _merged_m1_sides(
 
 def _all_frames(
     symbol: str,
-    sym_dir: Path,
+    data_root: Path,
     bid_m1: pd.DataFrame,
     ask_m1: pd.DataFrame,
     *,
@@ -575,7 +584,7 @@ def _all_frames(
     existing_fps: dict[str, int | None] = {"M1": existing_m1_fp}
 
     def read_existing(tf: str) -> pd.DataFrame | None:
-        existing = _read_parquet(sym_dir / f"{symbol}_{tf}.parquet")
+        existing = _read_parquet(_file_path(data_root, symbol, tf))
         existing_frames[tf] = existing
         existing_fps[tf] = (
             _fingerprint(existing)
@@ -621,7 +630,7 @@ def _all_frames(
 
 
 def _process_symbol(
-    root: Path,
+    data_root: Path,
     raw_dir: Path,
     symbol: str,
     dukascopy_symbol: str,
@@ -637,7 +646,7 @@ def _process_symbol(
     staged: list[tuple[Path, Path]],
 ) -> SymbolReport:
     report = SymbolReport(symbol=symbol, dukascopy_symbol=dukascopy_symbol)
-    sym_dir = root / symbol
+    sym_dir = _file_path(data_root, symbol, "M1").parent
     sym_dir.mkdir(parents=True, exist_ok=True)
 
     stats = fetcher(raw_dir, dukascopy_symbol, fetch_start, fetch_end)
@@ -661,7 +670,7 @@ def _process_symbol(
         existing_m1_last,
         stored_bid_days,
         stored_ask_days,
-    ) = _existing_m1_state(sym_dir, symbol, full)
+    ) = _existing_m1_state(data_root, symbol, full)
     bid_days = stored_bid_days | _frame_days(bid_new)
     ask_days = stored_ask_days | _frame_days(ask_new)
     violations = _gap_violations(symbol, bid_days, ask_days, fetch_start, fetch_end)
@@ -676,7 +685,7 @@ def _process_symbol(
     del existing_m1, bid_new, ask_new
     built = _all_frames(
         symbol,
-        sym_dir,
+        data_root,
         bid_m1,
         ask_m1,
         fetch_start=fetch_start,
@@ -693,7 +702,7 @@ def _process_symbol(
     frames, existing_frames, existing_fps = built
 
     # Stage every changed file; nothing is published until all symbols pass.
-    _stage_changed(frames, sym_dir, symbol, existing_frames, existing_fps, staged)
+    _stage_changed(frames, data_root, symbol, existing_frames, existing_fps, staged)
 
     report.status = "updated"
     report.file_entries = {
@@ -703,15 +712,14 @@ def _process_symbol(
 
 
 def _repair_symbol(
-    root: Path,
+    data_root: Path,
     symbol: str,
     dukascopy_symbol: str,
     staged: list[tuple[Path, Path]],
 ) -> SymbolReport:
     """Rebuild higher TFs from the stored M1 after a crashed/inconsistent publish."""
     report = SymbolReport(symbol=symbol, dukascopy_symbol=dukascopy_symbol)
-    sym_dir = root / symbol
-    m1_path = sym_dir / f"{symbol}_M1.parquet"
+    m1_path = _file_path(data_root, symbol, "M1")
     m1 = _read_parquet(m1_path)
     if m1 is None or m1.empty:
         report.status = "failed"
@@ -727,7 +735,7 @@ def _repair_symbol(
         report.one_sided_rows[tf] = validate.validate_frame(
             frames[tf], context=f"{symbol} {tf}"
         )
-        existing = _read_parquet(sym_dir / f"{symbol}_{tf}.parquet")
+        existing = _read_parquet(_file_path(data_root, symbol, tf))
         existing_frames[tf] = existing
         existing_fps[tf] = (
             _fingerprint(existing)
@@ -735,7 +743,7 @@ def _repair_symbol(
             else None
         )
     del bid_m1, ask_m1
-    _stage_changed(frames, sym_dir, symbol, existing_frames, existing_fps, staged)
+    _stage_changed(frames, data_root, symbol, existing_frames, existing_fps, staged)
     report.status = "updated"
     report.file_entries = {
         f"{symbol}_{tf}.parquet": convert.file_entry(df) for tf, df in frames.items()
@@ -743,15 +751,15 @@ def _repair_symbol(
     return report
 
 
-def _clean_stale_tmps(root: Path) -> int:
+def _clean_stale_tmps(src_dir: Path) -> int:
     """Remove leftover publish temps from an interrupted run.
 
     Only files matching the pipeline's own temp naming are touched, so a
     foreign ``*.tmp`` scratch file in the dataset tree is left alone.
     """
     removed = 0
-    candidates = list(root.glob(f".{MANIFEST_NAME}.*.tmp"))
-    for sym_dir in root.iterdir():
+    candidates = list(src_dir.glob(f".{MANIFEST_NAME}.*.tmp"))
+    for sym_dir in src_dir.iterdir():
         if sym_dir.is_dir():
             candidates.extend(sym_dir.glob("*.parquet.*.tmp"))
     for tmp in candidates:
@@ -761,7 +769,9 @@ def _clean_stale_tmps(root: Path) -> int:
     return removed
 
 
-def _stored_m1_extends_manifest(root: Path, symbol: str, entry: dict) -> bool:
+def _stored_m1_extends_manifest(
+    data_root: Path, symbol: str, entry: dict
+) -> bool:
     """True when the on-disk M1 validates and strictly extends the manifest.
 
     This is the shape an interrupted publish leaves behind: staged files are
@@ -778,7 +788,7 @@ def _stored_m1_extends_manifest(root: Path, symbol: str, entry: dict) -> bool:
     if exp_rows is None or exp_first is None or exp_last is None:
         return False
     try:
-        m1 = _read_parquet(root / symbol / f"{symbol}_M1.parquet")
+        m1 = _read_parquet(_file_path(data_root, symbol, "M1"))
         if m1 is None or m1.empty:
             return False
         validate.validate_frame(m1, context=f"{symbol} stored M1")
@@ -796,7 +806,7 @@ def _stored_m1_extends_manifest(root: Path, symbol: str, entry: dict) -> bool:
 
 
 def _consistency_check(
-    root: Path,
+    data_root: Path,
     symbol: str,
     code: str,
     old_entry: dict,
@@ -814,11 +824,11 @@ def _consistency_check(
     """
     if full or not old_entry:
         return None, False
-    problems = _entry_file_problems(root, symbol, old_entry)
+    problems = _entry_file_problems(data_root, symbol, old_entry)
     if not problems:
         return None, False
     m1_bad = any(fname.endswith("_M1.parquet") for fname, _ in problems)
-    if m1_bad and not _stored_m1_extends_manifest(root, symbol, old_entry):
+    if m1_bad and not _stored_m1_extends_manifest(data_root, symbol, old_entry):
         return (
             SymbolReport(
                 symbol=symbol,
@@ -930,21 +940,8 @@ def _rebuild_manifest(
     return new_manifest
 
 
-def _write_manifest(root: Path, new_manifest: dict) -> None:
-    """Atomically replace ``manifest.json`` (temp file + fsync + rename)."""
-    manifest_tmp = _tmp_sibling(root / MANIFEST_NAME, f".{MANIFEST_NAME}.")
-    try:
-        manifest_tmp.write_text(json.dumps(new_manifest, indent=1))
-        _fsync_file(manifest_tmp)
-        os.chmod(manifest_tmp, _publish_mode(root / MANIFEST_NAME, manifest_tmp))
-        os.replace(manifest_tmp, root / MANIFEST_NAME)
-    except Exception:
-        manifest_tmp.unlink(missing_ok=True)
-        raise
-
-
 def update_dataset(
-    root: str | Path,
+    data_root: str | Path,
     *,
     symbols: list[str] | str | None = None,
     full: bool = False,
@@ -957,21 +954,24 @@ def update_dataset(
 ) -> UpdateReport:
     """Run one incremental (or ``full``) dataset update.
 
-    ``end`` is exclusive: the default is today's UTC date, so the fetch covers
-    through the last complete UTC day. Returns an :class:`UpdateReport`;
-    raises :class:`IncompleteFetchError` when any symbol failed, in which case
-    nothing was published (staged temps removed, manifest untouched).
+    ``data_root`` is the OHLCV store root (``DATA_DIR``); the dataset lives at
+    ``<data_root>/ohlcv/dukascopy``. ``end`` is exclusive: the default is
+    today's UTC date, so the fetch covers through the last complete UTC day.
+    Returns an :class:`UpdateReport`; raises :class:`IncompleteFetchError`
+    when any symbol failed, in which case nothing was published (staged temps
+    removed, manifest untouched).
     """
-    root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    raw_dir = Path(raw_dir) if raw_dir else root / "_raw"
+    data_root = Path(data_root)
+    src_dir = _source_dir(data_root)
+    src_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir = Path(raw_dir) if raw_dir else src_dir / "_raw"
     fetch_fn: FetchFn = fetcher or (
         lambda rd, sym, s, e: fetch.fetch_bi5_range(
             rd, [sym], s, e, concurrency=concurrency
         )
     )
 
-    manifest = _read_manifest(root)
+    manifest = ohlcv_store.read_manifest(data_root, SOURCE)
     fetch_end = _parse_date(end) or datetime.now(timezone.utc).date()
     fetch_start_req = _parse_date(start)
 
@@ -979,11 +979,11 @@ def update_dataset(
         symbols = [symbols]
     wanted = list(symbols) if symbols is not None else list(CANONICAL_SYMBOLS)
 
-    cleaned = _clean_stale_tmps(root)
+    cleaned = _clean_stale_tmps(src_dir)
     if cleaned:
         log(f"removed {cleaned} leftover temp file(s) from an interrupted run")
 
-    report = UpdateReport(root=root)
+    report = UpdateReport(root=data_root)
     staged: list[tuple[Path, Path]] = []
     failures: list[str] = []
     updated_entries: dict[str, tuple[dict, dict]] = {}
@@ -1000,7 +1000,7 @@ def update_dataset(
 
         old_entry = manifest.get(symbol) or {}
         failed_check, tf_rebuild = _consistency_check(
-            root, symbol, code, old_entry, full=full, log=log
+            data_root, symbol, code, old_entry, full=full, log=log
         )
         if failed_check is not None:
             report.symbols.append(failed_check)
@@ -1019,14 +1019,14 @@ def update_dataset(
 
         if window is None:
             # Data is current but published TFs drifted: repair from M1.
-            sym_report = _repair_symbol(root, symbol, code, staged)
+            sym_report = _repair_symbol(data_root, symbol, code, staged)
         else:
             fetch_start, _ = window
             coverage_floor = _coverage_floor(old_entry, symbol, full=full)
             log(f"{symbol}: fetching {code} {fetch_start} -> {fetch_end}")
             try:
                 sym_report = _process_symbol(
-                    root,
+                    data_root,
                     raw_dir,
                     symbol,
                     code,
@@ -1060,32 +1060,38 @@ def update_dataset(
             tmp.unlink(missing_ok=True)
         raise IncompleteFetchError("; ".join(failures))
 
-    new_manifest = _rebuild_manifest(manifest, updated_entries)
-
-    # Atomic publish: rename every staged temp into place, manifest last.
-    for tmp, final in staged:
-        os.replace(tmp, final)
-        report.published.append(str(final.relative_to(root)))
-    _write_manifest(root, new_manifest)
+    # Atomic publish under the per-source manifest lock: rename every staged
+    # temp into place, then write the manifest last. The manifest is re-read
+    # inside the lock so a concurrent writer's entries are not clobbered.
+    with ohlcv_store.manifest_update_lock(data_root, SOURCE):
+        current = ohlcv_store.read_manifest(data_root, SOURCE)
+        new_manifest = _rebuild_manifest(current, updated_entries)
+        for tmp, final in staged:
+            os.replace(tmp, final)
+            report.published.append(str(final.relative_to(src_dir)))
+        ohlcv_store.write_manifest(data_root, SOURCE, new_manifest)
     report.manifest_written = True
     report.published.append(MANIFEST_NAME)
     return report
 
 
-def verify_manifest(root: str | Path) -> list[str]:
+def verify_manifest(data_root: str | Path) -> list[str]:
     """Check manifest ``rows``/``first``/``last`` against parquet metadata.
 
     Returns a list of human-readable mismatches (empty when consistent).
     Reads only parquet footers — cheap enough to run after every publish.
     """
-    root = Path(root)
-    manifest = _read_manifest(root)
+    data_root = Path(data_root)
+    manifest = ohlcv_store.read_manifest(data_root, SOURCE)
     problems: list[str] = []
     for symbol, entry in manifest.items():
         if not isinstance(entry, dict):
             continue
         for fname, info in (entry.get("files") or {}).items():
-            path = root / symbol / fname
+            path = _manifest_file_path(data_root, str(symbol), str(fname))
+            if path is None:
+                problems.append(f"{symbol}/{fname}: unrecognized file name")
+                continue
             if not path.exists():
                 problems.append(f"{symbol}/{fname}: missing file")
                 continue

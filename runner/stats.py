@@ -409,7 +409,7 @@ def book_asset_class(
     """Best-effort book-level asset class for the Sharpe convention (#229).
 
     Explicit ``asset_class`` metadata wins. Otherwise the class is recovered
-    from the documented ``ohlcv/{source}/{asset_class}/...`` layout via
+    from the manifest OHLCV store's dataset entry via
     ``runner.engines.contract`` — the same classification the data path
     itself carries. A book only gets a class when EVERY symbol resolves to
     the same one; a mixed or partially unresolvable book returns ``None``
@@ -444,26 +444,27 @@ def book_asset_class(
 def _ohlcv_asset_class_for(
     data_dir: str, symbol: str, timeframe: str, data_source: str
 ) -> str | None:
-    """Asset class carried by the selected OHLCV parquet path.
+    """Asset class carried by the selected OHLCV dataset's manifest entry.
 
-    ``None`` means no candidate path resolved (try the next timeframe);
-    ``""`` means a path resolved but carries no class; any other value is
-    the ``ohlcv/{source}/{asset_class}/...`` layout's class segment. The
-    lookup walks the data tree, so it is cached — optimizer loops call this
-    once per trial per symbol. The cache is process-local: OHLCV downloaded
-    while a long-lived viewer/daemon process runs is not seen until restart.
+    ``None`` means no dataset resolved (try the next timeframe); ``""``
+    means a dataset resolved but carries no class; any other value is the
+    manifest's ``asset_class``. The lookup reads the source manifests, so
+    it is cached — optimizer loops call this once per trial per symbol.
+    The cache is process-local: OHLCV downloaded while a long-lived
+    viewer/daemon process runs is not seen until restart.
     """
-    from runner.engines.contract import ohlcv_path_metadata, select_ohlcv_path
+    from shared import ohlcv_store
 
     try:
-        path, _candidates = select_ohlcv_path(
+        entry = ohlcv_store.find_dataset(
             data_dir, symbol, timeframe, data_source=data_source
         )
-    except Exception:
+    except Exception:  # except-kind: best-effort - failure degrades to None ("try next timeframe")
+        logger.debug("OHLCV asset-class lookup failed for %s", symbol, exc_info=True)
         return None
-    if path is None:
+    if entry is None:
         return None
-    return ohlcv_path_metadata(path).get("asset_class", "")
+    return entry.asset_class
 
 
 def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
@@ -652,7 +653,7 @@ def _equity_to_returns_series(equity_curve: list[EquityPoint]) -> pd.Series | No
             returns = eq_series.pct_change(fill_method=None)
             returns.loc[previous <= 0] = pd.NA
             return returns.replace([math.inf, -math.inf], pd.NA).dropna()
-        except Exception:
+        except Exception:  # except-kind: best-effort - falls back to the plain returns series below
             logger.debug("Could not build datetime-indexed returns series", exc_info=True)
 
     eq_series = pd.Series(equities, dtype=float)
@@ -729,7 +730,7 @@ def _daily_returns_series_from_equity_curve(
         returns.loc[previous <= 0] = pd.NA
         returns = returns.replace([math.inf, -math.inf], pd.NA).dropna()
         return returns if not returns.empty else None
-    except Exception:
+    except Exception:  # except-kind: best-effort - falls back to the raw equity returns below
         logger.debug("Could not build daily returns series from equity curve", exc_info=True)
 
     raw_returns = _equity_to_returns_series(equity_curve)
@@ -836,7 +837,7 @@ def _resolve_return_convention(
                     data_dir=str(data_dir) if data_dir else "",
                 )
             )
-        except Exception:
+        except Exception:  # except-kind: best-effort - counts as non-crypto daily
             logger.debug(
                 "Venue calendar resolution failed for %s", symbol, exc_info=True
             )
@@ -861,7 +862,8 @@ def _resolve_return_convention(
         last_ts = pd.Timestamp(stamps.max())
         start = first_ts.normalize()
         end = last_ts.normalize()
-    except Exception:
+    except Exception:  # except-kind: best-effort - unparseable stamps yield no annualisation window
+        logger.debug("Equity-curve timestamp parse failed", exc_info=True)
         return periods, None
     if pd.isna(first_ts) or pd.isna(last_ts):
         return periods, None
@@ -981,7 +983,8 @@ def _resolve_backtest_period_bounds(
             )
             if not pd.isna(ts)
         ]
-    except Exception:
+    except Exception:  # except-kind: best-effort - falls back to the configured dates below
+        logger.debug("Equity-curve timestamp parse failed", exc_info=True)
         equity_times = []
 
     if not pd.isna(configured_start) and pd.isna(configured_end):
@@ -1037,8 +1040,8 @@ def _safe_qs(func, returns: pd.Series, **kwargs) -> float:
         ):
             return 0.0
         return float(result)
-    except Exception as e:
-        logger.debug("QuantStats %s failed: %s", func.__name__, e)
+    except Exception as e:  # except-kind: best-effort - QuantStats failure degrades to 0.0
+        logger.debug("QuantStats %s failed: %s", func.__name__, e, exc_info=True)
         return 0.0
 
 
@@ -1217,7 +1220,8 @@ def _one_sided_p_value(returns: list[float]) -> float:
         if math.isnan(p_value_float) or math.isinf(p_value_float):
             return 1.0
         return max(0.0, min(1.0, p_value_float))
-    except Exception:
+    except Exception:  # except-kind: best-effort - failure degrades to the conservative p=1.0
+        logger.debug("One-sided p-value computation failed", exc_info=True)
         return 1.0
 
 
@@ -1319,7 +1323,8 @@ def _probabilistic_sharpe(
         skew = float(returns_series.skew())
         kurt = float(returns_series.kurtosis()) + 3  # pandas excess → raw kurtosis
         return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
-    except Exception:
+    except Exception:  # except-kind: best-effort - PSR failure degrades to undefined (None)
+        logger.debug("Probabilistic Sharpe computation failed", exc_info=True)
         return None
 
 
