@@ -464,9 +464,10 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     # leaf fallback too — the money-path gate would never see it. Any
     # import spelling that reaches the fakes package counts.
     _FAKE_IMPORT = re.compile(
-        r"\bfrom\s+\.*(?:tests\.)?fakes[.\s]"
-        r"|\bimport\s+\.*(?:tests\.)?fakes[.\s]"
-        r"|\bfrom\s+tests\s+import\s+[^\n]*\bfakes\b"
+        r"\bfrom\s+\.*(?:tests\.)?fakes(?=[.\s#]|$)"
+        r"|\bimport\s+\.*(?:tests\.)?fakes(?=[.\s#]|$)"
+        r"|\bfrom\s+tests\s+import\s+[^\n]*\bfakes\b",
+        re.MULTILINE,
     )
 
     def _markexpr_hit(text: str) -> bool:

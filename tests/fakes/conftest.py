@@ -16,11 +16,13 @@ import pytest
 # Any registered option whose name suggests parallelism counts, whatever
 # plugin contributed it — enumerating spellings cannot keep up with new
 # runners, but "worker"/"process"/"parallel"/"concurrency" in the name can.
-_SUSPECT_OPTION = re.compile(r"worker|process|parallel|concurren", re.IGNORECASE)
+_SUSPECT_OPTION = re.compile(
+    r"worker|process|parallel|concurren|jobs?", re.IGNORECASE
+)
 # Same idea for environment: a runner configured purely through env vars
 # (or an xdist worker already spawned) still trips the guard.
 _SUSPECT_ENV = re.compile(
-    r"PYTEST.*(?:XDIST|WORKER|PARALLEL|CONCURREN)", re.IGNORECASE
+    r"PYTEST.*(?:XDIST|WORKER|PARALLEL|CONCURREN|JOB)", re.IGNORECASE
 )
 
 
@@ -40,9 +42,15 @@ def _asks_for_workers(config: pytest.Config) -> bool:
         if text == keyword:
             continue
         if (
-            (text.startswith("-n") and not text.startswith("--"))
+            (
+                (text.startswith("-n") or text.startswith("-j"))
+                and not text.startswith("--")
+            )
             or text.startswith("--numprocesses")
             or text.startswith("--workers")
+            or text.startswith("--jobs")
+            or text.startswith("--forks")
+            or text.startswith("--processes")
         ):
             return True
     return False
