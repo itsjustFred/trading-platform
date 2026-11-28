@@ -506,7 +506,7 @@ def migrate(
                     region=str(target["region"]),
                     segment=segment,
                 )
-            except (ValueError, OSError) as exc:
+            except Exception as exc:
                 report.failures.append(f"{source}: {symbol}/{timeframe}: {exc}")
                 report.per_source[source]["failed"] += 1
                 continue
