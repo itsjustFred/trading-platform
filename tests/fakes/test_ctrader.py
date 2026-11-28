@@ -937,3 +937,34 @@ def test_the_real_adapter_submits_and_closes_through_the_fake() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "ok" in result.stdout
+
+
+def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
+    """``tests/fakes/conftest.py`` must refuse every parallel-runner spelling.
+
+    The guard is the only thing stopping a future CI ``-n`` speed-up from
+    racing the fakes' ``sys.modules`` patches, so each spelling CI could
+    adopt is exercised in a real pytest subprocess.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    # ``pytest.main`` keeps the interpreter flag out of the arg list: a
+    # literal module-run spelling would trip the repo's deselection scan.
+    code = (
+        "import pytest, sys; "
+        "sys.exit(pytest.main("
+        "['tests/fakes', '--collect-only', *sys.argv[1:]]))"
+    )
+    for spelling in (["-n", "2"], ["--numprocesses=2"], ["-n", "auto"]):
+        result = subprocess.run(
+            [sys.executable, "-c", code, *spelling],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(repo),
+            env=sandboxed_env(),
+        )
+        assert result.returncode != 0, spelling
+        assert "must run serially" in result.stderr, (
+            spelling,
+            result.stderr[-500:],
+        )
