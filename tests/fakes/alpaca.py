@@ -748,6 +748,11 @@ class FakeAlpacaTradingClient:
             # NaN fails every comparison below; refuse it like the exchange.
             return f"invalid qty for order ({order.qty!r})"
         if order.notional is not None:
+            # ``_float`` keeps a non-finite notional (NaN is truthy, so
+            # ``or None`` keeps it): a poison notional must be refused like
+            # the real API, not skip every check as "a notional order".
+            if not math.isfinite(_float(order.notional)):
+                return f"invalid notional for order ({order.notional!r})"
             return None
         if qty <= 0.0:
             # A quantity order with no positive qty is refused by the real

@@ -131,6 +131,24 @@ def test_a_zero_qty_order_is_refused_at_submit_not_parked() -> None:
     assert client.orders == []
 
 
+def test_a_nan_notional_is_refused_instead_of_skipping_qty_checks() -> None:
+    # A non-finite notional must not read as "a notional order" and bypass
+    # every submit-time check; the real API refuses it.
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    request = MarketOrderRequest(
+        symbol=AAPL,
+        notional=100.0,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.GTC,
+    )
+    request.notional = float("nan")
+
+    with pytest.raises(APIError, match="invalid notional"):
+        client.submit_order(request)
+
+    assert client.orders == []
+
+
 def test_a_raising_rejection_rule_surfaces_instead_of_accepting() -> None:
     def _boom(request):
         raise RuntimeError("rule bug")
