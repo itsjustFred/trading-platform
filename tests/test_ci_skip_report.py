@@ -256,15 +256,18 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "test_alpaca.TestBracket",
     ):
         assert not is_allowed_skip(module, "set TP_TEST_OHLCV_DIR=/data")
-    # A ``slow`` marker or ``collect_ignore`` would deselect fakes tests
-    # under ``-m "not slow"`` — invisible to the JUnit skip gate — so no
-    # file under tests/fakes (conftest.py included) may carry either.
+    # A pytest marker on a fakes test lets a negating ``-m`` expression
+    # deselect it under ``-m "not <mark>"`` — invisible to the JUnit skip
+    # gate — and ``collect_ignore`` hides it from collection outright.
+    # ``parametrize`` cannot deselect, so it stays allowed; every other
+    # ``pytest.mark.`` spelling is banned, ``slow`` included.
     fakes_root = Path(__file__).resolve().parents[1] / "tests" / "fakes"
+    fakes_marker = re.compile(r"pytest\.mark\.(?!parametrize\b)")
     for path in sorted(fakes_root.rglob("*.py")):
         source = path.read_text(encoding="utf-8")
-        assert "mark.slow" not in source, (
-            f"{path.name} must not be slow-marked: deselected tests never "
-            "reach the skip report"
+        assert not fakes_marker.search(source), (
+            f"{path.name} must not carry a pytest marker: a negating -m "
+            "expression would deselect it before the skip report"
         )
         assert "collect_ignore" not in source, (
             f"{path.name} must not ignore collection: deselected tests "
@@ -349,13 +352,28 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         + _GAP
         + _BROAD_ARG
     )
-    # ``testpaths`` must keep covering the tests root. Possessive
-    # quantifiers stop ``\s*`` giving back so the lookahead always lands
-    # on the value itself.
-    testpaths_excludes_tests = re.compile(
-        r"testpaths\s*+=\s*+[\"'\[\]\s]*+"
-        r"(?!tests(?:[\s\"'\]/,]|$))"
-    )
+    # ``testpaths`` is a space-separated path list: it must contain a root
+    # that actually covers tests/fakes (``tests``, ``tests/fakes`` or the
+    # repo root ``.``). ``tests/unit`` starts with ``tests`` but narrows
+    # collection away from the fakes, so a prefix check is not enough —
+    # compare whole tokens instead.
+    _TESTPATHS_LINE = re.compile(r"(?<![\w])testpaths\s*=\s*(.+)")
+    _TESTPATHS_TOKEN = re.compile(r"[^\s,\"'\[\]]+")
+    _TESTPATHS_ROOTS = {"tests", "tests/fakes", "."}
+
+    def _testpaths_excludes(text: str) -> bool:
+        for line in text.splitlines():
+            match = _TESTPATHS_LINE.search(line)
+            if match is None:
+                continue
+            tokens = [
+                token.rstrip("/")
+                for token in _TESTPATHS_TOKEN.findall(match.group(1))
+            ]
+            tokens = [t for t in tokens if t and not t.startswith("#")]
+            if tokens and not any(t in _TESTPATHS_ROOTS for t in tokens):
+                return True
+        return False
     has_pytest = re.compile(r"\bpytest\b")
     collection_hook = re.compile(
         r"(?<![\w])(?:pytest_ignore_collect"
@@ -395,12 +413,13 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
                 return True
         return False
 
-    def _broad_hit(text: str) -> bool:
+    def _broad_hit(raw: str) -> bool:
+        collapsed = re.sub(r"\s+", " ", raw)
         return (
-            broad_path_arg.search(text) is not None
-            or testpaths_excludes_tests.search(text) is not None
-            or (collection_hook.search(text) is not None
-                and broad_ref.search(text) is not None)
+            broad_path_arg.search(collapsed) is not None
+            or _testpaths_excludes(raw)
+            or (collection_hook.search(collapsed) is not None
+                and broad_ref.search(collapsed) is not None)
         )
 
     # Only files that can drive the suite's own collection matter for the
@@ -435,6 +454,8 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "collect_ignore = [\"tests\"]",
         "addopts = --ignore tests/*",
         "testpaths = strategies",
+        "testpaths = tests/unit",
+        "testpaths = tests/unit tests/integration",
         'def pytest_ignore_collect(path): pass  # "tests"',
     ):
         assert _broad_hit(re.sub(r"\s+", " ", sample)), sample
@@ -443,6 +464,9 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "pytest --ignore=tests/strategies",
         "addopts = -p no:randomly",
         "testpaths = tests",
+        "testpaths = tests/fakes",
+        "testpaths = tests/unit tests/fakes",
+        "testpaths = .",
         'collect_ignore = ["tests/fixtures"]',
         "def pytest_ignore_collect(path): pass",
         "in-memory state, market-hours close",
@@ -478,7 +502,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
             assert not any(
                 p.search(collapsed) for p in fakes_gate_patterns
             ), f"{rel} may deselect tests/fakes"
-        assert not _broad_hit(collapsed), (
+        assert not _broad_hit(raw), (
             f"{rel} may broadly deselect tests/fakes"
         )
         if _is_invocation_surface(rel):

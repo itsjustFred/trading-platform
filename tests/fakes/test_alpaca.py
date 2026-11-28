@@ -119,6 +119,18 @@ def test_a_nan_qty_is_refused_at_submit_not_zeroed() -> None:
     assert client.orders == []
 
 
+def test_a_zero_qty_order_is_refused_at_submit_not_parked() -> None:
+    # The real API rejects a quantity order with no positive qty; the fake
+    # must not rest a 0-share order the adapter's checks never see.
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    request = _buy(qty=0.0)
+
+    with pytest.raises(APIError, match="invalid qty"):
+        client.submit_order(request)
+
+    assert client.orders == []
+
+
 def test_a_raising_rejection_rule_surfaces_instead_of_accepting() -> None:
     def _boom(request):
         raise RuntimeError("rule bug")

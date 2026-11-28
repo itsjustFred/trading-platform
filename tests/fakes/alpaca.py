@@ -747,9 +747,13 @@ class FakeAlpacaTradingClient:
         if not math.isfinite(qty):
             # NaN fails every comparison below; refuse it like the exchange.
             return f"invalid qty for order ({order.qty!r})"
-        if self.allow_shorting:
+        if order.notional is not None:
             return None
-        if qty <= 0.0 or order.notional is not None:
+        if qty <= 0.0:
+            # A quantity order with no positive qty is refused by the real
+            # API at submit; it must not rest in the book as a 0-share order.
+            return f"invalid qty for order ({order.qty!r})"
+        if self.allow_shorting:
             return None
         row = self.positions.get(order.symbol)
         pos_qty = 0.0 if row is None else _float(row.qty)

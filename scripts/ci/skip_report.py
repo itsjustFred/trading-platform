@@ -41,6 +41,11 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 #: keeps the known modules gated even if the glob cannot run. ``fakes``
 #: itself is matched as a dotted segment in ``_is_fakes_module`` and in
 #: the money-path pattern below — both derive from this one set.
+#:
+#: Location contract: every broker-fake contract test must live under
+#: ``tests/fakes``. A contract module placed elsewhere is not discovered by
+#: the glob, carries no ``fakes`` path segment, and would lose money-path
+#: protection silently.
 FAKES_TEST_MODULES = frozenset(
     {
         "test_alpaca",
