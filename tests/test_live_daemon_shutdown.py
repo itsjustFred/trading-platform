@@ -257,14 +257,11 @@ def _trade_signal() -> TradeSignal:
     )
 
 
-def _submit(adapter: _GateAdapter, deployment: LiveDeploymentConfig) -> Any:
-    return daemon._submit_normalized_discord_signal(
-        ACCOUNT_ID,
+async def _submit(adapter: _GateAdapter, deployment: LiveDeploymentConfig) -> Any:
+    return await daemon._submit_internal_strategy_signal(
         adapter,  # type: ignore[arg-type]
         deployment,
         _trade_signal(),
-        signal_timeframe="1h",
-        wait_enabled=False,
     )
 
 
@@ -863,48 +860,6 @@ def test_idle_daemon_stops_after_the_signal_and_exits_zero(isolated_db_sandbox: 
     assert daemon._SHUTDOWN.requested is True
 
 
-def test_supertrend_flip_loop_is_wired_and_stops_with_the_daemon(
-    isolated_db_sandbox: Any,
-) -> None:
-    """#168: the flip loop runs under the daemon's lifecycle.
-
-    The loop existing is not the opt-in: with no deployment carrying
-    ``settings.live_supertrend_flip`` it manages nothing (the manager's own
-    tests pin that gate). This test only proves the daemon starts the loop
-    and drains it like every other broker-touching loop.
-    """
-    database, _, _ = isolated_db_sandbox
-    database.init_db()
-    coordinator = daemon._SHUTDOWN
-    seen: dict[str, Any] = {}
-
-    async def _probe() -> int:
-        task = asyncio.get_running_loop().create_task(
-            daemon.run_daemon(
-                accounts_env=ACCOUNTS_ENV,
-                install_signal_handlers=False,
-                drain_timeout_seconds=1.0,
-                cleanup_timeout_seconds=1.0,
-            )
-        )
-        await asyncio.sleep(0.3)
-        seen["running"] = any(
-            t.get_name() == "supertrend-flip-loop" for t in asyncio.all_tasks()
-        )
-        coordinator.request("SIGTERM")
-        code = await asyncio.wait_for(task, timeout=30)
-        seen["lingering"] = [
-            t.get_name()
-            for t in asyncio.all_tasks()
-            if t.get_name() == "supertrend-flip-loop"
-        ]
-        return code
-
-    assert asyncio.run(_probe()) == EXIT_OK
-    assert seen["running"] is True
-    assert seen["lingering"] == []
-
-
 def test_gate_follows_an_injected_coordinator(isolated_db_sandbox: Any) -> None:
     """Regression: the submission gate and the drain must share one coordinator.
 
@@ -978,9 +933,6 @@ def test_the_drain_runs_before_the_listener_tasks_are_cancelled(
             daemon._shutdown_cleanup(
                 loop_tasks=(),
                 active_listener_tasks={ACCOUNT_ID: listener},
-                active_discord_tasks={},
-                active_discord_bot_tasks={},
-                active_discord_bots={},
                 active_adapters={ACCOUNT_ID: adapter},
                 scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
                 shutdown=coordinator,
@@ -1068,9 +1020,6 @@ def test_a_kill_switch_sweep_in_flight_is_drained_not_cancelled(
             daemon._shutdown_cleanup(
                 loop_tasks=(),
                 active_listener_tasks={},
-                active_discord_tasks={},
-                active_discord_bot_tasks={},
-                active_discord_bots={},
                 active_adapters={ACCOUNT_ID: adapter},
                 scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
                 shutdown=coordinator,
@@ -1167,9 +1116,6 @@ def test_the_sync_loop_starts_no_new_work_once_shutdown_is_requested(
     monkeypatch.setattr(daemon, "_enforce_stopped_deployments", _spy_enforce)
     monkeypatch.setattr(daemon, "enforce_live_kill_switch", _spy_kill_switch)
     monkeypatch.setattr(daemon, "_run_adapter", _spy_listener)
-    monkeypatch.setattr(
-        daemon, "_run_discord_listener_with_retries", _spy_listener
-    )
 
     async def _stop_after_iteration(_seconds: float) -> None:
         raise asyncio.CancelledError
@@ -1181,7 +1127,6 @@ def test_the_sync_loop_starts_no_new_work_once_shutdown_is_requested(
         coordinator.request("SIGTERM")
         with pytest.raises(asyncio.CancelledError):
             await daemon.sync_deployments_loop(
-                {},
                 {},
                 {},
                 accounts_env=Path("/nonexistent/accounts.env"),
@@ -1269,9 +1214,6 @@ def test_one_hung_adapter_disconnect_does_not_leave_the_others_connected() -> No
         ok = await daemon._shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters=active,
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -1297,9 +1239,6 @@ def test_a_failed_adapter_disconnect_is_a_failed_phase() -> None:
         return await daemon._shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={"acc-1": adapter},
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -1336,9 +1275,6 @@ def test_cleanup_closes_connections_and_never_touches_broker_orders(
         ok = await daemon._shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={ACCOUNT_ID: listener},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters=active_adapters,
             scheduler=scheduler,  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -1404,9 +1340,6 @@ def test_cleanup_reports_a_phase_that_fails_but_still_runs_the_rest() -> None:
         return await daemon._shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={ACCOUNT_ID: adapter},
             scheduler=_BrokenScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -2200,9 +2133,6 @@ def test_a_loop_task_that_ignores_its_cancel_cannot_hold_the_shutdown(
         ok = await daemon._shutdown_cleanup(
             loop_tasks=(loop_task,),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={},
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,
@@ -2327,9 +2257,6 @@ def test_a_reactor_release_that_never_returns_cannot_hold_the_shutdown(
         ok = await daemon._shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
-            active_discord_tasks={},
-            active_discord_bot_tasks={},
-            active_discord_bots={},
             active_adapters={},
             scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
             shutdown=coordinator,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures.thread
+import copy
 import errno
 import json
 import logging
@@ -55,6 +56,7 @@ from data_tools import cache_manager
 from data_tools.auto_download import reload_coverage_windows
 from data_tools.catalog_builder import merge_ohlcv_entries
 from data_tools.signal_import import load_signals_from_csv
+from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -95,9 +97,6 @@ from runner.engines.base import native_strategy_parameter_errors
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from runner.grid_identity import data_staleness_reason, read_identity
 from runner.promotion_gate import StrategyNotPromotedError
-from shared.database import (
-    DB_PATH as BACKTEST_DB_PATH,
-)
 from shared.database import (
     BROKER_CLOSE_SIGNAL_SOURCE,
     ENTRIES_HALT_SETTINGS_KEY,
@@ -157,6 +156,9 @@ from shared.database import (
     utcnow_naive,
 )
 from shared.database import (
+    DB_PATH as BACKTEST_DB_PATH,
+)
+from shared.database import (
     delete_portfolio as delete_portfolio_record,
 )
 from shared.database import (
@@ -188,6 +190,7 @@ from shared.models import (
 from shared.models import (
     PortfolioComponent as PortfolioComponentModel,
 )
+from shared.paths import PathContainmentError, safe_join
 from shared.sentry import initialize_sentry
 from signal_bots.registry import get_signal_processor, list_signal_processor_options
 
@@ -243,6 +246,7 @@ MATRIX_GRID_OVERVIEW_FILE = "matrix-grid-overview.json"
 MATRIX_GRID_OVERVIEW_PATH = PROJECT_ROOT / "frontend" / "public" / MATRIX_GRID_OVERVIEW_FILE
 LIVE_DEPLOYMENTS_PATH = "/api/live/deployments"
 TASK_NOT_FOUND_DETAIL = "Task not found"
+INVALID_TASK_LOG_PATH_DETAIL = "Invalid task log path"
 PARQUET_SUFFIX = ".parquet"
 NOT_FOUND_DETAIL = "Not found"
 SAVED_TO_PREFIX = "saved to:"
@@ -1691,17 +1695,25 @@ def _contained_client_data_file(
     parquet under ``DATA_DIR / "ohlcv"``) and must carry the expected suffix,
     so requests can neither read arbitrary files nor point a subprocess at
     code outside the data directory. ``base_dir`` narrows the tree for
-    callers that manage a single subtree.
+    callers that manage a single subtree. Containment is
+    :func:`shared.paths.safe_join`'s decision; absolute paths are accepted
+    here because the client sends one, and are still checked against ``base``.
     """
     normalized = str(raw_path or "").strip()
     if not normalized:
         return None
-    base = (base_dir or DATA_DIR).resolve()
+    base = base_dir or DATA_DIR
     try:
-        candidate = Path(normalized).expanduser().resolve()
-    except (OSError, ValueError):
+        # Resolved first so the value keeps its old meaning: a relative path is
+        # relative to the viewer's cwd (never inside DATA_DIR), and an absolute
+        # one with a ``..`` that lands inside the tree is accepted. Containment
+        # is safe_join's decision.
+        resolved = Path(normalized).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
         return None
-    if not candidate.is_relative_to(base):
+    try:
+        candidate = safe_join(base, resolved, allow_absolute=True)
+    except PathContainmentError:
         return None
     if candidate.suffix.lower() != allowed_suffix.lower():
         return None
@@ -1781,7 +1793,7 @@ async def _sync_live_market_data_stream_background() -> None:
             # C1: quotes resolve credentials from the same file-first source
             # as execution, never bare process env.
             from live_runner.credential_env import load_accounts_env_values
-            from live_runner.service_discovery import DEFAULT_ACCOUNTS_ENV
+            from live_runner.credential_env import DEFAULT_ACCOUNTS_ENV
 
             env_values = await asyncio.to_thread(
                 load_accounts_env_values, DEFAULT_ACCOUNTS_ENV
@@ -1800,6 +1812,19 @@ def _is_static_asset_request(path: str) -> bool:
     return Path(path).suffix.lower() in _STATIC_ASSET_SUFFIXES
 
 
+def _static_asset_path(rel_path: str) -> Path | None:
+    """The static file ``rel_path`` names, or None when it is missing or escapes.
+
+    Containment is :func:`shared.paths.safe_join`'s decision; ``None`` keeps the
+    middleware's two answers (serve the file, or fall through) in one branch.
+    """
+    try:
+        candidate = safe_join(STATIC_DIR, rel_path)
+    except PathContainmentError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
 @app.middleware("http")
 async def static_spa_middleware(request: Request, call_next):
     path = request.url.path
@@ -1812,8 +1837,8 @@ async def static_spa_middleware(request: Request, call_next):
     ):
         rel_path = path.strip("/")
         if rel_path:
-            candidate = (STATIC_DIR / rel_path).resolve()
-            if candidate.is_file() and candidate.is_relative_to(STATIC_DIR.resolve()):
+            candidate = _static_asset_path(rel_path)
+            if candidate is not None:
                 return FileResponse(candidate)
             if _is_static_asset_request(rel_path):
                 # Missing static asset must not fall back to index.html,
@@ -1950,16 +1975,12 @@ def _validated_task_id(task_id: str) -> str:
 
 def _validated_task_log_path(task_id: str) -> Path:
     normalized = _validated_task_id(task_id)
-    if TASK_LOGS_DIR.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    root = TASK_LOGS_DIR.resolve()
-    raw_candidate = root / f"task_{normalized}.log"
-    if raw_candidate.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    candidate = raw_candidate.resolve()
-    if candidate.parent != root or candidate.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    return candidate
+    try:
+        # Symlinks are refused outright: this path is read and appended to, and
+        # a swap between check and use must not redirect either.
+        return safe_join(TASK_LOGS_DIR, f"task_{normalized}.log", refuse_symlinks=True)
+    except PathContainmentError:
+        raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL) from None
 
 
 def _task_for_log_access(task_id: str) -> tuple[str, dict[str, Any], Path]:
@@ -1977,13 +1998,13 @@ def _task_for_log_access(task_id: str) -> tuple[str, dict[str, Any], Path]:
             configured_raw = Path(str(configured_log))
             configured_path = configured_raw.resolve()
         except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid task log path") from exc
+            raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL) from exc
         if (
             configured_raw.is_symlink()
             or configured_path != log_file
             or configured_path.is_symlink()
         ):
-            raise HTTPException(status_code=400, detail="Invalid task log path")
+            raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL)
     return normalized, task, log_file
 
 
@@ -5409,6 +5430,10 @@ def _serialize_service_payload(service: Service) -> dict[str, Any]:
         # one, which is exactly the ambiguity a heartbeat exists to remove.
         "last_activity_age_seconds": None if age_seconds is None else max(0.0, age_seconds),
         "is_stale": last_activity is None or age_seconds > SERVICE_STALE_AFTER_SECONDS,
+        # Discord signal ingestion was removed: stored discord_bot rows are
+        # retired - nothing runs them, so the UI marks them instead of
+        # showing a RUNNING nothing executes.
+        "retired": service.type == ServiceType.DISCORD_BOT,
         "created_at": service.created_at.isoformat(),
     }
     safe_payload = redact_value(payload)
@@ -7912,66 +7937,6 @@ def _infer_symbol_category(path_value: str, fallback_asset_class: str) -> str:
     return (fallback_asset_class or "other").lower()
 
 
-_TIMEFRAME_REGEX = r"(?:tick|mn1|(?:\d+)?(?:s|sec|m|min|h|d|w|mo)|[smhdw]\d+)"
-_TIMEFRAME_PATTERN = re.compile(rf"^{_TIMEFRAME_REGEX}$", re.IGNORECASE)
-_SEGMENTED_TIMEFRAME_PATTERN = re.compile(
-    rf"^(?P<timeframe>{_TIMEFRAME_REGEX})(?:[_-].+)$",
-    re.IGNORECASE,
-)
-_SYMBOL_PREFIXED_TIMEFRAME_PATTERN = re.compile(
-    rf"^(?P<symbol>.+?)[_-](?P<timeframe>{_TIMEFRAME_REGEX})(?:[_-](?P<segment>.+))?$",
-    re.IGNORECASE,
-)
-
-
-def _looks_like_timeframe(value: str) -> bool:
-    normalized = str(value or "").strip().lower()
-    return bool(normalized) and bool(_TIMEFRAME_PATTERN.match(normalized))
-
-
-def _extract_timeframe_and_segment(stem: str) -> tuple[str | None, str | None]:
-    normalized = str(stem or "").strip()
-    if not normalized:
-        return None, None
-    if _looks_like_timeframe(normalized):
-        return normalize_timeframe(normalized), None
-
-    segmented_match = _SEGMENTED_TIMEFRAME_PATTERN.match(normalized)
-    if segmented_match is None:
-        return None, None
-
-    timeframe = normalize_timeframe(str(segmented_match.group("timeframe") or ""))
-    separator_index = len(timeframe)
-    segment = (
-        normalized[separator_index + 1 :].strip()
-        if len(normalized) > separator_index + 1
-        else ""
-    )
-    return timeframe, (segment or None)
-
-
-def _extract_symbol_timeframe_and_segment(
-    stem: str,
-) -> tuple[str | None, str | None, str | None]:
-    normalized = str(stem or "").strip()
-    if not normalized:
-        return None, None, None
-
-    timeframe, segment = _extract_timeframe_and_segment(normalized)
-    if timeframe is not None:
-        return None, timeframe, segment
-
-    prefixed_match = _SYMBOL_PREFIXED_TIMEFRAME_PATTERN.match(normalized)
-    if prefixed_match is None:
-        return None, None, None
-
-    symbol = str(prefixed_match.group("symbol") or "").strip()
-    timeframe_value = normalize_timeframe(str(prefixed_match.group("timeframe") or "").strip())
-    segment_value = str(prefixed_match.group("segment") or "").strip()
-    if not symbol or not timeframe_value:
-        return None, None, None
-    return symbol, timeframe_value, (segment_value or None)
-
 
 def _format_catalog_date(value: object) -> str | None:
     if value is None:
@@ -8090,63 +8055,6 @@ def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     return summary
 
 
-def _parse_ohlcv_path(parquet_path: Path, ohlcv_root: Path) -> dict[str, Any] | None:
-    try:
-        rel = parquet_path.relative_to(ohlcv_root)
-    except ValueError:
-        return None
-
-    parts = rel.parts
-    if len(parts) < 3:
-        return None
-
-    source = parts[0]
-    asset_class = parts[1]
-    stem = parquet_path.stem
-    stem_symbol, timeframe, segment = _extract_symbol_timeframe_and_segment(stem)
-    region: str | None = None
-
-    if len(parts) >= 5:
-        region = parts[-3]
-        symbol = parts[-2]
-        timeframe_value = timeframe or "1d"
-    elif len(parts) == 4:
-        parent = parts[-2]
-        if timeframe:
-            timeframe_value = timeframe
-            if stem_symbol and stem_symbol.lower() != parent.lower():
-                region = parent
-                symbol = stem_symbol
-            else:
-                symbol = parent
-        else:
-            region = parent
-            symbol = stem
-            timeframe_value = "1d"
-    else:
-        if timeframe and stem_symbol:
-            symbol = stem_symbol
-            timeframe_value = timeframe
-        elif timeframe:
-            return None
-        else:
-            symbol = stem
-            timeframe_value = "1d"
-
-    entry: dict[str, Any] = {
-        "source": source,
-        "asset_class": asset_class,
-        "symbol": symbol,
-        "timeframe": normalize_timeframe(timeframe_value),
-        "path": str(parquet_path),
-    }
-    if region:
-        entry["region"] = region
-    if segment:
-        entry["segment"] = segment
-    return entry
-
-
 def _scan_single_file_ohlcv_entries(
     metadata_by_path: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -8158,46 +8066,65 @@ def _scan_single_file_ohlcv_entries(
         catalog_entries, _ = _load_catalog_ohlcv_entries()
         metadata_by_path = _catalog_metadata_by_path(catalog_entries)
 
+    try:
+        datasets = ohlcv_store.list_datasets(DATA_DIR)
+    except Exception as exc:
+        logger.warning("Could not list OHLCV datasets: %s", exc)
+        return []
+
     entries: list[dict[str, Any]] = []
-    for parquet_path in sorted(ohlcv_root.rglob("*.parquet")):
-        parsed = _parse_ohlcv_path(parquet_path, ohlcv_root)
-        if parsed is None:
-            continue
+    for dataset in datasets:
+        for parquet_path in sorted(dataset.segments):
+            if not parquet_path.is_file() or parquet_path.is_symlink():
+                continue
+            segment = ohlcv_store.segment_for_path(DATA_DIR, parquet_path)
+            parsed: dict[str, Any] = {
+                "source": dataset.source,
+                "asset_class": dataset.asset_class,
+                "symbol": dataset.symbol,
+                "timeframe": dataset.timeframe,
+                "path": str(parquet_path),
+            }
+            if dataset.region:
+                parsed["region"] = dataset.region
+            if segment:
+                parsed["segment"] = segment
 
-        path_key = str(parquet_path)
-        cached_entry = metadata_by_path.get(path_key)
+            path_key = str(parquet_path)
+            cached_entry = metadata_by_path.get(path_key)
 
-        try:
-            file_mtime = os.path.getmtime(parquet_path)
-        except OSError:
-            file_mtime = None
-
-        used_cached_summary = False
-        if (
-            file_mtime is not None
-            and _should_reuse_cached_parquet_entry(cached_entry, file_mtime)
-            and isinstance(cached_entry, dict)
-        ):
-            for key in ("rows", "size_bytes", "columns", "start", "end", "last_updated"):
-                if cached_entry.get(key) is not None:
-                    parsed[key] = cached_entry.get(key)
-            used_cached_summary = True
-
-        if not used_cached_summary:
             try:
-                parsed.update(_read_parquet_summary(parquet_path))
-            except (OSError, ValueError, KeyError) as exc:
-                logger.warning("Could not read date range from %s: %s", parquet_path, exc)
-
-        if parsed.get("size_bytes") is None:
-            try:
-                parsed["size_bytes"] = os.path.getsize(parquet_path)
+                file_mtime = os.path.getmtime(parquet_path)
             except OSError:
-                parsed["size_bytes"] = 0
+                file_mtime = None
 
-        entries.append(parsed)
+            used_cached_summary = False
+            if (
+                file_mtime is not None
+                and _should_reuse_cached_parquet_entry(cached_entry, file_mtime)
+                and isinstance(cached_entry, dict)
+            ):
+                for key in ("rows", "size_bytes", "columns", "start", "end", "last_updated"):
+                    if cached_entry.get(key) is not None:
+                        parsed[key] = cached_entry.get(key)
+                used_cached_summary = True
+
+            if not used_cached_summary:
+                try:
+                    parsed.update(_read_parquet_summary(parquet_path))
+                except (OSError, ValueError, KeyError) as exc:
+                    logger.warning("Could not read date range from %s: %s", parquet_path, exc)
+
+            if parsed.get("size_bytes") is None:
+                try:
+                    parsed["size_bytes"] = os.path.getsize(parquet_path)
+                except OSError:
+                    parsed["size_bytes"] = 0
+
+            entries.append(parsed)
 
     return entries
+
 
 
 def _cached_catalog_ohlcv_entries() -> list[dict[str, Any]]:
@@ -8982,6 +8909,29 @@ def _normalize_ohlcv_validation(
     return normalized_validation
 
 
+#: Manifest ``asset_class`` → overview category name. Store paths carry no
+#: asset-class segment, so ``_categorize_path`` alone cannot classify them.
+_ASSET_CLASS_CATEGORIES = {
+    "equity": "Equities",
+    "equities": "Equities",
+    "stock": "Equities",
+    "stocks": "Equities",
+    "etf": "ETFs",
+    "etfs": "ETFs",
+    "forex": "Forex",
+    "metals": "Metals",
+    "metal": "Metals",
+    "indices": "Indices",
+    "index": "Indices",
+    "idx": "Indices",
+    "energy": "Energy",
+    "crypto": "Crypto",
+    "rates": "Rates",
+    "earnings": "Earnings",
+    "options": "Options",
+}
+
+
 def _aggregate_ohlcv_entry_payload(
     entry: dict[str, Any],
     *,
@@ -8989,7 +8939,10 @@ def _aggregate_ohlcv_entry_payload(
     include_size_bytes: bool = False,
 ) -> dict[str, Any]:
     path_value = str(entry.get("path") or "")
-    category = _categorize_path(path_value) if include_category else ""
+    asset_class = str(entry.get("asset_class") or "").strip().lower()
+    category = (
+        _ASSET_CLASS_CATEGORIES.get(asset_class) or _categorize_path(path_value)
+    ) if include_category else ""
     start_value = entry.get("start") or entry.get("start_date")
     end_value = entry.get("end") or entry.get("end_date")
     size_bytes = _entry_size_bytes(entry)
@@ -9117,14 +9070,10 @@ async def list_signal_processors() -> list[dict[str, str]]:
 def _codegen_gate_strategy_path(relative_file: str) -> Path:
     """Resolve a strategy relative file inside the strategies dir (traversal-safe)."""
     normalized = str(relative_file or "").strip()
-    if not normalized or ".." in normalized or normalized.startswith("/"):
-        raise _invalid_strategy_file_path_error()
-    candidate = (STRATEGIES_DIR / normalized).resolve()
     try:
-        candidate.relative_to(STRATEGIES_DIR.resolve())
-    except ValueError:
+        return safe_join(STRATEGIES_DIR, normalized)
+    except PathContainmentError:
         raise _invalid_strategy_file_path_error() from None
-    return candidate
 
 
 def _invalid_strategy_file_path_error() -> HTTPException:
@@ -9236,30 +9185,28 @@ def _contained_in_results_dir(path: Path) -> bool:
     The directory itself is refused: it is contained, and handing it out would
     send a caller (or a response) at a directory instead of a file.
     """
-    base = MATRIX_RESULTS_DIR.resolve()
-    return path != base and path.is_relative_to(base)
+    try:
+        safe_join(MATRIX_RESULTS_DIR, path, allow_absolute=True)
+    except PathContainmentError:
+        return False
+    return True
 
 
 def _matrix_result_path(filename: str) -> Path:
     """Return the resolved path of a matrix result file inside MATRIX_RESULTS_DIR.
 
     Separator and drive forms are refused up front so the same input is rejected
-    on Linux, Windows and macOS alike. The candidate is then resolved (following
-    symlinks) and must stay inside the resolved results directory (#155).
+    on Linux, Windows and macOS alike; containment itself is
+    :func:`shared.paths.safe_join`'s decision, which resolves symlinks and keeps
+    the candidate inside the resolved results directory (#155).
     """
     normalized = str(filename or "").strip()
-    if (
-        not normalized
-        or ".." in normalized
-        or normalized.startswith("/")
-        or "\\" in normalized
-        or ":" in normalized
-    ):
+    if not normalized or "\\" in normalized or ":" in normalized:
         raise HTTPException(status_code=400, detail="Invalid matrix filename")
-    resolved = (MATRIX_RESULTS_DIR / normalized).resolve()
-    if not _contained_in_results_dir(resolved):
-        raise HTTPException(status_code=400, detail="Invalid matrix filename")
-    return resolved
+    try:
+        return safe_join(MATRIX_RESULTS_DIR, normalized)
+    except PathContainmentError:
+        raise HTTPException(status_code=400, detail="Invalid matrix filename") from None
 
 
 class _CheckedMatrixResult(NamedTuple):
@@ -13479,6 +13426,14 @@ async def get_services_endpoint(
 
 @app.post("/api/services", status_code=201)
 async def create_service_endpoint(payload: ServiceCreateRequest) -> dict[str, Any]:
+    if str(payload.type or "").strip().lower() == ServiceType.DISCORD_BOT.value:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "service type 'discord_bot' is retired: Discord signal ingestion "
+                "was removed and nothing can run one"
+            ),
+        )
     try:
         service = Service(
             name=str(payload.name or "").strip(),
@@ -13702,62 +13657,24 @@ async def create_verification_evidence(
         raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
 
 
-async def _resolve_live_deployment_signal_source(
+def _resolve_live_deployment_signal_source(
     *,
-    signal_source_type: str,
     strategy_name: str,
     symbols: list[str],
-    symbol_filter: list[str],
-    signal_source_id: str,
     signal_config_payload: dict[str, Any],
 ) -> tuple[str, list[str], str, list[str], dict[str, Any]]:
-    """Validate/normalize the signal-source inputs for a live deployment."""
-    if signal_source_type == "internal":
-        if not strategy_name:
-            raise HTTPException(status_code=400, detail="strategy_name is required for internal signal source")
-        if not symbols:
-            raise HTTPException(status_code=400, detail="At least one symbol is required")
-        return "", [], strategy_name, symbols, signal_config_payload
+    """Validate/normalize the signal-source inputs for a live deployment.
 
-    matched_service: Service | None = None
-    if signal_source_id:
-        discord_services = await asyncio.to_thread(
-            list_services,
-            service_type=ServiceType.DISCORD_BOT,
-        )
-        matched_service = next(
-            (
-                service
-                for service in discord_services
-                if str(service.name or "").strip().lower() == signal_source_id.lower()
-            ),
-            None,
-        )
-        if matched_service is None:
-            raise HTTPException(status_code=404, detail="Discord signal source service not found")
-        signal_source_id = matched_service.name
-    elif not str(signal_config_payload.get("channel_id") or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="signal_source_id is required for discord signal source",
-        )
+    Only ``internal`` remains: Discord signal ingestion was removed
+    (maintainer decision 2026-11-26) and the endpoint refuses ``discord``
+    before this runs. ``signal_source_id`` and ``symbol_filter`` come back
+    empty: they belonged to the retired Discord routing inputs.
+    """
     if not strategy_name:
-        strategy_name = (
-            f"discord::{signal_source_id.lower()}"
-            if signal_source_id
-            else "discord::legacy"
-        )
-    if not symbols and symbol_filter:
-        symbols = list(symbol_filter)
+        raise HTTPException(status_code=400, detail="strategy_name is required for internal signal source")
     if not symbols:
-        symbols = ["*"]
-    if signal_source_id:
-        signal_config_payload.setdefault("service_name", signal_source_id)
-    if matched_service and isinstance(matched_service.config, dict):
-        channel_id = str(matched_service.config.get("channel_id") or "").strip()
-        if channel_id and not str(signal_config_payload.get("channel_id") or "").strip():
-            signal_config_payload["channel_id"] = channel_id
-    return signal_source_id, symbol_filter, strategy_name, symbols, signal_config_payload
+        raise HTTPException(status_code=400, detail="At least one symbol is required")
+    return "", [], strategy_name, symbols, signal_config_payload
 
 
 @app.get(LIVE_DEPLOYMENTS_PATH)
@@ -14081,7 +13998,7 @@ def _validate_live_deployment_route(
     routed deployment.
     """
     from live_runner.credential_env import load_accounts_env_values
-    from live_runner.service_discovery import DEFAULT_ACCOUNTS_ENV
+    from live_runner.credential_env import DEFAULT_ACCOUNTS_ENV
 
     try:
         accounts_env_values = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
@@ -14109,7 +14026,12 @@ def _validate_live_deployment_route(
 @app.post(
     LIVE_DEPLOYMENTS_PATH,
     status_code=201,
-    responses={409: {"description": "The deployment is refused by the promotion gate (#165)"}},
+    responses={
+        400: {
+            "description": "The payload is refused (retired source, bad fields or config)"
+        },
+        409: {"description": "The deployment is refused by the promotion gate (#165)"},
+    },
 )
 async def create_live_deployment_endpoint(
     payload: LiveDeploymentCreateRequest,
@@ -14127,8 +14049,13 @@ async def create_live_deployment_endpoint(
         signal_source_id=payload.signal_source_id,
         symbol_filter=payload.symbol_filter,
     )
-    if signal_source_type not in {"internal", "discord"}:
-        raise HTTPException(status_code=400, detail="signal_source_type must be 'discord' or 'internal'")
+    if signal_source_type == "discord":
+        raise HTTPException(
+            status_code=400,
+            detail="signal_source 'discord' is retired: Discord signal ingestion was removed",
+        )
+    if signal_source_type != "internal":
+        raise HTTPException(status_code=400, detail="signal_source_type must be 'internal'")
 
     account_payload = await asyncio.to_thread(_ensure_live_account_for_deployment, payload.account_id)
     inferred_broker = str(account_payload.get("broker", "")).strip().lower()
@@ -14162,12 +14089,9 @@ async def create_live_deployment_endpoint(
         strategy_name,
         symbols,
         signal_config_payload,
-    ) = await _resolve_live_deployment_signal_source(
-        signal_source_type=signal_source_type,
+    ) = _resolve_live_deployment_signal_source(
         strategy_name=strategy_name,
         symbols=symbols,
-        symbol_filter=symbol_filter,
-        signal_source_id=signal_source_id,
         signal_config_payload=signal_config_payload,
     )
 
@@ -14434,9 +14358,9 @@ async def update_live_deployment_status_endpoint(
             )
 
         # Check what can actually trade before spending a broker round-trip on
-        # it. An internal-source deployment has no live evaluator, so no account
-        # verification can make it capable of trading, and a 409 naming that
-        # reason is far more actionable than a broker error.
+        # it. An internal-source deployment has no viewer arm path, so no
+        # account verification can make it capable of trading, and a 409 naming
+        # that reason is far more actionable than a broker error.
         source_type = str(deployment.signal_source_type or "").strip().lower()
         if source_type == "internal":
             await _audit_live_control(
@@ -14455,9 +14379,45 @@ async def update_live_deployment_status_endpoint(
                 status_code=409,
                 detail=(
                     "This deployment uses the 'internal' signal source, which has "
-                    "no live evaluator, so it can never produce a signal. Arming "
-                    "it would report it as trading while it never can. Use a "
-                    "Discord signal source, or build the evaluator first."
+                    "no live evaluator on this path, so it can never produce a "
+                    "signal. Arming it would report it as trading while it never "
+                    "can."
+                ),
+            )
+
+        # A retired source (discord) can never produce a signal either; refuse
+        # it with the policy's own reason instead of spending broker
+        # round-trips on a deployment that is recognised but inert.
+        from live_runner.deployment_policy import (
+            RETIRED_DISCORD_SIGNAL_SOURCE,
+            normalize_signal_source,
+            untradeable_signal_source_reason,
+        )
+
+        untradeable_reason = untradeable_signal_source_reason(deployment.signal_source)
+        if (
+            untradeable_reason is not None
+            and normalize_signal_source(deployment.signal_source)
+            == RETIRED_DISCORD_SIGNAL_SOURCE
+        ):
+            await _audit_live_control(
+                action="deployment.status",
+                target_type="live_deployment",
+                target_id=deployment_id,
+                request=request,
+                succeeded=False,
+                detail={
+                    "requested_status": requested_status,
+                    "reason": untradeable_reason,
+                    "account_id": str(deployment.account_id or ""),
+                },
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This deployment cannot trade: "
+                    f"{untradeable_reason} Arming it would report it as trading "
+                    "while it never can."
                 ),
             )
 
@@ -16405,7 +16365,41 @@ async def delete_symbol_data(path: str = Query(default="")) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
-        file_path.unlink()
+        # Keep the source manifest consistent: a deleted parquet must not
+        # stay declared or every store reader would keep resolving it. The
+        # manifest is rewritten BEFORE the unlink, inside the source lock,
+        # and rolled back if the unlink fails: an error then leaves the
+        # file on disk still declared (recoverable) instead of a manifest
+        # entry pointing at a missing parquet. A hard crash between the
+        # manifest write and the unlink still leaves an undeclared orphan —
+        # the unavoidable residue of a two-file commit.
+        entry = ohlcv_store.entry_for_path(DATA_DIR, file_path)
+        if entry is not None:
+            with ohlcv_store.manifest_update_lock(DATA_DIR, entry.source):
+                manifest = ohlcv_store.read_manifest(DATA_DIR, entry.source)
+                # Snapshot for rollback: if the unlink below fails, the
+                # parquet is still on disk and must stay declared or the
+                # dataset silently disappears from every store reader.
+                manifest_snapshot = copy.deepcopy(manifest)
+                meta = manifest.get(entry.symbol)
+                files = meta.get("files") if isinstance(meta, dict) else None
+                if isinstance(files, dict):
+                    files.pop(file_path.name, None)
+                    if files:
+                        ohlcv_store.write_manifest(DATA_DIR, entry.source, manifest)
+                    else:
+                        manifest.pop(entry.symbol, None)
+                        ohlcv_store.write_manifest(DATA_DIR, entry.source, manifest)
+                try:
+                    file_path.unlink()
+                except OSError:
+                    with suppress(OSError):
+                        ohlcv_store.write_manifest(
+                            DATA_DIR, entry.source, manifest_snapshot
+                        )
+                    raise
+        else:
+            file_path.unlink()
         cache_manager.invalidate_cache(DATA_DIR, reason="manual")
         _invalidate_data_views_cache()
         _refresh_catalog()
@@ -16448,12 +16442,17 @@ async def get_log(
     if log_name == ALL_LOGS_NAME:
         paths = legacy_viewer._available_log_files()
     else:
+        # A NUL byte is an unparseable name rather than an escape: keep the
+        # 400 this endpoint has always answered for it, and the 403 for a
+        # name that resolves outside the log directory. safe_join refuses both
+        # with PathContainmentError, which the branch below maps to 403, so
+        # this guard is what preserves the historical 400 for the NUL case.
+        if "\x00" in log_name:
+            raise HTTPException(status_code=400, detail="Invalid log path")
         try:
-            path = (LOG_DIR / log_name).resolve()
-            if not path.is_relative_to(LOG_DIR.resolve()):
-                raise HTTPException(status_code=403, detail="Access denied")
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid log path") from exc
+            path = safe_join(LOG_DIR, log_name)
+        except PathContainmentError:
+            raise HTTPException(status_code=403, detail="Access denied") from None
         paths = [path] if path.exists() else []
 
     if log_name != ALL_LOGS_NAME and not paths:

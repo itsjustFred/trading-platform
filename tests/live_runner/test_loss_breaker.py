@@ -1846,7 +1846,7 @@ def test_run_daemon_points_loss_breaker_env_at_accounts_env(monkeypatch, tmp_pat
         async def stop(self):
             return None
 
-    monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _noop_sync)
+    monkeypatch.setattr(daemon, "_recover_failed_services", _noop_sync)
     monkeypatch.setattr(daemon, "_recover_failed_services", _noop_sync)
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _noop_async)
@@ -1856,7 +1856,6 @@ def test_run_daemon_points_loss_breaker_env_at_accounts_env(monkeypatch, tmp_pat
     # Runs forever by design; stub it like the other gather members so
     # run_daemon can return.
     monkeypatch.setattr(daemon, "run_internal_strategy_loop", _noop_async)
-    monkeypatch.setattr(daemon, "run_flip_workflow_loop", _noop_async)
 
     monkeypatch.setattr(daemon, "run_broker_reconciliation_loop", _noop_async)
     monkeypatch.setattr(
