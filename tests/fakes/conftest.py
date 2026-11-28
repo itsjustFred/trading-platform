@@ -1,26 +1,34 @@
 """Serial-only guard for the broker fakes.
 
 The fakes patch ``sys.modules`` and keep per-instance broker state; running
-them under pytest-xdist would race. Refuse ``-n``/``--numprocesses`` here so
-a future CI speed-up cannot silently parallelise these contract tests.
+them under a parallel pytest runner would race. Refuse any worker request
+here so a future CI speed-up cannot silently parallelise these contract
+tests, whichever plugin or spelling asks for it.
 """
 
 from __future__ import annotations
 
+import os
+import re
+
 import pytest
 
-# Worker-count options used by parallel runners (pytest-xdist's
-# ``numprocesses``/``-n``, plus the spellings other plugins adopt). The
-# fakes patch ``sys.modules`` and keep per-instance broker state, so any
-# parallel execution must be refused, whichever plugin asked for it.
-_PARALLEL_OPTIONS = ("numprocesses", "workers")
+# Any registered option whose name suggests parallelism counts, whatever
+# plugin contributed it — enumerating spellings cannot keep up with new
+# runners, but "worker"/"process"/"parallel"/"concurrency" in the name can.
+_SUSPECT_OPTION = re.compile(r"worker|process|parallel|concurren", re.IGNORECASE)
 
 
 def _asks_for_workers(config: pytest.Config) -> bool:
-    # The keyword expression is free text: a value like "-n fast" must
-    # not read as a worker request, so the arg equal to that option's
-    # value is skipped. Other option values are paths or node ids, which
-    # pytest itself would not parse as a following worker flag.
+    for name, value in vars(config.option).items():
+        if _SUSPECT_OPTION.search(name) and value:
+            return True
+    # Raw args catch spellings no plugin registered (a mistyped or
+    # forward-compatible flag). The keyword expression is free text — a
+    # value like "-n fast" must not read as a worker request — so the arg
+    # equal to that option's value is skipped. Other option values are
+    # paths or node ids, which pytest itself would not parse as a
+    # following worker flag.
     keyword = getattr(config.option, "keyword", None)
     for arg in config.args:
         text = str(arg)
@@ -36,10 +44,7 @@ def _asks_for_workers(config: pytest.Config) -> bool:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    parallel = any(config.getoption(name, None) for name in _PARALLEL_OPTIONS) or _asks_for_workers(
-        config
-    )
-    if parallel:
+    if os.environ.get("PYTEST_XDIST_WORKER") or _asks_for_workers(config):
         raise pytest.UsageError(
             "tests/fakes must run serially: the fakes patch sys.modules "
             "and keep per-instance broker state (see README.md)"

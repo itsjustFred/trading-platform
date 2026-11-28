@@ -276,7 +276,11 @@ def _module_from_case(classname: str, name: str) -> str:
     pytest version still classifies as money-path rather than slipping
     through as an unmatched module.
     """
-    module = (classname or name).replace("/", ".").replace("\\", ".")
+    # A nodeid-shaped value (``tests/fakes/test_alpaca.py::Test::test_x``)
+    # keeps only its module part: the ``::`` tail is the test address, not
+    # the module the gate classifies.
+    module = (classname or name).split("::", 1)[0]
+    module = module.replace("/", ".").replace("\\", ".")
     if module.endswith(".py"):
         module = module[: -len(".py")]
     return module
