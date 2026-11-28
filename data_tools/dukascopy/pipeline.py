@@ -191,8 +191,9 @@ def _canonical_stored_m1(df: pd.DataFrame, *, context: str) -> pd.DataFrame:
     one-sided rows.
 
     Anything the pipeline cannot represent faithfully — unexpected
-    columns, a partially-present side, or rows that stay both-sides-NaN —
-    raises, so the run fails loudly instead of publishing a lossy M1.
+    columns, a partially-present side, plain values on a row that also
+    carries side data, or rows that stay both-sides-NaN — raises, so the
+    run fails loudly instead of publishing a lossy M1.
     """
     allowed = {"timestamp", *convert.M1_COLUMNS, *_PLAIN_OHLCV_COLUMNS}
     extra = sorted(c for c in df.columns if c not in allowed)
@@ -217,8 +218,15 @@ def _canonical_stored_m1(df: pd.DataFrame, *, context: str) -> pd.DataFrame:
             out[f"ask_{c}"] = np.nan
     elif all(c in out.columns for c in _PLAIN_OHLCV_COLUMNS):
         bid_absent = out[bid_cols].isna().all(axis=1)
+        ask_absent = out[ask_cols].isna().all(axis=1)
         plain_full = out[_PLAIN_OHLCV_COLUMNS].notna().all(axis=1)
-        mask = bid_absent & plain_full
+        mask = bid_absent & ask_absent & plain_full
+        conflicted = int((plain_full & ~mask).sum())
+        if conflicted:
+            raise ValueError(
+                f"{context}: {conflicted} row(s) carry plain "
+                "open..volume values together with side columns"
+            )
         for c in _PLAIN_OHLCV_COLUMNS:
             out.loc[mask, f"bid_{c}"] = out.loc[mask, c]
     missing = [c for c in convert.M1_COLUMNS if c not in out.columns]
@@ -423,6 +431,7 @@ def _higher_tf_frame(
     if head.empty:
         return tail
     out = pd.concat([head, tail], ignore_index=True)
+    out = out.sort_values("timestamp").reset_index(drop=True)
     out["timestamp"] = pd.to_datetime(out["timestamp"], utc=True)
     return out
 

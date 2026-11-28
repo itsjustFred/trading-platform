@@ -1566,6 +1566,62 @@ def test_stored_m1_plain_only_file_becomes_bid_side_rows(tmp_path):
     assert tue["ask_open"].notna().all()
 
 
+def test_stored_m1_plain_columns_with_ask_side_fails_loudly(tmp_path):
+    """Plain ``open``..``volume`` values on a row that still carries ask-side
+    data (bid side absent) are ambiguous provenance: mapping them onto bid
+    would fabricate a two-sided bar out of an ask-only minute. The run must
+    fail loudly instead of publishing it."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days1 = _fixture_days(date(2026, 11, 16), 3)
+    days2 = _fixture_days(date(2026, 11, 19), 3)
+    fetcher = FakeFetcher({**days1, **days2})
+    pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        raw_dir=raw, fetcher=fetcher,
+    )
+    manifest_before = (root / "manifest.json").read_text()
+
+    # On minutes outside the refetch window: blank the bid side, keep the
+    # ask side, and fill the plain columns — a mixed-provenance row.
+    m1_path = root / "EURUSD" / "EURUSD_M1.parquet"
+    m1 = pd.read_parquet(m1_path)
+    idx = m1.index[100:103]
+    m1.loc[idx, [f"bid_{c}" for c in convert.OHLCV]] = np.nan
+    for c in convert.OHLCV:
+        m1.loc[idx, c] = 1.15
+    m1.to_parquet(m1_path, index=False)
+
+    with pytest.raises(pipeline.IncompleteFetchError):
+        pipeline.update_dataset(
+            data, symbols=["EURUSD"], end="2026-11-22",
+            raw_dir=raw, fetcher=fetcher,
+        )
+    assert (root / "manifest.json").read_text() == manifest_before
+
+
+def test_higher_tf_frame_sorts_unsorted_existing():
+    """A foreign writer can leave a stored higher-TF frame unsorted; the
+    head+tail rebuild must still publish time-sorted bins."""
+    existing = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2026-11-16 11:00", "2026-11-16 09:00", "2026-11-16 10:00"],
+                utc=True,
+            ),
+            **{c: 1.0 for c in convert.SIDE_COLUMNS},
+        }
+    )
+    cutoff = pd.Timestamp("2026-11-16 12:00", tz="UTC")
+    tail_ts = pd.to_datetime(["2026-11-16 12:30", "2026-11-16 12:31"], utc=True)
+    bid = pd.DataFrame({"timestamp": tail_ts, **{c: 1.0 for c in convert.OHLCV}})
+    ask = bid.copy()
+    out = pipeline._higher_tf_frame(existing, bid, ask, "H1", cutoff)
+    assert out["timestamp"].is_monotonic_increasing
+    assert len(out) == 4  # three head bins + one resampled 12:00 tail bin
+
+
 def test_stored_m1_with_unrepresentable_rows_fails_loudly(tmp_path):
     """A stored-M1 row with every side NaN and no plain columns cannot be
     represented: the run must fail, not publish a lossy frame."""
