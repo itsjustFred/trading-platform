@@ -444,8 +444,13 @@ def migrate(
                 # ``winner`` must be one of the ORIGINAL (asset_class,
                 # region) metas — the per-target loop below compares
                 # against it to drop losing copies. Storing the canonical
-                # "etf" class here would skip every target silently.
-                assert winner in metas
+                # "etf" class here would skip every target silently. An
+                # explicit raise, not assert: guards must survive -O.
+                if winner not in metas:
+                    raise ValueError(
+                        f"collision winner {winner} is not an original "
+                        f"(asset_class, region) meta for {symbol}"
+                    )
                 resolved_winners[symbol] = winner
                 report.resolved.append(
                     f"{source}: symbol {symbol} resolved to {winner} as etf"
@@ -460,10 +465,16 @@ def migrate(
             report.per_source[source]["collisions"] += 1
         # Every collided symbol must be accounted for: resolved to a
         # winner, reported as an unresolvable collision, or failed with a
-        # reason — anything else would drop its targets silently.
-        assert collided == (
+        # reason — anything else would drop its targets silently. An
+        # explicit raise, not assert: guards must survive -O.
+        unaccounted = collided - (
             resolved_winners.keys() | failed_symbols.keys() | collision_symbols
         )
+        if unaccounted:
+            raise ValueError(
+                f"collided symbols not resolved, collided, or failed: "
+                f"{sorted(unaccounted)}"
+            )
         skipped_symbols = collided - resolved_winners.keys()
 
         for (_symbol, _asset, _region, _tfseg), target in sorted(targets.items()):
