@@ -457,6 +457,14 @@ def migrate(
             if symbol in resolved_winners:
                 winner = resolved_winners[symbol]
                 if (asset_class, str(target["region"])) != winner:
+                    # The losing copy's targets are dropped by the
+                    # resolution — record each one so a timeframe the
+                    # winner lacks is visible in the report, not silent.
+                    report.skipped.append(
+                        f"{source}: {symbol}/{target['timeframe']}: "
+                        f"superseded by collision winner {winner}"
+                    )
+                    report.per_source[source]["skipped"] += 1
                     continue
                 asset_class = "etf"
             timeframe = str(target["timeframe"])
