@@ -982,12 +982,7 @@ def _validate_write_frame(
         raise ValueError(
             "write_frame requires open/high/low/close columns, plain or bid_-prefixed"
         )
-    canonical = frozenset(
-        ("open", "high", "low", "close")
-        if has_plain
-        else ("bid_open", "bid_high", "bid_low", "bid_close")
-    )
-    _validate_ohlc_values(frame, canonical)
+    _validate_ohlc_values(frame)
     timestamps = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
     if timestamps.isna().any():
         raise ValueError("write_frame timestamps must all be valid")
@@ -998,27 +993,24 @@ def _validate_write_frame(
     return frame, timestamps
 
 
-def _validate_ohlc_values(frame: pd.DataFrame, canonical: frozenset[str]) -> None:
-    """Null/inf policy for OHLC columns.
+def _validate_ohlc_values(frame: pd.DataFrame) -> None:
+    """OHLC columns must be numeric; ±inf is never a valid price.
 
-    Canonical columns (plain, or ``bid_`` when there is no plain side) must
-    be fully populated — they feed the engines directly. An auxiliary side
-    (``ask_*``, or ``bid_*`` alongside plain) that is ENTIRELY null carries
-    no information, same as an absent column (all-NaN ``ask_*`` means
-    ``single_price``); a PARTIALLY null side is a data hole that would
-    poison side-aware fills, so it is rejected. Values are coerced with
-    ``to_numeric`` first, so non-numeric sentinels (``"inf"``, ``"abc"``)
-    count as nulls and ±inf in any representation is rejected. ``volume``
+    NaN is the missing-bar convention — engines handle gapped and sparse
+    data (including partially null auxiliary sides), so it is allowed in
+    every position. Values are coerced with ``to_numeric`` so non-numeric
+    sentinels (``"abc"``) are rejected as corrupt rather than silently
+    becoming NaN, while ``"inf"`` parses to a non-finite value. ``volume``
     is exempt: it is optional and legitimately NaN for no-volume
     instruments.
     """
     for column in frame.columns:
         if column not in _OHLC_PRICE_COLUMNS:
             continue
-        numeric = pd.to_numeric(frame[column], errors="coerce")
-        nulls = numeric.isna()
-        if nulls.any() and (column in canonical or not nulls.all()):
-            raise ValueError(f"write_frame {column} contains nulls")
+        raw = frame[column]
+        numeric = pd.to_numeric(raw, errors="coerce")
+        if (numeric.isna() & raw.notna()).any():
+            raise ValueError(f"write_frame {column} contains non-numeric values")
         if numeric.isin([float("inf"), float("-inf")]).any():
             raise ValueError(f"write_frame {column} contains non-finite values")
 

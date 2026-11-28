@@ -305,33 +305,19 @@ class TestWriteFrame:
             pd.DataFrame({"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]}),
             _frame(periods=2).iloc[::-1].reset_index(drop=True),
             _frame(periods=3).assign(timestamp=lambda d: d["timestamp"].iloc[0]),
-            _frame(periods=3).assign(close=[1.0, float("nan"), 3.0]),
             _frame(periods=3).assign(close=[1.0, float("inf"), 3.0]),
             _frame(periods=3).assign(close=[1.0, float("-inf"), 3.0]),
             _frame(periods=3).assign(close=["1.0", "inf", "3.0"]),
             _frame(periods=3).assign(close=["1.0", "not-a-number", "3.0"]),
-            _frame(periods=3, prefix="bid_").assign(
-                bid_close=[1.0, float("nan"), 3.0]
-            ),
-            _frame(periods=3, prefix="bid_").assign(
-                ask_open=1.0,
-                ask_high=1.1,
-                ask_low=0.9,
-                ask_close=[1.0, float("nan"), 1.2],
-                ask_volume=10.0,
-            ),
         ],
         ids=[
             "no-timestamp",
             "unsorted",
             "duplicate-timestamps",
-            "nan-ohlc",
             "inf-ohlc",
             "neg-inf-ohlc",
             "string-inf-ohlc",
             "non-numeric-ohlc",
-            "nan-bid-ohlc",
-            "nan-ask-ohlc",
         ],
     )
     def test_invalid_frames_rejected(self, tmp_path: Path, frame: pd.DataFrame) -> None:
@@ -346,10 +332,21 @@ class TestWriteFrame:
         )
         assert path.is_file()
 
+    def test_nan_ohlc_accepted_as_missing_bar(self, tmp_path: Path) -> None:
+        """NaN OHLC is the missing-bar convention: engines handle gapped
+        and sparse data, so ``write_frame`` stores it — only non-numeric
+        and ±inf values are rejected."""
+        frame = _frame(periods=3)
+        frame.loc[1, "close"] = float("nan")
+        path = ohlcv_store.write_frame(
+            tmp_path, "src", "SYM", "1h", frame, asset_class="equity"
+        )
+        assert path.is_file()
+
     def test_all_nan_auxiliary_side_accepted(self, tmp_path: Path) -> None:
         """An entirely-NaN ask side carries no two-sided information — the
         same convention as absent columns (``single_price``), not a data
-        hole. Only PARTIALLY null OHLC columns are rejected."""
+        hole."""
         frame = _frame(prefix="bid_")
         for column in ("ask_open", "ask_high", "ask_low", "ask_close"):
             frame[column] = float("nan")

@@ -357,24 +357,22 @@ def test_mixed_case_symbol_variants_cannot_overwrite_each_other(
     assert str(entry.first).startswith("2020-01-01")
 
 
-def test_nan_ohlc_is_a_failure_not_a_written_bar(tmp_path: Path) -> None:
-    """Null OHLC must fail loudly: a NaN bar silently poisons backtests.
+def test_non_finite_ohlc_is_a_failure_not_a_written_bar(tmp_path: Path) -> None:
+    """Non-finite OHLC must fail loudly: an inf bar silently poisons
+    backtests. NaN is the missing-bar convention and migrates fine.
 
-    ``_merge_side_frames`` outer-merges split bid/ask sides on timestamp;
-    misaligned coverage leaves NaN in the canonical columns, which
-    ``write_frame`` used to accept. ``--dry-run`` and the real run must
-    both report it as a failure.
+    ``--dry-run`` and the real run must both report it as a failure.
     """
     src = tmp_path / "old" / "ohlcv"
     frame = _frame(periods=3, freq="D")
-    frame.loc[1, "close"] = float("nan")
-    _write_old(src, "yfinance", "equity", "US", "NANX", "1d.parquet", frame=frame)
+    frame.loc[1, "close"] = float("inf")
+    _write_old(src, "yfinance", "equity", "US", "INFX", "1d.parquet", frame=frame)
 
     for dry, dst in ((True, tmp_path / "dry" / "ohlcv"), (False, tmp_path / "real" / "ohlcv")):
         report = migrate(src, dst, dry_run=dry)
-        assert any("NANX" in item for item in report.failures)
+        assert any("INFX" in item for item in report.failures)
         assert not report.written
-        assert not (dst / "yfinance" / "NANX").exists()
+        assert not (dst / "yfinance" / "INFX").exists()
 
 
 def test_resolved_collision_reports_each_dropped_loser_target(
