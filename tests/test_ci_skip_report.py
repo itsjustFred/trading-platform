@@ -268,11 +268,14 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     )
     # Recursive: a contract module in a subdirectory is discovered too.
     test_modules = {
-        p.stem for p in fakes_test_dir.rglob("test_*.py")
+        p.stem
+        for pattern in ("test_*.py", "*_test.py")
+        for p in fakes_test_dir.rglob(pattern)
     }
     # Exact set, not just non-empty: a renamed contract module (``test_x``
-    # that no longer matches ``test_*.py``, or a move out of tests/fakes)
-    # must fail here rather than slip past a vacuous subset check. Adding
+    # matching neither ``python_files`` pattern, or a move out of
+    # tests/fakes) must fail here rather than slip past a vacuous subset
+    # check. Adding
     # a broker fake is a deliberate act — update this set with it.
     assert test_modules == {"test_alpaca", "test_ctrader"}
     # The gated leaf set is exactly the contract modules: helper stems

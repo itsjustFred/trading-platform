@@ -22,15 +22,16 @@ _SUSPECT_OPTION = re.compile(
 )
 # Same idea for environment, kept narrow enough to survive a normal shell:
 # PYTEST*-prefixed keys with a parallelism substring, any key naming XDIST,
-# a ``*_WORKERS`` suffix (``N_WORKERS``, ``CI_WORKERS``), or a key that is
-# *exactly* a parallelism word (``PARALLEL``, ``N_JOBS``, ``THREADS``).
-# Substring matching is avoided for the last group — ``OMP_NUM_THREADS``
-# and ``CI_JOB_ID`` are ordinary CI variables, not parallelism requests.
+# or a key carrying a parallelism word as a whole ``_``-separated segment
+# (``PARALLEL``, ``CI_PARALLEL``, ``N_JOBS``, ``MY_WORKERS``). Segment
+# matching catches prefixed spellings a bare-exact check misses, while
+# ``CI_JOB_ID`` (JOB, not JOBS), ``NUMBER_OF_PROCESSORS`` (PROCESSORS) and
+# ``OMP_NUM_THREADS`` stay safe — thread-count variables are too common
+# in CI shells to treat as a pytest parallelism request.
 _SUSPECT_ENV = re.compile(
-    r"(?:^PYTEST.*(?:WORKER|PROCESS|PARALLEL|CONCURREN|JOB|FORK|THREAD))"
+    r"(?:^PYTEST.*(?:WORKER|PROCESS|PARALLEL|CONCURREN|JOB|FORK|THREAD|SHARD|SLOT))"
     r"|(?:^|[^A-Za-z0-9])XDIST(?:[^A-Za-z0-9]|$)"
-    r"|_WORKERS?$"
-    r"|^(?:N_)?(?:PARALLEL|CONCURRENCY|JOBS?|WORKERS?|PROCESSES?|FORKS?|THREADS?)$",
+    r"|(?:^|_)(?:WORKERS?|PROCESSES?|PARALLEL|CONCURREN\w*|JOBS|FORKS?|SHARDS?|SLOTS?)(?:_|$)",
     re.IGNORECASE,
 )
 

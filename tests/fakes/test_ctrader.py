@@ -963,6 +963,7 @@ def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
         (["-n", "auto"], {}),
         # Parallelism can also arrive purely through the environment.
         ([], {"PARALLEL": "4"}),
+        ([], {"CI_PARALLEL": "4"}),
         ([], {"N_JOBS": "4"}),
         ([], {"XDIST_NUM_WORKERS": "gw0"}),
         ([], {"MY_WORKERS": "gw0"}),
