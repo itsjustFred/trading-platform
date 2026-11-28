@@ -428,7 +428,14 @@ def migrate(
                 and classes <= {"equity", "etf", "index"}
                 and len(regions) == 1
             ):
-                winner = _collision_winner(targets, symbol, metas)
+                try:
+                    winner = _collision_winner(targets, symbol, metas)
+                except Exception as exc:
+                    # Coverage that cannot be measured fails the run
+                    # cleanly: no copy is written and the rest migrates.
+                    report.failures.append(f"{source}: symbol {symbol}: {exc}")
+                    report.per_source[source]["failed"] += 1
+                    continue
                 resolved_winners[symbol] = winner
                 report.resolved.append(
                     f"{source}: symbol {symbol} resolved to {winner} as etf"

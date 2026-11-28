@@ -67,6 +67,13 @@ __all__ = [
 
 _PLATFORM_TIMEFRAMES = frozenset(VALID_TIMEFRAMES)
 
+#: OHLC price column names across all sides a frame may carry.
+_OHLC_PRICE_COLUMNS = frozenset(
+    f"{prefix}{name}"
+    for prefix in ("", "bid_", "ask_")
+    for name in ("open", "high", "low", "close")
+)
+
 #: File-token spellings, derived from the platform timeframe strings so the
 #: two can never disagree: ``1m``→``M1``, ``1h``→``H1``, ``1w``→``W1``,
 #: ``tick``→``TICK``, ``s1``→``S1``.
@@ -975,13 +982,22 @@ def _validate_write_frame(
         raise ValueError(
             "write_frame requires open/high/low/close columns, plain or bid_-prefixed"
         )
-    canonical = (
+    # Null OHLC policy: canonical columns (plain, or bid_ when there is no
+    # plain side) must be fully populated — they feed the engines
+    # directly. An auxiliary side (ask_*, or bid_* alongside plain) that
+    # is ENTIRELY null carries no information, same as an absent column
+    # (all-NaN ask_* means single_price); a PARTIALLY null side is a data
+    # hole that would poison side-aware fills, so it is rejected.
+    canonical = frozenset(
         ("open", "high", "low", "close")
         if has_plain
         else ("bid_open", "bid_high", "bid_low", "bid_close")
     )
-    for column in canonical:
-        if frame[column].isna().any():
+    for column in frame.columns:
+        if column not in _OHLC_PRICE_COLUMNS:
+            continue
+        nulls = frame[column].isna()
+        if nulls.any() and (column in canonical or not nulls.all()):
             raise ValueError(f"write_frame {column} contains nulls")
     timestamps = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
     if timestamps.isna().any():

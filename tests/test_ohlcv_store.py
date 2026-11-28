@@ -338,6 +338,18 @@ class TestWriteFrame:
         )
         assert path.is_file()
 
+    def test_all_nan_auxiliary_side_accepted(self, tmp_path: Path) -> None:
+        """An entirely-NaN ask side carries no two-sided information — the
+        same convention as absent columns (``single_price``), not a data
+        hole. Only PARTIALLY null OHLC columns are rejected."""
+        frame = _frame(prefix="bid_")
+        for column in ("ask_open", "ask_high", "ask_low", "ask_close"):
+            frame[column] = float("nan")
+        path = ohlcv_store.write_frame(
+            tmp_path, "src", "SYM", "1h", frame, asset_class="forex"
+        )
+        assert path.is_file()
+
     def test_symbol_is_stored_uppercased(self, tmp_path: Path) -> None:
         """Writers canonicalize the symbol key: ``spy`` and ``SPY`` are one
         dataset, not two manifest entries ``find_dataset`` could split a
