@@ -4,8 +4,9 @@ HuggingFace OHLCV downloader for mito0o852/OHLCV-1m.
 The upstream dataset is published as monthly parquet files:
   https://huggingface.co/datasets/mito0o852/OHLCV-1m/resolve/main/data/ohlcv_YYYY-MM.parquet
 
-Canonical output path:
-  {output_dir}/ohlcv/huggingface/equity/US/{symbol}/{timeframe}.parquet
+Canonical output path (manifest layout, shared.ohlcv_store):
+  {output_dir}/ohlcv/huggingface/{SYMBOL}/{SYMBOL}_{TF}.parquet
+with asset_class="equity" and region="US" recorded in manifest.json.
 """
 
 from __future__ import annotations

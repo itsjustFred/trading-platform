@@ -1,8 +1,9 @@
 """
 Alpaca historical stock bars downloader.
 
-Canonical output path:
-  {output_dir}/ohlcv/alpaca/equity/US/{symbol}/{timeframe}.parquet
+Canonical output path (manifest layout, shared.ohlcv_store):
+  {output_dir}/ohlcv/alpaca/{SYMBOL}/{SYMBOL}_{TF}.parquet
+with asset_class="equity" and region="US" recorded in manifest.json.
 """
 
 from __future__ import annotations

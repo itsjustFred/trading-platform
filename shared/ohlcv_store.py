@@ -61,11 +61,30 @@ __all__ = [
     "tf_token",
     "timestamp_bounds",
     "validate_manifest",
+    "validate_write_frame",
     "write_frame",
     "write_manifest",
 ]
 
 _PLATFORM_TIMEFRAMES = frozenset(VALID_TIMEFRAMES)
+
+#: OHLC side prefixes a frame may carry; every derived column set below
+#: comes from this one list so a new side cannot bypass validation.
+_SIDE_PREFIXES = ("", "bid_", "ask_")
+
+#: OHLC price column names across all sides a frame may carry.
+_OHLC_PRICE_COLUMNS = frozenset(
+    f"{prefix}{name}"
+    for prefix in _SIDE_PREFIXES
+    for name in ("open", "high", "low", "close")
+)
+
+#: Columns whose values must be numeric and finite-or-NaN. NaN volume is
+#: legitimate (no-volume instruments), but a non-numeric or ±inf value is
+#: corrupt and could poison volume-based sizing.
+_VALUE_CHECKED_COLUMNS = _OHLC_PRICE_COLUMNS | frozenset(
+    f"{prefix}volume" for prefix in _SIDE_PREFIXES
+)
 
 #: File-token spellings, derived from the platform timeframe strings so the
 #: two can never disagree: ``1m``→``M1``, ``1h``→``H1``, ``1w``→``W1``,
@@ -985,6 +1004,7 @@ def _validate_write_frame(
         raise ValueError(
             "write_frame requires open/high/low/close columns, plain or bid_-prefixed"
         )
+    _validate_ohlc_values(frame)
     timestamps = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
     if timestamps.isna().any():
         raise ValueError("write_frame timestamps must all be valid")
@@ -993,6 +1013,39 @@ def _validate_write_frame(
     if not timestamps.is_monotonic_increasing:
         raise ValueError("write_frame timestamps must be sorted ascending")
     return frame, timestamps
+
+
+def _validate_ohlc_values(frame: pd.DataFrame) -> None:
+    """OHLC columns must be numeric; ±inf is never a valid price.
+
+    NaN is the missing-bar convention — engines handle gapped and sparse
+    data (including partially null auxiliary sides), so it is allowed in
+    every position. Values are coerced with ``to_numeric`` so non-numeric
+    sentinels (``"abc"``) are rejected as corrupt rather than silently
+    becoming NaN, while ``"inf"`` parses to a non-finite value. ``volume``
+    is checked too — NaN stays allowed for no-volume instruments.
+    """
+    for column in frame.columns:
+        if column not in _VALUE_CHECKED_COLUMNS:
+            continue
+        raw = frame[column]
+        numeric = pd.to_numeric(raw, errors="coerce")
+        if (numeric.isna() & raw.notna()).any():
+            raise ValueError(f"write_frame {column} contains non-numeric values")
+        if numeric.isin([float("inf"), float("-inf")]).any():
+            raise ValueError(f"write_frame {column} contains non-finite values")
+
+
+def validate_write_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """The :func:`write_frame` column/timestamp contract, without writing.
+
+    Returns the lowercased frame ``write_frame`` would store and raises
+    ``ValueError`` on the same violations, so callers (the layout
+    migration's ``--dry-run``) can prove a frame is writable without
+    touching disk.
+    """
+    checked, _timestamps = _validate_write_frame(frame)
+    return checked
 
 
 def write_frame(

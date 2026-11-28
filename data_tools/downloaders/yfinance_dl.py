@@ -1,8 +1,9 @@
 """
 Yahoo Finance downloader for US equity OHLCV data.
 
-Stores data under canonical path:
-  {output_dir}/ohlcv/yfinance/equity/US/{symbol}/{timeframe}.parquet
+Stores data under the manifest layout (shared.ohlcv_store):
+  {output_dir}/ohlcv/yfinance/{SYMBOL}/{SYMBOL}_{TF}.parquet
+with asset_class="equity" and region="US" recorded in manifest.json.
 
 Supported timeframes:
   1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w (accepts alias: 1wk)
