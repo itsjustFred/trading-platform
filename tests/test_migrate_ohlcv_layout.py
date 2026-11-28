@@ -354,6 +354,47 @@ def test_nan_ohlc_is_a_failure_not_a_written_bar(tmp_path: Path) -> None:
         assert not (dst / "yfinance" / "NANX").exists()
 
 
+def test_resolved_collision_reports_each_dropped_loser_target(
+    tmp_path: Path,
+) -> None:
+    """Losing copies of a resolved collision are reported, not silent.
+
+    The winner keeps only ITS (asset_class, region) targets; a loser copy
+    carrying a timeframe the winner lacks would lose that dataset
+    entirely. Every superseded target must appear in ``report.skipped``.
+    """
+    src = tmp_path / "old" / "ohlcv"
+    # etf copy has the earliest first timestamp → wins the collision.
+    _write_old(
+        src, "yfinance", "etf", "US", "DROP", "1d.parquet",
+        frame=_frame(periods=8, start="2020-01-01", freq="D"),
+    )
+    _write_old(
+        src, "yfinance", "equity", "US", "DROP", "1d.parquet",
+        frame=_frame(periods=3, start="2024-01-01", freq="D"),
+    )
+    # The loser carries an extra timeframe the winner does not have.
+    _write_old(
+        src, "yfinance", "equity", "US", "DROP", "1h.parquet",
+        frame=_frame(periods=3),
+    )
+
+    dst = tmp_path / "new" / "ohlcv"
+    report = migrate(src, dst, sources=["yfinance"])
+
+    assert len(report.resolved) == 1
+    dropped = [item for item in report.skipped if "DROP" in item]
+    assert any("DROP/1d" in item for item in dropped)
+    assert any("DROP/1h" in item for item in dropped)
+    assert report.per_source["yfinance"]["skipped"] == 2
+    # Only the winner's dataset is written — and it is labelled etf.
+    assert (dst / "yfinance" / "DROP" / "DROP_D1.parquet").is_file()
+    assert not (dst / "yfinance" / "DROP" / "DROP_H1.parquet").exists()
+    manifest = ohlcv_store.read_manifest(tmp_path / "new", "yfinance")
+    assert manifest["DROP"]["asset_class"] == "etf"
+    assert set(manifest["DROP"]["files"]) == {"DROP_D1.parquet"}
+
+
 def test_non_equity_etf_index_collision_still_fails_loudly(tmp_path: Path) -> None:
     """Collisions outside {equity, etf, index} — and {equity, index} with no
     etf copy — are still reported and skipped."""
