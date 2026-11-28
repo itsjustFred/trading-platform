@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import fnmatch
+import importlib
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from scripts.ci.skip_report import (
     ALLOWED_SKIPS,
@@ -655,6 +658,38 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
                 )
     assert not is_money_path("tests.test_safe_path")
     assert not is_money_path("tests.strategies.test_channel_breakout")
+
+
+def test_a_drifted_fakes_contract_set_fails_the_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The import-time floor check must actually fire, not just exist.
+
+    A contract module added or renamed under ``tests/fakes`` makes the
+    discovered set differ from ``_FAKES_FLOOR``; the module import must
+    raise rather than let the new module escape the money-path gate.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    drifted = [
+        Path("/nonexistent/test_alpaca.py"),
+        Path("/nonexistent/test_ctrader.py"),
+        Path("/nonexistent/test_new_fake.py"),
+    ]
+    real_rglob = Path.rglob
+
+    def rglob(self: Path, pattern: str):
+        if self == skip_report._FAKES_TEST_DIR:
+            return iter(drifted)
+        return real_rglob(self, pattern)
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+    try:
+        with pytest.raises(RuntimeError, match="contract-module set changed"):
+            importlib.reload(skip_report)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(skip_report)
 
 
 def test_is_allowed_skip_is_scoped_to_the_emitting_module() -> None:
