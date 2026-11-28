@@ -11,9 +11,9 @@ import pytest
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    if not config.pluginmanager.hasplugin("xdist"):
-        return
-    if config.getoption("numprocesses"):
+    # ``numprocesses`` is asked for regardless of which plugin registered
+    # it: an xdist-less parallel runner must not slip past the guard.
+    if config.getoption("numprocesses", None):
         raise pytest.UsageError(
             "tests/fakes must run serially: the fakes patch sys.modules "
             "and keep per-instance broker state (see README.md)"

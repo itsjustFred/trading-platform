@@ -445,6 +445,15 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     )
     _COMMAND_SEP = re.compile(r"[;&|]+")
     _INTERPRETER = re.compile(r"python|executable", re.IGNORECASE)
+    # A contract test must live under tests/fakes: anywhere else its
+    # classname loses the ``fakes`` segment and, named differently, the
+    # leaf fallback too — the money-path gate would never see it. Any
+    # import spelling that reaches the fakes package counts.
+    _FAKE_IMPORT = re.compile(
+        r"\bfrom\s+\.*(?:tests\.)?fakes[.\s]"
+        r"|\bimport\s+\.*(?:tests\.)?fakes[.\s]"
+        r"|\bfrom\s+tests\s+import\s+[^\n]*\bfakes\b"
+    )
 
     def _markexpr_hit(text: str) -> bool:
         for match in positive_markexpr.finditer(text):
@@ -552,6 +561,17 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         assert not _broad_hit(raw), (
             f"{rel} may broadly deselect tests/fakes"
         )
+        name = rel.rsplit("/", 1)[-1]
+        if (
+            name.startswith("test_")
+            and name.endswith(".py")
+            and not rel.startswith("tests/fakes/")
+            and _FAKE_IMPORT.search(raw)
+        ):
+            raise AssertionError(
+                f"{rel} imports the broker fakes outside tests/fakes: "
+                "its contract tests would lose money-path gating"
+            )
         if _is_invocation_surface(rel):
             for line in raw.splitlines():
                 line = line.strip()
