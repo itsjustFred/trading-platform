@@ -309,6 +309,13 @@ class TestWriteFrame:
             _frame(periods=3, prefix="bid_").assign(
                 bid_close=[1.0, float("nan"), 3.0]
             ),
+            _frame(periods=3, prefix="bid_").assign(
+                ask_open=1.0,
+                ask_high=1.1,
+                ask_low=0.9,
+                ask_close=[1.0, float("nan"), 1.2],
+                ask_volume=10.0,
+            ),
         ],
         ids=[
             "no-timestamp",
@@ -316,6 +323,7 @@ class TestWriteFrame:
             "duplicate-timestamps",
             "nan-ohlc",
             "nan-bid-ohlc",
+            "nan-ask-ohlc",
         ],
     )
     def test_invalid_frames_rejected(self, tmp_path: Path, frame: pd.DataFrame) -> None:
