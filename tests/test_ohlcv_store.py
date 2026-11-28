@@ -306,6 +306,8 @@ class TestWriteFrame:
             _frame(periods=2).iloc[::-1].reset_index(drop=True),
             _frame(periods=3).assign(timestamp=lambda d: d["timestamp"].iloc[0]),
             _frame(periods=3).assign(close=[1.0, float("nan"), 3.0]),
+            _frame(periods=3).assign(close=[1.0, float("inf"), 3.0]),
+            _frame(periods=3).assign(close=[1.0, float("-inf"), 3.0]),
             _frame(periods=3, prefix="bid_").assign(
                 bid_close=[1.0, float("nan"), 3.0]
             ),
@@ -322,6 +324,8 @@ class TestWriteFrame:
             "unsorted",
             "duplicate-timestamps",
             "nan-ohlc",
+            "inf-ohlc",
+            "neg-inf-ohlc",
             "nan-bid-ohlc",
             "nan-ask-ohlc",
         ],
