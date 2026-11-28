@@ -999,6 +999,8 @@ def _validate_write_frame(
         nulls = frame[column].isna()
         if nulls.any() and (column in canonical or not nulls.all()):
             raise ValueError(f"write_frame {column} contains nulls")
+        if frame[column].isin([float("inf"), float("-inf")]).any():
+            raise ValueError(f"write_frame {column} contains non-finite values")
     timestamps = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
     if timestamps.isna().any():
         raise ValueError("write_frame timestamps must all be valid")
