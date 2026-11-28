@@ -58,6 +58,12 @@ SOURCE = "dukascopy"
 DATASET_START = date(2015, 1, 1)
 MANIFEST_NAME = "manifest.json"
 
+# Every instrument the pipeline can emit must classify in the store's
+# dukascopy fallback, or manifests would publish with an empty asset_class.
+assert all(
+    ohlcv_store.default_asset_class(SOURCE, s) for s in CANONICAL_SYMBOLS
+), "dukascopy instruments missing a store asset class"
+
 #: ``--full`` refuses to publish when the rebuilt M1 has fewer than this
 #: fraction of the rows the manifest claimed — a guard against a truncated
 #: fetch silently shrinking the dataset.
@@ -756,8 +762,9 @@ def _repair_symbol(
 def _clean_stale_tmps(src_dir: Path) -> int:
     """Remove leftover publish temps from an interrupted run.
 
-    Only files matching the pipeline's own temp naming are touched, so a
-    foreign ``*.tmp`` scratch file in the dataset tree is left alone.
+    Only files matching the pipeline/store temp naming (``*.parquet.*.tmp``
+    and ``.manifest.json.*.tmp`` — a reserved scratch pattern) are touched;
+    any other ``*.tmp`` file in the dataset tree is left alone.
     """
     removed = 0
     candidates = list(src_dir.glob(f".{MANIFEST_NAME}.*.tmp"))
