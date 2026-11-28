@@ -4,6 +4,15 @@ The fakes patch ``sys.modules`` and keep per-instance broker state; running
 them under a parallel pytest runner would race. Refuse any worker request
 here so a future CI speed-up cannot silently parallelise these contract
 tests, whichever plugin or spelling asks for it.
+
+Coverage, honestly stated: the guard inspects registered option names,
+raw CLI args (which include environment- and ini-supplied options —
+pytest expands both into ``config.args``), ini/``-o`` keys, and the
+environment. It is vocabulary-based, not proof: a parallel runner whose
+option, ini key and env var all avoid the suspect words would slip past.
+That residual is accepted because pytest has no built-in parallelism —
+activation always flows through one of those channels — and the
+subprocess contract test pins the spellings CI could plausibly adopt.
 """
 
 from __future__ import annotations
@@ -36,6 +45,15 @@ _SUSPECT_ENV = re.compile(
 )
 
 
+# ``-n``/``-j`` short spellings must be the whole option token: ``-n2`` and
+# ``-n=2`` ask for workers, but a hypothetical ``-name=...`` flag must not
+# read as one.
+_NJ_SHORT = re.compile(r"^-[nj](?:\d|=|$)")
+# Ini values that mean "off" — a suspect-named key set to one of these is
+# not a parallelism request.
+_INI_FALSY = frozenset({"", "0", "false", "no", "off", "none"})
+
+
 def _asks_for_workers(config: pytest.Config) -> bool:
     for name, value in vars(config.option).items():
         if _SUSPECT_OPTION.search(name) and value:
@@ -54,10 +72,23 @@ def _asks_for_workers(config: pytest.Config) -> bool:
         # Match the option name only: ``--timeout-method=thread`` carries
         # "thread" as a value, not a parallelism request.
         name = text.split("=", 1)[0]
-        if _SUSPECT_OPTION.search(name) or (
-            (text.startswith("-n") or text.startswith("-j"))
-            and not text.startswith("--")
-        ):
+        if _SUSPECT_OPTION.search(name) or _NJ_SHORT.match(text):
+            return True
+    # Ini keys and ``-o`` overrides are the other activation channel: a
+    # plugin can enable parallelism without any CLI flag. ``_inicfg`` is
+    # pytest-internal (the public ``inicfg`` proxy is deprecated); if a
+    # pytest upgrade removes it the guard cannot inspect this channel, so
+    # it fails closed rather than run unverified.
+    entries = getattr(config, "_inicfg", None)
+    if entries is None:
+        return True
+    if not isinstance(entries, dict):
+        return True
+    for key, entry in entries.items():
+        if not _SUSPECT_OPTION.search(str(key)):
+            continue
+        value = getattr(entry, "value", entry)
+        if str(value).strip().lower() not in _INI_FALSY:
             return True
     return False
 

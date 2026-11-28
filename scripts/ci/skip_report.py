@@ -56,6 +56,8 @@ if not _FAKES_TEST_DIR.is_dir():
 # The expected contract-module set is pinned exactly: adding a broker fake
 # or renaming one is a deliberate act that must update this floor, so a
 # contract test cannot appear or disappear without a gate-visible change.
+# The ``!=`` below is load-bearing — weakening it to a subset check would
+# let a new contract module lose money-path gating silently.
 # Both of pytest's default test-file globs: a contract module named
 # ``alpaca_test.py`` is collected exactly like ``test_alpaca.py``.
 _discovered_tests = {

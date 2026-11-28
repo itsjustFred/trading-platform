@@ -961,6 +961,9 @@ def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
         (["-n", "2"], {}),
         (["--numprocesses=2"], {}),
         (["-n", "auto"], {}),
+        # An ini/``-o`` key is the other activation channel: no CLI flag
+        # needed for a plugin to turn parallelism on.
+        (["-o", "workers=4"], {}),
         # Parallelism can also arrive purely through the environment.
         ([], {"PARALLEL": "4"}),
         ([], {"CI_PARALLEL": "4"}),
