@@ -317,6 +317,8 @@ def _parquet_first_rows(path: Path) -> tuple[pd.Timestamp, int]:
         raise ValueError(f"cannot read parquet metadata from {path}: {exc}") from exc
     bounds = ohlcv_store.timestamp_bounds(path)
     if bounds is not None:
+        if pd.isna(bounds[0]):
+            raise ValueError(f"cannot read timestamps from {path}: NaT bound")
         return bounds[0], rows
     try:
         frame = pd.read_parquet(path, columns=["timestamp"])
@@ -325,6 +327,8 @@ def _parquet_first_rows(path: Path) -> tuple[pd.Timestamp, int]:
         # copy from the collision winner pick — abort the migration loudly.
         raise ValueError(f"cannot read timestamps from {path}: {exc}") from exc
     first = pd.Timestamp(frame["timestamp"].min())
+    if pd.isna(first):
+        raise ValueError(f"cannot read timestamps from {path}: all-NaT timestamps")
     if first.tzinfo is None:
         first = first.tz_localize("UTC")
     else:
@@ -490,6 +494,14 @@ def migrate(
                 report.per_source[source]["skipped"] += 1
                 continue
             if symbol in skipped_symbols:
+                # Unresolvable collision: every target of the symbol is
+                # dropped — enumerate each one like the resolved-loser
+                # path so nothing disappears silently.
+                report.skipped.append(
+                    f"{source}: {symbol}/{target['timeframe']}: "
+                    "unresolvable collision; dropped"
+                )
+                report.per_source[source]["skipped"] += 1
                 continue
             asset_class = str(target["asset_class"])
             if symbol in resolved_winners:
