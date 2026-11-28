@@ -300,6 +300,60 @@ def test_write_failure_makes_cli_exit_nonzero(
     assert "failed" in out
 
 
+def test_mixed_case_symbol_variants_cannot_overwrite_each_other(
+    tmp_path: Path,
+) -> None:
+    """``spy`` and ``SPY`` are ONE symbol in the store (writers uppercase).
+
+    Old-layout dirs are never case-normalized before collision grouping,
+    so case variants used to land in separate targets and both write to
+    the same ``SPY`` path — the second silently overwriting the first.
+    They must group as one symbol and go through the collision rule.
+    """
+    src = tmp_path / "old" / "ohlcv"
+    _write_old(
+        src, "yfinance", "equity", "US", "spy", "1d.parquet",
+        frame=_frame(periods=2, start="2020-01-01", freq="D"),
+    )
+    _write_old(
+        src, "yfinance", "etf", "US", "SPY", "1d.parquet",
+        frame=_frame(periods=5, start="2024-01-01", freq="D"),
+    )
+
+    dst = tmp_path / "new" / "ohlcv"
+    report = migrate(src, dst, sources=["yfinance"])
+
+    # One resolved collision, one written dataset — never two writes.
+    assert report.collisions == []
+    assert len(report.resolved) == 1
+    assert len(report.written) == 1
+    manifest = ohlcv_store.read_manifest(tmp_path / "new", "yfinance")
+    assert manifest["SPY"]["asset_class"] == "etf"
+    entry = ohlcv_store.find_dataset(tmp_path / "new", "SPY", "1d", data_source="yfinance")
+    assert entry is not None
+    assert str(entry.first).startswith("2020-01-01")
+
+
+def test_nan_ohlc_is_a_failure_not_a_written_bar(tmp_path: Path) -> None:
+    """Null OHLC must fail loudly: a NaN bar silently poisons backtests.
+
+    ``_merge_side_frames`` outer-merges split bid/ask sides on timestamp;
+    misaligned coverage leaves NaN in the canonical columns, which
+    ``write_frame`` used to accept. ``--dry-run`` and the real run must
+    both report it as a failure.
+    """
+    src = tmp_path / "old" / "ohlcv"
+    frame = _frame(periods=3, freq="D")
+    frame.loc[1, "close"] = float("nan")
+    _write_old(src, "yfinance", "equity", "US", "NANX", "1d.parquet", frame=frame)
+
+    for dry, dst in ((True, tmp_path / "dry" / "ohlcv"), (False, tmp_path / "real" / "ohlcv")):
+        report = migrate(src, dst, dry_run=dry)
+        assert any("NANX" in item for item in report.failures)
+        assert not report.written
+        assert not (dst / "yfinance" / "NANX").exists()
+
+
 def test_non_equity_etf_index_collision_still_fails_loudly(tmp_path: Path) -> None:
     """Collisions outside {equity, etf, index} — and {equity, index} with no
     etf copy — are still reported and skipped."""

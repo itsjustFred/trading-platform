@@ -305,8 +305,18 @@ class TestWriteFrame:
             pd.DataFrame({"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]}),
             _frame(periods=2).iloc[::-1].reset_index(drop=True),
             _frame(periods=3).assign(timestamp=lambda d: d["timestamp"].iloc[0]),
+            _frame(periods=3).assign(close=[1.0, float("nan"), 3.0]),
+            _frame(periods=3, prefix="bid_").assign(
+                bid_close=[1.0, float("nan"), 3.0]
+            ),
         ],
-        ids=["no-timestamp", "unsorted", "duplicate-timestamps"],
+        ids=[
+            "no-timestamp",
+            "unsorted",
+            "duplicate-timestamps",
+            "nan-ohlc",
+            "nan-bid-ohlc",
+        ],
     )
     def test_invalid_frames_rejected(self, tmp_path: Path, frame: pd.DataFrame) -> None:
         with pytest.raises(ValueError):
