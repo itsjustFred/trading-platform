@@ -261,6 +261,12 @@ def _collect_source(
             skipped.append(f"{source}: unrecognized file {parquet}")
             continue
         asset_class, region, symbol, timeframe, segment = classified
+        # Canonical store spellings (symbol upper, class/region lower) so
+        # case variants of one ticker group into a single collision
+        # candidate instead of overwriting each other at write time.
+        asset_class = asset_class.strip().lower()
+        region = region.strip().lower()
+        symbol = symbol.strip().upper()
         stem = parquet.name[: -len(_PARQUET_SUFFIX)]
         prefix = f"{symbol}_"
         if stem.lower().startswith(prefix.lower()):

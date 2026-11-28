@@ -975,6 +975,14 @@ def _validate_write_frame(
         raise ValueError(
             "write_frame requires open/high/low/close columns, plain or bid_-prefixed"
         )
+    canonical = (
+        ("open", "high", "low", "close")
+        if has_plain
+        else ("bid_open", "bid_high", "bid_low", "bid_close")
+    )
+    for column in canonical:
+        if frame[column].isna().any():
+            raise ValueError(f"write_frame {column} contains nulls")
     timestamps = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
     if timestamps.isna().any():
         raise ValueError("write_frame timestamps must all be valid")
