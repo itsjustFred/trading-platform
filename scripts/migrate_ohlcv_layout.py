@@ -311,8 +311,10 @@ def _parquet_first_rows(path: Path) -> tuple[pd.Timestamp, int]:
     try:
         parquet = pq.ParquetFile(str(path))
         rows = int(parquet.metadata.num_rows)
-    except (OSError, ValueError):
-        rows = 0
+    except (OSError, ValueError) as exc:
+        # Unreadable metadata must not silently zero the row count: it
+        # could lose a coverage tie-break and pick the wrong winner.
+        raise ValueError(f"cannot read parquet metadata from {path}: {exc}") from exc
     bounds = ohlcv_store.timestamp_bounds(path)
     if bounds is not None:
         return bounds[0], rows
@@ -419,6 +421,8 @@ def migrate(
             symbol for symbol, metas in symbol_meta.items() if len(metas) > 1
         }
         resolved_winners: dict[str, tuple[str, str]] = {}
+        failed_symbols: dict[str, str] = {}
+        collision_symbols: set[str] = set()
         for symbol in sorted(collided):
             metas = symbol_meta[symbol]
             classes = {asset_class for asset_class, _region in metas}
@@ -434,6 +438,7 @@ def migrate(
                     # Coverage that cannot be measured fails the run
                     # cleanly: no copy is written and the rest migrates.
                     report.failures.append(f"{source}: symbol {symbol}: {exc}")
+                    failed_symbols[symbol] = str(exc)
                     report.per_source[source]["failed"] += 1
                     continue
                 # ``winner`` must be one of the ORIGINAL (asset_class,
@@ -451,11 +456,28 @@ def migrate(
             report.collisions.append(
                 f"{source}: symbol {symbol} appears under multiple layouts {metas_sorted}; skipped"
             )
+            collision_symbols.add(symbol)
             report.per_source[source]["collisions"] += 1
+        # Every collided symbol must be accounted for: resolved to a
+        # winner, reported as an unresolvable collision, or failed with a
+        # reason — anything else would drop its targets silently.
+        assert collided == (
+            resolved_winners.keys() | failed_symbols.keys() | collision_symbols
+        )
         skipped_symbols = collided - resolved_winners.keys()
 
         for (_symbol, _asset, _region, _tfseg), target in sorted(targets.items()):
             symbol = str(target["symbol"])
+            if symbol in failed_symbols:
+                # A failed resolution drops every target of the symbol —
+                # record each one so the data loss is visible per file,
+                # not only as one aggregate failure line.
+                report.skipped.append(
+                    f"{source}: {symbol}/{target['timeframe']}: "
+                    f"collision resolution failed ({failed_symbols[symbol]}); dropped"
+                )
+                report.per_source[source]["skipped"] += 1
+                continue
             if symbol in skipped_symbols:
                 continue
             asset_class = str(target["asset_class"])

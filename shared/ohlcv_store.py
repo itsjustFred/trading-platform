@@ -74,10 +74,13 @@ _OHLC_PRICE_COLUMNS = frozenset(
     for name in ("open", "high", "low", "close")
 )
 
-#: Columns whose values must be numeric and finite-or-NaN. ``volume`` is
-#: included: NaN is legitimate (no-volume instruments), but a non-numeric
-#: or ±inf volume is corrupt and could poison volume-based sizing.
-_VALUE_CHECKED_COLUMNS = _OHLC_PRICE_COLUMNS | frozenset({"volume"})
+#: Columns whose values must be numeric and finite-or-NaN, across every
+#: side a frame may carry. NaN volume is legitimate (no-volume
+#: instruments), but a non-numeric or ±inf value is corrupt and could
+#: poison volume-based sizing.
+_VALUE_CHECKED_COLUMNS = _OHLC_PRICE_COLUMNS | frozenset(
+    f"{prefix}volume" for prefix in ("", "bid_", "ask_")
+)
 
 #: File-token spellings, derived from the platform timeframe strings so the
 #: two can never disagree: ``1m``→``M1``, ``1h``→``H1``, ``1w``→``W1``,

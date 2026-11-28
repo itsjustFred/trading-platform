@@ -470,6 +470,11 @@ def test_collision_winner_failure_is_reported_not_raised(tmp_path: Path) -> None
 
     assert any("BAD" in item for item in report.failures)
     assert report.per_source["yfinance"]["failed"] == 1
+    # Every dropped target of the failed symbol is recorded, not just the
+    # aggregate failure line.
+    assert any(
+        "BAD" in item and "dropped" in item for item in report.skipped
+    )
     assert not (dst / "yfinance" / "BAD").exists()
     # The rest of the source still migrates.
     assert (dst / "yfinance" / "GOOD" / "GOOD_D1.parquet").is_file()
