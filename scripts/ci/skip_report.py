@@ -45,17 +45,19 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 #: Location contract: every broker-fake contract test must live under
 #: ``tests/fakes``. A contract module placed elsewhere is not discovered by
 #: the glob, carries no ``fakes`` path segment, and would lose money-path
-#: protection silently.
+#: protection silently — so a missing directory fails the import loudly
+#: rather than degrading the gate to the hardcoded floor.
+_FAKES_TEST_DIR = Path(__file__).resolve().parents[2] / "tests" / "fakes"
+if not _FAKES_TEST_DIR.is_dir():
+    raise RuntimeError(
+        "tests/fakes is missing: broker-fake contract tests lost their "
+        "money-path gate"
+    )
 FAKES_TEST_MODULES = frozenset(
     {
         "test_alpaca",
         "test_ctrader",
-        *(
-            path.stem
-            for path in (
-                Path(__file__).resolve().parents[2] / "tests" / "fakes"
-            ).glob("test_*.py")
-        ),
+        *(path.stem for path in _FAKES_TEST_DIR.glob("test_*.py")),
     }
 )
 

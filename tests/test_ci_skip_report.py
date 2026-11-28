@@ -235,6 +235,9 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         Path(__file__).resolve().parents[1] / "tests" / "fakes"
     )
     on_disk = {p.stem for p in fakes_test_dir.glob("test_*.py")}
+    # Non-empty first: a renamed or deleted tests/fakes would make the
+    # subset check below vacuously true while the gate lost its coverage.
+    assert on_disk, "tests/fakes must hold the broker-fake contract tests"
     assert on_disk <= set(FAKES_TEST_MODULES)
     # Pin the pattern itself: dropping the fakes entry while keeping
     # is_money_path green for other modules would silently un-gate them.
