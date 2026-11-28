@@ -67,19 +67,22 @@ __all__ = [
 
 _PLATFORM_TIMEFRAMES = frozenset(VALID_TIMEFRAMES)
 
+#: OHLC side prefixes a frame may carry; every derived column set below
+#: comes from this one list so a new side cannot bypass validation.
+_SIDE_PREFIXES = ("", "bid_", "ask_")
+
 #: OHLC price column names across all sides a frame may carry.
 _OHLC_PRICE_COLUMNS = frozenset(
     f"{prefix}{name}"
-    for prefix in ("", "bid_", "ask_")
+    for prefix in _SIDE_PREFIXES
     for name in ("open", "high", "low", "close")
 )
 
-#: Columns whose values must be numeric and finite-or-NaN, across every
-#: side a frame may carry. NaN volume is legitimate (no-volume
-#: instruments), but a non-numeric or ±inf value is corrupt and could
-#: poison volume-based sizing.
+#: Columns whose values must be numeric and finite-or-NaN. NaN volume is
+#: legitimate (no-volume instruments), but a non-numeric or ±inf value is
+#: corrupt and could poison volume-based sizing.
 _VALUE_CHECKED_COLUMNS = _OHLC_PRICE_COLUMNS | frozenset(
-    f"{prefix}volume" for prefix in ("", "bid_", "ask_")
+    f"{prefix}volume" for prefix in _SIDE_PREFIXES
 )
 
 #: File-token spellings, derived from the platform timeframe strings so the
