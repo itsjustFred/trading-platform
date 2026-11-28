@@ -514,7 +514,7 @@ die spätere Offline-Berechnung aus historischen OHLCV-Daten per
 **Offline-Anreicherung.** `scripts/signal_archive_market_features.py`
 schließt diese Lücke: Es liest die `discord_signals-<tag>.jsonl`-Archive,
 joimet jeden parsbaren Signal-Record über Symbol und Timeframe mit dem
-lokalen OHLCV-Parquet-Store (`select_ohlcv_path`, gleiche
+lokalen OHLCV-Parquet-Store (`ohlcv_store.find_dataset`, gleiche
 Source-Priorität wie im Backtest) und schreibt pro Archiv-Tag eine
 Sidecar-Datei `signal_log/features/discord_signal_features-<tag>.jsonl`
 (abgeleitete Daten — pro Lauf komplett neu geschrieben, das
