@@ -36,11 +36,23 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 
 #: Leaf module names of the shared broker fakes' contract tests, used when
 #: a JUnit classname loses its package (``fakes.test_alpaca`` emitted as
-#: ``test_alpaca``). ``fakes`` itself is matched as a dotted segment in
-#: ``_is_fakes_module`` and in the money-path pattern below — both derive
-#: from this one tuple, so a new broker fake's contract module inherits
-#: the gate by being added here.
-FAKES_TEST_MODULES = ("test_alpaca", "test_ctrader")
+#: ``test_alpaca``). Derived from ``tests/fakes/test_*.py`` at import so a
+#: new broker fake inherits the gate automatically; the hardcoded floor
+#: keeps the known modules gated even if the glob cannot run. ``fakes``
+#: itself is matched as a dotted segment in ``_is_fakes_module`` and in
+#: the money-path pattern below — both derive from this one set.
+FAKES_TEST_MODULES = frozenset(
+    {
+        "test_alpaca",
+        "test_ctrader",
+        *(
+            path.stem
+            for path in (
+                Path(__file__).resolve().parents[2] / "tests" / "fakes"
+            ).glob("test_*.py")
+        ),
+    }
+)
 
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
 #: matched against the JUnit ``classname`` — pytest's dotted module path, e.g.
@@ -80,7 +92,8 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # package-less classname (``test_alpaca``). ``(\.|$)`` also
         # matches the bare package.
         rf"(?:^|\.)fakes(?:\.|$)|(?:^|\.)"
-        rf"(?:{'|'.join(re.escape(m) for m in FAKES_TEST_MODULES)})$",
+        rf"(?:{'|'.join(re.escape(m) for m in sorted(FAKES_TEST_MODULES))})"
+        r"(?:\.|$)",
         # risk/ engine and its parity/validation coverage.
         r"^tests\.test_risk",
         r"^tests\.validation\.test_.*risk",
@@ -194,7 +207,9 @@ def _is_fakes_module(module: str) -> bool:
     # leaf names cover a fully package-less classname. Both directions
     # fail closed: an over-match only makes the gate stricter.
     parts = module.split(".")
-    return "fakes" in parts or parts[-1] in FAKES_TEST_MODULES
+    # ``any`` covers a class-based testcase, whose JUnit classname appends
+    # the class after the module (``test_alpaca.TestFoo``).
+    return "fakes" in parts or any(part in FAKES_TEST_MODULES for part in parts)
 
 
 def is_money_path(module: str) -> bool:

@@ -125,6 +125,20 @@ def _optional_float(raw: Any) -> float | None:
     return value if value == value and abs(value) != float("inf") else None
 
 
+def _replacement_float(order_data: Any, attr: str) -> float | None:
+    """A replace field the caller actually sent must be finite.
+
+    ``None`` means "keep the original" only when the field was absent;
+    a provided NaN/inf/unparseable value is a broker-side refusal, not a
+    silent keep — otherwise a sizing defect would pass the fake.
+    """
+    raw = getattr(order_data, attr, None)
+    value = _optional_float(raw)
+    if raw is not None and value is None:
+        raise _api_error(40310000, f"invalid {attr} for order ({raw!r})", 403)
+    return value
+
+
 def _seq(raw: Any) -> list[Any]:
     if raw is None:
         return []
@@ -488,9 +502,9 @@ class FakeAlpacaTradingClient:
         original = self.get_order_by_id(order_id)
         if _text(original.status) in _TERMINAL_ORDER_STATUSES:
             raise _not_found(order_id)
-        stop_price = _optional_float(getattr(order_data, "stop_price", None))
-        limit_price = _optional_float(getattr(order_data, "limit_price", None))
-        qty = _optional_float(getattr(order_data, "qty", None))
+        stop_price = _replacement_float(order_data, "stop_price")
+        limit_price = _replacement_float(order_data, "limit_price")
+        qty = _replacement_float(order_data, "qty")
         replacement = FakeAlpacaOrder(
             id=self._next_order_id(),
             client_order_id=original.client_order_id,
@@ -1099,28 +1113,61 @@ def fake_alpaca_transport(
     client = client or FakeAlpacaTradingClient()
     stream = FakeTradingStream()
     historical = FakeHistoricalDataClient()
-    names = ("alpaca.trading.client", "alpaca.trading.stream", "alpaca.data.historical")
-    saved = {name: sys.modules.get(name) for name in names}
-    sys.modules["alpaca.trading.client"] = _stub_module(
-        "alpaca.trading.client", TradingClient=lambda *args, **kwargs: client
-    )
-    sys.modules["alpaca.trading.stream"] = _stub_module(
-        "alpaca.trading.stream", TradingStream=lambda *args, **kwargs: stream
-    )
+
     def _crypto_historical(*args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError(
             "fake_alpaca_transport does not stub CryptoHistoricalDataClient; "
             "the adapter's crypto-bar path is out of scope for this fake"
         )
 
+    factories = {
+        "TradingClient": lambda *args, **kwargs: client,
+        "TradingStream": lambda *args, **kwargs: stream,
+        "StockHistoricalDataClient": lambda *args, **kwargs: historical,
+        "CryptoHistoricalDataClient": _crypto_historical,
+    }
+    names = ("alpaca.trading.client", "alpaca.trading.stream", "alpaca.data.historical")
+    saved = {name: sys.modules.get(name) for name in names}
+    sys.modules["alpaca.trading.client"] = _stub_module(
+        "alpaca.trading.client", TradingClient=factories["TradingClient"]
+    )
+    sys.modules["alpaca.trading.stream"] = _stub_module(
+        "alpaca.trading.stream", TradingStream=factories["TradingStream"]
+    )
     sys.modules["alpaca.data.historical"] = _stub_module(
         "alpaca.data.historical",
-        StockHistoricalDataClient=lambda *args, **kwargs: historical,
+        StockHistoricalDataClient=factories["StockHistoricalDataClient"],
         CryptoHistoricalDataClient=_crypto_historical,
     )
+    # ``from alpaca.trading import TradingClient`` resolves the attribute
+    # on the already-imported parent package, bypassing the sys.modules
+    # stubs — pin those seams too so an import-path change cannot reach
+    # the real client.
+    _MISSING = object()
+    attr_saved: list[tuple[Any, str, Any]] = []
+    for package_name, attr in (
+        ("alpaca", "TradingClient"),
+        ("alpaca", "TradingStream"),
+        ("alpaca", "StockHistoricalDataClient"),
+        ("alpaca", "CryptoHistoricalDataClient"),
+        ("alpaca.trading", "TradingClient"),
+        ("alpaca.trading", "TradingStream"),
+        ("alpaca.data", "StockHistoricalDataClient"),
+        ("alpaca.data", "CryptoHistoricalDataClient"),
+    ):
+        package = sys.modules.get(package_name)
+        if package is None:
+            continue
+        attr_saved.append((package, attr, getattr(package, attr, _MISSING)))
+        setattr(package, attr, factories[attr])
     try:
         yield client, stream, historical
     finally:
+        for package, attr, old in attr_saved:
+            if old is _MISSING:
+                delattr(package, attr)
+            else:
+                setattr(package, attr, old)
         for name, module in saved.items():
             if module is None:
                 sys.modules.pop(name, None)

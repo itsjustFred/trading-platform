@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scripts.ci.skip_report import (
     ALLOWED_SKIPS,
+    FAKES_TEST_MODULES,
     MUST_NOT_SKIP_PATTERNS,
     build_report,
     collect_skips,
@@ -226,6 +227,15 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     assert is_money_path("tests.fakes.test_ctrader")
     assert is_money_path("fakes.test_alpaca")
     assert is_money_path("test_alpaca")
+    # A class-based testcase appends the class to the classname.
+    assert is_money_path("test_alpaca.TestBracket")
+    # Every contract module on disk is gated even in a package-less
+    # import mode — the leaf set is derived, not hand-maintained.
+    fakes_test_dir = (
+        Path(__file__).resolve().parents[1] / "tests" / "fakes"
+    )
+    on_disk = {p.stem for p in fakes_test_dir.glob("test_*.py")}
+    assert on_disk <= set(FAKES_TEST_MODULES)
     # Pin the pattern itself: dropping the fakes entry while keeping
     # is_money_path green for other modules would silently un-gate them.
     assert any("fakes" in p.pattern for p in MUST_NOT_SKIP_PATTERNS)
@@ -243,6 +253,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "tests.fakes.test_ctrader",
         "fakes.test_alpaca",
         "test_alpaca",
+        "test_alpaca.TestBracket",
     ):
         assert not is_allowed_skip(module, "set TP_TEST_OHLCV_DIR=/data")
     # A ``slow`` marker or ``collect_ignore`` would deselect fakes tests

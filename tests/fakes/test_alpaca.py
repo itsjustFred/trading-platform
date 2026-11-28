@@ -743,6 +743,36 @@ def test_a_replacement_gets_a_new_order_id_and_marks_the_old_one_replaced() -> N
     assert client.get_order_by_id(order.id) is order, "the replaced order stays readable by id"
 
 
+def test_a_replacement_with_a_non_finite_qty_is_refused_not_kept() -> None:
+    # A provided-but-invalid field is a broker refusal, not "keep the
+    # original": otherwise a sizing defect would pass the fake silently.
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 1.0})
+    order = client.submit_order(_buy(qty=5.0, limit_price=500.0))
+
+    # ReplaceOrderRequest's pydantic model rejects NaN at construction, so
+    # deliver the poison value the way a non-model caller could.
+    with pytest.raises(APIError) as failure:
+        client.replace_order_by_id(
+            order.id, order_data=SimpleNamespace(qty=float("nan"))
+        )
+
+    assert failure.value.status_code == 403
+    assert [working.id for working in client.working_orders()] == [order.id]
+
+
+def test_the_transport_covers_parent_package_import_paths() -> None:
+    # ``from alpaca.trading import TradingClient`` resolves on the parent
+    # package, not the stubbed leaf module — the transport pins those
+    # attributes too so an import-path change cannot reach the real client.
+    with fake_alpaca_transport() as (client, stream, historical):
+        from alpaca.data.historical import StockHistoricalDataClient
+        from alpaca.trading import TradingClient, TradingStream
+
+        assert TradingClient(api_key="k", secret_key="s") is client
+        assert TradingStream() is stream
+        assert StockHistoricalDataClient(api_key="k", secret_key="s") is historical
+
+
 # ── the transport seam ───────────────────────────────────────────────────────
 
 
