@@ -1047,12 +1047,15 @@ def _rebuild_manifest(
 
 
 def _stray_parquet_count(src_dir: Path) -> int:
-    """Parquet files under the source dir that no manifest can describe."""
+    """Parquet files under the source dir that no manifest can describe.
+
+    ``rglob``: unmigrated layouts nest symbol dirs deeper than one level
+    (e.g. the old JForex ``<class>/<symbol>/`` tree), and any parquet at
+    any depth means the manifest cannot be describing the whole dir.
+    """
     if not src_dir.is_dir():
         return 0
-    return sum(1 for _ in src_dir.glob("*.parquet")) + sum(
-        1 for _ in src_dir.glob("*/*.parquet")
-    )
+    return sum(1 for _ in src_dir.rglob("*.parquet"))
 
 
 def update_dataset(

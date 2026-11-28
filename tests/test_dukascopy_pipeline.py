@@ -1674,6 +1674,11 @@ def test_parquet_without_manifest_refuses_to_run(tmp_path):
     sym = root / "EURUSD"
     sym.mkdir(parents=True)
     _valid_frame().to_parquet(sym / "EURUSD_M1.parquet", index=False)
+    # The old JForex layout nests symbol dirs under an asset-class dir —
+    # deeper than one level — and must still trip the guard.
+    legacy = root / "forex" / "EURUSD"
+    legacy.mkdir(parents=True)
+    _valid_frame().to_parquet(legacy / "EURUSD_1h.parquet", index=False)
 
     with pytest.raises(pipeline.CutoverRefusedError, match="bootstrap"):
         pipeline.update_dataset(
