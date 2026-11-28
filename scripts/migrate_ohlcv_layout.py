@@ -436,6 +436,11 @@ def migrate(
                     report.failures.append(f"{source}: symbol {symbol}: {exc}")
                     report.per_source[source]["failed"] += 1
                     continue
+                # ``winner`` must be one of the ORIGINAL (asset_class,
+                # region) metas — the per-target loop below compares
+                # against it to drop losing copies. Storing the canonical
+                # "etf" class here would skip every target silently.
+                assert winner in metas
                 resolved_winners[symbol] = winner
                 report.resolved.append(
                     f"{source}: symbol {symbol} resolved to {winner} as etf"

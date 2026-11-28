@@ -74,6 +74,11 @@ _OHLC_PRICE_COLUMNS = frozenset(
     for name in ("open", "high", "low", "close")
 )
 
+#: Columns whose values must be numeric and finite-or-NaN. ``volume`` is
+#: included: NaN is legitimate (no-volume instruments), but a non-numeric
+#: or ±inf volume is corrupt and could poison volume-based sizing.
+_VALUE_CHECKED_COLUMNS = _OHLC_PRICE_COLUMNS | frozenset({"volume"})
+
 #: File-token spellings, derived from the platform timeframe strings so the
 #: two can never disagree: ``1m``→``M1``, ``1h``→``H1``, ``1w``→``W1``,
 #: ``tick``→``TICK``, ``s1``→``S1``.
@@ -1001,11 +1006,10 @@ def _validate_ohlc_values(frame: pd.DataFrame) -> None:
     every position. Values are coerced with ``to_numeric`` so non-numeric
     sentinels (``"abc"``) are rejected as corrupt rather than silently
     becoming NaN, while ``"inf"`` parses to a non-finite value. ``volume``
-    is exempt: it is optional and legitimately NaN for no-volume
-    instruments.
+    is checked too — NaN stays allowed for no-volume instruments.
     """
     for column in frame.columns:
-        if column not in _OHLC_PRICE_COLUMNS:
+        if column not in _VALUE_CHECKED_COLUMNS:
             continue
         raw = frame[column]
         numeric = pd.to_numeric(raw, errors="coerce")

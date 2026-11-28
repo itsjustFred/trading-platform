@@ -309,6 +309,7 @@ class TestWriteFrame:
             _frame(periods=3).assign(close=[1.0, float("-inf"), 3.0]),
             _frame(periods=3).assign(close=["1.0", "inf", "3.0"]),
             _frame(periods=3).assign(close=["1.0", "not-a-number", "3.0"]),
+            _frame(periods=3).assign(volume=[1.0, float("inf"), 3.0]),
         ],
         ids=[
             "no-timestamp",
@@ -318,6 +319,7 @@ class TestWriteFrame:
             "neg-inf-ohlc",
             "string-inf-ohlc",
             "non-numeric-ohlc",
+            "inf-volume",
         ],
     )
     def test_invalid_frames_rejected(self, tmp_path: Path, frame: pd.DataFrame) -> None:
