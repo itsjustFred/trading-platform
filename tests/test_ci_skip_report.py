@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import subprocess
 import sys
@@ -355,6 +356,40 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         + _GAP
         + _BROAD_ARG
     )
+    # A deselection argument that reaches tests/fakes through a glob
+    # instead of spelling it: ``--ignore=tests/f*``, ``tests/fa?es`` or
+    # ``tests/[f]akes`` match the fakes directory without containing the
+    # literal word, so neither the ``fakes`` gate nor ``_BROAD_ARG`` sees
+    # them. fnmatch decides whether the argument pattern matches the
+    # ``tests/fakes`` path, covering every glob spelling at once. ``=``
+    # stays in the capture so ``PYTEST_ADDOPTS=--ignore=tests/f*`` still
+    # yields ``tests/f*`` after splitting.
+    _DESELECT_ARG = re.compile(
+        _OPT_BOUND.format(
+            "--ignore|--ignore-glob|--deselect|norecursedirs"
+            "|python_files|python_classes|python_functions|addopts"
+            "|PYTEST_ADDOPTS|collect_ignore|collect_ignore_glob"
+        )
+        + _GAP
+        + r"[\"']?([^\s\"'\]\),]+)"
+    )
+
+    def _arg_reaches_fakes(arg: str) -> bool:
+        for piece in arg.split("="):
+            piece = (
+                piece.strip("\"'")
+                .removeprefix("./")
+                .rstrip("/")
+            )
+            if fnmatch.fnmatchcase("tests/fakes", piece):
+                return True
+        return False
+
+    def _glob_arg_hit(collapsed: str) -> bool:
+        return any(
+            _arg_reaches_fakes(match.group(1))
+            for match in _DESELECT_ARG.finditer(collapsed)
+        )
     # ``testpaths`` is a space-separated path list: it must contain a root
     # that actually covers tests/fakes (``tests``, ``tests/fakes`` or the
     # repo root ``.``). ``tests/unit`` starts with ``tests`` but narrows
@@ -420,6 +455,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         collapsed = re.sub(r"\s+", " ", raw)
         return (
             broad_path_arg.search(collapsed) is not None
+            or _glob_arg_hit(collapsed)
             or _testpaths_excludes(raw)
             or (collection_hook.search(collapsed) is not None
                 and broad_ref.search(collapsed) is not None)
@@ -459,12 +495,18 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "testpaths = strategies",
         "testpaths = tests/unit",
         "testpaths = tests/unit tests/integration",
+        "pytest --ignore=tests/f*",
+        "pytest --ignore tests/fa?es",
+        "PYTEST_ADDOPTS=--ignore=tests/f*",
+        "norecursedirs = tests/[f]akes",
         'def pytest_ignore_collect(path): pass  # "tests"',
     ):
         assert _broad_hit(re.sub(r"\s+", " ", sample)), sample
     for sample in (
         "pytest --ignore=tests/unit",
         "pytest --ignore=tests/strategies",
+        "pytest --ignore=tests/fixtures",
+        "pytest tests/f*",
         "addopts = -p no:randomly",
         "testpaths = tests",
         "testpaths = tests/fakes",
