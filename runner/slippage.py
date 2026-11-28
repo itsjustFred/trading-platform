@@ -24,7 +24,7 @@ Every run records the resolved model in ``meta.data["slippage"]`` — the
 recording is mandatory even when the resolved model is ``none``.
 
 Asset classes that cannot be classified (direct engine use in tests and
-tools, data outside the ``ohlcv/{source}/{asset_class}/...`` layout) or
+tools, data whose manifest entry carries no asset_class) or
 that map to no slippage model REFUSE the run under the default ``auto``
 resolution — fail closed like fees (#84, maintainer decision 2026-11-22).
 A deliberate gross run must say so explicitly: ``slippage="none"`` (the

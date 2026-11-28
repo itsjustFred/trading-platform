@@ -1,8 +1,10 @@
 """
 Histdata Downloader — free Forex minute/tick data from histdata.com.
 
-Downloads CSV archives, converts to Parquet, stores under
-~/data/ohlcv/histdata/forex/{SYMBOL}/{timeframe}.parquet
+Downloads CSV archives, converts to Parquet, stores under the manifest
+layout (shared.ohlcv_store):
+~/data/ohlcv/histdata/{SYMBOL}/{SYMBOL}_{TF}.parquet
+(asset_class="forex" recorded in manifest.json)
 
 Available pairs (subset): EURUSD, GBPUSD, USDJPY, USDCHF, AUDUSD,
     NZDUSD, USDCAD, EURGBP, EURJPY, GBPJPY, XAUUSD, XAGUSD
@@ -18,7 +20,6 @@ from __future__ import annotations
 
 import io
 import logging
-import os
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
