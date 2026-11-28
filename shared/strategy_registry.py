@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,8 @@ from shared.paths import PathContainmentError, safe_join
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STRATEGIES_DIR = PROJECT_ROOT / "strategies"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,16 @@ def atr_sizing_keys_without_stop(path: Path) -> frozenset[str]:
 _STRATEGY_IGNORED_DIRS = frozenset({"mt5", "reference", "_template"})
 
 
+def is_ignored_strategy_dir_name(name: str) -> bool:
+    """Return whether ``name`` is a reserved auxiliary directory under ``strategies/``.
+
+    Discovery ignores these names; callers that resolve a strategy by name
+    (e.g. promotion) must refuse them too, or they would load code the
+    registry never lists.
+    """
+    return name in _STRATEGY_IGNORED_DIRS
+
+
 def iter_strategy_files(strategies_dir: Path = DEFAULT_STRATEGIES_DIR) -> list[Path]:
     if not strategies_dir.exists():
         return []
@@ -175,8 +188,15 @@ def iter_strategy_files(strategies_dir: Path = DEFAULT_STRATEGIES_DIR) -> list[P
             # ``resolve()`` is load-bearing here — dropping it re-opens the
             # symlink bypass pinned by the tests below. RuntimeError covers
             # symlink loops (ELOOP) on Python 3.12.
-            resolved_parts = path.resolve().relative_to(root).parts[:-1]
-        except (OSError, RuntimeError, ValueError):
+            resolved = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            logger.warning("strategy discovery: cannot resolve %s: %s", path, exc)
+            continue
+        try:
+            # ValueError here means the resolved path escapes the strategies
+            # tree — the intended containment skip.
+            resolved_parts = resolved.relative_to(root).parts[:-1]
+        except ValueError:
             continue
         try:
             # The resolved target can also hide the auxiliary location: a

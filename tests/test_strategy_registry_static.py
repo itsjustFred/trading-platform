@@ -183,8 +183,16 @@ def test_iter_strategy_files_skips_symlink_out_of_aux_dir(tmp_path: Path) -> Non
     assert [path.name for path in files] == ["foo.py"]
 
 
-def test_iter_strategy_files_survives_symlink_loop(tmp_path: Path) -> None:
-    """A self-referential symlink must not abort discovery of other strategies."""
+def test_iter_strategy_files_survives_symlink_loop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A self-referential symlink must not abort discovery of other strategies.
+
+    The skip is reported: a silently dropped strategy would vanish from
+    backtest queues without a trace.
+    """
+    import logging
+
     from shared.strategy_registry import iter_strategy_files
 
     strategies_dir = tmp_path / "strategies"
@@ -195,9 +203,11 @@ def test_iter_strategy_files_survives_symlink_loop(tmp_path: Path) -> None:
     bad_dir.mkdir()
     (bad_dir / "bar.py").symlink_to(bad_dir / "bar.py")
 
-    files = iter_strategy_files(strategies_dir)
+    with caplog.at_level(logging.WARNING, logger="shared.strategy_registry"):
+        files = iter_strategy_files(strategies_dir)
 
     assert [path.name for path in files] == ["foo.py"]
+    assert "bar.py" in caplog.text
 
 
 def test_auxiliary_dir_exclusions_cover_ignore_set() -> None:

@@ -249,6 +249,23 @@ def promote_ramjet_bot(evidence_dir: Path | None = None) -> Any:
     return target
 
 
+def test_strategy_target_rejects_reserved_aux_dir_name(tmp_path: Path) -> None:
+    """A deployment naming a reserved aux dir must not resolve to its file.
+
+    Discovery ignores ``strategies/<aux>/`` material, so promotion must refuse
+    the same names instead of loading code the registry would never list.
+    """
+    from live_runner.promotion import PromotionTargetError, strategy_target
+
+    root = tmp_path / "strategies"
+    reserved = root / "reference"
+    reserved.mkdir(parents=True)
+    (reserved / "reference.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
+
+    with pytest.raises(PromotionTargetError, match="reserved"):
+        strategy_target("reference", strategies_dir=root)
+
+
 def use_strategies_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A throwaway strategy tree with STRATEGY_NAME, used by the enforcement."""
     root = tmp_path / "strategies"

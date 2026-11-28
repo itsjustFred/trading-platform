@@ -51,7 +51,11 @@ from typing import Any, Mapping
 from runner.approval_gate import sha256_of
 from runner.promotion_gate import StrategyNotPromotedError, require_promoted
 from shared.models import LiveDeploymentConfig
-from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, load_strategy_meta
+from shared.strategy_registry import (
+    DEFAULT_STRATEGIES_DIR,
+    is_ignored_strategy_dir_name,
+    load_strategy_meta,
+)
 
 SIGNAL_BOTS_ROOT = Path(__file__).resolve().parent.parent / "signal_bots"
 #: Repository root that the import closure of a signal bot is resolved against.
@@ -281,6 +285,10 @@ def strategy_target(
     # directly named strategy directory, never a path.
     if not name or name in {".", ".."} or any(char in name for char in "/\\:\0"):
         raise PromotionTargetError(f"'{strategy_name}' is not a strategy name")
+    if is_ignored_strategy_dir_name(name):
+        # Discovery never lists strategies/<aux>/ material; promotion must not
+        # load it either.
+        raise PromotionTargetError(f"'{name}' is a reserved auxiliary directory name")
     path = root / name / f"{name}.py"
     if not path.is_file():
         # Relative on purpose: this text reaches API clients.
