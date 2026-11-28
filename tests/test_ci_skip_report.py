@@ -170,6 +170,29 @@ def test_parse_junit_xfail_is_not_a_violation(tmp_path: Path) -> None:
     assert "### XFail by reason" in report
 
 
+def test_xfail_type_spellings_are_pinned(tmp_path: Path) -> None:
+    """Only the known xfail ``type`` spellings exempt a skip; a type that
+    merely ends in ``xfail`` still counts as a violation."""
+    path = tmp_path / "junit.xml"
+    cases = "".join(
+        f'<testcase classname="tests.live_runner.test_x" name="{name}">'
+        f'<skipped type="{kind}">r</skipped></testcase>'
+        for name, kind in (
+            ("real_xfail", "pytest.xfail"),
+            ("bare_xfail", "xfail"),
+            ("upper_xfail", "PYTEST.XFAIL"),
+            ("suffix_trap", "pytest.skip.xfail"),
+            ("prefix_trap", "notxfail"),
+        )
+    )
+    path.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+    skipped = parse_junit(path)
+    assert [t.name for t in violations(skipped)] == [
+        "suffix_trap",
+        "prefix_trap",
+    ]
+
+
 def test_a_fakes_xfail_is_a_violation(tmp_path: Path) -> None:
     # An expected-failure on the broker fakes would hide the adapter
     # breakage their contract tests exist to catch.
@@ -230,10 +253,21 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     # as thoroughly. Scan every tracked file — workflows, actions,
     # conftest.py at any depth, pytest/tox/nox/just config, scripts, env
     # files, docs — so a deselection cannot hide in a location the scan
-    # does not enumerate. The check is file-level: a file carrying both a
-    # deselection token and a ``fakes`` reference fails, however far apart
-    # they sit. Option tokens need non-alphanumeric boundaries so ``-m``
-    # inside "in-memory" cannot match, and ``python -m`` is excluded
+    # does not enumerate. Two file-level rules apply, however far apart
+    # the token and the target sit:
+    #
+    # 1. ``fakes`` gate: a file carrying both a deselection token and the
+    #    word ``fakes`` fails — it names the fakes directly.
+    # 2. Broad-root gate: a path-taking token followed by a root that
+    #    covers tests/fakes without naming it (``tests``, ``tests/``,
+    #    ``tests/*``, ``.``) fails, as do collection hooks near such a
+    #    root, a ``testpaths`` that excludes ``tests``, and ``-k``/``-m``
+    #    expressions in a file that runs pytest over the tests root
+    #    (``-m`` only when the expression is not a ``not ...`` form,
+    #    which keeps unmarked fakes selected).
+    #
+    # Option tokens need non-alphanumeric boundaries so ``-m`` inside
+    # "in-memory" cannot match; ``python -m``/``-m pytest`` is excluded
     # because it is the interpreter flag, not a pytest markexpr.
     _OPTION_TOKENS = (
         "--ignore",
@@ -262,34 +296,142 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
             rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])"
         )
 
-    token_patterns = [_bounded(t) for t in _OPTION_TOKENS] + [
-        # ``python -m pytest`` is the interpreter flag; only a ``-m`` that
-        # is not directly after ``python``/``python3`` can be a pytest
-        # markexpr.
+    fakes_gate_patterns = [_bounded(t) for t in _OPTION_TOKENS] + [
+        # ``python -m pytest`` and ``-m pytest`` are the interpreter flag;
+        # only a ``-m`` that is neither can be a pytest markexpr.
         re.compile(
-            r"(?<![A-Za-z0-9])(?<!python )(?<!python3 )-m(?![A-Za-z0-9])"
+            r"(?<![A-Za-z0-9])(?<!python )(?<!python3 )"
+            r"-m(?![A-Za-z0-9])"
         ),
     ]
-    token_patterns += [re.compile(re.escape(t)) for t in _WORD_TOKENS]
+    fakes_gate_patterns += [
+        re.compile(rf"(?<![\w]){re.escape(t)}(?![\w])") for t in _WORD_TOKENS
+    ]
+
+    # A root argument that covers tests/fakes: bare ``tests``, ``tests/``,
+    # ``tests/*``, ``.`` or ``./`` — but not a deeper path like
+    # ``tests/strategies``.
+    _BROAD_ARG = r"(?<![\w./-])(?:\./)?(?:\.|tests)/?\*?(?![\w./-])"
+    _GAP = r"[=\s\"'\[\]]{0,6}"
+    _OPT_BOUND = r"(?<![\w-])(?:{})(?![\w-])"
+    # Path tokens immediately followed by a broad root argument, in
+    # either CLI (``--ignore=tests``) or ini (``norecursedirs = tests``)
+    # spelling.
+    broad_path_arg = re.compile(
+        _OPT_BOUND.format(
+            "--ignore|--ignore-glob|--deselect|norecursedirs"
+            "|python_files|python_classes|python_functions|addopts"
+            "|PYTEST_ADDOPTS|collect_ignore|collect_ignore_glob"
+        )
+        + _GAP
+        + _BROAD_ARG
+    )
+    # ``testpaths`` must keep covering the tests root. Possessive
+    # quantifiers stop ``\s*`` giving back so the lookahead always lands
+    # on the value itself.
+    testpaths_excludes_tests = re.compile(
+        r"testpaths\s*+=\s*+[\"'\[\]\s]*+"
+        r"(?!tests(?:[\s\"'\]/,]|$))"
+    )
+    has_pytest = re.compile(r"\bpytest\b")
+    collection_hook = re.compile(
+        r"(?<![\w])(?:pytest_ignore_collect"
+        r"|pytest_collection_modifyitems)(?![\w])"
+    )
+    # A reference to the tests root in a position that can drive
+    # collection: a ``pytest``/``testpaths`` argument (flags may sit
+    # between), a quoted ``"tests"`` path literal, or ``pytest .``.
+    # Prose mentions like "the tests write" or "ok`. The" cannot match.
+    broad_ref = re.compile(
+        r"(?:\bpytest\b|\btestpaths\b)[=\s\"'\[\]:A-Za-z0-9_./-]{0,60}?"
+        r"(?:\./)?tests/?\*?(?![\w./-])"
+        r"|[\"'](?:\./)?tests[\"']"
+        r"|\bpytest\b\s*[\"']?\.(?![\w./-])"
+    )
+    # ``-k``/``--keyword`` can exclude fakes by name; ``-m``/``--markexpr``
+    # can exclude them by selecting a marked subset (fakes carry no
+    # markers, so a ``not ...`` expression keeps them selected). Marker
+    # names are identifiers — a dotted argument is a ``python -m`` module,
+    # not a markexpr — and the segment since the last command separator
+    # must not name an interpreter (``python``, ``sys.executable`` …).
+    # The alnum lookahead forces the gap to consume quotes so
+    # ``-m "not slow"`` cannot backtrack into a match.
+    keyword_token = re.compile(_OPT_BOUND.format("-k|--keyword") + _GAP)
+    positive_markexpr = re.compile(
+        _OPT_BOUND.format("-m|--markexpr")
+        + r"[=\s\"']{0,4}(?=[A-Za-z0-9_])(?!not\b|pytest\b)"
+        r"(?![A-Za-z0-9_]*\.)"
+    )
+    _COMMAND_SEP = re.compile(r"[;&|]+")
+    _INTERPRETER = re.compile(r"python|executable", re.IGNORECASE)
+
+    def _markexpr_hit(text: str) -> bool:
+        for match in positive_markexpr.finditer(text):
+            segment = _COMMAND_SEP.split(text[: match.start()])[-1]
+            if not _INTERPRETER.search(segment):
+                return True
+        return False
+
+    def _broad_hit(text: str) -> bool:
+        return (
+            broad_path_arg.search(text) is not None
+            or testpaths_excludes_tests.search(text) is not None
+            or (collection_hook.search(text) is not None
+                and broad_ref.search(text) is not None)
+        )
+
+    # Only files that can drive the suite's own collection matter for the
+    # expression check: a ``-k`` in a test file's throwaway subprocess or
+    # a ``-m`` in unrelated tooling cannot deselect CI's run.
+    _CONFIG_NAMES = {
+        "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile",
+        "noxfile.py", "pytest.ini", "pyproject.toml", "setup.cfg",
+        "tox.ini",
+    }
+
+    def _is_invocation_surface(rel: str) -> bool:
+        name = rel.rsplit("/", 1)[-1]
+        return (
+            rel.startswith(".github/")
+            or name == "conftest.py"
+            or name in _CONFIG_NAMES
+            or name.startswith(".env")
+            or name.endswith((".sh", ".yml", ".yaml"))
+            or (rel.startswith("scripts/") and name.endswith(".py"))
+        )
 
     # Positive control: the patterns must fire on canonical deselection
     # spellings, or the file scan below could pass vacuously — and must
-    # not fire on the interpreter flag or hyphenated prose.
+    # not fire on the interpreter flag, hyphenated prose, or a narrower
+    # deselection like ``--ignore=tests/strategies``.
     for sample in (
-        "pytest --deselect tests/fakes/test_alpaca.py::test_x",
-        "pytest --ignore=tests/fakes",
-        "PYTEST_ADDOPTS='-m \"not slow\"' pytest tests/fakes",
-        "addopts = -k 'not fakes'",
-        "def pytest_ignore_collect(path): pass",
-        "pytest -m 'not mark.slow' tests/fakes",
+        "pytest --ignore=tests",
+        "pytest --ignore tests/",
+        "pytest --deselect tests",
+        "norecursedirs = tests",
+        "collect_ignore = [\"tests\"]",
+        "addopts = --ignore tests/*",
+        "testpaths = strategies",
+        'def pytest_ignore_collect(path): pass  # "tests"',
     ):
-        assert any(p.search(sample) for p in token_patterns), sample
+        assert _broad_hit(re.sub(r"\s+", " ", sample)), sample
     for sample in (
-        "python -m pytest tests/fakes",
-        "python3 -m pytest tests/fakes",
+        "pytest --ignore=tests/unit",
+        "pytest --ignore=tests/strategies",
+        "addopts = -p no:randomly",
+        "testpaths = tests",
+        'collect_ignore = ["tests/fixtures"]',
+        "def pytest_ignore_collect(path): pass",
         "in-memory state, market-hours close",
     ):
-        assert not any(p.search(sample) for p in token_patterns), sample
+        assert not _broad_hit(re.sub(r"\s+", " ", sample)), sample
+    assert keyword_token.search('pytest -k "not full_roster" tests/x.py')
+    assert _markexpr_hit('pytest -m "slow" tests')
+    assert _markexpr_hit("pytest --markexpr=integration tests")
+    assert not _markexpr_hit('pytest -m "not slow" tests')
+    assert not _markexpr_hit("python -m pytest tests")
+    assert not _markexpr_hit("python -m scripts.fetch_slice tests")
+    assert not _markexpr_hit('run: "$PYTHON" -m ruff check')
 
     repo_root = Path(__file__).resolve().parents[1]
     listing = subprocess.run(
@@ -307,15 +449,46 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         source_path = repo_root / rel
         if source_path.resolve() == self_path or not source_path.is_file():
             continue  # this file names every token; gitlinks are dirs
-        collapsed = re.sub(r"\s+", " ", source_path.read_text(
-            encoding="utf-8", errors="ignore"
-        ))
-        if "fakes" not in collapsed:
-            continue
-        for pattern in token_patterns:
-            assert not pattern.search(collapsed), (
-                f"{rel} may deselect tests/fakes via {pattern.pattern!r}"
-            )
+        raw = source_path.read_text(encoding="utf-8", errors="ignore")
+        collapsed = re.sub(r"\s+", " ", raw)
+        if "fakes" in collapsed:
+            assert not any(
+                p.search(collapsed) for p in fakes_gate_patterns
+            ), f"{rel} may deselect tests/fakes"
+        assert not _broad_hit(collapsed), (
+            f"{rel} may broadly deselect tests/fakes"
+        )
+        if _is_invocation_surface(rel):
+            for line in raw.splitlines():
+                line = line.strip()
+                if (
+                    not line
+                    or line.startswith("#")
+                    or not has_pytest.search(line)
+                    or not (
+                        keyword_token.search(line)
+                        or _markexpr_hit(line)
+                    )
+                ):
+                    continue
+                # A positional ``tests/<subdir>`` narrows the run away
+                # from the fakes (flag values like ``--ignore=tests/x``
+                # do not — they are excluded by the lookbehind); a bare
+                # ``tests`` root, ``pytest .`` or no path at all (the
+                # testpaths default) still covers them.
+                narrow = re.search(
+                    r"(?<![\w=/.~-])tests/[\w.*-]", line
+                )
+                broad = re.search(
+                    r"(?<![\w=/.~-])(?:\./)?tests/?(?:[\"'\s)\]*,}]|$)"
+                    r"|pytest\s+[\"']?\.(?![\w./-])",
+                    line,
+                )
+                covers_fakes = broad or not narrow
+                assert not covers_fakes, (
+                    f"{rel} may deselect tests/fakes by expression: "
+                    f"{line[:80]}"
+                )
     assert not is_money_path("tests.test_safe_path")
     assert not is_money_path("tests.strategies.test_channel_breakout")
 

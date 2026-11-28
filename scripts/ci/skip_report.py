@@ -282,13 +282,15 @@ def collect_skips(paths: list[Path]) -> tuple[list[SkippedTest], list[str]]:
     return skipped, missing
 
 
-def _is_xfail(test: SkippedTest) -> bool:
-    """Whether the JUnit ``type`` marks an expected failure.
+#: The JUnit ``type`` spellings that mark an expected failure. Matched
+#: explicitly — a suffix match would let an unrelated type ending in
+#: "xfail" exempt a real money-path skip.
+_XFAIL_TYPES = frozenset({"pytest.xfail", "xfail"})
 
-    Matched by suffix so emitter spellings like ``pytest.xfail`` and a bare
-    ``xfail`` both count.
-    """
-    return test.kind.endswith("xfail")
+
+def _is_xfail(test: SkippedTest) -> bool:
+    """Whether the JUnit ``type`` marks an expected failure."""
+    return test.kind.strip().lower() in _XFAIL_TYPES
 
 
 def _is_violation(test: SkippedTest) -> bool:
