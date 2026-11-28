@@ -751,6 +751,12 @@ def test_manifest_entries_carry_asset_class_region_source_symbol(tmp_path):
     assert gbp["source_symbol"] == "GBPUSD"
 
 
+def test_every_canonical_symbol_has_a_store_asset_class():
+    """The store's dukascopy fallback must classify every pipeline symbol."""
+    for symbol in convert.CANONICAL_SYMBOLS:
+        assert pipeline.asset_class_for(symbol), symbol
+
+
 def test_index_symbol_gets_indices_asset_class(tmp_path):
     data = tmp_path / "data"
     root = ohlcv_store.source_dir(data, "dukascopy")
