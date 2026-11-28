@@ -1370,6 +1370,11 @@ def fake_ctrader_transport(
     def _factory(*args: Any, **kwargs: Any) -> FakeCTraderClient:
         return client
 
+    missing = object()
+    saved_modules = {
+        name: sys.modules.get(name, missing)
+        for name in ("ctrader_open_api", "ctrader_open_api.client")
+    }
     with _without_installed_reactor():
         import ctrader_open_api
         import ctrader_open_api.client as client_module
@@ -1400,6 +1405,14 @@ def fake_ctrader_transport(
                     pass
             else:
                 setattr(module, name, previous)
+        # Re-seating above undid the sweep's eviction: without restoring
+        # the prior ``sys.modules`` state, a later real import in this
+        # process would reuse modules bound to the swept reactor.
+        for name, previous in saved_modules.items():
+            if previous is missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
 
 
 __all__ = [

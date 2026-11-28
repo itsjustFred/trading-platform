@@ -22,7 +22,7 @@ _SUSPECT_OPTION = re.compile(
 # Same idea for environment: a runner configured purely through env vars
 # (or an xdist worker already spawned) still trips the guard.
 _SUSPECT_ENV = re.compile(
-    r"PYTEST.*(?:XDIST|WORKER|PARALLEL|CONCURREN|JOB)", re.IGNORECASE
+    r"PYTEST.*(?:WORKER|PROCESS|PARALLEL|CONCURREN|JOB)", re.IGNORECASE
 )
 
 

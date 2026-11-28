@@ -36,18 +36,16 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 
 #: Leaf module names of the shared broker fakes' contract tests, used when
 #: a JUnit classname loses its package (``fakes.test_alpaca`` emitted as
-#: ``test_alpaca``). Derived from ``tests/fakes/test_*.py`` at import so a
-#: new broker fake inherits the gate automatically; discovery fails closed
-#: (missing dir or a missing known module raises) so the gate cannot
-#: silently degrade. ``fakes``
-#: itself is matched as a dotted segment in ``_is_fakes_module`` and in
-#: the money-path pattern below — both derive from this one set.
+#: ``test_alpaca``). Derived from ``tests/fakes`` at import; discovery
+#: fails closed — a missing directory or a contract-module set that differs
+#: from ``_FAKES_FLOOR`` raises — so the gate cannot silently degrade.
+#: ``fakes`` itself is matched as a dotted segment in ``_is_fakes_module``
+#: and in the money-path pattern below — both derive from this one set.
 #:
 #: Location contract: every broker-fake contract test must live under
 #: ``tests/fakes``. A contract module placed elsewhere is not discovered by
 #: the glob, carries no ``fakes`` path segment, and would lose money-path
-#: protection silently — so a missing directory fails the import loudly
-#: rather than degrading the gate to the hardcoded floor.
+#: protection silently — so a missing directory fails the import loudly.
 _FAKES_TEST_DIR = Path(__file__).resolve().parents[2] / "tests" / "fakes"
 _FAKES_FLOOR = {"test_alpaca", "test_ctrader"}
 if not _FAKES_TEST_DIR.is_dir():
@@ -55,15 +53,22 @@ if not _FAKES_TEST_DIR.is_dir():
         "tests/fakes is missing: broker-fake contract tests lost their "
         "money-path gate"
     )
-# Recursive and not ``test_``-prefixed: a contract module in a subdirectory
-# or under another name still lands in the gated leaf set — over-inclusion
-# only ever makes the gate stricter.
-_discovered_fakes = {p.stem for p in _FAKES_TEST_DIR.rglob("*.py")}
-if not _FAKES_FLOOR <= _discovered_fakes:
+# The expected contract-module set is pinned exactly: adding a broker fake
+# or renaming one is a deliberate act that must update this floor, so a
+# contract test cannot appear or disappear without a gate-visible change.
+_discovered_tests = {
+    p.stem for p in _FAKES_TEST_DIR.rglob("test_*.py")
+}
+if _discovered_tests != _FAKES_FLOOR:
     raise RuntimeError(
-        "a known broker-fake contract module is missing from tests/fakes: "
-        "the money-path gate cannot vouch for it"
+        "tests/fakes contract-module set changed "
+        f"(found {sorted(_discovered_tests)}): update _FAKES_FLOOR so the "
+        "money-path gate vouches for every broker fake"
     )
+# Recursive and not ``test_``-prefixed: a helper module in a subdirectory
+# still lands in the gated leaf set — over-inclusion only ever makes the
+# gate stricter.
+_discovered_fakes = {p.stem for p in _FAKES_TEST_DIR.rglob("*.py")}
 FAKES_TEST_MODULES = frozenset(_FAKES_FLOOR | _discovered_fakes)
 
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
