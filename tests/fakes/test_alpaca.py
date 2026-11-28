@@ -8,6 +8,7 @@ so a fake that silently stopped modelling Alpaca breaks here first.
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ from tests.fakes.alpaca import (
     ALPACA_DEFAULT_PAGE_SIZE,
     FakeAlpacaTradingClient,
     FakeTradingStream,
+    _float,
     fake_alpaca_transport,
     wire_alpaca_adapter,
 )
@@ -90,6 +92,18 @@ def test_a_non_finite_mark_price_is_rejected_by_set_mark_price() -> None:
 
     with pytest.raises(ValueError, match="must be finite"):
         client.set_mark_price(AAPL, float("inf"))
+
+
+def test_float_passes_non_finite_values_through() -> None:
+    # _float must not coerce NaN/inf to 0.0: non-finite wire values have to
+    # reach the adapter's refusal path (see _float's contract in alpaca.py).
+    # Only an unparseable value falls back to 0.0.
+    assert math.isnan(_float("nan"))
+    assert math.isinf(_float("inf"))
+    assert math.isinf(_float("-inf"))
+    assert _float("1.5") == 1.5
+    assert _float("junk") == 0.0
+    assert _float(None) == 0.0
 
 
 def test_a_nan_qty_is_refused_at_submit_not_zeroed() -> None:

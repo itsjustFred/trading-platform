@@ -34,11 +34,6 @@ GITHUB_STEP_SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # skip messages; normalising it keeps one logical reason in one table row.
 _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 
-#: Dotted prefix of the shared broker fakes' contract tests. Single source
-#: for the carve-outs below — the money-path pattern, the never-allowable
-#: skip rule and the xfail rule all key off this package.
-FAKES_MODULE_PREFIX = "tests.fakes"
-
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
 #: matched against the JUnit ``classname`` — pytest's dotted module path, e.g.
 #: ``tests.live_runner.test_account_order_lock`` (a class-based testcase keeps
@@ -71,8 +66,11 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_signal_levels",
         # tests/fakes/** — shared broker fakes with contract tests that drive
         # the real live adapters; a silent skip would hide adapter breakage.
-        # ``(\.|$)`` also matches the bare package classname.
-        rf"^{re.escape(FAKES_MODULE_PREFIX)}(\.|$)",
+        # ``fakes`` is matched as a dotted segment so a different
+        # rootdir/import-mode classname (``fakes.test_alpaca``) still
+        # gates; the leaf fallback covers a package-less classname
+        # (``test_alpaca``). ``(\.|$)`` also matches the bare package.
+        r"(?:^|\.)fakes(?:\.|$)|(?:^|\.)test_(?:alpaca|ctrader)$",
         # risk/ engine and its parity/validation coverage.
         r"^tests\.test_risk",
         r"^tests\.validation\.test_.*risk",
@@ -181,9 +179,12 @@ class SkippedTest:
 
 
 def _is_fakes_module(module: str) -> bool:
-    return module == FAKES_MODULE_PREFIX or module.startswith(
-        FAKES_MODULE_PREFIX + "."
-    )
+    # ``fakes`` as a dotted segment covers ``tests.fakes.*`` and the
+    # ``fakes.*`` classname a different rootdir/import-mode can emit; the
+    # leaf names cover a fully package-less classname. Both directions
+    # fail closed: an over-match only makes the gate stricter.
+    parts = module.split(".")
+    return "fakes" in parts or parts[-1] in {"test_alpaca", "test_ctrader"}
 
 
 def is_money_path(module: str) -> bool:
@@ -284,7 +285,9 @@ def collect_skips(paths: list[Path]) -> tuple[list[SkippedTest], list[str]]:
 
 #: The JUnit ``type`` spellings that mark an expected failure. Matched
 #: explicitly — a suffix match would let an unrelated type ending in
-#: "xfail" exempt a real money-path skip.
+#: "xfail" exempt a real money-path skip. The set is closed on purpose:
+#: an unrecognised spelling fails closed as a regular skip (a loud CI
+#: failure on the money path), never a silent exemption.
 _XFAIL_TYPES = frozenset({"pytest.xfail", "xfail"})
 
 

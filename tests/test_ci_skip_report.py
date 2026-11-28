@@ -220,12 +220,15 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     assert is_money_path("tests.test_vectorbt_sizing_semantics")
     assert is_money_path("tests.test_live_daemon_sizing")
     # The shared broker fakes' contract tests drive the real adapters; a skip
-    # there must fail CI, so the classification is pinned here.
+    # there must fail CI, so the classification is pinned here — including
+    # the classname variants a different rootdir/import-mode can emit.
     assert is_money_path("tests.fakes.test_alpaca")
     assert is_money_path("tests.fakes.test_ctrader")
-    # Pin the pattern itself: dropping it while keeping is_money_path green
-    # for other modules would silently un-gate the fakes.
-    assert any(p.pattern == r"^tests\.fakes(\.|$)" for p in MUST_NOT_SKIP_PATTERNS)
+    assert is_money_path("fakes.test_alpaca")
+    assert is_money_path("test_alpaca")
+    # Pin the pattern itself: dropping the fakes entry while keeping
+    # is_money_path green for other modules would silently un-gate them.
+    assert any("fakes" in p.pattern for p in MUST_NOT_SKIP_PATTERNS)
     # No allowed-skip pair may match the fakes either: a reason-scoped
     # exemption would let a flaky contract test skip silently.
     assert not any(
@@ -233,6 +236,15 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         for module_pattern, _reason in ALLOWED_SKIPS
         for module in ("tests.fakes.test_alpaca", "tests.fakes.test_ctrader")
     )
+    # The fakes carve-out in is_allowed_skip is an invariant, not a side
+    # effect of the current pairs: no reason may exempt them.
+    for module in (
+        "tests.fakes.test_alpaca",
+        "tests.fakes.test_ctrader",
+        "fakes.test_alpaca",
+        "test_alpaca",
+    ):
+        assert not is_allowed_skip(module, "set TP_TEST_OHLCV_DIR=/data")
     # A ``slow`` marker or ``collect_ignore`` would deselect fakes tests
     # under ``-m "not slow"`` — invisible to the JUnit skip gate — so no
     # file under tests/fakes (conftest.py included) may carry either.
