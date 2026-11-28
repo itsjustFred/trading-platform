@@ -22,12 +22,15 @@ _SUSPECT_OPTION = re.compile(
 )
 # Same idea for environment, kept narrow enough to survive a normal shell:
 # PYTEST*-prefixed keys with a parallelism substring, any key naming XDIST,
-# or a ``*_WORKERS`` suffix (``N_WORKERS``, ``CI_WORKERS``). Bare
-# ``PROCESSORS``/``JOBS`` tokens are too common in CI environments to flag.
+# a ``*_WORKERS`` suffix (``N_WORKERS``, ``CI_WORKERS``), or a key that is
+# *exactly* a parallelism word (``PARALLEL``, ``N_JOBS``, ``THREADS``).
+# Substring matching is avoided for the last group — ``OMP_NUM_THREADS``
+# and ``CI_JOB_ID`` are ordinary CI variables, not parallelism requests.
 _SUSPECT_ENV = re.compile(
     r"(?:^PYTEST.*(?:WORKER|PROCESS|PARALLEL|CONCURREN|JOB|FORK|THREAD))"
     r"|(?:^|[^A-Za-z0-9])XDIST(?:[^A-Za-z0-9]|$)"
-    r"|_WORKERS?$",
+    r"|_WORKERS?$"
+    r"|^(?:N_)?(?:PARALLEL|CONCURRENCY|JOBS?|WORKERS?|PROCESSES?|FORKS?|THREADS?)$",
     re.IGNORECASE,
 )
 

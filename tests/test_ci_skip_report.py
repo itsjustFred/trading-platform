@@ -209,6 +209,37 @@ def test_a_fakes_xfail_is_a_violation(tmp_path: Path) -> None:
     assert violations([test]) == [test]
 
 
+def test_a_fakes_helper_module_xfail_is_a_violation(tmp_path: Path) -> None:
+    # ``tests.fakes`` gates by path segment, not only the contract-module
+    # leaf set: a helper module's expected failure must not slip through
+    # the xfail carve-out either.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests.fakes.helpers" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
+def test_a_dotless_classname_fails_closed(tmp_path: Path) -> None:
+    # A JUnit classname with no dotted module (a future pytest shape that
+    # drops the module path) cannot be proven safe: it classifies as
+    # money-path and gets no xfail exemption.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="TestBracket" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert test.module == "TestBracket"
+    assert violations([test]) == [test]
+
+
 def test_collect_skips_warns_on_missing_files(tmp_path: Path) -> None:
     present = _write(tmp_path, "a.xml", [("tests.test_a", "t", "why")])
     skipped, missing = collect_skips([present, tmp_path / "absent.xml"])

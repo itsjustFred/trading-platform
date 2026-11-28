@@ -230,7 +230,21 @@ def _is_fakes_module(module: str) -> bool:
     return "fakes" in parts or any(part in FAKES_TEST_MODULES for part in parts)
 
 
+def _is_unclassifiable(module: str) -> bool:
+    """Whether the module string carries no dotted path to classify.
+
+    ``tests/`` is a package, so every classname pytest emits today is
+    dotted. A bare name (``TestBracket``, or an empty string folded in
+    from a malformed entry) means a future JUnit shape dropped the module
+    — there is no way to prove the surface is not money-path, so callers
+    fail closed on it.
+    """
+    return "." not in module
+
+
 def is_money_path(module: str) -> bool:
+    if _is_unclassifiable(module):
+        return True
     return any(pattern.search(module) for pattern in MUST_NOT_SKIP_PATTERNS)
 
 
@@ -353,8 +367,13 @@ def _is_violation(test: SkippedTest) -> bool:
     if not is_money_path(test.module) or is_allowed_skip(test.module, test.reason):
         return False
     # An xfail on tests.fakes hides the adapter breakage the contract tests
-    # exist to catch — keep the fakes carve-out.
-    return not _is_xfail(test) or _is_fakes_module(test.module)
+    # exist to catch — keep the fakes carve-out. An unclassifiable module
+    # gets no xfail exemption either: with no path to inspect, fail closed.
+    return (
+        not _is_xfail(test)
+        or _is_fakes_module(test.module)
+        or _is_unclassifiable(test.module)
+    )
 
 
 def violations(skipped: list[SkippedTest]) -> list[SkippedTest]:

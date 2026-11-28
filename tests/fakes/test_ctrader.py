@@ -954,17 +954,41 @@ def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
         "sys.exit(pytest.main("
         "['tests/fakes', '--collect-only', *sys.argv[1:]]))"
     )
-    for spelling in (["-n", "2"], ["--numprocesses=2"], ["-n", "auto"]):
+    # ``sandboxed_env(**overrides)`` names each variable for the child, so
+    # it survives the suite's environment sweep and reaches the guard —
+    # a bare dict merge would be stripped before pytest_configure ran.
+    cases: list[tuple[list[str], dict[str, str]]] = [
+        (["-n", "2"], {}),
+        (["--numprocesses=2"], {}),
+        (["-n", "auto"], {}),
+        # Parallelism can also arrive purely through the environment.
+        ([], {"PARALLEL": "4"}),
+        ([], {"N_JOBS": "4"}),
+        ([], {"XDIST_NUM_WORKERS": "gw0"}),
+        ([], {"MY_WORKERS": "gw0"}),
+    ]
+    for spelling, extra_env in cases:
         result = subprocess.run(
             [sys.executable, "-c", code, *spelling],
             capture_output=True,
             text=True,
             timeout=120,
             cwd=str(repo),
-            env=sandboxed_env(),
+            env=sandboxed_env(**extra_env),
         )
-        assert result.returncode != 0, spelling
+        assert result.returncode != 0, (spelling, extra_env)
         assert "must run serially" in result.stderr, (
             spelling,
+            extra_env,
             result.stderr[-500:],
         )
+    # Negative control: an ordinary CI variable must not trip the guard.
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(repo),
+        env=sandboxed_env(CI_JOB_ID="12345"),
+    )
+    assert "must run serially" not in result.stderr, result.stderr[-500:]
