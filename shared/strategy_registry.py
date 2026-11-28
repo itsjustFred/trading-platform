@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,8 @@ from shared.paths import PathContainmentError, safe_join
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STRATEGIES_DIR = PROJECT_ROOT / "strategies"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -150,13 +153,62 @@ def atr_sizing_keys_without_stop(path: Path) -> frozenset[str]:
     return frozenset(key for key in published if key.startswith("atr"))
 
 
+#: Directories inside ``strategies/`` that hold source/reference material, not
+#: runnable strategies. They are ignored even when a contained file happens to
+#: match the folder/file naming rule (for example ``mt5/mt5.py``). The names
+#: are reserved: a strategy slug must not collide with them. When adding a
+#: name here, update the matching ``pyproject.toml`` excludes (wheel packages,
+#: ruff ``extend-exclude``, mypy ``exclude``) — pinned by
+#: ``test_auxiliary_dir_exclusions_cover_ignore_set``.
+_STRATEGY_IGNORED_DIRS = frozenset({"mt5", "reference", "_template"})
+
+
+def is_ignored_strategy_dir_name(name: str) -> bool:
+    """Return whether ``name`` is a reserved auxiliary directory under ``strategies/``.
+
+    Discovery ignores these names; callers that resolve a strategy by name
+    (e.g. promotion) must refuse them too, or they would load code the
+    registry never lists.
+    """
+    return name in _STRATEGY_IGNORED_DIRS
+
+
 def iter_strategy_files(strategies_dir: Path = DEFAULT_STRATEGIES_DIR) -> list[Path]:
     if not strategies_dir.exists():
         return []
 
+    root = strategies_dir.resolve()
     files: list[Path] = []
     for path in strategies_dir.rglob("*.py"):
         if path.name.startswith("__") or path.stem.endswith("_context"):
+            continue
+        try:
+            # Resolve before the ignore check: a strategy-named symlink into an
+            # auxiliary dir (or outside the tree) must not be discovered.
+            # ``resolve()`` is load-bearing here — dropping it re-opens the
+            # symlink bypass pinned by the tests below. RuntimeError covers
+            # symlink loops (ELOOP) on Python 3.12.
+            resolved = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            logger.warning("strategy discovery: cannot resolve %s: %s", path, exc)
+            continue
+        try:
+            # ValueError here means the resolved path escapes the strategies
+            # tree — the intended containment skip.
+            resolved_parts = resolved.relative_to(root).parts[:-1]
+        except ValueError:
+            continue
+        try:
+            # The resolved target can also hide the auxiliary location: a
+            # symlink inside ``foo/reference/`` pointing at ``foo/foo.py``
+            # resolves to parents with no ignored dir. Check the candidate's
+            # own path as well.
+            candidate_parts = path.relative_to(strategies_dir).parts[:-1]
+        except ValueError:
+            candidate_parts = ()
+        if _STRATEGY_IGNORED_DIRS.intersection(resolved_parts) or (
+            _STRATEGY_IGNORED_DIRS.intersection(candidate_parts)
+        ):
             continue
         if path.parent != strategies_dir and path.parent.name != path.stem:
             continue
