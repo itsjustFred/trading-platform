@@ -308,6 +308,8 @@ class TestWriteFrame:
             _frame(periods=3).assign(close=[1.0, float("nan"), 3.0]),
             _frame(periods=3).assign(close=[1.0, float("inf"), 3.0]),
             _frame(periods=3).assign(close=[1.0, float("-inf"), 3.0]),
+            _frame(periods=3).assign(close=["1.0", "inf", "3.0"]),
+            _frame(periods=3).assign(close=["1.0", "not-a-number", "3.0"]),
             _frame(periods=3, prefix="bid_").assign(
                 bid_close=[1.0, float("nan"), 3.0]
             ),
@@ -326,6 +328,8 @@ class TestWriteFrame:
             "nan-ohlc",
             "inf-ohlc",
             "neg-inf-ohlc",
+            "string-inf-ohlc",
+            "non-numeric-ohlc",
             "nan-bid-ohlc",
             "nan-ask-ohlc",
         ],

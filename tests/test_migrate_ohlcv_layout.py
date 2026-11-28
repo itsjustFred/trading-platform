@@ -274,6 +274,29 @@ def test_schema_violation_fails_dry_run_and_real_run(
         assert not (dst / "yfinance" / "DUP").exists()
 
 
+def test_invalid_symbol_name_fails_dry_run_and_real_run(
+    tmp_path: Path,
+) -> None:
+    """``--dry-run`` must exercise the same path-component validation as
+    the real run: a symbol the store would reject (``..`` is unsafe) is a
+    reported failure in BOTH modes, not a clean dry run."""
+    from scripts import migrate_ohlcv_layout
+
+    src = tmp_path / "old" / "ohlcv"
+    _write_old(
+        src, "yfinance", "equity", "US", "A..B", "1d.parquet",
+        frame=_frame(freq="D"),
+    )
+
+    for dry, dst in ((True, tmp_path / "dry" / "ohlcv"), (False, tmp_path / "real" / "ohlcv")):
+        argv = ["--src", str(src), "--dst", str(dst)]
+        if dry:
+            argv.append("--dry-run")
+        code = migrate_ohlcv_layout.main(argv)
+        assert code == 1
+        assert not (dst / "yfinance" / "A..B").exists()
+
+
 def test_write_failure_makes_cli_exit_nonzero(
     old_tree: Path,
     tmp_path: Path,
