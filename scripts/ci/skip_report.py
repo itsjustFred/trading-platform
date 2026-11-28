@@ -37,8 +37,9 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 #: Leaf module names of the shared broker fakes' contract tests, used when
 #: a JUnit classname loses its package (``fakes.test_alpaca`` emitted as
 #: ``test_alpaca``). Derived from ``tests/fakes/test_*.py`` at import so a
-#: new broker fake inherits the gate automatically; the hardcoded floor
-#: keeps the known modules gated even if the glob cannot run. ``fakes``
+#: new broker fake inherits the gate automatically; discovery fails closed
+#: (missing dir or a missing known module raises) so the gate cannot
+#: silently degrade. ``fakes``
 #: itself is matched as a dotted segment in ``_is_fakes_module`` and in
 #: the money-path pattern below — both derive from this one set.
 #:
@@ -48,18 +49,19 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 #: protection silently — so a missing directory fails the import loudly
 #: rather than degrading the gate to the hardcoded floor.
 _FAKES_TEST_DIR = Path(__file__).resolve().parents[2] / "tests" / "fakes"
+_FAKES_FLOOR = {"test_alpaca", "test_ctrader"}
 if not _FAKES_TEST_DIR.is_dir():
     raise RuntimeError(
         "tests/fakes is missing: broker-fake contract tests lost their "
         "money-path gate"
     )
-FAKES_TEST_MODULES = frozenset(
-    {
-        "test_alpaca",
-        "test_ctrader",
-        *(path.stem for path in _FAKES_TEST_DIR.glob("test_*.py")),
-    }
-)
+_discovered_fakes = {p.stem for p in _FAKES_TEST_DIR.glob("test_*.py")}
+if not _FAKES_FLOOR <= _discovered_fakes:
+    raise RuntimeError(
+        "a known broker-fake contract module is missing from tests/fakes: "
+        "the money-path gate cannot vouch for it"
+    )
+FAKES_TEST_MODULES = frozenset(_FAKES_FLOOR | _discovered_fakes)
 
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
 #: matched against the JUnit ``classname`` — pytest's dotted module path, e.g.
