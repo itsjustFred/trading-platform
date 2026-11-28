@@ -1006,16 +1006,20 @@ def _validate_ohlc_values(frame: pd.DataFrame, canonical: frozenset[str]) -> Non
     (``ask_*``, or ``bid_*`` alongside plain) that is ENTIRELY null carries
     no information, same as an absent column (all-NaN ``ask_*`` means
     ``single_price``); a PARTIALLY null side is a data hole that would
-    poison side-aware fills, so it is rejected. Infinite values are never
-    valid OHLC.
+    poison side-aware fills, so it is rejected. Values are coerced with
+    ``to_numeric`` first, so non-numeric sentinels (``"inf"``, ``"abc"``)
+    count as nulls and ±inf in any representation is rejected. ``volume``
+    is exempt: it is optional and legitimately NaN for no-volume
+    instruments.
     """
     for column in frame.columns:
         if column not in _OHLC_PRICE_COLUMNS:
             continue
-        nulls = frame[column].isna()
+        numeric = pd.to_numeric(frame[column], errors="coerce")
+        nulls = numeric.isna()
         if nulls.any() and (column in canonical or not nulls.all()):
             raise ValueError(f"write_frame {column} contains nulls")
-        if frame[column].isin([float("inf"), float("-inf")]).any():
+        if numeric.isin([float("inf"), float("-inf")]).any():
             raise ValueError(f"write_frame {column} contains non-finite values")
 
 
