@@ -982,25 +982,12 @@ def _validate_write_frame(
         raise ValueError(
             "write_frame requires open/high/low/close columns, plain or bid_-prefixed"
         )
-    # Null OHLC policy: canonical columns (plain, or bid_ when there is no
-    # plain side) must be fully populated — they feed the engines
-    # directly. An auxiliary side (ask_*, or bid_* alongside plain) that
-    # is ENTIRELY null carries no information, same as an absent column
-    # (all-NaN ask_* means single_price); a PARTIALLY null side is a data
-    # hole that would poison side-aware fills, so it is rejected.
     canonical = frozenset(
         ("open", "high", "low", "close")
         if has_plain
         else ("bid_open", "bid_high", "bid_low", "bid_close")
     )
-    for column in frame.columns:
-        if column not in _OHLC_PRICE_COLUMNS:
-            continue
-        nulls = frame[column].isna()
-        if nulls.any() and (column in canonical or not nulls.all()):
-            raise ValueError(f"write_frame {column} contains nulls")
-        if frame[column].isin([float("inf"), float("-inf")]).any():
-            raise ValueError(f"write_frame {column} contains non-finite values")
+    _validate_ohlc_values(frame, canonical)
     timestamps = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
     if timestamps.isna().any():
         raise ValueError("write_frame timestamps must all be valid")
@@ -1009,6 +996,27 @@ def _validate_write_frame(
     if not timestamps.is_monotonic_increasing:
         raise ValueError("write_frame timestamps must be sorted ascending")
     return frame, timestamps
+
+
+def _validate_ohlc_values(frame: pd.DataFrame, canonical: frozenset[str]) -> None:
+    """Null/inf policy for OHLC columns.
+
+    Canonical columns (plain, or ``bid_`` when there is no plain side) must
+    be fully populated — they feed the engines directly. An auxiliary side
+    (``ask_*``, or ``bid_*`` alongside plain) that is ENTIRELY null carries
+    no information, same as an absent column (all-NaN ``ask_*`` means
+    ``single_price``); a PARTIALLY null side is a data hole that would
+    poison side-aware fills, so it is rejected. Infinite values are never
+    valid OHLC.
+    """
+    for column in frame.columns:
+        if column not in _OHLC_PRICE_COLUMNS:
+            continue
+        nulls = frame[column].isna()
+        if nulls.any() and (column in canonical or not nulls.all()):
+            raise ValueError(f"write_frame {column} contains nulls")
+        if frame[column].isin([float("inf"), float("-inf")]).any():
+            raise ValueError(f"write_frame {column} contains non-finite values")
 
 
 def validate_write_frame(frame: pd.DataFrame) -> pd.DataFrame:
