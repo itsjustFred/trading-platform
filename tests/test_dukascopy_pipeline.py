@@ -182,6 +182,34 @@ def test_decode_bi5_day_rejects_truncated_payload():
         convert.decode_bi5_day(b"\x00" * 7, date(2026, 1, 1), FACTOR)
 
 
+def test_decode_bi5_day_rejects_non_power_of_ten_factor():
+    day = date(2026, 1, 5)
+    raw = lzma.decompress(_encode_bi5([(0, 110000, 110000, 110000, 110000, 1.0)]))
+    with pytest.raises(ValueError, match="power of ten"):
+        convert.decode_bi5_day(raw, day, 3)
+
+
+def test_decode_bi5_day_factor_one_keeps_integer_prices():
+    day = date(2026, 1, 5)
+    raw = lzma.decompress(_encode_bi5([(0, 12345, 12346, 12344, 12347, 1.0)]))
+    df = convert.decode_bi5_day(raw, day, 1)
+    assert df["open"].iloc[0] == 12345.0
+    assert df["close"].iloc[0] == 12346.0
+
+
+def test_entry_ts_normalizes_naive_strings_to_utc():
+    ts = pipeline._entry_ts("2026-01-05 00:00:00")
+    assert ts is not None
+    assert str(ts.tz) == "UTC"
+    assert ts == pd.Timestamp("2026-01-05", tz="UTC")
+
+
+def test_parquet_footer_reports_zero_rows_for_empty_frame(tmp_path):
+    path = tmp_path / "SYM_M1.parquet"
+    pd.DataFrame({"timestamp": pd.to_datetime([], utc=True)}).to_parquet(path)
+    assert pipeline._parquet_footer(path) == {"rows": 0}
+
+
 def test_load_m1_side_rejects_inconsistent_ohlc(tmp_path):
     day = date(2026, 11, 20)
     # factor=1 keeps the raw ticks readable: high (10) is below close (11).

@@ -162,8 +162,10 @@ def _parquet_footer(path: Path) -> dict | None:
         return None
     md = pf.metadata
     names = list(pf.schema_arrow.names)
-    if "timestamp" not in names or md.num_rows == 0:
-        return {"rows": md.num_rows} if md.num_rows else None
+    if "timestamp" not in names:
+        return {"rows": md.num_rows}
+    if md.num_rows == 0:
+        return {"rows": 0}
     idx = names.index("timestamp")
     # Frames are written time-sorted: first/last live in the outer row groups.
     first_stats = md.row_group(0).column(idx).statistics
@@ -872,7 +874,9 @@ def _entry_ts(value: object) -> pd.Timestamp | None:
         ts = pd.Timestamp(str(value))
     except (TypeError, ValueError):
         return None
-    return None if pd.isna(ts) else ts
+    if pd.isna(ts):
+        return None
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts
 
 
 def _expected_m1_span(

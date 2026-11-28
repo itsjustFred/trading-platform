@@ -15,7 +15,6 @@ the weekly update runs entirely in-repo. Conventions are unchanged:
 
 from __future__ import annotations
 
-import math
 from datetime import date
 from pathlib import Path
 
@@ -65,6 +64,19 @@ def _empty_side_m1() -> pd.DataFrame:
     return df
 
 
+def _price_decimals(factor: int) -> int:
+    """Decimal places needed to recover prices; factors are powers of ten."""
+    f, digits = factor, 0
+    while f > 1:
+        if f % 10:
+            raise ValueError(f"dukascopy price factor must be a power of ten: {factor}")
+        f //= 10
+        digits += 1
+    if f != 1:
+        raise ValueError(f"dukascopy price factor must be a positive power of ten: {factor}")
+    return digits
+
+
 def decode_bi5_day(raw: bytes, day: date, factor: int) -> pd.DataFrame:
     """Decode one LZMA-compressed daily m1 candle .bi5 payload to a side frame.
 
@@ -77,7 +89,7 @@ def decode_bi5_day(raw: bytes, day: date, factor: int) -> pd.DataFrame:
         raise ValueError(f"{day}: truncated payload ({len(raw)} bytes)")
     a = np.frombuffer(raw, dtype=REC).byteswap().view(REC_NATIVE)
     day0 = np.datetime64(f"{day.isoformat()}T00:00:00", "s")
-    digits = round(math.log10(factor))
+    digits = _price_decimals(factor)
     df = pd.DataFrame({
         "timestamp": day0 + a["s"].astype("timedelta64[s]"),
         "open": a["o"], "high": a["h"], "low": a["l"], "close": a["c"],
