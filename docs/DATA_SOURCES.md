@@ -364,7 +364,13 @@ Each symbol entry in `manifest.json` records `asset_class`, `region`,
   the last complete UTC day, appends M1 without seam duplicates, re-resamples
   higher timeframes from the first affected bin, validates, then publishes
   staged files atomically with `manifest.json` written last under the
-  per-source manifest lock. Leftover `*.tmp` publish files and
+  per-source manifest lock. Stored M1 is normalised and re-validated before
+  it is split into sides, so minutes written by other store writers (the
+  viewer's JForex/native downloads, which leave plain `open`..`volume`
+  columns) survive as one-sided bid rows instead of being dropped; content
+  that cannot be represented fails the run loudly. `files` keys the
+  pipeline does not own (e.g. a viewer-written `EURUSD_M30`) are kept in
+  the published manifest. Leftover `*.tmp` publish files and
   manifest/file drift are detected and repaired or fail loudly. `--full`
   rebuilds every symbol from 2015-01-01, bypassing the stored M1 and raw
   cache.
@@ -376,7 +382,7 @@ Each symbol entry in `manifest.json` records `asset_class`, `region`,
 ### CLI and scheduling
 
 ```bash
-python -m data_tools.dukascopy update --data-dir /path/to/data [--upload]
+python -m data_tools.dukascopy update --data-dir /path/to/data [--upload] [--bootstrap]
 ```
 
 `--symbols`, `--full`, `--start`, `--end`, `--raw-dir`, `--concurrency` are
@@ -393,7 +399,37 @@ multi-GB peak memory never lands in the live-trading daemon:
 Failures and incomplete fetches emit `data.alert` records that reach the
 Discord ops webhook (`OPS_ALERT_WEBHOOK_URL`) when the alert sink is
 installed; `.env` is loaded via `shared.constants` before the sink is
-configured.
+configured. Known limitation: an OOM-kill or SIGKILL sends **no** alert —
+the process dies before the alert path runs and there is no heartbeat.
+Check `/var/log/dukascopy-update.log` and the manifest's freshness if the
+weekly update seems to have stopped.
+
+### Cutover (one-time)
+
+The pipeline expects the canonical R2-format dataset — the tree mirrored to
+the `tp-ohlcv` bucket, with its own `manifest.json` — at
+`$DATA_DIR/ohlcv/dukascopy/`. On the production host that tree currently
+lives at `/mnt/block-volume-data/dukascopy/`, while
+`/mnt/block-volume-data/ohlcv/dukascopy/` still holds the old JForex
+layout (`forex/`, `indices/`, `metals/`, `energy/` — no manifest;
+`scripts/migrate_ohlcv_layout.py` does **not** convert this source). Before
+the first scheduled run:
+
+1. Move the old-layout directories out of `$DATA_DIR/ohlcv/dukascopy/`
+   (e.g. to `$DATA_DIR/ohlcv-legacy/dukascopy/`), or delete them once their
+   contents are confirmed superseded by the canonical tree.
+2. Move the canonical dataset into place, e.g.
+   `mv /mnt/block-volume-data/dukascopy /mnt/block-volume-data/ohlcv/dukascopy`
+   (adjust for the actual `$DATA_DIR`).
+3. Run once **without** `--upload` and confirm the run reports `ok` and the
+   manifest verifies before enabling the cron above.
+4. Enable the weekly cron.
+
+As a guard, the pipeline refuses to run when the source dir already
+contains parquet files but `manifest.json` is missing or empty — that state
+means the cutover move has not happened, and a run would otherwise refetch
+the full history since 2015-01-01. `--bootstrap` is the explicit override
+for a deliberate full download; it is not part of the cron line.
 
 ### R2 upload environment
 

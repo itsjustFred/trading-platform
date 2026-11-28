@@ -62,6 +62,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             args.data_dir,
             symbols=symbols,
             full=args.full,
+            bootstrap=args.bootstrap,
             start=args.start,
             end=args.end,
             raw_dir=args.raw_dir,
@@ -108,6 +109,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     up.add_argument("--symbols", help="Comma-separated canonical names or Dukascopy codes")
     up.add_argument("--full", action="store_true", help="Rebuild all history from 2015-01-01")
+    up.add_argument(
+        "--bootstrap",
+        action="store_true",
+        help="Allow a run when parquet files exist but manifest.json is "
+        "missing/empty (deliberate full download; see docs/DATA_SOURCES.md "
+        "cutover)",
+    )
     up.add_argument("--start", help="Fetch start date YYYY-MM-DD (default: manifest last)")
     up.add_argument(
         "--end", help="Fetch end date YYYY-MM-DD, exclusive (default: today UTC)"

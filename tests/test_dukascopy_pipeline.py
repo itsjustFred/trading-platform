@@ -1452,3 +1452,274 @@ def test_update_cli_failure_emits_alert(monkeypatch, tmp_path):
     )
     assert rc == 1
     assert alerts
+
+
+# ─── foreign writers sharing the dukascopy source ────────────────────────────
+
+
+def _merge_foreign_write(
+    data: Path, symbol: str, timeframe: str, new_df: pd.DataFrame
+) -> None:
+    """Simulate a viewer/native download merged into an existing store file.
+
+    ``downloaders/base._merge_and_store_single_file`` concatenates the stored
+    frame with the incoming one (which may carry plain ``open``..``volume``
+    columns a two-sided file lacks) and hands the union to
+    ``ohlcv_store.write_frame``.
+    """
+    path = ohlcv_store.data_path(data, "dukascopy", symbol, timeframe)
+    existing = pd.read_parquet(path)
+    combined = pd.concat([existing, new_df], ignore_index=True, sort=False)
+    combined = (
+        combined.drop_duplicates(subset=["timestamp"], keep="last")
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+    ohlcv_store.write_frame(
+        data, "dukascopy", symbol, timeframe, combined, asset_class="forex"
+    )
+
+
+def _plain_frame(timestamps: pd.Series, price: float = 1.15) -> pd.DataFrame:
+    """A single-side download frame: plain OHLCV columns, no bid_/ask_."""
+    return pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": price,
+            "high": price,
+            "low": price,
+            "close": price,
+            "volume": 1.0,
+        }
+    )
+
+
+def test_stored_m1_plain_column_rows_are_kept_as_bid_side(tmp_path):
+    """The 3-minute single-side scenario: a viewer/native download writes
+    plain ``open``..``volume`` rows into the pipeline's M1 file; the next
+    update must keep those minutes (as bid-side one-sided rows), not drop
+    them and still report ``ok``."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days1 = _fixture_days(date(2026, 11, 16), 3)  # Mon 16 .. Wed 18
+    days2 = _fixture_days(date(2026, 11, 19), 3)  # Thu 19 .. Sat 21
+    fetcher = FakeFetcher({**days1, **days2})
+    pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        raw_dir=raw, fetcher=fetcher,
+    )
+
+    # Three minutes on Monday — outside the next fetch window — overwritten
+    # by a single-side (plain-column) download.
+    m1 = _read(root, "EURUSD", "M1")
+    target = m1["timestamp"].iloc[100:103].reset_index(drop=True)
+    _merge_foreign_write(data, "EURUSD", "1m", _plain_frame(target))
+
+    rep = pipeline.update_dataset(
+        data, symbols=["EURUSD"], end="2026-11-22",
+        raw_dir=raw, fetcher=fetcher,
+    )
+    assert rep.ok
+    m1b = _read(root, "EURUSD", "M1")
+    assert not m1b["timestamp"].duplicated().any()
+    kept = m1b[m1b["timestamp"].isin(target)]
+    assert len(kept) == 3
+    # Kept as the store's canonical single-side representation: bid side
+    # populated, ask side NaN — an ordinary tolerated one-sided minute.
+    assert kept["bid_open"].notna().all()
+    assert kept["ask_open"].isna().all()
+    assert kept["bid_open"].iloc[0] == pytest.approx(1.15)
+    assert pipeline.verify_manifest(data) == []
+
+
+def test_stored_m1_plain_only_file_becomes_bid_side_rows(tmp_path):
+    """A stored M1 with ONLY plain columns (no bid_/ask_ at all) is kept:
+    every row becomes a bid-side one-sided row."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days = _fixture_days(date(2026, 11, 16), 2)  # Mon 16 .. Tue 17
+    fetcher = FakeFetcher(days)
+    pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
+        raw_dir=raw, fetcher=fetcher,
+    )
+    # Replace M1 with a plain-only frame on the SAME timestamps, so the
+    # manifest footer checks stay quiet and the merge path is reached.
+    m1_path = root / "EURUSD" / "EURUSD_M1.parquet"
+    m1 = _read(root, "EURUSD", "M1")
+    plain = _plain_frame(m1["timestamp"])
+    plain.to_parquet(m1_path, index=False)
+    rep = pipeline.update_dataset(
+        data, symbols=["EURUSD"], end="2026-11-18", raw_dir=raw, fetcher=fetcher,
+    )
+    assert rep.ok
+    m1b = _read(root, "EURUSD", "M1")
+    # Monday's rows were outside the refetch window: kept as bid-only.
+    mon = m1b[m1b["timestamp"].dt.date == date(2026, 11, 16)]
+    assert len(mon) == len(m1[m1["timestamp"].dt.date == date(2026, 11, 16)])
+    assert mon["bid_open"].notna().all()
+    assert mon["ask_open"].isna().all()
+    # Tuesday was refetched: fresh two-sided data won the seam.
+    tue = m1b[m1b["timestamp"].dt.date == date(2026, 11, 17)]
+    assert tue["ask_open"].notna().all()
+
+
+def test_stored_m1_with_unrepresentable_rows_fails_loudly(tmp_path):
+    """A stored-M1 row with every side NaN and no plain columns cannot be
+    represented: the run must fail, not publish a lossy frame."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days1 = _fixture_days(date(2026, 11, 16), 3)
+    days2 = _fixture_days(date(2026, 11, 19), 3)
+    fetcher = FakeFetcher({**days1, **days2})
+    pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        raw_dir=raw, fetcher=fetcher,
+    )
+    manifest_before = (root / "manifest.json").read_text()
+
+    # NaN out both sides of one interior row. Row count and span are
+    # unchanged, so the manifest consistency check stays quiet and the
+    # merge path is reached — where the row must fail validation.
+    m1_path = root / "EURUSD" / "EURUSD_M1.parquet"
+    m1 = pd.read_parquet(m1_path)
+    m1.loc[50, list(convert.SIDE_COLUMNS)] = np.nan
+    m1.to_parquet(m1_path, index=False)
+
+    with pytest.raises(pipeline.IncompleteFetchError):
+        pipeline.update_dataset(
+            data, symbols=["EURUSD"], end="2026-11-22",
+            raw_dir=raw, fetcher=fetcher,
+        )
+    # Nothing was published: the manifest is untouched.
+    assert (root / "manifest.json").read_text() == manifest_before
+
+
+def test_publish_keeps_foreign_manifest_file_entries(tmp_path):
+    """A viewer-downloaded ``EURUSD_M30`` is not pipeline-owned: the publish
+    must keep its manifest entry instead of dropping it."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days1 = _fixture_days(date(2026, 11, 16), 3)
+    days2 = _fixture_days(date(2026, 11, 19), 3)
+    fetcher = FakeFetcher({**days1, **days2})
+    pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
+        raw_dir=raw, fetcher=fetcher,
+    )
+    m30 = _plain_frame(
+        pd.date_range("2026-11-16", periods=4, freq="30min", tz="UTC")
+    )
+    ohlcv_store.write_frame(
+        data, "dukascopy", "EURUSD", "30m", m30, asset_class="forex"
+    )
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert "EURUSD_M30.parquet" in manifest["EURUSD"]["files"]
+
+    rep = pipeline.update_dataset(
+        data, symbols=["EURUSD"], end="2026-11-22",
+        raw_dir=raw, fetcher=fetcher,
+    )
+    assert rep.ok
+    manifest = json.loads((root / "manifest.json").read_text())
+    files = manifest["EURUSD"]["files"]
+    assert "EURUSD_M30.parquet" in files
+    # The dataset still resolves through the store.
+    assert (
+        ohlcv_store.find_dataset(data, "EURUSD", "30m", data_source="dukascopy")
+        is not None
+    )
+    assert pipeline.verify_manifest(data) == []
+
+
+def test_publish_keeps_foreign_symbol_entries(tmp_path):
+    """A manifest entry for a symbol the pipeline does not own survives."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days = _fixture_days(date(2026, 11, 16), 2)
+    fetcher = FakeFetcher(days)
+    pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-18",
+        raw_dir=raw, fetcher=fetcher,
+    )
+    nzd = _plain_frame(
+        pd.date_range("2026-11-16", periods=4, freq="30min", tz="UTC")
+    )
+    ohlcv_store.write_frame(
+        data, "dukascopy", "NZDUSD", "30m", nzd, asset_class="forex"
+    )
+    rep = pipeline.update_dataset(
+        data, symbols=["EURUSD"], end="2026-11-18",
+        raw_dir=raw, fetcher=fetcher,
+    )
+    assert rep.ok
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert "NZDUSD_M30.parquet" in manifest["NZDUSD"]["files"]
+    assert pipeline.verify_manifest(data) == []
+
+
+# ─── cutover guard ───────────────────────────────────────────────────────────
+
+
+def test_parquet_without_manifest_refuses_to_run(tmp_path):
+    """Unmigrated data (parquet files, no/empty manifest) must not trigger a
+    silent since-2015 refetch."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    sym = root / "EURUSD"
+    sym.mkdir(parents=True)
+    _valid_frame().to_parquet(sym / "EURUSD_M1.parquet", index=False)
+
+    with pytest.raises(pipeline.CutoverRefusedError, match="bootstrap"):
+        pipeline.update_dataset(
+            data, symbols=["EURUSD"], raw_dir=tmp_path / "raw",
+            fetcher=FakeFetcher({}),
+        )
+    # An empty manifest is the same unmigrated state.
+    (root / "manifest.json").write_text("{}")
+    with pytest.raises(pipeline.CutoverRefusedError):
+        pipeline.update_dataset(
+            data, symbols=["EURUSD"], raw_dir=tmp_path / "raw",
+            fetcher=FakeFetcher({}),
+        )
+
+
+def test_bootstrap_flag_allows_deliberate_full_download(tmp_path):
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    sym = root / "EURUSD"
+    sym.mkdir(parents=True)
+    _valid_frame().to_parquet(sym / "EURUSD_M1.parquet", index=False)
+
+    days = _fixture_days(date(2026, 11, 16), 1)
+    rep = pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-17",
+        raw_dir=tmp_path / "raw", fetcher=FakeFetcher(days), bootstrap=True,
+    )
+    assert rep.ok
+    assert pipeline.verify_manifest(data) == []
+
+
+def test_empty_dir_without_parquet_runs_without_bootstrap(tmp_path):
+    """A genuinely empty source dir needs no flag."""
+    data = tmp_path / "data"
+    days = _fixture_days(date(2026, 11, 16), 1)
+    rep = pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-17",
+        raw_dir=tmp_path / "raw", fetcher=FakeFetcher(days),
+    )
+    assert rep.ok
+
+
+def test_update_parser_accepts_bootstrap_flag():
+    import data_tools.dukascopy.__main__ as cli
+
+    args = cli.build_parser().parse_args(
+        ["update", "--data-dir", "x", "--bootstrap"]
+    )
+    assert args.bootstrap is True

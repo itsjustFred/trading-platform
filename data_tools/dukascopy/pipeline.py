@@ -76,6 +76,15 @@ class IncompleteFetchError(RuntimeError):
     """One or more bi5 day files could not be fetched or a frame failed validation."""
 
 
+class CutoverRefusedError(RuntimeError):
+    """Parquet data exists but the manifest is missing/empty.
+
+    Almost always means the documented cutover move has not happened yet;
+    running anyway would silently refetch the full history since
+    ``DATASET_START``. ``--bootstrap`` is the explicit override.
+    """
+
+
 @dataclass
 class SymbolReport:
     symbol: str
@@ -125,6 +134,11 @@ def _manifest_file_path(data_root: Path, symbol: str, fname: str) -> Path | None
     return None
 
 
+def _pipeline_file_names(symbol: str) -> set[str]:
+    """The ``files`` keys this pipeline owns for ``symbol``."""
+    return {f"{symbol}_{tf}.parquet" for tf in TIMEFRAMES}
+
+
 def _m1_last_ts(entry: dict, symbol: str) -> pd.Timestamp | None:
     files = entry.get("files") or {}
     info = files.get(f"{symbol}_M1.parquet") or {}
@@ -156,6 +170,75 @@ def _read_parquet(path: Path) -> pd.DataFrame | None:
     if not path.exists():
         return None
     return pd.read_parquet(path)
+
+
+#: Plain OHLCV columns a single-side store writer (viewer JForex/native
+#: downloads via ``downloaders/base._merge_and_store_single_file``) leaves
+#: beside the two-sided ``bid_*``/``ask_*`` columns.
+_PLAIN_OHLCV_COLUMNS = ["open", "high", "low", "close", "volume"]
+
+
+def _canonical_stored_m1(df: pd.DataFrame, *, context: str) -> pd.DataFrame:
+    """Stored M1 in the pipeline's two-sided column layout.
+
+    Other writers into this source store single-side bars as plain
+    ``open``..``volume`` columns, leaving rows whose ``bid_*``/``ask_*``
+    columns are all NaN — rows ``split_combined_m1`` would silently drop.
+    The store's readers treat the plain columns as the canonical
+    bid-equivalent series (``ohlcv_store.normalize_ohlcv_frame``), so they
+    are mapped onto the bid side and the minutes survive as ordinary
+    one-sided rows.
+
+    Anything the pipeline cannot represent faithfully — unexpected
+    columns, a partially-present side, or rows that stay both-sides-NaN —
+    raises, so the run fails loudly instead of publishing a lossy M1.
+    """
+    allowed = {"timestamp", *convert.M1_COLUMNS, *_PLAIN_OHLCV_COLUMNS}
+    extra = sorted(c for c in df.columns if c not in allowed)
+    if extra:
+        raise ValueError(f"{context}: unexpected columns {extra}")
+    out = df.copy()
+    bid_cols = [f"bid_{c}" for c in _PLAIN_OHLCV_COLUMNS]
+    ask_cols = [f"ask_{c}" for c in _PLAIN_OHLCV_COLUMNS]
+    side_cols = [*bid_cols, *ask_cols]
+    present_side = [c for c in side_cols if c in out.columns]
+    if present_side and len(present_side) != len(side_cols):
+        missing_side = sorted(set(side_cols) - set(present_side))
+        raise ValueError(f"{context}: partial side columns {missing_side}")
+    if not present_side:
+        # Plain-only frame (e.g. a native single-side download): every row
+        # becomes a bid-side one-sided row.
+        missing_plain = [c for c in _PLAIN_OHLCV_COLUMNS if c not in out.columns]
+        if missing_plain:
+            raise ValueError(f"{context}: missing columns {missing_plain}")
+        for c in _PLAIN_OHLCV_COLUMNS:
+            out[f"bid_{c}"] = out[c]
+            out[f"ask_{c}"] = np.nan
+    elif all(c in out.columns for c in _PLAIN_OHLCV_COLUMNS):
+        bid_absent = out[bid_cols].isna().all(axis=1)
+        plain_full = out[_PLAIN_OHLCV_COLUMNS].notna().all(axis=1)
+        mask = bid_absent & plain_full
+        for c in _PLAIN_OHLCV_COLUMNS:
+            out.loc[mask, f"bid_{c}"] = out.loc[mask, c]
+    missing = [c for c in convert.M1_COLUMNS if c not in out.columns]
+    if missing:
+        raise ValueError(f"{context}: missing columns {missing}")
+    return out[convert.M1_COLUMNS]
+
+
+def _read_stored_m1(data_root: Path, symbol: str) -> pd.DataFrame | None:
+    """Stored M1 normalized to the two-sided layout and contract-validated.
+
+    Returns None when the file is absent or empty. Raises on content the
+    pipeline cannot represent faithfully — the caller turns that into a
+    failed symbol, so nothing lossy is ever published or uploaded.
+    """
+    df = _read_parquet(_file_path(data_root, symbol, "M1"))
+    if df is None or df.empty:
+        return df
+    canonical = _canonical_stored_m1(df, context=f"{symbol} stored M1")
+    validate.validate_frame(canonical, context=f"{symbol} stored M1")
+    return canonical
 
 
 def _parquet_footer(path: Path) -> dict | None:
@@ -221,7 +304,8 @@ def _entry_file_problems(
     for fname, info in (entry.get("files") or {}).items():
         path = _manifest_file_path(data_root, symbol, str(fname))
         if path is None:
-            problems.append((str(fname), "unrecognized file name"))
+            # Not a pipeline-owned file (e.g. a viewer-written M30): the
+            # store's own manifest checks cover it; it is not drift.
             continue
         if not path.exists():
             problems.append((fname, "missing file"))
@@ -501,7 +585,7 @@ def _existing_m1_state(
     data_root: Path, symbol: str, full: bool
 ) -> tuple[pd.DataFrame | None, int | None, pd.Timestamp | None, set[date], set[date]]:
     """Stored M1 frame plus fingerprint, last timestamp and per-side bar days."""
-    existing = None if full else _read_parquet(_file_path(data_root, symbol, "M1"))
+    existing = None if full else _read_stored_m1(data_root, symbol)
     if existing is None or existing.empty:
         return None, None, None, set(), set()
     return (
@@ -727,8 +811,7 @@ def _repair_symbol(
 ) -> SymbolReport:
     """Rebuild higher TFs from the stored M1 after a crashed/inconsistent publish."""
     report = SymbolReport(symbol=symbol, dukascopy_symbol=dukascopy_symbol)
-    m1_path = _file_path(data_root, symbol, "M1")
-    m1 = _read_parquet(m1_path)
+    m1 = _read_stored_m1(data_root, symbol)
     if m1 is None or m1.empty:
         report.status = "failed"
         report.error = "stored M1 missing; run with --full to rebuild"
@@ -797,10 +880,9 @@ def _stored_m1_extends_manifest(
     if exp_rows is None or exp_first is None or exp_last is None:
         return False
     try:
-        m1 = _read_parquet(_file_path(data_root, symbol, "M1"))
+        m1 = _read_stored_m1(data_root, symbol)
         if m1 is None or m1.empty:
             return False
-        validate.validate_frame(m1, context=f"{symbol} stored M1")
     except Exception:  # noqa: BLE001 - unreadable/invalid M1 is not repairable
         return False
     ts = pd.to_datetime(m1["timestamp"], utc=True)
@@ -926,6 +1008,18 @@ def _rebuild_manifest(
             new_manifest[symbol] = entry
             continue
         files, missing = updated_entries.get(symbol, (None, None))
+        if files is not None:
+            # Keep ``files`` keys the pipeline does not own — viewer/JForex
+            # downloads register their own timeframes (e.g. M30) under the
+            # same symbol through ``ohlcv_store.write_frame``.
+            prior_files = entry.get("files")
+            if isinstance(prior_files, dict):
+                foreign = {
+                    str(name): info
+                    for name, info in prior_files.items()
+                    if str(name) not in _pipeline_file_names(symbol)
+                }
+                files = {**foreign, **files}
         code = entry.get("dukascopy_symbol") or entry.get("source_symbol") or symbol
         resolved = _resolve_symbol(str(code))
         new_manifest[symbol] = _normalize_entry(
@@ -951,11 +1045,21 @@ def _rebuild_manifest(
     return new_manifest
 
 
+def _stray_parquet_count(src_dir: Path) -> int:
+    """Parquet files under the source dir that no manifest can describe."""
+    if not src_dir.is_dir():
+        return 0
+    return sum(1 for _ in src_dir.glob("*.parquet")) + sum(
+        1 for _ in src_dir.glob("*/*.parquet")
+    )
+
+
 def update_dataset(
     data_root: str | Path,
     *,
     symbols: list[str] | str | None = None,
     full: bool = False,
+    bootstrap: bool = False,
     start: str | date | None = None,
     end: str | date | None = None,
     raw_dir: str | Path | None = None,
@@ -970,7 +1074,11 @@ def update_dataset(
     today's UTC date, so the fetch covers through the last complete UTC day.
     Returns an :class:`UpdateReport`; raises :class:`IncompleteFetchError`
     when any symbol failed, in which case nothing was published (staged temps
-    removed, manifest untouched).
+    removed, manifest untouched). Raises :class:`CutoverRefusedError` when
+    the source dir already holds parquet files but ``manifest.json`` is
+    missing or empty — the documented cutover move has not happened, and a
+    run would silently refetch the full history; ``bootstrap=True`` is the
+    explicit override for a deliberate full download.
     """
     data_root = Path(data_root)
     src_dir = _source_dir(data_root)
@@ -983,6 +1091,18 @@ def update_dataset(
     )
 
     manifest = ohlcv_store.read_manifest(data_root, SOURCE)
+    if not manifest and not bootstrap:
+        stray = _stray_parquet_count(src_dir)
+        if stray:
+            raise CutoverRefusedError(
+                f"{src_dir} holds {stray} parquet file(s) but "
+                "manifest.json is missing or empty — this looks like an "
+                "unmigrated dataset. Move the canonical dataset into place "
+                "as described in docs/DATA_SOURCES.md (Dukascopy cutover; "
+                "scripts/migrate_ohlcv_layout.py does not handle this "
+                "source), or rerun with --bootstrap for a deliberate "
+                "full-history download."
+            )
     fetch_end = _parse_date(end) or datetime.now(timezone.utc).date()
     fetch_start_req = _parse_date(start)
 
@@ -1101,7 +1221,8 @@ def verify_manifest(data_root: str | Path) -> list[str]:
         for fname, info in (entry.get("files") or {}).items():
             path = _manifest_file_path(data_root, str(symbol), str(fname))
             if path is None:
-                problems.append(f"{symbol}/{fname}: unrecognized file name")
+                # Foreign file (e.g. a viewer-written M30): not this
+                # pipeline's publish, so not its consistency problem.
                 continue
             if not path.exists():
                 problems.append(f"{symbol}/{fname}: missing file")
