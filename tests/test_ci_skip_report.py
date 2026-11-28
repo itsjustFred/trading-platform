@@ -244,6 +244,10 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "-k",
         "--keyword",
         "--ignore-glob",
+        "-m",
+        "--markexpr",
+        "markexpr",
+        "mark.slow",
     )
     repo_root = Path(__file__).resolve().parents[1]
     actions_dir = repo_root / ".github" / "actions"

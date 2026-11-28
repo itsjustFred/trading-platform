@@ -282,6 +282,15 @@ def collect_skips(paths: list[Path]) -> tuple[list[SkippedTest], list[str]]:
     return skipped, missing
 
 
+def _is_xfail(test: SkippedTest) -> bool:
+    """Whether the JUnit ``type`` marks an expected failure.
+
+    Matched by suffix so emitter spellings like ``pytest.xfail`` and a bare
+    ``xfail`` both count.
+    """
+    return test.kind.endswith("xfail")
+
+
 def _is_violation(test: SkippedTest) -> bool:
     """Whether one skipped testcase fails the money-path gate.
 
@@ -293,7 +302,7 @@ def _is_violation(test: SkippedTest) -> bool:
         return False
     # An xfail on tests.fakes hides the adapter breakage the contract tests
     # exist to catch — keep the fakes carve-out.
-    return test.kind != "pytest.xfail" or _is_fakes_module(test.module)
+    return not _is_xfail(test) or _is_fakes_module(test.module)
 
 
 def violations(skipped: list[SkippedTest]) -> list[SkippedTest]:
@@ -342,8 +351,8 @@ def _reason_table(
 
 def build_report(skipped: list[SkippedTest], sources: list[str]) -> str:
     """The markdown report appended to the step summary and stdout."""
-    skips = [t for t in skipped if t.kind != "pytest.xfail"]
-    xfails = [t for t in skipped if t.kind == "pytest.xfail"]
+    skips = [t for t in skipped if not _is_xfail(t)]
+    xfails = [t for t in skipped if _is_xfail(t)]
 
     lines = ["## Pytest skip report", ""]
     lines.append(f"JUnit input: {', '.join(sources)}")
