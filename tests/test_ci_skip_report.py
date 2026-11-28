@@ -225,13 +225,26 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
             "never reach the skip report"
         )
     # Deselection can also come from outside tests/fakes: an --ignore, a
-    # collect_ignore, a collection hook or a pytest-config knob aimed at the
-    # fakes would hide every contract test just as thoroughly. Scan whole
-    # files with whitespace collapsed so a YAML line-fold, a split flag or
-    # an env-var route cannot smuggle the deselection past a per-line check.
-    _DESELECT_TOKENS = (
+    # collect_ignore, a collection hook, a pytest-config knob or a
+    # PYTEST_ADDOPTS aimed at the fakes would hide every contract test just
+    # as thoroughly. Scan every tracked file — workflows, actions,
+    # conftest.py at any depth, pytest/tox/nox/just config, scripts, env
+    # files, docs — so a deselection cannot hide in a location the scan
+    # does not enumerate. The check is file-level: a file carrying both a
+    # deselection token and a ``fakes`` reference fails, however far apart
+    # they sit. Option tokens need non-alphanumeric boundaries so ``-m``
+    # inside "in-memory" cannot match, and ``python -m`` is excluded
+    # because it is the interpreter flag, not a pytest markexpr.
+    _OPTION_TOKENS = (
         "--ignore",
         "--deselect",
+        "--ignore-glob",
+        "--keyword",
+        "--markexpr",
+        "-k",
+    )
+    _WORD_TOKENS = (
+        "PYTEST_ADDOPTS",
         "addopts",
         "norecursedirs",
         "python_files",
@@ -240,45 +253,69 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "pytest_ignore_collect",
         "pytest_collection_modifyitems",
         "collect_ignore",
-        "PYTEST_ADDOPTS",
-        "-k",
-        "--keyword",
-        "--ignore-glob",
-        "-m",
-        "--markexpr",
         "markexpr",
         "mark.slow",
     )
+
+    def _bounded(token: str) -> re.Pattern[str]:
+        return re.compile(
+            rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])"
+        )
+
+    token_patterns = [_bounded(t) for t in _OPTION_TOKENS] + [
+        # ``python -m pytest`` is the interpreter flag; only a ``-m`` that
+        # is not directly after ``python``/``python3`` can be a pytest
+        # markexpr.
+        re.compile(
+            r"(?<![A-Za-z0-9])(?<!python )(?<!python3 )-m(?![A-Za-z0-9])"
+        ),
+    ]
+    token_patterns += [re.compile(re.escape(t)) for t in _WORD_TOKENS]
+
+    # Positive control: the patterns must fire on canonical deselection
+    # spellings, or the file scan below could pass vacuously — and must
+    # not fire on the interpreter flag or hyphenated prose.
+    for sample in (
+        "pytest --deselect tests/fakes/test_alpaca.py::test_x",
+        "pytest --ignore=tests/fakes",
+        "PYTEST_ADDOPTS='-m \"not slow\"' pytest tests/fakes",
+        "addopts = -k 'not fakes'",
+        "def pytest_ignore_collect(path): pass",
+        "pytest -m 'not mark.slow' tests/fakes",
+    ):
+        assert any(p.search(sample) for p in token_patterns), sample
+    for sample in (
+        "python -m pytest tests/fakes",
+        "python3 -m pytest tests/fakes",
+        "in-memory state, market-hours close",
+    ):
+        assert not any(p.search(sample) for p in token_patterns), sample
+
     repo_root = Path(__file__).resolve().parents[1]
-    actions_dir = repo_root / ".github" / "actions"
-    deselection_sources = (
-        sorted((repo_root / ".github" / "workflows").glob("*.y*ml"))
-        + (sorted(actions_dir.rglob("*.y*ml")) if actions_dir.is_dir() else [])
-        + [
-            repo_root / name
-            for name in (
-                "pytest.ini",
-                "pyproject.toml",
-                "setup.cfg",
-                "tox.ini",
-                "Makefile",
-                "makefile",
-                ".env",
+    listing = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        env=sandboxed_env(),
+        check=True,
+    ).stdout
+    self_path = Path(__file__).resolve()
+    for rel in listing.split("\0"):
+        if not rel:
+            continue
+        source_path = repo_root / rel
+        if source_path.resolve() == self_path or not source_path.is_file():
+            continue  # this file names every token; gitlinks are dirs
+        collapsed = re.sub(r"\s+", " ", source_path.read_text(
+            encoding="utf-8", errors="ignore"
+        ))
+        if "fakes" not in collapsed:
+            continue
+        for pattern in token_patterns:
+            assert not pattern.search(collapsed), (
+                f"{rel} may deselect tests/fakes via {pattern.pattern!r}"
             )
-            if (repo_root / name).is_file()
-        ]
-        + [fakes_root.parent / "conftest.py"]
-        + sorted(fakes_root.rglob("*.py"))
-        + sorted((repo_root / "scripts").rglob("*.sh"))
-    )
-    for source_path in deselection_sources:
-        squashed = re.sub(r"\s+", "", source_path.read_text(encoding="utf-8"))
-        for token in _DESELECT_TOKENS:
-            for match in re.finditer(re.escape(token), squashed):
-                window = squashed[match.start() : match.start() + 400]
-                assert "fakes" not in window, (
-                    f"{source_path.name} may deselect tests/fakes via {token!r}"
-                )
     assert not is_money_path("tests.test_safe_path")
     assert not is_money_path("tests.strategies.test_channel_breakout")
 
