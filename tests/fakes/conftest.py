@@ -17,12 +17,18 @@ import pytest
 # plugin contributed it — enumerating spellings cannot keep up with new
 # runners, but "worker"/"process"/"parallel"/"concurrency" in the name can.
 _SUSPECT_OPTION = re.compile(
-    r"worker|process|parallel|concurren|jobs?|fork", re.IGNORECASE
+    r"worker|process|parallel|concurren|jobs?|fork|thread|shard|slot",
+    re.IGNORECASE,
 )
-# Same idea for environment: a runner configured purely through env vars
-# (or an xdist worker already spawned) still trips the guard.
+# Same idea for environment, kept narrow enough to survive a normal shell:
+# PYTEST*-prefixed keys with a parallelism substring, any key naming XDIST,
+# or a ``*_WORKERS`` suffix (``N_WORKERS``, ``CI_WORKERS``). Bare
+# ``PROCESSORS``/``JOBS`` tokens are too common in CI environments to flag.
 _SUSPECT_ENV = re.compile(
-    r"PYTEST.*(?:WORKER|PROCESS|PARALLEL|CONCURREN|JOB|FORK)", re.IGNORECASE
+    r"(?:^PYTEST.*(?:WORKER|PROCESS|PARALLEL|CONCURREN|JOB|FORK|THREAD))"
+    r"|(?:^|[^A-Za-z0-9])XDIST(?:[^A-Za-z0-9]|$)"
+    r"|_WORKERS?$",
+    re.IGNORECASE,
 )
 
 
@@ -41,7 +47,10 @@ def _asks_for_workers(config: pytest.Config) -> bool:
         text = str(arg)
         if text == keyword or not text.startswith("-"):
             continue
-        if _SUSPECT_OPTION.search(text) or (
+        # Match the option name only: ``--timeout-method=thread`` carries
+        # "thread" as a value, not a parallelism request.
+        name = text.split("=", 1)[0]
+        if _SUSPECT_OPTION.search(name) or (
             (text.startswith("-n") or text.startswith("-j"))
             and not text.startswith("--")
         ):

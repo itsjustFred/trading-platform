@@ -65,11 +65,12 @@ if _discovered_tests != _FAKES_FLOOR:
         f"(found {sorted(_discovered_tests)}): update _FAKES_FLOOR so the "
         "money-path gate vouches for every broker fake"
     )
-# Recursive and not ``test_``-prefixed: a helper module in a subdirectory
-# still lands in the gated leaf set — over-inclusion only ever makes the
-# gate stricter.
-_discovered_fakes = {p.stem for p in _FAKES_TEST_DIR.rglob("*.py")}
-FAKES_TEST_MODULES = frozenset(_FAKES_FLOOR | _discovered_fakes)
+# Only ``test_*.py`` stems join the leaf set: a package-less JUnit
+# classname can only come from a collected test module, and a helper
+# stem (``utils.py``) would over-gate every unrelated module sharing that
+# name. Helpers under tests/fakes stay gated through the ``fakes`` path
+# segment in ``_is_fakes_module`` regardless.
+FAKES_TEST_MODULES = frozenset(_FAKES_FLOOR | _discovered_tests)
 
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
 #: matched against the JUnit ``classname`` — pytest's dotted module path, e.g.
