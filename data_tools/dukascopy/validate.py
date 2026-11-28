@@ -45,7 +45,8 @@ def validate_frame(df: pd.DataFrame, *, context: str) -> int:
     unique timestamps; NaN only as a *complete* side (all five ``bid_*`` or
     ``ask_*`` columns together) — partial-side NaN and both-sides-NaN rows
     fail; ``ask_* >= bid_*`` on every price column where both sides exist;
-    and ``low <= open, close <= high`` on each present side.
+    ``low <= open, close <= high`` on each present side; and non-negative
+    volume on each present side.
 
     Returns the number of one-sided rows tolerated.
     """
@@ -92,4 +93,6 @@ def validate_frame(df: pd.DataFrame, *, context: str) -> int:
                 f"{context}: {side} OHLC inconsistent "
                 "(high<open/close or low>open/close)"
             )
+        if ((df[f"{side}_volume"] < 0) & mask).any():
+            raise DatasetValidationError(f"{context}: {side} negative volume")
     return one_sided

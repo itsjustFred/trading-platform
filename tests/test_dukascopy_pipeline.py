@@ -340,6 +340,8 @@ def _valid_frame() -> pd.DataFrame:
         (lambda df: df.assign(ask_open=0.5), "ask_open"),
         (lambda df: df.assign(bid_high=0.5), "inconsistent"),
         (lambda df: df.assign(ask_low=2.0), "inconsistent"),
+        (lambda df: df.assign(bid_volume=-1.0), "negative volume"),
+        (lambda df: df.assign(ask_volume=-0.5), "negative volume"),
         (
             lambda df: df.assign(timestamp=df["timestamp"].dt.tz_localize(None)),
             "tz-aware",
