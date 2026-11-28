@@ -246,11 +246,21 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         "--ignore-glob",
     )
     repo_root = Path(__file__).resolve().parents[1]
+    actions_dir = repo_root / ".github" / "actions"
     deselection_sources = (
         sorted((repo_root / ".github" / "workflows").glob("*.y*ml"))
+        + (sorted(actions_dir.rglob("*.y*ml")) if actions_dir.is_dir() else [])
         + [
             repo_root / name
-            for name in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
+            for name in (
+                "pytest.ini",
+                "pyproject.toml",
+                "setup.cfg",
+                "tox.ini",
+                "Makefile",
+                "makefile",
+                ".env",
+            )
             if (repo_root / name).is_file()
         ]
         + [fakes_root.parent / "conftest.py"]
@@ -261,7 +271,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         squashed = re.sub(r"\s+", "", source_path.read_text(encoding="utf-8"))
         for token in _DESELECT_TOKENS:
             for match in re.finditer(re.escape(token), squashed):
-                window = squashed[match.start() : match.start() + 200]
+                window = squashed[match.start() : match.start() + 400]
                 assert "fakes" not in window, (
                     f"{source_path.name} may deselect tests/fakes via {token!r}"
                 )

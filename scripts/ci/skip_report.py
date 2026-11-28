@@ -34,6 +34,11 @@ GITHUB_STEP_SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # skip messages; normalising it keeps one logical reason in one table row.
 _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 
+#: Dotted prefix of the shared broker fakes' contract tests. Single source
+#: for the carve-outs below — the money-path pattern, the never-allowable
+#: skip rule and the xfail rule all key off this package.
+FAKES_MODULE_PREFIX = "tests.fakes"
+
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
 #: matched against the JUnit ``classname`` — pytest's dotted module path, e.g.
 #: ``tests.live_runner.test_account_order_lock`` (a class-based testcase keeps
@@ -67,7 +72,7 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # tests/fakes/** — shared broker fakes with contract tests that drive
         # the real live adapters; a silent skip would hide adapter breakage.
         # ``(\.|$)`` also matches the bare package classname.
-        r"^tests\.fakes(\.|$)",
+        rf"^{re.escape(FAKES_MODULE_PREFIX)}(\.|$)",
         # risk/ engine and its parity/validation coverage.
         r"^tests\.test_risk",
         r"^tests\.validation\.test_.*risk",
@@ -173,13 +178,6 @@ class SkippedTest:
         if self.name == self.module:
             return self.module
         return f"{self.module}::{self.name}"
-
-
-#: Dotted prefix of the shared broker fakes' contract tests. Single source
-#: for the carve-outs below — the never-allowable skip rule and the xfail
-#: rule key off this package; the money-path regex is pinned by
-#: ``tests/test_ci_skip_report.py``.
-FAKES_MODULE_PREFIX = "tests.fakes"
 
 
 def _is_fakes_module(module: str) -> bool:
