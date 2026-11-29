@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import os
 import sys
 import types
 from pathlib import Path
 from threading import Event
 
 import pandas as pd
-import pytest
 
 
 def test_native_downloader_accepts_control_events_and_reports_progress(

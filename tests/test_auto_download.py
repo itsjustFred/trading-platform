@@ -1,6 +1,9 @@
+import pytest
+
 from data_tools.auto_download import (
     _auto_download_source,
     _build_requirements,
+    _download_dukascopy_pipeline_missing,
     _uses_us_equity_calendar,
 )
 
@@ -40,3 +43,93 @@ def test_us_equity_calendar_rejects_dukascopy_aliases(tmp_path):
     not fall through to the US-equity venue calendar (#488)."""
     for alias in ("US100", "USTEC", "US500", "USOIL", "UKOIL"):
         assert _uses_us_equity_calendar(alias, "1h", data_dir=tmp_path) is False
+
+
+def test_download_dukascopy_pipeline_missing_rejects_unsupported_timeframe(tmp_path):
+    """The auto-download route must refuse timeframes the pipeline does not
+    publish instead of letting them reach ``update_dataset`` (#488)."""
+    for timeframe in ("tick", "s1", "30m", "mn1"):
+        with pytest.raises(ValueError, match="does not provide timeframe"):
+            _download_dukascopy_pipeline_missing(
+                data_root=tmp_path,
+                symbol="EURUSD",
+                timeframe=timeframe,
+                start=None,
+                end=None,
+            )
+
+
+def test_download_dukascopy_pipeline_missing_rejects_unserved_symbol(tmp_path):
+    """Symbols outside the pipeline's instrument set fail before any fetch
+    (#488)."""
+    with pytest.raises(ValueError, match="does not serve symbol 'EURGBP'"):
+        _download_dukascopy_pipeline_missing(
+            data_root=tmp_path,
+            symbol="EURGBP",
+            timeframe="1h",
+            start=None,
+            end=None,
+        )
+
+
+def test_download_dukascopy_pipeline_missing_calls_update_dataset(
+    tmp_path, monkeypatch
+):
+    """The helper routes to ``pipeline.update_dataset`` with the canonical
+    symbol, the requested start, and an exclusive end derived from the
+    inclusive caller-facing bound (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    calls: list[dict] = []
+
+    def fake_update_dataset(data_root, **kwargs):
+        calls.append({"data_root": data_root, **kwargs})
+        return dukascopy_pipeline.UpdateReport(root=data_root)
+
+    monkeypatch.setattr(
+        dukascopy_pipeline, "update_dataset", fake_update_dataset
+    )
+
+    _download_dukascopy_pipeline_missing(
+        data_root=tmp_path,
+        symbol="US100",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-01-31",
+    )
+
+    assert calls == [
+        {
+            "data_root": tmp_path,
+            "symbols": ["NAS100"],
+            "start": "2024-01-01",
+            "end": "2024-02-01",
+        }
+    ]
+
+
+def test_download_dukascopy_pipeline_missing_open_ended_end(tmp_path, monkeypatch):
+    """A missing end stays open-ended (pipeline default: last complete UTC
+    day) rather than being fabricated (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    calls: list[dict] = []
+
+    def fake_update_dataset(data_root, **kwargs):
+        calls.append(kwargs)
+        return dukascopy_pipeline.UpdateReport(root=data_root)
+
+    monkeypatch.setattr(
+        dukascopy_pipeline, "update_dataset", fake_update_dataset
+    )
+
+    _download_dukascopy_pipeline_missing(
+        data_root=tmp_path,
+        symbol="EURUSD",
+        timeframe="1h",
+        start=None,
+        end=None,
+    )
+
+    assert calls[0]["end"] is None
+    assert calls[0]["start"] is None

@@ -954,15 +954,21 @@ def test_late_arriving_day_is_picked_up_on_next_run(tmp_path):
     data = tmp_path / "data"
     root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
-    start = date(2026, 12, 21)  # Monday; year-end window keeps empty days closed
-    days = _fixture_days(start, 7)  # Mon 21 .. Sun 27
-    sat = date(2026, 12, 26)  # Saturday: empty is acceptable
-    sun = date(2026, 12, 27)  # Sunday inside year-end: empty is acceptable
+    # Friday+Saturday window inside the served range: the pipeline refuses
+    # starts beyond the last complete UTC day (#488), so the dates are
+    # derived from it, not hardcoded. Saturday is always market-closed, so
+    # an empty Saturday is acceptable; Friday keeps the last published bar
+    # so the next run's ``[last_day, end)`` window still covers Saturday.
+    last_complete = pipeline.last_complete_utc_day()
+    sat = last_complete - timedelta(days=(last_complete.weekday() - 5) % 7)
+    fri = sat - timedelta(days=1)
+    end_exclusive = sat + timedelta(days=1)  # Sunday, exclusive
+    days = _fixture_days(fri, 2)  # Friday .. Saturday
     days[sat] = {"BID": None, "ASK": None}
-    days[sun] = {"BID": None, "ASK": None}
     fetcher = FakeFetcher(days)
     rep1 = pipeline.update_dataset(
-        data, symbols=["EURUSD"], start="2026-12-21", end="2026-12-28",
+        data, symbols=["EURUSD"], start=fri.isoformat(),
+        end=end_exclusive.isoformat(),
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep1.ok
@@ -971,7 +977,7 @@ def test_late_arriving_day_is_picked_up_on_next_run(tmp_path):
     late = _fixture_days(sat, 1)[sat]
     days[sat] = late
     rep2 = pipeline.update_dataset(
-        data, symbols=["EURUSD"], end="2026-12-28",
+        data, symbols=["EURUSD"], end=end_exclusive.isoformat(),
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep2.ok
@@ -1103,7 +1109,7 @@ def test_start_after_manifest_last_is_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="start"):
         pipeline.update_dataset(
-            data, symbols=["EURUSD"], start="2026-12-01", end="2026-12-05",
+            data, symbols=["EURUSD"], start="2026-11-20", end="2026-11-22",
             raw_dir=raw, fetcher=fetcher,
         )
 
@@ -1943,3 +1949,107 @@ def test_update_parser_accepts_bootstrap_flag():
         ["update", "--data-dir", "x", "--bootstrap"]
     )
     assert args.bootstrap is True
+
+
+# ─── symbol resolution / scoped-fetch capability ─────────────────────────────
+
+
+def test_resolve_symbol_handles_aliases_and_codes():
+    """``_resolve_symbol`` must map every accepted spelling — canonical name,
+    legacy alias and Dukascopy instrument code — to the same tuple (#488)."""
+    assert pipeline._resolve_symbol("NAS100") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert pipeline._resolve_symbol("US100") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert pipeline._resolve_symbol("USTEC") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert pipeline._resolve_symbol("USATECHIDXUSD") == (
+        "NAS100",
+        "USATECHIDXUSD",
+        1000,
+    )
+    assert pipeline._resolve_symbol("USOIL") == ("CRUDE", "LIGHTCMDUSD", 1000)
+    assert pipeline._resolve_symbol("UKOIL") == ("BRENT", "BRENTCMDUSD", 1000)
+    assert pipeline._resolve_symbol("eurusd") == ("EURUSD", "EURUSD", 100000)
+    assert pipeline._resolve_symbol("EURGBP") is None
+
+
+def test_supports_scoped_fetch_derives_from_update_dataset_signature():
+    """The capability must be derived from the signature, not hardcoded — a
+    constant ``False`` would silently keep collapsing scoped requests into
+    one single-flight key forever (#488)."""
+    params = inspect.signature(pipeline.update_dataset).parameters
+    expected = all(field in params for field in pipeline.SCOPED_FETCH_PARAMS)
+    assert pipeline.supports_scoped_fetch() is expected
+
+
+def test_genesis_spelling_known_rejects_passthrough_spellings():
+    """Spellings with no explicit alias-map entry are not "known": a new
+    timeframe must add both map directions or requests in the genesis
+    spelling would be refused while the pipeline serves them (#488)."""
+    assert convert.genesis_spelling_known("1h") is True
+    assert convert.genesis_spelling_known("h1") is True
+    assert convert.genesis_spelling_known("2h") is False
+    assert convert.genesis_spelling_known("mn1") is False
+    assert convert.genesis_spelling_known("") is False
+
+
+# ─── end-date clamping ───────────────────────────────────────────────────────
+
+
+def test_update_dataset_clamps_end_to_last_complete_day(tmp_path):
+    """An end at or beyond today must not reach the fetch window: today's
+    bi5 files are unpublished, so the exclusive end clamps to today UTC
+    (covering through the last complete day) (#488)."""
+    data = tmp_path / "data"
+    today = datetime.now(UTC).date()
+    last_complete = today - timedelta(days=1)
+    # Fixture covers the last complete day; a clamped run fetches it, an
+    # unclamped one would also ask for today and hit a market gap.
+    days = _fixture_days(last_complete - timedelta(days=2), 3)
+    fetcher = FakeFetcher(days)
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start=(last_complete - timedelta(days=2)).isoformat(),
+        end=(today + timedelta(days=30)).isoformat(),
+        raw_dir=tmp_path / "raw",
+        fetcher=fetcher,
+    )
+    assert rep.ok
+    # The fetch window never extends past today (exclusive).
+    for _symbol, _start, end in fetcher.calls:
+        assert end <= today
+
+
+def test_update_dataset_rejects_start_after_last_complete_day(tmp_path):
+    """A start beyond the last complete UTC day can never be served; it
+    fails loudly instead of producing an empty window (#488)."""
+    data = tmp_path / "data"
+    future_start = (
+        datetime.now(UTC).date() + timedelta(days=10)
+    ).isoformat()
+    with pytest.raises(ValueError, match="last complete UTC day"):
+        pipeline.update_dataset(
+            data,
+            symbols=["EURUSD"],
+            start=future_start,
+            raw_dir=tmp_path / "raw",
+            fetcher=FakeFetcher({}),
+        )
+
+
+def test_update_dataset_clamps_end_of_today(tmp_path):
+    """``end`` equal to today (exclusive) already means "through yesterday";
+    the clamp must leave that untouched rather than shrinking it (#488)."""
+    data = tmp_path / "data"
+    today = datetime.now(UTC).date()
+    last_complete = today - timedelta(days=1)
+    days = _fixture_days(last_complete - timedelta(days=1), 2)
+    fetcher = FakeFetcher(days)
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start=(last_complete - timedelta(days=1)).isoformat(),
+        end=today.isoformat(),
+        raw_dir=tmp_path / "raw",
+        fetcher=fetcher,
+    )
+    assert rep.ok

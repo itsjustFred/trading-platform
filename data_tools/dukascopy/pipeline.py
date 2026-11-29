@@ -39,7 +39,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -586,6 +586,16 @@ def _parse_date(value: str | date | None) -> date | None:
     return parsed.date()
 
 
+def last_complete_utc_day() -> date:
+    """The newest UTC day Dukascopy has fully published.
+
+    The pipeline's default fetch window ends today (exclusive), i.e. it
+    covers through yesterday; a request whose start is beyond that day can
+    never be served (#488).
+    """
+    return datetime.now(timezone.utc).date() - timedelta(days=1)
+
+
 def exclusive_end_for_inclusive(end: str | date | None) -> str | None:
     """Convert an inclusive end date to the exclusive ``end`` update_dataset expects.
 
@@ -970,6 +980,21 @@ def _pid_alive(pid: int) -> bool:
 _TMP_ORPHAN_MAX_AGE_SECONDS = 30 * 24 * 3600
 
 
+def _tmp_is_orphaned(tmp: Path, owner: int) -> bool:
+    """True when ``tmp``'s owner pid is dead, or the temp is ancient litter.
+
+    A live owner keeps its temps unless they are older than
+    ``_TMP_ORPHAN_MAX_AGE_SECONDS`` — the pid-reuse escape hatch. An
+    unreadable stat keeps the temp: deletion is the risky direction.
+    """
+    if not _pid_alive(owner):
+        return True
+    try:
+        return time.time() - tmp.stat().st_mtime >= _TMP_ORPHAN_MAX_AGE_SECONDS
+    except OSError:
+        return False
+
+
 def _clean_stale_tmps(src_dir: Path) -> int:
     """Remove leftover publish temps from an interrupted run.
 
@@ -999,12 +1024,8 @@ def _clean_stale_tmps(src_dir: Path) -> int:
             # deleting another tool's in-flight file (#488).
             logger.warning("keeping unrecognized publish temp %s", tmp)
             continue
-        if _pid_alive(owner):
-            try:
-                if time.time() - tmp.stat().st_mtime < _TMP_ORPHAN_MAX_AGE_SECONDS:
-                    continue
-            except OSError:
-                continue
+        if not _tmp_is_orphaned(tmp, owner):
+            continue
         tmp.unlink(missing_ok=True)
         removed += 1
     return removed
@@ -1164,6 +1185,23 @@ def _merge_manifest_entry(primary: dict, secondary: dict) -> dict:
     return merged
 
 
+def _primary_member_index(symbol: str, members: list[tuple[str, Any]]) -> int:
+    """Index of the authoritative member of one canonical-symbol group.
+
+    The entry stored under the canonical spelling wins; with no
+    canonical-spelled member the primary is the lexicographically first raw
+    key so the choice is deterministic regardless of manifest ordering
+    (#488).
+    """
+    canonical_match = next(
+        (i for i, (raw, _) in enumerate(members) if raw.upper() == symbol),
+        None,
+    )
+    if canonical_match is not None:
+        return canonical_match
+    return min(range(len(members)), key=lambda i: members[i][0])
+
+
 def _rebuild_manifest(
     manifest: dict, updated_entries: dict[str, tuple[dict, dict]]
 ) -> dict[str, dict]:
@@ -1193,10 +1231,7 @@ def _rebuild_manifest(
         # alias-spelled entries merge into it. With no canonical-spelled
         # member the primary is the lexicographically first raw key so the
         # choice is deterministic regardless of manifest ordering (#488).
-        primary_index = next(
-            (i for i, (raw, _) in enumerate(members) if raw.upper() == symbol),
-            min(range(len(members)), key=lambda i: members[i][0]),
-        )
+        primary_index = _primary_member_index(symbol, members)
         entry = members[primary_index][1]
         for index, (_, other) in enumerate(members):
             if (
@@ -1274,8 +1309,10 @@ def update_dataset(
     """Run one incremental (or ``full``) dataset update.
 
     ``data_root`` is the OHLCV store root (``DATA_DIR``); the dataset lives at
-    ``<data_root>/ohlcv/dukascopy``. ``end`` is exclusive: the default is
-    today's UTC date, so the fetch covers through the last complete UTC day.
+    ``<data_root>/ohlcv/dukascopy``. ``end`` is exclusive and clamped to
+    today's UTC date, so the fetch covers through the last complete UTC day
+    even when the caller asks for today or later. A ``start`` beyond the
+    last complete UTC day raises ``ValueError``.
     Returns an :class:`UpdateReport`; raises :class:`IncompleteFetchError`
     when any symbol failed, in which case nothing was published (staged temps
     removed, manifest untouched). Raises :class:`CutoverRefusedError` when
@@ -1307,8 +1344,20 @@ def update_dataset(
                 "source), or rerun with --bootstrap for a deliberate "
                 "full-history download."
             )
-    fetch_end = _parse_date(end) or datetime.now(timezone.utc).date()
+    # ``end`` is exclusive and never runs past today: today's bi5 files are
+    # still being published, so a request at or beyond today is clamped to
+    # the last complete UTC day instead of failing the market-gap check
+    # (#488). A ``start`` beyond that day is unsatisfiable and refused.
+    today = datetime.now(timezone.utc).date()
+    parsed_end = _parse_date(end)
+    fetch_end = min(parsed_end, today) if parsed_end is not None else today
     fetch_start_req = _parse_date(start)
+    if fetch_start_req is not None and fetch_start_req > last_complete_utc_day():
+        raise ValueError(
+            f"start {fetch_start_req} is after the last complete UTC day "
+            f"({last_complete_utc_day()}); Dukascopy has published no data "
+            "beyond it"
+        )
 
     if isinstance(symbols, str):
         symbols = [symbols]

@@ -15654,64 +15654,83 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
             ),
         )
     if request.source == "dukascopy":
-        # The pipeline always publishes its full timeframe set from M1; a
-        # request for tick/s1/m30/mn1 cannot be served and must fail loudly
-        # instead of silently writing the wrong layout (#488). Requests carry
-        # genesis spellings (m1, h1, ...); compare in platform-token space
-        # against the pipeline whitelist so a new TIMEFRAMES entry cannot
-        # drift out of sync with the spelling map.
-        from data_tools.dukascopy import pipeline as dukascopy_pipeline
-        from data_tools.dukascopy.convert import (
-            canonical_symbol,
-            platform_timeframe_spelling,
-        )
+        _validate_dukascopy_download_scope(request)
 
-        unsupported = sorted(
-            timeframe
-            for timeframe in request.timeframe_list
-            if platform_timeframe_spelling(timeframe)
-            not in dukascopy_pipeline.TIMEFRAME_WHITELIST
+
+def _validate_dukascopy_download_scope(request: _PreparedDownloadRequest) -> None:
+    """Pipeline-specific request checks for ``source == "dukascopy"`` (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import (
+        canonical_symbol,
+        platform_timeframe_spelling,
+    )
+
+    # The pipeline always publishes its full timeframe set from M1; a
+    # request for tick/s1/m30/mn1 cannot be served and must fail loudly
+    # instead of silently writing the wrong layout (#488). Requests carry
+    # genesis spellings (m1, h1, ...); compare in platform-token space
+    # against the pipeline whitelist so a new TIMEFRAMES entry cannot
+    # drift out of sync with the spelling map.
+    unsupported = sorted(
+        timeframe
+        for timeframe in request.timeframe_list
+        if platform_timeframe_spelling(timeframe)
+        not in dukascopy_pipeline.TIMEFRAME_WHITELIST
+    )
+    if unsupported:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Dukascopy pipeline downloads support timeframes "
+                "1m, 5m, 15m, 1h, 4h, 1d, 1w; got unsupported: "
+                + ", ".join(unsupported)
+            ),
         )
-        if unsupported:
+    # Symbols the pipeline cannot fetch must fail at the request
+    # boundary, not inside the download subprocess (#488).
+    unserved = sorted(
+        {
+            symbol
+            for symbol in request.symbol_list
+            if canonical_symbol(symbol) is None
+        }
+    )
+    if unserved:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Dukascopy pipeline does not serve symbol(s): "
+                + ", ".join(unserved)
+            ),
+        )
+    # The pipeline's date parser accepts ISO datetimes as well as dates;
+    # reject malformed values here so the request fails with 400 instead
+    # of crashing the task.
+    for label, value in (("start", request.start), ("end", request.end)):
+        text = str(value or "").strip()
+        if not text:
+            continue
+        try:
+            datetime.fromisoformat(text)
+        except ValueError as exc:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "Dukascopy pipeline downloads support timeframes "
-                    "1m, 5m, 15m, 1h, 4h, 1d, 1w; got unsupported: "
-                    + ", ".join(unsupported)
-                ),
-            )
-        # Symbols the pipeline cannot fetch must fail at the request
-        # boundary, not inside the download subprocess (#488).
-        unserved = sorted(
-            {
-                symbol
-                for symbol in request.symbol_list
-                if canonical_symbol(symbol) is None
-            }
+                detail=f"{label} must be an ISO date (YYYY-MM-DD)",
+            ) from exc
+    # The pipeline clamps ``end`` to the last complete UTC day internally;
+    # a ``start`` beyond it can never be served, so refuse it here with a
+    # clear 400 instead of a failed download task (#488).
+    start_day = _iso_date_or_none(request.start)
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    if start_day is not None and start_day > last_complete:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"start {request.start} is after the last complete UTC day "
+                f"({last_complete.isoformat()}); Dukascopy has published "
+                "no data beyond it"
+            ),
         )
-        if unserved:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Dukascopy pipeline does not serve symbol(s): "
-                    + ", ".join(unserved)
-                ),
-            )
-        # The pipeline's date parser accepts ISO datetimes as well as dates;
-        # reject malformed values here so the request fails with 400 instead
-        # of crashing the task.
-        for label, value in (("start", request.start), ("end", request.end)):
-            text = str(value or "").strip()
-            if not text:
-                continue
-            try:
-                datetime.fromisoformat(text)
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"{label} must be an ISO date (YYYY-MM-DD)",
-                ) from exc
 
 
 def _iso_date_or_none(value: object) -> date | None:
@@ -15726,11 +15745,10 @@ def _iso_date_or_none(value: object) -> date | None:
     return parsed.date()
 
 
-def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
-    if request.source != "dukascopy" or not request.start:
-        return
-
-    genesis_index = _load_dukascopy_genesis()
+def _dukascopy_genesis_violations(
+    request: _PreparedDownloadRequest, genesis_index: dict[str, dict[str, str]]
+) -> dict[str, str]:
+    """``{symbol/timeframe: genesis}`` pairs the request start precedes."""
     from data_tools.dukascopy.convert import canonical_symbol
 
     # Compare parsed dates, not strings: request.start may be an ISO datetime
@@ -15758,6 +15776,15 @@ def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
             )
             if precedes:
                 too_early[f"{symbol}/{timeframe}"] = genesis
+    return too_early
+
+
+def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
+    if request.source != "dukascopy" or not request.start:
+        return
+
+    genesis_index = _load_dukascopy_genesis()
+    too_early = _dukascopy_genesis_violations(request, genesis_index)
     if not too_early:
         return
 
@@ -15846,9 +15873,18 @@ def _dukascopy_download_command(request: _PreparedDownloadRequest) -> list[str]:
     ]
     if request.start:
         cmd.extend(["--start", request.start])
-    end = dukascopy_pipeline.exclusive_end_for_inclusive(request.end or None)
-    if end:
-        cmd.extend(["--end", end])
+    # The UI end date is inclusive; the pipeline fetch window is exclusive.
+    # Clamp it to the last complete UTC day here too so the recorded command
+    # matches what the pipeline will actually fetch — today's bi5 files are
+    # still unpublished (#488).
+    end = request.end or None
+    end_day = _iso_date_or_none(end)
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    if end_day is not None and end_day > last_complete:
+        end = last_complete.isoformat()
+    exclusive_end = dukascopy_pipeline.exclusive_end_for_inclusive(end)
+    if exclusive_end:
+        cmd.extend(["--end", exclusive_end])
     return cmd
 
 

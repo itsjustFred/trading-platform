@@ -124,8 +124,12 @@ timeframe set (M1, M5, M15, H1, H4, D1, W1).
 
 `data_tools/dukascopy/native.py` remains only as a library for auxiliary
 tooling — `download_minute_candles`/`download_bi5_files` for
-`scripts/fetch_differential_slice.py` and `DukascopyDownloader` for
-`data_tools/download_grid_market_data.py`. The retired JForex/JPype path
+`scripts/fetch_differential_slice.py` and tick harvesting. Its
+`DukascopyDownloader` store-writing class is no longer called by any
+module: `data_tools/download_grid_market_data.py` routes its fetches
+through `pipeline.update_dataset` like every other Dukascopy download,
+and derives only the store datasets the pipeline does not publish (30m
+resamples and requested-name alias copies). The retired JForex/JPype path
 (`data_tools/downloaders/jforex_dl.py`) and the viewer's native fallback have
 been removed (#488); `jforex` is still accepted as a request alias that
 routes to the same pipeline command.

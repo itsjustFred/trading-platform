@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -1228,7 +1228,11 @@ def test_data_category_lists_manifest_two_sided_dukascopy_layout(
 ):
     """The Data page payload exposes the pipeline layout: manifest sources,
     asset class, row counts and the two-sided bid_/ask_ columns (#488)."""
-    side_cols = [f"{side}_{c}" for side in ("bid", "ask") for c in ("open", "high", "low", "close", "volume")]
+    side_cols = [
+        f"{side}_{c}"
+        for side in ("bid", "ask")
+        for c in ("open", "high", "low", "close", "volume")
+    ]
     frame = pd.DataFrame(
         {
             "timestamp": pd.to_datetime(
@@ -2796,7 +2800,10 @@ def test_data_download_dukascopy_and_jforex_alias_share_pipeline_command(
 
     assert len(captured) == 2
     assert all("data_tools.dukascopy" in str(payload["cmd"]) for payload in captured)
-    assert all("data_tools.downloaders.jforex_dl" not in str(payload["cmd"]) for payload in captured)
+    assert all(
+        "data_tools.downloaders.jforex_dl" not in str(payload["cmd"])
+        for payload in captured
+    )
     assert captured[0]["source"] == "dukascopy"
     assert captured[1]["source"] == "dukascopy"
 
@@ -9093,3 +9100,134 @@ def test_backtest_run_accepts_position_pct_above_one(viewer_client, monkeypatch,
     assert "5.0" in captured_cmd[captured_cmd.index("--max-position-pct") + 1]
     assert "--max-leverage" in captured_cmd
     assert "3.0" in captured_cmd[captured_cmd.index("--max-leverage") + 1]
+
+
+def test_data_download_rejects_start_after_last_complete_day(viewer_client):
+    """A Dukascopy start beyond the last complete UTC day can never be
+    served; the API refuses it with a clear 400 (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    future_start = (
+        dukascopy_pipeline.last_complete_utc_day() + timedelta(days=2)
+    ).isoformat()
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "h1",
+            "start": future_start,
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "last complete UTC day" in message
+
+
+def test_data_download_clamps_end_to_last_complete_day(viewer_client, monkeypatch):
+    """An end at today or later is clamped to the last complete UTC day in
+    the spawned pipeline command instead of failing the run on unpublished
+    bars (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    captured: dict[str, object] = {}
+
+    def fake_start(task_id: str, cmd: list[str], **kwargs) -> dict:
+        captured["cmd"] = cmd
+        return {"task_id": task_id, "status": "starting"}
+
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    today = last_complete + timedelta(days=1)
+    for end in (today.isoformat(), (today + timedelta(days=30)).isoformat()):
+        resp = viewer_client.post(
+            "/api/data/download",
+            json={
+                "source": "dukascopy",
+                "symbols": "EURUSD",
+                "timeframes": "h1",
+                "start": "2026-01-01",
+                "end": end,
+            },
+        )
+        assert resp.status_code == 200
+        cmd = captured["cmd"]
+        # Inclusive last-complete day -> exclusive bound is the next day.
+        expected_exclusive = (
+            last_complete + timedelta(days=1)
+        ).isoformat()
+        assert cmd[cmd.index("--end") + 1] == expected_exclusive
+
+
+def test_collect_dukascopy_genesis_resolves_alias_symbols():
+    """``_collect_dukascopy_genesis`` must resolve legacy spellings against
+    the canonical-keyed index or coverage silently reports unavailable
+    (#488)."""
+    import viewer.main as viewer_app_module
+
+    genesis_index = {
+        "NAS100": {"h1": "2015-01-01", "d1": "2015-01-01"},
+        "EURUSD": {"h1": "2003-05-04"},
+    }
+    coverage = viewer_app_module._collect_dukascopy_genesis(
+        genesis_index, symbols=["US100", "EURUSD"], timeframes=["h1"]
+    )
+
+    assert coverage["US100"]["h1"]["available"] is True
+    assert coverage["US100"]["h1"]["start"] == "2015-01-01"
+    assert coverage["EURUSD"]["h1"]["available"] is True
+
+
+def test_run_backtest_canonicalizes_alias_symbols(viewer_client, monkeypatch, tmp_path):
+    """``/api/backtests/run`` must canonicalize Dukascopy alias spellings so
+    ``["US100", "NAS100"]`` runs once on the NAS100 dataset, not twice
+    (#488)."""
+    import viewer.main as viewer_app_module
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "demo_strategy.py").write_text(
+        "class DemoStrategy:\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(
+        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
+    )
+
+    captured_cmd: list[str] = []
+    saved_line = json.dumps({"message": f"Saved to: {tmp_path}/out.trades.json"}) + "\n"
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
+        return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
+
+    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy.py",
+            "engine": "native",
+            "symbols": ["US100", "NAS100"],
+            "timeframe": "1d",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    symbols_idx = captured_cmd.index("--symbols")
+    # Everything after --symbols up to the next flag is the symbol list.
+    symbol_args = []
+    for arg in captured_cmd[symbols_idx + 1 :]:
+        if arg.startswith("--"):
+            break
+        symbol_args.append(arg)
+    assert symbol_args == ["NAS100"]

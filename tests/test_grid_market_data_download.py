@@ -6,7 +6,6 @@ import pytest
 import data_tools.download_grid_market_data as dl
 from data_tools.download_grid_market_data import (
     DEFAULT_SYMBOLS,
-    DEFAULT_TIMEFRAMES,
     _timeframe_sort_key,
     normalize_ohlcv_columns,
     normalize_symbol,
@@ -108,8 +107,14 @@ def test_timeframe_sort_key_unknown_sorts_last():
 
 def test_download_symbol_isolates_unknown_timeframe(tmp_path: Path, monkeypatch):
     # An unsupported timeframe marks only that download failed and never raises,
-    # so the surrounding batch keeps processing other symbols/timeframes.
-    monkeypatch.setattr(dl, "DukascopyDownloader", lambda: object())
+    # so the surrounding batch keeps processing other symbols/timeframes. With
+    # no servable timeframe the pipeline is never invoked (#488).
+    def fail_update_dataset(*args, **kwargs):
+        raise AssertionError("update_dataset must not run for 7m-only requests")
+
+    monkeypatch.setattr(
+        "data_tools.dukascopy.pipeline.update_dataset", fail_update_dataset
+    )
     result = dl.download_symbol(
         requested_symbol="EURUSD",
         canonical_symbol="EURUSD",
@@ -117,10 +122,6 @@ def test_download_symbol_isolates_unknown_timeframe(tmp_path: Path, monkeypatch)
         output_dir=tmp_path,
         start="2020-01-01",
         end=None,
-        price_type="bid",
-        batch_size=1,
-        pipeline_batches=1,
-        pause_ms=0,
         force=False,
     )
     assert result["status"] == "failed"

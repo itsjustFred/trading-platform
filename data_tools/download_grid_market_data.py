@@ -5,13 +5,20 @@ Canonical requested universe:
   XAUUSD, SP500, NAS100, EURUSD, USDJPY, OIL
 
 Dukascopy symbols are canonicalized before download:
-  SP500  -> US500
-  NAS100 -> USTEC
-  OIL    -> USOIL
+  SP500  -> pipeline canonical SP500
+  NAS100 -> pipeline canonical NAS100
+  OIL    -> pipeline canonical CRUDE (or BRENT with --oil-type UKOIL/BRENT)
 
-The script downloads one-minute data once per canonical symbol and resamples it
-locally to 5m/15m/1h/4h/1d. Aliased symbols are stored under the requested
-symbol names so ``runner.backtest_grid`` can backtest the exact requested grid.
+The script routes every fetch through the Dukascopy pipeline
+(``data_tools.dukascopy.pipeline.update_dataset``) — the only writer of
+``ohlcv/dukascopy`` — which stores two-sided bid/ask M1 and rebuilds every
+higher timeframe from M1. There is no per-timeframe or single-side download
+mode: ``--price-type ask`` is meaningless here because both sides are always
+stored, so ask-side consumers read the ``ask_*`` columns. The pipeline's own
+timeframe set is M1/M5/M15/H1/H4/D1/W1; this tool additionally derives 30m
+from the stored M1 and materializes byte-identical alias copies under the
+requested symbol names (e.g. ``OIL`` for ``CRUDE``) so
+``runner.backtest_grid`` can backtest the exact requested grid.
 """
 from __future__ import annotations
 
@@ -25,9 +32,8 @@ from typing import Any
 
 import pandas as pd
 
-from data_tools.dukascopy.native import DukascopyDownloader
 from data_tools.file_fingerprint import file_fingerprint, files_have_same_content
-from data_tools.resample import resample_file
+from data_tools.resample import merge_resampled_history, resample_ohlcv
 from shared import ohlcv_store
 from shared.atomic_io import atomic_replace, write_parquet_atomically
 from shared.constants import (
@@ -182,16 +188,6 @@ def parquet_rows(path: Path) -> int:
     return len(pd.read_parquet(path, columns=["timestamp"]))
 
 
-def parquet_non_null_ohlcv(path: Path) -> int:
-    if not path.exists() or path.stat().st_size == 0:
-        return 0
-    try:
-        df = pd.read_parquet(path, columns=["open", "high", "low", "close"])
-    except Exception:
-        return 0
-    return int(df.notna().all(axis=1).sum())
-
-
 def symbol_asset_class(canonical_symbol: str) -> str:
     # Resolve Dukascopy aliases/codes to the pipeline's canonical name so the
     # store's asset-class table applies; this tool's own legacy spellings
@@ -269,6 +265,117 @@ def ensure_alias_copy(
     return alias_path
 
 
+def _pipeline_symbol(tool_symbol: str) -> str | None:
+    """Pipeline canonical name for this tool's fetch symbol, or None."""
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    return canonical_symbol(tool_symbol)
+
+
+def _fill_canonical_from_ask(frame: pd.DataFrame) -> pd.DataFrame:
+    """Fill still-empty canonical OHLCV from ``ask_*`` (bid already applied).
+
+    Pipeline M1 outer-joins the two sides, so a minute only the ask side
+    traded has NaN canonical columns after the bid fill; without this the
+    30m resample would drop those bars entirely.
+    """
+    for column in ("open", "high", "low", "close", "volume"):
+        ask_col = f"ask_{column}"
+        if ask_col not in frame.columns:
+            continue
+        if column in frame.columns:
+            frame[column] = frame[column].fillna(frame[ask_col])
+        else:
+            frame[column] = frame[ask_col]
+    return frame
+
+
+def _resample_m1_to_30m(
+    output_dir: Path,
+    *,
+    target_symbol: str,
+    pipeline_symbol: str,
+    asset_class: str,
+    start: str | None,
+    end: str | None,
+) -> Path:
+    """Derive the 30m dataset from the pipeline's stored two-sided M1.
+
+    The pipeline publishes M1/M5/M15/H1/H4/D1/W1 only; 30m is a derived
+    store dataset (manifest-registered via ``write_frame``), resampled from
+    M1 with the same merge-with-history semantics ``resample_file`` used.
+    """
+    entry = ohlcv_store.find_dataset(
+        output_dir, pipeline_symbol, "1m", data_source="dukascopy"
+    )
+    if entry is None:
+        raise ValueError(
+            f"no dukascopy {pipeline_symbol}/1m dataset under {output_dir} "
+            "after the pipeline update"
+        )
+    frame = ohlcv_store.read_frame(entry, start=start, end=end)
+    frame = _fill_canonical_from_ask(frame)
+    resampled = resample_ohlcv(frame, "30m")
+    out_path = ohlcv_store.data_path(output_dir, "dukascopy", target_symbol, "30m")
+    if out_path.exists():
+        resampled = merge_resampled_history(out_path, resampled, "30m")
+    return ohlcv_store.write_frame(
+        output_dir,
+        "dukascopy",
+        target_symbol,
+        "30m",
+        resampled,
+        asset_class=asset_class,
+        source_symbol=pipeline_symbol,
+    )
+
+
+def _materialize_timeframe(
+    output_dir: Path,
+    *,
+    requested_symbol: str,
+    pipeline_symbol: str,
+    timeframe: str,
+    asset_class: str,
+    start: str | None,
+    end: str | None,
+) -> Path:
+    """Path of the store dataset serving ``(requested_symbol, timeframe)``.
+
+    Pipeline-published timeframes are already stored under the canonical
+    name; when the requested spelling differs (``OIL`` for ``CRUDE``) a
+    byte-identical alias copy is registered in the manifest. 30m is derived
+    from M1 on demand.
+    """
+    if timeframe == "30m":
+        return _resample_m1_to_30m(
+            output_dir,
+            target_symbol=requested_symbol,
+            pipeline_symbol=pipeline_symbol,
+            asset_class=asset_class,
+            start=start,
+            end=end,
+        )
+    canonical_path = ohlcv_store.data_path(
+        output_dir, "dukascopy", pipeline_symbol, timeframe
+    )
+    if not canonical_path.exists():
+        raise ValueError(
+            f"pipeline published no {pipeline_symbol}/{timeframe} dataset "
+            f"at {canonical_path}"
+        )
+    if requested_symbol == pipeline_symbol:
+        return canonical_path
+    return ensure_alias_copy(
+        canonical_path,
+        requested_symbol,
+        timeframe,
+        asset_class,
+        output_dir,
+        source_symbol=pipeline_symbol,
+    )
+
+
 def download_symbol(
     *,
     requested_symbol: str,
@@ -277,18 +384,23 @@ def download_symbol(
     output_dir: Path,
     start: str,
     end: str | None,
-    price_type: str,
-    batch_size: int,
-    pipeline_batches: int,
-    pause_ms: int,
     force: bool,
 ) -> dict[str, Any]:
-    downloader = DukascopyDownloader()
-    asset_class = symbol_asset_class(canonical_symbol)
-    source_path = ohlcv_store.data_path(output_dir, "dukascopy", canonical_symbol, "1m")
+    """Fetch one grid symbol through the Dukascopy pipeline and materialize
+    the requested symbol/timeframe datasets.
+
+    ``canonical_symbol`` is this tool's fetch spelling (``US500``, ``USTEC``,
+    ``USOIL``, ``UKOIL``, or a pipeline name); ``requested_symbol`` is the
+    name ``runner.backtest_grid`` asks for. ``end`` is inclusive; the
+    pipeline's exclusive bound is derived here. ``force`` maps to the
+    pipeline's ``full`` rebuild.
+    """
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    pipeline_symbol = _pipeline_symbol(canonical_symbol)
+    asset_class = symbol_asset_class(pipeline_symbol or canonical_symbol)
     requested_timeframes = sorted(set(timeframes), key=_timeframe_sort_key)
     known_timeframes = [tf for tf in requested_timeframes if tf in SUPPORTED_TIMEFRAMES]
-    higher_timeframes = [tf for tf in known_timeframes if tf != "1m"]
     timeframe_errors: dict[str, str] = {
         tf: f"unsupported timeframe {tf!r}. Valid: {sorted(SUPPORTED_TIMEFRAMES)}"
         for tf in requested_timeframes
@@ -299,6 +411,7 @@ def download_symbol(
     result: dict[str, Any] = {
         "symbol": requested_symbol,
         "canonical_symbol": canonical_symbol,
+        "pipeline_symbol": pipeline_symbol,
         "asset_class": asset_class,
         "requested_timeframes": requested_timeframes,
         "source": "dukascopy",
@@ -308,68 +421,49 @@ def download_symbol(
     }
 
     try:
-        if "1m" in known_timeframes:
-            if not source_path.exists() or force:
-                dl_result = downloader.download(
-                    canonical_symbol,
-                    "1m",
-                    output_dir,
-                    start=start,
-                    end=end,
-                    offer_side=price_type,
-                    batch_size=batch_size,
-                    pipeline_batches=pipeline_batches,
-                    pause_ms=pause_ms,
-                )
-                result["download"] = dl_result.to_dict() | {"path": str(dl_result.path)}
-            else:
-                rows = parquet_rows(source_path)
-                result["download"] = {
-                    "symbol": canonical_symbol,
-                    "timeframe": "1m",
-                    "rows": rows,
-                    "path": str(source_path),
-                    "status": "cached",
-                }
-
-            normalize_ohlcv_columns(source_path)
-            requested_1m = ensure_alias_copy(
-                source_path,
-                requested_symbol,
-                "1m",
-                asset_class,
+        if pipeline_symbol is None:
+            raise ValueError(
+                f"Dukascopy pipeline does not serve symbol {canonical_symbol!r}"
+            )
+        if known_timeframes:
+            # Scoped fetch: this symbol only, the requested range, no
+            # upload — the weekly cron owns the R2 mirror (#488).
+            report = dukascopy_pipeline.update_dataset(
                 output_dir,
-                source_symbol=canonical_symbol,
+                symbols=[pipeline_symbol],
+                start=start or None,
+                end=dukascopy_pipeline.exclusive_end_for_inclusive(end),
+                full=force,
             )
-            result["paths"]["1m"] = str(requested_1m)
-            result["paths"]["rows_1m"] = parquet_rows(requested_1m)
-
-        for tf in higher_timeframes:
-            target_path = ohlcv_store.data_path(output_dir, "dukascopy", requested_symbol, tf)
-            if (
-                target_path.exists()
-                and not force
-                and parquet_non_null_ohlcv(target_path) == parquet_rows(target_path)
-            ):
-                result["paths"][tf] = str(target_path)
-                result["paths"][f"rows_{tf}"] = parquet_rows(target_path)
-                continue
-            resampled_paths = resample_file(
-                source_path,
-                [tf],
-                symbol=requested_symbol,
-                asset_class=asset_class,
-                source_symbol=canonical_symbol,
-            )
-            target_path = resampled_paths[0]
-            result["paths"][tf] = str(target_path)
-            result["paths"][f"rows_{tf}"] = parquet_rows(target_path)
+            result["pipeline"] = {
+                "ok": report.ok,
+                "symbols": {
+                    entry.symbol: entry.status for entry in report.symbols
+                },
+            }
+            for timeframe in known_timeframes:
+                path = _materialize_timeframe(
+                    output_dir,
+                    requested_symbol=requested_symbol,
+                    pipeline_symbol=pipeline_symbol,
+                    timeframe=timeframe,
+                    asset_class=asset_class,
+                    start=start or None,
+                    # ``end`` is inclusive here; read_frame's date-only end
+                    # bound is inclusive of the day too (#488).
+                    end=end or None,
+                )
+                result["paths"][timeframe] = str(path)
+                result["paths"][f"rows_{timeframe}"] = parquet_rows(path)
 
         if timeframe_errors:
             result["timeframe_errors"] = timeframe_errors
             result["status"] = "failed" if not result["paths"] else "partial"
-        else:
+        elif result["paths"]:
             result["status"] = "ok"
+        else:
+            result["status"] = "failed"
+            result["error"] = "no servable timeframes requested"
     except Exception as exc:
         result["status"] = "failed"
         result["error"] = str(exc)
@@ -391,24 +485,23 @@ def main() -> None:
         help="Comma-separated timeframes",
     )
     parser.add_argument("--start", default=DEFAULT_START, help="Start date, default 2020-01-01")
-    parser.add_argument("--end", default="", help="End date, empty = today")
+    parser.add_argument(
+        "--end",
+        default="",
+        help="End date, inclusive, empty = last complete UTC day",
+    )
     parser.add_argument("--output", type=Path, default=DATA_DIR, help="Data root directory")
     parser.add_argument("--workers", type=int, default=6, help="Parallel symbols")
     parser.add_argument(
-        "--batch-size", type=int, default=20, help="Dukascopy URL batch size per symbol"
+        "--oil-type", choices=sorted(OIL_ALIASES), default="USOIL"
     )
     parser.add_argument(
-        "--pipeline-batches",
-        type=int,
-        default=2,
-        help="Dukascopy batches kept in flight per symbol",
+        "--force",
+        action="store_true",
+        help="Full pipeline rebuild of the whole history (expensive); "
+        "without it the pipeline incrementally refreshes through the "
+        "last complete UTC day",
     )
-    parser.add_argument(
-        "--pause-ms", type=int, default=500, help="Pause between Dukascopy batches"
-    )
-    parser.add_argument("--price-type", choices=["bid", "ask", "both"], default="bid")
-    parser.add_argument("--oil-type", choices=sorted(OIL_ALIASES), default="USOIL")
-    parser.add_argument("--force", action="store_true", help="Redownload 1m even if cached")
     parser.add_argument(
         "--dry-run", action="store_true", help="Print planned downloads without fetching"
     )
@@ -426,6 +519,9 @@ def main() -> None:
         {
             "requested_symbol": requested,
             "canonical_symbol": normalize_symbol(requested, oil_alias=args.oil_type),
+            "pipeline_symbol": _pipeline_symbol(
+                normalize_symbol(requested, oil_alias=args.oil_type)
+            ),
             "timeframes": timeframes,
         }
         for requested in requested_symbols
@@ -456,10 +552,6 @@ def main() -> None:
                     output_dir=output_dir,
                     start=args.start,
                     end=end,
-                    price_type=args.price_type,
-                    batch_size=args.batch_size,
-                    pipeline_batches=args.pipeline_batches,
-                    pause_ms=args.pause_ms,
                     force=args.force,
                 )
                 for item in planned
@@ -474,10 +566,6 @@ def main() -> None:
                 output_dir=output_dir,
                 start=args.start,
                 end=end,
-                price_type=args.price_type,
-                batch_size=args.batch_size,
-                pipeline_batches=args.pipeline_batches,
-                pause_ms=args.pause_ms,
                 force=args.force,
             )
             for item in planned
@@ -493,7 +581,7 @@ def main() -> None:
         "end": end,
         "output_dir": str(output_dir),
         "workers": workers,
-        "pipeline_batches": args.pipeline_batches,
+        "force": args.force,
         "ok": sum(1 for row in rows if row.get("status") == "ok"),
         "failed": sum(1 for row in rows if row.get("status") == "failed"),
         "results": rows,
