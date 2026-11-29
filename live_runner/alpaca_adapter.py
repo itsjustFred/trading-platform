@@ -2781,6 +2781,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 f"(signal_id={signal.id}, symbol={signal.symbol}); "
                 "opening an unbounded position is not allowed."
             )
+        # parse_money enforces readability and finiteness, not positivity:
+        # a zero or negative level still resolves as a "price" and must be
+        # refused here before it reaches the bracket request.
         for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit)):
             if math.isnan(value) or math.isinf(value) or value <= 0:
                 raise ValueError(
