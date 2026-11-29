@@ -1487,6 +1487,49 @@ def test_safe_qs_call_sites_pass_metric_naming_kwargs():
         )
 
 
+def test_every_float_stat_has_a_finiteness_disposition():
+    """Every float ``BacktestStats`` field must be finiteness-guarded or
+    deliberately exempt — a new ``float | None`` metric that joins neither
+    list would publish a NaN/inf as a measured number.
+
+    Guarded: the ``compute_stats`` finiteness tuple, the explicit
+    ``p_value`` check, and the ``_finite_or_undefined`` pair. Exempt: fields
+    bounded or derived from finite trade aggregates by construction.
+    """
+    import dataclasses
+
+    from shared.models import BacktestStats
+
+    guarded = {
+        "sharpe_ratio",
+        "sortino_ratio",
+        "psr",
+        "cagr",
+        "calmar_ratio",
+        "max_drawdown_pct",
+        "p_value",
+        "total_pnl",
+        "total_return",
+    }
+    exempt = {
+        "win_rate",
+        "profit_factor",
+        "avg_winner",
+        "avg_loser",
+        "avg_holding_bars",
+    }
+    float_fields = {
+        field.name
+        for field in dataclasses.fields(BacktestStats)
+        if field.name != "extras" and "float" in str(field.type)
+    }
+    unaccounted = float_fields - guarded - exempt
+    assert not unaccounted, (
+        f"new float stats {sorted(unaccounted)} need a finiteness guard in "
+        "compute_stats or a deliberate exemption here"
+    )
+
+
 def test_psr_formula_rejects_non_finite_inputs():
     """NaN skew/kurtosis must yield None, not a published NaN PSR."""
     import math
