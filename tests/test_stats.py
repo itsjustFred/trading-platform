@@ -1,5 +1,6 @@
 """Tests for runner.stats — performance metrics calculation."""
 
+import ast
 import math
 from datetime import datetime, timedelta, timezone
 
@@ -1395,31 +1396,94 @@ def test_calmar_ratio_non_finite_cagr_is_undefined_not_zero(monkeypatch):
     assert "calmar_ratio" in stats["undefined_metrics"]
 
 
+def _safe_qs_calls(tree: ast.Module) -> list[ast.Call]:
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == "_safe_qs")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "_safe_qs")
+        )
+    ]
+
+
+def _undefined_metric_names(tree: ast.Module) -> set[str]:
+    """Every literal metric name ``compute_stats`` can place in
+    ``undefined_metrics`` — ``add("x")``, ``update({...})`` and
+    ``"x" in undefined_metrics`` all count as naming the metric."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "undefined_metrics"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            names.add(node.args[0].value)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "update"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "undefined_metrics"
+        ):
+            for arg in node.args:
+                if isinstance(arg, (ast.Set, ast.List, ast.Tuple)):
+                    names.update(
+                        element.value
+                        for element in arg.elts
+                        if isinstance(element, ast.Constant)
+                        and isinstance(element.value, str)
+                    )
+        if (
+            isinstance(node, ast.Compare)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.In)
+            and isinstance(node.comparators[0], ast.Name)
+            and node.comparators[0].id == "undefined_metrics"
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+        ):
+            names.add(node.left.value)
+    return names
+
+
 def test_safe_qs_call_sites_pass_metric_naming_kwargs():
     """Every ``_safe_qs`` call must pass ``undefined_metrics``/``metric_name``.
 
     Both are keyword-only without defaults: a call site that omits them
     raises ``TypeError`` mid-backtest instead of naming the metric
-    undefined. This pins the contract at every call site in stats.py.
+    undefined. This pins the contract at every call site in stats.py —
+    bare name or module attribute — and requires ``metric_name`` to be a
+    string literal that ``compute_stats`` can actually place in
+    ``undefined_metrics``, so a typo cannot publish an unnamed null that
+    ``resolve_defined_stat`` reads as a measured default.
     """
-    import ast
     from pathlib import Path
 
     stats_path = Path(__file__).resolve().parents[1] / "runner" / "stats.py"
     tree = ast.parse(stats_path.read_text(encoding="utf-8"))
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "_safe_qs"
-    ]
+    calls = _safe_qs_calls(tree)
     assert calls, "expected at least one _safe_qs call site"
+    nameable = _undefined_metric_names(tree)
     for call in calls:
-        keywords = {keyword.arg for keyword in call.keywords}
-        assert {"undefined_metrics", "metric_name"} <= keywords, (
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        assert {"undefined_metrics", "metric_name"} <= set(keywords), (
             f"_safe_qs call at runner/stats.py:{call.lineno} must pass "
             "undefined_metrics and metric_name"
+        )
+        metric_name = keywords["metric_name"]
+        assert isinstance(metric_name, ast.Constant) and isinstance(
+            metric_name.value, str
+        ), f"_safe_qs call at runner/stats.py:{call.lineno} must pass a literal metric_name"
+        assert metric_name.value in nameable, (
+            f"_safe_qs metric_name {metric_name.value!r} at "
+            f"runner/stats.py:{call.lineno} is never named in undefined_metrics"
         )
 
 
