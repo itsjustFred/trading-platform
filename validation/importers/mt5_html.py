@@ -620,6 +620,20 @@ class MT5HTMLImporter(BaseImporter):
                 + ", ".join(missing_columns)
             )
 
+        # Optional columns degrade silently (fees -> 0, no order ticket, no
+        # exit reason) when absent; make the loss observable.
+        for label, index in (
+            ("Kommission|Commission", col_commission),
+            ("Swap", col_swap),
+            ("Auftrag|Order", col_order_id),
+            ("Kommentar|Comment", col_comment),
+        ):
+            if index is None:
+                logger.warning(
+                    "Trades table has no %s column; related fields default",
+                    label,
+                )
+
         # DV-B43: group all fills per position id, then reconstruct one
         # Trade per position with one TradeExit per out row. The deal-id
         # column drives position reconstruction: German reports
@@ -912,7 +926,7 @@ class MT5HTMLImporter(BaseImporter):
 
     @staticmethod
     def _infer_exit_reason(comment: str) -> str | None:
-        comment = comment.lower()
+        comment = " ".join(comment.lower().split())
         if comment.startswith("sl "):
             return "stop_loss"
         if comment.startswith("tp "):

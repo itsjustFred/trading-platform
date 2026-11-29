@@ -18,6 +18,10 @@ from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade
 ALLOWED_FRAMEWORKS = frozenset(
     {
         "mt5_html",
+        # Legacy alias: stored ValidationReference JSONs written before the
+        # XLSX importer was removed still carry this value and must
+        # deserialize. No importer produces it anymore.
+        "mt5_xlsx",
         "stockkit",
         "lean",
         "vectorbt",

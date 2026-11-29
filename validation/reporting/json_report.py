@@ -88,8 +88,10 @@ def _stats_from_reference(reference: ValidationReference) -> TradeStatistics:
 # Statistics fields compared when no pre-computed stats_delta is provided.
 # Frameworks whose imported stats carry win_rate/max_drawdown_pct as
 # percentages (0-100) instead of fractions. Add a framework here only when
-# its importer really reports percent-scale values.
-_MT5_PERCENT_FRAMEWORKS = frozenset({"mt5_html"})
+# its importer really reports percent-scale values. "mt5_xlsx" is a legacy
+# alias kept in ALLOWED_FRAMEWORKS for stored references; its stats were
+# percent-scale too.
+_MT5_PERCENT_FRAMEWORKS = frozenset({"mt5_html", "mt5_xlsx"})
 
 _STATS_FIELDS = [
     "risk_free_rate",

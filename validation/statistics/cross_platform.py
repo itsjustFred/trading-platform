@@ -527,12 +527,16 @@ def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
 
     pattern = re.compile(r"\((\d{4}\.\d{2}\.\d{2})\s*-\s*(\d{4}\.\d{2}\.\d{2})\)")
     # Anchor on the meta label, then search the surrounding markup: the label
-    # and its value may be split across lines or tags in a real report.
+    # and its value may be split across lines or tags in a real report. If
+    # the label is absent or its value sits outside the window, fall back to
+    # the parenthesised date range anywhere in the report — deal rows use
+    # "YYYY.MM.DD HH:MM:SS" and cannot produce this shape.
     label = re.search(r"Periode:|Period:", text)
-    if label is None:
-        return None
-    window = text[label.end() : label.end() + 2000]
-    match = pattern.search(window)
+    match = None
+    if label is not None:
+        match = pattern.search(text[label.end() : label.end() + 2000])
+    if match is None:
+        match = pattern.search(text)
     if not match:
         return None
     start = datetime.strptime(match.group(1), "%Y.%m.%d").replace(tzinfo=timezone.utc)
