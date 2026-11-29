@@ -568,3 +568,34 @@ def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
 
     module = load_strategy_module(strategy_dir / "explicit_strategy.py", strategy_dir)
     assert module.MARKER == "loaded"
+
+
+def test_engine_dead_signal_keys_splits_runtime_key_sets() -> None:
+    """The runtime variant catches keys the static scan cannot see (#484)."""
+    from shared.strategy_registry import engine_dead_signal_keys
+
+    dead, atr = engine_dead_signal_keys(
+        {"entries", "exits", "Entry_Stop", "atr_value", "stop_loss", "sma"}
+    )
+    # Case-insensitive dead-key match; a stop-level key suppresses the
+    # atr* group entirely.
+    assert dead == frozenset({"entry_stop"})
+    assert atr == frozenset()
+
+
+def test_engine_dead_signal_keys_atr_without_stop() -> None:
+    from shared.strategy_registry import engine_dead_signal_keys
+
+    dead, atr = engine_dead_signal_keys({"atr_stop", "ATR_value", "take_profit"})
+    assert dead == frozenset()
+    assert atr == frozenset({"atr_stop", "atr_value"})
+
+
+def test_engine_dead_signal_keys_empty_and_clean() -> None:
+    from shared.strategy_registry import engine_dead_signal_keys
+
+    assert engine_dead_signal_keys(set()) == (frozenset(), frozenset())
+    assert engine_dead_signal_keys({"entries", "exits", "stop_loss"}) == (
+        frozenset(),
+        frozenset(),
+    )

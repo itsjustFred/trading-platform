@@ -29,10 +29,7 @@ from runner.engines.mtm_equity import (
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.models import BacktestMeta, BacktestResult
-from shared.strategy_registry import (
-    atr_sizing_keys_without_stop,
-    vectorbt_only_signal_keys,
-)
+from shared.strategy_registry import engine_dead_signal_keys_for_path
 
 TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
 
@@ -54,8 +51,8 @@ def native_unsupported_signal_key_errors(path: str) -> list[str]:
     instead, mirroring the matrix queue runner's exclusion.
     """
     strategy_path = Path(path)
+    dead_keys, atr_keys = engine_dead_signal_keys_for_path(strategy_path)
     errors: list[str] = []
-    dead_keys = vectorbt_only_signal_keys(strategy_path)
     if dead_keys:
         errors.append(
             "strategy emits signal keys no engine executes: "
@@ -63,7 +60,6 @@ def native_unsupported_signal_key_errors(path: str) -> list[str]:
             + " (no supported engine executes them; the removed vectorbt "
             + "adapter was the only one that did)"
         )
-    atr_keys = atr_sizing_keys_without_stop(strategy_path)
     if atr_keys:
         errors.append(
             "strategy emits atr sizing keys with no stop-level key, which "

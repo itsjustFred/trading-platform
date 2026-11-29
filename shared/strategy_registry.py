@@ -150,6 +150,13 @@ def engine_dead_signal_keys(keys: Iterable[str]) -> tuple[frozenset[str], frozen
     return dead, atr
 
 
+def engine_dead_signal_keys_for_path(
+    path: Path,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Path-based :func:`engine_dead_signal_keys` — one AST scan, both groups."""
+    return engine_dead_signal_keys(_published_signal_keys(path))
+
+
 def vectorbt_only_signal_keys(path: Path) -> frozenset[str]:
     """Return the :data:`VECTORBT_ONLY_SIGNAL_KEYS` a strategy file emits."""
     return _published_signal_keys(path) & VECTORBT_ONLY_SIGNAL_KEYS

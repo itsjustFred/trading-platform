@@ -72,10 +72,9 @@ def engine_excluded_strategies(
     """
     _ensure_repo_on_path()
     from shared.strategy_registry import (
-        atr_sizing_keys_without_stop,
+        engine_dead_signal_keys_for_path,
         iter_strategy_files,
         strategy_slug_for_path,
-        vectorbt_only_signal_keys,
     )
 
     strategies_dir = strategies_dir or REPO / "strategies"
@@ -84,15 +83,14 @@ def engine_excluded_strategies(
         if path.name.endswith("_context.py"):
             continue
         slug = strategy_slug_for_path(path, strategies_dir)
-        keys = vectorbt_only_signal_keys(path)
-        if keys:
+        dead_keys, atr_keys = engine_dead_signal_keys_for_path(path)
+        if dead_keys:
             excluded[slug] = (
-                f"emits vectorbt-only signal key(s) {sorted(keys)}; engine "
+                f"emits vectorbt-only signal key(s) {sorted(dead_keys)}; engine "
                 f"{ENGINE!r} cannot execute them (stop-entry fills were dropped "
                 "per #318)"
             )
             continue
-        atr_keys = atr_sizing_keys_without_stop(path)
         if atr_keys:
             excluded[slug] = (
                 f"emits atr* sizing key(s) {sorted(atr_keys)} with no "

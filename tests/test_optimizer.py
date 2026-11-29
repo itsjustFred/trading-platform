@@ -1518,18 +1518,19 @@ def test_risk_parity_oos_daily_observation_boundary(
         assert payload["test_stats"]["total_pnl"] is not None
 
 
+@pytest.mark.parametrize("engine", ["pynecore", "lean", "vectorbt"])
 def test_run_optimization_rejects_non_native_base_engine(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, engine: str
 ):
-    """#484: optimization is native-only; a stored lean/pynecore base must
-    refuse before a study is created."""
+    """#484: optimization is native-only; a stored lean/pynecore/vectorbt
+    base must refuse before a study is created."""
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir()
     result = BacktestResult(
         meta=BacktestMeta(
-            id="pynecore-demo",
+            id=f"{engine}-demo",
             created_at="2024-01-01T00:00:00+00:00",
-            engine="pynecore",
+            engine=engine,
             strategies=["example_sma"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -1538,7 +1539,7 @@ def test_run_optimization_rejects_non_native_base_engine(
         ),
         trades=[],
     )
-    result.save(backtests_dir / "pynecore-demo.trades.json")
+    result.save(backtests_dir / f"{engine}-demo.trades.json")
     monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
     monkeypatch.setattr(
         optimizer_module.optuna,
@@ -1549,7 +1550,7 @@ def test_run_optimization_rejects_non_native_base_engine(
     with pytest.raises(ValueError, match="native base backtests only"):
         optimizer_module.run_optimization(
             optimizer_module.OptimizationConfig(
-                base_backtest_id="pynecore-demo",
+                base_backtest_id=f"{engine}-demo",
                 target_metric="sharpe",
                 n_trials=1,
                 parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
