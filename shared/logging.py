@@ -24,6 +24,7 @@ import sys
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
 from shared.constants import LOG_DIR
@@ -248,6 +249,22 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(entry, default=str)
 
 
+class _LazyRotatingFileHandler(RotatingFileHandler):
+    """A ``RotatingFileHandler`` that creates its directory and file on first write.
+
+    ``get_logger`` runs at module import time in most services, so opening the
+    log file there makes importing a module do disk I/O - which is what kept a
+    bare ``import live_runner.daemon`` (or ``--help`` before #310's CLI split)
+    from being side-effect free. ``delay=True`` already defers the ``open``;
+    this adds the ``mkdir`` to the same moment so the directory appears exactly
+    when the first record does.
+    """
+
+    def _open(self):
+        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+        return super()._open()
+
+
 def get_logger(service: str) -> logging.Logger:
     """
     Create or return a logger for the given service.
@@ -266,13 +283,14 @@ def get_logger(service: str) -> logging.Logger:
     level = getattr(logging, LOG_LEVEL, logging.INFO)
     formatter = JsonFormatter()
 
-    # File handler with rotation
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    file_handler = RotatingFileHandler(
+    # File handler with rotation; the file itself is created on the first
+    # emitted record (see _LazyRotatingFileHandler), not at import time.
+    file_handler = _LazyRotatingFileHandler(
         LOG_DIR / f"{service}.log",
         maxBytes=MAX_BYTES,
         backupCount=BACKUP_COUNT,
         encoding="utf-8",
+        delay=True,
     )
     file_handler.setFormatter(formatter)
     file_handler.setLevel(level)

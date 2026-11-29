@@ -221,7 +221,11 @@ from shared.trailing import (
     validate_trailing_sl_config,
 )
 
-initialize_sentry("live-runner")
+# No I/O at import (G28): Sentry is initialised by ``initialize_runtime`` from
+# the entry points (``main``/``run_daemon``), and ``get_logger`` creates its
+# file only on the first emitted record, so importing this module - helpers,
+# ``--help`` before the daemon_cli split, smoke scripts, tests - touches
+# neither Sentry nor the filesystem.
 logger = get_logger("live-runner")
 
 _ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
@@ -255,6 +259,20 @@ SERVICE_SYNC_INTERVAL_SECONDS = 60
 _CTRADER_AUTH_BLOCKED_ACCOUNTS: set[str] = set()
 _CTRADER_AUTH_BLOCKED_REASONS: dict[str, str] = {}
 _CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES: dict[str, str] = {}
+
+
+def initialize_runtime() -> None:
+    """Process-level initialisation that must not run at import (G28).
+
+    Everything the daemon used to do as an import side effect lives here and
+    is called explicitly by the entry points: ``main`` (the CLI path through
+    ``daemon_cli``) and ``run_daemon`` (the async entry embedders and tests
+    drive directly). ``initialize_sentry`` is idempotent, so calling it from
+    both is harmless; the order is unchanged - Sentry is up before the first
+    log record, alert install or broker connect, exactly as the old
+    import-time call guaranteed.
+    """
+    initialize_sentry("live-runner")
 
 
 def _is_terminal_ctrader_runtime_error(exc: BaseException | str) -> bool:
@@ -5770,6 +5788,7 @@ async def run_daemon(
     coordinator inside ``_run_daemon_locked`` (unless ``install_signal_handlers``
     is false, e.g. in tests that drive the coordinator directly).
     """
+    initialize_runtime()
     # Ops alert channel (#304): ERROR records and explicit `alert=` records are
     # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the
     # daemon behaves exactly as before. Installed here rather than at import so
@@ -5939,6 +5958,7 @@ def main() -> None:
     skips, and an operator acts on that traceback, so it is written explicitly -
     before the handlers are closed - rather than lost with the rest.
     """
+    initialize_runtime()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     exit_code = EXIT_OK

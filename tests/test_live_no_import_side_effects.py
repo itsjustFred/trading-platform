@@ -1,0 +1,149 @@
+"""G28 part 2: importing ``live_runner`` modules must not touch Sentry or disk.
+
+Before this change ``import live_runner.daemon`` ran ``initialize_sentry`` and
+every ``get_logger(...)`` call opened ``LOG_DIR/<service>.log`` eagerly, so a
+bare import (or ``python -m live_runner.daemon --help`` before the daemon_cli
+split) created log files and initialised Sentry. These tests pin the new
+contract: import is side-effect free, ``--help`` exits cleanly, and the entry
+points initialise explicitly in the same order as before.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import sandboxed_env
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_IMPORT_EVERYTHING = """
+import importlib
+import pkgutil
+
+import live_runner
+import live_runner.signal_sources
+import shared.sentry
+
+names = ["live_runner." + m.name for m in pkgutil.iter_modules(live_runner.__path__)]
+names += [
+    "live_runner.signal_sources." + m.name
+    for m in pkgutil.iter_modules(live_runner.signal_sources.__path__)
+]
+for name in names:
+    importlib.import_module(name)
+
+assert not shared.sentry._INITIALIZED, "Sentry was initialized at import time"
+print(f"imported {len(names)} live_runner modules")
+"""
+
+
+def _sandbox_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    sandbox = tmp_path / "import-sandbox"
+    env = sandboxed_env(
+        DATA_DIR=str(sandbox / "data"),
+        LOG_DIR=str(sandbox / "logs"),
+        HOME=str(sandbox / "home"),
+    )
+    return env, sandbox
+
+
+def _created_files(sandbox: Path) -> list[Path]:
+    return sorted(p for p in sandbox.rglob("*") if p.is_file()) if sandbox.exists() else []
+
+
+def test_importing_every_live_runner_module_is_side_effect_free(tmp_path: Path) -> None:
+    """No live_runner module may create files or initialise Sentry at import."""
+    env, sandbox = _sandbox_env(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-c", _IMPORT_EVERYTHING],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    assert "imported" in result.stdout
+    assert _created_files(sandbox) == [], f"import created files: {_created_files(sandbox)}"
+
+
+def test_daemon_help_exits_without_touching_disk_or_sentry(tmp_path: Path) -> None:
+    """``python -m live_runner.daemon --help`` prints usage and exits 0."""
+    env, sandbox = _sandbox_env(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-m", "live_runner.daemon", "--help"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "usage" in result.stdout.lower()
+    assert _created_files(sandbox) == []
+
+
+def test_initialize_runtime_initializes_sentry_for_the_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import live_runner.daemon as daemon
+
+    calls: list[str] = []
+    monkeypatch.setattr(daemon, "initialize_sentry", lambda service: calls.append(service) or True)
+
+    daemon.initialize_runtime()
+    daemon.initialize_runtime()
+
+    assert calls == ["live-runner", "live-runner"]
+
+
+def test_run_daemon_initializes_runtime_before_the_locked_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The init sequence is pinned: ``initialize_runtime`` runs before the
+    alert sink, the single-instance lock and ``_run_daemon_locked`` - the same
+    order the old import-time ``initialize_sentry`` guaranteed."""
+    import live_runner.daemon as daemon
+
+    order: list[str] = []
+    monkeypatch.setattr(daemon, "initialize_runtime", lambda: order.append("init"))
+    monkeypatch.setattr(daemon, "install_alert_sink", lambda: order.append("alerts"))
+    monkeypatch.setattr(daemon, "close_alert_sink", lambda **_kwargs: order.append("close"))
+    monkeypatch.setattr(daemon, "daemon_lock_path", lambda: tmp_path / "daemon.lock")
+
+    async def fake_locked(**_kwargs: object) -> int:
+        order.append("locked")
+        return daemon.EXIT_OK
+
+    monkeypatch.setattr(daemon, "_run_daemon_locked", fake_locked)
+
+    exit_code = asyncio.run(
+        daemon.run_daemon(accounts_env=tmp_path / "accounts.env", install_signal_handlers=False)
+    )
+
+    assert exit_code == daemon.EXIT_OK
+    assert order == ["init", "alerts", "locked", "close"]
+
+
+def test_get_logger_creates_its_file_on_first_record_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The mechanism behind the import-time fix: ``get_logger`` attaches a
+    deferred file handler, so no ``LOG_DIR`` or ``.log`` exists until a record
+    is actually emitted."""
+    import shared.logging as shared_logging
+
+    log_dir = tmp_path / "logs"
+    monkeypatch.setattr(shared_logging, "LOG_DIR", log_dir)
+    monkeypatch.setattr(shared_logging, "_loggers", {})
+
+    logger = shared_logging.get_logger("lazy-probe")
+    assert not log_dir.exists()
+
+    logger.info("first record")
+    assert (log_dir / "lazy-probe.log").is_file()
