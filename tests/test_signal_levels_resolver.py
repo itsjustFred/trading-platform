@@ -34,6 +34,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from live_runner import alpaca_adapter as alpaca_module
@@ -76,6 +77,7 @@ STOP_VALUE_TABLE: list[tuple[Any, str, str, str]] = [
     (np.bool_(True), REFUSE, REFUSE, REFUSE),
     (np.bool_(False), REFUSE, REFUSE, REFUSE),
     (np.array(True), REFUSE, REFUSE, REFUSE),
+    (pd.array([True], dtype="boolean"), REFUSE, REFUSE, REFUSE),
     (float("nan"), REFUSE, REFUSE, REFUSE),
     ("nan", REFUSE, REFUSE, REFUSE),
     (float("inf"), REFUSE, REFUSE, REFUSE),
@@ -100,6 +102,7 @@ TAKE_VALUE_TABLE: list[tuple[Any, str, str, str]] = [
     (np.bool_(True), REFUSE, REFUSE, REFUSE),
     (np.bool_(False), REFUSE, REFUSE, REFUSE),
     (np.array(True), REFUSE, REFUSE, REFUSE),
+    (pd.array([True], dtype="boolean"), REFUSE, REFUSE, REFUSE),
     (float("nan"), REFUSE, REFUSE, REFUSE),
     ("nan", REFUSE, REFUSE, REFUSE),
     (float("inf"), REFUSE, REFUSE, REFUSE),
@@ -344,7 +347,7 @@ def test_adapters_name_the_key_in_the_money_error() -> None:
             _ctrader(metadata, action="buy" if alias in STOP_ALIASES else "sell")
 
 
-@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False), np.array(True)])
+@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False), np.array(True), pd.array([True], dtype="boolean")])
 def test_adapters_refuse_a_boolean_level(value) -> None:
     """A boolean is never a price (maintainer decision 2026-11-29, N03).
 
@@ -448,7 +451,7 @@ def test_money_parsing_refuses_a_boolean_and_a_non_finite_number() -> None:
     side of the trade, so that check belongs to the caller (the strict copy's
     ``resolve_live_levels``, the adapters' own guards), not to the allowlist.
     """
-    for value in (True, False, np.bool_(True), np.bool_(False), np.array(True), float("nan"), float("inf"), "nan"):
+    for value in (True, False, np.bool_(True), np.bool_(False), np.array(True), pd.array([True], dtype="boolean"), float("nan"), float("inf"), "nan"):
         with pytest.raises(ValueError, match="stop_loss: "):
             resolve_signal_level({"stop_loss": value}, SL_METADATA_KEYS)
 
