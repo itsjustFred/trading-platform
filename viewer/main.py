@@ -4886,12 +4886,22 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         )
     else:
         timeframes = identity.get("timeframes", [])
+    # ``end`` is clamped to the last complete UTC day before the command is
+    # built (``_dukascopy_download_command``); the key must see the same
+    # bound or requests that run identical pipeline commands get distinct
+    # single-flight keys and duplicate concurrent updates (#488).
+    end = identity.get("end") or None
+    if source == "dukascopy" and end:
+        end_day = _iso_date_or_none(end)
+        last_complete = dukascopy_pipeline.last_complete_utc_day()
+        if end_day is not None and end_day > last_complete:
+            end = last_complete.isoformat()
     request_identity = {
         "source": source,
         "symbols": symbols,
         "timeframes": timeframes,
         "start": identity.get("start") or None,
-        "end": identity.get("end") or None,
+        "end": end,
         # Only the fields in ``dukascopy_pipeline.SCOPED_FETCH_PARAMS``
         # participate when the pipeline honours them; pacing and
         # validation-only options always collapse because

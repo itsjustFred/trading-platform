@@ -2035,6 +2035,30 @@ def test_dukascopy_request_key_distinguishes_date_ranges():
     )
 
 
+def test_dukascopy_request_key_clamps_end_to_last_complete_day():
+    """Ends beyond the last complete UTC day all clamp to the same fetch
+    bound in ``_dukascopy_download_command``, so they must share the
+    single-flight key instead of running duplicate pipeline updates
+    (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": last_complete.isoformat(),
+    }
+    base_key = viewer_app_module._download_request_key_for_source(identity)
+    for days_ahead in (1, 30):
+        end = (last_complete + timedelta(days=days_ahead)).isoformat()
+        assert viewer_app_module._download_request_key_for_source(
+            {**identity, "end": end}
+        ) == base_key
+
+
 def test_download_request_key_collapses_jforex_alias():
     """A "jforex" identity that bypasses _prepare_download_request must still
     share the dukascopy single-flight key (#488)."""

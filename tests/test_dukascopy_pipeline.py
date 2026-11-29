@@ -2026,13 +2026,14 @@ def test_update_dataset_rejects_start_after_last_complete_day(tmp_path):
     future_start = (
         datetime.now(UTC).date() + timedelta(days=10)
     ).isoformat()
+    fetcher = FakeFetcher({})
     with pytest.raises(ValueError, match="last complete UTC day"):
         pipeline.update_dataset(
             data,
             symbols=["EURUSD"],
             start=future_start,
             raw_dir=tmp_path / "raw",
-            fetcher=FakeFetcher({}),
+            fetcher=fetcher,
         )
 
 
