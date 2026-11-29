@@ -19,6 +19,10 @@ from shared.logging import get_logger, redact_value
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _INITIALIZED = False
+# Single service per process: a second ``initialize_sentry`` call for a
+# different service is a no-op, so errors would be attributed to the first
+# service. Every entry point runs in its own process today; an embedder that
+# needs two services must not share one.
 _INITIALIZED_SERVICE: str | None = None
 # Set once the env-derived config evaluated to disabled, so the per-order
 # ``initialize_runtime`` calls do not re-parse env forever. Only the env
