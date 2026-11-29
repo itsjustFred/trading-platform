@@ -279,6 +279,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         args = list(args)
         if len(args) >= 6:
             args[5] = True
+            kwargs.pop("delay", None)  # avoid a duplicate-value TypeError
         else:
             kwargs["delay"] = True
         super().__init__(*args, **kwargs)
