@@ -17,10 +17,20 @@ primitives in `runner/engines/contract.py`, conformance tests in
 engine in `tests/test_realistic_fills.py`.
 
 Every engine adapter — `NativeAdapter` (+ `TradeEngine`),
-`VectorbtAdapter`, `PyneCoreAdapter`, `SignalReplayAdapter`, `LeanAdapter` —
-must satisfy the facets below. The conformance suite pins them on a
-deterministic bundled fixture, so a divergence shows up as a failing test, not
-as a silent parity drift between engines.
+`PyneCoreAdapter`, `SignalReplayAdapter`, `LeanAdapter` — must satisfy the
+facets below. The conformance suite pins them on a deterministic bundled
+fixture, so a divergence shows up as a failing test, not as a silent parity
+drift between engines.
+
+### Removed engines
+
+`VectorbtAdapter` was removed in #484: `native` is now the only strategy
+backtest engine, so every backtest path produces native fills (including
+ask-side fills on two-sided data, #483). Mentions of "vectorbt" below are
+historical: they document semantics of stored `engine="vectorbt"` artifacts
+that remain readable, and divergences that explain why consumers must still
+accept the key spellings and curve shapes those artifacts carry. No code
+path can select or run the vectorbt engine anymore.
 
 Decision Records referenced below are from Cleanup 16-A (2026-08-31) and the
 parent Cleanup 16 record.

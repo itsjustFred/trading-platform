@@ -1516,3 +1516,42 @@ def test_risk_parity_oos_daily_observation_boundary(
     else:
         assert "sharpe_ratio" not in payload["test_stats"]
         assert payload["test_stats"]["total_pnl"] is not None
+
+
+def test_run_optimization_rejects_non_native_base_engine(
+    monkeypatch, tmp_path: Path
+):
+    """#484: optimization is native-only; a stored lean/pynecore base must
+    refuse before a study is created."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="pynecore-demo",
+            created_at="2024-01-01T00:00:00+00:00",
+            engine="pynecore",
+            strategies=["example_sma"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-10",
+            initial_capital=100_000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+    )
+    result.save(backtests_dir / "pynecore-demo.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(
+        optimizer_module.optuna,
+        "create_study",
+        _forbid_call("study must not be created for a non-native base"),
+    )
+
+    with pytest.raises(ValueError, match="native base backtests only"):
+        optimizer_module.run_optimization(
+            optimizer_module.OptimizationConfig(
+                base_backtest_id="pynecore-demo",
+                target_metric="sharpe",
+                n_trials=1,
+                parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+            )
+        )

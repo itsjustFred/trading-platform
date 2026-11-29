@@ -63,6 +63,7 @@ from shared.models import (
     TradeExit,
     normalize_direction_value,
 )
+from shared.strategy_registry import engine_dead_signal_keys
 
 logger = logging.getLogger(__name__)
 
@@ -261,10 +262,9 @@ class TradeEngine:
         # them ever sizes while a position is open — MT5 risks a fixed cash
         # amount and reads no account value at all (the repo's MT5 sizing
         # fallback starts at the capital and is credited only when a trade
-        # closes), and the frozen bar-loop engines hold one position at a time
-        # (``in_trade``) with no partial exit, so it credits ``equity`` with
-        # ``pnl - fees`` only at the close and never sizes against an open
-        # mark. Realized cash equals mark-to-market there.
+        # closes), and no frozen engine sizes against an open mark — they
+        # credit realized PnL only at the close. Realized cash equals
+        # mark-to-market there.
         self._sizing_equity = float(config.initial_capital)
         self._trade_counter = 0
         self._signals_frame: pd.DataFrame | None = None
@@ -2663,6 +2663,30 @@ class TradeEngine:
             for key, value in indicators.items():
                 if isinstance(value, pd.Series) and len(value) == len(index):
                     self._signals_frame[key] = value.values
+
+        published_keys = set(indicators) if isinstance(indicators, dict) else set()
+        published_keys.update(
+            column
+            for column in self._signals_frame.columns
+            if column not in ("entries", "exits")
+        )
+        dead_keys, atr_keys = engine_dead_signal_keys(published_keys)
+        if dead_keys or atr_keys:
+            problems = []
+            if dead_keys:
+                problems.append(
+                    "signal keys no engine executes: " + ", ".join(sorted(dead_keys))
+                )
+            if atr_keys:
+                problems.append(
+                    "atr sizing keys with no stop-level key: "
+                    + ", ".join(sorted(atr_keys))
+                )
+            raise ValueError(
+                f"Strategy {self.config.strategy_name} publishes "
+                + "; ".join(problems)
+                + " — only the removed vectorbt adapter honoured them (#484)"
+            )
 
         return (
             self._signals_frame["entries"],

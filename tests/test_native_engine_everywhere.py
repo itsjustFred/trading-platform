@@ -252,3 +252,36 @@ def test_native_run_refuses_atr_sizing_without_stop(tmp_path: Path):
 
     with pytest.raises(ValueError, match="atr_stop"):
         NativeAdapter().run(config, str(strategy))
+
+
+def test_native_run_refuses_dynamically_built_dead_signal_keys(tmp_path: Path):
+    """Runtime backstop: a computed ``entry_stop`` key bypasses the static
+    AST scan but is still refused when ``generate_signals`` returns it."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    strategy = tmp_path / "dynamic_entry_stop.py"
+    _write_strategy(
+        strategy,
+        "import pandas as pd\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    entries = pd.Series(False, index=df.index)\n"
+        "    exits = pd.Series(False, index=df.index)\n"
+        "    key = 'entry' + '_stop'\n"
+        "    indicators = {key: pd.Series(0.0, index=df.index)}\n"
+        "    return entries, exits, indicators, []\n",
+    )
+    data_dir = tmp_path / "data"
+    write_ohlcv(
+        data_dir, "EURUSD", _two_sided_frame(), timeframe="1h",
+        source="test_source", asset_class="forex",
+    )
+    config = make_backtest_config(
+        start_date="2024-01-02",
+        end_date="2024-01-05",
+        symbols=["EURUSD"],
+        timeframe="1h",
+        data_dir=str(data_dir),
+    )
+
+    with pytest.raises(ValueError, match="entry_stop"):
+        NativeAdapter().run(config, str(strategy))

@@ -46,7 +46,7 @@ def test_build_strategy_ir_extracts_markdown_sections_and_reaches_full_confidenc
 def test_build_strategy_ir_falls_back_to_source_indicator_tokens():
     strategy_ir = build_strategy_ir(
         strategy_slug="source_fallback_demo",
-        engine="vectorbt",
+        engine="native",
         source_code="trend = ta.ema(close, 20)\nosc = vbt.RSI.run(close, 14)",
         markdown_doc="# Source Fallback\n\n### Entry\n- Entry condition\n\n### Exit\n- Exit condition",
         strategy_meta={

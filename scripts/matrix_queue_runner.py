@@ -340,7 +340,20 @@ def run_strategy(slug: str) -> dict:
         }
 
 
+def _validate_engine() -> None:
+    """Fail fast on an unknown MATRIX_ENGINE instead of mid-queue (#484)."""
+    _ensure_repo_on_path()
+    from shared.constants import VALID_ENGINES
+
+    if ENGINE not in VALID_ENGINES:
+        raise SystemExit(
+            f"MATRIX_ENGINE={ENGINE!r} is not a valid engine "
+            f"(valid: {', '.join(VALID_ENGINES)})"
+        )
+
+
 def main() -> int:
+    _validate_engine()
     if not acquire_lock():
         print("Matrix queue: another session is already running; skipping this tick.")
         return 0

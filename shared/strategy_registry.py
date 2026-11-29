@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -129,6 +130,24 @@ def _published_signal_keys(path: Path) -> frozenset[str]:
             if isinstance(candidate, ast.Constant) and isinstance(candidate.value, str):
                 found.add(candidate.value.lower())
     return frozenset(found)
+
+
+def engine_dead_signal_keys(keys: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """Split an explicit set of published signal keys into dead-key groups.
+
+    Returns ``(vectorbt_only_keys, atr_keys_without_stop)`` for *runtime*
+    key sets — e.g. the indicator dict ``generate_signals`` actually
+    returned, which catches keys built dynamically that the static
+    :func:`_published_signal_keys` scan cannot see (#484).
+    """
+    published = frozenset(str(key).lower() for key in keys)
+    dead = published & VECTORBT_ONLY_SIGNAL_KEYS
+    atr = (
+        frozenset()
+        if published & _STOP_LEVEL_SIGNAL_KEYS
+        else frozenset(key for key in published if key.startswith("atr"))
+    )
+    return dead, atr
 
 
 def vectorbt_only_signal_keys(path: Path) -> frozenset[str]:
