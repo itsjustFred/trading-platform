@@ -976,6 +976,7 @@ def _download_request_from_recovery_spec(
         timeframe_list=timeframes,
     )
     _validate_download_limits(request)
+    _validate_download_genesis(request)
     return request
 
 
@@ -8281,21 +8282,23 @@ def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
         if not raw_symbol or not timeframe:
             continue
         # Legacy spellings in older catalog entries resolve to the canonical
-        # pipeline name so canonicalized requests still find them (#488). An
-        # entry stored under the canonical name always wins; between
-        # alias-derived entries the widest coverage wins so a short-range
-        # alias cannot hide a longer one.
+        # pipeline name so canonicalized requests still find them (#488). The
+        # widest coverage wins — a short-range alias must not hide a longer
+        # dataset — and an entry stored under the canonical spelling wins
+        # every span tie.
         symbol = canonical_symbol(raw_symbol) or raw_symbol
         key = (symbol, timeframe)
-        if symbol == raw_symbol:
+        is_canonical = symbol == raw_symbol
+        span = _availability_entry_span(entry)
+        existing = index.get(key)
+        if existing is None or span > _availability_entry_span(existing) or (
+            span == _availability_entry_span(existing)
+            and is_canonical
+            and key not in canonical_keys
+        ):
             index[key] = entry
-            canonical_keys.add(key)
-        elif key not in canonical_keys:
-            existing = index.get(key)
-            if existing is None or _availability_entry_span(entry) > _availability_entry_span(
-                existing
-            ):
-                index[key] = entry
+            if is_canonical:
+                canonical_keys.add(key)
     return index
 
 

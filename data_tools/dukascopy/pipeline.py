@@ -1092,7 +1092,14 @@ def _rebuild_manifest(
     """
     grouped: dict[str, list[tuple[str, Any]]] = {}
     for symbol, entry in manifest.items():
-        canonical = canonical_symbol(str(symbol)) or str(symbol)
+        resolved = canonical_symbol(str(symbol))
+        if resolved is None:
+            logger.warning(
+                "dukascopy manifest key %r is not a served symbol; "
+                "keeping it unchanged",
+                symbol,
+            )
+        canonical = resolved or str(symbol)
         grouped.setdefault(canonical, []).append((str(symbol), entry))
 
     new_manifest: dict[str, dict] = {}

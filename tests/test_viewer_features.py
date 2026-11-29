@@ -7547,7 +7547,7 @@ def test_verify_missing_download_coverage_uses_given_timeframe(monkeypatch):
 
 def test_availability_index_resolves_legacy_symbol_spellings(monkeypatch):
     """Catalog entries stored under legacy spellings still satisfy canonical
-    requests, and the canonical entry wins over the alias-derived one (#488)."""
+    requests, and the widest entry wins the canonical key (#488)."""
     import viewer.main as viewer_app_module
 
     monkeypatch.setattr(
@@ -7567,7 +7567,7 @@ def test_availability_index_resolves_legacy_symbol_spellings(monkeypatch):
                 "symbol": "NAS100",
                 "timeframe": "1h",
                 "start": "2021-01-01",
-                "end": "2021-12-31",
+                "end": "2024-12-31",
             },
         ],
     )
