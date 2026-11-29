@@ -15694,6 +15694,13 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
                 ) from exc
 
 
+def _iso_date_or_none(value: object) -> date | None:
+    try:
+        return datetime.fromisoformat(str(value or "").strip()).date()
+    except ValueError:
+        return None
+
+
 def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
     if request.source != "dukascopy" or not request.start:
         return
@@ -15701,6 +15708,10 @@ def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
     genesis_index = _load_dukascopy_genesis()
     from data_tools.dukascopy.convert import canonical_symbol
 
+    # Compare parsed dates, not strings: request.start may be an ISO datetime
+    # and genesis keys are zero-padded dates, so lexical order can disagree
+    # with chronological order (#488).
+    request_start = _iso_date_or_none(request.start)
     too_early: dict[str, str] = {}
     for symbol in request.symbol_list:
         # The genesis index is keyed by canonical names; legacy spellings
@@ -15712,7 +15723,15 @@ def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
         symbol_data = genesis_index.get(canonical, {})
         for timeframe in request.timeframe_list:
             genesis = symbol_data.get(timeframe)
-            if genesis and request.start < genesis:
+            if not genesis:
+                continue
+            genesis_day = _iso_date_or_none(genesis)
+            precedes = (
+                request_start < genesis_day
+                if request_start is not None and genesis_day is not None
+                else request.start < genesis
+            )
+            if precedes:
                 too_early[f"{symbol}/{timeframe}"] = genesis
     if not too_early:
         return

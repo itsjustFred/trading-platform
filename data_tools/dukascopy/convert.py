@@ -58,6 +58,10 @@ CANONICAL_ALIASES: dict[str, str] = {
 }
 
 _PUBLISHED_CANONICAL = {name for name, _factor in INSTRUMENTS.values()}
+assert len(_PUBLISHED_CANONICAL) == len(INSTRUMENTS), (
+    "INSTRUMENTS canonical names must be unique; _resolve_symbol returns "
+    "the first match's factor/code"
+)
 assert all(
     target in _PUBLISHED_CANONICAL for target in CANONICAL_ALIASES.values()
 ), "every CANONICAL_ALIASES target must be a published canonical symbol"

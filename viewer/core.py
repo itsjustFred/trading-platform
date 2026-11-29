@@ -1202,11 +1202,8 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
     from data_tools.dukascopy.convert import canonical_symbol
 
     normalized: dict[str, dict[str, str]] = {}
-    for raw_symbol, raw_value in data.items():
-        # Genesis files may still carry legacy spellings (US100); key the
-        # index by the canonical name the pipeline publishes so lookups by
-        # either spelling hit the same entry (#488).
-        symbol = canonical_symbol(str(raw_symbol)) or str(raw_symbol).upper()
+
+    def _merge(symbol: str, raw_value: Any) -> None:
         if isinstance(raw_value, dict):
             timeframe_map = {
                 _normalize_dukascopy_genesis_timeframe(str(timeframe)): str(genesis)
@@ -1214,19 +1211,26 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
                 if str(genesis).strip()
             }
             if timeframe_map:
-                target = normalized.setdefault(symbol, {})
-                # Entries keyed by the canonical spelling win over ones reached
-                # through a legacy alias, so a stale alias cannot overwrite
-                # canonical genesis dates (#488).
-                from_alias = symbol != str(raw_symbol).upper()
-                for timeframe_key, genesis in timeframe_map.items():
-                    if from_alias and timeframe_key in target:
-                        continue
-                    target[timeframe_key] = genesis
+                normalized.setdefault(symbol, {}).update(timeframe_map)
         elif str(raw_value).strip():
-            target = normalized.setdefault(symbol, {})
-            if "default" not in target or symbol == str(raw_symbol).upper():
-                target["default"] = str(raw_value)
+            normalized.setdefault(symbol, {})["default"] = str(raw_value)
+
+    # Genesis files may still carry legacy spellings (US100); key the index
+    # by the canonical name the pipeline publishes so lookups by either
+    # spelling hit the same entry (#488). Entries under the canonical
+    # spelling are authoritative: a legacy alias only contributes when no
+    # canonical entry exists for that symbol, so a stale alias cannot
+    # overwrite or extend canonical genesis coverage.
+    alias_entries: list[tuple[str, Any]] = []
+    for raw_symbol, raw_value in data.items():
+        symbol = canonical_symbol(str(raw_symbol)) or str(raw_symbol).upper()
+        if symbol != str(raw_symbol).upper():
+            alias_entries.append((symbol, raw_value))
+        else:
+            _merge(symbol, raw_value)
+    for symbol, raw_value in alias_entries:
+        if symbol not in normalized:
+            _merge(symbol, raw_value)
     return normalized
 
 
