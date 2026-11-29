@@ -30,7 +30,7 @@ from typing import Any
 
 from shared.constants import LOG_DIR
 
-_monotonic = time.monotonic  # module-level so tests can inject a fake clock
+_monotonic_clock = time.monotonic  # module-level so tests can inject a fake clock
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 LOG_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -310,7 +310,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # LOG_DIR pointing at a file or an unwritable path must not fail
             # silently at first emit.
             self._open_failed = True
-            self._open_failed_at = _monotonic()
+            self._open_failed_at = _monotonic_clock()
             self._had_open_failure = True
             dropped = self._dropped
             self._dropped = 0
@@ -339,7 +339,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # Clamp the window: a zero/negative cool-down would retry (and
             # re-warn) on every record.
             window = max(float(self._OPEN_RETRY_COOLDOWN_SECONDS), 1.0)
-            if _monotonic() - self._open_failed_at < window:
+            if _monotonic_clock() - self._open_failed_at < window:
                 self._dropped += 1
                 return
             self._open_failed = False

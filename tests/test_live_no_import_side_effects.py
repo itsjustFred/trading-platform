@@ -217,7 +217,7 @@ def test_lazy_handler_retries_the_open_after_the_cooldown(
     monkeypatch.setattr(shared_logging, "_loggers", {})
 
     now = [0.0]
-    monkeypatch.setattr(shared_logging, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(shared_logging, "_monotonic_clock", lambda: now[0])
 
     logger = shared_logging.get_logger("lazy-probe-retry")
 
@@ -307,7 +307,7 @@ def test_lazy_handler_reports_recovery_and_dropped_count(
     monkeypatch.setattr(shared_logging, "_loggers", {})
 
     now = [0.0]
-    monkeypatch.setattr(shared_logging, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(shared_logging, "_monotonic_clock", lambda: now[0])
 
     logger = shared_logging.get_logger("lazy-probe-recover")
     logger.info("first record")  # open fails: log_dir is a file

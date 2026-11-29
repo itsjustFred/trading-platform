@@ -158,7 +158,8 @@ def initialize_sentry(
                 get_logger("shared.sentry").warning(
                     "initialize_sentry called for service %r but Sentry was "
                     "already initialized for %r; the first service wins and "
-                    "this process supports one service only",
+                    "this process supports one service only (expected only "
+                    "in tests or multi-service embedders)",
                     service_name,
                     _INITIALIZED_SERVICE,
                 )
