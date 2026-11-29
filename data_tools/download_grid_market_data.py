@@ -193,13 +193,17 @@ def parquet_non_null_ohlcv(path: Path) -> int:
 
 
 def symbol_asset_class(canonical_symbol: str) -> str:
-    # Both this tool's canonical spellings and the Dukascopy pipeline's are
-    # accepted so a caller passing either universe classifies correctly.
-    if canonical_symbol in {"XAUUSD", "XAGUSD"}:
-        return "metals"
-    if canonical_symbol in {"US500", "USTEC", "SP500", "NAS100"}:
+    # Pipeline-canonical names resolve through the store's asset-class
+    # table so new instruments classify without edits here; this tool's own
+    # legacy spellings (US500/USTEC/USOIL/UKOIL) are the fallback (#488).
+    from shared import ohlcv_store
+
+    resolved = ohlcv_store.default_asset_class("dukascopy", canonical_symbol)
+    if resolved:
+        return resolved
+    if canonical_symbol in {"US500", "USTEC"}:
         return "indices"
-    if canonical_symbol in {"USOIL", "UKOIL", "CRUDE", "BRENT"}:
+    if canonical_symbol in {"USOIL", "UKOIL"}:
         return "energy"
     return "forex"
 

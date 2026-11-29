@@ -137,7 +137,11 @@ routes to the same pipeline command.
   `FTSE100`, `BRENT`/`CRUDE`) plus the legacy spellings in `CANONICAL_ALIASES`
   (`US100`, `USTEC`, `US500`, `USOIL`, `UKOIL`). Other symbols that look like
   forex pairs are not served and fall through to the generic vendors in
-  auto-download routing.
+  auto-download routing — this is intended: before #488 any six-letter pair
+  in the retired `SYMBOL_CONFIG` table routed to Dukascopy, but the pipeline
+  only publishes the 16 instruments above, so unserved pairs (e.g. `EURGBP`)
+  now resolve to yfinance/HuggingFace instead of failing inside the
+  downloader.
 - Timeframes `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w` (platform spellings;
   bi5 tokens M1–W1). Tick, 1-second, 30-minute and monthly data are no
   longer downloadable from this source.
