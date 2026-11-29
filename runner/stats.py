@@ -345,6 +345,9 @@ def compute_stats(
     # point can leak NaN through the manual fallbacks or a degenerate QS
     # result, and a published NaN either 500s the JSON response or reads as
     # a number. Name them so the nulling below publishes undefined, not NaN.
+    # This list is explicit on purpose: a NEW published metric must be added
+    # here (or routed through `_finite_or_undefined` like total_pnl/
+    # total_return above) or its NaN would ship as a number.
     for _metric_name, _metric_value in (
         ("sharpe_ratio", sharpe_ratio),
         ("sortino_ratio", sortino_ratio),
