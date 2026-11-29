@@ -424,12 +424,13 @@ def _is_violation(test: SkippedTest) -> bool:
         return False
     if is_allowed_skip(test.module, test.reason):
         return False
-    # An xfail on tests.fakes hides the adapter breakage the contract tests
-    # exist to catch — keep the fakes carve-out. An unclassifiable module
+    # An xfail on tests.fakes or the gate's own tests hides the breakage
+    # they exist to catch — keep both carve-outs. An unclassifiable module
     # gets no xfail exemption either: with no path to inspect, fail closed.
     return (
         not _is_xfail(test)
         or _is_fakes_module(test.module)
+        or _is_gate_module(test.module)
         or _is_unclassifiable(test.module)
     )
 

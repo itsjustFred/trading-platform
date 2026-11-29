@@ -187,6 +187,20 @@ def test_the_skip_gate_itself_is_money_path(
     assert skip_report.is_money_path("tests.test_ci_skip_report")
 
 
+def test_an_xfail_on_the_gate_itself_is_a_violation(tmp_path: Path) -> None:
+    # An expected failure on the gate's own tests would hide the scan
+    # stopping — the carve-out covers the gate module like the fakes.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests.test_ci_skip_report" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
 def test_parse_junit_xfail_is_not_a_violation(tmp_path: Path) -> None:
     path = tmp_path / "junit.xml"
     path.write_text(
