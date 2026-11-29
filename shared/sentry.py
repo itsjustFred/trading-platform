@@ -121,6 +121,10 @@ def initialize_sentry(
 ) -> bool:
     """Initialize Sentry once for the current process.
 
+    Single service per process: the first ``service_name`` wins and a later
+    call for a different service logs a warning and returns True without
+    re-tagging (see ``_INITIALIZED_SERVICE``).
+
     Returns True when the SDK is active. A missing DSN disables Sentry unless
     SENTRY_ENABLED=true was explicitly configured.
 

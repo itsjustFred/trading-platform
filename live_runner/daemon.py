@@ -275,6 +275,10 @@ def initialize_runtime() -> None:
     The order-path entry points (``prepare_order_with_risk``,
     ``submit_order_with_risk``, ``_prepare_claim_and_submit_signal``) also
     call this so embedders that skip ``main``/``run_daemon`` still get Sentry.
+    Any NEW order or runtime entry point added to this module MUST call
+    ``initialize_runtime()`` first - the AST pin in
+    ``tests/test_live_no_import_side_effects.py`` only covers the names listed
+    above, so the obligation lives here until the guard learns to enumerate.
     It is therefore reachable from daemon entry points AND per-order paths:
     keep it cheap and idempotent - do
     NOT add non-idempotent startup work (alert sink installs, DB connects,
