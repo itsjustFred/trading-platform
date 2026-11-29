@@ -253,6 +253,21 @@ def test_secret_scan_covers_only_the_change_range() -> None:
     on = _on_block(workflow)
     assert "pull_request" in on, "the scan must gate every PR"
     assert on["push"]["branches"] == ["main"], "pushes are gated on main only"
+    # This job is meant to be a required check: a paths filter on either
+    # trigger would leave it pending on docs-only changes.
+    for trigger in (on.get("pull_request") or {}, on.get("push") or {}):
+        assert "paths" not in trigger
+        assert "paths-ignore" not in trigger
+
+    # Like ci.yml, non-PR runs must group on the run id: keying them on the
+    # ref would let one queued main push silently drop another's pending
+    # scan, leaving a merged commit with no verdict.
+    concurrency = workflow.get("concurrency") or {}
+    group = str(concurrency.get("group", ""))
+    assert "pull_request.number" in group
+    assert "github.run_id" in group
+    assert "github.ref" not in group
+    assert "pull_request" in str(concurrency.get("cancel-in-progress"))
 
     commands = _run_commands(workflow)
     # "gitleaks git --config" and not "gitleaks git": the verify step's
@@ -304,6 +319,9 @@ def test_secret_scan_covers_only_the_change_range() -> None:
     install = " ".join(install_step["run"].split())
     assert "curl" in install
     assert "gitleaks" in install
+    # The download retries a transient release-CDN failure instead of failing
+    # the required check on the first error.
+    assert "for attempt in 1 2 3" in install
     version = re.search(r"/v([0-9][0-9.]*)/gitleaks_", install)
     assert version, install
 
