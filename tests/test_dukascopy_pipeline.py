@@ -787,6 +787,13 @@ def test_every_canonical_symbol_has_a_store_asset_class():
         assert pipeline.asset_class_for(symbol), symbol
 
 
+def test_every_canonical_symbol_resolves_through_canonical_symbol():
+    """Each published canonical name must round-trip through the request-side
+    resolver, so the API never 400s a symbol the pipeline serves (#488)."""
+    for symbol in convert.CANONICAL_SYMBOLS:
+        assert convert.canonical_symbol(symbol) == symbol
+
+
 def test_canonical_names_map_to_unique_instrument_codes():
     """``_resolve_symbol`` picks the first code for a canonical name, so each
     canonical name must be served by exactly one Dukascopy instrument code —
