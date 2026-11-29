@@ -74,12 +74,15 @@ TRADE_ENGINE_MAX_POSITIONS = 5
 #: The native backtest engine's ``RiskConfig`` notional fallback, as a
 #: fraction of balance — shared with the live default via
 #: ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` so the two cannot drift again
-#: (improvement-run G03 / #431 / #318 resolved by N01). It is a dormant
-#: fallback: sizing always passes an explicit caller ceiling — the
-#: ``max_position_exposure_pct`` value, or ``math.inf`` when unset, because
-#: an unset cap means "bounded by ``max_leverage``" on this engine
-#: (maintainer decision 2026-11-29, N01 follow-up), with the leverage /
-#: margin policy applied afterwards on free margin (#347).
+#: (improvement-run G03 / #431 / #318 resolved by N01). It is dormant for
+#: the engine's own sizing calls — they always pass an explicit caller
+#: ceiling, the ``max_position_exposure_pct`` value or ``math.inf`` when
+#: unset, because an unset cap means "bounded by ``max_leverage``" on this
+#: engine (maintainer decision 2026-11-29, N01 follow-up), with the leverage
+#: / margin policy applied afterwards on free margin (#347). It stays live
+#: as the engine ``RiskConfig``'s default so the constant remains shared —
+#: only a direct ``RiskEngine`` caller omitting the caller ceiling would
+#: see it bind.
 BACKTEST_MAX_NOTIONAL_PER_TRADE = DEFAULT_MAX_NOTIONAL_PER_TRADE
 
 

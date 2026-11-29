@@ -131,6 +131,11 @@ documented here.
   `effective_max_notional_per_trade`; signal replay takes the declared
   `max_leverage` bound (`effective_max_leverage`, fail-closed 1x) — the
   same "bounded by leverage" rule the native engine applies.
+  **Direct `RiskEngine` callers** (signal bots, external integrations) that
+  pass no `max_notional_per_trade` caller ceiling and leave the config unset
+  resolve to `DEFAULT_MAX_NOTIONAL_PER_TRADE` (1.0) — the fail-closed
+  fallback inside `calculate_position_size`; callers wanting the leverage
+  bound must pass `math.inf` or the resolved leverage explicitly.
   Signal replay additionally applies the same aggregate free-margin rule
   as the native engine (#240/#347): total open notional — each position
   marked at its symbol's latest close — may not exceed

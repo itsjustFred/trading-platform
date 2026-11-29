@@ -25,6 +25,8 @@ operator cap and is deliberately untouched.
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 import live_runner.daemon as daemon
@@ -195,6 +197,46 @@ def test_live_sizing_explicit_cap_above_one_bounded_by_broker_max() -> None:
         tight, deployment, account_balance=10_000.0
     )
     assert sized.metadata["qty"] == pytest.approx(100.0)
+
+
+def test_direct_risk_engine_unset_cap_resolves_to_1x() -> None:
+    """A direct ``RiskEngine`` caller passing no caller ceiling and leaving
+    the config unset gets the fail-closed 1.0 fallback — NOT the leverage
+    bound. Callers wanting leverage must pass ``math.inf`` or the resolved
+    leverage explicitly (the engines do)."""
+    from risk.engine import RiskEngine
+    from risk.models import TradeSignal
+
+    engine = RiskEngine(RiskConfig())
+    signal = TradeSignal(
+        action="buy",
+        symbol="X",
+        entry_price=100.0,
+        stop_loss=99.95,
+        take_profit=None,
+        timeframe="1d",
+        metadata={},
+    )
+    # 0.05 stop: risk sizing wants 2,000 shares (200k notional on 10k) —
+    # the 1.0 fallback caps at 100 shares (10k notional).
+    sized = engine.calculate_position_size(
+        signal=signal,
+        account_balance=10_000.0,
+        pip_value=1.0,
+        current_exposure=0.0,
+    )
+    assert sized.position_size == pytest.approx(100.0)
+    assert sized.decision.metadata["max_notional_per_trade"] == 1.0
+
+    # Passing the leverage bound explicitly uncaps it (the engine contract).
+    uncapped = engine.calculate_position_size(
+        signal=signal,
+        account_balance=10_000.0,
+        pip_value=1.0,
+        current_exposure=0.0,
+        max_notional_per_trade=math.inf,
+    )
+    assert uncapped.position_size == pytest.approx(2_000.0)
 
 
 # ─── Single backtests (native engine) ────────────────────────────────────────
