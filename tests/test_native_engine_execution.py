@@ -132,6 +132,32 @@ def test_native_engine_boolean_stop_distance_reads_as_absent():
     assert seen[0]["stop_distance"] is None
 
 
+@pytest.mark.parametrize("bad_fraction", [True, np.bool_(True)])
+def test_native_engine_boolean_take_profit_fraction_reads_as_absent(bad_fraction):
+    """``tp_pct=True`` must not size that leg to the whole position (N03).
+
+    ``float(True)`` is ``1.0``: two take-profit legs default to a 0.5 share
+    each, and a boolean ``tp_pct`` used to override that with 1.0. It now
+    reads as absent, like the sizing hints above.
+    """
+    engine = _engine()
+    row = pd.Series(
+        {
+            "stop_loss": 1.0950,
+            "take_profit": 1.1100,
+            "tp1": 1.1200,
+            "tp_pct": bad_fraction,
+            "tp1_pct": 0.25,
+        }
+    )
+
+    _, take_profit_levels = engine._extract_levels(row)
+
+    fractions = {level["name"]: level["fraction"] for level in take_profit_levels}
+    assert fractions["tp"] == pytest.approx(0.5)
+    assert fractions["tp1"] == pytest.approx(0.25)
+
+
 def test_native_engine_still_reads_numeric_string_levels():
     """Characterization: the strict parse keeps every input ``float()`` took."""
     engine = _engine()

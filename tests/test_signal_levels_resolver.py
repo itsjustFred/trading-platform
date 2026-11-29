@@ -631,6 +631,34 @@ def test_alpaca_bracket_rounding_refuses_a_boolean_level(alias, other_level) -> 
         )
 
 
+def test_alpaca_bracket_rounding_leaves_metadata_untouched_on_refusal() -> None:
+    """A refused second level must not leave the first already rounded.
+
+    ``_round_bracket_levels_in_place`` rewrites the dict the signal row is
+    persisted from: resolving and rounding used to happen per level inside
+    one loop, so a boolean take profit left the (valid) stop already
+    rewritten to its tick-rounded value even though the order was refused.
+    """
+    from live_runner import alpaca_adapter as module
+
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=354.85,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"stop_loss": 354.123456, "take_profit": True},
+    )
+    metadata = dict(signal.metadata or {})
+
+    with pytest.raises(ValueError, match="take_profit: unreadable money value"):
+        module._round_bracket_levels_in_place(  # noqa: SLF001 - the caller under test
+            metadata, entry_price=354.85, signal=signal
+        )
+
+    assert metadata["stop_loss"] == 354.123456
+
+
 # ── zero-distance and empty-payload edges the mutation bot flagged ────────────
 
 

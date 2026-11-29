@@ -262,6 +262,10 @@ def _round_bracket_levels_in_place(
             f"(signal_id={signal.id})."
         )
     buy = signal.action == "buy"
+    # Resolve, validate and round BOTH levels before touching metadata: this
+    # function rewrites the dict the signal row is persisted from, so a
+    # refusal on the second level must not leave the first already rounded.
+    rounded_levels: list[tuple[str, tuple[str, ...], float]] = []
     for canonical_key, keys in (
         ("stop_loss", SL_METADATA_KEYS),
         ("take_profit", TP_METADATA_KEYS),
@@ -287,6 +291,8 @@ def _round_bracket_levels_in_place(
                 f"of the entry {entry_price!r}; refusing to submit "
                 f"(signal_id={signal.id})."
             )
+        rounded_levels.append((canonical_key, keys, rounded))
+    for canonical_key, keys, rounded in rounded_levels:
         for key in keys:
             if key in metadata:
                 metadata[key] = rounded

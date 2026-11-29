@@ -484,7 +484,14 @@ class TradeEngine:
             for name, price in tp_candidates:
                 fraction_key = f"{name}_pct"
                 fraction = row.get(fraction_key)
-                fraction_val = float(fraction) if pd.notna(fraction) else default_fraction
+                # A boolean is never a share (N03): ``float(True)`` is ``1.0``,
+                # which would size that leg to the whole position. It reads as
+                # absent, like the sizing hints above.
+                fraction_val = (
+                    float(fraction)
+                    if pd.notna(fraction) and not is_bool_value(fraction)
+                    else default_fraction
+                )
                 tp_levels.append(
                     {
                         "name": name,
