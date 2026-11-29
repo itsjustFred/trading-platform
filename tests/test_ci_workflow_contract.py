@@ -302,7 +302,8 @@ def test_secret_scan_covers_only_the_change_range() -> None:
         "the download must be skipped on a cache hit"
     )
     install = " ".join(install_step["run"].split())
-    assert "curl" in install and "gitleaks" in install
+    assert "curl" in install
+    assert "gitleaks" in install
     version = re.search(r"/v([0-9][0-9.]*)/gitleaks_", install)
     assert version, install
 
@@ -312,7 +313,8 @@ def test_secret_scan_covers_only_the_change_range() -> None:
         "would let an unverified cached binary be the scan gate"
     )
     verify = " ".join(verify_step["run"].split())
-    assert "sha256sum -c" in verify and "tar -xzf" in verify
+    assert "sha256sum -c" in verify
+    assert "tar -xzf" in verify
     sha = re.search(r"[0-9a-f]{64}", verify)
     assert sha, verify
 
@@ -325,7 +327,8 @@ def test_secret_scan_covers_only_the_change_range() -> None:
     restore, save = steps["Restore gitleaks"], steps["Save gitleaks cache"]
     key = restore["with"]["key"]
     assert save["with"]["key"] == key
-    assert version.group(1) in key and sha.group(0) in key
+    assert version.group(1) in key
+    assert sha.group(0) in key
     assert "cache-hit" in str(save.get("if"))
 
 
