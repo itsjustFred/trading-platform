@@ -378,7 +378,16 @@ def _deal_rows(trades_table: list[list[str]]) -> list[dict]:
     body = []
     for row in trades_table[1:]:
         if len(row) <= width:
-            continue
+            # MT5 omits trailing empty cells; a date-leading row narrower
+            # than the header is a deal row missing only trailing blanks,
+            # so pad it back rather than dropping the trade. Anything else
+            # short is section furniture and stays skipped.
+            if not (
+                row
+                and re.match(r"\d{4}[.\-]\d{2}[.\-]\d{2}", row[0].strip())
+            ):
+                continue
+            row = row + [""] * (width + 1 - len(row))
         record = {name: row[i].strip() for name, i in idx.items() if i < len(row)}
         if record.get("Zeit") and record.get(deal_col):
             body.append(record)
