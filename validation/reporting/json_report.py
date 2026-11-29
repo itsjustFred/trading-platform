@@ -68,7 +68,10 @@ def _stats_from_values(
     """Build canonical TradeStatistics from a raw stats mapping."""
     allowed_fields = set(TradeStatistics.model_fields.keys())
     filtered = {k: v for k, v in values.items() if k in allowed_fields}
-    if source_framework == "mt5_html":
+    # MT5 reports print win_rate/max_drawdown_pct as percentages (0-100)
+    # while canonical stats use fractions; match the whole mt5_* family so a
+    # renamed or added MT5 importer cannot silently skip the conversion.
+    if source_framework is not None and source_framework.startswith("mt5"):
         for field in ("win_rate", "max_drawdown_pct"):
             value = filtered.get(field)
             if isinstance(value, (int, float)) and not isinstance(value, bool):

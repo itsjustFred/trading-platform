@@ -870,8 +870,10 @@ class MT5HTMLImporter(BaseImporter):
             else:
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.isoformat().replace("+00:00", "Z")
-        # If parsing fails, return as-is (tests will catch obvious issues)
-        return text
+        raise ValueError(
+            f"Unrecognised MT5 report timestamp {raw!r}; expected "
+            "YYYY.MM.DD HH:MM:SS or YYYY-MM-DD HH:MM:SS."
+        )
 
     @staticmethod
     def _infer_exit_reason(comment: str) -> str | None:

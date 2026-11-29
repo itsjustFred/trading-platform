@@ -526,16 +526,18 @@ def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
         return None
 
     pattern = re.compile(r"\((\d{4}\.\d{2}\.\d{2})\s*-\s*(\d{4}\.\d{2}\.\d{2})\)")
-    for line in text.splitlines():
-        if "Periode:" not in line and "Period:" not in line:
-            continue
-        match = pattern.search(line)
-        if not match:
-            continue
-        start = datetime.strptime(match.group(1), "%Y.%m.%d").replace(tzinfo=timezone.utc)
-        end = datetime.strptime(match.group(2), "%Y.%m.%d").replace(tzinfo=timezone.utc)
-        return start, end
-    return None
+    # Anchor on the meta label, then search the surrounding markup: the label
+    # and its value may be split across lines or tags in a real report.
+    label = re.search(r"Periode:|Period:", text)
+    if label is None:
+        return None
+    window = text[label.end() : label.end() + 2000]
+    match = pattern.search(window)
+    if not match:
+        return None
+    start = datetime.strptime(match.group(1), "%Y.%m.%d").replace(tzinfo=timezone.utc)
+    end = datetime.strptime(match.group(2), "%Y.%m.%d").replace(tzinfo=timezone.utc)
+    return start, end
 
 
 def _safe_float(value: Any) -> float | None:
