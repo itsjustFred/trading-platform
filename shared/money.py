@@ -32,14 +32,17 @@ class MoneyParseError(ValueError):
 
 
 def is_bool_value(value: Any) -> bool:
-    """``True`` for Python ``bool`` and ``numpy.bool_`` — never a price.
+    """``True`` for Python ``bool``, ``numpy.bool_`` and bool-dtype arrays.
 
-    The one boolean check for every money-path coercion: ``float(True)`` and
-    ``float(np.True_)`` are both ``1.0``, so a level, quantity or distance
-    that arrives as either must be refused, not parsed. ``np.bool_`` counts
-    because a value lifted out of a pandas cell arrives as one.
+    The one boolean check for every money-path coercion: ``float(True)``,
+    ``float(np.True_)`` and ``float(np.array(True))`` are all ``1.0``, so a
+    level, quantity or distance that arrives as any of them must be refused,
+    not parsed. ``np.bool_`` and the array forms count because a value lifted
+    out of a pandas cell or a ``to_numpy()`` result arrives as one.
     """
-    return isinstance(value, (bool, np.bool_))
+    return isinstance(value, (bool, np.bool_)) or (
+        isinstance(value, np.ndarray) and value.dtype == np.dtype(bool)
+    )
 
 
 def parse_money(value: Any) -> float:

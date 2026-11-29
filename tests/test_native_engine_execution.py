@@ -45,7 +45,7 @@ def test_native_engine_reads_native_stop_and_take_profit_aliases():
 
 
 @pytest.mark.parametrize("field", ["stop_loss", "sl_price"])
-@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False)])
+@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False), np.array(True)])
 def test_native_engine_refuses_a_boolean_stop_level(field, value):
     """A boolean is never a price (maintainer decision 2026-11-29, N03).
 
@@ -62,7 +62,7 @@ def test_native_engine_refuses_a_boolean_stop_level(field, value):
 
 
 @pytest.mark.parametrize("field", ["take_profit", "tp_price", "tp1"])
-@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False)])
+@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False), np.array(True)])
 def test_native_engine_refuses_a_boolean_take_profit_level(field, value):
     """Same refusal for every take-profit spelling, numbered levels included."""
     engine = _engine()
