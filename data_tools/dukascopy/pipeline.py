@@ -1361,7 +1361,19 @@ def update_dataset(
 
     if isinstance(symbols, str):
         symbols = [symbols]
-    wanted = list(symbols) if symbols is not None else list(CANONICAL_SYMBOLS)
+    raw_wanted = list(symbols) if symbols is not None else list(CANONICAL_SYMBOLS)
+    # Different spellings can name one dataset (``US100`` and ``NAS100``);
+    # fetch each resolved symbol once — a duplicate would download and
+    # publish the same history twice in one run (#488).
+    wanted: list[str] = []
+    seen_canonical: set[str] = set()
+    for item in raw_wanted:
+        resolved = _resolve_symbol(str(item))
+        dedup_key = resolved[0] if resolved is not None else str(item)
+        if dedup_key in seen_canonical:
+            continue
+        seen_canonical.add(dedup_key)
+        wanted.append(item)
 
     cleaned = _clean_stale_tmps(src_dir)
     if cleaned:

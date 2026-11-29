@@ -2054,3 +2054,23 @@ def test_update_dataset_clamps_end_of_today(tmp_path):
         fetcher=fetcher,
     )
     assert rep.ok
+
+
+def test_update_dataset_dedupes_alias_spellings_of_one_symbol(tmp_path):
+    """``US100`` and ``NAS100`` name the same dataset; a request listing both
+    must fetch it once, not twice (#488)."""
+    data = tmp_path / "data"
+    raw = tmp_path / "raw"
+    days = _fixture_days(date(2026, 11, 16), 3)
+    fetcher = FakeFetcher(days)
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["NAS100", "US100"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+    )
+    assert rep.ok
+    assert len(fetcher.calls) == 1
+    assert {entry.symbol for entry in rep.symbols} == {"NAS100"}
