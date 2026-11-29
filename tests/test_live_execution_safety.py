@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -4210,7 +4211,7 @@ def test_ctrader_rejects_malformed_stop_alias(alias: str) -> None:
     )
 
     volume = _submit_resolved_volume(adapter, signal)
-    with pytest.raises(ValueError, match=f"Invalid {alias}"):
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
         adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
 
 
@@ -4247,7 +4248,7 @@ def test_ctrader_relative_sl_tp_direction_and_rejections():
     with pytest.raises(ValueError, match="wrong side of the reference price"):
         wrong_side(wrong_side_signal, symbol_id=7, volume=1000)
     nan_signal = _signal("buy", float("nan"), 1.2)
-    with pytest.raises(ValueError, match="Invalid SL price"):
+    with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
         wrong_side(nan_signal, symbol_id=7, volume=1000)
     zero_distance_signal = _signal("buy", 1.1, 1.2)
     with pytest.raises(ValueError, match="wrong side of the reference price"):
@@ -4378,7 +4379,7 @@ def test_alpaca_rejects_non_finite_sl_tp_prices():
             timestamp=datetime.now(timezone.utc),
             metadata={"stop_loss": bad, "take_profit": 110.0},
         )
-        with pytest.raises(ValueError, match="Invalid stop_loss price"):
+        with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
             adapter._resolve_broker_sl_tp(signal)
 
 
@@ -4423,8 +4424,42 @@ def test_alpaca_rejects_malformed_stop_alias(alias: str) -> None:
         metadata={alias: "not-a-price", "take_profit": 110.0},
     )
 
-    with pytest.raises(ValueError, match=f"Invalid {alias}"):
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
         adapter._resolve_broker_sl_tp(signal)
+
+
+def test_alpaca_exit_only_order_skips_level_parsing() -> None:
+    """An exit-only close carries no bracket legs, so a stray level must not
+    refuse the exit (N03 follow-up, defense in depth).
+
+    ``_build_order_request`` submits exit-only orders as SIMPLE with
+    ``stop_loss=None``/``take_profit=None`` — the resolved prices are never
+    used. Today the daemon strips every SL/TP alias before an exit reaches
+    the adapter, but nothing at the adapter pins that: a boolean or
+    malformed level that survived into the payload would raise inside
+    ``resolve_signal_level`` and block the close. The resolver now returns
+    the no-level pair for exit-only orders before parsing anything.
+    """
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "risk_sizing_mode": "exit_only",
+            "stop_loss": True,
+            "take_profit": "not-a-price",
+        },
+    )
+
+    stop_loss, take_profit = adapter._resolve_broker_sl_tp(signal)
+
+    assert math.isnan(stop_loss)
+    assert math.isnan(take_profit)
 
 
 def test_alpaca_build_order_request_carries_bracket_legs():
@@ -4712,9 +4747,16 @@ def test_alpaca_unbounded_tp_rejects_invalid_stop() -> None:
 
     stop, _ = adapter._resolve_broker_sl_tp(_signal(95.0))
     assert stop == pytest.approx(95.0)
-    for bad in (float("nan"), float("inf"), -5.0, 0.0):
+    # Non-finite levels are refused by the money parser at resolve time; the
+    # finite-but-illegal ones still reach the adapter's own price guard.
+    for bad in (float("nan"), float("inf")):
+        signal = _signal(bad)
+        with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
+            adapter._resolve_broker_sl_tp(signal)
+    for bad in (-5.0, 0.0):
+        signal = _signal(bad)
         with pytest.raises(ValueError, match="Invalid stop_loss"):
-            adapter._resolve_broker_sl_tp(_signal(bad))
+            adapter._resolve_broker_sl_tp(signal)
 
 
 def test_ctrader_exit_only_uses_position_addressed_close():
@@ -5302,10 +5344,9 @@ def test_ctrader_relative_distances_floor_toward_entry(
 def test_ctrader_relative_distance_error_names_the_leg() -> None:
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
-    with pytest.raises(ValueError, match="TP price"):
-        adapter._build_new_order_request(
-            _ethusd_signal(1925.50 - 5.0, float("nan")), symbol_id=9, volume=1
-        )
+    signal = _ethusd_signal(1925.50 - 5.0, float("nan"))
+    with pytest.raises(ValueError, match="take_profit: non-finite money value"):
+        adapter._build_new_order_request(signal, symbol_id=9, volume=1)
 
 
 @pytest.mark.parametrize(("scale", "exp"), [(100_000, 5), (10, 1), (1, 0)])

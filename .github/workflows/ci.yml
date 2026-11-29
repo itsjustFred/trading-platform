@@ -50,6 +50,10 @@ jobs:
         run: uv sync --frozen --all-extras --no-install-project --no-build
       - name: Validate generated requirements
         run: uv run --no-sync --no-build python scripts/check_requirements_drift.py
+      - name: Doc code references
+        # Docs cite `path.py::symbol`, never `file.py:line` — the check fails
+        # on line-number citations and on symbol refs that no longer resolve.
+        run: uv run --no-sync --no-build python scripts/ci/check_doc_refs.py
       - name: Lint packaging and import seams
         # The seam list lives in ruff-seams.toml, which extends pyproject's
         # lint config so this blocking run cannot drift from the advisory
