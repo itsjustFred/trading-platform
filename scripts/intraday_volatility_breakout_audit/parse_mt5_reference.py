@@ -233,6 +233,23 @@ def _report_tables(report_path: pathlib.Path) -> list[list[list[str]]]:
     return tables
 
 
+def _value_after_label(row: list[str], label_index: int) -> str | None:
+    """First non-empty cell to the right of the label cell in ``row``."""
+    for cell in row[label_index + 1 :]:
+        if cell.strip():
+            return cell.strip()
+    return None
+
+
+def _find_summary_value(tables: list[list[list[str]]], label: str) -> str | None:
+    for table in tables:
+        for row in table:
+            for j, cell in enumerate(row):
+                if cell.strip().startswith(label):
+                    return _value_after_label(row, j)
+    return None
+
+
 def parse_report_summary(report_path: pathlib.Path) -> dict:
     """Extract the official MT5 report summary block (label -> raw value).
 
@@ -249,23 +266,10 @@ def parse_report_summary(report_path: pathlib.Path) -> dict:
         "trade_count": "Gesamtanzahl Trades:",
         "won": "Gewonnene Trades",
     }
+    tables = _report_tables(report_path)
     summary: dict = {}
     for key, label in labels.items():
-        found = None
-        for table in _report_tables(report_path):
-            for row in table:
-                for j, cell in enumerate(row):
-                    if cell.strip().startswith(label):
-                        for k in range(j + 1, len(row)):
-                            v = row[k].strip()
-                            if v:
-                                found = v
-                                break
-                        break
-                if found is not None:
-                    break
-            if found is not None:
-                break
+        found = _find_summary_value(tables, label)
         if found is None:
             raise ValueError(f"summary label not found: {label!r} in {report_path}")
         summary[key] = found
@@ -285,55 +289,64 @@ def _summary_won_fraction(raw) -> float:
     return float(match.group(1).replace(",", ".")) / 100.0
 
 
-def parse_report_trades(report_path: pathlib.Path) -> list[dict]:
-    tables = _report_tables(report_path)
-    trades_table = None
+def _find_trades_table(
+    tables: list[list[list[str]]], report_path: pathlib.Path
+) -> list[list[str]]:
     for table in tables:
         header = table[0] if table else []
         if "Zeit" in header and "Gewinn" in header and "Richtung" in header:
-            trades_table = table
-            break
-    if trades_table is None:
-        raise ValueError(f"{report_path}: trades block not found")
+            return table
+    raise ValueError(f"{report_path}: trades block not found")
+
+
+def _deal_id_column(idx: dict[str, int]) -> str:
+    return next(c for c in ("Trade", "Deal", "Auftrag") if c in idx)
+
+
+def _deal_rows(trades_table: list[list[str]]) -> list[dict]:
     header = trades_table[0]
     idx = {name: header.index(name) for name in header}
+    deal_col = _deal_id_column(idx)
+    width = max(idx.values())
     body = []
     for row in trades_table[1:]:
-        if len(row) <= max(idx.values()):
+        if len(row) <= width:
             continue
-        def cell(name: str, _row: list = row) -> str:  # noqa: B008 - binds loop row
-            return _row[idx[name]].strip()
-        deal_col = next(c for c in ("Trade", "Deal", "Auftrag") if c in idx)
-        if not cell("Zeit") or not cell(deal_col):
-            continue
-        body.append({name: row[idx[name]].strip() for name in header})
-    body = [r for r in body if r.get("Typ") != "balance"]
+        record = {name: row[i].strip() for name, i in idx.items() if i < len(row)}
+        if record.get("Zeit") and record.get(deal_col):
+            body.append(record)
+    return [r for r in body if r.get("Typ") != "balance"]
+
+
+def _paired_trade(a: dict, b: dict) -> dict:
+    net = float(b["Gewinn"]) + float(b["Kommission"]) + float(b["Swap"])
+    return {
+        "entry_time": a["Zeit"],
+        "exit_time": b["Zeit"],
+        "dir": "LONG" if a["Typ"] == "buy" else "SHORT",
+        "vol": float(a["Volumen"]),
+        "entry": float(a["Preis"]),
+        "exit": float(b["Preis"]),
+        "swap": float(b["Swap"]),
+        "profit": float(b["Gewinn"]),
+        "net": round(net, 2),
+    }
+
+
+def parse_report_trades(report_path: pathlib.Path) -> list[dict]:
+    body = _deal_rows(_find_trades_table(_report_tables(report_path), report_path))
     if not body:
         raise ValueError(f"{report_path}: no trades parsed")
-    if (body[0::2] and [r["Richtung"] for r in body[0::2]] != ["in"] * len(body[0::2])) or (
-        [r["Richtung"] for r in body[1::2]] != ["out"] * len(body[1::2])
-    ):
+    entries = [r["Richtung"] for r in body[0::2]]
+    exits = [r["Richtung"] for r in body[1::2]]
+    if entries != ["in"] * len(entries) or exits != ["out"] * len(exits):
         raise ValueError(f"{report_path}: in/out alternation broken")
     trades = []
     for i in range(0, len(body), 2):
         a, b = body[i], body[i + 1]
         if float(a["Volumen"]) != float(b["Volumen"]):
             raise ValueError(f"{report_path}: volume mismatch at row {i}")
-        direction = "LONG" if a["Typ"] == "buy" else "SHORT"
-        net = float(b["Gewinn"]) + float(b["Kommission"]) + float(b["Swap"])
-        trades.append(
-            {
-                "entry_time": a["Zeit"],
-                "exit_time": b["Zeit"],
-                "dir": direction,
-                "vol": float(a["Volumen"]),
-                "entry": float(a["Preis"]),
-                "exit": float(b["Preis"]),
-                "swap": float(b["Swap"]),
-                "profit": float(b["Gewinn"]),
-                "net": round(net, 2),
-            }
-        )
+        trades.append(_paired_trade(a, b))
     return trades
 
 
