@@ -930,11 +930,12 @@ _TMP_PID_RE = re.compile(
 
 # Import-time contract check: the pid regex must recognise the temp names
 # both this pipeline (``_tmp_sibling``) and ``ohlcv_store`` actually
-# produce, or orphan cleanup silently degrades (#488).
+# produce — the store names come from its real ``temp_sibling`` helper,
+# not hardcoded strings, so a rename on either side fails at import (#488).
 for _probe in (
+    ohlcv_store.temp_sibling(Path("EURUSD_M1.parquet")).name,
+    ohlcv_store.temp_sibling(Path(MANIFEST_NAME)).name,
     f"EURUSD_M1.parquet.{os.getpid()}.abc123.tmp",  # pipeline _tmp_sibling
-    f".EURUSD_M1.parquet.{os.getpid()}.tmp",  # ohlcv_store.write_frame
-    f".manifest.json.{os.getpid()}.tmp",  # ohlcv_store.write_manifest
 ):
     assert _TMP_PID_RE.search(_probe), f"temp naming contract broken: {_probe}"
 del _probe
@@ -981,7 +982,7 @@ def _clean_stale_tmps(src_dir: Path) -> int:
     SAFETY INVARIANT: any change to this cleanup must preserve the
     owner-pid liveness guard and the orphan-age threshold — deleting a
     concurrent run's in-flight publish temps corrupts its parquet write
-    (#488).
+    (#488). Temps whose owner pid cannot be parsed are kept, not deleted.
     """
     removed = 0
     candidates = list(src_dir.glob(f".{MANIFEST_NAME}.*.tmp"))
@@ -992,7 +993,13 @@ def _clean_stale_tmps(src_dir: Path) -> int:
         if not tmp.is_file():
             continue
         owner = _tmp_owner_pid(tmp)
-        if owner is not None and _pid_alive(owner):
+        if owner is None:
+            # A temp matching the glob but carrying no parseable pid is
+            # foreign to this pipeline/store — keep it rather than risk
+            # deleting another tool's in-flight file (#488).
+            logger.warning("keeping unrecognized publish temp %s", tmp)
+            continue
+        if _pid_alive(owner):
             try:
                 if time.time() - tmp.stat().st_mtime < _TMP_ORPHAN_MAX_AGE_SECONDS:
                     continue
@@ -1403,9 +1410,11 @@ def update_dataset(
     return report
 
 
-#: Scope fields the viewer's single-flight key honours when the pipeline
-#: supports scoped fetch.
-_SCOPED_FETCH_PARAMS = ("timeframes", "price_type", "merge_tick", "merge_s1")
+#: ``update_dataset`` kwargs that carry request scope. ``supports_scoped_fetch``
+#: derives capability from exactly this list, and the viewer's
+#: single-flight key honours exactly these fields — one definition shared
+#: by both sides so they cannot drift (#488).
+SCOPED_FETCH_PARAMS = ("timeframes", "price_type", "merge_tick", "merge_s1")
 
 
 def supports_scoped_fetch() -> bool:
@@ -1414,11 +1423,11 @@ def supports_scoped_fetch() -> bool:
     Derived from the signature — not a settable flag — so the capability
     and the viewer's key collapse cannot drift: adding the params flips
     this automatically, and ``viewer/main.py``'s
-    ``_download_request_key_for_source`` must populate them in the same
-    change (#488).
+    ``_download_request_key_for_source`` must honour
+    ``SCOPED_FETCH_PARAMS`` in the same change (#488).
     """
     params = inspect.signature(update_dataset).parameters
-    return all(field in params for field in _SCOPED_FETCH_PARAMS)
+    return all(field in params for field in SCOPED_FETCH_PARAMS)
 
 
 def verify_manifest(data_root: str | Path) -> list[str]:

@@ -4892,10 +4892,10 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         "timeframes": timeframes,
         "start": identity.get("start") or None,
         "end": identity.get("end") or None,
-        # Scoped fields participate in the key only when the pipeline
-        # honours them; every other request collapses them. Populating them
-        # unconditionally for the scoped case means the derived capability
-        # cannot leave a stale collapse branch behind (#488).
+        # Only the fields in ``dukascopy_pipeline.SCOPED_FETCH_PARAMS``
+        # participate when the pipeline honours them; pacing and
+        # validation-only options always collapse because
+        # ``update_dataset`` manages its own pacing (#488).
         "price_type": (
             str(identity.get("price_type") or identity.get("offer_side") or "")
             if dukascopy_scoped
@@ -4903,9 +4903,9 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         ),
         "merge_tick": bool(identity.get("merge_tick")) if dukascopy_scoped else False,
         "merge_s1": bool(identity.get("merge_s1")) if dukascopy_scoped else False,
-        "batch_size": int(identity.get("batch_size") or 0) if dukascopy_scoped else 0,
-        "pause_ms": int(identity.get("pause_ms") or 0) if dukascopy_scoped else 0,
-        "options": (identity.get("options") or {}) if dukascopy_scoped else {},
+        "batch_size": 0,
+        "pause_ms": 0,
+        "options": {},
     }
     if source == "dolthub":
         # Invariant (#157): a DoltHub download is always the full dataset -

@@ -1961,6 +1961,16 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
         {"offer_side": "ask"},
         {"merge_tick": True},
         {"merge_s1": True},
+    ):
+        assert (
+            viewer_app_module._download_request_key_for_source(
+                {**identity, **override}
+            )
+            != baseline
+        )
+    # Pacing and validation-only options are not fetch scope — they stay
+    # collapsed even when the pipeline honours SCOPED_FETCH_PARAMS (#488).
+    for override in (
         {"batch_size": 25},
         {"pause_ms": 5000},
         {"options": {"foo": "bar"}},
@@ -1969,7 +1979,7 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
             viewer_app_module._download_request_key_for_source(
                 {**identity, **override}
             )
-            != baseline
+            == baseline
         )
 
 

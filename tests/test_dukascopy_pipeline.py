@@ -1835,7 +1835,7 @@ def test_update_dataset_has_no_scoped_fetch_params():
     change, so the pair cannot drift silently (#488)."""
     assert pipeline.supports_scoped_fetch() is False
     params = inspect.signature(pipeline.update_dataset).parameters
-    for scoped in pipeline._SCOPED_FETCH_PARAMS:
+    for scoped in pipeline.SCOPED_FETCH_PARAMS:
         assert scoped not in params
 
 

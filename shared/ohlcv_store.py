@@ -181,6 +181,16 @@ def manifest_path(data_root: str | Path, source: str) -> Path:
     return source_dir(data_root, source) / "manifest.json"
 
 
+def temp_sibling(path: Path) -> Path:
+    """Publish-temp sibling of ``path``: ``.<name>.<pid>.tmp``.
+
+    The pid-in-name contract is shared with the Dukascopy pipeline's
+    orphan-temp cleanup (``data_tools/dukascopy/pipeline.py``
+    ``_TMP_PID_RE``); both sides pin it at import time (#488).
+    """
+    return path.with_name(f".{path.name}.{os.getpid()}.tmp")
+
+
 def tf_token(timeframe: str) -> str:
     """Platform timeframe string → file token (``1h`` → ``H1``)."""
     normalized = _platform_timeframe(timeframe)
@@ -275,7 +285,7 @@ def write_manifest(
     """Atomically replace ``<source>/manifest.json`` (temp file + replace)."""
     path = manifest_path(data_root, source)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = temp_sibling(path)
     tmp.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -1080,7 +1090,7 @@ def write_frame(
     checked, timestamps = _validate_write_frame(frame)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = temp_sibling(path)
     try:
         checked.to_parquet(tmp, index=False)
         os.replace(tmp, path)
