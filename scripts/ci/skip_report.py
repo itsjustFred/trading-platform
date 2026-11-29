@@ -108,6 +108,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # Live signal-level resolution shared by the broker adapters
         # (risk.signal_levels / risk.live).
         r"^tests\.test_signal_levels",
+        # The gate's own tests: a skip here would disable the deselection
+        # scan and every other check this script performs, silently.
+        r"^tests\.test_ci_skip_report",
         # tests/fakes/** — shared broker fakes with contract tests that drive
         # the real live adapters; a silent skip would hide adapter breakage.
         # ``fakes`` is matched as a dotted segment so a different
@@ -322,13 +325,24 @@ def _module_from_case(classname: str, name: str) -> str:
     return module
 
 
+def _local_name(tag: str) -> str:
+    """An element's local name, ignoring any ``{ns}`` prefix.
+
+    A pytest version emitting namespaced JUnit XML would otherwise make
+    every ``iter("testcase")`` match nothing and pass the gate vacuously.
+    """
+    return tag.rsplit("}", 1)[-1]
+
+
 def parse_junit(path: Path) -> list[SkippedTest]:
     """Every skipped testcase in one pytest JUnit XML file."""
     root = ET.parse(path).getroot()
     skipped: list[SkippedTest] = []
-    for case in root.iter("testcase"):
+    for case in root.iter():
+        if _local_name(case.tag) != "testcase":
+            continue
         for child in case:
-            if child.tag != "skipped":
+            if _local_name(child.tag) != "skipped":
                 continue
             classname = (case.get("classname") or "").strip()
             name = (case.get("name") or "").strip()

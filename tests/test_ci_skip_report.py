@@ -159,6 +159,26 @@ def test_parse_junit_collection_skip_with_path_shaped_name(tmp_path: Path) -> No
     assert violations([test]) == [test]
 
 
+def test_parse_junit_reads_namespaced_xml(tmp_path: Path) -> None:
+    """A ``{ns}`` prefix on the tags must not make the parse vacuous."""
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite xmlns="http://example.com/junit">'
+        '<testcase classname="tests.fakes.test_alpaca" name="t">'
+        '<skipped type="pytest.skip" message="needs broker"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
+def test_the_skip_gate_itself_is_money_path() -> None:
+    # A skip on this module would disable the deselection scan and every
+    # other check the script performs — it must fail the gate loudly.
+    assert is_money_path("tests.test_ci_skip_report")
+
+
 def test_parse_junit_xfail_is_not_a_violation(tmp_path: Path) -> None:
     path = tmp_path / "junit.xml"
     path.write_text(
