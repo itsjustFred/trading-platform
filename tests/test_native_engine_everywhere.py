@@ -352,8 +352,10 @@ def test_valid_engines_excludes_vectorbt_and_registry_refuses_it():
 
     from runner.engines.registry import get_engine
 
-    with pytest.raises(ValueError, match="vectorbt"):
+    with pytest.raises(ValueError, match="vectorbt") as exc_info:
         get_engine("vectorbt")
+    # The error must name the valid engines, not claim vectorbt is available.
+    assert str(exc_info.value).count("vectorbt") == 1
 
 
 def test_grid_record_defaults_to_native_engine():
@@ -386,3 +388,27 @@ def test_stored_vectorbt_artifact_still_deserializes(tmp_path: Path):
     loaded = BacktestResult.load(path)
     assert loaded.meta.engine == "vectorbt"
     assert loaded.meta.id == "legacy-vectorbt"
+
+
+def test_removed_engine_is_not_frozen_or_signal_exit_special():
+    """'vectorbt' is gone, not frozen: no deprecation warning, and the
+    signal-exit fill default treats it like any unknown engine."""
+    import warnings
+
+    from runner.engines.base import warn_if_engine_frozen
+    from runner.engines.contract import default_signal_exit_fill_for_engine
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        warn_if_engine_frozen("vectorbt")
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+    assert default_signal_exit_fill_for_engine("vectorbt") == "next_open"
+
+
+def test_agent_step_one_prompt_recommends_native_first():
+    """#484: the auto-agent's framework menu leads with native."""
+    from runner.agent_prompts import step_one_developer_prompt
+
+    prompt = step_one_developer_prompt(requested_engine=None)
+    assert "native" in prompt

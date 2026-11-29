@@ -525,6 +525,7 @@ def test_run_optimization_saves_best_params_and_oos_stats(monkeypatch, tmp_path:
         progress_callback=lambda percent, message: progress_updates.append((percent, message)),
     )
 
+    assert payload["engine"] == "native"
     assert payload["best_params"] == {"window": 3}
     assert payload["effective_best_parameters"] == {"fixed": 3, "window": 3}
     assert payload["train_stats"]["sharpe_ratio"] == 2.5
@@ -760,6 +761,7 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
         )
     )
 
+    assert payload["engine"] == "native"
     assert payload["optimization_mode"] == "risk_parity_covariance"
     assert payload["target_metric"] == "risk_parity_score"
     assert payload["oos_status"] == "available"
