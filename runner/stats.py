@@ -250,21 +250,22 @@ def compute_stats(
                 sharpe_ratio = _safe_qs(
                     qs.stats.sharpe,
                     returns_series,
+                    undefined_metrics=undefined_metrics,
+                    metric_name="sharpe_ratio",
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
                 sortino_ratio = _safe_qs(
                     qs.stats.sortino,
                     returns_series,
+                    undefined_metrics=undefined_metrics,
+                    metric_name="sortino_ratio",
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
-                # A failed QS call is unknown, not a measured 0: name it so
-                # consumers render n/a and rankers treat it as unrankable.
-                if sharpe_ratio is None:
-                    undefined_metrics.add("sharpe_ratio")
-                if sortino_ratio is None:
-                    undefined_metrics.add("sortino_ratio")
+                # A failed QS call is unknown, not a measured 0: _safe_qs
+                # names the metric in undefined_metrics so consumers render
+                # n/a and rankers treat it as unrankable.
                 psr = _probabilistic_sharpe(returns_series)
         else:
             if return_frequency == "daily" and len(daily_returns) > 1:
@@ -1037,16 +1038,32 @@ def _safe_calmar_ratio(annualized_return: float, max_drawdown_pct: float) -> flo
     return float(annualized_return) / drawdown
 
 
-def _safe_qs(func, returns: pd.Series, **kwargs) -> float | None:
-    """Safely call a quantstats function; ``None`` means "unknown", not 0."""
+def _safe_qs(
+    func,
+    returns: pd.Series,
+    *,
+    undefined_metrics: set[str],
+    metric_name: str,
+    **kwargs,
+) -> float | None:
+    """Safely call a quantstats function; ``None`` means "unknown", not 0.
+
+    Every ``None`` result — exception, null return, or non-finite number —
+    names ``metric_name`` in ``undefined_metrics`` so a consumer can never
+    read the missing value as a measured 0.
+    """
     try:
         # Coerce before the finiteness check: quantstats returns numpy
         # scalars, and isinstance(result, float) misses np.float32 and kin.
         value = float(func(returns, **kwargs))
     except Exception as e:  # except-kind: best-effort - QuantStats failure is unknown, not 0.0
         logger.debug("QuantStats %s failed: %s", func.__name__, e, exc_info=True)
+        undefined_metrics.add(metric_name)
         return None
-    return value if math.isfinite(value) else None
+    if not math.isfinite(value):
+        undefined_metrics.add(metric_name)
+        return None
+    return value
 
 
 # ─── Manual fallback helpers ─────────────────────────────────────────────────

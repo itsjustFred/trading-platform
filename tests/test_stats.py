@@ -1303,8 +1303,18 @@ def test_safe_qs_failure_is_logged_with_traceback(caplog):
     def boom(returns, **kwargs):
         raise RuntimeError("qs exploded")
 
+    undefined: set[str] = set()
     with caplog.at_level(logging.DEBUG, logger="runner.stats"):
-        assert stats_module._safe_qs(boom, pd.Series([0.01, -0.02])) is None
+        assert (
+            stats_module._safe_qs(
+                boom,
+                pd.Series([0.01, -0.02]),
+                undefined_metrics=undefined,
+                metric_name="sharpe_ratio",
+            )
+            is None
+        )
+    assert "sharpe_ratio" in undefined
     record = next(r for r in caplog.records if "QuantStats" in r.getMessage())
     assert record.exc_info is not None
 
