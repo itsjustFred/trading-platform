@@ -183,6 +183,12 @@ class MT5HTMLImporter(BaseImporter):
 
         resolved_timezone = _resolve_source_timezone(source_timezone)
         resolved_clock = _resolve_report_clock(broker_clock)
+        if resolved_timezone is None and resolved_clock is None:
+            logger.warning(
+                "No source_timezone or broker_clock given; MT5 report "
+                "timestamps are server wall time and will be read as UTC, "
+                "which is almost certainly wrong for a broker report."
+            )
         if resolved_timezone is not None and resolved_clock is not None:
             raise ValueError(
                 "source_timezone and broker_clock are mutually exclusive: a report's "
@@ -643,9 +649,17 @@ class MT5HTMLImporter(BaseImporter):
         # callers may omit it, in which case the orders table is scanned as
         # before (with the German "Auftrag" label as locale evidence).
         if decimal_comma is None:
-            decimal_comma = detect_decimal_comma(
-                [row[col] for row in data_rows for col in range(len(row))]
-            ) or "Auftrag" in header
+            try:
+                decimal_comma = detect_decimal_comma(
+                    [row[col] for row in data_rows for col in range(len(row))]
+                )
+            except ValueError:
+                logger.warning(
+                    "MT5 HTML orders table has conflicting number-locale "
+                    "evidence; falling back to UI-label detection"
+                )
+                decimal_comma = False
+            decimal_comma = decimal_comma or "Auftrag" in header
 
         for row in data_rows:
             if col_order_id >= len(row):
@@ -739,13 +753,13 @@ class MT5HTMLImporter(BaseImporter):
         # Trade per position with one TradeExit per out row. Only a real
         # deal/trade id may drive position reconstruction: "Auftrag"/"Order"
         # is the order ticket, which is per-fill and would misgroup partial
-        # fills. Reports without a deal-id column degrade to the
-        # quantity-matching pairing inside group_position_fills.
+        # fills, so a report without Trade/Deal is refused outright.
         col_position_id = MT5HTMLImporter._find_col_index(header, ["Trade", "Deal"])
         if col_position_id is None:
-            logger.warning(
-                "Trades table has no Trade/Deal id column; "
-                "falling back to quantity-based position pairing"
+            raise ValueError(
+                "Trades table is missing required column (Trade|Deal): "
+                "position reconstruction would collapse every trade into "
+                "one position."
             )
 
         # DV-B44/B43: deal cells must use the same report locale as the
@@ -753,9 +767,19 @@ class MT5HTMLImporter(BaseImporter):
         # direct callers may omit it, in which case the deals table is
         # scanned as before (German column labels are the fallback evidence).
         if decimal_comma is None:
-            decimal_comma = detect_decimal_comma(
-                [cell for row in data_rows for cell in row]
-            ) or ("Richtung" in header or "Gewinn" in header)
+            try:
+                decimal_comma = detect_decimal_comma(
+                    [cell for row in data_rows for cell in row]
+                )
+            except ValueError:
+                logger.warning(
+                    "MT5 HTML deals table has conflicting number-locale "
+                    "evidence; falling back to UI-label detection"
+                )
+                decimal_comma = False
+            decimal_comma = decimal_comma or (
+                "Richtung" in header or "Gewinn" in header
+            )
 
         def _num(row: list[str], col: int | None, default: float | None = None) -> float | None:
             return MT5HTMLImporter._to_float(row, col, default, decimal_comma=decimal_comma)
@@ -767,6 +791,21 @@ class MT5HTMLImporter(BaseImporter):
             if value is None:
                 raise ValueError(
                     f"MT5 report row is missing {label}: {row[0] if row else '?'}"
+                )
+            return value
+
+        def _fee_num(row: list[str], col: int | None, label: str) -> float:
+            """Fee cell: blank means no fee, but a non-empty unparseable cell
+            must not silently become 0.0."""
+            if col is None or col >= len(row):
+                return 0.0
+            raw = row[col].strip()
+            if not raw:
+                return 0.0
+            value = _num(row, col)
+            if value is None:
+                raise ValueError(
+                    f"Unparseable {label} cell {raw!r} in MT5 report row"
                 )
             return value
 
@@ -835,11 +874,11 @@ class MT5HTMLImporter(BaseImporter):
             # DV-B43: commission/swap accumulate over every fill of the
             # position (entry fills included), not just the last exit row.
             commission = sum(
-                (_num(r, col_commission, 0.0) or 0.0)
+                _fee_num(r, col_commission, "commission")
                 for r in fills.entries + exit_rows
             )
             swap = sum(
-                (_num(r, col_swap, 0.0) or 0.0)
+                _fee_num(r, col_swap, "swap")
                 for r in fills.entries + exit_rows
             )
             # MT5 reports commission and swap signed from the account's point

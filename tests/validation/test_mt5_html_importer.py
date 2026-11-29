@@ -518,3 +518,159 @@ class TestGermanReportStats:
         assert ref.stats["profit_factor"] == pytest.approx(2.15)
         assert ref.stats["avg_winner"] == pytest.approx(700.00)
         assert ref.stats["max_drawdown_pct"] == pytest.approx(5.52)
+
+
+_SP500_HTM = Path("strategies/intraday_volatility_breakout/reference/SP500_M1.htm")
+_EURUSD_HTM = Path("strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm")
+
+
+class TestSourceTimezone:
+    def test_to_iso_defaults_to_utc(self):
+        assert (
+            MT5HTMLImporter._to_iso("2024.01.01 10:00:00")
+            == "2024-01-01T10:00:00Z"
+        )
+
+    def test_to_iso_converts_source_timezone_to_utc(self):
+        from zoneinfo import ZoneInfo
+
+        # 10:00 in Europe/Athens (UTC+2 in January) -> 08:00 UTC.
+        assert (
+            MT5HTMLImporter._to_iso("2024.01.01 10:00:00", ZoneInfo("Europe/Athens"))
+            == "2024-01-01T08:00:00Z"
+        )
+
+    def test_resolve_source_timezone_rejects_unknown(self):
+        from validation.importers.mt5_html import _resolve_source_timezone
+
+        with pytest.raises(ValueError):
+            _resolve_source_timezone("Not/AZone")
+
+    def test_to_iso_rejects_unknown_source_timezone(self):
+        with pytest.raises(ValueError):
+            MT5HTMLImporter._to_iso("2024.01.01 10:00:00", "Not/AZone")
+
+
+@pytest.fixture(scope="module")
+def sp500_on_broker_clock() -> ValidationReference:
+    return MT5HTMLImporter().load(_SP500_HTM, broker_clock="dukascopy_mt5_index")
+
+
+@pytest.fixture(scope="module")
+def eurusd_on_broker_clock() -> ValidationReference:
+    return MT5HTMLImporter().load(_EURUSD_HTM, broker_clock="dukascopy_mt5_forex")
+
+
+class TestBrokerClock:
+    """A report prints server wall time; the broker clock says which UTC that is."""
+
+    def test_legacy_index_history_is_fixed_utc_plus_2(self, sp500_on_broker_clock):
+        sp500 = sp500_on_broker_clock
+        # Athens is on EEST (UTC+3) on 2018-03-29 and would read 14:15Z.
+        assert "2018-03-29T15:15:00Z" in {trade.entry_time for trade in sp500.trades}
+        # Athens is on EEST (UTC+3) on 2019-07-16 and would read 15:00Z.
+        assert "2019-07-16T16:00:00Z" in {trade.entry_time for trade in sp500.trades}
+
+    def test_transition_epoch_is_fixed_utc_plus_2_for_both_symbols(
+        self, sp500_on_broker_clock, eurusd_on_broker_clock
+    ):
+        # Athens is on EEST (UTC+3) on 2024-04-01 and would read 14:15Z / 14:45Z.
+        assert "2024-04-01T15:15:00Z" in {
+            trade.entry_time for trade in sp500_on_broker_clock.trades
+        }
+        assert "2024-04-01T15:45:00Z" in {
+            trade.entry_time for trade in eurusd_on_broker_clock.trades
+        }
+
+    def test_current_epoch_follows_the_us_switch_dates(
+        self, sp500_on_broker_clock, eurusd_on_broker_clock
+    ):
+        sp500 = {trade.entry_time for trade in sp500_on_broker_clock.trades}
+        # US-only DST weeks: the broker is already UTC+3, Athens still UTC+2.
+        assert "2025-03-12T14:45:00Z" in sp500
+        assert "2026-03-20T14:00:00Z" in sp500
+        assert "2025-03-13T14:15:00Z" in {
+            trade.entry_time for trade in eurusd_on_broker_clock.trades
+        }
+
+    def test_autumn_2024_late_switch_is_still_utc_plus_3(self, sp500_on_broker_clock):
+        # The US fell back on 2024-11-03; this broker followed a week later.
+        assert "2024-11-05T15:00:00Z" in {
+            trade.entry_time for trade in sp500_on_broker_clock.trades
+        }
+
+    @pytest.mark.parametrize("name", ["", "   "])
+    def test_an_empty_broker_clock_name_is_refused(self, name):
+        from validation.importers.mt5_html import _resolve_report_clock
+
+        with pytest.raises(ValueError, match="empty string"):
+            _resolve_report_clock(name)
+
+    def test_exits_use_the_same_clock(self, sp500_on_broker_clock):
+        # Athens (UTC+3 then) would put this stop at 18:55:40Z; the platform artifact stops
+        # the same trade at 19:55:00Z (MT5 tick fill vs. M1 bar open).
+        trade = next(
+            t for t in sp500_on_broker_clock.trades if t.entry_time == "2024-04-01T15:15:00Z"
+        )
+        assert trade.exits[0].time == "2024-04-01T19:55:40Z"
+
+    def test_raw_metadata_records_the_clock(self, sp500_on_broker_clock):
+        assert sp500_on_broker_clock.raw_metadata["broker_clock"] == "dukascopy_mt5_index"
+        assert sp500_on_broker_clock.raw_metadata["source_timezone"] is None
+
+    def test_source_timezone_and_broker_clock_are_mutually_exclusive(self, importer):
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            importer.load(
+                _SP500_HTM,
+                source_timezone="Europe/Athens",
+                broker_clock="dukascopy_mt5_index",
+            )
+
+    def test_unknown_broker_clock_is_rejected(self, importer):
+        with pytest.raises(ValueError, match="Unknown broker_clock"):
+            importer.load(_SP500_HTM, broker_clock="europe_athens")
+
+    def test_to_iso_refuses_a_server_time_the_clock_skipped(self):
+        # 2024-04-06 02:30 server time never happened on this broker. The clock
+        # refuses it; the loader must not fall back to returning the raw string
+        # as if it were an ISO UTC instant.
+        from shared.broker_clock import DUKASCOPY_MT5_INDEX
+
+        with pytest.raises(ValueError, match="never shows the server wall time"):
+            MT5HTMLImporter._to_iso("2024.04.06 02:30:00", None, DUKASCOPY_MT5_INDEX)
+
+
+class TestTotalReturnFraction:
+    """total_return is a fraction (parity with runner stats), not a percent."""
+
+    def test_total_return_is_fraction_not_percent(self, importer: MT5HTMLImporter):
+        ref = importer.load(_sample_path())
+        total_return = ref.stats["total_return"]
+        initial_capital = ref.raw_metadata["parsed_meta"]["initial_capital"]
+        assert total_return == pytest.approx(ref.stats["total_pnl"] / initial_capital)
+
+
+class TestTradeDealColumnRequired:
+    def test_missing_trade_deal_column_raises(self):
+        table = BeautifulSoup(
+            """
+            <table><thead><tr>
+              <th>Zeit</th><th>Symbol</th><th>Typ</th><th>Richtung</th>
+              <th>Volumen</th><th>Preis</th><th>Auftrag</th><th>Kommission</th>
+              <th>Swap</th><th>Gewinn</th><th>Kommentar</th>
+            </tr></thead><tbody>
+              <tr>
+                <td>2024.01.02 08:00:00</td><td>EURUSD</td><td>buy</td><td>in</td>
+                <td>0.10</td><td>1.08</td><td>902</td><td>0</td><td>0</td><td>0</td><td>Entry</td>
+              </tr>
+              <tr>
+                <td>2024.01.02 09:00:00</td><td>EURUSD</td><td>sell</td><td>out</td>
+                <td>0.10</td><td>1.09</td><td>902</td><td>0</td><td>0</td><td>10</td>
+                <td>SL 1.08</td>
+              </tr>
+            </tbody></table>
+            """,
+            "lxml",
+        )
+        with pytest.raises(ValueError, match="Trade\\|Deal"):
+            MT5HTMLImporter._build_trades(table, {})

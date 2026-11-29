@@ -46,7 +46,7 @@ A report is one or more HTML `<table>` elements:
    | Column (DE / EN) | Use |
    |------------------|-----|
    | `Zeit` / `Time` | fill timestamp (naive → `source_timezone` or `broker_clock`) |
-   | `Trade` / `Deal` / `Auftrag` / `Order` | position/deal id (first match wins; `Auftrag` is order ticket, last resort) |
+   | `Trade` / `Deal` | position/deal id (required; the order ticket `Auftrag`/`Order` is not a position id) |
    | `Symbol` | position scope |
    | `Typ` / `Type` | `buy`/`sell` → direction; `balance` rows are skipped |
    | `Richtung` / `Direction` | `in`/`out` |
