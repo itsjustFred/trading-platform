@@ -173,10 +173,18 @@ def test_parse_junit_reads_namespaced_xml(tmp_path: Path) -> None:
     assert violations([test]) == [test]
 
 
-def test_the_skip_gate_itself_is_money_path() -> None:
+def test_the_skip_gate_itself_is_money_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A skip on this module would disable the deselection scan and every
-    # other check the script performs — it must fail the gate loudly.
+    # other check the script performs — it must fail the gate loudly, and
+    # by identity so dropping the pattern cannot reopen the hole.
+    import scripts.ci.skip_report as skip_report
+
     assert is_money_path("tests.test_ci_skip_report")
+    assert is_money_path("tests.test_ci_skip_report.TestGate")
+    monkeypatch.setattr(skip_report, "MUST_NOT_SKIP_PATTERNS", ())
+    assert skip_report.is_money_path("tests.test_ci_skip_report")
 
 
 def test_parse_junit_xfail_is_not_a_violation(tmp_path: Path) -> None:

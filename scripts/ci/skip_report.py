@@ -78,6 +78,21 @@ if _discovered_tests != _FAKES_FLOOR:
 # segment in ``_is_fakes_module`` regardless.
 FAKES_TEST_MODULES = frozenset(_FAKES_FLOOR | _discovered_tests)
 
+#: The gate's own tests are money-path by identity too: a rename that
+#: moved ``tests/test_ci_skip_report.py`` would otherwise leave the
+#: pattern below matching a module that no longer exists, letting the
+#: deselection scan skip silently. The import fails closed if the file
+#: is gone, so a rename must update the gate in the same change.
+_GATE_TEST_MODULE = "tests.test_ci_skip_report"
+_GATE_TEST_PATH = (
+    Path(__file__).resolve().parents[2] / "tests" / "test_ci_skip_report.py"
+)
+if not _GATE_TEST_PATH.is_file():
+    raise RuntimeError(
+        "tests/test_ci_skip_report.py is missing: the skip gate's own "
+        "tests lost their money-path protection"
+    )
+
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
 #: matched against the JUnit ``classname`` — pytest's dotted module path, e.g.
 #: ``tests.live_runner.test_account_order_lock`` (a class-based testcase keeps
@@ -256,10 +271,21 @@ def _is_unclassifiable(module: str) -> bool:
     return "." not in module
 
 
+def _is_gate_module(module: str) -> bool:
+    return module == _GATE_TEST_MODULE or module.startswith(
+        _GATE_TEST_MODULE + "."
+    )
+
+
 def is_money_path(module: str) -> bool:
-    # ``tests.fakes`` is money-path by identity, matching ``_is_violation``:
-    # the contract tests must not depend on a pattern entry surviving.
-    if _is_unclassifiable(module) or _is_fakes_module(module):
+    # ``tests.fakes`` and the gate's own tests are money-path by identity,
+    # matching ``_is_violation``: neither may depend on a pattern entry
+    # surviving a future cleanup or rename.
+    if (
+        _is_unclassifiable(module)
+        or _is_fakes_module(module)
+        or _is_gate_module(module)
+    ):
         return True
     return any(pattern.search(module) for pattern in MUST_NOT_SKIP_PATTERNS)
 
