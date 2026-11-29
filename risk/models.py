@@ -5,12 +5,16 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
+import numpy as np
+
 
 def _finite_float(value: Any, field_name: str) -> float:
     # A boolean is never a number here: ``float(True)`` is ``1.0``, so without
     # the guard a ``stop_loss=True`` signal would size and submit a bracket
     # whose stop sits at price 1.0 (maintainer decision 2026-11-29).
-    if isinstance(value, bool):
+    # ``np.bool_`` counts too — a level lifted from a pandas cell arrives as
+    # one, and ``float(np.True_)`` is just as much ``1.0``.
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{field_name} must be numeric")
     try:
         numeric = float(value)

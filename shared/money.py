@@ -18,6 +18,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
+
 
 class MoneyParseError(ValueError):
     """A broker money field that is present but not readable as a finite float.
@@ -37,9 +39,10 @@ def parse_money(value: Any) -> float:
     quantity, price or balance has not told us zero, it has told us nothing.
     Booleans are rejected — ``True`` is not a price — and non-finite results
     (``nan``, ``inf``) are rejected because they poison every comparison
-    downstream.
+    downstream. ``np.bool_`` counts as a boolean: a level read out of a pandas
+    cell arrives as one, and ``float(np.True_)`` is just as much ``1.0``.
     """
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, np.bool_)):
         raise MoneyParseError(f"unreadable money value: {value!r}")
     try:
         parsed = float(value)

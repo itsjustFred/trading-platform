@@ -3,6 +3,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import numpy as np
 import pytest
 
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote
@@ -732,7 +733,7 @@ def test_a_non_finite_entry_price_is_refused_at_the_model():
 
 
 @pytest.mark.parametrize("field", ["entry_price", "stop_loss", "take_profit"])
-@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("value", [True, False, np.bool_(True)])
 def test_a_boolean_price_field_is_refused_at_the_model(field, value):
     """A boolean is never a price (maintainer decision 2026-11-29, N03).
 

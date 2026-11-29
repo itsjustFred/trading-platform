@@ -1205,14 +1205,23 @@ class TradeEngine:
                 raw_sizing = row.get(sizing_key)
             except (AttributeError, KeyError):
                 raw_sizing = None
-            if raw_sizing is not None and pd.notna(raw_sizing):
+            if (
+                raw_sizing is not None
+                and pd.notna(raw_sizing)
+                and not pd.api.types.is_bool(raw_sizing)
+            ):
                 try:
                     sizing_only_stop = float(raw_sizing)
                 except (TypeError, ValueError):
                     sizing_only_stop = None
                 break
         stop_distance_raw = row.get("stop_distance")
-        stop_distance = float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
+        stop_distance = (
+            float(stop_distance_raw)
+            if pd.notna(stop_distance_raw)
+            and not pd.api.types.is_bool(stop_distance_raw)
+            else None
+        )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         size_from_stop = stop_loss if stop_loss is not None else sizing_only_stop
         exposure_stop = size_from_stop

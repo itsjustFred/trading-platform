@@ -4715,11 +4715,13 @@ def test_alpaca_unbounded_tp_rejects_invalid_stop() -> None:
     # Non-finite levels are refused by the money parser at resolve time; the
     # finite-but-illegal ones still reach the adapter's own price guard.
     for bad in (float("nan"), float("inf")):
+        signal = _signal(bad)
         with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
-            adapter._resolve_broker_sl_tp(_signal(bad))
+            adapter._resolve_broker_sl_tp(signal)
     for bad in (-5.0, 0.0):
+        signal = _signal(bad)
         with pytest.raises(ValueError, match="Invalid stop_loss"):
-            adapter._resolve_broker_sl_tp(_signal(bad))
+            adapter._resolve_broker_sl_tp(signal)
 
 
 def test_ctrader_exit_only_uses_position_addressed_close():
@@ -5307,10 +5309,9 @@ def test_ctrader_relative_distances_floor_toward_entry(
 def test_ctrader_relative_distance_error_names_the_leg() -> None:
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
+    signal = _ethusd_signal(1925.50 - 5.0, float("nan"))
     with pytest.raises(ValueError, match="take_profit: non-finite money value"):
-        adapter._build_new_order_request(
-            _ethusd_signal(1925.50 - 5.0, float("nan")), symbol_id=9, volume=1
-        )
+        adapter._build_new_order_request(signal, symbol_id=9, volume=1)
 
 
 @pytest.mark.parametrize(("scale", "exp"), [(100_000, 5), (10, 1), (1, 0)])

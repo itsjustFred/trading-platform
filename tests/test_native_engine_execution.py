@@ -2,6 +2,7 @@ import logging
 import math
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -44,7 +45,7 @@ def test_native_engine_reads_native_stop_and_take_profit_aliases():
 
 
 @pytest.mark.parametrize("field", ["stop_loss", "sl_price"])
-@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("value", [True, False, np.bool_(True)])
 def test_native_engine_refuses_a_boolean_stop_level(field, value):
     """A boolean is never a price (maintainer decision 2026-11-29, N03).
 
@@ -61,7 +62,7 @@ def test_native_engine_refuses_a_boolean_stop_level(field, value):
 
 
 @pytest.mark.parametrize("field", ["take_profit", "tp_price", "tp1"])
-@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("value", [True, False, np.bool_(True)])
 def test_native_engine_refuses_a_boolean_take_profit_level(field, value):
     """Same refusal for every take-profit spelling, numbered levels included."""
     engine = _engine()
@@ -69,6 +70,64 @@ def test_native_engine_refuses_a_boolean_take_profit_level(field, value):
 
     with pytest.raises(ValueError, match="boolean"):
         engine._extract_levels(row)
+
+
+@pytest.mark.parametrize("hint", ["sizing_sl_price", "sizing_stop", "sizing_sl"])
+def test_native_engine_boolean_sizing_stop_hint_reads_as_absent(hint):
+    """A boolean sizing hint is not a stop distance (N03 follow-up).
+
+    ``float(True)`` is ``1.0``: the sizing-only stop aliases and
+    ``stop_distance`` used bare ``float()`` next to the now-guarded
+    ``_extract_levels``, so a boolean hint sized the position against a stop
+    1.0 away from the entry. A boolean now reads as "no hint", matching how
+    an unparseable hint already degrades to ``None``.
+    """
+    engine = _engine()
+    seen: list[dict[str, Any]] = []
+    real = engine._calculate_position_size
+
+    def spy(**kwargs):
+        seen.append(kwargs)
+        return real(**kwargs)
+
+    engine._calculate_position_size = spy
+    row = pd.Series(
+        {
+            "close": 100.0,
+            "timestamp": pd.Timestamp("2024-01-01"),
+            "take_profit": 110.0,
+            hint: True,
+        }
+    )
+
+    engine._create_order(row, 0, "LONG")
+
+    assert seen and seen[0]["stop_loss_price"] is None
+
+
+def test_native_engine_boolean_stop_distance_reads_as_absent():
+    """Same guard on ``stop_distance``: ``True`` must not become a 1.0 gap."""
+    engine = _engine()
+    seen: list[dict[str, Any]] = []
+    real = engine._calculate_position_size
+
+    def spy(**kwargs):
+        seen.append(kwargs)
+        return real(**kwargs)
+
+    engine._calculate_position_size = spy
+    row = pd.Series(
+        {
+            "close": 100.0,
+            "timestamp": pd.Timestamp("2024-01-01"),
+            "take_profit": 110.0,
+            "stop_distance": True,
+        }
+    )
+
+    engine._create_order(row, 0, "LONG")
+
+    assert seen and seen[0]["stop_distance"] is None
 
 
 def test_native_engine_still_reads_numeric_string_levels():
