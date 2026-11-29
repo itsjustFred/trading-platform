@@ -942,7 +942,12 @@ class MT5HTMLImporter(BaseImporter):
         col_tp = MT5HTMLImporter._find_col_index(header, ["T / P", "T/P"])
 
         if col_order_id is None:
-            return mapping
+            # Without the order-id column no SL/TP pair can be keyed to a
+            # deal; returning an empty map would silently drop every stop
+            # and target, so fail closed like the other section guards.
+            raise ValueError(
+                "Orders table is missing the 'Auftrag'/'Order' id column."
+            )
 
         # DV-B44/B43: SL/TP must use the same report locale as the deal rows.
         if decimal_comma is None:

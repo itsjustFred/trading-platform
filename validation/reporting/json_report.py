@@ -29,7 +29,7 @@ from validation.comparison.delta_report import (
 from validation.comparison.matcher import MatchResult, TradeMatcher
 from validation.comparison.tolerances import finite_tolerance, relative_difference
 from validation.readiness.models import ReadinessReport
-from validation.reference import ValidationReference
+from validation.reference import PERCENT_SCALE_FRAMEWORKS, ValidationReference
 from validation.stats.calculator import TradeStatistics, compute_trade_statistics
 
 
@@ -86,12 +86,11 @@ def _stats_from_reference(reference: ValidationReference) -> TradeStatistics:
 
 
 # Statistics fields compared when no pre-computed stats_delta is provided.
-# Frameworks whose imported stats carry win_rate/max_drawdown_pct as
-# percentages (0-100) instead of fractions. Add a framework here only when
-# its importer really reports percent-scale values. "mt5_xlsx" is a legacy
-# alias kept in ALLOWED_FRAMEWORKS for stored references; its stats were
-# percent-scale too.
-_MT5_PERCENT_FRAMEWORKS = frozenset({"mt5_html", "mt5_xlsx"})
+# Percent-scale (0-100) frameworks are registered in
+# ``validation.reference.PERCENT_SCALE_FRAMEWORKS``, the single point that
+# sits next to ``ALLOWED_FRAMEWORKS`` so a new importer cannot reach report
+# generation unclassified.
+_MT5_PERCENT_FRAMEWORKS = PERCENT_SCALE_FRAMEWORKS
 
 _STATS_FIELDS = [
     "risk_free_rate",

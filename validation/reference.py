@@ -36,6 +36,16 @@ ALLOWED_FRAMEWORKS = frozenset(
 
 ALLOWED_STATUSES = frozenset({"pending", "validated", "failed", "skipped"})
 
+# Frameworks whose imported ``stats`` carry win_rate/max_drawdown_pct as
+# percentages (0-100) instead of fractions; report generation converts them
+# to the canonical fraction scale. This is the single registration point:
+# ``source_framework`` values are validated against ``ALLOWED_FRAMEWORKS``
+# above, so every framework that can reach report generation is classified
+# here or in the implicit fraction-scale default. Add a framework only when
+# its importer really reports percent-scale values; ``mt5_xlsx`` is a
+# legacy alias kept for stored references whose stats were percent-scale.
+PERCENT_SCALE_FRAMEWORKS = frozenset({"mt5_html", "mt5_xlsx"})
+
 
 class ValidationReference(BaseModel):
     """Canonical representation of an imported external backtest result."""
