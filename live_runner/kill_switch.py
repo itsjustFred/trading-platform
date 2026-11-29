@@ -403,7 +403,8 @@ class KillSwitchEnforcementReport:
     #: Accounts whose sweep fell short, so the next tick must try again.
     unmet: tuple[str, ...] = ()
     #: Halted accounts with no connected adapter or a caller-known adapter
-    #: block, so nothing could be enforced.
+    #: unavailability (for example a terminal cTrader auth block), so nothing
+    #: could be enforced.
     without_adapter: tuple[str, ...] = ()
     #: ``{account_id: mode}`` for every account the halt reached this tick.
     modes: Mapping[str, KillSwitchMode] = field(default_factory=dict)

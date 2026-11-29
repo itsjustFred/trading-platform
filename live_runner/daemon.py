@@ -5162,18 +5162,28 @@ async def sync_deployments_loop(
             # actually touch it - a halt written while the daemon was down is
             # enforced by the first tick after it starts. Same account set the
             # STOPPED sweep above just used, plus every connected adapter.
+            unavailable_account_reasons = {
+                account_id: "cTrader auth-blocked: "
+                + (
+                    _CTRADER_AUTH_BLOCKED_REASONS.get(account_id)
+                    or "authorization failed"
+                )
+                for account_id in (
+                    _CTRADER_AUTH_BLOCKED_ACCOUNTS & halt_reporting_account_ids
+                )
+            }
             kill_switch_report = await enforce_live_kill_switch(
                 active_adapters,
+                # Reporting, not enforcement: auth-blocked accounts stay
+                # candidates so their halt is named unenforceable. The reasons
+                # map only annotates; it does not add candidates.
                 halt_reporting_account_ids | retained_account_ids | set(active_adapters),
                 state=halt_state,
                 # A sweep is broker work like the STOPPED enforcement above:
                 # the drain waits for one already running and none may start
                 # once the stop flag is set.
                 mutation_gate=_broker_mutation,
-                unavailable_account_reasons=dict.fromkeys(
-                    _CTRADER_AUTH_BLOCKED_ACCOUNTS & halt_reporting_account_ids,
-                    "cTrader auth-blocked",
-                ),
+                unavailable_account_reasons=unavailable_account_reasons,
             )
             if kill_switch_report.modes:
                 logger.warning(

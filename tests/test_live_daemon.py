@@ -863,7 +863,7 @@ def _untradeable_alerts(errors):
 
 
 def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
-    isolated_db_sandbox, caplog
+    isolated_db_sandbox, caplog, monkeypatch
 ) -> None:
     """A terminal cTrader auth block removes the adapter, not the halt.
 
@@ -887,6 +887,13 @@ def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
     daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.add(account.id)
     daemon._CTRADER_AUTH_BLOCKED_REASONS[account.id] = "not authorized"
 
+    connected_account_ids: list[set[str]] = []
+
+    async def _connect(account_ids, _lookup, _adapters, **_kwargs):
+        connected_account_ids.append(set(account_ids))
+
+    monkeypatch.setattr(daemon, "_connect_active_accounts", _connect)
+
     live_logger = logging.getLogger("trading.live-runner")
     live_logger.addHandler(caplog.handler)
     caplog.set_level(logging.ERROR, logger="trading.live-runner")
@@ -909,6 +916,11 @@ def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
     ]
     assert len(reports) == 2
     assert all("halted in 'flatten' mode" in record.getMessage() for record in reports)
+    assert all("not authorized" in record.getMessage() for record in reports)
+    # Reporting must not leak into retention: a terminal auth block keeps the
+    # account out of the connect set even while its halt is reported.
+    assert connected_account_ids
+    assert all(account.id not in ids for ids in connected_account_ids)
 
 
 def test_sync_loop_alerts_an_untradeable_active_deployment() -> None:
