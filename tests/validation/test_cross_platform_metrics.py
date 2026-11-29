@@ -696,6 +696,17 @@ class TestExtractMt5Period:
         )
         assert _extract_mt5_period(report) is None
 
+    def test_returns_none_for_corrupt_or_legacy_artifact(self, tmp_path):
+        from validation.statistics.cross_platform import _extract_mt5_period
+
+        corrupt = tmp_path / "corrupt.htm"
+        corrupt.write_bytes(b"<html>\xc3\x28invalid utf-8</html>")
+        assert _extract_mt5_period(corrupt) is None
+
+        legacy = tmp_path / "legacy.xlsx"
+        legacy.write_bytes(b"PK\x03\x04not-html")
+        assert _extract_mt5_period(legacy) is None
+
     def test_returns_none_without_label_or_range(self, tmp_path):
         from validation.statistics.cross_platform import _extract_mt5_period
 

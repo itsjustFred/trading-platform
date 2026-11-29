@@ -544,7 +544,10 @@ def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
         from validation.importers.mt5_html import decode_report_html
 
         text = decode_report_html(path.read_bytes())
-    except OSError:
+    except (OSError, UnicodeDecodeError, ValueError):
+        # A missing file, a legacy non-HTML artifact, or a corrupt
+        # encoding all mean "no period extractable" — the caller treats
+        # None as "fall back / skip", not as a hard failure.
         return None
 
     pattern = re.compile(r"\((\d{4}\.\d{2}\.\d{2})\s*-\s*(\d{4}\.\d{2}\.\d{2})\)")
