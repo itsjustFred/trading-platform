@@ -14,6 +14,17 @@ from risk.engine import RiskEngine
 from risk.models import RiskDecision, SizedOrder, TradeSignal
 from shared.models import LiveDeploymentConfig, LiveSignal
 
+#: Every spelling a boolean level can arrive as — all ``float()``-readable
+#: as ``1.0``/``0.0`` without the guard.
+BOOLEAN_LEVEL_VALUES = [
+    True,
+    False,
+    np.bool_(True),
+    np.bool_(False),
+    np.array(True),
+    pd.array([True], dtype="boolean"),
+]
+
 
 @pytest.mark.parametrize(
     "field_name",
@@ -734,7 +745,7 @@ def test_a_non_finite_entry_price_is_refused_at_the_model():
 
 
 @pytest.mark.parametrize("field", ["entry_price", "stop_loss", "take_profit"])
-@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False), np.array(True), pd.array([True], dtype="boolean")])
+@pytest.mark.parametrize("value", BOOLEAN_LEVEL_VALUES)
 def test_a_boolean_price_field_is_refused_at_the_model(field, value):
     """A boolean is never a price (maintainer decision 2026-11-29, N03).
 

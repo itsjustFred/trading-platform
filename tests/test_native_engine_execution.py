@@ -15,6 +15,17 @@ from runner.engines.base import BacktestConfig
 _NON_IDEMPOTENT_LOT_STEP = 0.01
 _NON_IDEMPOTENT_STEPS = 25602
 
+#: Every spelling a boolean level can arrive as — all ``float()``-readable
+#: as ``1.0``/``0.0`` without the guard.
+BOOLEAN_LEVEL_VALUES = [
+    True,
+    False,
+    np.bool_(True),
+    np.bool_(False),
+    np.array(True),
+    pd.array([True], dtype="boolean"),
+]
+
 
 def _engine(params=None, **config_overrides):
     # #84: explicit no-cost declaration for engine fixtures.
@@ -45,7 +56,7 @@ def test_native_engine_reads_native_stop_and_take_profit_aliases():
 
 
 @pytest.mark.parametrize("field", ["stop_loss", "sl_price"])
-@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False), np.array(True), pd.array([True], dtype="boolean")])
+@pytest.mark.parametrize("value", BOOLEAN_LEVEL_VALUES)
 def test_native_engine_refuses_a_boolean_stop_level(field, value):
     """A boolean is never a price (maintainer decision 2026-11-29, N03).
 
@@ -62,7 +73,7 @@ def test_native_engine_refuses_a_boolean_stop_level(field, value):
 
 
 @pytest.mark.parametrize("field", ["take_profit", "tp_price", "tp1"])
-@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False), np.array(True), pd.array([True], dtype="boolean")])
+@pytest.mark.parametrize("value", BOOLEAN_LEVEL_VALUES)
 def test_native_engine_refuses_a_boolean_take_profit_level(field, value):
     """Same refusal for every take-profit spelling, numbered levels included."""
     engine = _engine()
@@ -70,6 +81,19 @@ def test_native_engine_refuses_a_boolean_take_profit_level(field, value):
 
     with pytest.raises(ValueError, match="boolean"):
         engine._extract_levels(row)
+
+
+def _recorded_position_size_kwargs(engine) -> list[dict[str, Any]]:
+    """Spy on ``_calculate_position_size`` and return the kwargs it saw."""
+    seen: list[dict[str, Any]] = []
+    real = engine._calculate_position_size
+
+    def spy(**kwargs):
+        seen.append(kwargs)
+        return real(**kwargs)
+
+    engine._calculate_position_size = spy
+    return seen
 
 
 @pytest.mark.parametrize("hint", ["sizing_sl_price", "sizing_stop", "sizing_sl"])
@@ -83,14 +107,7 @@ def test_native_engine_boolean_sizing_stop_hint_reads_as_absent(hint):
     an unparseable hint already degrades to ``None``.
     """
     engine = _engine()
-    seen: list[dict[str, Any]] = []
-    real = engine._calculate_position_size
-
-    def spy(**kwargs):
-        seen.append(kwargs)
-        return real(**kwargs)
-
-    engine._calculate_position_size = spy
+    seen = _recorded_position_size_kwargs(engine)
     row = pd.Series(
         {
             "close": 100.0,
@@ -109,14 +126,7 @@ def test_native_engine_boolean_sizing_stop_hint_reads_as_absent(hint):
 def test_native_engine_boolean_stop_distance_reads_as_absent():
     """Same guard on ``stop_distance``: ``True`` must not become a 1.0 gap."""
     engine = _engine()
-    seen: list[dict[str, Any]] = []
-    real = engine._calculate_position_size
-
-    def spy(**kwargs):
-        seen.append(kwargs)
-        return real(**kwargs)
-
-    engine._calculate_position_size = spy
+    seen = _recorded_position_size_kwargs(engine)
     row = pd.Series(
         {
             "close": 100.0,

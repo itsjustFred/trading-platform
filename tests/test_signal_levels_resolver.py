@@ -50,6 +50,18 @@ from shared.models import LiveSignal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+#: Every spelling a boolean level can arrive as: the Python bool, the numpy
+#: scalar, bool-dtype arrays and pandas' nullable boolean array — all of
+#: which ``float()`` would read as ``1.0``/``0.0`` without the guard.
+BOOLEAN_LEVEL_VALUES = [
+    True,
+    False,
+    np.bool_(True),
+    np.bool_(False),
+    np.array(True),
+    pd.array([True], dtype="boolean"),
+]
+
 # ── the allowlist, exercised rather than imported ─────────────────────────────
 
 STOP_ALIASES = ("stop_loss", "sl_price", "stop_price", "resolved_stop_loss")
@@ -347,7 +359,7 @@ def test_adapters_name_the_key_in_the_money_error() -> None:
             _ctrader(metadata, action="buy" if alias in STOP_ALIASES else "sell")
 
 
-@pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False), np.array(True), pd.array([True], dtype="boolean")])
+@pytest.mark.parametrize("value", BOOLEAN_LEVEL_VALUES)
 def test_adapters_refuse_a_boolean_level(value) -> None:
     """A boolean is never a price (maintainer decision 2026-11-29, N03).
 
@@ -451,7 +463,7 @@ def test_money_parsing_refuses_a_boolean_and_a_non_finite_number() -> None:
     side of the trade, so that check belongs to the caller (the strict copy's
     ``resolve_live_levels``, the adapters' own guards), not to the allowlist.
     """
-    for value in (True, False, np.bool_(True), np.bool_(False), np.array(True), pd.array([True], dtype="boolean"), float("nan"), float("inf"), "nan"):
+    for value in (*BOOLEAN_LEVEL_VALUES, float("nan"), float("inf"), "nan"):
         with pytest.raises(ValueError, match="stop_loss: "):
             resolve_signal_level({"stop_loss": value}, SL_METADATA_KEYS)
 
