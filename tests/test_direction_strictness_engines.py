@@ -11,7 +11,6 @@ import pytest
 
 from runner.engine import TradeEngine
 from runner.engines.pynecore_adapter import _csv_trade_direction
-from runner.engines.vectorbt_adapter import _normalize_direction_value
 from shared.database import _build_backtest_trades
 from shared.models import normalize_direction_value
 from tests.builders import make_backtest_config
@@ -52,11 +51,9 @@ def test_shared_short(value) -> None:
     "value",
     [math.nan, None, pd.NA, 0, "", "BUY", "SELL", "Long ", True, False, np.True_, np.False_],
 )
-def test_shared_and_vectorbt_raise_valueerror(value) -> None:
+def test_shared_raises_valueerror(value) -> None:
     with pytest.raises(ValueError, match="direction"):
         normalize_direction_value(value)
-    with pytest.raises(ValueError, match="direction"):
-        _normalize_direction_value(value)
 
 
 @pytest.mark.parametrize("value", ["SHORT", "short", -1])
@@ -74,12 +71,10 @@ def test_native_without_direction_column_is_long_only(tmp_path) -> None:
     assert _engine(tmp_path)._resolve_direction(pd.Series({"close": 1.0})) == "LONG"
 
 
-def test_native_and_vectorbt_agree_on_unknown_values(tmp_path) -> None:
+def test_native_rejects_unknown_direction_values(tmp_path) -> None:
     for value in [math.nan, 0, "BUY"]:
         with pytest.raises(ValueError):
             _engine(tmp_path)._resolve_direction(pd.Series({"direction": value}))
-        with pytest.raises(ValueError):
-            _normalize_direction_value(value)
 
 
 def test_pynecore_csv_direction() -> None:

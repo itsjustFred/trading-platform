@@ -1,11 +1,14 @@
 # Cross-Engine Backtest Contract
 
-> **Freeze notice (#318, 2026-11-21).** Per
+> **Engine status (#484, 2026-11-29).** Per
 > `docs/adr/0002-native-single-strategy-engine.md`, `native` is the single
-> strategy engine going forward. `vectorbt`, `pynecore` and the LEAN *run*
-> path are frozen (bug fixes only, no new features) and scheduled for
-> removal; LEAN becomes import-only. This contract will shrink to native +
-> signal replay once they are gone. Selecting a frozen engine emits a
+> strategy engine: every backtest path — single runs, grid / walk-forward /
+> matrix optimization, portfolio, the API and the viewer — runs on it, and
+> the `vectorbt` adapter has been removed. `pynecore` and the LEAN *run*
+> path remain frozen (bug fixes only, no new features); LEAN becomes
+> import-only. This contract covers native + signal replay (which serves
+> recorded live/external signals, not strategy backtests) plus the frozen
+> engines where they still exist. Selecting a frozen engine emits a
 > `DeprecationWarning`.
 
 Status: contract for the backtest engine adapters (`runner/engines/`), shared
@@ -72,7 +75,7 @@ parent Cleanup 16 record.
   triggers when `high >= take_profit`; mirrored for SHORT — except that on
   a two-sided frame (`ask_*` columns present) the native engine triggers
   SHORT stops/TPs on the ASK range and buy-side pending orders on the ask
-  range too (#472; the frozen vectorbt adapter keeps the `ask_ohlc`
+  range too (#472; the removed vectorbt adapter had an `ask_ohlc`
   opt-in). Native records this
   as `stop_trigger_side = "bar_low_high"` and
   `take_profit_trigger_side = "bar_high_low"`.
@@ -191,8 +194,8 @@ This is a deliberate #472 semantics change on `spread_price_col` frames —
 the MT5-parity path — where previously a SHORT stop triggered on the bid
 and filled at level + spread; it is not "unchanged" behaviour.
 Scope per the maintainer decision: the **native** engine and **signal
-replay** only (the engines #318 keeps; LEAN stays import-only; vectorbt
-and pynecore do not model slippage and record that fact in
+replay** only (the engines #318 keeps; LEAN stays import-only; pynecore
+does not model slippage and records that fact in
 `meta.data["slippage"]` when run through the CLI).
 
 - `runner.slippage.resolve_slippage_model` resolves one model per run (per
@@ -229,11 +232,10 @@ and pynecore do not model slippage and record that fact in
   `bid + spread_price_col` for that row only (`has_ask_side` /
   `frame_has_ask_side` in `runner/engines/_shared.py` are the shared
   predicates). The
-  legacy `ask_ohlc` parameter is inert on the native engine and passing it
-  truthy emits a `DeprecationWarning`; it remains a vectorbt-only opt-in
-  for SHORT stop/TP *triggers*, and those ask-triggered exits pass
-  `fill_side="ask"` so the bar spread is not charged twice on them
-  either.
+  legacy `ask_ohlc` parameter is inert — ask-side fills and triggers are
+  the default on two-sided data — and passing it truthy emits a
+  `DeprecationWarning`. Ask-triggered exits pass `fill_side="ask"` so the
+  bar spread is not charged twice on them either.
 
 ## 2. End-date boundary
 
@@ -281,7 +283,7 @@ is under active development):
   one at the same open. SHORT exits buy the ask — on a two-sided frame
   that is the bar's own ask price (#472), so the quoted spread is inside
   the fill rather than added by the slippage model.
-- vectorbt / pynecore (frozen): do **not** implement `next_open` and **refuse**
+- pynecore / lean (frozen): do **not** implement `next_open` and **refuse**
   a `next_open` config outright (`_frozen_signal_exit_fill` raises) — frozen
   engines get fail-loud guards, not silent re-interpretation. Entry points
   that select a frozen engine declare the legacy `close` fill explicitly
@@ -330,8 +332,7 @@ or `level` (case-insensitive):
 - a `level` outside the exit bar's traded range is never booked at the
   level (`contract.exit_level_disposition`, evaluated on the ask range for
   a SHORT exit whenever the frame carries `ask_*` columns — always on
-  native since #472; on the frozen vectorbt adapter only under the
-  `ask_ohlc` opt-in). On the *untraded* side —
+  native since #472). On the *untraded* side —
   above the bar's high for a LONG exit, below the low for a SHORT exit —
   the order could never have filled: it falls back to the market fill,
   warns once and flags `meta["exit_level_unreachable"]`. On the
@@ -349,10 +350,9 @@ or `level` (case-insensitive):
   `stop_loss` legs instead — a stop leg fills at its level whenever the
   bar trades through it, including on a gap-through for native (§1),
   which is the per-bar trigger/fill-at-level behaviour `level` deliberately
-  does not reproduce. This applies to every level fill, explicit `level`
-  and vectorbt's legacy implicit `exit_price` alike.
+  does not reproduce.
 - absent or unrecognized — the **legacy fallback** applies per engine:
-  vectorbt treats a usable `exit_price` as a level fill; native fills at the
+  native fills at the
   convention price and ignores `exit_price` (an unrecognized non-empty value
   warns once). PyneCore does not consume the series — its exits are
   Pine-native orders, re-priced by `_apply_fill_parity` (§5).
@@ -362,7 +362,6 @@ Per-engine support for `exit_order_type` / `exit_price` on signal exits:
 | engine | `exit_order_type` | `exit_price` without it |
 |---|---|---|
 | native (`TradeEngine`) | `market`/`level` honored; absent/unrecognized → market fill (next-open under the default) | ignored |
-| vectorbt | `market`/`level` honored; absent/unrecognized → legacy rule | usable value → level fill (legacy) |
 | pynecore | not consumed — Pine-native orders, `_apply_fill_parity` (§5) | n/a |
 | signal_replay | not consumed — replays recorded fills | n/a |
 | lean | not consumed | n/a |
@@ -373,7 +372,7 @@ forced end-of-data close fills at the convention price and ignores
 `exit_price`/`exit_order_type` entirely, matching native's `end_of_data`
 close. The parsing lives in `runner.engines.contract`
 (`normalize_exit_order_type`, `usable_exit_price`, `exit_level_disposition`) —
-native and vectorbt read the same spelling table; the other engines listed
+native reads the spelling table; the other engines listed
 above do not consume the series at all.
 
 **Pynecore CLI bounds.** Pynecore additionally hands each symbol's frame to
@@ -422,20 +421,16 @@ Implementation:
   fallback was used (never a `null` placeholder), and `reason` distinguishes
   `"intrabar_data_missing"` (no sub-bars for the bar) from
   `"intrabar_unresolved"` (sub-bars exist but touch neither level).
-- Vectorbt: `_match_intrabar_exit_event` routes through the same helper per
-  sub-bar. The intrabar resolution itself is honored as requested (`5m`,
+- (removed) vectorbt routed through the same helper per sub-bar. The intrabar resolution itself is honored as requested (`5m`,
   `15m`, `1h`, `1-lower`, `m1`, …); only unknown spellings fall back to
   open/close modeling. The spelling convention lives in exactly ONE place —
   `runner.engines.contract.normalize_intrabar_resolution` /
-  `resolve_intrabar_timeframe` — and BOTH vectorbt and native resolve through
+  `resolve_intrabar_timeframe` — and native resolves through
   it (`BacktestConfig` additionally canonicalizes alias spellings such as
   `m1`/`M1` at the config boundary, so no adapter can receive a spelling it
   might interpret differently). The same configuration therefore yields the
-  same intrabar frame — and the same exits — on every engine (pinned by
-  `test_native_and_vectorbt_resolve_the_same_intrabar_spellings` and
-  `test_spellings_pinned_against_one_shared_table`). Since D4 (A-M1) the
-  vectorbt signal exit fires on the trigger bar itself, so vectorbt faces
-  the same-bar ambiguity on its main frame exactly like native; its
+  same intrabar frame — and the same exits (pinned by
+  `test_spellings_pinned_against_one_shared_table`).
   intrabar walk covers the trigger bar's own sub-bars (window through the
   trigger bar's close) and a trigger-bar stop/TP therefore fills at the
   level in both engines — except on a gap, where the bar's open is the fill
@@ -674,7 +669,6 @@ behavior**, not a bug to be fixed by silently changing one engine:
 | Engine | Model | Meaning |
 |---|---|---|
 | native | next-bar-open | Signal on bar *N* — entry **and** market signal exit — fills at bar *N+1* open (2026-11-13); protective exits evaluated per bar, filling at the level on a touch and at the open on a gap. `exit_order_type="level"` exits fill at their level on the signal bar (§2). |
-| vectorbt (frozen) | next-bar-open entries / signal-bar-close exits | Entries fill at bar *N+1* open; signal exits keep the legacy trigger-bar `close` fill — `next_open` is refused outright and the `open` mode was removed (§2). Protective exits fill at the level on a touch and at the open on a gap-through-level (§2); frozen otherwise. |
 | signal-replay | same-bar-close | External signal payloads fill at the signal bar's close (entries and signal exits alike); slippage/delay recorded in `trade.meta`. Protective exits fill at the level on a touch and at the open on a gap. |
 | pynecore | post-hoc restatement | Pine execution produces exit prices that are then *recontained* to the recorded protective levels. |
 
@@ -766,8 +760,6 @@ trade count.**
 
 - native: `total_loaded_bars` (sum of `len(data)` per symbol).
 - pynecore: `total_bars` (sum of `len(df)` per symbol).
-- vectorbt: bar count loaded by `_process_symbol` per symbol (previously it
-  persisted the trade count — fixed under F6).
 - signal-replay: no parquet-driven bar count is loaded by the adapter itself
   (frames are provided by the caller); `total_bars` stays `0` there, which is
   honest — it must not be repurposed as a trade count.
@@ -778,7 +770,7 @@ trade count.**
 bundled fixture (module `tests/strategies/contract_sma.py`, no network, no
 `DATA_DIR` dependence). The suite covers: the shared policy helpers, the
 end-date boundary per engine, stop-first fallback (with flag), chronological
-intrabar resolution (native + vectorbt), sizing from the actual stop (including
+intrabar resolution (native), sizing from the actual stop (including
 cap behavior), the canonical stats key set per engine, `total_bars` semantics,
 market-entry fill parity, signal-replay's documented same-bar-close exception,
 and the pynecore restatement containment property.
@@ -786,7 +778,7 @@ and the pynecore restatement containment property.
 `tests/test_differential_reference_strategies.py` complements the conformance
 suite with differential tests: three textbook strategies (SMA crossover with
 all-in sizing, Donchian breakout with ATR stop/target and fixed-risk sizing,
-RSI mean reversion with a time exit) are run on the native and vectorbt engines
+RSI mean reversion with a time exit) are run on the native engine
 and compared trade by trade with small independent reference simulators written
 in the test module (synthetic edge-case series and one real EURUSD 15m slice,
 zero and non-zero costs). Known engine deviations are recorded there as

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import math
+import warnings
 from typing import Any, Callable
 
 import pandas as pd
@@ -232,6 +233,14 @@ class TradeEngine:
         self.slippage_model = resolve_slippage_model(
             config.parameters, asset_class=self._slippage_asset_class
         )
+        if (config.parameters or {}).get("ask_ohlc"):
+            warnings.warn(
+                "The 'ask_ohlc' strategy parameter is deprecated: ask-side "
+                "fills and triggers are the default on two-sided data (#472), "
+                "so the parameter changes nothing.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.equity = config.initial_capital
         self.positions: list[Position] = []
         self.pending_orders: list[Order] = []

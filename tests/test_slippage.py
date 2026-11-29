@@ -1031,9 +1031,8 @@ class TestNativeEngineForexSpread:
 
     def test_short_stop_does_not_double_charge_spread(self) -> None:
         """#472: an ask-triggered SHORT stop fills at the ask-denominated
-        level WITHOUT paying the spread a second time — the behaviour is
-        now the default on two-sided data, so the legacy ``ask_ohlc``
-        parameter is passed only to pin that it changes nothing."""
+        level WITHOUT paying the spread a second time — the default on
+        two-sided data."""
         from runner.engine import TradeEngine
 
         def stop_strategy(df, params):
@@ -1050,7 +1049,7 @@ class TestNativeEngineForexSpread:
             return entries, exits, indicators, []
 
         engine = TradeEngine(
-            _engine_config({"fees": "zero", "ask_ohlc": True}),
+            _engine_config({"fees": "zero"}),
             symbol="EURUSD",
             asset_class="forex",
         )

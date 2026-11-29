@@ -8,7 +8,7 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
 - `runner/` — backtesting. `runner/engine.py` + `runner/engine_pkg/` is the
   native event-based engine (`TradeEngine`); `runner/engines/` holds the
   engine adapters (`native_adapter.py` is the single strategy engine going
-  forward per the native-single-strategy-engine ADR / #318; `vectorbt`, `pynecore`, `lean` and
+  per the native-single-strategy-engine ADR / #318 and #484; `pynecore`, `lean` and
   `signal_replay` adapters are frozen). Also the CLI (`cli.py`), grid/matrix
   runners, optimizer, walk-forward and `stats.py`. Contracts:
   `docs/cross-engine-backtest-contract.md`, `docs/sizing-semantics.md`,

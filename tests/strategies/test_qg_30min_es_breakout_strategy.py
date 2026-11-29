@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from runner.engines.vectorbt_adapter import VectorbtAdapter
+from runner.engines.native_adapter import NativeAdapter
 from tests.builders import make_backtest_config
 
 STRATEGY_PATH = str(
@@ -43,7 +43,7 @@ EXPECTED_NET_PROFIT = 369.39
 
 @pytest.fixture(scope="module")
 def backtest_result():
-    engine = VectorbtAdapter()
+    engine = NativeAdapter()
     config = make_backtest_config(signal_exit_fill="close", parameters={"fees": "zero"},
         strategy_name="qg_30min_es_breakout_strategy",
         symbols=[TEST_SYMBOL],

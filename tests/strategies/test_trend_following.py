@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from runner.engines.vectorbt_adapter import VectorbtAdapter
+from runner.engines.native_adapter import NativeAdapter
 from tests.builders import make_backtest_config
 
 STRATEGY_PATH = str(Path(__file__).parent.parent.parent / "strategies" / "trend_following" / "trend_following.py")
@@ -34,7 +34,7 @@ EXPECTED_NET_PROFIT = 143.81
 
 @pytest.fixture(scope="module")
 def backtest_result():
-    engine = VectorbtAdapter()
+    engine = NativeAdapter()
     config = make_backtest_config(signal_exit_fill="close", parameters={"fees": "zero"},
         strategy_name="trend_following",
         symbols=[TEST_SYMBOL],

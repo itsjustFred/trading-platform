@@ -7296,7 +7296,7 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
                 "operation": "run",
                 "parameters": {
                     "strategy": "demo",
-                    "engine": "vectorbt",
+                    "engine": "native",
                     "symbols": ["AAPL"],
                     "timeframe": "1d",
                     "capital": 100000,
@@ -7324,7 +7324,7 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
     assert len(started) == 1
     request = started[0][1]
     assert request.strategy == "demo"
-    assert request.engine == "vectorbt"
+    assert request.engine == "native"
     assert request.symbols == ["AAPL"]
     assert persisted[0]["status"] == "completed"
 

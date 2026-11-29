@@ -14,8 +14,7 @@ exception is the #347 free-margin leverage check, which reads
 mark-to-market equity and used margin by design (MT5-style margin) — it is
 a clamp on the sized quantity, not a sizing basis (decision record
 D2 in `docs/cleanup-16d1-money-path-semantics.md`, which also records why MT5
-and the vectorbt runner are *consistent* with this basis without being able to
-decide it). `signal replay` is the documented exception: it marks open
+was *consistent* with this basis without being able to decide it). `signal replay` is the documented exception: it marks open
 positions to market for sizing (decision record D9).
 
 ## The three knobs — one documented meaning each
@@ -34,8 +33,8 @@ takes a declared `max_leverage`, the native engine uses `max_leverage`).
 `max_leverage` is a separate multiple of equity and is not a
 fraction-valued exposure field: it is the broker maximum leverage for the
 account/asset. An unset value means an unknown maximum, and the fallback is
-per engine: native clamps to 1x (#347), while the vectorbt and pynecore
-adapters resolve it through `runner.engines._shared.resolve_max_leverage`
+per engine: native clamps to 1x (#347), while the pynecore
+adapter resolves it through `runner.engines._shared.resolve_max_leverage`
 to 2.0x for the aggregate — and, since #387, both refuse a
 `max_position_exposure_pct` above 1 rather than honouring per-position
 leverage the aggregate rule cannot see.
@@ -63,7 +62,7 @@ documented here.
 
 ## Engine mapping
 
-- **vectorbt / pynecore**: `max_position_exposure_pct` caps the per-position
+- **pynecore**: `max_position_exposure_pct` caps the per-position
   notional (`equity × max_position_exposure_pct`); asset-class defaults apply
   when unset (equities 100%, other 20%). `risk_per_trade_pct` sizes from the
   stop distance; the position is filled up to the cap, never beyond.

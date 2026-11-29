@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from runner.engines.vectorbt_adapter import VectorbtAdapter
+from runner.engines.native_adapter import NativeAdapter
 from tests.builders import make_backtest_config
 
 STRATEGY_PATH = str(Path(__file__).parent.parent.parent / "strategies" / "volatility_breakout" / "volatility_breakout.py")
@@ -36,7 +36,7 @@ EXPECTED_NET_PROFIT = 38.85
 
 @pytest.fixture(scope="module")
 def backtest_result():
-    engine = VectorbtAdapter()
+    engine = NativeAdapter()
     config = make_backtest_config(signal_exit_fill="close", parameters={"fees": "zero"},
         strategy_name="volatility_breakout",
         symbols=[TEST_SYMBOL],
