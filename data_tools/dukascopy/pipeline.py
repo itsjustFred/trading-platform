@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import stat as stat_mod
 import tempfile
 from dataclasses import dataclass, field
@@ -372,7 +373,11 @@ def _tmp_sibling(final: Path, prefix: str) -> Path:
     ``open()`` — which lets the kernel apply the process umask — before the
     parquet/json writers truncate it in place (the mode is preserved).
     """
-    fd, name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(final.parent))
+    # The pid in the name lets _clean_stale_tmps tell a dead run's leftovers
+    # from a concurrent live run's in-flight temps (#488).
+    fd, name = tempfile.mkstemp(
+        prefix=prefix + f"{os.getpid()}.", suffix=".tmp", dir=str(final.parent)
+    )
     os.close(fd)
     tmp = Path(name)
     tmp.unlink()
@@ -912,12 +917,39 @@ def _repair_symbol(
     return report
 
 
+_TMP_PID_RE = re.compile(
+    r"\.parquet\.(\d+)(?:\.[^.]+)?\.tmp$|\.manifest\.json\.(\d+)\.tmp$"
+)
+
+
+def _tmp_owner_pid(path: Path) -> int | None:
+    """Pid embedded in a publish-temp name, or ``None`` when absent."""
+    match = _TMP_PID_RE.search(path.name)
+    if match is None:
+        return None
+    return int(match.group(1) or match.group(2))
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _clean_stale_tmps(src_dir: Path) -> int:
     """Remove leftover publish temps from an interrupted run.
 
     Only files matching the pipeline/store temp naming (``*.parquet.*.tmp``
     and ``.manifest.json.*.tmp`` — a reserved scratch pattern) are touched;
-    any other ``*.tmp`` file in the dataset tree is left alone.
+    any other ``*.tmp`` file in the dataset tree is left alone. Temps whose
+    embedded pid is still alive belong to a concurrent run and are kept
+    (#488).
     """
     removed = 0
     candidates = list(src_dir.glob(f".{MANIFEST_NAME}.*.tmp"))
@@ -925,9 +957,13 @@ def _clean_stale_tmps(src_dir: Path) -> int:
         if sym_dir.is_dir():
             candidates.extend(sym_dir.glob("*.parquet.*.tmp"))
     for tmp in candidates:
-        if tmp.is_file():
-            tmp.unlink(missing_ok=True)
-            removed += 1
+        if not tmp.is_file():
+            continue
+        owner = _tmp_owner_pid(tmp)
+        if owner is not None and _pid_alive(owner):
+            continue
+        tmp.unlink(missing_ok=True)
+        removed += 1
     return removed
 
 

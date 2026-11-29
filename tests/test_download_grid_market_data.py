@@ -85,6 +85,11 @@ def test_symbol_asset_class():
     assert symbol_asset_class("USTEC") == "indices"
     assert symbol_asset_class("USOIL") == "energy"
     assert symbol_asset_class("UKOIL") == "energy"
+    # Dukascopy-pipeline canonical spellings classify the same (#488).
+    assert symbol_asset_class("SP500") == "indices"
+    assert symbol_asset_class("NAS100") == "indices"
+    assert symbol_asset_class("CRUDE") == "energy"
+    assert symbol_asset_class("BRENT") == "energy"
     assert symbol_asset_class("EURUSD") == "forex"
     assert symbol_asset_class("UNKNOWN") == "forex"
 

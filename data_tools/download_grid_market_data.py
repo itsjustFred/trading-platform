@@ -193,11 +193,13 @@ def parquet_non_null_ohlcv(path: Path) -> int:
 
 
 def symbol_asset_class(canonical_symbol: str) -> str:
-    if canonical_symbol == "XAUUSD":
+    # Both this tool's canonical spellings and the Dukascopy pipeline's are
+    # accepted so a caller passing either universe classifies correctly.
+    if canonical_symbol in {"XAUUSD", "XAGUSD"}:
         return "metals"
-    if canonical_symbol in {"US500", "USTEC"}:
+    if canonical_symbol in {"US500", "USTEC", "SP500", "NAS100"}:
         return "indices"
-    if canonical_symbol in {"USOIL", "UKOIL"}:
+    if canonical_symbol in {"USOIL", "UKOIL", "CRUDE", "BRENT"}:
         return "energy"
     return "forex"
 

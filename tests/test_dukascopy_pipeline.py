@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import lzma
+import os
 import struct
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -565,6 +566,27 @@ def test_failed_validation_publishes_nothing(tmp_path):
     assert leftovers == []
     # Staged temps are cleaned up too.
     assert list(root.rglob("*.tmp")) == []
+
+
+def test_clean_stale_tmps_keeps_live_owner_temps(tmp_path):
+    """Stale-temp cleanup must not delete a concurrent run's in-flight
+    temps: names embed the owner pid and live pids are skipped (#488)."""
+    src = tmp_path / "dukascopy"
+    sym_dir = src / "EURUSD"
+    sym_dir.mkdir(parents=True)
+    live = sym_dir / f"EURUSD_M1.parquet.{os.getpid()}.abc123.tmp"
+    live.write_text("live")
+    dead = sym_dir / "EURUSD_M1.parquet.999999.deadbeef.tmp"
+    dead.write_text("dead")
+    manifest_live = src / f".manifest.json.{os.getpid()}.tmp"
+    manifest_live.write_text("live")
+
+    removed = pipeline._clean_stale_tmps(src)
+
+    assert removed == 1
+    assert live.exists()
+    assert manifest_live.exists()
+    assert not dead.exists()
 
 
 def test_incomplete_fetch_publishes_nothing(tmp_path):
