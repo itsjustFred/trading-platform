@@ -7523,6 +7523,42 @@ def test_verify_missing_download_coverage_uses_given_timeframe(monkeypatch):
     assert checked == ["1m"]
 
 
+def test_availability_index_resolves_legacy_symbol_spellings(monkeypatch):
+    """Catalog entries stored under legacy spellings still satisfy canonical
+    requests, and the canonical entry wins over the alias-derived one (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2020-12-31",
+            },
+            {
+                "symbol": "NAS100",
+                "timeframe": "1h",
+                "start": "2021-01-01",
+                "end": "2021-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    assert index[("NAS100", "1h")]["start"] == "2021-01-01"
+    for spelling in ("US100", "NAS100"):
+        result = viewer_app_module._data_check_result(
+            symbol=spelling, timeframe="1h", availability_index=index
+        )
+        assert result["available"] is True
+
+
 def test_ensure_backtest_data_availability_canonicalizes_dukascopy_aliases(monkeypatch):
     """Availability, download and verify must all key on the canonical
     pipeline symbol, not the legacy spelling the caller passed (#488)."""

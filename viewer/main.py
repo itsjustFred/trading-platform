@@ -8245,14 +8245,23 @@ def _normalize_coverage_date(value: str | None) -> str | None:
 
 
 def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
+    from data_tools.dukascopy.convert import canonical_symbol
+
     entries = _aggregate_symbol_timeframe_entries(_cached_catalog_ohlcv_entries())
     index: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in entries:
-        symbol = str(entry.get("symbol") or "").strip().upper()
+        raw_symbol = str(entry.get("symbol") or "").strip().upper()
         timeframe = normalize_timeframe(str(entry.get("timeframe") or "").strip())
-        if not symbol or not timeframe:
+        if not raw_symbol or not timeframe:
             continue
-        index[(symbol, timeframe)] = entry
+        # Legacy spellings in older catalog entries resolve to the canonical
+        # pipeline name so canonicalized requests still find them (#488). An
+        # entry already stored under the canonical name wins over one reached
+        # through an alias.
+        symbol = canonical_symbol(raw_symbol) or raw_symbol
+        key = (symbol, timeframe)
+        if key not in index or symbol == raw_symbol:
+            index[key] = entry
     return index
 
 
@@ -8366,6 +8375,11 @@ def _data_check_result(
     if not normalized_symbol or not normalized_timeframe:
         return {"available": False, "missing_range": {"start": "", "end": ""}}
 
+    # The index is keyed by canonical pipeline names; resolve legacy
+    # spellings so alias and canonical requests see the same coverage (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    normalized_symbol = canonical_symbol(normalized_symbol) or normalized_symbol
     index = availability_index if availability_index is not None else _build_ohlcv_availability_index()
     entry = index.get((normalized_symbol, normalized_timeframe))
     available, missing_range = _check_entry_range_coverage(
