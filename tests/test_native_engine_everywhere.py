@@ -202,3 +202,53 @@ def test_backtest_grid_runs_native_and_fills_buy_at_ask(tmp_path: Path):
     # at the NEXT bar's ask open (bid open + 0.5 spread).
     fill_bar = frame.iloc[3]
     assert entry["entry_price"] == pytest.approx(float(fill_bar["ask_open"]))
+
+
+def _write_strategy(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+
+
+def test_native_run_refuses_vectorbt_only_signal_keys(tmp_path: Path):
+    """A strategy emitting ``entry_stop`` has no faithful engine left (#484).
+
+    The removed vectorbt adapter was the only engine that executed the
+    D2-strict stop-entry fill; native ignores the key, so running such a
+    strategy would silently produce the wrong trade set. The adapter must
+    refuse loudly on every path that reaches it.
+    """
+    from runner.engines.native_adapter import NativeAdapter
+
+    strategy = tmp_path / "entry_stop_strategy.py"
+    _write_strategy(
+        strategy,
+        "import pandas as pd\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    entries = pd.Series(False, index=df.index)\n"
+        "    exits = pd.Series(False, index=df.index)\n"
+        "    indicators = {'entry_stop': pd.Series(0.0, index=df.index)}\n"
+        "    return entries, exits, indicators, []\n",
+    )
+    config = make_backtest_config(start_date="2024-01-01", end_date="2024-01-10")
+
+    with pytest.raises(ValueError, match="entry_stop"):
+        NativeAdapter().run(config, str(strategy))
+
+
+def test_native_run_refuses_atr_sizing_without_stop(tmp_path: Path):
+    """A bare ``atr*`` signal key silently did nothing on native (#484)."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    strategy = tmp_path / "atr_sizing_strategy.py"
+    _write_strategy(
+        strategy,
+        "import pandas as pd\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    entries = pd.Series(False, index=df.index)\n"
+        "    exits = pd.Series(False, index=df.index)\n"
+        "    indicators = {'atr_stop': pd.Series(0.0, index=df.index)}\n"
+        "    return entries, exits, indicators, []\n",
+    )
+    config = make_backtest_config(start_date="2024-01-01", end_date="2024-01-10")
+
+    with pytest.raises(ValueError, match="atr_stop"):
+        NativeAdapter().run(config, str(strategy))
