@@ -153,8 +153,9 @@ def test_get_logger_survives_an_uncreatable_log_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A ``LOG_DIR`` that is a file (or unwritable) must not recurse or crash:
-    the open failure is reported once on stderr and later records do not
-    retry ``_open`` and spam a traceback per record."""
+    the open failure is reported once on stderr, records inside the cool-down
+    window are dropped without retrying, and the console handler keeps
+    emitting."""
     import shared.logging as shared_logging
 
     blocker = tmp_path / "not-a-dir"
@@ -171,11 +172,40 @@ def test_get_logger_survives_an_uncreatable_log_dir(
     assert err.count("cannot open log file") == 1
     assert "RecursionError" not in err
     # Only the first record reached ``handleError``; the second was dropped by
-    # the failed-open guard instead of retrying the open and re-warning.
+    # the cool-down guard instead of retrying the open and re-warning.
     assert err.count("Traceback") <= 1
-    # The file handler gives up, but the console StreamHandler is unaffected:
-    # both records still reach stdout, which is the operator-visible fallback.
+    # The file handler gives up for the cool-down window, but the console
+    # StreamHandler is unaffected: both records still reach stdout, which is
+    # the operator-visible fallback.
     assert captured.out.count("lazy-probe-bad") == 2
+
+
+def test_lazy_handler_retries_the_open_after_the_cooldown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A transient ``LOG_DIR`` failure recovers: once the cool-down window
+    passes the next record retries ``_open`` (and warns again if it fails)."""
+    import shared.logging as shared_logging
+
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(shared_logging, "LOG_DIR", blocker)
+    monkeypatch.setattr(shared_logging, "_loggers", {})
+
+    logger = shared_logging.get_logger("lazy-probe-retry")
+    file_handler = next(
+        handler
+        for handler in logger.handlers
+        if isinstance(handler, shared_logging._LazyRotatingFileHandler)  # noqa: SLF001
+    )
+    file_handler._OPEN_RETRY_SECONDS = 0.0  # noqa: SLF001 - instant cool-down for the test
+
+    logger.info("first record")
+    logger.info("second record")
+
+    err = capsys.readouterr().err
+    # Each record retried the open and produced its own once-per-window warning.
+    assert err.count("cannot open log file") == 2
 
 
 def test_initialize_runtime_only_calls_initialize_sentry() -> None:

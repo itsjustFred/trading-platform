@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sys
+import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -260,16 +261,26 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     when the first record does.
 
     If ``_open`` fails (``LOG_DIR`` is a file or unwritable) the handler warns
-    once on stderr and then drops later records for the file only - there is
-    deliberately no retry, so a transient failure does not spam a traceback
-    per record. File-log recovery requires a restart; the logger's console
-    ``StreamHandler`` is unaffected and keeps emitting to stdout/stderr.
+    once on stderr, drops records for a cool-down window, then retries the
+    open - at most one retry (and one fresh warning) per
+    ``_OPEN_RETRY_SECONDS``, so a transient failure recovers on its own while
+    a permanent one cannot spam a traceback per record. The logger's console
+    ``StreamHandler`` is unaffected throughout and keeps emitting.
     """
 
+    _OPEN_RETRY_SECONDS = 60.0
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # ``delay`` is forced: without it RotatingFileHandler opens the file
+        # in __init__, restoring the import-time disk I/O this class removes.
+        # ``delay`` is the 6th positional parameter, so only callers passing
+        # fewer positionals can be overridden via kwargs.
+        if len(args) <= 5:
+            kwargs["delay"] = True
         super().__init__(*args, **kwargs)
         self._warned = False
         self._open_failed = False
+        self._open_failed_at = 0.0
 
     def _warn_once(self, message: str) -> None:
         # stderr bypasses the logging system: a logger here could recurse back
@@ -286,16 +297,20 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # LOG_DIR pointing at a file or an unwritable path must not fail
             # silently at first emit.
             self._open_failed = True
+            self._open_failed_at = time.monotonic()
             self._warn_once(f"cannot open log file {self.baseFilename}: {exc}\n")
             raise
 
     def emit(self, record: logging.LogRecord) -> None:
         # ``delay=True`` retries ``_open`` on every record while ``stream`` is
-        # None; once it has failed the outcome will not change within a
-        # record's lifetime, so stop retrying instead of emitting a traceback
-        # per record. The first failure already produced a stderr warning.
+        # None; once it has failed, drop records for a cool-down window and
+        # then allow one retry, so a transient failure recovers while a
+        # permanent one produces at most one warning+traceback per window.
         if self._open_failed:
-            return
+            if time.monotonic() - self._open_failed_at < self._OPEN_RETRY_SECONDS:
+                return
+            self._open_failed = False
+            self._warned = False
         super().emit(record)
 
 
