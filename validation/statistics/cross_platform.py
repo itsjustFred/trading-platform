@@ -522,13 +522,20 @@ def _meta_report_period(meta: Any) -> tuple[datetime, datetime] | None:
     if not isinstance(period, dict):
         return None
     try:
-        start = datetime.fromisoformat(str(period["start"])).replace(
-            tzinfo=timezone.utc
-        )
-        end = datetime.fromisoformat(str(period["end"])).replace(tzinfo=timezone.utc)
+        start = _iso_to_utc(period["start"])
+        end = _iso_to_utc(period["end"])
     except (KeyError, TypeError, ValueError):
         return None
     return start, end
+
+
+def _iso_to_utc(value: Any) -> datetime:
+    """Parse an ISO timestamp to UTC, converting aware values instead of
+    re-labelling them (the importer stores naive UTC dates)."""
+    parsed = datetime.fromisoformat(str(value))
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc)
+    return parsed.replace(tzinfo=timezone.utc)
 
 
 def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:

@@ -41,11 +41,13 @@ def decode_report_html(raw_bytes: bytes) -> str:
     """Decode an MT5 HTML report: UTF-16 by BOM, else UTF-8 (BOM stripped).
 
     utf-8-sig also accepts plain UTF-8 and strips a UTF-8 BOM, which would
-    otherwise stick to the first cell's label.
+    otherwise stick to the first cell's label. Decoding is strict: a
+    truncated or corrupt report must fail loudly rather than import
+    replacement characters as labels or numbers.
     """
     if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw_bytes.decode("utf-16", errors="replace")
-    return raw_bytes.decode("utf-8-sig", errors="replace")
+        return raw_bytes.decode("utf-16")
+    return raw_bytes.decode("utf-8-sig")
 
 
 def detect_report_locale_cells(cells: list[str]) -> bool:

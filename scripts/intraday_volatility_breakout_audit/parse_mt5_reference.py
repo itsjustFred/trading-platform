@@ -251,12 +251,29 @@ def _value_after_label(row: list[str], label_index: int) -> str | None:
 
 
 def _find_summary_value(tables: list[list[list[str]]], label: str) -> str | None:
+    # Prefix matching is allowed ("Gewonnene Trades" heads the longer cell
+    # "Gewonnene Trades (in % von Gesamt):"), but only at a word boundary so
+    # a label cannot latch onto an unrelated longer label. Every match must
+    # yield the same value, otherwise the report layout is ambiguous and the
+    # cross-check must not silently pick one.
+    matches: list[str | None] = []
     for table in tables:
         for row in table:
             for j, cell in enumerate(row):
-                if cell.strip().startswith(label):
-                    return _value_after_label(row, j)
-    return None
+                text = cell.strip()
+                if text != label and not (
+                    text.startswith(label)
+                    and text[len(label) : len(label) + 1] in (" ", "(", ":")
+                ):
+                    continue
+                matches.append(_value_after_label(row, j))
+    distinct = {value for value in matches}
+    if len(distinct) > 1:
+        raise ValueError(
+            f"summary label {label!r} matched cells with different values: "
+            f"{sorted(v for v in distinct if v is not None)!r}"
+        )
+    return matches[0] if matches else None
 
 
 def parse_report_summary(report_path: pathlib.Path) -> dict:

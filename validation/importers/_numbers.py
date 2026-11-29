@@ -29,6 +29,9 @@ def detect_decimal_comma_evidence(values: list[str | None]) -> bool | None:
     German convention; an ASCII grouped value ("12,345.67") selects the
     ASCII convention. Conflicting evidence raises ``ValueError``; ambiguous
     or ungrouped values decide nothing (None).
+
+    ``None`` is NOT "ASCII": callers must apply their own fallback
+    (e.g. UI-language labels) before defaulting to the ASCII convention.
     """
     detected: bool | None = None
     for raw in values:
