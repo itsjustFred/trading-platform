@@ -52,7 +52,8 @@ type ContributionSort = {
   direction: "asc" | "desc";
 };
 
-// Sortable contribution columns whose values are measurements. An
+// Sortable contribution columns whose values are measurements — keep in
+// sync with the numeric fields the contributions endpoint publishes. An
 // unmeasured metric (null) sorts after every measured value in both
 // directions — it is not a measured 0. String columns are not listed.
 const NUMERIC_CONTRIBUTION_SORT_KEYS = new Set<keyof PortfolioContribution>([

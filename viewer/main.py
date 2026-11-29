@@ -7205,7 +7205,6 @@ def _new_contribution_bucket(
         "pnl_total": 0.0,
         "pnl_contribution": 0.0,
         "pnl_contribution_pct": 0.0,
-        "metric_weight": 0.0,
         "sharpe_sum": 0.0,
         "psr_sum": 0.0,
         "p_value_sum": 0.0,
@@ -7312,7 +7311,6 @@ def _fold_metric_sums(
 ) -> None:
     """Accumulate weighted metric sums into the group bucket."""
     metric_weight = max(weight, 0.000001)
-    bucket["metric_weight"] = _safe_float(bucket.get("metric_weight"), 0.0) + metric_weight
     for key in _FOLDABLE_CONTRIBUTION_METRICS:
         numeric = _optional_float(metrics.get(key))
         if numeric is None:
@@ -7326,7 +7324,12 @@ def _fold_metric_sums(
 
 
 def _folded_metric(bucket: dict[str, Any], key: str) -> float | None:
-    """Weighted mean of one folded metric, or None when nothing was measured."""
+    """Weighted mean of one folded metric, or None when nothing was measured.
+
+    The denominator MUST be the per-metric ``{key}_weight`` accumulated only
+    over components that measured ``key`` — never a bucket-wide weight, or an
+    unmeasured metric would be averaged in as 0.
+    """
     weight = _safe_float(bucket.get(f"{key}_weight"), 0.0)
     if weight <= 0:
         return None
