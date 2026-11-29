@@ -144,11 +144,11 @@ Consequence of the corrected notional cap: `RiskConfig` accepts
 `max_notional_per_trade` above 1 — that is leverage, bounded by the broker
 maximum for the account and asset (#240; `risk/config.py` validates only
 `> 0`, the effective ceiling is `min(configured, broker_max_leverage)` with an
-undeterminable maximum failing closed to 1x). On a 100-USD account
-0.01 lot EURUSD (~1,100 USD notional) is already above the default 1.0 cap
-on a small account, so such entries are refused (below `minVolume`) unless
-the deployment raises `max_notional_per_trade` above 1 and the broker
-maximum allows it.
+undeterminable maximum failing closed to 1x). On a 100-USD account the
+default 1.0 cap is 100 USD of order notional, so 0.01 lot EURUSD
+(~1,100 USD notional) is already above it — such entries are refused
+(below `minVolume`) unless the deployment raises
+`max_notional_per_trade` above 1 and the broker maximum allows it.
 
 ## Single Level Resolver (#125)
 
