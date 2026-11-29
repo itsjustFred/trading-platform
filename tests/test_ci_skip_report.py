@@ -745,6 +745,34 @@ def test_a_drifted_fakes_contract_set_fails_the_import(
         importlib.reload(skip_report)
 
 
+def test_a_removed_fakes_contract_module_fails_the_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other drift direction: a renamed or deleted contract module.
+
+    ``_discovered_tests != _FAKES_FLOOR`` must fire when the on-disk set
+    shrinks below the floor too — a module that vanished would otherwise
+    stop being money-path with no signal.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    drifted = [Path("/nonexistent/test_alpaca.py")]
+    real_rglob = Path.rglob
+
+    def rglob(self: Path, pattern: str):
+        if self == skip_report._FAKES_TEST_DIR:
+            return iter(drifted)
+        return real_rglob(self, pattern)
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+    try:
+        with pytest.raises(RuntimeError, match="contract-module set changed"):
+            importlib.reload(skip_report)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(skip_report)
+
+
 def test_is_allowed_skip_is_scoped_to_the_emitting_module() -> None:
     trade_engine = "tests.test_trade_engine"
     diff_ref = "tests.test_differential_reference_strategies"
