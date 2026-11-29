@@ -424,8 +424,10 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
 def test_data_download_rejects_dates_before_genesis_for_alias(viewer_client, tmp_path):
     """Legacy spellings resolve to canonical names before the genesis lookup;
     without that the start-date guard is skipped (#488)."""
+    # The file may still carry the legacy spelling; the index normalizes it
+    # to the canonical name the pipeline publishes.
     (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
-        "NAS100": {
+        "US100": {
             "m1": "2015-01-01",
         },
     }))

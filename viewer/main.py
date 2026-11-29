@@ -23,7 +23,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
@@ -15591,14 +15591,15 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
                     + ", ".join(unserved)
                 ),
             )
-        # The pipeline parses start/end as dates; reject malformed values
-        # here so the request fails with 400 instead of crashing the task.
+        # The pipeline's date parser accepts ISO datetimes as well as dates;
+        # reject malformed values here so the request fails with 400 instead
+        # of crashing the task.
         for label, value in (("start", request.start), ("end", request.end)):
             text = str(value or "").strip()
             if not text:
                 continue
             try:
-                date.fromisoformat(text)
+                datetime.fromisoformat(text)
             except ValueError as exc:
                 raise HTTPException(
                     status_code=400,

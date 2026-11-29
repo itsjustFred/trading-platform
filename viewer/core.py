@@ -1199,9 +1199,14 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
         logger.warning("Invalid Dukascopy genesis payload in %s", genesis_path)
         return {}
 
+    from data_tools.dukascopy.convert import canonical_symbol
+
     normalized: dict[str, dict[str, str]] = {}
     for raw_symbol, raw_value in data.items():
-        symbol = str(raw_symbol).upper()
+        # Genesis files may still carry legacy spellings (US100); key the
+        # index by the canonical name the pipeline publishes so lookups by
+        # either spelling hit the same entry (#488).
+        symbol = canonical_symbol(str(raw_symbol)) or str(raw_symbol).upper()
         if isinstance(raw_value, dict):
             timeframe_map = {
                 _normalize_dukascopy_genesis_timeframe(str(timeframe)): str(genesis)
@@ -1209,9 +1214,9 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
                 if str(genesis).strip()
             }
             if timeframe_map:
-                normalized[symbol] = dict(sorted(timeframe_map.items()))
+                normalized.setdefault(symbol, {}).update(timeframe_map)
         elif str(raw_value).strip():
-            normalized[symbol] = {"default": str(raw_value)}
+            normalized.setdefault(symbol, {})["default"] = str(raw_value)
     return normalized
 
 
@@ -1240,9 +1245,14 @@ def _collect_dukascopy_genesis(
         seen_timeframes.add(normalized)
         requested_timeframes.append(normalized)
 
+    from data_tools.dukascopy.convert import canonical_symbol
+
     coverage: dict[str, dict[str, dict[str, str | bool | None]]] = {}
     for symbol in requested_symbols:
-        symbol_data = genesis_index.get(symbol, {})
+        # The index is keyed by canonical names; resolve legacy spellings so
+        # coverage lookups hit the same entry the download guard uses (#488).
+        lookup = canonical_symbol(symbol) or symbol
+        symbol_data = genesis_index.get(lookup, {})
         timeframe_map: dict[str, dict[str, str | bool | None]] = {}
         for timeframe in requested_timeframes:
             raw_start = symbol_data.get(timeframe)
