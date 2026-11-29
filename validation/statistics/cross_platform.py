@@ -13,6 +13,7 @@ report was produced on instead of assuming a fixed timezone.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,8 @@ import pandas as pd
 
 from shared.models import BacktestResult
 from validation.importers.mt5_html import MT5HTMLImporter
+
+logger = logging.getLogger(__name__)
 
 AUDIT_METRICS = ("trade_count", "win_rate", "net_profit", "cagr", "sharpe_ratio")
 REFERENCE_RISK_FREE_RATE = 0.0
@@ -452,6 +455,18 @@ def _normalize_mt5_stats(
     meta = raw_metadata.get("parsed_meta", {}) if isinstance(raw_metadata, dict) else {}
     initial_capital = _safe_float(meta.get("initial_capital"))
     period = _meta_report_period(meta)
+    if (
+        normalized["cagr"] is None
+        and initial_capital
+        and normalized["net_profit"] is not None
+        and period is None
+    ):
+        # Every other CAGR input is present but the report period is not:
+        # the row will silently lack CAGR, so make the gap observable.
+        logger.warning(
+            "MT5 reference has no parsed report_period; CAGR cannot be "
+            "derived and will be absent from the parity matrix."
+        )
     if (
         normalized["cagr"] is None
         and initial_capital
