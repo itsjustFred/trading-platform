@@ -967,6 +967,9 @@ def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
         (["-o", "workers=4"], {}),
         # Parallelism can also arrive purely through the environment.
         ([], {"PARALLEL": "4"}),
+        # Flags supplied through the environment's pytest options channel
+        # parse into the same option namespace an ini file would feed.
+        ([], {"PYTEST_" "ADDOPTS": "-n 2"}),
         ([], {"CI_PARALLEL": "4"}),
         ([], {"N_JOBS": "4"}),
         ([], {"XDIST_NUM_WORKERS": "gw0"}),

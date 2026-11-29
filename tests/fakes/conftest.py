@@ -5,10 +5,10 @@ them under a parallel pytest runner would race. Refuse any worker request
 here so a future CI speed-up cannot silently parallelise these contract
 tests, whichever plugin or spelling asks for it.
 
-Coverage, honestly stated: the guard inspects registered option names,
-raw CLI args (which include environment- and ini-supplied options —
-pytest expands both into ``config.args``), ini/``-o`` keys, and the
-environment. It is vocabulary-based, not proof: a parallel runner whose
+Coverage, honestly stated: the guard inspects the parsed option
+namespace — where pytest places flags supplied through ini files or
+the environment — plus raw args, ini/``-o`` keys, and the environment
+itself. It is vocabulary-based, not proof: a parallel runner whose
 option, ini key and env var all avoid the suspect words would slip past.
 That residual is accepted because pytest has no built-in parallelism —
 activation always flows through one of those channels — and the
