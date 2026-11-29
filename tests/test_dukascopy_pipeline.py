@@ -787,6 +787,24 @@ def test_every_canonical_symbol_has_a_store_asset_class():
         assert pipeline.asset_class_for(symbol), symbol
 
 
+def test_canonical_names_map_to_unique_instrument_codes():
+    """``_resolve_symbol`` picks the first code for a canonical name, so each
+    canonical name must be served by exactly one Dukascopy instrument code —
+    otherwise a second spelling with a different price factor would silently
+    rescale bars."""
+    names = [name for name, _factor in convert.INSTRUMENTS.values()]
+    assert len(names) == len(set(names))
+    for name in names:
+        assert pipeline._resolve_symbol(name) is not None
+
+
+def test_exclusive_end_for_inclusive_bounds():
+    assert pipeline.exclusive_end_for_inclusive(None) is None
+    assert pipeline.exclusive_end_for_inclusive("") is None
+    assert pipeline.exclusive_end_for_inclusive("   ") is None
+    assert pipeline.exclusive_end_for_inclusive("2026-01-02") == "2026-01-03"
+
+
 def test_index_symbol_gets_indices_asset_class(tmp_path):
     data = tmp_path / "data"
     root = ohlcv_store.source_dir(data, "dukascopy")

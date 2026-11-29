@@ -15626,8 +15626,7 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
         # request for tick/s1/m30/mn1 cannot be served and must fail loudly
         # instead of silently writing the wrong layout (#488).
         unsupported = sorted(
-            {timeframe for timeframe in request.timeframe_list}
-            - _dukascopy_pipeline_timeframes()
+            set(request.timeframe_list) - _dukascopy_pipeline_timeframes()
         )
         if unsupported:
             raise HTTPException(

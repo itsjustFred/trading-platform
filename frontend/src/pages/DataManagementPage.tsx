@@ -262,11 +262,12 @@ function entrySources(entry: DataSymbolEntry): string[] {
 }
 
 function entryAssetClasses(entry: DataSymbolEntry): string[] {
-  const values = entry.asset_classes?.length
-    ? entry.asset_classes
-    : entry.asset_class
-      ? [entry.asset_class]
-      : [];
+  let values: string[] = [];
+  if (entry.asset_classes?.length) {
+    values = entry.asset_classes;
+  } else if (entry.asset_class) {
+    values = [entry.asset_class];
+  }
   return values.map((value) => value.trim().toLowerCase()).filter(Boolean);
 }
 
@@ -337,10 +338,10 @@ function preferredTimeframes(entries: DataSymbolEntry[]) {
 }
 
 function primarySource(entries: DataSymbolEntry[], category: string) {
-  const uniqueSources = [
-    ...new Set(entries.flatMap(entrySources)),
-  ].filter((source) => source !== "mixed");
-  return uniqueSources[0] || categoryDefaultSource(category);
+  const primary = [...new Set(entries.flatMap(entrySources))].find(
+    (source) => source !== "mixed",
+  );
+  return primary || categoryDefaultSource(category);
 }
 
 function backdropStyle(): CSSProperties {

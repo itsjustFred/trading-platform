@@ -557,6 +557,8 @@ def exclusive_end_for_inclusive(end: str | date | None) -> str | None:
     the pipeline fetch window is ``[start, end)``. ``None`` stays ``None``
     (pipeline default: through the last complete UTC day).
     """
+    if end is None or not str(end).strip():
+        return None
     parsed = _parse_date(end)
     if parsed is None:
         return None
