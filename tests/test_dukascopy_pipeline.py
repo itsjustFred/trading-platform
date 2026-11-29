@@ -821,6 +821,13 @@ def test_parse_date_normalizes_datetime_inputs():
     assert pipeline.exclusive_end_for_inclusive(
         datetime(2026, 1, 2, 13, 45, tzinfo=timezone.utc)
     ) == "2026-01-03"
+    # Aware datetimes resolve to the UTC day, not the wall-clock day (#488).
+    assert pipeline._parse_date(
+        "2026-01-02T23:30:00+02:00"
+    ) == date(2026, 1, 2)
+    assert pipeline._parse_date(
+        "2026-01-03T00:30:00+02:00"
+    ) == date(2026, 1, 2)
 
 
 def test_index_symbol_gets_indices_asset_class(tmp_path):

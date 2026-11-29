@@ -562,13 +562,19 @@ def _merge_missing_days(entry: dict, missing: dict[str, list[str]]) -> None:
 def _parse_date(value: str | date | None) -> date | None:
     if value is None or not str(value).strip():
         return None
-    # datetime is a date subclass; normalize it to the day callers mean.
+    # datetime is a date subclass; normalize it to the UTC day callers mean.
+    # A timezone-aware value must be converted before taking .date() or the
+    # wall-clock date can shift the fetch window by a day (#488).
     if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
+        parsed = value
+    elif isinstance(value, date):
         return value
-    # Accept ISO datetimes as well as dates; callers only ever mean the day.
-    return datetime.fromisoformat(str(value).strip()).date()
+    else:
+        # Accept ISO datetimes as well as dates; callers only ever mean the day.
+        parsed = datetime.fromisoformat(str(value).strip())
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.date()
 
 
 def exclusive_end_for_inclusive(end: str | date | None) -> str | None:
