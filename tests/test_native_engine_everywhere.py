@@ -1,0 +1,188 @@
+"""Native engine on every backtest path (#484, maintainer decision 2026-11-29).
+
+Single backtests, optimization, grid / walk-forward / matrix and the API
+paths the frontend calls all run on the native engine, so bid/ask fills from
+#483 apply everywhere. These tests pin the *selection* defaults: each entry
+point resolves to ``native`` unless the caller explicitly asks for another
+engine, and a grid run on two-sided data fills a market buy at the ask.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from runner import optimizer
+from runner.backtest_grid import run_backtest_grid
+from runner.backtest_matrix import run_strategy_grid as matrix_run_strategy_grid
+from runner.cli import build_parser
+from runner.grid_tester import run_strategy_grid as grid_tester_run_strategy_grid
+from runner.walkforward import run_walkforward
+from shared.models import BacktestMeta, BacktestResult
+from shared.strategy_registry import StrategyEntry
+from tests.builders import make_backtest_config
+from tests.helpers import write_ohlcv
+
+
+def test_cli_run_engine_defaults_to_native():
+    args = build_parser().parse_args(["run", "--strategy", "strategies/x/x.py"])
+    assert args.engine == "native"
+
+
+def test_cli_walkforward_engine_defaults_to_native():
+    args = build_parser().parse_args(["walkforward", "--strategy", "strategies/x/x.py"])
+    assert args.engine == "native"
+
+
+def test_cli_grid_engine_defaults_to_native():
+    args = build_parser().parse_args(["grid", "--strategy", "strategies/x/x.py"])
+    assert args.engine == "native"
+
+
+def test_backtest_grid_default_engine_is_native():
+    assert (
+        inspect.signature(run_backtest_grid).parameters["engine"].default == "native"
+    )
+
+
+def test_grid_tester_default_engine_is_native():
+    assert (
+        inspect.signature(grid_tester_run_strategy_grid)
+        .parameters["engine_name"]
+        .default
+        == "native"
+    )
+
+
+def test_backtest_matrix_grid_default_engine_is_native():
+    assert (
+        inspect.signature(matrix_run_strategy_grid)
+        .parameters["engine_name"]
+        .default
+        == "native"
+    )
+
+
+def test_walkforward_default_engine_is_native():
+    assert (
+        inspect.signature(run_walkforward).parameters["engine_name"].default
+        == "native"
+    )
+
+
+def test_strategy_entry_engine_defaults_to_native(tmp_path: Path):
+    entry = StrategyEntry(
+        slug="plain",
+        file_path=tmp_path / "plain.py",
+        relative_file="plain.py",
+        directory=tmp_path,
+        documentation_path=None,
+        meta={},
+    )
+    assert entry.engine == "native"
+
+
+def test_optimizer_accepts_native_base_backtest(monkeypatch, tmp_path: Path):
+    """The optimizer's engine gate must admit native base backtests (#484)."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    monkeypatch.setattr(optimizer, "BACKTESTS_DIR", backtests_dir)
+
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="bt_native_base",
+            created_at="2026-01-01T00:00:00+00:00",
+            engine="native",
+            strategies=["no_such_strategy_slug"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-06-30",
+            data={"symbols": ["EURUSD"], "timeframes": ["1h"]},
+            risk_per_trade_pct=0.01,
+        ),
+        trades=[],
+    )
+    result.save(backtests_dir / "bt_native_base.trades.json")
+
+    config = optimizer.OptimizationConfig(
+        base_backtest_id="bt_native_base",
+        target_metric="sharpe",
+        n_trials=1,
+    )
+    # Past the engine gate the run fails resolving the strategy file — the
+    # pre-#484 gate rejected every non-vectorbt base backtest up front.
+    with pytest.raises(FileNotFoundError, match="no_such_strategy_slug"):
+        optimizer.run_optimization(config)
+
+
+def _two_sided_frame(periods: int = 40) -> pd.DataFrame:
+    stamps = pd.date_range("2024-01-02", periods=periods, freq="h", tz="UTC")
+    close = [100.0 + (i % 7) * 0.1 for i in range(periods)]
+    frame = pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": close,
+            "high": [c + 0.3 for c in close],
+            "low": [c - 0.3 for c in close],
+            "close": close,
+            "volume": [1000.0] * periods,
+        }
+    )
+    for name in ("open", "high", "low", "close"):
+        frame[f"ask_{name}"] = frame[name] + 0.5
+    return frame
+
+
+def _buy_once_strategy(path: Path) -> None:
+    path.write_text(
+        "import pandas as pd\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    entries = pd.Series(False, index=df.index)\n"
+        "    exits = pd.Series(False, index=df.index)\n"
+        "    entries.iloc[2] = True\n"
+        "    exits.iloc[10] = True\n"
+        "    return entries, exits, {}, []\n",
+        encoding="utf-8",
+    )
+
+
+def test_backtest_grid_runs_native_and_fills_buy_at_ask(tmp_path: Path):
+    """End-to-end: a default grid cell runs native and buys at the ask (#484)."""
+    strategy = tmp_path / "buy_once.py"
+    _buy_once_strategy(strategy)
+    data_dir = tmp_path / "data"
+    frame = _two_sided_frame()
+    write_ohlcv(data_dir, "EURUSD", frame, timeframe="1h", source="test_source")
+
+    summary = run_backtest_grid(
+        strategy=str(strategy),
+        symbols=["EURUSD"],
+        timeframes=["1h"],
+        start="2024-01-02",
+        end="2024-01-04",
+        capital=100_000.0,
+        risk_pct=0.01,
+        params={"fees": "zero", "slippage": "none"},
+        output_dir=tmp_path / "grid_out",
+        data_dir=str(data_dir),
+        save_sqlite=False,
+        skip_existing=False,
+    )
+
+    runs = summary["runs"]
+    assert len(runs) == 1
+    assert runs[0]["status"] == "ok", runs[0]
+    output = Path(runs[0]["output"])
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["meta"]["engine"] == "native"
+
+    trades = payload["trades"]
+    assert trades, "expected the buy-once strategy to trade"
+    entry = trades[0]
+    # The signal fires on bar index 2; the native engine fills the market buy
+    # at the NEXT bar's ask open (bid open + 0.5 spread).
+    fill_bar = frame.iloc[3]
+    assert entry["entry_price"] == pytest.approx(float(fill_bar["ask_open"]))
