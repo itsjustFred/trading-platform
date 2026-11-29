@@ -1245,7 +1245,7 @@ def test_daily_returns_moments_agree_with_the_reported_psr():
         n=1,
         var_sr=0.0,
     )
-    psr = _probabilistic_sharpe(_daily_returns_series_from_equity_curve(curve), 0.0)
+    psr = _probabilistic_sharpe(_daily_returns_series_from_equity_curve(curve))
     assert psr is not None
     assert dsr == pytest.approx(psr)
 

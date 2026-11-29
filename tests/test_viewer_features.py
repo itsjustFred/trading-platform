@@ -4560,6 +4560,33 @@ def test_measured_sort_field_sets_cover_every_numeric_sort_field():
     }
 
 
+def test_backtests_run_returns_400_for_unloadable_strategy_meta(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A strategy whose STRATEGY_META cannot be loaded is a client-fixable
+    refusal (400), not a 500 — resolve_strategy_parameters now fails loud."""
+    import viewer.main as viewer_app_module
+
+    bad_strategy = tmp_path / "bad_meta_strategy.py"
+    bad_strategy.write_text("STRATEGY_META = object()\n", encoding="utf-8")
+    monkeypatch.setattr(
+        viewer_app_module, "_strategy_path", lambda _name: bad_strategy
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "bad_meta_strategy.py",
+            "engine": "native",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "parameters": {},
+        },
+    )
+    assert response.status_code == 400
+    assert "cannot resolve strategy parameters" in response.json()["detail"]
+
+
 def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
 

@@ -265,7 +265,7 @@ def compute_stats(
                     undefined_metrics.add("sharpe_ratio")
                 if sortino_ratio is None:
                     undefined_metrics.add("sortino_ratio")
-                psr = _probabilistic_sharpe(returns_series, sharpe_ratio)
+                psr = _probabilistic_sharpe(returns_series)
         else:
             if return_frequency == "daily" and len(daily_returns) > 1:
                 sharpe_ratio = _sharpe_manual(
@@ -274,7 +274,7 @@ def compute_stats(
                 sortino_ratio = _sortino_manual(
                     daily_returns, risk_free_rate, periods_per_year=annualization_periods
                 )
-                psr = _probabilistic_sharpe_manual(daily_returns, sharpe_ratio)
+                psr = _probabilistic_sharpe_manual(daily_returns)
             elif return_frequency == UNKNOWN_RETURN_FREQUENCY:
                 pass  # ratios already declared undefined above; p_value is period-free
             else:
@@ -1313,7 +1313,7 @@ def _sortino_manual(
 
 
 def _probabilistic_sharpe(
-    returns_series: pd.Series, _sharpe_unused: float | None, sr_benchmark: float = 0.0
+    returns_series: pd.Series, sr_benchmark: float = 0.0
 ) -> float | None:
     """Probabilistic Sharpe Ratio using returns series (QuantStats path).
     PSR = Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))
@@ -1337,7 +1337,7 @@ def _probabilistic_sharpe(
 
 
 def _probabilistic_sharpe_manual(
-    returns: list[float], _sharpe_unused: float | None, sr_benchmark: float = 0.0
+    returns: list[float], sr_benchmark: float = 0.0
 ) -> float | None:
     """PSR from raw returns list (manual fallback). Uses per-observation SR."""
     n = len(returns)

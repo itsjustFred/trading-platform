@@ -11230,7 +11230,12 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
 
     engine = str(payload.engine or "native").strip() or "native"
     if engine.casefold() == "native":
-        parameter_errors = native_strategy_parameter_errors(strategy_path, params)
+        try:
+            parameter_errors = native_strategy_parameter_errors(strategy_path, params)
+        except ValueError as exc:
+            # Unreadable/non-literal STRATEGY_META is a client-fixable refusal,
+            # not a server fault.
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if parameter_errors:
             raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
     timeframe = normalize_timeframe(str(payload.timeframe or "1d"))
