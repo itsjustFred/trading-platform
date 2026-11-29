@@ -75,6 +75,14 @@ logger = logging.getLogger(__name__)
 #: The OHLCV store source this pipeline owns.
 SOURCE = "dukascopy"
 
+#: Whether ``update_dataset`` honours request scoping (symbol subsets,
+#: timeframe selection, date bounds beyond its own window logic). While
+#: ``False`` every download publishes the same full dataset, so the viewer
+#: collapses scope fields out of the single-flight key; flipping this to
+#: ``True`` without updating that keying would silently merge differently
+#: scoped requests into one task (#488).
+SUPPORTS_SCOPED_FETCH = False
+
 #: First day of the published dataset (matches the R2 mirror).
 DATASET_START = date(2015, 1, 1)
 MANIFEST_NAME = "manifest.json"

@@ -1906,6 +1906,28 @@ def test_dukascopy_request_key_ignores_pipeline_irrelevant_options(overrides):
     assert different_key == baseline_key
 
 
+def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch):
+    """If the pipeline ever honours scoped fetching, differently scoped
+    requests must not share a single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    monkeypatch.setattr(dukascopy_pipeline, "SUPPORTS_SCOPED_FETCH", True)
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    assert viewer_app_module._download_request_key_for_source(
+        identity
+    ) != viewer_app_module._download_request_key_for_source(
+        {**identity, "timeframes": ["h1"]}
+    )
+
+
 def test_download_request_key_collapses_jforex_alias():
     """A "jforex" identity that bypasses _prepare_download_request must still
     share the dukascopy single-flight key (#488)."""

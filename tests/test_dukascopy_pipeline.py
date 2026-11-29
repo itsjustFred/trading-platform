@@ -1775,11 +1775,17 @@ def test_rebuild_manifest_collapses_alias_keys(tmp_path):
     canonical symbol instead of keeping a second dataset entry (#488)."""
     manifest = {
         "NAS100": {
-            "files": {"NAS100_M1.parquet": {"rows": 10}},
+            "files": {
+                "NAS100_M1.parquet": {"rows": 10},
+                "NAS100_H1.parquet": {"rows": 3},
+            },
             "missing_days_bid": ["2024-01-02"],
         },
         "US100": {
-            "files": {"US100_M1.parquet": {"rows": 5}},
+            "files": {
+                "US100_M1.parquet": {"rows": 5},
+                "NAS100_M1.parquet": {"rows": 999},
+            },
             "missing_days_ask": ["2024-01-03"],
         },
     }
@@ -1788,8 +1794,11 @@ def test_rebuild_manifest_collapses_alias_keys(tmp_path):
 
     assert set(rebuilt) == {"NAS100"}
     entry = rebuilt["NAS100"]
-    assert "NAS100_M1.parquet" in entry["files"]
     assert "US100_M1.parquet" in entry["files"]
+    # The canonical entry wins on conflicting file keys; missing-day lists
+    # from both spellings are unioned.
+    assert entry["files"]["NAS100_M1.parquet"] == {"rows": 10}
+    assert entry["files"]["NAS100_H1.parquet"] == {"rows": 3}
     assert entry["missing_days_bid"] == ["2024-01-02"]
     assert entry["missing_days_ask"] == ["2024-01-03"]
 

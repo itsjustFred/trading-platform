@@ -4881,22 +4881,26 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         # a bug: a differently scoped request would merge into the running one.
         request_identity.update(symbols=[], timeframes=[], start=None, end=None)
     if source == "dukascopy":
-        # The pipeline always publishes its full timeframe set, both price
-        # sides, and manages its own pacing: offer side, merge flags,
-        # batch/pause and timeout cannot change the outcome, and timeframe
-        # selection is validation-only, so they all collapse out of the key
-        # (#488). If the pipeline ever gains scoped fetching, this collapse
-        # must be revisited first: the scoped fields have to stay in the key
-        # or differently scoped requests would silently share one task.
-        request_identity.update(
-            timeframes=[],
-            price_type="",
-            merge_tick=False,
-            merge_s1=False,
-            batch_size=0,
-            pause_ms=0,
-            options={},
-        )
+        # The pipeline publishes its full timeframe set, both price sides,
+        # and manages its own pacing while SUPPORTS_SCOPED_FETCH is False:
+        # offer side, merge flags, batch/pause, timeout and the
+        # validation-only timeframe selection cannot change the outcome, so
+        # they all collapse out of the key (#488). The collapse is gated on
+        # the pipeline capability flag — if scoped fetching ever lands, the
+        # scoped fields stay in the key or differently scoped requests would
+        # silently share one task.
+        from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+        if not dukascopy_pipeline.SUPPORTS_SCOPED_FETCH:
+            request_identity.update(
+                timeframes=[],
+                price_type="",
+                merge_tick=False,
+                merge_s1=False,
+                batch_size=0,
+                pause_ms=0,
+                options={},
+            )
     return legacy_viewer._download_request_key(request_identity)
 
 
