@@ -96,6 +96,23 @@ def cmd_update(args: argparse.Namespace) -> int:
         _close_alert_sink()
 
 
+def _symbols_arg(value: str) -> str:
+    """Reject unknown ``--symbols`` spellings before the pipeline runs."""
+    from data_tools.dukascopy.convert import CANONICAL_SYMBOLS, canonical_symbol
+
+    unknown = [
+        symbol
+        for symbol in (part.strip() for part in value.split(","))
+        if symbol and canonical_symbol(symbol) is None
+    ]
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"unknown Dukascopy symbol(s): {', '.join(unknown)}; "
+            f"served: {', '.join(CANONICAL_SYMBOLS)}"
+        )
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m data_tools.dukascopy")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -106,7 +123,11 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="OHLCV store root (DATA_DIR); dataset lives at <data-dir>/ohlcv/dukascopy",
     )
-    up.add_argument("--symbols", help="Comma-separated canonical names or Dukascopy codes")
+    up.add_argument(
+        "--symbols",
+        type=_symbols_arg,
+        help="Comma-separated canonical names or Dukascopy codes",
+    )
     up.add_argument("--full", action="store_true", help="Rebuild all history from 2015-01-01")
     up.add_argument(
         "--bootstrap",

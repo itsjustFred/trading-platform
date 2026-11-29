@@ -1457,17 +1457,41 @@ def test_download_subcommand_removed():
 
 def test_update_cli_failure_emits_alert(monkeypatch, tmp_path):
     import data_tools.dukascopy.__main__ as cli
+    from data_tools.dukascopy import pipeline
 
     alerts = []
     monkeypatch.setattr(cli, "_emit_alert", lambda msg, **kw: alerts.append(msg))
     monkeypatch.setattr(cli, "_alert_sink", lambda: None)
     monkeypatch.setattr(cli, "_close_alert_sink", lambda: None)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("pipeline exploded")
+
+    monkeypatch.setattr(pipeline, "update_dataset", _boom)
     # shared.constants must be imported so .env is loaded before alerts/upload.
     rc = cli.main(
-        ["update", "--data-dir", str(tmp_path / "ds2"), "--symbols", "NOTASYMBOL"]
+        ["update", "--data-dir", str(tmp_path / "ds2"), "--symbols", "EURUSD"]
     )
     assert rc == 1
     assert alerts
+
+
+def test_update_cli_rejects_unknown_symbols(tmp_path):
+    """``--symbols`` spellings the pipeline cannot serve fail at argument
+    parsing with the served list, not deep inside update_dataset (#488)."""
+    import data_tools.dukascopy.__main__ as cli
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(
+            [
+                "update",
+                "--data-dir",
+                str(tmp_path / "ds3"),
+                "--symbols",
+                "EURUSD,NOTASYMBOL",
+            ]
+        )
+    assert excinfo.value.code == 2
 
 
 # ─── foreign writers sharing the dukascopy source ────────────────────────────

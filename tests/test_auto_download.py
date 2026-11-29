@@ -29,6 +29,12 @@ def test_build_requirements_canonicalizes_dukascopy_aliases():
     assert by_symbol == {"NAS100", "EURUSD"}
 
 
+def test_unserved_forex_pair_does_not_route_to_dukascopy():
+    """Forex pairs outside the pipeline's instrument set must not route to
+    Dukascopy; they fall through to the generic vendors (#488)."""
+    assert _auto_download_source("EURGBP", "1h") == "yfinance"
+
+
 def test_us_equity_calendar_rejects_dukascopy_aliases(tmp_path):
     """Legacy spellings must stay recognized as Dukascopy symbols so they do
     not fall through to the US-equity venue calendar (#488)."""
