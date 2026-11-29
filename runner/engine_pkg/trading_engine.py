@@ -63,6 +63,7 @@ from shared.models import (
     TradeExit,
     normalize_direction_value,
 )
+from shared.money import is_bool_value
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +160,7 @@ def _sizing_value(name: str, raw: Any, default: float, *, positive: bool = False
     """
     if raw is None:
         return default
-    if isinstance(raw, bool):
+    if is_bool_value(raw):
         raise ValueError(f"{name} must be a number, got {raw!r}")
     try:
         value = float(raw)
@@ -194,11 +195,21 @@ def _armable_take_profit(value: Any) -> float | None:
     (non-numeric, non-finite or ``<= 0``) instead of trading it, so the backtest
     must never arm one either: a LONG take-profit of ``0`` is reached by every
     bar (``bar_high >= 0``) and would close the whole position at price ``0``,
-    while a non-finite level can never be reached at all. Returning ``None``
-    leaves the level unarmed — for the alias pair it lets the fallback
-    spelling (#237) supply the price — which is the conservative reading of a
-    row no committed strategy emits.
+    while a non-finite level can never be reached at all. An unusable *numeric*
+    reading returns ``None`` — for the alias pair it lets the fallback
+    spelling (#237) supply the price, the conservative reading of a row no
+    committed strategy emits. A *boolean* is different and raises: ``None``
+    would read the malformed level as "no level" and, on the live internal
+    path, mint an unbounded-take-profit order.
     """
+    # A boolean is never a price (maintainer decision 2026-11-29): ``float(True)``
+    # is ``1.0``, which would arm a take profit the row never asked for. Refuse
+    # loudly like an unparseable stop does — returning None here would read the
+    # malformed level as "no level" and, on the live internal path, mint an
+    # unbounded-take-profit order. The bool check runs BEFORE ``pd.isna``,
+    # which cannot take the truth value of an array-valued cell.
+    if is_bool_value(value):
+        raise ValueError(f"take-profit level must be a price, got boolean {value!r}")
     if pd.isna(value):
         return None
     try:
@@ -424,8 +435,17 @@ class TradeEngine:
 
     def _extract_levels(self, row: pd.Series) -> tuple[float | None, list[dict[str, Any]]]:
         stop_loss = row.get("stop_loss")
+        # A boolean is never a price (maintainer decision 2026-11-29):
+        # ``float(True)`` is ``1.0``, which the live internal path would submit
+        # as a real stop. Refuse like any other unreadable level — and check
+        # BEFORE ``pd.isna``, which cannot take the truth value of an
+        # array-valued cell.
+        if is_bool_value(stop_loss):
+            raise ValueError(f"stop_loss must be a price, got boolean {stop_loss!r}")
         if pd.isna(stop_loss):
             stop_loss = row.get("sl_price")
+            if is_bool_value(stop_loss):
+                raise ValueError(f"stop_loss must be a price, got boolean {stop_loss!r}")
         stop_loss = float(stop_loss) if pd.notna(stop_loss) else None
 
         tp_levels: list[dict[str, Any]] = []
@@ -471,7 +491,18 @@ class TradeEngine:
             for name, price in tp_candidates:
                 fraction_key = f"{name}_pct"
                 fraction = row.get(fraction_key)
-                fraction_val = float(fraction) if pd.notna(fraction) else default_fraction
+                # A boolean is never a share (N03): ``float(True)`` is ``1.0``,
+                # which would size that leg to the whole position. It reads as
+                # absent, like the sizing hints above — deliberately NOT a
+                # refusal: a missing bracket level is unsafe, but an optional
+                # share hint degrading to the equal split is the conservative
+                # reading (pinned by
+                # test_native_engine_boolean_take_profit_fraction_reads_as_absent).
+                fraction_val = (
+                    float(fraction)
+                    if not is_bool_value(fraction) and pd.notna(fraction)
+                    else default_fraction
+                )
                 tp_levels.append(
                     {
                         "name": name,
@@ -1193,14 +1224,35 @@ class TradeEngine:
                 raw_sizing = row.get(sizing_key)
             except (AttributeError, KeyError):
                 raw_sizing = None
-            if raw_sizing is not None and pd.notna(raw_sizing):
+            if raw_sizing is None:
+                continue
+            # A boolean is never a price (maintainer decision 2026-11-29):
+            # refuse like a bool ``stop_loss`` does. Skipping to the next
+            # alias would let a malformed first spelling silently size on a
+            # lower-precedence one — the same rule ``_parse_present_level``
+            # applies to SL/TP aliases. The bool check runs BEFORE
+            # ``pd.notna``, which cannot take the truth value of an
+            # array-valued cell.
+            if is_bool_value(raw_sizing):
+                raise ValueError(
+                    f"{sizing_key} must be a price, got boolean {raw_sizing!r}"
+                )
+            if pd.notna(raw_sizing):
                 try:
                     sizing_only_stop = float(raw_sizing)
                 except (TypeError, ValueError):
                     sizing_only_stop = None
                 break
         stop_distance_raw = row.get("stop_distance")
-        stop_distance = float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
+        # Same refusal for the sizing distance: ``float(True)`` is ``1.0``,
+        # which would size the order against a stop 1.0 away from the entry.
+        if is_bool_value(stop_distance_raw):
+            raise ValueError(
+                f"stop_distance must be a number, got boolean {stop_distance_raw!r}"
+            )
+        stop_distance = (
+            float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
+        )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         size_from_stop = stop_loss if stop_loss is not None else sizing_only_stop
         exposure_stop = size_from_stop

@@ -3,14 +3,27 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import numpy as np
+import pandas as pd
 import pytest
 
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote
 from live_runner.daemon import submit_order_with_risk
-from risk.config import RiskConfig
+from risk.config import RiskConfig, coerce_setting_float
 from risk.engine import RiskEngine
 from risk.models import RiskDecision, SizedOrder, TradeSignal
 from shared.models import LiveDeploymentConfig, LiveSignal
+
+#: Every spelling a boolean level can arrive as — all ``float()``-readable
+#: as ``1.0``/``0.0`` without the guard.
+BOOLEAN_LEVEL_VALUES = [
+    True,
+    False,
+    np.bool_(True),
+    np.bool_(False),
+    np.array(True),
+    pd.array([True], dtype="boolean"),
+]
 
 
 @pytest.mark.parametrize(
@@ -729,6 +742,47 @@ def test_a_non_finite_entry_price_is_refused_at_the_model():
             timeframe="1h",
             metadata={"current_positions": 0, "enforce_stop_direction": True},
         )
+
+
+@pytest.mark.parametrize("field", ["entry_price", "stop_loss", "take_profit"])
+@pytest.mark.parametrize("value", BOOLEAN_LEVEL_VALUES)
+def test_a_boolean_price_field_is_refused_at_the_model(field, value):
+    """A boolean is never a price (maintainer decision 2026-11-29, N03).
+
+    ``float(True)`` is ``1.0``: without the guard a ``stop_loss=True`` signal
+    would size and submit a bracket whose stop sits at price 1.0 — a level the
+    signal never asked for. The model refuses it at construction, before the
+    daemon copies the field into order metadata.
+    """
+    kwargs = {
+        "action": "buy",
+        "symbol": "AAPL",
+        "entry_price": 100.0,
+        "stop_loss": 95.0,
+        "take_profit": 105.0,
+        "timeframe": "1h",
+        "metadata": {},
+    }
+    kwargs[field] = value
+    with pytest.raises(ValueError, match=f"{field} must be numeric"):
+        TradeSignal(**kwargs)
+
+
+@pytest.mark.parametrize("value", [np.bool_(True), np.bool_(False), np.array(True)])
+def test_risk_config_refuses_numpy_boolean_settings(value):
+    """``is_bool_value`` covers every bool spelling, not just ``bool`` (N03).
+
+    ``isinstance(np.bool_(True), bool)`` is False and ``float(np.True_)`` is
+    ``1.0``, so a numpy boolean lifted out of a pandas cell used to pass the
+    config guards as the number 1.0 — a 100 % risk-per-trade setting. The
+    same guard ``parse_money`` uses now refuses it at every coercion.
+    """
+    with pytest.raises(ValueError, match="max_risk_per_trade must be numeric"):
+        RiskConfig(max_risk_per_trade=value)
+    with pytest.raises(ValueError, match="Invalid max_positions"):
+        RiskConfig.from_settings({"max_positions": value})
+    with pytest.raises(ValueError, match="Invalid pip_value"):
+        coerce_setting_float(value, field_name="pip_value", minimum=0.0)
 
 
 def test_a_non_finite_stop_is_refused_before_the_distance_is_computed():
