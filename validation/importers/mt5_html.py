@@ -189,6 +189,141 @@ def _resolve_report_clock(
     return resolve_broker_clock(broker_clock)
 
 
+class _DealsView:
+    """Resolved column layout and locale-aware cell access for a deals table."""
+
+    def __init__(self, header: list[str], decimal_comma: bool) -> None:
+        find = MT5HTMLImporter._find_col_index
+        self.header = header
+        self.decimal_comma = decimal_comma
+        self.col_time = find(header, ["Zeit", "Time"])
+        self.col_typ = find(header, ["Typ", "Type"])
+        self.col_direction = find(header, ["Richtung", "Direction"])
+        self.col_symbol = find(header, ["Symbol"])
+        self.col_volume = find(header, ["Volumen", "Volume"])
+        self.col_price = find(header, ["Preis", "Price"])
+        self.col_order_id = find(header, ["Auftrag", "Order"])
+        self.col_commission = find(header, ["Kommission", "Commission"])
+        self.col_swap = find(header, ["Swap"])
+        self.col_profit = find(header, ["Gewinn", "Profit"])
+        self.col_comment = find(header, ["Kommentar", "Comment"])
+        self.col_position_id = find(header, ["Trade", "Deal"])
+        self._validate_columns()
+
+    def _validate_columns(self) -> None:
+        # DV-B42: direction is derived from the Typ column, so it must be
+        # present.  Without this check a missing or locale-variant Typ column
+        # silently relabels every trade as SHORT.
+        required_columns = {
+            "Zeit": self.col_time,
+            "Typ": self.col_typ,
+            "Richtung": self.col_direction,
+            "Symbol": self.col_symbol,
+            "Volumen": self.col_volume,
+            "Preis": self.col_price,
+            "Gewinn": self.col_profit,
+        }
+        missing_columns = [
+            name for name, index in required_columns.items() if index is None
+        ]
+        if missing_columns:
+            raise ValueError(
+                "Trades table is missing required columns "
+                "(Zeit|Time / Typ|Type / Richtung|Direction / Symbol / "
+                "Volumen|Volume / Preis|Price / Gewinn|Profit): "
+                + ", ".join(missing_columns)
+            )
+
+        # Optional columns degrade silently (fees -> 0, no order ticket, no
+        # exit reason) when absent; make the loss observable.
+        for label, index in (
+            ("Kommission|Commission", self.col_commission),
+            ("Swap", self.col_swap),
+            ("Auftrag|Order", self.col_order_id),
+            ("Kommentar|Comment", self.col_comment),
+        ):
+            if index is None:
+                logger.warning(
+                    "Trades table has no %s column; related fields default",
+                    label,
+                )
+
+        # DV-B43: only a real deal/trade id may drive position
+        # reconstruction: "Auftrag"/"Order" is the order ticket, which is
+        # per-fill and would misgroup partial fills, so a report without
+        # Trade/Deal is refused outright.
+        if self.col_position_id is None:
+            raise ValueError(
+                "Trades table is missing required column (Trade|Deal): "
+                "position reconstruction would collapse every trade into "
+                "one position."
+            )
+
+    def _text(self, row: list[str], col: int | None, default: str = "") -> str:
+        return MT5HTMLImporter._get_str(row, col, default)
+
+    def num(
+        self, row: list[str], col: int | None, default: float | None = None
+    ) -> float | None:
+        column_name = (
+            self.header[col] if col is not None and col < len(self.header) else None
+        )
+        return MT5HTMLImporter._to_float(
+            row,
+            col,
+            default,
+            decimal_comma=self.decimal_comma,
+            column_name=column_name,
+        )
+
+    def req_num(self, row: list[str], col: int | None, label: str) -> float:
+        """Required numeric cell: refuse the import rather than emit a
+        trade with a fabricated 0.0 price/volume/PnL."""
+        value = self.num(row, col)
+        if value is None:
+            raise ValueError(
+                f"MT5 report row is missing {label}: {row[0] if row else '?'}"
+            )
+        return value
+
+    def fee_num(self, row: list[str], col: int | None, label: str) -> float:
+        """Fee cell: blank means no fee, but a non-empty unparseable cell
+        must not silently become 0.0."""
+        if col is None or col >= len(row):
+            return 0.0
+        raw = row[col].strip()
+        if not raw:
+            return 0.0
+        value = self.num(row, col)
+        if value is None:
+            raise ValueError(f"Unparseable {label} cell {raw!r} in MT5 report row")
+        return value
+
+    def direction_of(self, row: list[str]) -> str:
+        return self._text(row, self.col_direction, "").lower()
+
+    def position_id_of(self, row: list[str]) -> str:
+        return (
+            self._text(row, self.col_position_id, "")
+            if self.col_position_id is not None
+            else ""
+        )
+
+    def quantity_of(self, row: list[str]) -> float:
+        value = self.num(row, self.col_volume)
+        if value is None or not math.isfinite(value) or value <= 0.0:
+            raise ValueError(
+                "Trade fill quantity must be a positive finite number"
+            )
+        return value
+
+    def typ_of(self, row: list[str]) -> str:
+        return self._text(row, self.col_typ, "").lower()
+
+    def symbol_of(self, row: list[str]) -> str:
+        return self._text(row, self.col_symbol, "")
+
+
 class MT5HTMLImporter(BaseImporter):
     """Import MT5 Strategy Tester HTML reports (German and English UI)."""
 
@@ -249,28 +384,7 @@ class MT5HTMLImporter(BaseImporter):
 
         decimal_comma = self._detect_report_locale(soup)
 
-        # Meta, settings and stats live in the report header, before the
-        # Orders/Deals sections. Bound those scans to the rows preceding the
-        # first section header so a deal comment cannot impersonate a label
-        # (single-table reports share one <table> for everything).
-        all_rows = list(soup.find_all("tr"))
-        section_start = len(all_rows)
-        for index, tr in enumerate(all_rows):
-            header_cells = [
-                cell.get_text(strip=True) for cell in tr.find_all(("td", "th"))
-            ]
-            if MT5HTMLImporter._section_header_kind(header_cells) is not None:
-                section_start = index
-                break
-        header_rows = all_rows[:section_start]
-
-        meta = self._parse_meta(header_rows, decimal_comma=decimal_comma)
-        settings = meta.pop("settings", {})
-        stats = self._parse_stats(
-            header_rows,
-            initial_capital=meta.get("initial_capital"),
-            decimal_comma=decimal_comma,
-        )
+        meta, settings, stats = self._report_header(soup, decimal_comma)
         raw_metadata = {
             "parsed_meta": meta,
             "parsed_stats": stats,
@@ -325,6 +439,38 @@ class MT5HTMLImporter(BaseImporter):
             raw_metadata=raw_metadata,
             source_path=str(path.resolve()),
         )
+
+    def _report_header(
+        self, soup: BeautifulSoup, decimal_comma: bool
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Parse meta, settings and stats from the rows before the first
+        Orders/Deals section header.
+
+        Meta, settings and stats live in the report header, before the
+        Orders/Deals sections. Bound those scans to the rows preceding the
+        first section header so a deal comment cannot impersonate a label
+        (single-table reports share one <table> for everything).
+        """
+        all_rows = list(soup.find_all("tr"))
+        section_start = len(all_rows)
+        for index, tr in enumerate(all_rows):
+            header_cells = [
+                cell.get_text(strip=True) for cell in tr.find_all(("td", "th"))
+            ]
+            if MT5HTMLImporter._section_header_kind(header_cells) is not None:
+                section_start = index
+                break
+        header_rows = all_rows[:section_start]
+
+        meta = self._parse_meta(header_rows, decimal_comma=decimal_comma)
+        settings = meta.pop("settings", {})
+        stats = self._parse_stats(
+            header_rows,
+            initial_capital=meta.get("initial_capital"),
+            decimal_comma=decimal_comma,
+        )
+        return meta, settings, stats
+
     # ── helpers ───────────────────────────────────────────────────────────
 
     @staticmethod
@@ -401,7 +547,7 @@ class MT5HTMLImporter(BaseImporter):
             elif (
                 0 < len(row) < width
                 and row[0].strip()
-                and re.match(r"\d{4}[.\-]\d{2}[.\-]\d{2}", row[0].strip())
+                and re.match(r"\d{4}[.-]\d{2}[.-]\d{2}", row[0].strip())
             ):
                 # A date-leading row narrower than the header is a malformed
                 # deal/order row (e.g. a missing trailing cell), not section
@@ -440,7 +586,7 @@ class MT5HTMLImporter(BaseImporter):
         for tr in table.find_all("tr"):
             cells = tr.find_all(("td", "th"))
             row = [cell.get_text(separator=" ", strip=True) for cell in cells]
-            if any(cell for cell in row):
+            if any(row):
                 rows.append(row)
         return rows
 
@@ -589,40 +735,60 @@ class MT5HTMLImporter(BaseImporter):
         if key is None:
             return
 
-        if key == "winners_with_pct":
-            w, pct = MT5HTMLImporter._parse_count_pct(
-                val, decimal_comma=decimal_comma
+        if key in ("winners_with_pct", "losers_with_pct"):
+            MT5HTMLImporter._apply_count_pct_stat(
+                key, val, stats, decimal_comma=decimal_comma
             )
-            if w is not None:
-                stats["winners"] = w
-            if pct is not None:
-                stats["win_rate"] = pct
-            return
-        if key == "losers_with_pct":
-            losses, pct = MT5HTMLImporter._parse_count_pct(
-                val, decimal_comma=decimal_comma
-            )
-            if losses is not None:
-                stats["losers"] = losses
             return
         drawdown = _DRAWDOWN_KEYS.get(key)
         if drawdown is not None:
-            pct_key, abs_key = drawdown
-            pct = MT5HTMLImporter._extract_first_percent(
-                val, decimal_comma=decimal_comma
+            MT5HTMLImporter._apply_drawdown_stat(
+                drawdown, val, stats, decimal_comma=decimal_comma
             )
-            if pct is not None:
-                stats[pct_key] = pct
-            abs_val = MT5HTMLImporter._extract_parenthesized_number(
-                val, decimal_comma=decimal_comma
-            )
-            if abs_val is not None:
-                stats[abs_key] = abs_val
             return
 
         parsed = MT5HTMLImporter._coerce_stat(val, decimal_comma=decimal_comma)
         if parsed is not None:
             stats[key] = parsed
+
+    @staticmethod
+    def _apply_count_pct_stat(
+        key: str,
+        val: str,
+        stats: dict[str, Any],
+        *,
+        decimal_comma: bool,
+    ) -> None:
+        count, pct = MT5HTMLImporter._parse_count_pct(
+            val, decimal_comma=decimal_comma
+        )
+        if key == "winners_with_pct":
+            if count is not None:
+                stats["winners"] = count
+            if pct is not None:
+                stats["win_rate"] = pct
+        elif count is not None:
+            stats["losers"] = count
+
+    @staticmethod
+    def _apply_drawdown_stat(
+        drawdown: tuple[str, str],
+        val: str,
+        stats: dict[str, Any],
+        *,
+        decimal_comma: bool,
+    ) -> None:
+        pct_key, abs_key = drawdown
+        pct = MT5HTMLImporter._extract_first_percent(
+            val, decimal_comma=decimal_comma
+        )
+        if pct is not None:
+            stats[pct_key] = pct
+        abs_val = MT5HTMLImporter._extract_parenthesized_number(
+            val, decimal_comma=decimal_comma
+        )
+        if abs_val is not None:
+            stats[abs_key] = abs_val
 
     @staticmethod
     def _parse_count_pct(
@@ -645,7 +811,7 @@ class MT5HTMLImporter(BaseImporter):
     def _extract_first_percent(val: str, *, decimal_comma: bool = False) -> float | None:
         if not val:
             return None
-        m = re.search(r"([0-9][0-9.,\s\u00a0]*?)\s*%", val)
+        m = re.search(r"(\d[\d.,\s]*?)%", val)
         if m:
             return MT5HTMLImporter._locale_float(m.group(1), decimal_comma)
         return None
@@ -666,7 +832,7 @@ class MT5HTMLImporter(BaseImporter):
         if not val:
             return None
         text = val.strip()
-        m = re.match(r"([0-9][0-9.,]*)\s*\(([^)]+)\)", text)
+        m = re.match(r"(\d[\d.,]*)\s*\(([^)]+)\)", text)
         if m:
             parsed = MT5HTMLImporter._locale_float(m.group(1), decimal_comma)
             return parsed if parsed is not None else text
@@ -674,6 +840,39 @@ class MT5HTMLImporter(BaseImporter):
         return parsed if parsed is not None else text
 
     # ── SL/TP from Orders ─────────────────────────────────────────────────
+
+    @staticmethod
+    def _resolve_table_locale(
+        data_rows: list[list[str]],
+        header: list[str],
+        section: str,
+        german_labels: tuple[str, ...],
+    ) -> bool:
+        """Detect a table's number locale when the caller did not pass one.
+
+        Grouped-number evidence wins; German column labels are only the
+        tiebreaker when no numeric cell proves a convention. ``load()``
+        always passes the document-level detection; direct callers may
+        omit it, in which case the table itself is scanned.
+        """
+        try:
+            evidence = detect_decimal_comma_evidence(
+                [cell for row in data_rows for cell in row]
+            )
+        except ValueError:
+            logger.warning(
+                "MT5 HTML %s table has conflicting number-locale evidence; "
+                "falling back to UI-label detection",
+                section,
+            )
+            evidence = None
+        if evidence is not None:
+            return evidence
+        # Match labels case-insensitively like _find_col_index does.
+        return any(
+            MT5HTMLImporter._find_col_index(header, [label]) is not None
+            for label in german_labels
+        )
 
     @staticmethod
     def _build_sltp_map(
@@ -697,51 +896,46 @@ class MT5HTMLImporter(BaseImporter):
             return mapping
 
         # DV-B44/B43: SL/TP must use the same report locale as the deal rows.
-        # ``load()`` always passes the document-level detection; direct
-        # callers may omit it, in which case the orders table is scanned as
-        # before (with the German "Auftrag" label as locale evidence).
         if decimal_comma is None:
-            try:
-                evidence = detect_decimal_comma_evidence(
-                    [row[col] for row in data_rows for col in range(len(row))]
-                )
-            except ValueError:
-                logger.warning(
-                    "MT5 HTML orders table has conflicting number-locale "
-                    "evidence; falling back to UI-label detection"
-                )
-                evidence = None
-            # Grouped-number evidence wins; the "Auftrag" label is only the
-            # tiebreaker when no numeric cell proves a convention. Match it
-            # case-insensitively like _find_col_index does.
-            decimal_comma = (
-                MT5HTMLImporter._find_col_index(header, ["Auftrag"]) is not None
-                if evidence is None
-                else evidence
+            decimal_comma = MT5HTMLImporter._resolve_table_locale(
+                data_rows, header, "orders", ("Auftrag",)
             )
 
         for row in data_rows:
-            if col_order_id >= len(row):
-                continue
-            oid = row[col_order_id]
-            if not oid:
-                continue
-            sl = row[col_sl] if (col_sl is not None and col_sl < len(row)) else ""
-            tp = row[col_tp] if (col_tp is not None and col_tp < len(row)) else ""
-            # Unparseable values stay None instead of raising (aborting the
-            # whole import) or being silently corrupted.  A non-empty cell
-            # that yields None is logged so the skip stays observable.
-            parsed_sl = parse_locale_number(sl, decimal_comma)
-            parsed_tp = parse_locale_number(tp, decimal_comma)
-            if sl and parsed_sl is None:
-                logger.warning("Order %s: unparseable S/L value %r", oid, sl)
-            if tp and parsed_tp is None:
-                logger.warning("Order %s: unparseable T/P value %r", oid, tp)
-            mapping[oid] = {
-                "sl": parsed_sl,
-                "tp": parsed_tp,
-            }
+            parsed = MT5HTMLImporter._sltp_row(
+                row, col_order_id, col_sl, col_tp, decimal_comma
+            )
+            if parsed is not None:
+                oid, sl, tp = parsed
+                mapping[oid] = {"sl": sl, "tp": tp}
         return mapping
+
+    @staticmethod
+    def _sltp_row(
+        row: list[str],
+        col_order_id: int,
+        col_sl: int | None,
+        col_tp: int | None,
+        decimal_comma: bool,
+    ) -> tuple[str, float | None, float | None] | None:
+        """Parse one orders row into ``(order_id, sl, tp)`` or ``None``."""
+        if col_order_id >= len(row):
+            return None
+        oid = row[col_order_id]
+        if not oid:
+            return None
+        sl = row[col_sl] if (col_sl is not None and col_sl < len(row)) else ""
+        tp = row[col_tp] if (col_tp is not None and col_tp < len(row)) else ""
+        # Unparseable values stay None instead of raising (aborting the
+        # whole import) or being silently corrupted.  A non-empty cell
+        # that yields None is logged so the skip stays observable.
+        parsed_sl = parse_locale_number(sl, decimal_comma)
+        parsed_tp = parse_locale_number(tp, decimal_comma)
+        if sl and parsed_sl is None:
+            logger.warning("Order %s: unparseable S/L value %r", oid, sl)
+        if tp and parsed_tp is None:
+            logger.warning("Order %s: unparseable T/P value %r", oid, tp)
+        return oid, parsed_sl, parsed_tp
 
     # ── trade reconstruction ──────────────────────────────────────────────
 
@@ -761,297 +955,191 @@ class MT5HTMLImporter(BaseImporter):
         header = rows[0]
         data_rows = rows[1:]
 
-        col_time = MT5HTMLImporter._find_col_index(header, ["Zeit", "Time"])
-        col_typ = MT5HTMLImporter._find_col_index(header, ["Typ", "Type"])
-        col_direction = MT5HTMLImporter._find_col_index(header, ["Richtung", "Direction"])
-        col_symbol = MT5HTMLImporter._find_col_index(header, ["Symbol"])
-        col_volume = MT5HTMLImporter._find_col_index(header, ["Volumen", "Volume"])
-        col_price = MT5HTMLImporter._find_col_index(header, ["Preis", "Price"])
-        col_order_id = MT5HTMLImporter._find_col_index(header, ["Auftrag", "Order"])
-        col_commission = MT5HTMLImporter._find_col_index(header, ["Kommission", "Commission"])
-        col_swap = MT5HTMLImporter._find_col_index(header, ["Swap"])
-        col_profit = MT5HTMLImporter._find_col_index(header, ["Gewinn", "Profit"])
-        col_comment = MT5HTMLImporter._find_col_index(header, ["Kommentar", "Comment"])
-
-        # DV-B42: direction is derived from the Typ column, so it must be
-        # present.  Without this check a missing or locale-variant Typ column
-        # silently relabels every trade as SHORT.
-        required_columns = {
-            "Zeit": col_time,
-            "Typ": col_typ,
-            "Richtung": col_direction,
-            "Symbol": col_symbol,
-            "Volumen": col_volume,
-            "Preis": col_price,
-            "Gewinn": col_profit,
-        }
-        missing_columns = [name for name, index in required_columns.items() if index is None]
-        if missing_columns:
-            raise ValueError(
-                "Trades table is missing required columns "
-                "(Zeit|Time / Typ|Type / Richtung|Direction / Symbol / "
-                "Volumen|Volume / Preis|Price / Gewinn|Profit): "
-                + ", ".join(missing_columns)
-            )
-
-        # Optional columns degrade silently (fees -> 0, no order ticket, no
-        # exit reason) when absent; make the loss observable.
-        for label, index in (
-            ("Kommission|Commission", col_commission),
-            ("Swap", col_swap),
-            ("Auftrag|Order", col_order_id),
-            ("Kommentar|Comment", col_comment),
-        ):
-            if index is None:
-                logger.warning(
-                    "Trades table has no %s column; related fields default",
-                    label,
-                )
-
-        # DV-B43: group all fills per position id, then reconstruct one
-        # Trade per position with one TradeExit per out row. Only a real
-        # deal/trade id may drive position reconstruction: "Auftrag"/"Order"
-        # is the order ticket, which is per-fill and would misgroup partial
-        # fills, so a report without Trade/Deal is refused outright.
-        col_position_id = MT5HTMLImporter._find_col_index(header, ["Trade", "Deal"])
-        if col_position_id is None:
-            raise ValueError(
-                "Trades table is missing required column (Trade|Deal): "
-                "position reconstruction would collapse every trade into "
-                "one position."
-            )
-
         # DV-B44/B43: deal cells must use the same report locale as the
         # SL/TP map. ``load()`` always passes the document-level detection;
         # direct callers may omit it, in which case the deals table is
         # scanned as before (German column labels are the fallback evidence).
         if decimal_comma is None:
-            try:
-                evidence = detect_decimal_comma_evidence(
-                    [cell for row in data_rows for cell in row]
-                )
-            except ValueError:
-                logger.warning(
-                    "MT5 HTML deals table has conflicting number-locale "
-                    "evidence; falling back to UI-label detection"
-                )
-                evidence = None
-            # Grouped-number evidence wins; German column labels are only
-            # the tiebreaker when no numeric cell proves a convention. Match
-            # them case-insensitively like _find_col_index does.
-            decimal_comma = (
-                (
-                    MT5HTMLImporter._find_col_index(header, ["Richtung"])
-                    is not None
-                    or MT5HTMLImporter._find_col_index(header, ["Gewinn"])
-                    is not None
-                )
-                if evidence is None
-                else evidence
+            decimal_comma = MT5HTMLImporter._resolve_table_locale(
+                data_rows, header, "deals", ("Richtung", "Gewinn")
             )
 
-        def _num(row: list[str], col: int | None, default: float | None = None) -> float | None:
-            column_name = (
-                header[col] if col is not None and col < len(header) else None
-            )
-            return MT5HTMLImporter._to_float(
-                row,
-                col,
-                default,
-                decimal_comma=decimal_comma,
-                column_name=column_name,
-            )
+        view = _DealsView(header, decimal_comma)
 
-        def _req_num(row: list[str], col: int | None, label: str) -> float:
-            """Required numeric cell: refuse the import rather than emit a
-            trade with a fabricated 0.0 price/volume/PnL."""
-            value = _num(row, col)
-            if value is None:
-                raise ValueError(
-                    f"MT5 report row is missing {label}: {row[0] if row else '?'}"
-                )
-            return value
-
-        def _fee_num(row: list[str], col: int | None, label: str) -> float:
-            """Fee cell: blank means no fee, but a non-empty unparseable cell
-            must not silently become 0.0."""
-            if col is None or col >= len(row):
-                return 0.0
-            raw = row[col].strip()
-            if not raw:
-                return 0.0
-            value = _num(row, col)
-            if value is None:
-                raise ValueError(
-                    f"Unparseable {label} cell {raw!r} in MT5 report row"
-                )
-            return value
-
-        def _row_direction(row: list[str]) -> str:
-            return MT5HTMLImporter._get_str(row, col_direction, "").lower()
-
-        def _row_position_id(row: list[str]) -> str:
-            return (
-                MT5HTMLImporter._get_str(row, col_position_id, "")
-                if col_position_id is not None
-                else ""
-            )
-
-        def _row_quantity(row: list[str]) -> float:
-            value = _num(row, col_volume)
-            if value is None or not math.isfinite(value) or value <= 0.0:
-                raise ValueError("Trade fill quantity must be a positive finite number")
-            return value
-
+        # DV-B43: group all fills per position id, then reconstruct one
+        # Trade per position with one TradeExit per out row.
         position_fills = group_position_fills(
             data_rows,
-            position_id_of=_row_position_id,
-            direction_of=_row_direction,
-            is_trade_row=lambda row: (
-                MT5HTMLImporter._get_str(row, col_typ, "").lower() != "balance"
-            ),
-            quantity_of=_row_quantity,
+            position_id_of=view.position_id_of,
+            direction_of=view.direction_of,
+            is_trade_row=lambda row: view.typ_of(row) != "balance",
+            quantity_of=view.quantity_of,
             scope_of=lambda row: entry_side_scope(
-                row,
-                lambda item: MT5HTMLImporter._get_str(item, col_symbol, ""),
-                lambda item: MT5HTMLImporter._get_str(item, col_typ, ""),
-                _row_direction,
+                row, view.symbol_of, view.typ_of, view.direction_of
             ),
         )
 
-        trades: list[Trade] = []
-        trade_id_counter = 1
-
-        for fills in closed_positions(position_fills):
-            entry_row = fills.entries[0]
-            exit_rows = fills.exits
-
-            symbol = MT5HTMLImporter._get_str(entry_row, col_symbol, "")
-            entry_time_raw = MT5HTMLImporter._get_str(entry_row, col_time, "")
-
-            # A position opened by several fills has no single deal price:
-            # the entry price is the volume-weighted average across all
-            # entry fills, matching how the position's cost basis accrues.
-            entry_fill_pv = [
-                (
-                    _req_num(r, col_price, "entry price"),
-                    _req_num(r, col_volume, "entry volume"),
-                )
-                for r in fills.entries
-            ]
-            entry_volume = sum(volume for _, volume in entry_fill_pv)
-            entry_prices = {price for price, _ in entry_fill_pv}
-            if len(entry_prices) == 1:
-                entry_price = entry_fill_pv[0][0]
-            else:
-                entry_price = (
-                    sum(price * volume for price, volume in entry_fill_pv)
-                    / entry_volume
-                    if entry_volume
-                    else entry_fill_pv[0][0]
-                )
-
-            typ_entry = MT5HTMLImporter._get_str(entry_row, col_typ, "").lower()
-            # DV-B42: only plain buy/sell entries carry a derivable direction.
-            # Anything else (pending-order types, locale variants) must fail
-            # the import instead of silently becoming SHORT.
-            if typ_entry == "buy":
-                direction_str = "LONG"
-            elif typ_entry == "sell":
-                direction_str = "SHORT"
-            else:
-                raise ValueError(
-                    f"Unsupported entry Typ {typ_entry!r} for trade "
-                    f"{trade_id_counter} (expected 'buy' or 'sell'); cannot "
-                    "derive trade direction."
-                )
-
-            # DV-B43: commission/swap accumulate over every fill of the
-            # position (entry fills included), not just the last exit row.
-            commission = sum(
-                _fee_num(r, col_commission, "commission")
-                for r in fills.entries + exit_rows
+        trades = [
+            MT5HTMLImporter._trade_from_fills(
+                fills, view, sltp_map, source_timezone, broker_clock, trade_id
             )
-            swap = sum(
-                _fee_num(r, col_swap, "swap")
-                for r in fills.entries + exit_rows
+            for trade_id, fills in enumerate(
+                closed_positions(position_fills), start=1
             )
-            # MT5 reports commission and swap signed from the account's point
-            # of view (a cost is negative). The Trade contract defines ``fees``
-            # as a positive cost (net_pnl == pnl - fees), so negate at the
-            # importer boundary. A net swap credit therefore yields a
-            # negative fee. ``meta`` keeps the raw MT5-signed values.
-            fees = -(commission + swap)
-            # A net-zero fee is stored as 0.0; None is reserved for reports
-            # without fee columns at all, so "no fee data" is never
-            # conflated with "fees cancelled out".
-            fees_field = (
-                fees if (col_commission is not None or col_swap is not None) else None
-            )
-            if fees_field == 0.0:
-                fees_field = 0.0  # normalize -0.0
-
-            exits: list[TradeExit] = []
-            for exit_row in exit_rows:
-                exit_time_raw = MT5HTMLImporter._get_str(exit_row, col_time, "")
-                exit_price = _req_num(exit_row, col_price, "exit price")
-                exit_volume = _req_num(exit_row, col_volume, "exit volume")
-                exit_pnl = _req_num(exit_row, col_profit, "exit profit")
-
-                exit_comment = MT5HTMLImporter._get_str(exit_row, col_comment, "")
-                exit_reason = MT5HTMLImporter._infer_exit_reason(exit_comment)
-                exits.append(
-                    TradeExit(
-                        time=MT5HTMLImporter._to_iso(
-                            exit_time_raw, source_timezone, broker_clock
-                        ),
-                        price=exit_price if exit_price is not None else 0.0,
-                        quantity=exit_volume if exit_volume is not None else 0.0,
-                        pnl=exit_pnl,
-                        reason=exit_reason,
-                    )
-                )
-            last_exit_comment = MT5HTMLImporter._get_str(exit_rows[-1], col_comment, "")
-            exit_reason = MT5HTMLImporter._infer_exit_reason(last_exit_comment)
-
-            pnl = sum((e.pnl or 0.0) for e in exits)
-
-            entry_comment = MT5HTMLImporter._get_str(entry_row, col_comment, "")
-            tags = [entry_comment] if entry_comment else []
-
-            order_id = MT5HTMLImporter._get_str(entry_row, col_order_id, "")
-            sl, tp = MT5HTMLImporter._lookup_sltp(sltp_map, order_id)
-
-            trade = Trade(
-                id=trade_id_counter,
-                symbol=symbol,
-                direction=direction_str,
-                entry_time=MT5HTMLImporter._to_iso(
-                    entry_time_raw, source_timezone, broker_clock
-                ),
-                entry_price=entry_price if entry_price is not None else 0.0,
-                quantity=entry_volume,
-                exits=exits,
-                pnl=pnl,
-                fees=fees_field,
-                net_pnl=pnl - fees,
-                stop_loss=sl,
-                take_profit=tp,
-                exit_reason=exit_reason,
-                tags=tags,
-                meta={
-                    "position_id": fills.position_id,
-                    "order_id": order_id if order_id else None,
-                    "stop_loss": sl,
-                    "take_profit": tp,
-                    "swap": swap or None,
-                    "commission": commission or None,
-                },
-            )
-            trades.append(trade)
-            trade_id_counter += 1
-
+        ]
         return trades, position_fill_summary(position_fills)
+
+    @staticmethod
+    def _trade_from_fills(
+        fills: Any,
+        view: _DealsView,
+        sltp_map: dict[str, dict[str, float | None]],
+        source_timezone: str | tzinfo | None,
+        broker_clock: BrokerClock | None,
+        trade_id: int,
+    ) -> Trade:
+        entry_row = fills.entries[0]
+        exit_rows = fills.exits
+        exits = MT5HTMLImporter._build_exits(
+            exit_rows, view, source_timezone, broker_clock
+        )
+        entry_price, entry_volume = MT5HTMLImporter._entry_price_volume(
+            fills.entries, view
+        )
+        direction_str = MT5HTMLImporter._direction_from_typ(
+            view.typ_of(entry_row), trade_id
+        )
+        fees_field, commission, swap, fees = MT5HTMLImporter._position_fees(
+            fills.entries + exit_rows, view
+        )
+
+        last_exit_comment = view._text(exit_rows[-1], view.col_comment, "")
+        exit_reason = MT5HTMLImporter._infer_exit_reason(last_exit_comment)
+        pnl = sum((e.pnl or 0.0) for e in exits)
+
+        entry_comment = view._text(entry_row, view.col_comment, "")
+        tags = [entry_comment] if entry_comment else []
+        order_id = view._text(entry_row, view.col_order_id, "")
+        sl, tp = MT5HTMLImporter._lookup_sltp(sltp_map, order_id)
+
+        return Trade(
+            id=trade_id,
+            symbol=view.symbol_of(entry_row),
+            direction=direction_str,
+            entry_time=MT5HTMLImporter._to_iso(
+                view._text(entry_row, view.col_time, ""),
+                source_timezone,
+                broker_clock,
+            ),
+            entry_price=entry_price,
+            quantity=entry_volume,
+            exits=exits,
+            pnl=pnl,
+            fees=fees_field,
+            net_pnl=pnl - fees,
+            stop_loss=sl,
+            take_profit=tp,
+            exit_reason=exit_reason,
+            tags=tags,
+            meta={
+                "position_id": fills.position_id,
+                "order_id": order_id if order_id else None,
+                "stop_loss": sl,
+                "take_profit": tp,
+                "swap": swap or None,
+                "commission": commission or None,
+            },
+        )
+
+    @staticmethod
+    def _build_exits(
+        exit_rows: list[Any],
+        view: _DealsView,
+        source_timezone: str | tzinfo | None,
+        broker_clock: BrokerClock | None,
+    ) -> list[TradeExit]:
+        exits: list[TradeExit] = []
+        for exit_row in exit_rows:
+            exit_comment = view._text(exit_row, view.col_comment, "")
+            exits.append(
+                TradeExit(
+                    time=MT5HTMLImporter._to_iso(
+                        view._text(exit_row, view.col_time, ""),
+                        source_timezone,
+                        broker_clock,
+                    ),
+                    price=view.req_num(exit_row, view.col_price, "exit price"),
+                    quantity=view.req_num(
+                        exit_row, view.col_volume, "exit volume"
+                    ),
+                    pnl=view.req_num(exit_row, view.col_profit, "exit profit"),
+                    reason=MT5HTMLImporter._infer_exit_reason(exit_comment),
+                )
+            )
+        return exits
+
+    @staticmethod
+    def _entry_price_volume(
+        entry_rows: list[Any], view: _DealsView
+    ) -> tuple[float, float]:
+        # A position opened by several fills has no single deal price:
+        # the entry price is the volume-weighted average across all
+        # entry fills, matching how the position's cost basis accrues.
+        fill_pv = [
+            (
+                view.req_num(row, view.col_price, "entry price"),
+                view.req_num(row, view.col_volume, "entry volume"),
+            )
+            for row in entry_rows
+        ]
+        total_volume = sum(volume for _, volume in fill_pv)
+        prices = {price for price, _ in fill_pv}
+        if len(prices) == 1:
+            entry_price = fill_pv[0][0]
+        elif total_volume:
+            entry_price = sum(price * volume for price, volume in fill_pv) / total_volume
+        else:
+            entry_price = fill_pv[0][0]
+        return entry_price, total_volume
+
+    @staticmethod
+    def _direction_from_typ(typ_entry: str, trade_id: int) -> str:
+        # DV-B42: only plain buy/sell entries carry a derivable direction.
+        # Anything else (pending-order types, locale variants) must fail
+        # the import instead of silently becoming SHORT.
+        if typ_entry == "buy":
+            return "LONG"
+        if typ_entry == "sell":
+            return "SHORT"
+        raise ValueError(
+            f"Unsupported entry Typ {typ_entry!r} for trade {trade_id} "
+            "(expected 'buy' or 'sell'); cannot derive trade direction."
+        )
+
+    @staticmethod
+    def _position_fees(
+        rows: list[Any], view: _DealsView
+    ) -> tuple[float | None, float, float, float]:
+        # DV-B43: commission/swap accumulate over every fill of the
+        # position (entry fills included), not just the last exit row.
+        commission = sum(
+            view.fee_num(row, view.col_commission, "commission") for row in rows
+        )
+        swap = sum(view.fee_num(row, view.col_swap, "swap") for row in rows)
+        # MT5 reports commission and swap signed from the account's point
+        # of view (a cost is negative). The Trade contract defines ``fees``
+        # as a positive cost (net_pnl == pnl - fees), so negate at the
+        # importer boundary. A net swap credit therefore yields a
+        # negative fee. ``meta`` keeps the raw MT5-signed values.
+        fees = -(commission + swap)
+        has_fee_columns = (
+            view.col_commission is not None or view.col_swap is not None
+        )
+        # A net-zero fee is stored as +0.0; None is reserved for reports
+        # without fee columns at all, so "no fee data" is never
+        # conflated with "fees cancelled out".
+        fees_field = (0.0 if not fees else fees) if has_fee_columns else None
+        return fees_field, commission, swap, fees
 
     @staticmethod
     def _group_trade_rows(
