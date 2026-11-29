@@ -42,6 +42,7 @@ __all__ = [
     "apply_date_filter",
     "data_path",
     "dataset_bounds",
+    "default_asset_class",
     "entry_for_path",
     "find_dataset",
     "list_datasets",
@@ -304,6 +305,16 @@ def manifest_update_lock(data_root: str | Path, source: str):
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def default_asset_class(source: str, symbol: str) -> str:
+    """Asset-class fallback for a source's manifests that predate the field.
+
+    Writers that know a symbol's class should pass ``asset_class`` to
+    :func:`write_frame` explicitly; this is the same per-source default table
+    readers apply when a manifest entry lacks the key.
+    """
+    return _fallback_asset_class(_source_name(source), symbol)
 
 
 def _fallback_asset_class(source: str, symbol: str) -> str:
