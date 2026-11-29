@@ -700,8 +700,8 @@ async def enforce_live_kill_switch(
 
     ``unavailable_account_reasons`` explains why an account already in the
     candidate set cannot have a usable adapter (for example a terminal cTrader
-    auth block). It changes the ERROR text for that account's unmet halt; it
-    does not add accounts to the candidate set.
+    auth block). It changes the ERROR text for that account's halt, reported
+    in ``without_adapter``; it does not add accounts to the candidate set.
     """
     resolved = state if state is not None else await asyncio.to_thread(read_kill_switch_state)
     if not resolved.readable:
@@ -715,7 +715,7 @@ async def enforce_live_kill_switch(
     unavailable = {
         str(account_id): reason_text
         for account_id, reason in (unavailable_account_reasons or {}).items()
-        if (reason_text := str(reason).strip())
+        if (reason_text := "" if reason is None else str(reason).strip())
     }
     if account_ids is None:
         candidates = set(resolved.halted_accounts()) | {str(key) for key in adapters}

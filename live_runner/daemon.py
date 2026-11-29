@@ -5165,7 +5165,7 @@ async def sync_deployments_loop(
             unavailable_account_reasons = {
                 account_id: "cTrader auth-blocked: "
                 + (
-                    _CTRADER_AUTH_BLOCKED_REASONS.get(account_id)
+                    (_CTRADER_AUTH_BLOCKED_REASONS.get(account_id) or "").strip()
                     or "authorization failed"
                 )
                 for account_id in (
