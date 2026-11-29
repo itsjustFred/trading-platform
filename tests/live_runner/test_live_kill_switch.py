@@ -613,6 +613,33 @@ def test_an_unavailable_account_is_reported_with_its_reason(
     assert "cTrader auth-blocked" in caplog.text
 
 
+def test_an_unavailable_reason_never_adds_a_candidate(
+    isolated_db_sandbox, account
+) -> None:
+    """``unavailable_account_reasons`` annotates; it does not widen the set.
+
+    A caller that names a reason for an account outside ``account_ids`` has
+    not asked for that account to be enforced, so the halt stays unreported
+    here - the daemon avoids that by building reasons from the same reporting
+    set it passes as candidates.
+    """
+    set_live_kill_switch(account, "flatten", actor="operator")
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {},
+            [],
+            state=read_kill_switch_state(),
+            unavailable_account_reasons={account: "cTrader auth-blocked"},
+        )
+    )
+
+    assert report.swept == ()
+    assert report.unmet == ()
+    assert report.without_adapter == ()
+    assert dict(report.modes) == {}
+
+
 def test_an_adapter_that_cannot_flatten_is_reported_not_swallowed(
     isolated_db_sandbox, account, caplog
 ) -> None:
