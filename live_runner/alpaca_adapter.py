@@ -2733,6 +2733,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         opening orders only.
         """
         metadata = signal.metadata or {}
+        exit_only = (
+            str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE
+        )
+        if exit_only:
+            # Exit-only orders are SIMPLE market closes: ``_build_order_request``
+            # passes ``stop_loss=None``/``take_profit=None``, so the resolved
+            # prices are never used and level parsing must not refuse the exit.
+            # The daemon strips every SL/TP alias before an exit reaches the
+            # adapter today; returning early keeps that true even if a stray
+            # or boolean level survives into the payload.
+            return float("nan"), float("nan")
         # One allowlist and one resolver for both levels (G19). Money parsing
         # is the only mode (maintainer decision 2026-11-29): a boolean level
         # refuses here instead of reaching the broker as the price 1.0, and a
@@ -2740,18 +2751,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # missing-level guard.
         stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
         take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
-        exit_only = (
-            str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE
-        )
         # C1: explicit unbounded-take-profit policy (processor-declared) —
         # stop-only order, never an invented bracket.
-        unbounded_tp = not exit_only and take_profit is None and is_unbounded_tp(metadata)
+        unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
         missing = [
             name
             for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit))
             if value is None
         ]
-        if missing and not exit_only and not (unbounded_tp and missing == ["take_profit"]):
+        if missing and not (unbounded_tp and missing == ["take_profit"]):
             raise ValueError(
                 "Refusing to submit Alpaca order without "
                 f"{' and '.join(missing)} (signal_id={signal.id}, "

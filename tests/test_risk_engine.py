@@ -9,7 +9,7 @@ import pytest
 
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote
 from live_runner.daemon import submit_order_with_risk
-from risk.config import RiskConfig
+from risk.config import RiskConfig, coerce_setting_float
 from risk.engine import RiskEngine
 from risk.models import RiskDecision, SizedOrder, TradeSignal
 from shared.models import LiveDeploymentConfig, LiveSignal
@@ -766,6 +766,23 @@ def test_a_boolean_price_field_is_refused_at_the_model(field, value):
     kwargs[field] = value
     with pytest.raises(ValueError, match=f"{field} must be numeric"):
         TradeSignal(**kwargs)
+
+
+@pytest.mark.parametrize("value", [np.bool_(True), np.bool_(False), np.array(True)])
+def test_risk_config_refuses_numpy_boolean_settings(value):
+    """``is_bool_value`` covers every bool spelling, not just ``bool`` (N03).
+
+    ``isinstance(np.bool_(True), bool)`` is False and ``float(np.True_)`` is
+    ``1.0``, so a numpy boolean lifted out of a pandas cell used to pass the
+    config guards as the number 1.0 — a 100 % risk-per-trade setting. The
+    same guard ``parse_money`` uses now refuses it at every coercion.
+    """
+    with pytest.raises(ValueError, match="max_risk_per_trade must be numeric"):
+        RiskConfig(max_risk_per_trade=value)
+    with pytest.raises(ValueError, match="Invalid max_positions"):
+        RiskConfig.from_settings({"max_positions": value})
+    with pytest.raises(ValueError, match="Invalid pip_value"):
+        coerce_setting_float(value, field_name="pip_value", minimum=0.0)
 
 
 def test_a_non_finite_stop_is_refused_before_the_distance_is_computed():

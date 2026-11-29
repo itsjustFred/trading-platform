@@ -23,6 +23,7 @@ import numpy as np
 
 class MoneyParseError(ValueError):
     """A broker money field that is present but not readable as a finite float.
+
     A ``ValueError`` subclass so every existing ``except ValueError`` keeps
     working, but distinct enough for a caller to catch *only* parse failures:
     ``reconcile_executions`` skips one malformed order per pass without also
@@ -39,7 +40,9 @@ def is_bool_value(value: Any) -> bool:
     level, quantity or distance that arrives as any of them must be refused,
     not parsed. The dtype check covers ``np.bool_``, bool ndarrays, masked
     arrays and pandas' nullable ``boolean`` dtype — every form a value lifted
-    out of a pandas cell or a ``to_numpy()`` result can arrive as.
+    out of a pandas cell or a ``to_numpy()`` result can arrive as. A
+    pyarrow-backed ``bool[pyarrow]`` dtype is NOT covered (its dtype name is
+    ``bool[pyarrow]``); no signal or settings path produces one today.
     """
     if isinstance(value, (bool, np.bool_)):
         return True

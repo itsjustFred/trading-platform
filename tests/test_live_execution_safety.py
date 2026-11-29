@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -4425,6 +4426,40 @@ def test_alpaca_rejects_malformed_stop_alias(alias: str) -> None:
 
     with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
         adapter._resolve_broker_sl_tp(signal)
+
+
+def test_alpaca_exit_only_order_skips_level_parsing() -> None:
+    """An exit-only close carries no bracket legs, so a stray level must not
+    refuse the exit (N03 follow-up, defense in depth).
+
+    ``_build_order_request`` submits exit-only orders as SIMPLE with
+    ``stop_loss=None``/``take_profit=None`` — the resolved prices are never
+    used. Today the daemon strips every SL/TP alias before an exit reaches
+    the adapter, but nothing at the adapter pins that: a boolean or
+    malformed level that survived into the payload would raise inside
+    ``resolve_signal_level`` and block the close. The resolver now returns
+    the no-level pair for exit-only orders before parsing anything.
+    """
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "risk_sizing_mode": "exit_only",
+            "stop_loss": True,
+            "take_profit": "not-a-price",
+        },
+    )
+
+    stop_loss, take_profit = adapter._resolve_broker_sl_tp(signal)
+
+    assert math.isnan(stop_loss)
+    assert math.isnan(take_profit)
 
 
 def test_alpaca_build_order_request_carries_bracket_legs():

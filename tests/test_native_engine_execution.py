@@ -83,31 +83,18 @@ def test_native_engine_refuses_a_boolean_take_profit_level(field, value):
         engine._extract_levels(row)
 
 
-def _recorded_position_size_kwargs(engine) -> list[dict[str, Any]]:
-    """Spy on ``_calculate_position_size`` and return the kwargs it saw."""
-    seen: list[dict[str, Any]] = []
-    real = engine._calculate_position_size
-
-    def spy(**kwargs):
-        seen.append(kwargs)
-        return real(**kwargs)
-
-    engine._calculate_position_size = spy
-    return seen
-
-
 @pytest.mark.parametrize("hint", ["sizing_sl_price", "sizing_stop", "sizing_sl"])
-def test_native_engine_boolean_sizing_stop_hint_reads_as_absent(hint):
-    """A boolean sizing hint is not a stop distance (N03 follow-up).
+def test_native_engine_boolean_sizing_stop_hint_is_refused(hint):
+    """A boolean sizing hint is refused, never read as absent (N03 follow-up).
 
     ``float(True)`` is ``1.0``: the sizing-only stop aliases and
     ``stop_distance`` used bare ``float()`` next to the now-guarded
     ``_extract_levels``, so a boolean hint sized the position against a stop
-    1.0 away from the entry. A boolean now reads as "no hint", matching how
-    an unparseable hint already degrades to ``None``.
+    1.0 away from the entry. Maintainer decision 2026-11-29: a boolean hint
+    raises like a boolean ``stop_loss`` — a malformed first alias must never
+    let a lower-precedence spelling silently take over.
     """
     engine = _engine()
-    seen = _recorded_position_size_kwargs(engine)
     row = pd.Series(
         {
             "close": 100.0,
@@ -117,16 +104,35 @@ def test_native_engine_boolean_sizing_stop_hint_reads_as_absent(hint):
         }
     )
 
-    engine._create_order(row, 0, "LONG")
-
-    assert seen
-    assert seen[0]["stop_loss_price"] is None
+    with pytest.raises(ValueError, match="boolean"):
+        engine._create_order(row, 0, "LONG")
 
 
-def test_native_engine_boolean_stop_distance_reads_as_absent():
-    """Same guard on ``stop_distance``: ``True`` must not become a 1.0 gap."""
+def test_native_engine_boolean_first_sizing_hint_does_not_fall_through():
+    """A bool ``sizing_sl_price`` refuses even when ``sizing_stop`` is valid.
+
+    The alias loop must not skip a malformed first spelling and size on the
+    next one — the same rule ``_parse_present_level`` applies to SL/TP
+    aliases: an unreadable value never yields to a fallback key.
+    """
     engine = _engine()
-    seen = _recorded_position_size_kwargs(engine)
+    row = pd.Series(
+        {
+            "close": 100.0,
+            "timestamp": pd.Timestamp("2024-01-01"),
+            "take_profit": 110.0,
+            "sizing_sl_price": True,
+            "sizing_stop": 95.0,
+        }
+    )
+
+    with pytest.raises(ValueError, match=r"sizing_sl_price.*boolean"):
+        engine._create_order(row, 0, "LONG")
+
+
+def test_native_engine_boolean_stop_distance_is_refused():
+    """Same refusal on ``stop_distance``: ``True`` must not become a 1.0 gap."""
+    engine = _engine()
     row = pd.Series(
         {
             "close": 100.0,
@@ -136,10 +142,8 @@ def test_native_engine_boolean_stop_distance_reads_as_absent():
         }
     )
 
-    engine._create_order(row, 0, "LONG")
-
-    assert seen
-    assert seen[0]["stop_distance"] is None
+    with pytest.raises(ValueError, match=r"stop_distance.*boolean"):
+        engine._create_order(row, 0, "LONG")
 
 
 @pytest.mark.parametrize("bad_fraction", [True, np.bool_(True)])
@@ -147,8 +151,10 @@ def test_native_engine_boolean_take_profit_fraction_reads_as_absent(bad_fraction
     """``tp_pct=True`` must not size that leg to the whole position (N03).
 
     ``float(True)`` is ``1.0``: two take-profit legs default to a 0.5 share
-    each, and a boolean ``tp_pct`` used to override that with 1.0. It now
-    reads as absent, like the sizing hints above.
+    each, and a boolean ``tp_pct`` used to override that with 1.0. It reads
+    as absent — a deliberate asymmetry with the sizing hints and levels,
+    which refuse: a bool TP *share* degrades to the equal split, while a
+    bool *price* or *distance* is a malformed level that must not trade.
     """
     engine = _engine()
     row = pd.Series(
@@ -934,7 +940,7 @@ def test_fixed_risk_boolean_sizing_parameters_are_refused():  # Issue #170
         "min_lot",
         "max_lot",
     ):
-        for bad_bool in (True, False):
+        for bad_bool in (True, False, np.bool_(True)):
             # The camelCase spelling is only read when `fixed_risk_amount`
             # is absent, so the alias case must not also set the canonical
             # key (otherwise the canonical value shadows the boolean).

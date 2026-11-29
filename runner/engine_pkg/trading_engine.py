@@ -195,10 +195,12 @@ def _armable_take_profit(value: Any) -> float | None:
     (non-numeric, non-finite or ``<= 0``) instead of trading it, so the backtest
     must never arm one either: a LONG take-profit of ``0`` is reached by every
     bar (``bar_high >= 0``) and would close the whole position at price ``0``,
-    while a non-finite level can never be reached at all. Returning ``None``
-    leaves the level unarmed — for the alias pair it lets the fallback
-    spelling (#237) supply the price — which is the conservative reading of a
-    row no committed strategy emits.
+    while a non-finite level can never be reached at all. An unusable *numeric*
+    reading returns ``None`` — for the alias pair it lets the fallback
+    spelling (#237) supply the price, the conservative reading of a row no
+    committed strategy emits. A *boolean* is different and raises: ``None``
+    would read the malformed level as "no level" and, on the live internal
+    path, mint an unbounded-take-profit order.
     """
     # A boolean is never a price (maintainer decision 2026-11-29): ``float(True)``
     # is ``1.0``, which would arm a take profit the row never asked for. Refuse
@@ -1222,21 +1224,34 @@ class TradeEngine:
                 raw_sizing = row.get(sizing_key)
             except (AttributeError, KeyError):
                 raw_sizing = None
-            if (
-                raw_sizing is not None
-                and not is_bool_value(raw_sizing)
-                and pd.notna(raw_sizing)
-            ):
+            if raw_sizing is None:
+                continue
+            # A boolean is never a price (maintainer decision 2026-11-29):
+            # refuse like a bool ``stop_loss`` does. Skipping to the next
+            # alias would let a malformed first spelling silently size on a
+            # lower-precedence one — the same rule ``_parse_present_level``
+            # applies to SL/TP aliases. The bool check runs BEFORE
+            # ``pd.notna``, which cannot take the truth value of an
+            # array-valued cell.
+            if is_bool_value(raw_sizing):
+                raise ValueError(
+                    f"{sizing_key} must be a price, got boolean {raw_sizing!r}"
+                )
+            if pd.notna(raw_sizing):
                 try:
                     sizing_only_stop = float(raw_sizing)
                 except (TypeError, ValueError):
                     sizing_only_stop = None
                 break
         stop_distance_raw = row.get("stop_distance")
+        # Same refusal for the sizing distance: ``float(True)`` is ``1.0``,
+        # which would size the order against a stop 1.0 away from the entry.
+        if is_bool_value(stop_distance_raw):
+            raise ValueError(
+                f"stop_distance must be a number, got boolean {stop_distance_raw!r}"
+            )
         stop_distance = (
-            float(stop_distance_raw)
-            if not is_bool_value(stop_distance_raw) and pd.notna(stop_distance_raw)
-            else None
+            float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
         )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         size_from_stop = stop_loss if stop_loss is not None else sizing_only_stop
