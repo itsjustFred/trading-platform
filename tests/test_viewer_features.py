@@ -1438,6 +1438,28 @@ def test_dukascopy_pipeline_timeframes_cover_whitelist(viewer_client):
         assert platform_timeframe_spelling(genesis) == timeframe
 
 
+def test_dukascopy_modal_instruments_resolve_to_canonical_symbols():
+    """Every spelling the DownloadModal offers must resolve through the
+    pipeline's canonical_symbol(), or the API would 400 it (#488)."""
+    import re
+
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    modal_path = (
+        Path(__file__).resolve().parent.parent
+        / "frontend"
+        / "src"
+        / "components"
+        / "DownloadModal.tsx"
+    )
+    modal_source = modal_path.read_text()
+    block = modal_source.split("const DUKASCOPY_INSTRUMENTS = [", 1)[1].split("];", 1)[0]
+    spellings = re.findall(r'"([A-Z0-9]+)"', block)
+    assert spellings, "DUKASCOPY_INSTRUMENTS array not found in DownloadModal.tsx"
+    unresolved = [symbol for symbol in spellings if canonical_symbol(symbol) is None]
+    assert unresolved == []
+
+
 def test_data_download_coalesces_identical_active_request(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
 
@@ -1526,6 +1548,45 @@ def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registratio
     assert second.json()["coalesced"] is True
     assert second.json()["task_id"] == first.json()["task_id"]
     assert recovery_task_ids == [first.json()["task_id"]]
+
+
+def test_data_download_coalesces_dukascopy_scope_the_pipeline_ignores(
+    viewer_client, monkeypatch
+):
+    """The pipeline publishes its full timeframe set and both price sides, so
+    timeframe/side selection cannot change the outcome and collapses out of
+    the single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+
+    starts = 0
+
+    class _NoStartThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+
+    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    payload = {
+        "source": "dukascopy",
+        "symbols": "EURUSD",
+        "timeframes": "m1",
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    first = viewer_client.post("/api/data/download", json=payload)
+    second = viewer_client.post(
+        "/api/data/download",
+        json={**payload, "timeframes": "h1,d1", "offer_side": "ask"},
+    )
+
+    assert first.status_code == second.status_code == 200
+    assert starts == 1
+    assert second.json()["task_id"] == first.json()["task_id"]
+    assert second.json()["coalesced"] is True
 
 
 def test_data_download_coalesces_equivalent_timeframe_aliases(

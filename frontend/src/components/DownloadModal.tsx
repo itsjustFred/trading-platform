@@ -70,6 +70,7 @@ function normalizeGenesisTimeframe(timeframe: string): string {
     "1h": "h1",
     "4h": "h4",
     "1d": "d1",
+    "1w": "w1",
   };
   return aliases[normalized] ?? normalized;
 }
