@@ -300,9 +300,9 @@ class TradeEngine:
         self._risk_enabled = configured_risk_pct > 0
         # B4 (16-E remainder): BacktestConfig folds the deprecated alias
         # into max_position_exposure_pct at construction (with warning), so
-        # only the canonical field is read here. The silent `or 0.05`
-        # fallback is gone — unset means the RiskConfig default, named
-        # explicitly.
+        # only the canonical field is read here. Before N01 unset resolved
+        # to None ("leverage-only"); it now resolves to the shared 1.0
+        # default, named explicitly below.
         _position_cap = self.config.max_position_exposure_pct
         # Unset resolves to the shared 1.0 default (improvement-run N01):
         # the notional ceiling applies on every path, live and backtest alike.
@@ -1110,9 +1110,11 @@ class TradeEngine:
                 ),
                 # #347: only the realized-cash exposure cap goes into the
                 # risk engine; the leverage/margin ceiling is applied
-                # afterwards on free margin. With no exposure cap there is
-                # no engine-level ceiling — math.inf is the documented
-                # "uncapped" value (the post-cap is the real leverage bound).
+                # afterwards on free margin. N01: the cap defaults to 1.0
+                # (DEFAULT_MAX_NOTIONAL_PER_TRADE), so ``exposure_limit``
+                # is a real ceiling on every path; math.inf remains only
+                # as the documented "uncapped" fallback and the post-cap
+                # is the real leverage bound.
                 max_notional_per_trade=(
                     exposure_limit if exposure_limit is not None else math.inf
                 ),
