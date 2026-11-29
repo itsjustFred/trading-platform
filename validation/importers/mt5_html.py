@@ -290,11 +290,28 @@ class MT5HTMLImporter(BaseImporter):
     @staticmethod
     def _data_rows(rows: list[list[str]], width: int) -> list[list[str]]:
         """Keep the rows that belong to the section: same width, not empty."""
-        return [
-            row
-            for row in rows
-            if len(row) == width and any(cell.strip() for cell in row)
-        ]
+        kept: list[list[str]] = []
+        dropped: list[list[str]] = []
+        for row in rows:
+            if len(row) == width and any(cell.strip() for cell in row):
+                kept.append(row)
+            elif (
+                0 < len(row) < width
+                and row[0].strip()
+                and re.match(r"\d{4}[.\-]\d{2}[.\-]\d{2}", row[0].strip())
+            ):
+                # A date-leading row narrower than the header is a malformed
+                # deal/order row (e.g. a missing trailing cell), not section
+                # furniture — surface it instead of dropping it silently.
+                dropped.append(row)
+        if dropped:
+            logger.warning(
+                "MT5 HTML section: dropped %d row(s) narrower than the "
+                "header (first: %r)",
+                len(dropped),
+                dropped[0],
+            )
+        return kept
 
     @staticmethod
     def _table_to_rows(table: BeautifulSoup | list[list[str]]) -> list[list[str]]:
