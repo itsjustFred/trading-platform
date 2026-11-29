@@ -1696,6 +1696,9 @@ def _normalize_coverage_date(value: str | None) -> str | None:
 
 
 def _is_forex_symbol(symbol: str) -> bool:
+    # Calendar heuristic only — it decides whether the US equity calendar
+    # applies, not which vendor serves the symbol. Routing is decided by
+    # ``_dukascopy_canonical_symbol``/``_is_dukascopy_symbol`` (#488).
     normalized = str(symbol or "").strip().upper()
     if "/" in normalized:
         return True

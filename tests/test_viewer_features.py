@@ -7683,6 +7683,37 @@ def test_availability_index_prefers_widest_alias_coverage(monkeypatch):
     assert entry["start"] == "2020-01-01"
 
 
+def test_availability_index_canonical_wins_span_ties(monkeypatch):
+    """Equal-coverage alias and canonical entries must resolve to the
+    canonical spelling regardless of catalog order (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2021-12-31",
+            },
+            {
+                "symbol": "NAS100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2021-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    assert index[("NAS100", "1h")]["symbol"] == "NAS100"
+
+
 def test_verify_missing_download_coverage_resolves_alias_symbols(monkeypatch):
     """The boundary-gap tolerance lookup must hit the canonical index key
     even when the caller passes a legacy spelling (#488)."""

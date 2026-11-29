@@ -4860,18 +4860,32 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         canonical_symbol(str(symbol)) or str(symbol).strip().upper()
         for symbol in identity.get("symbols", [])
     ]
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    # Scoped fields participate in the key only when the pipeline honours
+    # them; every other source (and the unscoped pipeline) collapses them.
+    # Populating them unconditionally for the scoped case means flipping
+    # SUPPORTS_SCOPED_FETCH cannot leave a stale collapse branch behind
+    # (#488).
+    dukascopy_scoped = (
+        source == "dukascopy" and dukascopy_pipeline.SUPPORTS_SCOPED_FETCH
+    )
     request_identity = {
         "source": source,
         "symbols": symbols,
         "timeframes": identity.get("timeframes", []),
         "start": identity.get("start") or None,
         "end": identity.get("end") or None,
-        "price_type": "",
-        "merge_tick": False,
-        "merge_s1": False,
-        "batch_size": 0,
-        "pause_ms": 0,
-        "options": {},
+        "price_type": (
+            str(identity.get("price_type") or identity.get("offer_side") or "")
+            if dukascopy_scoped
+            else ""
+        ),
+        "merge_tick": bool(identity.get("merge_tick")) if dukascopy_scoped else False,
+        "merge_s1": bool(identity.get("merge_s1")) if dukascopy_scoped else False,
+        "batch_size": int(identity.get("batch_size") or 0) if dukascopy_scoped else 0,
+        "pause_ms": int(identity.get("pause_ms") or 0) if dukascopy_scoped else 0,
+        "options": (identity.get("options") or {}) if dukascopy_scoped else {},
     }
     if source == "dolthub":
         # Invariant (#157): a DoltHub download is always the full dataset -
@@ -4881,43 +4895,13 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         # If dolthub_manager ever gains scoped updates, this collapse becomes
         # a bug: a differently scoped request would merge into the running one.
         request_identity.update(symbols=[], timeframes=[], start=None, end=None)
-    if source == "dukascopy":
+    if source == "dukascopy" and not dukascopy_scoped:
         # The pipeline publishes its full timeframe set, both price sides,
         # and manages its own pacing while SUPPORTS_SCOPED_FETCH is False:
         # offer side, merge flags, batch/pause, timeout and the
         # validation-only timeframe selection cannot change the outcome, so
-        # they all collapse out of the key (#488). The collapse is gated on
-        # the pipeline capability flag — if scoped fetching ever lands, the
-        # scoped fields stay in the key or differently scoped requests would
-        # silently share one task.
-        from data_tools.dukascopy import pipeline as dukascopy_pipeline
-
-        if dukascopy_pipeline.SUPPORTS_SCOPED_FETCH:
-            # Scoped fetching honours the request fields, so every scope
-            # field must participate in the key or differently scoped
-            # requests would silently share one task (#488).
-            request_identity.update(
-                price_type=str(
-                    identity.get("price_type")
-                    or identity.get("offer_side")
-                    or ""
-                ),
-                merge_tick=bool(identity.get("merge_tick")),
-                merge_s1=bool(identity.get("merge_s1")),
-                batch_size=int(identity.get("batch_size") or 0),
-                pause_ms=int(identity.get("pause_ms") or 0),
-                options=identity.get("options") or {},
-            )
-        else:
-            request_identity.update(
-                timeframes=[],
-                price_type="",
-                merge_tick=False,
-                merge_s1=False,
-                batch_size=0,
-                pause_ms=0,
-                options={},
-            )
+        # they all collapse out of the key (#488).
+        request_identity["timeframes"] = []
     return legacy_viewer._download_request_key(request_identity)
 
 
