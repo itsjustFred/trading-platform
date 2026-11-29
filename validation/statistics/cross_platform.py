@@ -559,16 +559,17 @@ def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
     if label is None:
         return None
     # The value sits in the same row, so bound the search to the end of the
-    # label's own table row; if the row never closes (truncated export),
-    # fall back to the end of its table, then to a fixed window when no
-    # </table> follows either. Searching any wider could latch onto an
-    # unrelated parenthesised date range later in the report, so there is
-    # deliberately no unanchored fallback.
+    # label's own table row, falling back to the end of its table. When
+    # neither tag closes (a truncated export), there is no safe window left:
+    # guessing a period from unrelated text is worse than reporting none.
+    # Searching any wider could latch onto an unrelated parenthesised date
+    # range, so there is deliberately no unanchored fallback.
     row_end = text.find("</tr>", label.end())
     table_end = text.find("</table>", label.end())
     bounds = [end for end in (row_end, table_end) if end != -1]
-    limit = min(bounds) if bounds else label.end() + 8000
-    window = text[label.end() : limit]
+    if not bounds:
+        return None
+    window = text[label.end() : min(bounds)]
     match = pattern.search(window)
     if not match:
         return None

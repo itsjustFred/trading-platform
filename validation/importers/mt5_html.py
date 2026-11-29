@@ -859,17 +859,25 @@ class MT5HTMLImporter(BaseImporter):
         header: list[str],
         section: str,
         german_labels: tuple[str, ...],
+        exclude_col: int | None = None,
     ) -> bool:
         """Detect a table's number locale when the caller did not pass one.
 
         Grouped-number evidence wins; German column labels are only the
         tiebreaker when no numeric cell proves a convention. ``load()``
         always passes the document-level detection; direct callers may
-        omit it, in which case the table itself is scanned.
+        omit it, in which case the table itself is scanned. ``exclude_col``
+        drops one column (e.g. free-text comments) from the evidence scan
+        so prose cannot outvote the numeric cells.
         """
         try:
             evidence = detect_decimal_comma_evidence(
-                [cell for row in data_rows for cell in row]
+                [
+                    cell
+                    for row in data_rows
+                    for col, cell in enumerate(row)
+                    if col != exclude_col
+                ]
             )
         except ValueError:
             logger.warning(
@@ -972,8 +980,17 @@ class MT5HTMLImporter(BaseImporter):
         # direct callers may omit it, in which case the deals table is
         # scanned as before (German column labels are the fallback evidence).
         if decimal_comma is None:
+            # Free-text comments are not number evidence: an ASCII-formatted
+            # figure inside a comment must not outvote the deal cells.
+            comment_col = MT5HTMLImporter._find_col_index(
+                header, ["Kommentar", "Comment"]
+            )
             decimal_comma = MT5HTMLImporter._resolve_table_locale(
-                data_rows, header, "deals", ("Richtung", "Gewinn")
+                data_rows,
+                header,
+                "deals",
+                ("Richtung", "Gewinn"),
+                exclude_col=comment_col,
             )
 
         view = _DealsView(header, decimal_comma)
