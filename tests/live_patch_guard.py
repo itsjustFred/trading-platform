@@ -11,8 +11,8 @@ Mechanism (the cheapest reliable one): a patch is live when the name is
 provably observable through the module, checked statically -
 
 * the module's own source loads the name as a global (``ast.Name`` in ``Load``
-  context: every function reads module globals this way), or the name appears
-  as a string constant there (``globals()["x"]``, ``getattr``-style access);
+  context: every function reads module globals this way), or reads it through
+  ``globals()``/``vars()`` (``globals()["x"]``, ``globals().get("x")``);
 * any file in the repo reads ``<module>.<name>`` as an attribute
   (``daemon._foo(...)``), imports it inside a function
   (``from live_runner.daemon import _foo`` resolves the attribute at call
@@ -29,9 +29,9 @@ fails a patch it can prove is unread. It cannot prove the opposite - a name
 loaded in a code path the test never executes, or bound only as a local
 variable, still counts as live.
 
-Covered mutators: ``MonkeyPatch.setattr`` and ``MonkeyPatch.delattr``. The
-dict mutators (``setitem``/``delitem`` on ``module.__dict__``) are not
-recorded - their target is a plain dict with no link back to the module.
+Covered mutators: ``MonkeyPatch.setattr``, ``delattr``, ``setitem`` and
+``delitem`` (the dict mutators are recorded when the target mapping is a
+``live_runner.*`` module's ``__dict__``).
 
 The repo-wide read set is computed once per process and assumes sources do
 not change mid-session, which holds for the test suite.
@@ -229,7 +229,7 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     opaque |= star_opaque
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
             dotted = _resolve_dotted(node, aliases)
             if dotted and dotted.startswith(_LIVE_RUNNER_PREFIX):
                 attribute_reads.add(dotted)
@@ -280,35 +280,65 @@ def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     return frozenset(attribute_reads), frozenset(nested_from_reads), frozenset(opaque)
 
 
+def _is_namespace_call(node: ast.AST, in_function: bool) -> bool:
+    """``globals()`` anywhere; ``vars()`` only at module level.
+
+    ``globals()`` always returns the module namespace; inside a function
+    ``vars()`` returns locals, so it only counts at module scope.
+    """
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and not node.args
+        and (node.func.id == "globals" or (node.func.id == "vars" and not in_function))
+    )
+
+
 @functools.lru_cache(maxsize=None)
 def _module_own_reads(
     file_path: str, mtime_ns: int
-) -> tuple[frozenset[str], frozenset[str]] | None:
-    """Names the module itself loads plus its string constants; None if unreadable."""
+) -> tuple[frozenset[str], frozenset[str], bool] | None:
+    """Names the module itself loads, names read via ``globals()``/``vars()``,
+    and whether a computed key makes every name reachable; None if unreadable."""
     path = Path(file_path)
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=file_path)
     except (OSError, SyntaxError, ValueError):
         return None
     loaded: set[str] = set()
-    docstring_ids: set[int] = set()
+    dynamic: set[str] = set()
+    fully_dynamic = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             loaded.add(node.id)
-        if isinstance(node, (ast.Module, *_FUNCTION_NODES, ast.ClassDef)) and node.body:
-            # Only a real docstring (a plain string constant) is excluded;
-            # an f-string first statement is an expression, not a docstring.
-            first = node.body[0]
-            if ast.get_docstring(node) is not None and isinstance(first, ast.Expr):
-                docstring_ids.add(id(first.value))
-    strings = {
-        node.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and id(node) not in docstring_ids
-    }
-    return frozenset(loaded), frozenset(strings)
+
+    def visit(node: ast.AST, in_function: bool) -> None:
+        nonlocal fully_dynamic
+        if isinstance(node, _FUNCTION_NODES):
+            in_function = True
+        elif isinstance(node, ast.Subscript) and _is_namespace_call(node.value, in_function):
+            key = node.slice
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                dynamic.add(key.value)
+            else:
+                fully_dynamic = True
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and _is_namespace_call(node.func.value, in_function)
+            and node.args
+        ):
+            # ``globals().get("x")`` / ``globals().setdefault("x", ...)`` etc.
+            key = node.args[0]
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                dynamic.add(key.value)
+            else:
+                fully_dynamic = True
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_function)
+
+    visit(tree, False)
+    return frozenset(loaded), frozenset(dynamic), fully_dynamic
 
 
 def _module_file(module: ModuleType) -> Path | None:
@@ -343,8 +373,10 @@ def patch_target_is_live(module: ModuleType, name: str) -> bool:
         return True
     if own is None:
         return True
-    loaded, strings = own
-    return name in loaded or name in strings
+    loaded, dynamic, fully_dynamic = own
+    if fully_dynamic:
+        return True
+    return name in loaded or name in dynamic
 
 
 def _recorded_patch(target: Any, name: Any, value: Any) -> tuple[str, str] | None:
@@ -377,6 +409,18 @@ def _recorded_delattr(target: Any, name: Any) -> tuple[str, str] | None:
     return None
 
 
+def _recorded_dict_mutation(dic: Any, name: Any) -> tuple[str, str] | None:
+    """The (module path, key) a ``setitem``/``delitem`` on a module ``__dict__``
+    mutates, if the mapping is a loaded ``live_runner.*`` module's namespace."""
+    if not isinstance(dic, dict) or not isinstance(name, str):
+        return None
+    for module in list(sys.modules.values()):
+        module_name = getattr(module, "__name__", "") or ""
+        if _is_live_runner_module(module_name) and module.__dict__ is dic:
+            return module_name, name
+    return None
+
+
 class LiveRunnerPatchGuard:
     """Records ``MonkeyPatch.setattr``/``delattr`` calls on ``live_runner.*`` modules.
 
@@ -388,13 +432,19 @@ class LiveRunnerPatchGuard:
         self.records: list[tuple[str, str]] = []
         self._original_setattr: Any = None
         self._original_delattr: Any = None
+        self._original_setitem: Any = None
+        self._original_delitem: Any = None
 
     def install(self) -> None:
         self._original_setattr = pytest.MonkeyPatch.setattr
         self._original_delattr = pytest.MonkeyPatch.delattr
+        self._original_setitem = pytest.MonkeyPatch.setitem
+        self._original_delitem = pytest.MonkeyPatch.delitem
         records = self.records
         original_setattr = self._original_setattr
         original_delattr = self._original_delattr
+        original_setitem = self._original_setitem
+        original_delitem = self._original_delitem
 
         def _guarded_setattr(mp_self: pytest.MonkeyPatch, *args: Any, **kwargs: Any) -> None:
             target = args[0] if args else kwargs.get("target")
@@ -413,8 +463,26 @@ class LiveRunnerPatchGuard:
                 records.append(recorded)
             return original_delattr(mp_self, *args, **kwargs)
 
+        def _guarded_dict_mutation(
+            mp_self: pytest.MonkeyPatch, original: Any, *args: Any, **kwargs: Any
+        ) -> None:
+            dic = args[0] if args else kwargs.get("dic")
+            name = args[1] if len(args) > 1 else kwargs.get("name")
+            recorded = _recorded_dict_mutation(dic, name)
+            if recorded is not None:
+                records.append(recorded)
+            return original(mp_self, *args, **kwargs)
+
+        def _guarded_setitem(mp_self: pytest.MonkeyPatch, *args: Any, **kwargs: Any) -> None:
+            return _guarded_dict_mutation(mp_self, original_setitem, *args, **kwargs)
+
+        def _guarded_delitem(mp_self: pytest.MonkeyPatch, *args: Any, **kwargs: Any) -> None:
+            return _guarded_dict_mutation(mp_self, original_delitem, *args, **kwargs)
+
         pytest.MonkeyPatch.setattr = _guarded_setattr  # type: ignore[assignment]
         pytest.MonkeyPatch.delattr = _guarded_delattr  # type: ignore[assignment]
+        pytest.MonkeyPatch.setitem = _guarded_setitem  # type: ignore[assignment]
+        pytest.MonkeyPatch.delitem = _guarded_delitem  # type: ignore[assignment]
 
     def uninstall(self) -> None:
         if self._original_setattr is not None:
@@ -423,10 +491,17 @@ class LiveRunnerPatchGuard:
         if self._original_delattr is not None:
             pytest.MonkeyPatch.delattr = self._original_delattr  # type: ignore[method-assign]
             self._original_delattr = None
+        if self._original_setitem is not None:
+            pytest.MonkeyPatch.setitem = self._original_setitem  # type: ignore[method-assign]
+            self._original_setitem = None
+        if self._original_delitem is not None:
+            pytest.MonkeyPatch.delitem = self._original_delitem  # type: ignore[method-assign]
+            self._original_delitem = None
 
     def report(self) -> None:
         """Fail listing every recorded patch that nothing reads."""
         dead: list[str] = []
+        uninspectable: list[str] = []
         seen: set[tuple[str, str]] = set()
         for module_path, name in self.records:
             if (module_path, name) in seen:
@@ -440,19 +515,21 @@ class LiveRunnerPatchGuard:
                     # the patch itself would have done anyway.
                     module = importlib.import_module(module_path)
                 except Exception as exc:
-                    # A skipped inspection must be visible: a dead patch here
-                    # would survive silently otherwise.
-                    warnings.warn(
-                        f"live_patch_guard: cannot inspect {module_path} "
-                        f"({exc}); its recorded patches go unchecked",
-                        stacklevel=2,
-                    )
+                    uninspectable.append(f"{module_path} ({exc})")
                     continue
             if not patch_target_is_live(module, name):
                 dead.append(f"{module_path}.{name}")
+        problems: list[str] = []
         if dead:
-            pytest.fail(
-                "monkeypatch.setattr patched live_runner names that nothing reads "
+            problems.append(
+                "monkeypatch patched live_runner names that nothing reads "
                 "(dead patches - after the #283 split these would hit nothing):\n  "
                 + "\n  ".join(sorted(dead))
             )
+        if uninspectable:
+            problems.append(
+                "monkeypatch patched live_runner modules that cannot be inspected, "
+                "so their patches went unchecked:\n  " + "\n  ".join(sorted(uninspectable))
+            )
+        if problems:
+            pytest.fail("\n".join(problems))

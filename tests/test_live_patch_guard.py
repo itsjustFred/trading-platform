@@ -184,6 +184,38 @@ def test_scan_dirs_cover_every_top_level_python_dir() -> None:
     assert set(guard._SCAN_DIRS) == expected
 
 
+def test_guard_fixture_is_declared_before_other_autouse_fixtures() -> None:
+    """The guard must be installed before any other autouse fixture makes
+    ``MonkeyPatch`` calls, or those patches go unrecorded. Fixture order
+    follows declaration order, so this pins the conftest layout."""
+    import ast
+
+    conftest = Path(__file__).parent / "conftest.py"
+    tree = ast.parse(conftest.read_text(encoding="utf-8"))
+    autouse: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for decorator in node.decorator_list:
+            if not (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Attribute)
+                and decorator.func.attr == "fixture"
+            ):
+                continue
+            if any(
+                kw.arg == "autouse"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+                for kw in decorator.keywords
+            ):
+                autouse.append(node.name)
+    assert autouse, "no autouse fixtures found in conftest.py"
+    assert autouse[0] == "live_runner_patch_guard", (
+        f"live_runner_patch_guard must be the first autouse fixture, found order: {autouse}"
+    )
+
+
 def test_guard_report_imports_module_missing_from_sys_modules(
     live_runner_patch_guard: LiveRunnerPatchGuard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
