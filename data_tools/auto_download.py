@@ -1888,7 +1888,7 @@ def _download_missing_ohlcv_data(
         )
         return
 
-    if selected_source in {"dukascopy", "jforex"}:
+    if selected_source == "dukascopy":
         _download_dukascopy_pipeline_missing(
             data_root=data_root,
             symbol=normalized_symbol,

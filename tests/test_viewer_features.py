@@ -1420,16 +1420,22 @@ def test_data_download_rejects_malformed_dukascopy_dates(viewer_client):
 
 def test_dukascopy_pipeline_timeframes_cover_whitelist(viewer_client):
     """Every pipeline-published timeframe must stay requestable through the
-    viewer; a new TIMEFRAMES token without a genesis alias would 400 (#488)."""
+    viewer; the whitelist check compares platform tokens, so a new
+    TIMEFRAMES entry without a spelling alias would 400 (#488)."""
     import viewer.main as viewer_app_module
     from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import platform_timeframe_spelling
 
-    allowed = viewer_app_module._dukascopy_pipeline_timeframes()
-    # The spellings the DownloadModal offers must all be accepted.
-    assert {"m1", "m5", "m15", "h1", "h4", "d1", "w1"} <= allowed
+    # The spellings the DownloadModal offers must all be servable.
+    for modal_spelling in ("m1", "m5", "m15", "h1", "h4", "d1", "w1"):
+        assert platform_timeframe_spelling(modal_spelling) in (
+            dukascopy_pipeline.TIMEFRAME_WHITELIST
+        )
     for timeframe in dukascopy_pipeline.TIMEFRAME_WHITELIST:
         genesis = viewer_app_module._normalize_dukascopy_genesis_timeframe(timeframe)
-        assert genesis in allowed or timeframe in allowed
+        # Whatever genesis spelling a request carries must map back to the
+        # whitelisted platform token, or the API would refuse a served tf.
+        assert platform_timeframe_spelling(genesis) == timeframe
 
 
 def test_data_download_coalesces_identical_active_request(viewer_client, monkeypatch):

@@ -72,6 +72,41 @@ def canonical_symbol(key: str) -> str | None:
             return name
     return None
 
+
+# Platform timeframe tokens ("1m", "1h", ...) and the genesis/UI spellings
+# ("m1", "h1", ...) the viewer download path and genesis index use. Both
+# directions live here so the pipeline whitelist check and the viewer cannot
+# drift when a new timeframe is added (#488).
+_PLATFORM_TO_GENESIS_TIMEFRAME = {
+    "sec": "s1",
+    "1m": "m1",
+    "5m": "m5",
+    "15m": "m15",
+    "30m": "m30",
+    "1h": "h1",
+    "4h": "h4",
+    "1d": "d1",
+    "1w": "w1",
+}
+_GENESIS_TO_PLATFORM_TIMEFRAME = {
+    genesis: platform
+    for platform, genesis in _PLATFORM_TO_GENESIS_TIMEFRAME.items()
+    if platform != "sec"
+}
+
+
+def genesis_timeframe_spelling(timeframe: str) -> str:
+    """Normalize a platform/raw timeframe spelling to the genesis/UI form."""
+    normalized = str(timeframe or "").strip().lower()
+    return _PLATFORM_TO_GENESIS_TIMEFRAME.get(normalized, normalized)
+
+
+def platform_timeframe_spelling(timeframe: str) -> str:
+    """Map a genesis/UI timeframe spelling back to the platform token."""
+    normalized = str(timeframe or "").strip().lower()
+    return _GENESIS_TO_PLATFORM_TIMEFRAME.get(normalized, normalized)
+
+
 REC = np.dtype([("s", ">i4"), ("o", ">i4"), ("c", ">i4"), ("l", ">i4"), ("h", ">i4"), ("v", ">f4")])
 # Native-endian view of REC: pandas/numpy take ops reject big-endian buffers.
 REC_NATIVE = REC.newbyteorder("<")

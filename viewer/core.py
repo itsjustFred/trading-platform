@@ -1161,19 +1161,11 @@ def _parse_timeframe_list(raw_timeframes: str) -> list[str]:
 
 
 def _normalize_dukascopy_genesis_timeframe(timeframe: str) -> str:
-    normalized = timeframe.strip().lower()
-    aliases = {
-        "sec": "s1",
-        "1m": "m1",
-        "5m": "m5",
-        "15m": "m15",
-        "30m": "m30",
-        "1h": "h1",
-        "4h": "h4",
-        "1d": "d1",
-        "1w": "w1",
-    }
-    return aliases.get(normalized, normalized)
+    # The spelling map lives in the pipeline package so the whitelist check in
+    # viewer/main.py cannot drift from it (#488).
+    from data_tools.dukascopy.convert import genesis_timeframe_spelling
+
+    return genesis_timeframe_spelling(timeframe)
 
 
 DUKASCOPY_COVERAGE_TIMEFRAMES: tuple[str, ...] = (

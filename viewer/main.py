@@ -15525,16 +15525,6 @@ def _resolve_download_offer_side(payload: DataDownloadRequest) -> str:
     return offer_side
 
 
-def _dukascopy_pipeline_timeframes() -> set[str]:
-    """Genesis-spelling timeframe set the Dukascopy pipeline can publish."""
-    from data_tools.dukascopy import pipeline as dukascopy_pipeline
-
-    return {
-        _normalize_dukascopy_genesis_timeframe(timeframe)
-        for timeframe in dukascopy_pipeline.TIMEFRAME_WHITELIST
-    }
-
-
 def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
     if request.batch_size < 1 or request.batch_size > 50:
         raise HTTPException(status_code=400, detail="batch_size must be between 1 and 50")
@@ -15554,9 +15544,21 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
     if request.source in {"dukascopy", "jforex"}:
         # The pipeline always publishes its full timeframe set from M1; a
         # request for tick/s1/m30/mn1 cannot be served and must fail loudly
-        # instead of silently writing the wrong layout (#488).
+        # instead of silently writing the wrong layout (#488). Requests carry
+        # genesis spellings (m1, h1, ...); compare in platform-token space
+        # against the pipeline whitelist so a new TIMEFRAMES entry cannot
+        # drift out of sync with the spelling map.
+        from data_tools.dukascopy import pipeline as dukascopy_pipeline
+        from data_tools.dukascopy.convert import (
+            canonical_symbol,
+            platform_timeframe_spelling,
+        )
+
         unsupported = sorted(
-            set(request.timeframe_list) - _dukascopy_pipeline_timeframes()
+            timeframe
+            for timeframe in request.timeframe_list
+            if platform_timeframe_spelling(timeframe)
+            not in dukascopy_pipeline.TIMEFRAME_WHITELIST
         )
         if unsupported:
             raise HTTPException(
@@ -15569,8 +15571,6 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
             )
         # Symbols the pipeline cannot fetch must fail at the request
         # boundary, not inside the download subprocess (#488).
-        from data_tools.dukascopy.convert import canonical_symbol
-
         unserved = sorted(
             {
                 symbol
