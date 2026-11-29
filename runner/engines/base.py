@@ -235,6 +235,10 @@ class BacktestConfig(BaseModel):
     # (``max_leverage``, 1x when unset) bounds the notional at sizing time —
     # the native engine's MT5-style free-margin clamp (#347) — so the config
     # itself carries no upper bound.
+    # Unset resolves to ``risk.config.DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0,
+    # improvement-run N01): notional above 100% of equity therefore requires
+    # an explicit value here — ``max_leverage`` alone no longer lifts the
+    # per-position ceiling on any engine.
     max_position_exposure_pct: float | None = Field(None, gt=0.0)
     max_leverage: float | None = Field(None, gt=0.0)
     # Fixed-risk (``fixed_risk_amount``) sizing policy (#279). The fixed-risk
