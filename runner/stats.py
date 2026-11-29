@@ -1059,6 +1059,12 @@ def _resolve_backtest_period_bounds(
 def _safe_calmar_ratio(annualized_return: float, max_drawdown_pct: float) -> float:
     """Avoid exploding Calmar ratios when drawdown is effectively zero."""
     drawdown = abs(float(max_drawdown_pct))
+    if not math.isfinite(float(annualized_return)) or not math.isfinite(drawdown):
+        # A non-finite input is not a measurement: hand back NaN so the
+        # finiteness loop in compute_stats names calmar_ratio undefined.
+        # Returning 0.0 here would publish a fabricated ratio off the
+        # tiny-drawdown shortcut below.
+        return float("nan")
     if drawdown < MIN_CALMAR_DRAWDOWN:
         return 0.0
     return float(annualized_return) / drawdown

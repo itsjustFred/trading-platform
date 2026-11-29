@@ -1371,6 +1371,58 @@ def test_non_finite_manual_ratio_is_named_undefined(monkeypatch):
     assert "sharpe_ratio" in stats["undefined_metrics"]
 
 
+def test_calmar_ratio_non_finite_cagr_is_undefined_not_zero(monkeypatch):
+    """A non-finite CAGR must not let the tiny-drawdown shortcut publish 0.0.
+
+    ``_safe_calmar_ratio`` returns 0.0 for drawdown below
+    ``MIN_CALMAR_DRAWDOWN`` before looking at the numerator; without a
+    finiteness guard a NaN/inf CAGR would surface as a *measured* 0.0 Calmar
+    while ``cagr`` itself is named undefined.
+    """
+    import runner.stats as stats_module
+
+    monkeypatch.setattr(
+        stats_module, "_cagr_from_backtest_period", lambda **kwargs: float("nan")
+    )
+    # Drawdown stays under MIN_CALMAR_DRAWDOWN so the shortcut is reached.
+    curve = _equity_curve_from_returns([0.0001, -0.00005, 0.0001, 0.00005])
+
+    stats = compute_stats([], equity_curve=curve)
+
+    assert stats["cagr"] is None
+    assert "cagr" in stats["undefined_metrics"]
+    assert stats["calmar_ratio"] is None
+    assert "calmar_ratio" in stats["undefined_metrics"]
+
+
+def test_safe_qs_call_sites_pass_metric_naming_kwargs():
+    """Every ``_safe_qs`` call must pass ``undefined_metrics``/``metric_name``.
+
+    Both are keyword-only without defaults: a call site that omits them
+    raises ``TypeError`` mid-backtest instead of naming the metric
+    undefined. This pins the contract at every call site in stats.py.
+    """
+    import ast
+    from pathlib import Path
+
+    stats_path = Path(__file__).resolve().parents[1] / "runner" / "stats.py"
+    tree = ast.parse(stats_path.read_text(encoding="utf-8"))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_safe_qs"
+    ]
+    assert calls, "expected at least one _safe_qs call site"
+    for call in calls:
+        keywords = {keyword.arg for keyword in call.keywords}
+        assert {"undefined_metrics", "metric_name"} <= keywords, (
+            f"_safe_qs call at runner/stats.py:{call.lineno} must pass "
+            "undefined_metrics and metric_name"
+        )
+
+
 def test_psr_formula_rejects_non_finite_inputs():
     """NaN skew/kurtosis must yield None, not a published NaN PSR."""
     import math

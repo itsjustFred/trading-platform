@@ -2551,17 +2551,16 @@ _BACKTEST_MEASURED_SORT_FIELDS = {
 
 
 def _backtest_sort_key(item: dict[str, Any], sort_field: str) -> Any:
-    if sort_field in {"trade_count"}:
+    # The measured branch derives from _BACKTEST_MEASURED_SORT_FIELDS so a new
+    # numeric field cannot be added to the set yet still sort as a string.
+    if sort_field in _BACKTEST_MEASURED_SORT_FIELDS:
         value = item.get(sort_field)
         if value is None:
             return None
-        return int(_safe_float(value, 0.0) or 0)
-    if sort_field == "win_rate":
-        return _normalize_win_rate(item.get("win_rate"))
-    if sort_field in {"total_return", "sharpe_ratio", "cagr", "psr", "p_value", "max_drawdown"}:
-        value = item.get(sort_field)
-        if value is None:
-            return None
+        if sort_field == "trade_count":
+            return int(_safe_float(value, 0.0) or 0)
+        if sort_field == "win_rate":
+            return _normalize_win_rate(value)
         numeric = _safe_float(value, float("nan"))
         return numeric if math.isfinite(numeric) else None
     return str(item.get(sort_field, "") or "")

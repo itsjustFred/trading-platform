@@ -4558,6 +4558,17 @@ def test_measured_sort_field_sets_cover_every_numeric_sort_field():
         "max_drawdown",
         "win_rate",
     }
+    # The sort-key branches must treat every measured field numerically: a
+    # field added to a set but missed by its key function would fall through
+    # to the string branch and mis-classify nulls.
+    for field in viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS:
+        assert not isinstance(
+            viewer_app_module._backtest_sort_key({}, field), str
+        ), field
+    for field in viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS:
+        assert not isinstance(
+            viewer_app_module._portfolio_sort_key({}, field), str
+        ), field
 
 
 def test_measured_sort_fields_match_published_payload_keys():
