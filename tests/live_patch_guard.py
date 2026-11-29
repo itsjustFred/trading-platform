@@ -35,18 +35,16 @@ import ast
 import functools
 import importlib
 import sys
+import warnings
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
-
-try:  # pytest's own "argument omitted" sentinel for MonkeyPatch.setattr
-    from _pytest.compat import NOTSET as _OMITTED
-except ImportError:  # pragma: no cover - pytest always ships _pytest.compat
-    _OMITTED = object()
+from _pytest.compat import NOTSET as _OMITTED
 
 _LIVE_RUNNER_PREFIX = "live_runner."
+_OPAQUE_ALL = "*"  # sentinel: an unparseable reader could read anything
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCAN_DIRS = (
     "data_tools",
@@ -70,7 +68,13 @@ def _iter_source_files() -> list[Path]:
     for dirname in _SCAN_DIRS:
         root = _REPO_ROOT / dirname
         if root.is_dir():
-            files.extend(root.rglob("*.py"))
+            files.extend(
+                path
+                for path in root.rglob("*.py")
+                # Test-data fixtures (Pine scripts, intentional syntax errors)
+                # are never readers of live_runner names.
+                if "fixtures" not in path.relative_to(_REPO_ROOT).parts
+            )
     return files
 
 
@@ -179,6 +183,10 @@ def _call_target_name(func: ast.expr) -> str:
     return ""
 
 
+def _is_live_runner_module(module_name: str) -> bool:
+    return module_name == "live_runner" or module_name.startswith(_LIVE_RUNNER_PREFIX)
+
+
 def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     """Return (attribute reads, nested-from reads, opaque modules) for one file."""
     attribute_reads: set[str] = set()
@@ -186,8 +194,16 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     opaque: set[str] = set()
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, SyntaxError, ValueError):
-        return attribute_reads, nested_from_reads, opaque
+    except (OSError, SyntaxError, ValueError) as exc:
+        # An unreadable reader could read any live_runner name: treat the
+        # whole guard as unable to prove anything rather than report false
+        # dead patches off an empty read set, and say which file did it.
+        warnings.warn(
+            f"live_patch_guard: cannot parse {path} ({exc}); "
+            "treating every live_runner patch as live",
+            stacklevel=2,
+        )
+        return attribute_reads, nested_from_reads, {_OPAQUE_ALL}
 
     package = _package_of(path)
     aliases = _collect_imports(tree, package)
@@ -206,6 +222,9 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
                 base = value[: -len(".__dict__")] if value.endswith(".__dict__") else value
                 if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
                     attribute_reads.add(f"{base}.{node.slice.value}")
+                elif value.endswith(".__dict__"):
+                    # ``module.__dict__[computed]`` could read any attribute.
+                    opaque.add(base)
         elif isinstance(node, ast.Call):
             name = _call_target_name(node.func)
             if name in {"getattr", "hasattr"} and len(node.args) >= 2:
@@ -288,9 +307,11 @@ def _module_file(module: ModuleType) -> Path | None:
 def patch_target_is_live(module: ModuleType, name: str) -> bool:
     """True unless the patch on ``module.name`` is provably never read."""
     module_name = getattr(module, "__name__", "") or ""
-    if not module_name.startswith(_LIVE_RUNNER_PREFIX):
+    if not _is_live_runner_module(module_name):
         return True
     attribute_reads, nested_from_reads, opaque = _repo_reads()
+    if _OPAQUE_ALL in opaque:
+        return True
     key = f"{module_name}.{name}"
     if key in attribute_reads or key in nested_from_reads:
         return True
@@ -348,11 +369,11 @@ class LiveRunnerPatchGuard:
             name = args[1] if len(args) > 1 else kwargs.get("name")
             value = args[2] if len(args) > 2 else kwargs.get("value", _OMITTED)
             recorded = _recorded_patch(target, name, value)
-            if recorded is not None and recorded[0].startswith(_LIVE_RUNNER_PREFIX):
+            if recorded is not None and _is_live_runner_module(recorded[0]):
                 records.append(recorded)
             return original(mp_self, *args, **kwargs)
 
-        pytest.MonkeyPatch.setattr = _guarded  # type: ignore[method-assign]
+        pytest.MonkeyPatch.setattr = _guarded  # type: ignore[assignment]
 
     def uninstall(self) -> None:
         if self._original is not None:
