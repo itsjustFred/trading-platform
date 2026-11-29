@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -996,3 +997,26 @@ def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
         env=sandboxed_env(CI_JOB_ID="12345"),
     )
     assert "must run serially" not in result.stderr, result.stderr[-500:]
+
+
+def test_the_serial_guard_fails_closed_without_pytest_internals() -> None:
+    """``_asks_for_workers`` must refuse when it cannot inspect the ini channel.
+
+    A pytest upgrade that drops ``config._inicfg`` leaves the ini/``-o``
+    parallelism channel unscannable; defaulting to "clean" would let a
+    plugin enable workers silently, so the guard reports a request instead.
+    """
+    from tests.fakes.conftest import _asks_for_workers
+
+    def config(**kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            option=SimpleNamespace(keyword=None), args=[], **kwargs
+        )
+
+    # No ``_inicfg`` attribute at all → cannot verify → refuse.
+    assert _asks_for_workers(config()) is True
+    # A clean ini table with no suspect keys is the only pass.
+    assert _asks_for_workers(config(_inicfg={"timeout": "180"})) is False
+    # A suspect ini key refuses on a truthy value, not on a falsy one.
+    assert _asks_for_workers(config(_inicfg={"workers": "4"})) is True
+    assert _asks_for_workers(config(_inicfg={"workers": "0"})) is False

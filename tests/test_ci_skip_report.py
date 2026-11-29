@@ -914,8 +914,15 @@ def test_every_money_path_importing_module_is_classified() -> None:
     )
 
     tests_root = Path(__file__).resolve().parents[1] / "tests"
+    # Both pytest test-file globs: a module named ``x_test.py`` is
+    # collected exactly like ``test_x.py`` and must be classified too.
+    test_files = {
+        p
+        for pattern in ("test_*.py", "*_test.py")
+        for p in tests_root.rglob(pattern)
+    }
     unclassified: list[str] = []
-    for path in sorted(tests_root.rglob("test_*.py")):
+    for path in sorted(test_files):
         classname = "tests." + ".".join(
             path.relative_to(tests_root).with_suffix("").parts
         )
