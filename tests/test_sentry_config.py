@@ -83,10 +83,16 @@ def test_initialize_sentry_caches_the_disabled_env_decision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``initialize_runtime`` runs per order; with Sentry disabled via env the
-    config must be evaluated once, not re-parsed on every call."""
+    config must be evaluated once, not re-parsed on every call, and the first
+    cache hit must surface a once-per-process warning."""
     sentry_module._reset_for_tests()  # noqa: SLF001
     calls = 0
+    warnings: list[str] = []
     original = SentryConfig.from_env
+
+    class _StubLogger:
+        def warning(self, message: str) -> None:
+            warnings.append(message)
 
     def counting(cls: type[SentryConfig], env: object = None) -> SentryConfig:
         nonlocal calls
@@ -94,10 +100,14 @@ def test_initialize_sentry_caches_the_disabled_env_decision(
         return original(env)  # type: ignore[arg-type]
 
     monkeypatch.setattr(SentryConfig, "from_env", classmethod(counting))
+    monkeypatch.setattr(sentry_module, "get_logger", lambda name: _StubLogger())
 
     assert sentry_module.initialize_sentry("tests") is False
     assert sentry_module.initialize_sentry("tests") is False
+    assert sentry_module.initialize_sentry("tests") is False
     assert calls == 1
+    assert len(warnings) == 2
+    assert "cached env decision" in warnings[1]
 
 
 def test_initialize_sentry_passes_validated_options(monkeypatch: pytest.MonkeyPatch) -> None:

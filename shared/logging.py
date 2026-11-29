@@ -266,18 +266,24 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     If ``_open`` fails (``LOG_DIR`` is a file or unwritable) the handler warns
     once on stderr, drops records for a cool-down window, then retries the
     open - at most one retry (and one fresh warning) per
-    ``_OPEN_RETRY_SECONDS``, so a transient failure recovers on its own while
+    ``_OPEN_RETRY_COOLDOWN_SECONDS``, so a transient failure recovers on its own while
     a permanent one cannot spam a traceback per record. The logger's console
     ``StreamHandler`` is unaffected throughout and keeps emitting.
     """
 
-    _OPEN_RETRY_SECONDS = 60.0
+    _OPEN_RETRY_COOLDOWN_SECONDS = 60.0
     # ``delay``'s position in ``*args`` for ``RotatingFileHandler.__init__``
     # (its parameters minus ``self``), derived from the signature so a stdlib
-    # reorder cannot silently retarget the forced-lazy write.
+    # reorder cannot silently retarget the forced-lazy write. Only used when
+    # ``delay`` is still passable positionally; a keyword-only ``delay`` in a
+    # future stdlib falls through to the keyword path.
     _OPEN_PARAMS = inspect.signature(RotatingFileHandler.__init__).parameters
     _DELAY_POSITIONAL_INDEX = (
-        list(_OPEN_PARAMS).index("delay") - 1 if "delay" in _OPEN_PARAMS else -1
+        list(_OPEN_PARAMS).index("delay") - 1
+        if "delay" in _OPEN_PARAMS
+        and _OPEN_PARAMS["delay"].kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        else -1
     )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -346,7 +352,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         if self._open_failed:
             # Clamp the window: a zero/negative cool-down would retry (and
             # re-warn) on every record.
-            window = max(float(self._OPEN_RETRY_SECONDS), 1.0)
+            window = max(float(self._OPEN_RETRY_COOLDOWN_SECONDS), 1.0)
             if _monotonic() - self._open_failed_at < window:
                 self._dropped += 1
                 return

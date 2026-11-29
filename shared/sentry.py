@@ -28,6 +28,7 @@ _INITIALIZED_SERVICE: str | None = None
 # ``initialize_runtime`` calls do not re-parse env forever. Only the env
 # path caches: an explicit ``config=`` argument is always honoured.
 _CACHED_ENV_DISABLED = False
+_CACHE_HIT_WARNED = False
 _INIT_LOCK = threading.Lock()
 _REDACTED = "[Filtered]"
 
@@ -134,7 +135,7 @@ def initialize_sentry(
     remains active. Disabling Sentry requires a restart.
     """
 
-    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED
+    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED, _CACHE_HIT_WARNED
     # ``initialize_runtime`` reaches this from order-path entry points that can
     # run on worker threads, so the check-and-init must be atomic: two callers
     # racing past the ``_INITIALIZED`` check would init the SDK twice.
@@ -145,6 +146,12 @@ def initialize_sentry(
         # decision stands until restart (or ``_reset_for_tests`` in tests).
         # Mutating SENTRY_* mid-process will not re-enable reporting.
         if _CACHED_ENV_DISABLED and config is None:
+            if not _CACHE_HIT_WARNED:
+                _CACHE_HIT_WARNED = True
+                get_logger("shared.sentry").warning(
+                    "Sentry still disabled by the cached env decision; "
+                    "SENTRY_* changes mid-process are ignored until restart"
+                )
             return False
 
         resolved = config or SentryConfig.from_env()
@@ -302,8 +309,9 @@ def _detect_release() -> str | None:
 
 
 def _reset_for_tests() -> None:
-    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED
+    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED, _CACHE_HIT_WARNED
     with _INIT_LOCK:
         _INITIALIZED = False
         _INITIALIZED_SERVICE = None
         _CACHED_ENV_DISABLED = False
+        _CACHE_HIT_WARNED = False
