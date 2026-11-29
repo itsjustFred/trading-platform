@@ -1,4 +1,4 @@
-"""MT5 reference parser (audit): logs + XLSX -> per-trade CSVs + parity check.
+"""MT5 reference parser (audit): logs + HTML report -> per-trade CSVs + parity check.
 
 Reproduces the reference side of the strategy-test-audit for
 IntradayVolatilityBreakout without re-running MetaTrader:
@@ -12,17 +12,17 @@ non-existent directory is an error.
 
 Inputs (read-only):
   <reference-dir>/{mt5-eurusd-h1,mt5-nas100-m15,mt5-sp500-m1}/*.log
-  strategies/intraday_volatility_breakout/reference/{EURUSD_H1,NAS100_M15,SP500_M1}.xlsx
+  strategies/intraday_volatility_breakout/reference/{EURUSD_H1,NAS100_M15,SP500_M1}.htm
 
 Outputs (beside this script, git-ignored via data/ — pass --out to override):
   mt5_trades_{eurusd,nas100,sp500}.csv   (deal-paired, USD-denominated PnL)
-  xlsx_trades_{eurusd,nas100,sp500}.csv  (in/out-paired, EUR-denominated net)
+  html_trades_{eurusd,nas100,sp500}.csv  (in/out-paired, EUR-denominated net)
 
 Checks performed (fail loudly on mismatch):
   - deal tickets strictly sequential, volumes pair up, opened-lines match deals
   - log totals equal final-balance deltas (contract 100000 / 1 / 1)
-  - XLSX per-trade (time/dir/prices) equals log deals; XLSX net sums equal
-    the official summary stats (PF/WR/gross) to the cent
+  - report per-trade (time/dir/prices) equals log deals; report net sums
+    equal the official summary stats (PF/WR/gross) to the cent
 """
 
 from __future__ import annotations
@@ -41,9 +41,9 @@ REFERENCE_DIR = (
 )
 
 JOBS = {
-    "eurusd": ("mt5-eurusd-h1/eurusd_h1.log", "EURUSD_H1.xlsx", 100000.0),
-    "nas100": ("mt5-nas100-m15/nas100_m15.log", "NAS100_M15.xlsx", 1.0),
-    "sp500": ("mt5-sp500-m1/sp500_m1.log", "SP500_M1.xlsx", 1.0),
+    "eurusd": ("mt5-eurusd-h1/eurusd_h1.log", "EURUSD_H1.htm", 100000.0),
+    "nas100": ("mt5-nas100-m15/nas100_m15.log", "NAS100_M15.htm", 1.0),
+    "sp500": ("mt5-sp500-m1/sp500_m1.log", "SP500_M1.htm", 1.0),
 }
 
 DEAL_RE = re.compile(
@@ -208,15 +208,39 @@ def parse_log_trades(log_path: pathlib.Path, contract: float) -> list[dict]:
     return trades
 
 
-def parse_xlsx_summary(df) -> dict:
+def _report_tables(report_path: pathlib.Path) -> list[list[list[str]]]:
+    """Read an MT5 HTML report into per-table row/cell text grids."""
+    from bs4 import BeautifulSoup
+
+    raw = report_path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    soup = BeautifulSoup(text, "lxml")
+    tables = []
+    for table in soup.find_all("table"):
+        rows = []
+        for tr in table.find_all("tr"):
+            cells = [
+                c.get_text(" ", strip=True)
+                for c in tr.find_all(["td", "th"])
+            ]
+            if cells:
+                rows.append(cells)
+        if rows:
+            tables.append(rows)
+    return tables
+
+
+def parse_report_summary(report_path: pathlib.Path) -> dict:
     """Extract the official MT5 report summary block (label -> raw value).
 
     Labels sit in one cell, the value in the next non-empty cell of the same
-    row (the MT5 report is a two-column label/value grid laid out across the
-    sheet). Missing labels raise — an unexpected report layout must not
-    silently skip the financial cross-check.
+    row (the MT5 report is a two-column label/value grid). Missing labels
+    raise — an unexpected report layout must not silently skip the financial
+    cross-check.
     """
-    pd = __import__("pandas")
     labels = {
         "net": "Nettogewinn gesamt:",
         "gross_profit": "Bruttogewinn:",
@@ -228,20 +252,22 @@ def parse_xlsx_summary(df) -> dict:
     summary: dict = {}
     for key, label in labels.items():
         found = None
-        for i in range(len(df)):
-            for j in range(df.shape[1]):
-                cell = df.iat[i, j]
-                if isinstance(cell, str) and cell.strip().startswith(label):
-                    for k in range(j + 1, df.shape[1]):
-                        v = df.iat[i, k]
-                        if pd.notna(v):
-                            found = v
-                            break
+        for table in _report_tables(report_path):
+            for row in table:
+                for j, cell in enumerate(row):
+                    if cell.strip().startswith(label):
+                        for k in range(j + 1, len(row)):
+                            v = row[k].strip()
+                            if v:
+                                found = v
+                                break
+                        break
+                if found is not None:
                     break
             if found is not None:
                 break
         if found is None:
-            raise ValueError(f"summary label not found: {label!r}")
+            raise ValueError(f"summary label not found: {label!r} in {report_path}")
         summary[key] = found
     return summary
 
@@ -259,37 +285,46 @@ def _summary_won_fraction(raw) -> float:
     return float(match.group(1).replace(",", ".")) / 100.0
 
 
-def parse_xlsx_trades(xlsx_path: pathlib.Path) -> list[dict]:
-    pd = __import__("pandas")
-    df = pd.read_excel(xlsx_path, sheet_name="Sheet1", header=None)
-    hdr = None
-    for i, row in df.iterrows():
-        vals = [str(v) for v in row.values]
-        if "Zeit" in vals and "Gewinn" in vals and "Richtung" in vals:
-            hdr = i
+def parse_report_trades(report_path: pathlib.Path) -> list[dict]:
+    tables = _report_tables(report_path)
+    trades_table = None
+    for table in tables:
+        header = table[0] if table else []
+        if "Zeit" in header and "Gewinn" in header and "Richtung" in header:
+            trades_table = table
             break
-    if hdr is None:
-        raise ValueError(f"{xlsx_path}: trades block not found")
-    body = df.iloc[hdr + 1 :].copy()
-    body.columns = [str(v) for v in df.iloc[hdr].values]
-    body = body[body["Zeit"].notna() & body["Trade"].notna()]
-    body = body[body["Typ"] != "balance"]
-    body = body.reset_index(drop=True)
-    if (body["Richtung"].values[::2] != "in").any() or (
-        body["Richtung"].values[1::2] != "out"
-    ).any():
-        raise ValueError(f"{xlsx_path}: in/out alternation broken")
+    if trades_table is None:
+        raise ValueError(f"{report_path}: trades block not found")
+    header = trades_table[0]
+    idx = {name: header.index(name) for name in header}
+    body = []
+    for row in trades_table[1:]:
+        if len(row) <= max(idx.values()):
+            continue
+        def cell(name: str, _row: list = row) -> str:  # noqa: B008 - binds loop row
+            return _row[idx[name]].strip()
+        deal_col = next(c for c in ("Trade", "Deal", "Auftrag") if c in idx)
+        if not cell("Zeit") or not cell(deal_col):
+            continue
+        body.append({name: row[idx[name]].strip() for name in header})
+    body = [r for r in body if r.get("Typ") != "balance"]
+    if not body:
+        raise ValueError(f"{report_path}: no trades parsed")
+    if (body[0::2] and [r["Richtung"] for r in body[0::2]] != ["in"] * len(body[0::2])) or (
+        [r["Richtung"] for r in body[1::2]] != ["out"] * len(body[1::2])
+    ):
+        raise ValueError(f"{report_path}: in/out alternation broken")
     trades = []
     for i in range(0, len(body), 2):
-        a, b = body.iloc[i], body.iloc[i + 1]
+        a, b = body[i], body[i + 1]
         if float(a["Volumen"]) != float(b["Volumen"]):
-            raise ValueError(f"{xlsx_path}: volume mismatch at row {i}")
+            raise ValueError(f"{report_path}: volume mismatch at row {i}")
         direction = "LONG" if a["Typ"] == "buy" else "SHORT"
         net = float(b["Gewinn"]) + float(b["Kommission"]) + float(b["Swap"])
         trades.append(
             {
-                "entry_time": str(a["Zeit"]),
-                "exit_time": str(b["Zeit"]),
+                "entry_time": a["Zeit"],
+                "exit_time": b["Zeit"],
                 "dir": direction,
                 "vol": float(a["Volumen"]),
                 "entry": float(a["Preis"]),
@@ -319,9 +354,9 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     ok = True
-    for name, (log_rel, xlsx_name, contract) in JOBS.items():
+    for name, (log_rel, report_name, contract) in JOBS.items():
         log_trades = parse_log_trades(ref / log_rel, contract)
-        xlsx_trades = parse_xlsx_trades(REFERENCE_DIR / xlsx_name)
+        report_trades = parse_report_trades(REFERENCE_DIR / report_name)
 
         import csv as _csv
 
@@ -329,53 +364,51 @@ def main() -> int:
             w = _csv.DictWriter(f, fieldnames=list(log_trades[0].keys()), lineterminator="\n")
             w.writeheader()
             w.writerows(log_trades)
-        with open(_output_csv_path(out, f"xlsx_trades_{name}.csv"), "w", newline="") as f:
-            w = _csv.DictWriter(f, fieldnames=list(xlsx_trades[0].keys()), lineterminator="\n")
+        with open(_output_csv_path(out, f"html_trades_{name}.csv"), "w", newline="") as f:
+            w = _csv.DictWriter(f, fieldnames=list(report_trades[0].keys()), lineterminator="\n")
             w.writeheader()
-            w.writerows(xlsx_trades)
+            w.writerows(report_trades)
 
         # cross-check: same trade keys and prices (entry AND exit times,
         # direction, prices). Volume is deliberately NOT compared: the log
-        # trades come from the USD runs and the XLSX trades from the EUR
+        # trades come from the USD runs and the report trades from the EUR
         # runs (separate backtests with independent sizing), so volumes
         # legitimately differ between the two sources.
         log_keys = [
             (t["entry_time"], t["exit_time"], t["dir"], t["entry"], t["exit"])
             for t in log_trades
         ]
-        xlsx_keys = [
+        report_keys = [
             (t["entry_time"], t["exit_time"], t["dir"], t["entry"], t["exit"])
-            for t in xlsx_trades
+            for t in report_trades
         ]
-        match = log_keys == xlsx_keys
+        match = log_keys == report_keys
         log_total = sum(t["pnl"] for t in log_trades)
-        xlsx_net = sum(t["net"] for t in xlsx_trades)
+        report_net = sum(t["net"] for t in report_trades)
         wins = sum(1 for t in log_trades if t["pnl"] > 0)
         status = "OK" if match else "MISMATCH"
         if not match:
             ok = False
 
-        # XLSX financial data vs the report's own official summary block:
+        # report financial data vs the report's own official summary block:
         # every computed aggregate must reproduce the printed stats to the
         # cent (net, gross profit/loss, PF, trade count, win rate).
         # MT5 computes the summary on the NET per-trade result (Gewinn +
         # Kommission + Swap), so the gross classification uses `net`, not
         # the raw `Gewinn` column.
-        pd = __import__("pandas")
-        xlsx_df = pd.read_excel(REFERENCE_DIR / xlsx_name, sheet_name="Sheet1", header=None)
-        summary = parse_xlsx_summary(xlsx_df)
-        gross_profit = sum(t["net"] for t in xlsx_trades if t["net"] > 0)
-        gross_loss = sum(t["net"] for t in xlsx_trades if t["net"] < 0)
-        xlsx_wins = sum(1 for t in xlsx_trades if t["net"] > 0)
+        summary = parse_report_summary(REFERENCE_DIR / report_name)
+        gross_profit = sum(t["net"] for t in report_trades if t["net"] > 0)
+        gross_loss = sum(t["net"] for t in report_trades if t["net"] < 0)
+        report_wins = sum(1 for t in report_trades if t["net"] > 0)
         pf = abs(gross_profit / gross_loss) if gross_loss else float("inf")
-        wr = xlsx_wins / len(xlsx_trades) if xlsx_trades else 0.0
+        wr = report_wins / len(report_trades) if report_trades else 0.0
         summary_checks = {
-            "net": (xlsx_net, _summary_number(summary["net"]), 0.01),
+            "net": (report_net, _summary_number(summary["net"]), 0.01),
             "gross_profit": (gross_profit, _summary_number(summary["gross_profit"]), 0.01),
             "gross_loss": (gross_loss, _summary_number(summary["gross_loss"]), 0.01),
             "profit_factor": (pf, _summary_number(summary["profit_factor"]), 1e-4),
             "trade_count": (
-                float(len(xlsx_trades)),
+                float(len(report_trades)),
                 _summary_number(summary["trade_count"]),
                 0.0,
             ),
@@ -393,7 +426,7 @@ def main() -> int:
                 )
         print(
             f"{name}: n={len(log_trades)} log_total={log_total:,.2f} "
-            f"xlsx_net={xlsx_net:,.2f} wins={wins} xlsx==log: {status} "
+            f"report_net={report_net:,.2f} wins={wins} report==log: {status} "
             f"summary: {'OK' if summary_ok else 'MISMATCH'}",
             flush=True,
         )

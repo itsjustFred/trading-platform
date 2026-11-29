@@ -279,7 +279,7 @@ class TestGermanNumberParsing:
 
 
 class TestFeeSign:
-    """Rule 5 of docs/mt5_xlsx_schema.md: MT5 signs costs negative, ``fees`` is a positive cost."""
+    """Rule 5 of docs/mt5_html_report.md: MT5 signs costs negative, ``fees`` is a positive cost."""
 
     @staticmethod
     def _table(commission: str, swap: str):

@@ -14,5 +14,5 @@
 ## Conversion notes
 
 - Converted from `mt5/IntradayVolatilityBreakout.mq5` to `intraday_volatility_breakout.py`.
-- MT5 tester XLSX audits live in `reference/`; the audit tooling lives in `scripts/intraday_volatility_breakout_audit/`.
+- MT5 tester HTML report audits live in `reference/`; the audit tooling lives in `scripts/intraday_volatility_breakout_audit/`.
 - Conversion/parity details are documented in `README.md`, including MT5 SMA-ATR semantics, broker-clock day boundaries, D1 filler bars, and next-open exit fills.

@@ -23,7 +23,7 @@ from typing import Any
 import pandas as pd
 
 from shared.models import BacktestResult
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 
 AUDIT_METRICS = ("trade_count", "win_rate", "net_profit", "cagr", "sharpe_ratio")
 REFERENCE_RISK_FREE_RATE = 0.0
@@ -76,19 +76,19 @@ def build_comparison_matrix(
     mt5_cases = [
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_sp500_m1",
-            reference_path=ivb_reference_dir / "SP500_M1.xlsx",
+            reference_path=ivb_reference_dir / "SP500_M1.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_sp500_m1.json",
             broker_clock="dukascopy_mt5_index",
         ),
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_eurusd_h1",
-            reference_path=ivb_reference_dir / "EURUSD_H1.xlsx",
+            reference_path=ivb_reference_dir / "EURUSD_H1.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_eurusd_h1.json",
             broker_clock="dukascopy_mt5_forex",
         ),
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_nas100_m15",
-            reference_path=ivb_reference_dir / "NAS100_M15.xlsx",
+            reference_path=ivb_reference_dir / "NAS100_M15.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_nas100_m15.json",
             broker_clock="dukascopy_mt5_index",
         ),
@@ -118,7 +118,7 @@ def build_comparison_matrix(
 
 
 def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
-    reference = MT5XLSXImporter().load(case.reference_path, broker_clock=case.broker_clock)
+    reference = MT5HTMLImporter().load(case.reference_path, broker_clock=case.broker_clock)
     reference_stats = _normalize_mt5_stats(
         reference.stats, case.reference_path, reference.raw_metadata
     )
@@ -148,7 +148,7 @@ def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
     )
     row = _row_payload(
         case_id=case.case_id,
-        reference_framework="mt5_xlsx",
+        reference_framework="mt5_html",
         reference_path=case.reference_path,
         platform_path=case.platform_path,
         reference_stats=reference_stats,
@@ -165,7 +165,7 @@ def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
             ),
             (
                 "MT5 CAGR is derived from report period, initial deposit and "
-                "net profit because the XLSX summary omits CAGR."
+                "net profit because the MT5 report summary omits CAGR."
             ),
             (
                 "Sharpe parity applies the platform's trading-day filtering "
@@ -276,7 +276,7 @@ def _realized_exit_sharpe_ratio(
     """Platform Sharpe formula applied to a trade list's realized exits.
 
     Neither side of the parity check carries a like-for-like equity graph
-    (the MT5 XLSX report has none at all, and the platform artifact's curve
+    (the MT5 HTML report has none at all, and the platform artifact's curve
     is mark-to-market), so the curve is rebuilt
     from the trade list: initial capital plus cumulative net PnL booked at
     each position's last exit — the same realized-equity evidence the trade
@@ -515,16 +515,21 @@ def _load_platform_stats(
 
 
 def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
+    """Read the report period ("Periode:"/"Period:" meta row) from an MT5 HTML report."""
     try:
-        df = pd.read_excel(path, sheet_name=0, header=None, nrows=12, dtype=object)
-    except Exception:
+        raw = path.read_bytes()
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = raw.decode("utf-16", errors="replace")
+        else:
+            text = raw.decode("utf-8", errors="replace")
+    except OSError:
         return None
 
     pattern = re.compile(r"\((\d{4}\.\d{2}\.\d{2})\s*-\s*(\d{4}\.\d{2}\.\d{2})\)")
-    for value in df.to_numpy().ravel():
-        if value is None or (isinstance(value, float) and math.isnan(value)):
+    for line in text.splitlines():
+        if "Periode:" not in line and "Period:" not in line:
             continue
-        match = pattern.search(str(value))
+        match = pattern.search(line)
         if not match:
             continue
         start = datetime.strptime(match.group(1), "%Y.%m.%d").replace(tzinfo=timezone.utc)

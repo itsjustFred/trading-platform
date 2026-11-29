@@ -276,7 +276,7 @@ class MT5HTMLImporter(BaseImporter):
                 has_price = bool(cells & {"preis", "price"})
                 has_sltp = bool(cells & {"s / l", "s/l"})
                 if kind == "orders" and has_order and has_sltp:
-                    return [header] + MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))
+                    return [header, *MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))]
                 if (
                     kind == "deals"
                     and has_time
@@ -284,7 +284,7 @@ class MT5HTMLImporter(BaseImporter):
                     and has_price
                     and not has_sltp
                 ):
-                    return [header] + MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))
+                    return [header, *MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))]
         return None
 
     @staticmethod
@@ -535,8 +535,8 @@ class MT5HTMLImporter(BaseImporter):
         # the report locale is detected from grouped values across the whole
         # table before parsing any single cell.  Only the SL/TP columns are
         # parsed with this locale, but a grouped value anywhere in the table
-        # is evidence for it — the XLSX importer must stay in agreement here
-        # (DV-B43), so do not narrow the scan to the SL/TP columns only.
+        # is evidence for it — keep the scan table-wide so locale
+        # detection cannot disagree with the deal rows (DV-B43).
         decimal_comma = detect_decimal_comma(
             [row[col] for row in data_rows for col in range(len(row))]
         )

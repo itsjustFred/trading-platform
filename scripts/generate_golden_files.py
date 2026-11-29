@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate golden fixture JSON files from MT5 XLSX backtest reports."""
+"""Generate golden fixture JSON files from MT5 HTML backtest reports."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 from validation.reference import ValidationReference
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -21,7 +21,7 @@ REPORTS = [
         / "strategies"
         / "intraday_volatility_breakout"
         / "reference"
-        / "EURUSD_H1.xlsx",
+        / "EURUSD_H1.htm",
         "eurusd_h1_golden.json",
     ),
     (
@@ -29,7 +29,7 @@ REPORTS = [
         / "strategies"
         / "intraday_volatility_breakout"
         / "reference"
-        / "NAS100_M15.xlsx",
+        / "NAS100_M15.htm",
         "nas100_m15_golden.json",
     ),
     (
@@ -37,14 +37,14 @@ REPORTS = [
         / "strategies"
         / "intraday_volatility_breakout"
         / "reference"
-        / "SP500_M1.xlsx",
+        / "SP500_M1.htm",
         "sp500_m1_golden.json",
     ),
 ]
 
 
 def generate() -> None:
-    importer = MT5XLSXImporter()
+    importer = MT5HTMLImporter()
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
 
     for source_path, filename in REPORTS:

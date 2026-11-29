@@ -8,7 +8,7 @@ import pytest
 from scripts.regenerate_mt5_parity_artifacts import COMPARISON_CASES
 from scripts.regenerate_qc_risk_parity_artifact import DEFAULT_OUTPUT as QC_RISK_PARITY_OUTPUT
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 from validation.statistics.cross_platform import (
     _platform_realized_sharpe_ratio,
     _reference_sharpe_ratio,
@@ -138,7 +138,7 @@ def test_cross_platform_matrix_reads_mt5_reference_timestamps_on_the_broker_cloc
     ]
 
     assert row["reference_broker_clock"] == "dukascopy_mt5_index"
-    reference = MT5XLSXImporter().load(
+    reference = MT5HTMLImporter().load(
         Path(row["reference_path"]),
         broker_clock=row["reference_broker_clock"],
     )
@@ -184,7 +184,7 @@ def test_comparison_matrix_parses_each_mt5_report_on_its_case_broker_clock(monke
     catches a regression to ``source_timezone="Europe/Athens"`` even when no
     matrix statistic moves.
     """
-    original_load = MT5XLSXImporter.load
+    original_load = MT5HTMLImporter.load
     recorded: dict[str, dict[str, object]] = {}
 
     def recording_load(self, source, *args, **kwargs):
@@ -192,7 +192,7 @@ def test_comparison_matrix_parses_each_mt5_report_on_its_case_broker_clock(monke
         recorded[Path(source).name] = kwargs
         return original_load(self, source, *args, **kwargs)
 
-    monkeypatch.setattr(MT5XLSXImporter, "load", recording_load)
+    monkeypatch.setattr(MT5HTMLImporter, "load", recording_load)
 
     build_comparison_matrix(
         strategies_dir=PROJECT_ROOT / "strategies",
@@ -200,7 +200,7 @@ def test_comparison_matrix_parses_each_mt5_report_on_its_case_broker_clock(monke
     )
 
     assert recorded == {
-        f"{case['label']}.xlsx": {"broker_clock": case["broker_clock"]} for case in COMPARISON_CASES
+        f"{case['label']}.htm": {"broker_clock": case["broker_clock"]} for case in COMPARISON_CASES
     }
 
 
@@ -471,7 +471,7 @@ def test_mt5_row_keeps_platform_mtm_sharpe_as_a_separate_field(tmp_path):
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_sp500_m1",
             reference_path=PROJECT_ROOT
-            / "strategies/intraday_volatility_breakout/reference/SP500_M1.xlsx",
+            / "strategies/intraday_volatility_breakout/reference/SP500_M1.htm",
             platform_path=platform_path,
             broker_clock="dukascopy_mt5_index",
         )
@@ -512,7 +512,7 @@ def test_mt5_row_reports_printed_sharpe_separately_from_the_comparison(matrix):
         "intraday_volatility_breakout_sp500_m1"
     ]
 
-    reference = MT5XLSXImporter().load(
+    reference = MT5HTMLImporter().load(
         Path(row["reference_path"]),
         broker_clock=row["reference_broker_clock"],
     )

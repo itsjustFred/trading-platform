@@ -30,7 +30,7 @@ def _make_sample_trade() -> Trade:
 def _make_minimal_valid_reference(**overrides) -> ValidationReference:
     defaults = {
         "strategy_name": "test_strategy",
-        "source_framework": "mt5_xlsx",
+        "source_framework": "mt5_html",
         "symbol": "EURUSD",
         "timeframe": "1h",
         "settings": {"period": 14},
@@ -46,7 +46,7 @@ class TestMinimalValid:
     def test_create_minimal(self):
         ref = _make_minimal_valid_reference()
         assert ref.strategy_name == "test_strategy"
-        assert ref.source_framework == "mt5_xlsx"
+        assert ref.source_framework == "mt5_html"
         assert ref.symbol == "EURUSD"
         assert ref.timeframe == "1h"
         assert len(ref.trades) == 1
@@ -98,7 +98,7 @@ class TestToBacktestResult:
     def test_meta_populated(self):
         ref = _make_minimal_valid_reference()
         result = ref.to_backtest_result()
-        assert result.meta.engine == "mt5_xlsx"
+        assert result.meta.engine == "mt5_html"
         assert result.meta.strategies == ["test_strategy"]
         assert result.meta.data["symbols"] == ["EURUSD"]
         assert result.meta.data["timeframes"] == ["1h"]
@@ -176,10 +176,10 @@ class TestToBacktestResult:
             _make_minimal_valid_reference(equity_evidence_status="available")
 
     def test_notes_contains_source_info(self):
-        ref = _make_minimal_valid_reference(source_path="/tmp/report.xlsx")
+        ref = _make_minimal_valid_reference(source_path="/tmp/report.htm")
         result = ref.to_backtest_result()
-        assert "mt5_xlsx" in result.meta.notes
-        assert "/tmp/report.xlsx" in result.meta.notes
+        assert "mt5_html" in result.meta.notes
+        assert "/tmp/report.htm" in result.meta.notes
 
 
 class TestRawMetadataRoundtrip:

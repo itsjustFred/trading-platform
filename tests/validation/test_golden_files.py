@@ -1,11 +1,9 @@
-"""Regression tests for golden fixture files generated from MT5 XLSX reports."""
+"""Regression tests for golden fixture files generated from MT5 HTML reports."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-
-import pytest
 
 from validation.reference import ValidationReference
 
@@ -32,7 +30,7 @@ class TestGoldenFilesLoad:
             data = json.loads(path.read_text(encoding="utf-8"))
             ref = ValidationReference.model_validate(data)
             assert isinstance(ref, ValidationReference)
-            assert ref.source_framework == "mt5_xlsx"
+            assert ref.source_framework == "mt5_html"
 
 
 class TestGoldenTradeCounts:

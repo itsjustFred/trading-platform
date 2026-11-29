@@ -1,6 +1,6 @@
-"""DV-B43: split fills and multi-exit positions must survive XLSX import.
+"""DV-B43: split fills and multi-exit positions must survive HTML import.
 
-The MT5 XLSX importer must handle reports where:
+The MT5 HTML importer must handle reports where:
 
 * One position can be *entered* through several fills (several ``in`` rows
   with the same position/``Trade`` id but different ``Auftrag`` order ids).
@@ -16,23 +16,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pandas as pd
 import pytest
 
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 
 
-def _split_fill_xlsx() -> Path:
-    return Path("tests/fixtures/validation/mt5_xlsx_split_fills.xlsx")
+def _split_fill_html() -> Path:
+    return Path("tests/fixtures/validation/mt5_html/split_fills.html")
 
 
-class TestXLSXSplitFills:
+class TestHTMLSplitFills:
     def test_split_entry_and_exit_become_one_trade(self) -> None:
-        ref = MT5XLSXImporter().load(_split_fill_xlsx())
+        ref = MT5HTMLImporter().load(_split_fill_html())
         assert len(ref.trades) == 2
 
     def test_aggregated_quantity_and_summed_pnl(self) -> None:
-        ref = MT5XLSXImporter().load(_split_fill_xlsx())
+        ref = MT5HTMLImporter().load(_split_fill_html())
         first = ref.trades[0]
         assert first.quantity == pytest.approx(0.15)
         assert first.pnl == pytest.approx(550.0)
@@ -40,49 +39,22 @@ class TestXLSXSplitFills:
 
     def test_positional_walker_does_not_drop_split_fills(self) -> None:
         """Regression: the old in→out walker silently dropped fills."""
-        ref = MT5XLSXImporter().load(_split_fill_xlsx())
+        ref = MT5HTMLImporter().load(_split_fill_html())
         # Both positions present, nothing dropped.
         quantities = sorted(t.quantity for t in ref.trades)
         assert quantities == pytest.approx([0.10, 0.15])
 
     def test_deal_numbered_reports_pair_split_fills(self, tmp_path: Path) -> None:
-        """Real MT5 reports carry a unique deal id per row (docs/mt5_xlsx_schema.md).
+        """Real MT5 reports carry a unique deal id per row.
 
         Grouping by that id would strand every entry with no exit; the deal
         sequence must be used instead, so an in/in/out/out sequence becomes
         ONE position with the aggregated entry quantity and both exits.
         """
-        deals = pd.DataFrame(
-            [
-                ["Trades"] + [None] * 11,
-                ["Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen", "Preis", "Auftrag",
-                 "Kommission", "Swap", "Gewinn", "Kontostand", "Kommentar"],
-                ["2024.01.03 08:00:00", 2, "EURUSD", "buy", "in", "0.10", 1.085, 1001, -0.50, 0, 0, 100000, "Entry"],
-                ["2024.01.03 09:00:00", 3, "EURUSD", "buy", "in", "0.05", 1.086, 1002, -0.25, 0, 0, 100000, "Add"],
-                ["2024.01.03 16:00:00", 4, "EURUSD", "sell", "out", "0.10", 1.088, 1003, -0.75, 0, 300.0, 100300, "Partial TP"],
-                ["2024.01.03 17:00:00", 5, "EURUSD", "sell", "out", "0.05", 1.090, 1004, -0.50, 0, 250.0, 100550, "TP 1.09000"],
-                ["2024.01.04 08:00:00", 6, "EURUSD", "sell", "in", "0.10", 1.092, 1005, -0.50, 0, 0, 100550, "Entry Short"],
-                ["2024.01.04 16:00:00", 7, "EURUSD", "buy", "out", "0.10", 1.097, 1006, -0.50, 0, -250.0, 100300, "SL 1.09700"],
-            ]
-        )
-        orders = pd.DataFrame(
-            [
-                ["Orders"] + [None] * 9,
-                ["Auftrag", "Zeit", "Symbol", "Typ", "Richtung", "Volumen", "Preis", "S / L", "T / P", "Kommentar"],
-                [1001, "2024.01.03 08:00:00", "EURUSD", "buy", "in", "0.10", 1.085, 1.08, 1.095, "Entry"],
-                [1002, "2024.01.03 09:00:00", "EURUSD", "buy", "in", "0.05", 1.086, 1.08, 1.095, "Add"],
-                [1003, "2024.01.03 16:00:00", "EURUSD", "sell", "out", "0.10", 1.088, None, None, "Partial TP"],
-                [1004, "2024.01.03 17:00:00", "EURUSD", "sell", "out", "0.05", 1.090, None, None, "TP 1.09000"],
-                [1005, "2024.01.04 08:00:00", "EURUSD", "sell", "in", "0.10", 1.092, 1.097, 1.085, "Entry Short"],
-                [1006, "2024.01.04 16:00:00", "EURUSD", "buy", "out", "0.10", 1.097, None, None, "SL 1.09700"],
-            ]
-        )
-        path = tmp_path / "deal_numbered.xlsx"
-        with pd.ExcelWriter(path, engine="openpyxl") as writer:
-            orders.to_excel(writer, index=False, header=False, startrow=0)
-            deals.to_excel(writer, index=False, header=False, startrow=20)
+        path = tmp_path / "deal_numbered.htm"
+        path.write_text(_split_fill_html_text(deal_ids=[2, 3, 4, 5, 6, 7]), encoding="utf-8")
 
-        ref = MT5XLSXImporter().load(path)
+        ref = MT5HTMLImporter().load(path)
         assert len(ref.trades) == 2
         first = ref.trades[0]
         assert first.quantity == pytest.approx(0.15)
@@ -91,43 +63,107 @@ class TestXLSXSplitFills:
         assert ref.trades[1].quantity == pytest.approx(0.10)
 
 
-def _build_split_fill_xlsx(path: Path) -> Path:
-    """Deterministic in-repo builder so the binary fixture stays reproducible."""
-    orders = pd.DataFrame(
-        [
-            ["Orders"] + [None] * 9,
-            ["Auftrag", "Zeit", "Symbol", "Typ", "Richtung", "Volumen", "Preis", "S / L", "T / P", "Kommentar"],
-            [1001, "2024.01.03 08:00:00", "EURUSD", "buy", "in", "0.10", 1.085, 1.08, 1.095, "Entry"],
-            [1002, "2024.01.03 09:00:00", "EURUSD", "buy", "in", "0.05", 1.086, 1.08, 1.095, "Add"],
-            [1003, "2024.01.03 16:00:00", "EURUSD", "sell", "out", "0.10", 1.088, None, None, "Partial TP"],
-            [1004, "2024.01.03 17:00:00", "EURUSD", "sell", "out", "0.05", 1.090, None, None, "TP 1.09000"],
-            [1005, "2024.01.04 08:00:00", "EURUSD", "sell", "in", "0.10", 1.092, 1.097, 1.085, "Entry Short"],
-            [1006, "2024.01.04 16:00:00", "EURUSD", "buy", "out", "0.10", 1.097, None, None, "SL 1.09700"],
-        ]
-    )
-    trades = pd.DataFrame(
-        [
-            ["Trades"] + [None] * 11,
-            ["Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen", "Preis", "Auftrag",
-             "Kommission", "Swap", "Gewinn", "Kontostand", "Kommentar"],
-            ["2024.01.03 08:00:00", 1, "EURUSD", "buy", "in", "0.10", 1.085, 1001, -0.50, 0, 0, 100000, "Entry"],
-            ["2024.01.03 09:00:00", 1, "EURUSD", "buy", "in", "0.05", 1.086, 1002, -0.25, 0, 0, 100000, "Add"],
-            ["2024.01.03 16:00:00", 1, "EURUSD", "sell", "out", "0.10", 1.088, 1003, -0.75, 0, 300.0, 100300, "Partial TP"],
-            ["2024.01.03 17:00:00", 1, "EURUSD", "sell", "out", "0.05", 1.090, 1004, -0.50, 0, 250.0, 100550, "TP 1.09000"],
-            ["2024.01.04 08:00:00", 2, "EURUSD", "sell", "in", "0.10", 1.092, 1005, -0.50, 0, 0, 100550, "Entry Short"],
-            ["2024.01.04 16:00:00", 2, "EURUSD", "buy", "out", "0.10", 1.097, 1006, -0.50, 0, -250.0, 100300, "SL 1.09700"],
-        ]
-    )
-    with pd.ExcelWriter(path, engine="openpyxl") as writer:
-        orders.to_excel(writer, index=False, header=False, startrow=0)
-        trades.to_excel(writer, index=False, header=False, startrow=20)
-    return path
+_ORDERS_ROWS = [
+    ("1001", "2024.01.03 08:00:00", "EURUSD", "buy", "in",
+     "0.10", "1.08500", "1.08000", "1.09500", "Entry"),
+    ("1002", "2024.01.03 09:00:00", "EURUSD", "buy", "in",
+     "0.05", "1.08600", "1.08000", "1.09500", "Add"),
+    ("1003", "2024.01.03 16:00:00", "EURUSD", "sell", "out",
+     "0.10", "1.08800", "", "", "Partial TP"),
+    ("1004", "2024.01.03 17:00:00", "EURUSD", "sell", "out",
+     "0.05", "1.09000", "", "", "TP 1.09000"),
+    ("1005", "2024.01.04 08:00:00", "EURUSD", "sell", "in",
+     "0.10", "1.09200", "1.09700", "1.08500", "Entry Short"),
+    ("1006", "2024.01.04 16:00:00", "EURUSD", "buy", "out",
+     "0.10", "1.09700", "", "", "SL 1.09700"),
+]
+
+_TRADES_ROWS = [
+    ("2024.01.03 08:00:00", "buy", "in", "0.10", "1.08500",
+     "1001", "-0.50", "0.00", "", "Entry"),
+    ("2024.01.03 09:00:00", "buy", "in", "0.05", "1.08600",
+     "1002", "-0.25", "0.00", "", "Add"),
+    ("2024.01.03 16:00:00", "sell", "out", "0.10", "1.08800",
+     "1003", "-0.75", "0.00", "300.00", "Partial TP"),
+    ("2024.01.03 17:00:00", "sell", "out", "0.05", "1.09000",
+     "1004", "-0.50", "0.00", "250.00", "TP 1.09000"),
+    ("2024.01.04 08:00:00", "sell", "in", "0.10", "1.09200",
+     "1005", "-0.50", "0.00", "", "Entry Short"),
+    ("2024.01.04 16:00:00", "buy", "out", "0.10", "1.09700",
+     "1006", "-0.50", "0.00", "-250.00", "SL 1.09700"),
+]
 
 
-def test_split_fill_xlsx_fixture_is_deterministic(tmp_path: Path) -> None:
-    built = _build_split_fill_xlsx(tmp_path / "split.xlsx")
-    ref_a = MT5XLSXImporter().load(built)
-    ref_b = MT5XLSXImporter().load(_split_fill_xlsx())
+def _split_fill_html_text(deal_ids: list[int] | None = None) -> str:
+    """Build the same report as tests/fixtures/validation/mt5_html/split_fills.html."""
+    deal_ids = deal_ids or [1, 1, 1, 1, 2, 2]
+
+    def row(cells: tuple[str, ...]) -> str:
+        cells_html = "\n".join(f"        <td>{cell}</td>" for cell in cells)
+        return f"      <tr>\n{cells_html}\n      </tr>\n"
+
+    order_rows = "".join(row(order) for order in _ORDERS_ROWS)
+    trade_rows = "".join(
+        row(
+            (
+                zeit, str(deal), "EURUSD", typ, richtung, volumen, preis,
+                auftrag, kommission, swap, gewinn, kommentar,
+            )
+        )
+        for deal, (zeit, typ, richtung, volumen, preis, auftrag,
+                   kommission, swap, gewinn, kommentar) in zip(
+            deal_ids, _TRADES_ROWS, strict=True
+        )
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Strategietesterbericht</title></head>
+<body>
+<h1>Strategietesterbericht</h1>
+<div class="meta">
+  <table>
+    <tr><th scope="col">Expertenprogramm:</th><td colspan="3">SplitFillStrategy</td></tr>
+    <tr><td>Symbol:</td><td colspan="3">EURUSD</td></tr>
+    <tr><td>Periode:</td><td colspan="3">H1 (2024.01.02 - 2024.02.01)</td></tr>
+  </table>
+</div>
+<div class="orders">
+  <h2>Orders</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Auftrag</th><th>Zeit</th><th>Symbol</th><th>Typ</th><th>Richtung</th>
+        <th>Volumen</th><th>Preis</th><th>S / L</th><th>T / P</th><th>Kommentar</th>
+      </tr>
+    </thead>
+    <tbody>
+{order_rows}    </tbody>
+  </table>
+</div>
+<div class="trades">
+  <h2>Trades</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Zeit</th><th>Trade</th><th>Symbol</th><th>Typ</th><th>Richtung</th>
+        <th>Volumen</th><th>Preis</th><th>Auftrag</th><th>Kommission</th>
+        <th>Swap</th><th>Gewinn</th><th>Kommentar</th>
+      </tr>
+    </thead>
+    <tbody>
+{trade_rows}    </tbody>
+  </table>
+</div>
+</body>
+</html>
+"""
+
+
+def test_split_fill_html_fixture_is_deterministic(tmp_path: Path) -> None:
+    built = tmp_path / "split.htm"
+    built.write_text(_split_fill_html_text(), encoding="utf-8")
+    ref_a = MT5HTMLImporter().load(built)
+    ref_b = MT5HTMLImporter().load(_split_fill_html())
     assert len(ref_a.trades) == len(ref_b.trades)
     for a, b in zip(ref_a.trades, ref_b.trades, strict=True):
         assert a.direction == b.direction

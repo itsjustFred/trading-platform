@@ -120,7 +120,7 @@ class TestCanonicalStats:
     def test_mt5_percentage_fields_are_normalized_to_fractions(self) -> None:
         stats = _stats_from_values(
             {"win_rate": 45.12, "max_drawdown_pct": 5.52},
-            source_framework="mt5_xlsx",
+            source_framework="mt5_html",
         )
         assert stats.win_rate == pytest.approx(0.4512)
         assert stats.max_drawdown_pct == pytest.approx(0.0552)
