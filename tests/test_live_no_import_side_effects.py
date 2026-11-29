@@ -264,3 +264,32 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
         "_prepare_claim_and_submit_signal",
     ):
         assert calls_initialize_runtime(entry_point), entry_point
+
+
+def test_lazy_handler_reports_recovery_and_dropped_count(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When ``LOG_DIR`` becomes writable again, the retried ``_open`` succeeds
+    and warns once with the number of records dropped during the outage."""
+    import shared.logging as shared_logging
+
+    log_dir = tmp_path / "logs"
+    log_dir.write_text("x", encoding="utf-8")  # a file where the dir should be
+    monkeypatch.setattr(shared_logging, "LOG_DIR", log_dir)
+    monkeypatch.setattr(shared_logging, "_loggers", {})
+
+    now = [0.0]
+    monkeypatch.setattr(shared_logging, "_monotonic", lambda: now[0])
+
+    logger = shared_logging.get_logger("lazy-probe-recover")
+    logger.info("first record")  # open fails: log_dir is a file
+
+    log_dir.unlink()
+    log_dir.mkdir()
+    now[0] += 61
+    logger.info("second record")  # cool-down elapsed: retries and succeeds
+
+    captured = capsys.readouterr()
+    assert (log_dir / "lazy-probe-recover.log").is_file()
+    assert "recovered" in captured.err
+    assert "1 records were dropped" in captured.err

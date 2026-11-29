@@ -147,6 +147,10 @@ def initialize_sentry(
         if not resolved.enabled:
             if config is None:
                 _CACHED_ENV_DISABLED = True
+                get_logger("shared.sentry").warning(
+                    "Sentry disabled by env config; the decision is cached "
+                    "for the process lifetime (restart to change it)"
+                )
             return False
 
         sentry_integrations = [

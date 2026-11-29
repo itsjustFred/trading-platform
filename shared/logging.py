@@ -275,8 +275,9 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     # ``delay``'s position in ``*args`` for ``RotatingFileHandler.__init__``
     # (its parameters minus ``self``), derived from the signature so a stdlib
     # reorder cannot silently retarget the forced-lazy write.
+    _OPEN_PARAMS = inspect.signature(RotatingFileHandler.__init__).parameters
     _DELAY_POSITIONAL_INDEX = (
-        list(inspect.signature(RotatingFileHandler.__init__).parameters).index("delay") - 1
+        list(_OPEN_PARAMS).index("delay") - 1 if "delay" in _OPEN_PARAMS else -1
     )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -284,7 +285,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         # RotatingFileHandler opens the file in __init__, restoring the
         # import-time disk I/O this class removes.
         args = list(args)
-        if len(args) > self._DELAY_POSITIONAL_INDEX:
+        if 0 <= self._DELAY_POSITIONAL_INDEX < len(args):
             args[self._DELAY_POSITIONAL_INDEX] = True
             kwargs.pop("delay", None)  # avoid a duplicate-value TypeError
         else:
@@ -294,6 +295,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         self._open_failed = False
         self._open_failed_at = 0.0
         self._dropped = 0
+        self._had_open_failure = False
 
     def _warn_once(self, message: str) -> None:
         # stderr bypasses the logging system: a logger here could recurse back
@@ -305,17 +307,30 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     def _open(self):
         try:
             Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
-            return super()._open()
+            stream = super()._open()
         except OSError as exc:
             # LOG_DIR pointing at a file or an unwritable path must not fail
             # silently at first emit.
             self._open_failed = True
             self._open_failed_at = _monotonic()
+            self._had_open_failure = True
             dropped = self._dropped
             self._dropped = 0
             suffix = f" ({dropped} records dropped)" if dropped else ""
             self._warn_once(f"cannot open log file {self.baseFilename}: {exc}{suffix}\n")
             raise
+        if self._had_open_failure:
+            # Recovery after an outage: report how many records the cool-down
+            # windows dropped so the gap in the audit trail is visible.
+            self._had_open_failure = False
+            dropped = self._dropped
+            self._dropped = 0
+            if dropped:
+                self._warn_once(
+                    f"log file {self.baseFilename} recovered; "
+                    f"{dropped} records were dropped during the outage\n"
+                )
+        return stream
 
     def emit(self, record: logging.LogRecord) -> None:
         # ``delay=True`` retries ``_open`` on every record while ``stream`` is
