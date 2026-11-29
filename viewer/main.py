@@ -4885,7 +4885,9 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         # sides, and manages its own pacing: offer side, merge flags,
         # batch/pause and timeout cannot change the outcome, and timeframe
         # selection is validation-only, so they all collapse out of the key
-        # (#488).
+        # (#488). If the pipeline ever gains scoped fetching, this collapse
+        # must be revisited first: the scoped fields have to stay in the key
+        # or differently scoped requests would silently share one task.
         request_identity.update(
             timeframes=[],
             price_type="",
