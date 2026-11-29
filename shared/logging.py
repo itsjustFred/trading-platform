@@ -261,7 +261,15 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     """
 
     def _open(self):
-        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            # LOG_DIR pointing at a file or an unwritable path must not fail
+            # silently at first emit: say why on a handler-free logger, then
+            # let the open itself fail through the normal handleError path.
+            logging.getLogger(__name__).error(
+                "cannot create log directory for %s: %s", self.baseFilename, exc
+            )
         return super()._open()
 
 

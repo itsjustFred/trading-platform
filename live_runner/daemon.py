@@ -2289,7 +2289,12 @@ async def submit_order_with_risk(
     Refused with ``SubmissionRefusedError`` once a shutdown was requested: the
     alternative is sending an order through connections that are being torn down,
     outside the drain that would have waited for it.
+
+    ``initialize_runtime`` runs here too (idempotent) so a process that reaches
+    the order path without ``main``/``run_daemon`` - a helper script, an embedder
+    - still has Sentry coverage, which import used to guarantee.
     """
+    initialize_runtime()
     async with _broker_mutation() as admitted:
         if not admitted:
             raise SubmissionRefusedError(

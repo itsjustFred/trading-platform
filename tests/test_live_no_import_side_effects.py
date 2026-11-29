@@ -65,7 +65,7 @@ def test_importing_every_live_runner_module_is_side_effect_free(tmp_path: Path) 
         env=env,
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=60,
     )
     assert result.returncode == 0, result.stderr[-3000:]
     assert "imported" in result.stdout
