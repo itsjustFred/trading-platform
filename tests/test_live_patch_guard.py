@@ -109,8 +109,13 @@ def test_recorded_patch_string_and_module_forms() -> None:
         "live_runner.daemon",
         "_foo",
     )
-    # str target + str name + value is rejected by pytest itself: not recorded.
-    assert _recorded_patch("live_runner.daemon", "_foo", object()) is None
+    # str target + str name + value is rejected by today's pytest, but it is
+    # recorded anyway so a future pytest accepting module-path + name stays
+    # covered (target is treated as the module path).
+    assert _recorded_patch("live_runner.daemon", "_foo", object()) == (
+        "live_runner.daemon",
+        "_foo",
+    )
     # Module target without a value is not a valid setattr call: not recorded.
     assert _recorded_patch(module, "_foo", _OMITTED_SENTINEL) is None
 
@@ -122,8 +127,12 @@ def test_recorded_delattr_forms() -> None:
         "_foo",
     )
     assert _recorded_delattr(module, "_foo") == ("live_runner.daemon", "_foo")
-    # str target + str name is rejected by pytest itself: not recorded.
-    assert _recorded_delattr("live_runner.daemon", "_foo") is None
+    # str target + str name is rejected/no-op under today's pytest, recorded
+    # anyway for the same future-pytest reason as setattr.
+    assert _recorded_delattr("live_runner.daemon", "_foo") == (
+        "live_runner.daemon",
+        "_foo",
+    )
     assert _recorded_delattr(object(), "_foo") is None
 
 
