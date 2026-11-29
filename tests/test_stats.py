@@ -1319,6 +1319,24 @@ def test_safe_qs_failure_is_logged_with_traceback(caplog):
     assert record.exc_info is not None
 
 
+def test_safe_qs_non_finite_result_is_unknown_not_zero():
+    """A NaN/inf QuantStats return is unknown (None + named), never 0.0."""
+    import pandas as pd
+
+    import runner.stats as stats_module
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        undefined: set[str] = set()
+        result = stats_module._safe_qs(
+            lambda returns, _bad=bad, **kwargs: _bad,
+            pd.Series([0.01, -0.02]),
+            undefined_metrics=undefined,
+            metric_name="sharpe_ratio",
+        )
+        assert result is None
+        assert "sharpe_ratio" in undefined
+
+
 def test_quantstats_metric_failure_publishes_undefined_not_zero(monkeypatch):
     """A failed QS metric must be named undefined so consumers render n/a."""
     import runner.stats as stats_module

@@ -622,3 +622,52 @@ def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
 
     module = load_strategy_module(strategy_dir / "explicit_strategy.py", strategy_dir)
     assert module.MARKER == "loaded"
+
+
+def test_load_strategy_meta_strict_raises_for_source_outside_dir(tmp_path: Path) -> None:
+    """A path escaping strategies_dir is an error, not a silent {}."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir()
+    outsider = tmp_path / "outsider.py"
+    outsider.write_text("STRATEGY_META = {'name': 'Out'}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="cannot load strategy metadata"):
+        load_strategy_meta_strict(outsider, strategies_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_syntax_error(tmp_path: Path) -> None:
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "bad_syntax"
+    strategy_dir.mkdir()
+    (strategy_dir / "bad_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid Python syntax"):
+        load_strategy_meta_strict(strategy_dir / "bad_syntax.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_non_dict_literal(tmp_path: Path) -> None:
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "list_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "list_meta.py").write_text(
+        "STRATEGY_META = ['not', 'a', 'dict']\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="STRATEGY_META is not a dict"):
+        load_strategy_meta_strict(strategy_dir / "list_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_returns_empty_for_missing_file(tmp_path: Path) -> None:
+    """No file means no STRATEGY_META to drop; the engine import fails loudly."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir()
+
+    assert load_strategy_meta_strict(
+        strategies_dir / "missing.py", strategies_dir
+    ) == {}

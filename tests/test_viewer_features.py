@@ -5597,6 +5597,95 @@ def test_portfolio_contributions_keep_unmeasured_metrics_null(
     assert row["win_rate"] == pytest.approx(50.0, abs=1e-9)
 
 
+def test_portfolio_contributions_without_backtest_publish_null_metrics(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A component with no linked backtest has *unmeasured* metrics: the fold
+    must publish null, not the fabricated 0.0/1.0 defaults."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "portfolio-contrib-unlinked.json").write_text(
+        json.dumps(
+            {
+                "id": "portfolio-contrib-unlinked",
+                "name": "Unlinked",
+                "account_capital": 100000.0,
+                "components": [
+                    {
+                        "component_id": "component-unlinked",
+                        "strategy_name": "Unlinked Strat",
+                        "symbol": "AAPL",
+                        "timeframe": "1h",
+                        "weight": 1.0,
+                        "risk_config": {},
+                        "settings": {},
+                    }
+                ],
+                "trades": [],
+                "combined_stats": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    response = viewer_client.get(
+        "/api/portfolios/portfolio-contrib-unlinked/contributions?group_by=strategy"
+    )
+    assert response.status_code == 200
+    row = response.json()[0]
+    for key in ("sharpe_ratio", "psr", "p_value", "max_drawdown", "cagr"):
+        assert row[key] is None, key
+
+
+def test_portfolios_list_sorts_unmeasured_metrics_last_in_both_directions(
+    viewer_client, monkeypatch
+):
+    """A portfolio summary with sharpe_ratio null sorts after every measured
+    value ascending AND descending — never as a fabricated 0."""
+    import viewer.main as viewer_app_module
+
+    def _row(row_id: str, sharpe: float | None) -> dict:
+        return {
+            "id": row_id,
+            "name": row_id,
+            "created_at": "2026-03-07T15:00:00Z",
+            "sharpe_ratio": sharpe,
+        }
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_snapshot_portfolio_meta_cache",
+        lambda: [
+            _row("pf-unknown", None),
+            _row("pf-neg", -0.5),
+            _row("pf-pos", 0.2),
+        ],
+    )
+
+    desc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    assert [item["id"] for item in desc.json()] == [
+        "pf-pos",
+        "pf-neg",
+        "pf-unknown",
+    ]
+
+    asc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [item["id"] for item in asc.json()] == [
+        "pf-neg",
+        "pf-pos",
+        "pf-unknown",
+    ]
+
+
 def test_remove_empty_portfolios_endpoint_removes_only_empty(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
