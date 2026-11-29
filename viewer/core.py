@@ -1214,9 +1214,19 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
                 if str(genesis).strip()
             }
             if timeframe_map:
-                normalized.setdefault(symbol, {}).update(timeframe_map)
+                target = normalized.setdefault(symbol, {})
+                # Entries keyed by the canonical spelling win over ones reached
+                # through a legacy alias, so a stale alias cannot overwrite
+                # canonical genesis dates (#488).
+                from_alias = symbol != str(raw_symbol).upper()
+                for timeframe_key, genesis in timeframe_map.items():
+                    if from_alias and timeframe_key in target:
+                        continue
+                    target[timeframe_key] = genesis
         elif str(raw_value).strip():
-            normalized.setdefault(symbol, {})["default"] = str(raw_value)
+            target = normalized.setdefault(symbol, {})
+            if "default" not in target or symbol == str(raw_symbol).upper():
+                target["default"] = str(raw_value)
     return normalized
 
 

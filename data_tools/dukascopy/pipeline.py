@@ -61,10 +61,11 @@ TIMEFRAME_WHITELIST = frozenset(
 )
 
 # The viewer validates download requests by mapping genesis spellings (m1,
-# h1, ...) back to these platform tokens; a new timeframe without a spelling
-# alias would be refused even though the pipeline serves it (#488).
+# h1, ...) back to these platform tokens; a new timeframe without an explicit
+# spelling alias would be refused even though the pipeline serves it (#488).
 assert all(
-    convert.platform_timeframe_spelling(convert.genesis_timeframe_spelling(token))
+    convert.genesis_spelling_known(token)
+    and convert.platform_timeframe_spelling(convert.genesis_timeframe_spelling(token))
     == token
     for token in TIMEFRAME_WHITELIST
 ), "TIMEFRAME_WHITELIST token missing a genesis/platform spelling alias"
@@ -551,7 +552,7 @@ def _merge_missing_days(entry: dict, missing: dict[str, list[str]]) -> None:
 
 
 def _parse_date(value: str | date | None) -> date | None:
-    if value is None:
+    if value is None or not str(value).strip():
         return None
     # datetime is a date subclass; normalize it to the day callers mean.
     if isinstance(value, datetime):

@@ -112,6 +112,16 @@ def platform_timeframe_spelling(timeframe: str) -> str:
     return _GENESIS_TO_PLATFORM_TIMEFRAME.get(normalized, normalized)
 
 
+def genesis_spelling_known(timeframe: str) -> bool:
+    """Whether ``timeframe``'s genesis spelling is an explicit map entry.
+
+    Passthrough spellings (``2h`` -> ``2h``) are *not* known: a new
+    timeframe must add both directions of the alias map or requests in the
+    genesis spelling would be refused while the pipeline serves them (#488).
+    """
+    return genesis_timeframe_spelling(timeframe) in _GENESIS_TO_PLATFORM_TIMEFRAME
+
+
 REC = np.dtype([("s", ">i4"), ("o", ">i4"), ("c", ">i4"), ("l", ">i4"), ("h", ">i4"), ("v", ">f4")])
 # Native-endian view of REC: pandas/numpy take ops reject big-endian buffers.
 REC_NATIVE = REC.newbyteorder("<")

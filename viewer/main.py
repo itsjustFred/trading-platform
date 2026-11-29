@@ -8251,6 +8251,7 @@ def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
 
     entries = _aggregate_symbol_timeframe_entries(_cached_catalog_ohlcv_entries())
     index: dict[tuple[str, str], dict[str, Any]] = {}
+    canonical_keys: set[tuple[str, str]] = set()
     for entry in entries:
         raw_symbol = str(entry.get("symbol") or "").strip().upper()
         timeframe = normalize_timeframe(str(entry.get("timeframe") or "").strip())
@@ -8258,11 +8259,14 @@ def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
             continue
         # Legacy spellings in older catalog entries resolve to the canonical
         # pipeline name so canonicalized requests still find them (#488). An
-        # entry already stored under the canonical name wins over one reached
-        # through an alias.
+        # entry stored under the canonical name always wins; alias-derived
+        # entries only fill keys no canonical entry claimed.
         symbol = canonical_symbol(raw_symbol) or raw_symbol
         key = (symbol, timeframe)
-        if key not in index or symbol == raw_symbol:
+        if symbol == raw_symbol:
+            index[key] = entry
+            canonical_keys.add(key)
+        elif key not in canonical_keys:
             index[key] = entry
     return index
 
