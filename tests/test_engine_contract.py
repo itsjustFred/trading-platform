@@ -1834,3 +1834,13 @@ def test_resolve_strategy_parameters_allows_missing_meta(tmp_path: Path) -> None
     strategy_path.write_text("def generate_signals(df, params):\n    return None\n")
 
     assert engine_base.resolve_strategy_parameters(strategy_path, {"x": 1}) == {"x": 1}
+
+
+def test_resolve_strategy_parameters_allows_nonexistent_path(tmp_path: Path) -> None:
+    """A missing file has no STRATEGY_META to drop; the engine's own import
+    fails loudly on it, so parameter resolution stays on overrides only."""
+    from runner.engines import base as engine_base
+
+    missing = tmp_path / "does_not_exist.py"
+
+    assert engine_base.resolve_strategy_parameters(missing, {"x": 1}) == {"x": 1}

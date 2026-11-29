@@ -360,9 +360,22 @@ def load_strategy_meta_strict(
     cannot be read must not silently run on caller-supplied overrides alone.
     A module with no ``STRATEGY_META`` assignment is legitimate and returns
     ``{}`` — only unreadable source, invalid syntax, or a present-but-not-a-
-    literal-dict assignment is an error.
+    literal-dict assignment is an error. A path that does not exist at all
+    also returns ``{}``: there is no metadata to silently drop, and the
+    engine's own module import fails loudly on the missing file.
     """
-    source = _contained_strategy_source(path, strategies_dir or DEFAULT_STRATEGIES_DIR)
+    strategies_dir = strategies_dir or DEFAULT_STRATEGIES_DIR
+    try:
+        contained = safe_join(
+            strategies_dir, path.resolve(), allow_absolute=True, allow_base=True
+        )
+    except (PathContainmentError, OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: {exc}"
+        ) from exc
+    if not contained.exists():
+        return {}
+    source = _contained_strategy_source(path, strategies_dir)
     if source is None:
         raise ValueError(
             f"cannot load strategy metadata for {path}: strategy source is "
