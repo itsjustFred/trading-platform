@@ -1923,10 +1923,15 @@ async def prepare_order_with_risk(
     broker data, and an entry whose pip value cannot be determined is refused.
     A ``pip_value`` in signal metadata is never read.
 
+    ``initialize_runtime`` runs here too (idempotent), matching
+    :func:`submit_order_with_risk`: a caller that only sizes/validates still
+    gets the Sentry coverage import used to guarantee.
+
     Raises :class:`UnreadableBrokerPositionQtyError` (after an operator alert)
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
     """
+    initialize_runtime()
     metadata = dict(signal.metadata or {})
     if is_exit_order(signal.action, metadata):
         # Every exit closes only this deployment's own ledger quantity (#121),
@@ -2772,6 +2777,7 @@ async def _prepare_claim_and_submit_signal(
     refuses with ``account_order_lock_timeout`` - the order is never sized or
     submitted on a read that may be stale.
     """
+    initialize_runtime()
     # Refusal logs name the actual metadata source rather than a hardcoded
     # label: "internal" is the internal strategy runner's stamp.
     _metadata = getattr(live_signal, "metadata", None) or {}

@@ -629,12 +629,8 @@ async def _ctrader_strategy_e2e_worker(
 ) -> dict[str, Any]:
     import live_runner.ctrader_adapter as ctrader_adapter
     from live_runner.ctrader_adapter import CTraderLiveAdapter
-    from live_runner.daemon import initialize_runtime, submit_order_with_risk
+    from live_runner.daemon import submit_order_with_risk
     from shared.models import LiveDeploymentConfig, LiveSignal
-
-    # The daemon's submission path reports through Sentry; importing the module
-    # no longer initialises it (G28), so the smoke run does it explicitly.
-    initialize_runtime()
 
     symbol = "EURUSD"
     ctrader_adapter._ensure_asyncio_twisted_reactor(asyncio.get_running_loop())

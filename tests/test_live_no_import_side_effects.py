@@ -147,3 +147,25 @@ def test_get_logger_creates_its_file_on_first_record_only(
 
     logger.info("first record")
     assert (log_dir / "lazy-probe.log").is_file()
+
+
+def test_get_logger_survives_an_uncreatable_log_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A ``LOG_DIR`` that is a file (or unwritable) must not recurse or crash:
+    the mkdir failure is reported once on stderr and the open fails through
+    the normal ``handleError`` path."""
+    import shared.logging as shared_logging
+
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(shared_logging, "LOG_DIR", blocker)
+    monkeypatch.setattr(shared_logging, "_loggers", {})
+
+    logger = shared_logging.get_logger("lazy-probe-bad")
+    logger.info("first record")
+    logger.info("second record")
+
+    err = capsys.readouterr().err
+    assert err.count("cannot create log directory") == 1
+    assert "RecursionError" not in err
