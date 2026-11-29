@@ -24,9 +24,13 @@ Two rules, both failures:
     method. A name defined twice must be qualified
     (``file.py::Class::name``); pytest node ids like
     ``tests/test_x.py::TestFoo::test_bar`` resolve the same way.
-  - Other extensions (``.mq5``, ``.sh``, ...) resolve by file existence plus
-    a word-boundary search for the last segment — enough to catch a renamed
-    or deleted symbol without pretending to parse the language.
+  - Any other existing file resolves by a word-boundary search for the
+    last symbol segment — enough to catch a renamed or deleted symbol
+    without pretending to parse the language. It is best-effort: a match
+    in a comment or string still counts. For extensions outside
+    ``SYMBOL_EXTENSIONS`` a *missing* file is not a violation, so
+    non-repo ``::`` uses like ``os.path::join`` stay clean; for supported
+    extensions (and ``.py``) a missing file fails.
 
 Scope: ``docs/**/*.md`` (except ``docs/adr/**`` — ADRs are historical records
 and keep whatever citations they were written with), ``AGENTS.md``,
@@ -64,8 +68,11 @@ EXEMPT_PREFIXES = ("docs/adr/",)
 #: references.
 PLACEHOLDER_PREFIX = "path/to/"
 
-#: Extensions a ``::`` symbol reference may point at. ``.py`` gets the ast
-#: resolver; the rest get the word-search fallback.
+#: Extensions whose *missing* target file fails the check. ``.py`` always
+#: fails on a missing file; the rest of this set covers the non-Python
+#: languages the docs cite. Other extensions are still word-searched when
+#: the file exists, but a missing file is ignored — ``os.path::join``-style
+#: ``::`` uses are not repo references.
 SYMBOL_EXTENSIONS = frozenset(
     {"py", "mq5", "mqh", "ts", "tsx", "js", "jsx", "sh", "sql", "yaml", "yml", "toml"}
 )
@@ -136,6 +143,24 @@ def _bind_target(target: ast.expr, names: dict[str, ast.AST]) -> None:
         _bind_target(target.value, names)
 
 
+def _child_stmt_lists(node: ast.AST) -> Iterator[list[ast.stmt]]:
+    """Statement lists a compound node owns, for transparent scope descent.
+
+    Covers ``if``/``try``/``for``/``while``/``with``/``match`` via the
+    ``body``/``orelse``/``finalbody``/``handlers``/``cases`` fields.
+    Def and class bodies are excluded by the caller, which binds them as
+    names instead of descending into them.
+    """
+    for field in ("body", "orelse", "finalbody"):
+        sub = getattr(node, field, None)
+        if isinstance(sub, list):
+            yield [s for s in sub if isinstance(s, ast.stmt)]
+    for handler in getattr(node, "handlers", None) or []:
+        yield handler.body
+    for case in getattr(node, "cases", None) or []:
+        yield case.body
+
+
 def _scope_names(body: list[ast.stmt]) -> dict[str, ast.AST]:
     """Names bound directly in one statement list (module, class or function body).
 
@@ -160,23 +185,9 @@ def _scope_names(body: list[ast.stmt]) -> dict[str, ast.AST]:
             for alias in node.names:
                 if alias.name != "*":
                     names[alias.asname or alias.name] = node
-        elif isinstance(node, ast.If):
-            names.update(_scope_names(node.body))
-            names.update(_scope_names(node.orelse))
-        elif isinstance(node, (ast.Try, ast.TryStar)):
-            names.update(_scope_names(node.body))
-            names.update(_scope_names(node.orelse))
-            names.update(_scope_names(node.finalbody))
-            for handler in node.handlers:
-                names.update(_scope_names(handler.body))
-        elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-            names.update(_scope_names(node.body))
-            names.update(_scope_names(node.orelse))
-        elif isinstance(node, (ast.With, ast.AsyncWith)):
-            names.update(_scope_names(node.body))
-        elif isinstance(node, ast.Match):
-            for case in node.cases:
-                names.update(_scope_names(case.body))
+        else:
+            for sub_body in _child_stmt_lists(node):
+                names.update(_scope_names(sub_body))
     return names
 
 
@@ -238,21 +249,16 @@ class _PythonResolver:
             self._scopes[key] = _scope_names(body)
         return self._scopes[key]
 
-    def resolve(self, symbol: str) -> str | None:
-        """``None`` when every segment resolves, else the failure detail."""
-        tree = self._module()
-        if tree is None:
-            return f"cannot parse: {self._parse_error}"
-        segments = [seg for seg in re.split(r"::|\.", symbol) if seg]
-        if not segments:
-            return "empty symbol"
-        first = segments[0]
+    def _first_segment_candidates(
+        self, tree: ast.Module, first: str
+    ) -> list[tuple[tuple[str, ...], ast.AST]]:
+        """Every def/class/leaf binding named ``first``, with scope paths.
 
-        # First segment: resolves only when the file has exactly one bearer
-        # of the name. Methods and nested helpers are valid unqualified
-        # targets (``adapter.py::connect``), but a name defined twice — e.g.
-        # two ``stop`` methods — must be qualified as ``file.py::Class::name``
-        # instead of resolving silently to one of them.
+        Methods and nested helpers are valid unqualified targets
+        (``adapter.py::connect``), but a name defined twice — e.g. two
+        ``stop`` methods — must be qualified as ``file.py::Class::name``
+        instead of resolving silently to one of them.
+        """
         candidates: list[tuple[tuple[str, ...], ast.AST]] = [
             (path, n)
             for path, n in _iter_def_nodes(tree.body)
@@ -263,14 +269,43 @@ class _PythonResolver:
         if module_binding is not None and _child_body(module_binding) is None:
             # A module-level constant or import: a leaf binding, counted
             # once (def/class bindings are already in ``candidates``).
-            module_scope: tuple[str, ...] = ()
-            candidates.append((module_scope, module_binding))
+            candidates.append(((), module_binding))
+        return candidates
+
+    def _resolve_rest(
+        self, node: ast.AST, body: list[ast.stmt], segments: list[str]
+    ) -> str | None:
+        """Resolve ``segments[1:]`` below ``node``/``body``; ``None`` on success."""
+        for index, segment in enumerate(segments[1:], start=1):
+            found = self._names(node, body).get(segment)
+            if found is None:
+                return f"no symbol '{segment}' in {'::'.join(segments[:index])}"
+            child = _child_body(found)
+            if child is None:
+                if index < len(segments) - 1:
+                    return (
+                        f"'{segment}' is not a scope; "
+                        f"cannot resolve '{segments[index + 1]}'"
+                    )
+                return None
+            node, body = found, child
+        return None
+
+    def resolve(self, symbol: str) -> str | None:
+        """``None`` when every segment resolves, else the failure detail."""
+        tree = self._module()
+        if tree is None:
+            return f"cannot parse: {self._parse_error}"
+        segments = [seg for seg in re.split(r"::|\.", symbol) if seg]
+        if not segments:
+            return "empty symbol"
+        first = segments[0]
+
+        candidates = self._first_segment_candidates(tree, first)
         if not candidates:
             return f"no symbol '{first}' in module"
         if len(candidates) > 1:
-            scopes = sorted(
-                "::".join((*path, first)) for path, _ in candidates
-            )
+            scopes = sorted("::".join((*path, first)) for path, _ in candidates)
             return (
                 f"'{first}' is ambiguous ({len(candidates)} definitions: "
                 + ", ".join(scopes)
@@ -282,18 +317,7 @@ class _PythonResolver:
             if len(segments) > 1:
                 return f"'{first}' is not a scope; cannot resolve '{segments[1]}'"
             return None
-
-        for index, segment in enumerate(segments[1:], start=1):
-            found = self._names(node, body).get(segment)
-            if found is None:
-                return f"no symbol '{segment}' in {'::'.join(segments[:index])}"
-            child = _child_body(found)
-            if child is None:
-                if index < len(segments) - 1:
-                    return f"'{segment}' is not a scope; cannot resolve '{segments[index + 1]}'"
-                return None
-            node, body = found, child
-        return None
+        return self._resolve_rest(node, body, segments)
 
 
 class _TextResolver:
@@ -315,6 +339,83 @@ class _TextResolver:
         return f"no symbol '{last}' in file"
 
 
+def _line_ref_violation(
+    match: re.Match[str], line_no: int, doc: str
+) -> Violation | None:
+    ref_path = _norm_ref_path(match.group("path"))
+    if _is_placeholder(ref_path):
+        return None
+    return Violation(
+        doc=doc,
+        line=line_no,
+        kind="line-ref",
+        ref=match.group(0),
+        detail="line numbers are forbidden in docs; "
+        "reference the symbol as `path/to/file.py::symbol`",
+    )
+
+
+def _symbol_failure(
+    ref_path: str,
+    ext: str,
+    symbol: str,
+    target: Path,
+    py_resolvers: dict[str, _PythonResolver],
+    text_resolvers: dict[str, _TextResolver],
+) -> str | None:
+    """Resolve ``symbol`` in ``target``; ``None`` when it resolves."""
+    if ext == "py":
+        py_resolver = py_resolvers.get(ref_path)
+        if py_resolver is None:
+            py_resolver = _PythonResolver(target)
+            py_resolvers[ref_path] = py_resolver
+        return py_resolver.resolve(symbol)
+    text_resolver = text_resolvers.get(ref_path)
+    if text_resolver is None:
+        text_resolver = _TextResolver(target)
+        text_resolvers[ref_path] = text_resolver
+    return text_resolver.resolve(symbol)
+
+
+def _symbol_ref_violation(
+    match: re.Match[str],
+    line_no: int,
+    doc: str,
+    root: Path,
+    py_resolvers: dict[str, _PythonResolver],
+    text_resolvers: dict[str, _TextResolver],
+) -> Violation | None:
+    ref_path = _norm_ref_path(match.group("path"))
+    if _is_placeholder(ref_path):
+        return None
+    ext = match.group("ext")
+    target = (root / ref_path).resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        return Violation(
+            doc, line_no, "symbol-ref", match.group(0),
+            f"path '{ref_path}' escapes the repo root",
+        )
+    if not target.is_file():
+        # ``::`` on an extension outside SYMBOL_EXTENSIONS may not be a repo
+        # reference at all (``os.path::join``); only supported extensions
+        # and ``.py`` require the file to exist.
+        if ext in SYMBOL_EXTENSIONS:
+            return Violation(
+                doc, line_no, "symbol-ref", match.group(0),
+                f"file '{ref_path}' does not exist",
+            )
+        return None
+    failure = _symbol_failure(
+        ref_path, ext, match.group("symbol"), target,
+        py_resolvers, text_resolvers,
+    )
+    if failure is not None:
+        return Violation(doc, line_no, "symbol-ref", match.group(0), failure)
+    return None
+
+
 def check_text(text: str, doc: str, root: Path) -> list[Violation]:
     """All violations in one markdown document's text."""
     violations: list[Violation] = []
@@ -324,61 +425,15 @@ def check_text(text: str, doc: str, root: Path) -> list[Violation]:
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = _URL_RE.sub(" ", raw_line)
         for match in _LINE_REF_RE.finditer(line):
-            ref_path = _norm_ref_path(match.group("path"))
-            if _is_placeholder(ref_path):
-                continue
-            violations.append(
-                Violation(
-                    doc=doc,
-                    line=line_no,
-                    kind="line-ref",
-                    ref=match.group(0),
-                    detail="line numbers are forbidden in docs; "
-                    "reference the symbol as `path.py::symbol`",
-                )
-            )
+            violation = _line_ref_violation(match, line_no, doc)
+            if violation is not None:
+                violations.append(violation)
         for match in _SYMBOL_REF_RE.finditer(line):
-            ref_path = _norm_ref_path(match.group("path"))
-            if _is_placeholder(ref_path):
-                continue
-            # ``::`` symbol refs are only meaningful for the extensions the
-            # convention covers; other ``x::y`` uses are ignored.
-            if match.group("ext") not in SYMBOL_EXTENSIONS:
-                continue
-            symbol = match.group("symbol")
-            target = (root / ref_path).resolve()
-            try:
-                target.relative_to(root.resolve())
-            except ValueError:
-                violations.append(
-                    Violation(doc, line_no, "symbol-ref", match.group(0),
-                              f"path '{ref_path}' escapes the repo root")
-                )
-                continue
-            if not target.is_file():
-                violations.append(
-                    Violation(doc, line_no, "symbol-ref", match.group(0),
-                              f"file '{ref_path}' does not exist")
-                )
-                continue
-            key = ref_path
-            failure: str | None
-            if match.group("ext") == "py":
-                py_resolver = py_resolvers.get(key)
-                if py_resolver is None:
-                    py_resolver = _PythonResolver(target)
-                    py_resolvers[key] = py_resolver
-                failure = py_resolver.resolve(symbol)
-            else:
-                text_resolver = text_resolvers.get(key)
-                if text_resolver is None:
-                    text_resolver = _TextResolver(target)
-                    text_resolvers[key] = text_resolver
-                failure = text_resolver.resolve(symbol)
-            if failure is not None:
-                violations.append(
-                    Violation(doc, line_no, "symbol-ref", match.group(0), failure)
-                )
+            violation = _symbol_ref_violation(
+                match, line_no, doc, root, py_resolvers, text_resolvers
+            )
+            if violation is not None:
+                violations.append(violation)
     return violations
 
 

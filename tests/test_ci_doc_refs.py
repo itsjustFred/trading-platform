@@ -24,7 +24,7 @@ def _write(root: Path, rel: str, content: str) -> Path:
     return path
 
 
-@pytest.fixture()
+@pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """A minimal checkout: one module, one test file, one doc."""
     _write(
@@ -65,16 +65,19 @@ def test_line_reference_range_is_rejected(repo: Path) -> None:
     assert _kinds(check_file(doc, repo)) == ["line-ref"]
 
 
+_ADR = "docs/adr/0001-indicator-contract-warmup-and-shift.md"
+
+
 def test_line_reference_in_adr_is_exempt(repo: Path) -> None:
-    doc = _write(repo, "docs/adr/0001-indicator-contract-warmup-and-shift.md", "See `pkg/mod.py:12`.\n")
+    doc = _write(repo, _ADR, "See `pkg/mod.py:12`.\n")
     assert check_file(doc, repo) == []
 
 
 def test_adr_files_are_not_scanned(repo: Path) -> None:
-    _write(repo, "docs/adr/0001-indicator-contract-warmup-and-shift.md", "`pkg/mod.py:12`\n")
+    _write(repo, _ADR, "`pkg/mod.py:12`\n")
     _write(repo, "docs/guide.md", "clean\n")
     scanned = {p.relative_to(repo).as_posix() for p in iter_doc_files(repo)}
-    assert "docs/adr/0001-indicator-contract-warmup-and-shift.md" not in scanned
+    assert _ADR not in scanned
     assert "docs/guide.md" in scanned
 
 
@@ -122,7 +125,8 @@ def test_ambiguous_name_requires_qualification(repo: Path) -> None:
     violations = check_file(doc, repo)
     assert _kinds(violations) == ["symbol-ref"]
     assert "ambiguous" in violations[0].detail
-    assert "A::run" in violations[0].detail and "B::run" in violations[0].detail
+    assert "A::run" in violations[0].detail
+    assert "B::run" in violations[0].detail
 
 
 def test_qualified_ambiguous_name_resolves(repo: Path) -> None:
@@ -183,6 +187,32 @@ def test_non_python_symbol_reference_uses_word_search(repo: Path) -> None:
     assert "no symbol" in violations[0].detail
 
 
+def test_unsupported_extension_existing_file_is_word_searched(repo: Path) -> None:
+    """``::`` refs to any existing file resolve by word search, whatever the ext."""
+    _write(repo, "tool.ps1", "function Deploy_Thing { }\n")
+    doc = _write(repo, "docs/guide.md", "`tool.ps1::Deploy_Thing`\n")
+    assert check_file(doc, repo) == []
+    doc2 = _write(repo, "docs/guide2.md", "`tool.ps1::Missing`\n")
+    violations = check_file(doc2, repo)
+    assert _kinds(violations) == ["symbol-ref"]
+    assert "no symbol" in violations[0].detail
+
+
+def test_unsupported_extension_missing_file_is_ignored(repo: Path) -> None:
+    """``os.path::join``-style ``::`` uses on absent files are not repo refs."""
+    doc = _write(repo, "docs/guide.md", "call `os.path::join` first\n")
+    assert check_file(doc, repo) == []
+
+
+def test_supported_extension_missing_file_fails(repo: Path) -> None:
+    doc = _write(repo, "docs/guide.md", "`thing.mq5::CalculateLotSize` and `gone.sh::x`\n")
+    # ``thing.mq5`` exists; ``gone.sh`` does not — a supported ext must exist.
+    _write(repo, "thing.mq5", "int CalculateLotSize(double d) { return 0; }\n")
+    violations = check_file(doc, repo)
+    assert _kinds(violations) == ["symbol-ref"]
+    assert "does not exist" in violations[0].detail
+
+
 def test_unparseable_python_fails_closed(repo: Path) -> None:
     _write(repo, "pkg/broken.py", "def broken(:\n")
     doc = _write(repo, "docs/guide.md", "`pkg/broken.py::anything`\n")
@@ -224,7 +254,7 @@ def test_scanned_globs(repo: Path) -> None:
     _write(repo, "CLAUDE.md", "x\n")
     _write(repo, ".agents/skills/s/SKILL.md", "x\n")
     _write(repo, "README.md", "not scanned\n`pkg/mod.py:1`\n")
-    _write(repo, "docs/adr/0001-indicator-contract-warmup-and-shift.md", "`pkg/mod.py:1`\n")
+    _write(repo, _ADR, "`pkg/mod.py:1`\n")
     scanned = {p.relative_to(repo).as_posix() for p in iter_doc_files(repo)}
     assert scanned == {
         "AGENTS.md",
