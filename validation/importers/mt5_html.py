@@ -496,21 +496,36 @@ class MT5HTMLImporter(BaseImporter):
     @staticmethod
     def _detect_report_locale(soup: BeautifulSoup) -> bool:
         """Return True when the report uses German decimal-comma formatting."""
-        cells = [
-            cell.get_text(strip=True)
-            for cell in soup.find_all(("td", "th"))
-        ]
-        # UI-language labels are only trustworthy in the report header:
+        cells: list[str] = []
+        # German UI labels are only trustworthy in the report header:
         # the same words can appear inside deal comments or order notes.
         label_cells: list[str] = []
-        for tr in soup.find_all("tr"):
-            row_cells = [
-                cell.get_text(strip=True)
-                for cell in tr.find_all(("td", "th"))
-            ]
-            if MT5HTMLImporter._section_header_kind(row_cells) is not None:
-                break
-            label_cells.extend(row_cells)
+        header_done = False
+        for table in soup.find_all("table"):
+            # Free-text comment columns are not number evidence: a grouped
+            # figure inside a comment must not outvote the real cells
+            # (mirrors ``_resolve_table_locale``'s ``exclude_col``).
+            section_comment_col: int | None = None
+            for row in MT5HTMLImporter._table_to_rows(table):
+                kind = MT5HTMLImporter._section_header_kind(row)
+                if kind is not None:
+                    header_done = True
+                    section_comment_col = MT5HTMLImporter._find_col_index(
+                        row, ["Kommentar", "Comment"]
+                    )
+                if not header_done:
+                    label_cells.extend(row)
+                for col, cell in enumerate(row):
+                    text = cell.strip()
+                    if not text:
+                        continue
+                    if (
+                        header_done
+                        and section_comment_col is not None
+                        and col == section_comment_col
+                    ):
+                        continue
+                    cells.append(text)
         return detect_report_locale_cells(cells, label_cells=label_cells)
 
     @staticmethod

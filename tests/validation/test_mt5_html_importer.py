@@ -344,6 +344,25 @@ class TestGermanNumberParsing:
         )
         assert MT5HTMLImporter._detect_report_locale(soup_en) is False
 
+    def test_detect_report_locale_ignores_grouped_numbers_in_comments(self):
+        # A grouped figure inside a deal Comment cell is free text, not
+        # locale evidence: excluding it must leave an ASCII report ASCII.
+        soup = BeautifulSoup(
+            """
+            <table><tr>
+              <th>Zeit</th><th>Trade</th><th>Symbol</th><th>Typ</th>
+              <th>Richtung</th><th>Volumen</th><th>Preis</th><th>Auftrag</th>
+              <th>Gewinn</th><th>Kommentar</th>
+            </tr><tr>
+              <td>2024.01.02 08:00:00</td><td>1</td><td>EURUSD</td>
+              <td>buy</td><td>in</td><td>0.10</td><td>1.08</td>
+              <td>1</td><td>0</td><td>1.234,56</td>
+            </tr></table>
+            """,
+            "lxml",
+        )
+        assert MT5HTMLImporter._detect_report_locale(soup) is False
+
 
 class TestFeeSign:
     """Rule 5 of docs/mt5_html_report.md: MT5 signs costs negative, ``fees`` is a positive cost."""
