@@ -285,3 +285,79 @@ def test_native_run_refuses_dynamically_built_dead_signal_keys(tmp_path: Path):
 
     with pytest.raises(ValueError, match="entry_stop"):
         NativeAdapter().run(config, str(strategy))
+
+
+def _native_run_config(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    write_ohlcv(
+        data_dir, "EURUSD", _two_sided_frame(), timeframe="1h",
+        source="test_source", asset_class="forex",
+    )
+    return make_backtest_config(
+        start_date="2024-01-02",
+        end_date="2024-01-05",
+        symbols=["EURUSD"],
+        timeframe="1h",
+        data_dir=str(data_dir),
+    )
+
+
+def test_native_run_refuses_dead_keys_in_dataframe_output(tmp_path: Path):
+    """DataFrame-returning strategies get the same runtime backstop (#484)."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    strategy = tmp_path / "df_entry_stop.py"
+    _write_strategy(
+        strategy,
+        "import pandas as pd\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    out = df.copy()\n"
+        "    out['entries'] = False\n"
+        "    out['exits'] = False\n"
+        "    col = 'entry' + '_stop'\n"
+        "    out[col] = 0.0\n"
+        "    return out\n",
+    )
+
+    with pytest.raises(ValueError, match="entry_stop"):
+        NativeAdapter().run(_native_run_config(tmp_path), str(strategy))
+
+
+def test_native_run_refuses_dynamically_built_atr_key(tmp_path: Path):
+    """A computed ``atr*`` key with no stop-level key is refused at runtime."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    strategy = tmp_path / "dynamic_atr.py"
+    _write_strategy(
+        strategy,
+        "import pandas as pd\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    entries = pd.Series(False, index=df.index)\n"
+        "    exits = pd.Series(False, index=df.index)\n"
+        "    key = 'atr' + '_stop'\n"
+        "    indicators = {key: pd.Series(0.0, index=df.index)}\n"
+        "    return entries, exits, indicators, []\n",
+    )
+
+    with pytest.raises(ValueError, match="atr_stop"):
+        NativeAdapter().run(_native_run_config(tmp_path), str(strategy))
+
+
+def test_valid_engines_excludes_vectorbt_and_registry_refuses_it():
+    """#484: 'vectorbt' is not selectable anywhere anymore."""
+    from shared.constants import VALID_ENGINES
+
+    assert "vectorbt" not in VALID_ENGINES
+    assert set(VALID_ENGINES) == {"native", "lean", "pynecore"}
+
+    from runner.engines.registry import get_engine
+
+    with pytest.raises(ValueError, match="vectorbt"):
+        get_engine("vectorbt")
+
+
+def test_grid_record_defaults_to_native_engine():
+    """Stored grid metadata defaults to native, never the removed engine."""
+    from shared.database import GridRecord
+
+    assert GridRecord(id="g1", strategy="s").engine == "native"

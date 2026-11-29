@@ -2634,6 +2634,9 @@ class TradeEngine:
             if "entries" not in output.columns or "exits" not in output.columns:
                 raise ValueError("DataFrame strategy output requires 'entries' and 'exits' columns")
             self._signals_frame = output.copy()
+            self._refuse_dead_signal_keys(
+                column for column in output.columns if column not in ("entries", "exits")
+            )
             entries = self._coerce_bool_series(output["entries"], index)
             exits = self._coerce_bool_series(output["exits"], index)
             return entries, exits, {}, []
@@ -2670,29 +2673,40 @@ class TradeEngine:
             for column in self._signals_frame.columns
             if column not in ("entries", "exits")
         )
-        dead_keys, atr_keys = engine_dead_signal_keys(published_keys)
-        if dead_keys or atr_keys:
-            problems = []
-            if dead_keys:
-                problems.append(
-                    "signal keys no engine executes: " + ", ".join(sorted(dead_keys))
-                )
-            if atr_keys:
-                problems.append(
-                    "atr sizing keys with no stop-level key: "
-                    + ", ".join(sorted(atr_keys))
-                )
-            raise ValueError(
-                f"Strategy {self.config.strategy_name} publishes "
-                + "; ".join(problems)
-                + " — only the removed vectorbt adapter honoured them (#484)"
-            )
+        self._refuse_dead_signal_keys(published_keys)
 
         return (
             self._signals_frame["entries"],
             self._signals_frame["exits"],
             indicators if isinstance(indicators, dict) else {},
             drawings if isinstance(drawings, list) else [],
+        )
+
+    def _refuse_dead_signal_keys(self, published_keys: Any) -> None:
+        """Refuse signal keys no supported engine executes (#484).
+
+        Runtime backstop for the static scan in ``NativeAdapter.run``: it
+        sees the keys ``generate_signals`` actually published, including
+        ones built dynamically that the AST scan cannot detect. Applies to
+        both output shapes — tuple ``indicators`` dicts and DataFrame
+        columns.
+        """
+        dead_keys, atr_keys = engine_dead_signal_keys(published_keys)
+        if not (dead_keys or atr_keys):
+            return
+        problems = []
+        if dead_keys:
+            problems.append(
+                "signal keys no engine executes: " + ", ".join(sorted(dead_keys))
+            )
+        if atr_keys:
+            problems.append(
+                "atr sizing keys with no stop-level key: " + ", ".join(sorted(atr_keys))
+            )
+        raise ValueError(
+            f"Strategy {self.config.strategy_name} publishes "
+            + "; ".join(problems)
+            + " — only the removed vectorbt adapter honoured them (#484)"
         )
 
     def _build_indicator_series(

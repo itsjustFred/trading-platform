@@ -1392,3 +1392,28 @@ class TestViewerSlippageWiring:
             assert payload.slippage == "bps"
             assert payload.slippage_bps == 7.5
             assert payload.slippage_default_bps == 2.5
+
+
+class TestAssertSlippageSupported:
+    """#130 fail-closed gate: engines outside the slippage scope must refuse
+    a declared model rather than run gross silently (#484 kept it native +
+    signal replay only)."""
+
+    def test_native_and_signal_replay_are_slippage_capable(self):
+        from runner.slippage import assert_slippage_supported
+
+        assert_slippage_supported("native", {"slippage_bps": 5.0})
+        assert_slippage_supported("signal_replay", {"slippage": "bps"})
+
+    def test_frozen_engines_refuse_declared_slippage(self):
+        from runner.slippage import assert_slippage_supported
+
+        for engine in ("pynecore", "lean", "vectorbt"):
+            with pytest.raises(ValueError, match="does not model slippage"):
+                assert_slippage_supported(engine, {"slippage_bps": 5.0})
+
+    def test_none_declaration_is_allowed_everywhere(self):
+        from runner.slippage import assert_slippage_supported
+
+        assert_slippage_supported("pynecore", {"slippage": "none"})
+        assert_slippage_supported("lean", None)
