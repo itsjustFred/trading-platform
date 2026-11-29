@@ -38,11 +38,14 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
 from bs4 import BeautifulSoup  # noqa: E402
 
-# The audit script shares the importer's locale-aware number parsing; the
-# helpers module is private to validation.importers by design.
+# The audit script shares the importer's locale-aware number parsing and
+# locale detection; the helpers module is private to validation.importers
+# by design.
 from validation.importers._numbers import (  # noqa: E402, PLC2701
-    detect_decimal_comma_evidence,
     parse_locale_number,
+)
+from validation.importers.mt5_html import (  # noqa: E402
+    detect_report_locale_cells,
 )
 
 REFERENCE_ENV_VAR = "TRADING_PLATFORM_REFERENCES"
@@ -286,17 +289,9 @@ def parse_report_summary(report_path: pathlib.Path) -> dict:
 
 
 def _tables_decimal_comma(tables: list[list[list[str]]]) -> bool:
-    """Detect the decimal convention from a report's grouped numbers.
-
-    These reference reports are German-locale MT5 exports, so absent any
-    numeric evidence the German convention is the right default.
-    """
+    """Detect the decimal convention exactly as the importer does."""
     cells = [cell for table in tables for row in table for cell in row]
-    try:
-        evidence = detect_decimal_comma_evidence(cells)
-    except ValueError:
-        evidence = None
-    return True if evidence is None else evidence
+    return detect_report_locale_cells(cells)
 
 
 def _report_decimal_comma(report_path: pathlib.Path) -> bool:

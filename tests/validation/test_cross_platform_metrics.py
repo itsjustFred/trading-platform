@@ -639,3 +639,57 @@ def test_reference_sharpe_books_pnl_at_the_last_exit_for_partial_exits():
     pnl_by_day = {"2024-01-08": 100.0, "2024-01-05": -40.0}
     expected = _expected_parity_sharpe(trades, pnl_by_day)
     assert sharpe == pytest.approx(expected, abs=1e-4)
+
+
+class TestExtractMt5Period:
+    def test_reads_period_from_german_reference_report(self):
+        from validation.statistics.cross_platform import _extract_mt5_period
+
+        period = _extract_mt5_period(
+            PROJECT_ROOT
+            / "strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm"
+        )
+        assert period is not None
+        start, end = period
+        assert (start.year, start.month, start.day) == (2018, 1, 1)
+        assert (end.year, end.month, end.day) == (2026, 6, 23)
+
+    def test_reads_period_from_english_label(self, tmp_path):
+        from validation.statistics.cross_platform import _extract_mt5_period
+
+        report = tmp_path / "report.htm"
+        report.write_text(
+            "<table><tr><td>Period:</td><td>M15 (2024.03.01 - 2024.03.31)</td></tr></table>",
+            encoding="utf-8",
+        )
+        period = _extract_mt5_period(report)
+        assert period is not None
+        assert period[0].strftime("%Y-%m-%d") == "2024-03-01"
+        assert period[1].strftime("%Y-%m-%d") == "2024-03-31"
+
+    def test_ignores_date_ranges_after_the_meta_table(self, tmp_path):
+        from validation.statistics.cross_platform import _extract_mt5_period
+
+        report = tmp_path / "report.htm"
+        report.write_text(
+            "<table><tr><td>Periode:</td><td>H1 (2020.01.01 - 2020.12.31)</td></tr></table>"
+            "<table><tr><td>Kommentar</td><td>rerun (1999.01.01 - 1999.12.31)</td></tr></table>",
+            encoding="utf-8",
+        )
+        period = _extract_mt5_period(report)
+        assert period is not None
+        assert period[0].strftime("%Y-%m-%d") == "2020-01-01"
+
+    def test_returns_none_without_label_or_range(self, tmp_path):
+        from validation.statistics.cross_platform import _extract_mt5_period
+
+        no_label = tmp_path / "no_label.htm"
+        no_label.write_text("<table><tr><td>x</td></tr></table>", encoding="utf-8")
+        assert _extract_mt5_period(no_label) is None
+
+        no_range = tmp_path / "no_range.htm"
+        no_range.write_text(
+            "<table><tr><td>Periode:</td><td>H1</td></tr></table>",
+            encoding="utf-8",
+        )
+        assert _extract_mt5_period(no_range) is None

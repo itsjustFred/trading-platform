@@ -30,6 +30,38 @@ from validation.reference import ValidationReference
 
 logger = logging.getLogger(__name__)
 
+# German-only UI labels; an English report never carries them, so they are
+# locale evidence when no grouped number exists to prove it. The scan covers
+# every cell, but grouped-number evidence always wins, so a stray label word
+# inside a deal comment cannot flip the decision on its own.
+GERMAN_LOCALE_MARKERS = ("Richtung", "Ersteinlage", "Kommission", "Periode")
+
+
+def detect_report_locale_cells(cells: list[str]) -> bool:
+    """Return True when report cells prove German decimal-comma formatting.
+
+    Grouped numeric cells are the primary evidence; when none exist (or the
+    evidence conflicts) the German UI labels decide — mirroring the fallback
+    used for the deals table (DV-B44).
+    """
+    try:
+        evidence = detect_decimal_comma_evidence(cells)
+    except ValueError:
+        # Conflicting grouped evidence (e.g. an ASCII-formatted number
+        # inside a free-text comment): the label heuristic is the safer
+        # signal for the whole document.
+        logger.warning(
+            "MT5 HTML report has conflicting number-locale evidence; "
+            "falling back to UI-label detection"
+        )
+        evidence = None
+    if evidence is not None:
+        return evidence
+    return any(
+        cell.strip().rstrip(":").strip() in GERMAN_LOCALE_MARKERS for cell in cells
+    )
+
+
 # Known stat labels (German and English) → canonical keys
 _STAT_LABELS = [
     ("Gesamtanzahl Trades", "total_trades"),
@@ -245,8 +277,8 @@ class MT5HTMLImporter(BaseImporter):
         # table for the whole report, so a section starts at its header
         # row (identified by its columns) and ends at the next row that is
         # not a data row.
-        orders_rows = self._find_section_rows(soup, "orders")
-        deals_rows = self._find_section_rows(soup, "deals")
+        orders_rows = self._find_section_with_header(soup, "orders")
+        deals_rows = self._find_section_with_header(soup, "deals")
 
         if orders_rows is None:
             raise ValueError("Could not locate 'Orders' table in the HTML report.")
@@ -288,40 +320,14 @@ class MT5HTMLImporter(BaseImporter):
         )
     # ── helpers ───────────────────────────────────────────────────────────
 
-    # German-only UI labels; an English report never carries them, so they
-    # are locale evidence when no grouped number exists to prove it.
-    _GERMAN_LOCALE_MARKERS = ("Richtung", "Ersteinlage", "Kommission", "Periode")
-
     @staticmethod
     def _detect_report_locale(soup: BeautifulSoup) -> bool:
-        """Return True when the report uses German decimal-comma formatting.
-
-        Grouped numeric cells are the primary evidence; when none exist the
-        German UI labels are — mirroring the fallback used for the deals
-        table (DV-B44).
-        """
+        """Return True when the report uses German decimal-comma formatting."""
         cells = [
             cell.get_text(strip=True)
             for cell in soup.find_all(("td", "th"))
         ]
-        try:
-            evidence = detect_decimal_comma_evidence(cells)
-        except ValueError:
-            # Conflicting grouped evidence (e.g. an ASCII-formatted number
-            # inside a free-text comment): the label heuristic below is the
-            # safer signal for the whole document.
-            logger.warning(
-                "MT5 HTML report has conflicting number-locale evidence; "
-                "falling back to UI-label detection"
-            )
-            evidence = None
-        if evidence is not None:
-            return evidence
-        return any(
-            cell.strip().rstrip(":").strip()
-            in MT5HTMLImporter._GERMAN_LOCALE_MARKERS
-            for cell in cells
-        )
+        return detect_report_locale_cells(cells)
 
     @staticmethod
     def _locale_float(text: str, decimal_comma: bool) -> float | None:
@@ -348,11 +354,11 @@ class MT5HTMLImporter(BaseImporter):
         return None
 
     @staticmethod
-    def _find_section_rows(
+    def _find_section_with_header(
         soup: BeautifulSoup,
         kind: str,
     ) -> list[list[str]] | None:
-        """Return the header row and data rows of the Orders or Deals section.
+        """Return ``[header, *data_rows]`` for the Orders or Deals section.
 
         A report is either split into one table per section or written as a
         single table (current builds). Both are handled by scanning every row
@@ -363,7 +369,15 @@ class MT5HTMLImporter(BaseImporter):
             rows = MT5HTMLImporter._table_to_rows(table)
             for index, header in enumerate(rows):
                 if MT5HTMLImporter._section_header_kind(header) == kind:
-                    return [header, *MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))]
+                    # In a single-table report the next section's header row
+                    # ends this section; without the stop, its rows would be
+                    # scanned (and warned about) as malformed data here.
+                    data: list[list[str]] = []
+                    for row in rows[index + 1 :]:
+                        if MT5HTMLImporter._section_header_kind(row) is not None:
+                            break
+                        data.append(row)
+                    return [header, *MT5HTMLImporter._data_rows(data, len(header))]
         return None
 
     @staticmethod
@@ -371,9 +385,12 @@ class MT5HTMLImporter(BaseImporter):
         """Keep the rows that belong to the section: same width, not empty."""
         kept: list[list[str]] = []
         dropped: list[list[str]] = []
+        skipped: list[list[str]] = []
         for row in rows:
             if len(row) == width and any(cell.strip() for cell in row):
                 kept.append(row)
+            elif not any(cell.strip() for cell in row):
+                continue
             elif (
                 0 < len(row) < width
                 and row[0].strip()
@@ -386,12 +403,24 @@ class MT5HTMLImporter(BaseImporter):
                 # — and still surface the repair in the log.
                 kept.append(row + [""] * (width - len(row)))
                 dropped.append(row)
+            else:
+                # Any other non-empty row that does not span the header is
+                # not a usable deal/order row, but it may be real data —
+                # make the skip observable instead of silent.
+                skipped.append(row)
         if dropped:
             logger.warning(
                 "MT5 HTML section: padded %d row(s) narrower than the "
                 "header (first: %r)",
                 len(dropped),
                 dropped[0],
+            )
+        if skipped:
+            logger.warning(
+                "MT5 HTML section: skipped %d non-empty row(s) that do not "
+                "match the header width (first: %r)",
+                len(skipped),
+                skipped[0],
             )
         return kept
 
@@ -667,9 +696,12 @@ class MT5HTMLImporter(BaseImporter):
                 )
                 evidence = None
             # Grouped-number evidence wins; the "Auftrag" label is only the
-            # tiebreaker when no numeric cell proves a convention.
+            # tiebreaker when no numeric cell proves a convention. Match it
+            # case-insensitively like _find_col_index does.
             decimal_comma = (
-                "Auftrag" in header if evidence is None else evidence
+                MT5HTMLImporter._find_col_index(header, ["Auftrag"]) is not None
+                if evidence is None
+                else evidence
             )
 
         for row in data_rows:
@@ -789,9 +821,15 @@ class MT5HTMLImporter(BaseImporter):
                 )
                 evidence = None
             # Grouped-number evidence wins; German column labels are only
-            # the tiebreaker when no numeric cell proves a convention.
+            # the tiebreaker when no numeric cell proves a convention. Match
+            # them case-insensitively like _find_col_index does.
             decimal_comma = (
-                ("Richtung" in header or "Gewinn" in header)
+                (
+                    MT5HTMLImporter._find_col_index(header, ["Richtung"])
+                    is not None
+                    or MT5HTMLImporter._find_col_index(header, ["Gewinn"])
+                    is not None
+                )
                 if evidence is None
                 else evidence
             )

@@ -533,7 +533,14 @@ def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
     label = re.search(r"Periode\s*:|Period\s*:", text)
     if label is None:
         return None
-    window = text[label.end() : label.end() + 8000]
+    # The value sits in the same row, so bound the search to the end of the
+    # label's own table; fall back to a fixed window when no </table> follows
+    # (e.g. a truncated export). Searching the whole document could latch
+    # onto an unrelated parenthesised date range, so there is deliberately
+    # no unanchored fallback.
+    table_end = text.find("</table>", label.end())
+    limit = table_end if table_end != -1 else label.end() + 8000
+    window = text[label.end() : limit]
     match = pattern.search(window)
     if not match:
         return None

@@ -7,6 +7,7 @@ BacktestResult objects.
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -14,6 +15,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_FRAMEWORKS = frozenset(
     {
@@ -140,4 +143,9 @@ def resolve_initial_capital(reference: ValidationReference) -> float:
             continue
         if math.isfinite(value) and value > 0:
             return value
+    logger.warning(
+        "No usable initial_capital in reference %r settings/meta; "
+        "falling back to the 100000.0 default",
+        reference.strategy_name,
+    )
     return 100_000.0
