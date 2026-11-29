@@ -65,6 +65,12 @@ assert len(_PUBLISHED_CANONICAL) == len(INSTRUMENTS), (
 assert all(
     target in _PUBLISHED_CANONICAL for target in CANONICAL_ALIASES.values()
 ), "every CANONICAL_ALIASES target must be a published canonical symbol"
+assert set(CANONICAL_ALIASES).isdisjoint(_PUBLISHED_CANONICAL) and set(
+    CANONICAL_ALIASES
+).isdisjoint(INSTRUMENTS), (
+    "CANONICAL_ALIASES keys must not collide with canonical names or "
+    "Dukascopy instrument codes"
+)
 
 
 def canonical_symbol(key: str) -> str | None:

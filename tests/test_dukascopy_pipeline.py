@@ -1770,6 +1770,30 @@ def test_publish_keeps_foreign_symbol_entries(tmp_path):
     assert pipeline.verify_manifest(data) == []
 
 
+def test_rebuild_manifest_collapses_alias_keys(tmp_path):
+    """A stored manifest still keyed by a legacy alias merges into the
+    canonical symbol instead of keeping a second dataset entry (#488)."""
+    manifest = {
+        "NAS100": {
+            "files": {"NAS100_M1.parquet": {"rows": 10}},
+            "missing_days_bid": ["2024-01-02"],
+        },
+        "US100": {
+            "files": {"US100_M1.parquet": {"rows": 5}},
+            "missing_days_ask": ["2024-01-03"],
+        },
+    }
+
+    rebuilt = pipeline._rebuild_manifest(manifest, {})
+
+    assert set(rebuilt) == {"NAS100"}
+    entry = rebuilt["NAS100"]
+    assert "NAS100_M1.parquet" in entry["files"]
+    assert "US100_M1.parquet" in entry["files"]
+    assert entry["missing_days_bid"] == ["2024-01-02"]
+    assert entry["missing_days_ask"] == ["2024-01-03"]
+
+
 # ─── cutover guard ───────────────────────────────────────────────────────────
 
 

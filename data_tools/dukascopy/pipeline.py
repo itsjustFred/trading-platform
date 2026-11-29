@@ -568,8 +568,11 @@ def exclusive_end_for_inclusive(end: str | date | None) -> str | None:
 
     Callers that take a user-facing "through this date" range (the viewer's
     manual download, backtest auto-download) mean the end date is included;
-    the pipeline fetch window is ``[start, end)``. ``None`` stays ``None``
-    (pipeline default: through the last complete UTC day).
+    the pipeline fetch window is ``[start, end)``. ``end`` is date-granular:
+    an ISO datetime is truncated to its day before the exclusive bound is
+    computed, so a same-day time component never narrows the fetch.
+    ``None`` stays ``None`` (pipeline default: through the last complete
+    UTC day).
     """
     if end is None or not str(end).strip():
         return None
@@ -1047,16 +1050,58 @@ def _full_span_error(
     return None
 
 
+def _merge_manifest_entry(primary: dict, secondary: dict) -> dict:
+    """Merge a legacy alias manifest entry into the canonical one.
+
+    ``primary`` wins on scalar keys and per-timeframe ``files``; ``missing``
+    day lists are unioned so neither side loses recorded gaps (#488).
+    """
+    merged = dict(secondary)
+    for key, value in primary.items():
+        if key == "files" and isinstance(value, dict) and isinstance(
+            merged.get(key), dict
+        ):
+            merged[key] = {**merged[key], **value}
+        elif key.startswith("missing_days") and isinstance(value, list) and isinstance(
+            merged.get(key), list
+        ):
+            merged[key] = sorted({str(d) for d in merged[key]} | {str(d) for d in value})
+        else:
+            merged[key] = value
+    return merged
+
+
 def _rebuild_manifest(
     manifest: dict, updated_entries: dict[str, tuple[dict, dict]]
 ) -> dict[str, dict]:
     """Manifest with spec-required keys for every known symbol.
 
     Symbols not updated in this run keep their stored file/missing-day info;
-    updated symbols get fresh ``files``/``missing_days_*`` entries.
+    updated symbols get fresh ``files``/``missing_days_*`` entries. Stored
+    keys are canonicalized first so a legacy alias entry (US100) merges into
+    its canonical symbol instead of surviving as a second dataset entry
+    (#488).
     """
-    new_manifest: dict[str, dict] = {}
+    grouped: dict[str, list[tuple[str, Any]]] = {}
     for symbol, entry in manifest.items():
+        canonical = canonical_symbol(str(symbol)) or str(symbol)
+        grouped.setdefault(canonical, []).append((str(symbol), entry))
+
+    new_manifest: dict[str, dict] = {}
+    for symbol, members in grouped.items():
+        # The entry stored under the canonical spelling is authoritative;
+        # alias-spelled entries merge into it.
+        primary_index = next(
+            (i for i, (raw, _) in enumerate(members) if raw.upper() == symbol), 0
+        )
+        entry = members[primary_index][1]
+        for index, (_, other) in enumerate(members):
+            if (
+                index != primary_index
+                and isinstance(entry, dict)
+                and isinstance(other, dict)
+            ):
+                entry = _merge_manifest_entry(entry, other)
         if not isinstance(entry, dict):
             new_manifest[symbol] = entry
             continue
