@@ -217,6 +217,8 @@ def _engine_hint(engine: str) -> EngineHint:
     normalized = (engine or "").strip().lower()
     if normalized == EngineHint.NATIVE.value:
         return EngineHint.NATIVE
+    if normalized == EngineHint.VECTORBT.value:
+        return EngineHint.VECTORBT
     if normalized == EngineHint.PYNECORE.value:
         return EngineHint.PYNECORE
     if normalized == EngineHint.LEAN.value:

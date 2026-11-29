@@ -1,6 +1,7 @@
 """Strategy IR package."""
 
 from runner.strategy_ir.builder import build_strategy_ir
+from runner.strategy_ir.codegen_vectorbt import generate_vectorbt_strategy_code
 from runner.strategy_ir.models import (
     Condition,
     ConditionSide,
@@ -44,6 +45,7 @@ __all__ = [
     "StateTransition",
     "StrategyIR",
     "build_strategy_ir",
+    "generate_vectorbt_strategy_code",
     "normalize_strategy_meta_payload",
     "CodegenRoute",
     "resolve_codegen_route",
