@@ -1933,6 +1933,69 @@ def test_dukascopy_request_key_ignores_pipeline_irrelevant_options(overrides):
     assert different_key == baseline_key
 
 
+def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch):
+    """If ``update_dataset`` ever honours scoped fetching,
+    ``supports_scoped_fetch()`` flips and differently scoped requests must
+    not share a single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    monkeypatch.setattr(dukascopy_pipeline, "supports_scoped_fetch", lambda: True)
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+        "offer_side": "bid",
+        "merge_tick": False,
+        "merge_s1": False,
+        "batch_size": 10,
+        "pause_ms": 1000,
+        "options": {},
+    }
+
+    baseline = viewer_app_module._download_request_key_for_source(identity)
+    for override in (
+        {"timeframes": ["h1"]},
+        {"offer_side": "ask"},
+        {"merge_tick": True},
+        {"merge_s1": True},
+        {"batch_size": 25},
+        {"pause_ms": 5000},
+        {"options": {"foo": "bar"}},
+    ):
+        assert (
+            viewer_app_module._download_request_key_for_source(
+                {**identity, **override}
+            )
+            != baseline
+        )
+
+
+def test_dukascopy_request_key_normalizes_timeframe_spellings_when_scoped(
+    monkeypatch,
+):
+    """Under scoped fetch the key uses genesis spellings, so a bypass
+    caller passing platform spellings cannot split the single-flight key
+    (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    monkeypatch.setattr(dukascopy_pipeline, "supports_scoped_fetch", lambda: True)
+    base = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+    assert viewer_app_module._download_request_key_for_source(
+        {**base, "timeframes": ["m1", "h1"]}
+    ) == viewer_app_module._download_request_key_for_source(
+        {**base, "timeframes": ["1m", "1h"]}
+    )
+
+
 def test_dukascopy_request_key_distinguishes_date_ranges():
     """The scope collapse drops timeframe/side/pacing fields only — start
     and end always stay in the single-flight key (#488)."""

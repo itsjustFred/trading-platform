@@ -29,6 +29,7 @@ fails validation, fetch or gap check.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import os
 import re
@@ -927,6 +928,17 @@ _TMP_PID_RE = re.compile(
     r"\.parquet\.(\d+)(?:\.[^.]+)?\.tmp$|\.manifest\.json\.(\d+)\.tmp$"
 )
 
+# Import-time contract check: the pid regex must recognise the temp names
+# both this pipeline (``_tmp_sibling``) and ``ohlcv_store`` actually
+# produce, or orphan cleanup silently degrades (#488).
+for _probe in (
+    f"EURUSD_M1.parquet.{os.getpid()}.abc123.tmp",  # pipeline _tmp_sibling
+    f".EURUSD_M1.parquet.{os.getpid()}.tmp",  # ohlcv_store.write_frame
+    f".manifest.json.{os.getpid()}.tmp",  # ohlcv_store.write_manifest
+):
+    assert _TMP_PID_RE.search(_probe), f"temp naming contract broken: {_probe}"
+del _probe
+
 
 def _tmp_owner_pid(path: Path) -> int | None:
     """Pid embedded in a publish-temp name, or ``None`` when absent."""
@@ -1389,6 +1401,24 @@ def update_dataset(
     report.manifest_written = True
     report.published.append(MANIFEST_NAME)
     return report
+
+
+#: Scope fields the viewer's single-flight key honours when the pipeline
+#: supports scoped fetch.
+_SCOPED_FETCH_PARAMS = ("timeframes", "price_type", "merge_tick", "merge_s1")
+
+
+def supports_scoped_fetch() -> bool:
+    """True when ``update_dataset`` accepts every scope field the viewer keys on.
+
+    Derived from the signature — not a settable flag — so the capability
+    and the viewer's key collapse cannot drift: adding the params flips
+    this automatically, and ``viewer/main.py``'s
+    ``_download_request_key_for_source`` must populate them in the same
+    change (#488).
+    """
+    params = inspect.signature(update_dataset).parameters
+    return all(field in params for field in _SCOPED_FETCH_PARAMS)
 
 
 def verify_manifest(data_root: str | Path) -> list[str]:

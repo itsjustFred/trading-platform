@@ -4860,22 +4860,52 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         canonical_symbol(str(symbol)) or str(symbol).strip().upper()
         for symbol in identity.get("symbols", [])
     ]
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    # ``supports_scoped_fetch`` is derived from ``update_dataset``'s
+    # signature, so the collapse below tracks the implemented capability —
+    # there is no flag to flip ahead of the implementation (#488).
+    dukascopy_scoped = (
+        source == "dukascopy" and dukascopy_pipeline.supports_scoped_fetch()
+    )
+    if source == "dukascopy":
+        # Genesis spellings (m1, h1, ...) are the canonical key form; a
+        # caller bypassing _prepare_download_request could pass platform
+        # spellings (1m, 1h) that would otherwise split the single-flight
+        # key for the same dataset (#488). While the pipeline publishes the
+        # full timeframe set the selection collapses out of the key.
+        timeframes = (
+            list(
+                dict.fromkeys(
+                    _normalize_dukascopy_genesis_timeframe(str(t))
+                    for t in identity.get("timeframes", [])
+                )
+            )
+            if dukascopy_scoped
+            else []
+        )
+    else:
+        timeframes = identity.get("timeframes", [])
     request_identity = {
         "source": source,
         "symbols": symbols,
-        # The pipeline publishes its full timeframe set, both price sides,
-        # and manages its own pacing, so scope it cannot honour collapses
-        # out of the key. Implementing scoped fetch in update_dataset must
-        # populate these fields here in the same change (#488).
-        "timeframes": [] if source == "dukascopy" else identity.get("timeframes", []),
+        "timeframes": timeframes,
         "start": identity.get("start") or None,
         "end": identity.get("end") or None,
-        "price_type": "",
-        "merge_tick": False,
-        "merge_s1": False,
-        "batch_size": 0,
-        "pause_ms": 0,
-        "options": {},
+        # Scoped fields participate in the key only when the pipeline
+        # honours them; every other request collapses them. Populating them
+        # unconditionally for the scoped case means the derived capability
+        # cannot leave a stale collapse branch behind (#488).
+        "price_type": (
+            str(identity.get("price_type") or identity.get("offer_side") or "")
+            if dukascopy_scoped
+            else ""
+        ),
+        "merge_tick": bool(identity.get("merge_tick")) if dukascopy_scoped else False,
+        "merge_s1": bool(identity.get("merge_s1")) if dukascopy_scoped else False,
+        "batch_size": int(identity.get("batch_size") or 0) if dukascopy_scoped else 0,
+        "pause_ms": int(identity.get("pause_ms") or 0) if dukascopy_scoped else 0,
+        "options": (identity.get("options") or {}) if dukascopy_scoped else {},
     }
     if source == "dolthub":
         # Invariant (#157): a DoltHub download is always the full dataset -

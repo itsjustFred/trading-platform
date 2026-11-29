@@ -582,6 +582,19 @@ def test_tmp_sibling_name_carries_owner_pid(tmp_path):
         tmp.unlink(missing_ok=True)
 
 
+def test_tmp_owner_pid_recognises_store_temp_names():
+    """``_TMP_PID_RE`` must extract the owner pid from the temp names
+    ``ohlcv_store`` actually writes, not just the pipeline's own — the
+    import-time assert and this test pin the shared naming contract so a
+    rename on either side cannot silently orphan live temps (#488)."""
+    pid = os.getpid()
+    for name in (
+        f".EURUSD_M1.parquet.{pid}.tmp",  # ohlcv_store.write_frame
+        f".manifest.json.{pid}.tmp",  # ohlcv_store.write_manifest
+    ):
+        assert pipeline._tmp_owner_pid(Path(name)) == pid
+
+
 def test_clean_stale_tmps_keeps_live_owner_temps(tmp_path):
     """Stale-temp cleanup must not delete a concurrent run's in-flight
     temps: names embed the owner pid and live pids are skipped (#488)."""
@@ -1820,8 +1833,9 @@ def test_update_dataset_has_no_scoped_fetch_params():
     requires populating those fields in
     ``viewer/main.py::_download_request_key_for_source`` in the same
     change, so the pair cannot drift silently (#488)."""
+    assert pipeline.supports_scoped_fetch() is False
     params = inspect.signature(pipeline.update_dataset).parameters
-    for scoped in ("timeframes", "price_type", "merge_tick", "merge_s1"):
+    for scoped in pipeline._SCOPED_FETCH_PARAMS:
         assert scoped not in params
 
 
