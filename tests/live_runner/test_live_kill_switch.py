@@ -609,6 +609,7 @@ def test_an_unavailable_account_is_reported_with_its_reason(
 
     assert report.swept == ()
     assert report.without_adapter == (account,)
+    assert report.modes[account] is KillSwitchMode.FLATTEN
     assert "halted in 'flatten' mode" in caplog.text
     assert "cTrader auth-blocked" in caplog.text
 
@@ -657,6 +658,7 @@ def test_a_blank_unavailable_reason_falls_back_to_the_generic_message(
         )
 
     assert report.without_adapter == (account,)
+    assert report.modes[account] is KillSwitchMode.FLATTEN
     assert "no connected adapter" in caplog.text
     assert "halted in 'flatten' mode" in caplog.text
 
