@@ -282,6 +282,10 @@ class MT5HTMLImporter(BaseImporter):
             # Conflicting grouped evidence (e.g. an ASCII-formatted number
             # inside a free-text comment): the label heuristic below is the
             # safer signal for the whole document.
+            logger.warning(
+                "MT5 HTML report has conflicting number-locale evidence; "
+                "falling back to UI-label detection"
+            )
             pass
         return any(
             marker in cell
@@ -944,6 +948,15 @@ class MT5HTMLImporter(BaseImporter):
             return default
         val = row[col]
         if not val:
+            if default is None:
+                # Required numeric columns (price/volume/profit) pass no
+                # default; an empty cell there would silently become 0.0
+                # downstream, so make it observable like unparseable cells.
+                logger.warning(
+                    "Empty numeric cell in column %s of row starting %r",
+                    col,
+                    row[0] if row else "",
+                )
             return default
         # DV-B44: MT5 reports can be German-locale ("1.234,56", "2.500").
         # The table-detected locale is tried first so a grouped "2.500" is
