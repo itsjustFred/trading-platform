@@ -516,11 +516,20 @@ class MT5HTMLImporter(BaseImporter):
     @staticmethod
     def _locale_float(text: str, decimal_comma: bool) -> float | None:
         """Parse *text" under the detected locale, then the other convention."""
-        for dc in (decimal_comma, not decimal_comma):
-            parsed = parse_locale_number(text, decimal_comma=dc)
-            if parsed is not None:
-                return parsed
-        return None
+        parsed = parse_locale_number(text, decimal_comma=decimal_comma)
+        if parsed is not None:
+            return parsed
+        fallback = parse_locale_number(text, decimal_comma=not decimal_comma)
+        if fallback is not None:
+            logger.warning(
+                "Value %r did not parse under the detected number locale "
+                "(decimal_comma=%s); fell back to the opposite convention "
+                "and got %r",
+                text,
+                decimal_comma,
+                fallback,
+            )
+        return fallback
 
     @staticmethod
     def _section_header_kind(header: list[str]) -> str | None:
