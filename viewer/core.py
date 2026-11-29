@@ -1190,9 +1190,12 @@ def _genesis_claim_key(value: str) -> tuple[int, str]:
     datetime-shaped claim cannot mask an earlier date (#488).
     """
     try:
-        return (0, datetime.fromisoformat(value.strip()).date().isoformat())
+        parsed = datetime.fromisoformat(value.strip())
     except ValueError:
         return (1, value.strip())
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return (0, parsed.date().isoformat())
 
 
 def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import lzma
 import os
@@ -1816,8 +1817,13 @@ def test_scoped_fetch_flag_is_pinned_off():
     """``SUPPORTS_SCOPED_FETCH`` gates the viewer's single-flight scope
     collapse; flipping it without implementing scoped fetch in
     ``update_dataset`` would let concurrent updates race the manifest
-    (#488)."""
+    (#488). Flipping the flag requires adding the scope fields the viewer
+    keys on to ``update_dataset`` and updating this test in the same
+    change, so the pair cannot drift silently."""
     assert pipeline.SUPPORTS_SCOPED_FETCH is False
+    params = inspect.signature(pipeline.update_dataset).parameters
+    for scoped in ("timeframes", "price_type", "merge_tick", "merge_s1"):
+        assert scoped not in params
 
 
 def test_rebuild_manifest_collapses_alias_keys(tmp_path):
