@@ -1770,6 +1770,14 @@ def test_publish_keeps_foreign_symbol_entries(tmp_path):
     assert pipeline.verify_manifest(data) == []
 
 
+def test_scoped_fetch_flag_is_pinned_off():
+    """``SUPPORTS_SCOPED_FETCH`` gates the viewer's single-flight scope
+    collapse; flipping it without implementing scoped fetch in
+    ``update_dataset`` would let concurrent updates race the manifest
+    (#488)."""
+    assert pipeline.SUPPORTS_SCOPED_FETCH is False
+
+
 def test_rebuild_manifest_collapses_alias_keys(tmp_path):
     """A stored manifest still keyed by a legacy alias merges into the
     canonical symbol instead of keeping a second dataset entry (#488)."""

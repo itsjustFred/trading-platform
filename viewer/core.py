@@ -1203,7 +1203,7 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
 
     normalized: dict[str, dict[str, str]] = {}
 
-    def _merge(symbol: str, raw_value: Any) -> None:
+    def _merge(symbol: str, raw_value: Any, *, overwrite: bool) -> None:
         if isinstance(raw_value, dict):
             timeframe_map = {
                 _normalize_dukascopy_genesis_timeframe(str(timeframe)): str(genesis)
@@ -1211,26 +1211,31 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
                 if str(genesis).strip()
             }
             if timeframe_map:
-                normalized.setdefault(symbol, {}).update(timeframe_map)
+                target = normalized.setdefault(symbol, {})
+                for timeframe_key, genesis in timeframe_map.items():
+                    if overwrite or timeframe_key not in target:
+                        target[timeframe_key] = genesis
         elif str(raw_value).strip():
-            normalized.setdefault(symbol, {})["default"] = str(raw_value)
+            target = normalized.setdefault(symbol, {})
+            if overwrite or "default" not in target:
+                target["default"] = str(raw_value)
 
     # Genesis files may still carry legacy spellings (US100); key the index
     # by the canonical name the pipeline publishes so lookups by either
-    # spelling hit the same entry (#488). Entries under the canonical
-    # spelling are authoritative: a legacy alias only contributes when no
-    # canonical entry exists for that symbol, so a stale alias cannot
-    # overwrite or extend canonical genesis coverage.
+    # spelling hit the same entry (#488). Canonical-spelled entries are
+    # merged first and win every conflicting key; alias entries then fill
+    # only timeframes the canonical entry lacks, so a stale alias cannot
+    # overwrite canonical genesis dates but still contributes coverage the
+    # canonical file never recorded.
     alias_entries: list[tuple[str, Any]] = []
     for raw_symbol, raw_value in data.items():
         symbol = canonical_symbol(str(raw_symbol)) or str(raw_symbol).upper()
         if symbol != str(raw_symbol).upper():
             alias_entries.append((symbol, raw_value))
         else:
-            _merge(symbol, raw_value)
+            _merge(symbol, raw_value, overwrite=True)
     for symbol, raw_value in alias_entries:
-        if symbol not in normalized:
-            _merge(symbol, raw_value)
+        _merge(symbol, raw_value, overwrite=False)
     return normalized
 
 
