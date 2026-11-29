@@ -568,6 +568,19 @@ def test_failed_validation_publishes_nothing(tmp_path):
     assert list(root.rglob("*.tmp")) == []
 
 
+def test_tmp_sibling_name_carries_owner_pid(tmp_path):
+    """``_tmp_owner_pid`` must keep recognising temps ``_tmp_sibling``
+    creates; a naming change that breaks the contract would let
+    ``_clean_stale_tmps`` delete a concurrent run's live temps (#488)."""
+    final = tmp_path / "EURUSD" / "EURUSD_M1.parquet"
+    final.parent.mkdir(parents=True)
+    tmp = pipeline._tmp_sibling(final, final.name + ".")
+    try:
+        assert pipeline._tmp_owner_pid(tmp) == os.getpid()
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def test_clean_stale_tmps_keeps_live_owner_temps(tmp_path):
     """Stale-temp cleanup must not delete a concurrent run's in-flight
     temps: names embed the owner pid and live pids are skipped (#488)."""

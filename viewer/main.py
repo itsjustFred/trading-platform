@@ -4892,7 +4892,23 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         # silently share one task.
         from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
-        if not dukascopy_pipeline.SUPPORTS_SCOPED_FETCH:
+        if dukascopy_pipeline.SUPPORTS_SCOPED_FETCH:
+            # Scoped fetching honours the request fields, so every scope
+            # field must participate in the key or differently scoped
+            # requests would silently share one task (#488).
+            request_identity.update(
+                price_type=str(
+                    identity.get("price_type")
+                    or identity.get("offer_side")
+                    or ""
+                ),
+                merge_tick=bool(identity.get("merge_tick")),
+                merge_s1=bool(identity.get("merge_s1")),
+                batch_size=int(identity.get("batch_size") or 0),
+                pause_ms=int(identity.get("pause_ms") or 0),
+                options=identity.get("options") or {},
+            )
+        else:
             request_identity.update(
                 timeframes=[],
                 price_type="",

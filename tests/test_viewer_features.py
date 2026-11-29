@@ -1919,13 +1919,24 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
         "timeframes": ["m1"],
         "start": "2026-01-01",
         "end": "2026-01-02",
+        "offer_side": "bid",
+        "batch_size": 10,
+        "pause_ms": 1000,
     }
 
-    assert viewer_app_module._download_request_key_for_source(
-        identity
-    ) != viewer_app_module._download_request_key_for_source(
-        {**identity, "timeframes": ["h1"]}
-    )
+    baseline = viewer_app_module._download_request_key_for_source(identity)
+    for override in (
+        {"timeframes": ["h1"]},
+        {"offer_side": "ask"},
+        {"batch_size": 25},
+        {"pause_ms": 5000},
+    ):
+        assert (
+            viewer_app_module._download_request_key_for_source(
+                {**identity, **override}
+            )
+            != baseline
+        )
 
 
 def test_dukascopy_request_key_distinguishes_date_ranges():
