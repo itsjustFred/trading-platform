@@ -713,8 +713,9 @@ async def enforce_live_kill_switch(
         return KillSwitchEnforcementReport()
 
     unavailable = {
-        str(account_id): str(reason)
+        str(account_id): reason_text
         for account_id, reason in (unavailable_account_reasons or {}).items()
+        if (reason_text := str(reason).strip())
     }
     if account_ids is None:
         candidates = set(resolved.halted_accounts()) | {str(key) for key in adapters}
