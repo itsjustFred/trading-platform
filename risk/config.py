@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from shared.money import is_bool_value
+
 # All exposure values are FRACTIONS OF ACCOUNT EQUITY:
 #   - max_risk_per_trade: maximum loss on a single trade (as a fraction of
 #     account balance) if the stop is hit. Bounded to [0, 1].
@@ -34,7 +36,7 @@ def coerce_setting_float(
     fixing a live deployment row, and the numeric minimum is checked before
     the field's own range rule runs in ``__post_init__``.
     """
-    if isinstance(value, bool):
+    if is_bool_value(value):
         raise ValueError(f"Invalid {field_name}: {value!r}")
     try:
         parsed = float(value)
@@ -49,7 +51,7 @@ def coerce_setting_float(
 
 def coerce_setting_int(value: Any, *, field_name: str, minimum: int | None = None) -> int:
     """Coerce one operator setting to an integer (see ``coerce_setting_float``)."""
-    if isinstance(value, bool):
+    if is_bool_value(value):
         raise ValueError(f"Invalid {field_name}: {value!r}")
     try:
         numeric = float(value)
@@ -174,7 +176,7 @@ class RiskConfig:
 
     @staticmethod
     def _finite_float(value: Any, field_name: str) -> float:
-        if isinstance(value, bool):
+        if is_bool_value(value):
             raise ValueError(f"{field_name} must be numeric")
         try:
             parsed = float(value)
@@ -186,7 +188,7 @@ class RiskConfig:
 
     @staticmethod
     def _positive_int(value: Any, field_name: str) -> int:
-        if isinstance(value, bool):
+        if is_bool_value(value):
             raise ValueError(f"{field_name} must be an integer")
         try:
             numeric = float(value)
@@ -215,7 +217,7 @@ def effective_max_leverage(broker_max_leverage: float | None) -> float:
     determined and fails closed to 1x — never a guessed ceiling.
     """
     leverage = 1.0
-    if broker_max_leverage is not None and not isinstance(broker_max_leverage, bool):
+    if broker_max_leverage is not None and not is_bool_value(broker_max_leverage):
         try:
             candidate = float(broker_max_leverage)
         except (TypeError, ValueError, OverflowError):

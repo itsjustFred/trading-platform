@@ -18,6 +18,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
+
 
 class MoneyParseError(ValueError):
     """A broker money field that is present but not readable as a finite float.
@@ -30,6 +32,24 @@ class MoneyParseError(ValueError):
     """
 
 
+def is_bool_value(value: Any) -> bool:
+    """``True`` for Python ``bool`` and any bool-dtype array-like.
+
+    The one boolean check for every money-path coercion: ``float(True)``,
+    ``float(np.True_)`` and ``float(np.array(True))`` are all ``1.0``, so a
+    level, quantity or distance that arrives as any of them must be refused,
+    not parsed. The dtype check covers ``np.bool_``, bool ndarrays, masked
+    arrays and pandas' nullable ``boolean`` dtype — every form a value lifted
+    out of a pandas cell or a ``to_numpy()`` result can arrive as. A
+    pyarrow-backed ``bool[pyarrow]`` dtype is NOT covered (its dtype name is
+    ``bool[pyarrow]``); no signal or settings path produces one today.
+    """
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    dtype = getattr(value, "dtype", None)
+    return dtype is not None and getattr(dtype, "name", None) in ("bool", "boolean")
+
+
 def parse_money(value: Any) -> float:
     """``value`` as a finite float, or ``MoneyParseError`` when it is not readable.
 
@@ -37,9 +57,10 @@ def parse_money(value: Any) -> float:
     quantity, price or balance has not told us zero, it has told us nothing.
     Booleans are rejected — ``True`` is not a price — and non-finite results
     (``nan``, ``inf``) are rejected because they poison every comparison
-    downstream.
+    downstream. ``np.bool_`` counts as a boolean: a level read out of a pandas
+    cell arrives as one, and ``float(np.True_)`` is just as much ``1.0``.
     """
-    if value is None or isinstance(value, bool):
+    if value is None or is_bool_value(value):
         raise MoneyParseError(f"unreadable money value: {value!r}")
     try:
         parsed = float(value)
