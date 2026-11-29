@@ -645,7 +645,7 @@ def test_risk_engine_fallback_stop_rejects_unknown_action(action) -> None:
         engine.fallback_stop(action=action, entry_price=100.0)
 
 
-def test_backtest_and_live_share_one_notional_default() -> None:
+def test_backtest_and_live_share_notional_constant() -> None:
     """Improvement-run N01 + semantics follow-up: ``DEFAULT_MAX_NOTIONAL_PER_TRADE``
     is the single source for the paths whose unset cap is a fixed 1.0 —
     live deployments (resolved by ``effective_max_notional_per_trade``)

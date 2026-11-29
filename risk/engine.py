@@ -302,7 +302,13 @@ class RiskEngine:
         - ``max_notional_per_trade``: optional caller-specific ceiling, used by
           engines whose leverage policy is independent of the risk config.
           ``math.inf`` means explicitly uncapped (recorded as ``"uncapped"``
-          in the decision metadata).
+          in the decision metadata). **Callers that want the leverage bound
+          must pass it explicitly** (``math.inf`` or the resolved leverage):
+          an unset ``config.max_notional_per_trade`` falls back to the
+          shared ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0), not to leverage —
+          the per-path unset rules live in the callers (live resolves via
+          ``effective_max_notional_per_trade``, backtest engines pass
+          ``exposure_limit``/``math.inf``).
         - ``risk_amount_override``: optional absolute per-trade risk in
           account currency (e.g. the native engine's ``fixed_risk_amount``
           MT5-alignment protocol, #279). It replaces the
