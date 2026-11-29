@@ -254,7 +254,9 @@ def _is_unclassifiable(module: str) -> bool:
 
 
 def is_money_path(module: str) -> bool:
-    if _is_unclassifiable(module):
+    # ``tests.fakes`` is money-path by identity, matching ``_is_violation``:
+    # the contract tests must not depend on a pattern entry surviving.
+    if _is_unclassifiable(module) or _is_fakes_module(module):
         return True
     return any(pattern.search(module) for pattern in MUST_NOT_SKIP_PATTERNS)
 
