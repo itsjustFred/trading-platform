@@ -680,6 +680,22 @@ class TestExtractMt5Period:
         assert period is not None
         assert period[0].strftime("%Y-%m-%d") == "2020-01-01"
 
+    def test_ignores_date_ranges_later_in_the_same_table(self, tmp_path):
+        from validation.statistics.cross_platform import _extract_mt5_period
+
+        # The period value lives in the label's own row; a parenthesised
+        # range on a later row of the same table must not be latched when
+        # the period row itself carries no parseable range.
+        report = tmp_path / "report.htm"
+        report.write_text(
+            "<table>"
+            "<tr><td>Periode:</td><td>H1</td></tr>"
+            "<tr><td>Kommentar</td><td>rerun (1999.01.01 - 1999.12.31)</td></tr>"
+            "</table>",
+            encoding="utf-8",
+        )
+        assert _extract_mt5_period(report) is None
+
     def test_returns_none_without_label_or_range(self, tmp_path):
         from validation.statistics.cross_platform import _extract_mt5_period
 
