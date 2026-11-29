@@ -271,11 +271,15 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     _OPEN_RETRY_SECONDS = 60.0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        # ``delay`` is forced: without it RotatingFileHandler opens the file
-        # in __init__, restoring the import-time disk I/O this class removes.
-        # ``delay`` is the 6th positional parameter, so only callers passing
-        # fewer positionals can be overridden via kwargs.
-        if len(args) <= 5:
+        # ``delay`` is forced in every call shape: without it
+        # RotatingFileHandler opens the file in __init__, restoring the
+        # import-time disk I/O this class removes. It is the 6th positional
+        # parameter of RotatingFileHandler.__init__, so rewrite it there or
+        # set it via kwargs when fewer positionals were passed.
+        args = list(args)
+        if len(args) >= 6:
+            args[5] = True
+        else:
             kwargs["delay"] = True
         super().__init__(*args, **kwargs)
         self._warned = False
@@ -307,7 +311,10 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         # then allow one retry, so a transient failure recovers while a
         # permanent one produces at most one warning+traceback per window.
         if self._open_failed:
-            if time.monotonic() - self._open_failed_at < self._OPEN_RETRY_SECONDS:
+            # Clamp the window: a zero/negative cool-down would retry (and
+            # re-warn) on every record.
+            window = max(float(self._OPEN_RETRY_SECONDS), 1.0)
+            if time.monotonic() - self._open_failed_at < window:
                 return
             self._open_failed = False
             self._warned = False

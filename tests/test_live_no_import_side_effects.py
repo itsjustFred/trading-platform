@@ -198,9 +198,10 @@ def test_lazy_handler_retries_the_open_after_the_cooldown(
         for handler in logger.handlers
         if isinstance(handler, shared_logging._LazyRotatingFileHandler)  # noqa: SLF001
     )
-    file_handler._OPEN_RETRY_SECONDS = 0.0  # noqa: SLF001 - instant cool-down for the test
 
     logger.info("first record")
+    # Simulate the cool-down window having elapsed.
+    file_handler._open_failed_at -= 61  # noqa: SLF001
     logger.info("second record")
 
     err = capsys.readouterr().err
