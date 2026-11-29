@@ -52,6 +52,22 @@ type ContributionSort = {
   direction: "asc" | "desc";
 };
 
+// Sortable contribution columns whose values are measurements. An
+// unmeasured metric (null) sorts after every measured value in both
+// directions — it is not a measured 0. String columns are not listed.
+const NUMERIC_CONTRIBUTION_SORT_KEYS = new Set<keyof PortfolioContribution>([
+  "return_contribution",
+  "drawdown_contribution",
+  "sharpe_ratio",
+  "psr",
+  "p_value",
+  "max_drawdown",
+  "cagr",
+  "win_rate",
+  "trade_count",
+  "pnl_total",
+]);
+
 type EquityPoint = { time: string; equity: number };
 type PortfolioStatsView = NonNullable<PortfolioDetail["combined_stats"]>;
 
@@ -257,10 +273,9 @@ export function PortfolioDetailPage() {
         const right = b[contributionSort.key];
         const leftNum = toFiniteNumber(left);
         const rightNum = toFiniteNumber(right);
-        // Every column but group_value is numeric. An unmeasured metric
-        // (null) sorts after every measured value in both directions — it is
-        // not a measured 0.
-        const numericColumn = contributionSort.key !== "group_value";
+        const numericColumn = NUMERIC_CONTRIBUTION_SORT_KEYS.has(
+          contributionSort.key,
+        );
         if (numericColumn) {
           if (leftNum == null && rightNum == null) return 0;
           if (leftNum == null) return 1;
