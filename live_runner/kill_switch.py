@@ -673,7 +673,7 @@ async def enforce_live_kill_switch(
     *,
     state: KillSwitchState | None = None,
     mutation_gate: BrokerMutationGate | None = None,
-    unavailable_accounts: Mapping[str, str] | None = None,
+    unavailable_account_reasons: Mapping[str, str] | None = None,
 ) -> KillSwitchEnforcementReport:
     """Enforce every halt that needs the broker, once per tick.
 
@@ -697,10 +697,10 @@ async def enforce_live_kill_switch(
     so the halt stays due and the next tick or the next daemon start retries
     it.
 
-    ``unavailable_accounts`` names accounts the caller knows cannot have a
-    usable adapter (for example a terminal cTrader auth block). They stay
-    candidates so a broker-touching halt is still reported every tick instead
-    of disappearing with the adapter.
+    ``unavailable_account_reasons`` explains why an account already in the
+    candidate set cannot have a usable adapter (for example a terminal cTrader
+    auth block). It changes the ERROR text for that account's unmet halt; it
+    does not add accounts to the candidate set.
     """
     resolved = state if state is not None else await asyncio.to_thread(read_kill_switch_state)
     if not resolved.readable:
@@ -713,16 +713,12 @@ async def enforce_live_kill_switch(
 
     unavailable = {
         str(account_id): str(reason)
-        for account_id, reason in (unavailable_accounts or {}).items()
+        for account_id, reason in (unavailable_account_reasons or {}).items()
     }
     if account_ids is None:
-        candidates = (
-            set(resolved.halted_accounts())
-            | {str(key) for key in adapters}
-            | set(unavailable)
-        )
+        candidates = set(resolved.halted_accounts()) | {str(key) for key in adapters}
     else:
-        candidates = {str(account_id) for account_id in account_ids} | set(unavailable)
+        candidates = {str(account_id) for account_id in account_ids}
 
     swept: list[str] = []
     unmet: list[str] = []

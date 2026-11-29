@@ -5170,12 +5170,10 @@ async def sync_deployments_loop(
                 # the drain waits for one already running and none may start
                 # once the stop flag is set.
                 mutation_gate=_broker_mutation,
-                unavailable_accounts={
-                    account_id: "cTrader auth-blocked"
-                    for account_id in (
-                        _CTRADER_AUTH_BLOCKED_ACCOUNTS & halt_reporting_account_ids
-                    )
-                },
+                unavailable_account_reasons=dict.fromkeys(
+                    _CTRADER_AUTH_BLOCKED_ACCOUNTS & halt_reporting_account_ids,
+                    "cTrader auth-blocked",
+                ),
             )
             if kill_switch_report.modes:
                 logger.warning(

@@ -588,8 +588,11 @@ def test_a_halted_account_without_an_adapter_is_reported(
     assert "no connected adapter" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "account_ids", [[ACCOUNT], None], ids=["provided", "default"]
+)
 def test_an_unavailable_account_is_reported_with_its_reason(
-    isolated_db_sandbox, account, caplog
+    isolated_db_sandbox, account, caplog, account_ids
 ) -> None:
     """A caller-known adapter block is still an unenforceable halt, loudly."""
     set_live_kill_switch(account, "flatten", actor="operator")
@@ -598,9 +601,9 @@ def test_an_unavailable_account_is_reported_with_its_reason(
         report = asyncio.run(
             enforce_live_kill_switch(
                 {},
-                [],
+                account_ids,
                 state=read_kill_switch_state(),
-                unavailable_accounts={account: "cTrader auth-blocked"},
+                unavailable_account_reasons={account: "cTrader auth-blocked"},
             )
         )
 
