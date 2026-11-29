@@ -102,7 +102,8 @@ def test_native_engine_boolean_sizing_stop_hint_reads_as_absent(hint):
 
     engine._create_order(row, 0, "LONG")
 
-    assert seen and seen[0]["stop_loss_price"] is None
+    assert seen
+    assert seen[0]["stop_loss_price"] is None
 
 
 def test_native_engine_boolean_stop_distance_reads_as_absent():
@@ -127,7 +128,8 @@ def test_native_engine_boolean_stop_distance_reads_as_absent():
 
     engine._create_order(row, 0, "LONG")
 
-    assert seen and seen[0]["stop_distance"] is None
+    assert seen
+    assert seen[0]["stop_distance"] is None
 
 
 def test_native_engine_still_reads_numeric_string_levels():
