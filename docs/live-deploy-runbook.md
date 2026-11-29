@@ -30,7 +30,8 @@ capital cap in code).
 The daemon can push alert-worthy log records to a Discord-compatible webhook so an operator is
 paged instead of only finding problems in the logs. Implementation: `shared/alerts.py`, installed
 by `run_daemon()` at daemon start; importing `live_runner.daemon` does not install the alert sink
-(logging and Sentry setup still happen at import).
+(logging file creation and Sentry setup happen explicitly via `initialize_runtime()` in
+`run_daemon()`/`main()` and the order-path entry points, not at import).
 
 Set the variables in the environment the daemon runs with — e.g. exported before start or in the
 sourced `.accounts.env` / a systemd `EnvironmentFile`.

@@ -161,6 +161,34 @@ def test_initialize_sentry_initializes_the_sdk_only_once(
     assert len(init_calls) == 1
 
 
+def test_initialize_sentry_warns_once_on_service_name_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second service in one process is unsupported; the first service's
+    tags win, so the mismatch must surface exactly one warning."""
+    warnings: list[str] = []
+
+    class _StubLogger:
+        def warning(self, message: str, *args: object) -> None:
+            warnings.append(message % args if args else message)
+
+    monkeypatch.setattr(
+        sentry_module.sentry_sdk, "init", lambda **kwargs: None
+    )
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module, "get_logger", lambda name: _StubLogger())
+    sentry_module._reset_for_tests()  # noqa: SLF001
+
+    config = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+
+    assert sentry_module.initialize_sentry("live-runner", config=config) is True
+    assert sentry_module.initialize_sentry("viewer", config=config) is True
+    assert sentry_module.initialize_sentry("viewer", config=config) is True
+    assert len(warnings) == 1
+    assert "already initialized" in warnings[0]
+
+
 def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 

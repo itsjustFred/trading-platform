@@ -29,6 +29,7 @@ _INITIALIZED_SERVICE: str | None = None
 # path caches: an explicit ``config=`` argument is always honoured.
 _CACHED_ENV_DISABLED = False
 _CACHE_HIT_WARNED = False
+_SERVICE_MISMATCH_WARNED = False
 _INIT_LOCK = threading.Lock()
 _REDACTED = "[Filtered]"
 
@@ -135,12 +136,28 @@ def initialize_sentry(
     remains active. Disabling Sentry requires a restart.
     """
 
-    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED, _CACHE_HIT_WARNED
+    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED
+    global _CACHE_HIT_WARNED, _SERVICE_MISMATCH_WARNED
     # ``initialize_runtime`` reaches this from order-path entry points that can
     # run on worker threads, so the check-and-init must be atomic: two callers
     # racing past the ``_INITIALIZED`` check would init the SDK twice.
     with _INIT_LOCK:
         if _INITIALIZED:
+            if (
+                service_name != _INITIALIZED_SERVICE
+                and not _SERVICE_MISMATCH_WARNED
+            ):
+                # Single-service-per-process contract: the SDK keeps the first
+                # service's tags, so a second service's errors would be
+                # misattributed. Warn once rather than spam per-order calls.
+                _SERVICE_MISMATCH_WARNED = True
+                get_logger("shared.sentry").warning(
+                    "initialize_sentry called for service %r but Sentry was "
+                    "already initialized for %r; the first service wins and "
+                    "this process supports one service only",
+                    service_name,
+                    _INITIALIZED_SERVICE,
+                )
             return True
         # Process-lifetime cache: env is static after boot, so a disabled
         # decision stands until restart (or ``_reset_for_tests`` in tests).
@@ -309,9 +326,11 @@ def _detect_release() -> str | None:
 
 
 def _reset_for_tests() -> None:
-    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED, _CACHE_HIT_WARNED
+    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED
+    global _CACHE_HIT_WARNED, _SERVICE_MISMATCH_WARNED
     with _INIT_LOCK:
         _INITIALIZED = False
         _INITIALIZED_SERVICE = None
         _CACHED_ENV_DISABLED = False
         _CACHE_HIT_WARNED = False
+        _SERVICE_MISMATCH_WARNED = False

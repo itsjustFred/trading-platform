@@ -271,6 +271,8 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     ``StreamHandler`` is unaffected throughout and keeps emitting.
     """
 
+    # One minute balances stderr/traceback spam against audit-trail gaps; the
+    # console StreamHandler keeps emitting every record during the window.
     _OPEN_RETRY_COOLDOWN_SECONDS = 60.0
     # ``delay``'s position in ``*args`` for ``RotatingFileHandler.__init__``
     # (its parameters minus ``self``), derived from the signature so a stdlib
