@@ -1813,27 +1813,16 @@ def test_publish_keeps_foreign_symbol_entries(tmp_path):
     assert pipeline.verify_manifest(data) == []
 
 
-def test_scoped_fetch_flag_is_pinned_off():
-    """``SUPPORTS_SCOPED_FETCH`` gates the viewer's single-flight scope
-    collapse; flipping it without implementing scoped fetch in
-    ``update_dataset`` would let concurrent updates race the manifest
-    (#488). Flipping the flag requires adding the scope fields the viewer
-    keys on to ``update_dataset`` and updating this test in the same
-    change, so the pair cannot drift silently."""
+def test_update_dataset_has_no_scoped_fetch_params():
+    """The viewer's single-flight key collapses dukascopy scope fields
+    (price side, merge flags, timeframe selection, pacing) because
+    ``update_dataset`` ignores them. Adding scoped-fetch params here
+    requires populating those fields in
+    ``viewer/main.py::_download_request_key_for_source`` in the same
+    change, so the pair cannot drift silently (#488)."""
     params = inspect.signature(pipeline.update_dataset).parameters
-    scoped_fields = ("timeframes", "price_type", "merge_tick", "merge_s1")
-    if pipeline.SUPPORTS_SCOPED_FETCH:
-        # Flag on means update_dataset honours the scope fields the viewer
-        # keys on; a bare flip without the implementation fails here.
-        for scoped in scoped_fields:
-            assert scoped in params, (
-                f"SUPPORTS_SCOPED_FETCH=True requires update_dataset to "
-                f"accept the {scoped!r} scope field"
-            )
-    else:
-        assert pipeline.SUPPORTS_SCOPED_FETCH is False
-        for scoped in scoped_fields:
-            assert scoped not in params
+    for scoped in ("timeframes", "price_type", "merge_tick", "merge_s1"):
+        assert scoped not in params
 
 
 def test_rebuild_manifest_collapses_alias_keys(tmp_path):

@@ -77,15 +77,12 @@ logger = logging.getLogger(__name__)
 #: The OHLCV store source this pipeline owns.
 SOURCE = "dukascopy"
 
-#: Whether ``update_dataset`` honours request scoping (symbol subsets,
-#: timeframe selection, date bounds beyond its own window logic). While
-#: ``False`` every download publishes the same full dataset, so the viewer
-#: collapses scope fields out of the single-flight key; flipping this to
-#: ``True`` without implementing scoped fetch in ``update_dataset`` AND the
-#: paired scoped-fields branch in ``viewer/main.py``'s
-#: ``_download_request_key_for_source`` would silently merge differently
-#: scoped requests into one task (#488). Tests pin both flag states.
-SUPPORTS_SCOPED_FETCH = False
+# ``update_dataset`` publishes the full dataset on every call — timeframe
+# selection, price side, merge flags and pacing options are not honoured.
+# The viewer's single-flight key (``viewer/main.py``
+# ``_download_request_key_for_source``) collapses the scope fields it
+# cannot honour; implementing scoped fetch must populate them there in
+# the same change (#488).
 
 #: First day of the published dataset (matches the R2 mirror).
 DATASET_START = date(2015, 1, 1)
@@ -923,6 +920,9 @@ def _repair_symbol(
     return report
 
 
+# The pid-in-name contract is shared with ``ohlcv_store``'s temp naming
+# (``*.parquet.<pid>.tmp`` / ``.manifest.json.<pid>.tmp``); a rename on
+# either side silently disables orphan cleanup below (#488).
 _TMP_PID_RE = re.compile(
     r"\.parquet\.(\d+)(?:\.[^.]+)?\.tmp$|\.manifest\.json\.(\d+)\.tmp$"
 )
@@ -964,6 +964,11 @@ def _clean_stale_tmps(src_dir: Path) -> int:
     and ``.manifest.json.*.tmp`` — a reserved scratch pattern) are touched;
     any other ``*.tmp`` file in the dataset tree is left alone. Temps whose
     embedded pid is still alive belong to a concurrent run and are kept
+    (#488).
+
+    SAFETY INVARIANT: any change to this cleanup must preserve the
+    owner-pid liveness guard and the orphan-age threshold — deleting a
+    concurrent run's in-flight publish temps corrupts its parquet write
     (#488).
     """
     removed = 0

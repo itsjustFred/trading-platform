@@ -1699,19 +1699,12 @@ def _is_forex_symbol(symbol: str) -> bool:
     # Calendar heuristic only — it decides whether the US equity calendar
     # applies, not which vendor serves the symbol. Routing is decided by
     # ``_dukascopy_canonical_symbol``/``_is_dukascopy_symbol`` (#488).
-    # HARD CONSTRAINT: every forex spelling the platform accepts must be
-    # slash-delimited or exactly 6 ASCII letters, or this check silently
-    # classifies it as a US equity and applies the wrong session calendar.
-    # A differently-shaped forex instrument requires updating this check.
-    normalized = str(symbol or "").strip().upper()
-    if "/" in normalized:
-        return True
-    if len(normalized) == 6 and normalized.isalpha():
-        return True
-    # Every forex entry in the retired native SYMBOL_CONFIG is a 6-letter
-    # pair already caught above, so no config lookup is needed here; keeping
-    # one would make routing depend on native.py staying importable (#488).
-    return False
+    # Registry-backed, not shape-based: both halves must be ISO currency
+    # codes from ``venue_calendar.FX_CURRENCY_CODES``, so an unknown forex
+    # spelling fails closed instead of being silently classed as US equity.
+    # Metals (XAUUSD/XAGUSD) are Dukascopy instruments and are excluded by
+    # the ``_is_dukascopy_symbol`` checks at both call sites.
+    return venue_calendar.is_fx_pair(symbol)
 
 
 def _dukascopy_canonical_symbol(symbol: str) -> str | None:
