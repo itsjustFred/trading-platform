@@ -491,7 +491,11 @@ class TradeEngine:
                 fraction = row.get(fraction_key)
                 # A boolean is never a share (N03): ``float(True)`` is ``1.0``,
                 # which would size that leg to the whole position. It reads as
-                # absent, like the sizing hints above.
+                # absent, like the sizing hints above — deliberately NOT a
+                # refusal: a missing bracket level is unsafe, but an optional
+                # share hint degrading to the equal split is the conservative
+                # reading (pinned by
+                # test_native_engine_boolean_take_profit_fraction_reads_as_absent).
                 fraction_val = (
                     float(fraction)
                     if not is_bool_value(fraction) and pd.notna(fraction)
