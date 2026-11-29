@@ -3932,7 +3932,10 @@ def _backtest_meta_list_sorted(sort_field: str, order: str) -> list[dict[str, An
     reverse = order == "desc"
     if sort_field in _BACKTEST_MEASURED_SORT_FIELDS:
         # Unmeasured metrics sort last in BOTH directions (never as 0.0).
-        # Stable two-pass keeps the id tiebreak in the requested direction.
+        # This MUST stay a stable two-pass sort: collapsing it into one
+        # ``reverse=reverse`` sort would invert the (1, 0.0) unmeasured
+        # bucket to first place. Stable two-pass keeps the id tiebreak in
+        # the requested direction.
         items.sort(key=lambda item: str(item.get("id") or ""), reverse=reverse)
         items.sort(
             key=lambda item: _measured_last_sort_key(
@@ -7235,6 +7238,13 @@ def _new_contribution_bucket(
         "win_rate_sum": 0.0,
         "cagr_sum": 0.0,
         "total_return_sum": 0.0,
+        "sharpe_weight": 0.0,
+        "psr_weight": 0.0,
+        "p_value_weight": 0.0,
+        "max_drawdown_weight": 0.0,
+        "win_rate_weight": 0.0,
+        "cagr_weight": 0.0,
+        "total_return_weight": 0.0,
     }
 
 

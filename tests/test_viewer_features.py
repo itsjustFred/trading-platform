@@ -5805,6 +5805,36 @@ def test_portfolio_contributions_without_backtest_publish_null_metrics(
         assert row[key] is None, key
 
 
+def test_contribution_payload_publishes_every_foldable_metric():
+    """``_FOLDABLE_CONTRIBUTION_METRICS`` and the payload keys must not drift.
+
+    The frontend ``NUMERIC_CONTRIBUTION_SORT_KEYS`` mirrors these published
+    fields; a metric folded but never published (or published under a new
+    name) would silently fall out of the measured-last sort contract.
+    """
+    import viewer.main as viewer_app_module
+
+    bucket = viewer_app_module._new_contribution_bucket(
+        normalized_group="strategy",
+        key="strategy",
+        component_id="component-1",
+        strategy_name="Strat",
+        symbol="",
+        timeframe="",
+    )
+    payload = viewer_app_module._portfolio_contribution_payload(
+        bucket,
+        group="strategy",
+        total_return=1.0,
+        total_drawdown=1.0,
+        total_pnl=1.0,
+    )
+    for metric in viewer_app_module._FOLDABLE_CONTRIBUTION_METRICS:
+        assert metric in payload, metric
+        # An empty bucket measured nothing: every folded metric is null.
+        assert payload[metric] is None, metric
+
+
 def test_portfolios_list_sorts_unmeasured_metrics_last_in_both_directions(
     viewer_client, monkeypatch
 ):
