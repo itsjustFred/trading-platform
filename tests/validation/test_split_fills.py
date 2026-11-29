@@ -37,6 +37,14 @@ class TestHTMLSplitFills:
         assert first.pnl == pytest.approx(550.0)
         assert len(first.exits) == 2
 
+    def test_entry_price_is_the_volume_weighted_average(self) -> None:
+        # Fills: 0.10 @ 1.08500 and 0.05 @ 1.08600 -> VWAP 1.085333...
+        ref = MT5HTMLImporter().load(_split_fill_html())
+        first = ref.trades[0]
+        assert first.entry_price == pytest.approx(
+            (1.08500 * 0.10 + 1.08600 * 0.05) / 0.15
+        )
+
     def test_positional_walker_does_not_drop_split_fills(self) -> None:
         """Regression: the old in→out walker silently dropped fills."""
         ref = MT5HTMLImporter().load(_split_fill_html())

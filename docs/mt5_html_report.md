@@ -65,7 +65,8 @@ A report is one or more HTML `<table>` elements:
   ids are shared across a position's rows; otherwise the report's deal
   sequence reconstructs positions (FIFO per symbol+entry-side scope). Split
   entries/exits become one `Trade` with aggregated quantity, one `TradeExit`
-  per out-fill, `pnl` = Σ exit PnL. Residual/open/orphan positions are
+  per out-fill, `pnl` = Σ exit PnL. The entry price is the volume-weighted
+  average across entry fills. Residual/open/orphan positions are
   evidence in `raw_metadata["position_fills"]`, not silently dropped.
 - **Direction** comes from `Typ` (`buy`→LONG, `sell`→SHORT) combined with
   `Richtung` (`in`/`out`); a missing `Typ` column or an unrecognised entry

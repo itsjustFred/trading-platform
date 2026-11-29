@@ -39556,7 +39556,7 @@
   "equity_evidence_status": "missing",
   "source_path": "/home/ubuntu/.t3/worktrees/trading-platform/t3-5494ee27-cd58f5d407abe6e6/strategies/intraday_volatility_breakout/reference/NAS100_M15.htm",
   "source_hash": null,
-  "imported_at": "2026-11-29T19:47:28.198808Z",
+  "imported_at": "2026-11-29T20:11:44.526308Z",
   "validation_status": "pending",
   "allow_empty": false
 }

@@ -7,7 +7,7 @@ silently corrupts dot-thousands values ("2.500" -> 2.5) and aborts on
 mixed-format values ("1.234,56" -> "1.234.56" -> ValueError).
 
 Because "2.500" alone is genuinely ambiguous, the report locale must be
-detected first (:func:`detect_decimal_comma`) and handed to
+detected first (:func:`detect_decimal_comma_evidence`) and handed to
 :func:`parse_locale_number`.
 """
 
@@ -44,15 +44,6 @@ def detect_decimal_comma_evidence(values: list[str | None]) -> bool | None:
                 raise ValueError("conflicting German and ASCII number formats")
             detected = False
     return detected
-
-
-def detect_decimal_comma(values: list[str | None]) -> bool:
-    """Return True when any value proves the report uses German formatting.
-
-    Convenience wrapper over :func:`detect_decimal_comma_evidence`; see it
-    for the evidence rules. ``None`` (no grouped evidence) reads as False.
-    """
-    return bool(detect_decimal_comma_evidence(values))
 
 
 def _normalise_number(raw: str | None) -> str | None:

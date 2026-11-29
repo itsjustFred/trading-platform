@@ -913,10 +913,27 @@ class MT5HTMLImporter(BaseImporter):
             symbol = MT5HTMLImporter._get_str(entry_row, col_symbol, "")
             entry_time_raw = MT5HTMLImporter._get_str(entry_row, col_time, "")
 
-            entry_price = _req_num(entry_row, col_price, "entry price")
-            entry_volume = sum(
-                _req_num(r, col_volume, "entry volume") for r in fills.entries
-            )
+            # A position opened by several fills has no single deal price:
+            # the entry price is the volume-weighted average across all
+            # entry fills, matching how the position's cost basis accrues.
+            entry_fill_pv = [
+                (
+                    _req_num(r, col_price, "entry price"),
+                    _req_num(r, col_volume, "entry volume"),
+                )
+                for r in fills.entries
+            ]
+            entry_volume = sum(volume for _, volume in entry_fill_pv)
+            entry_prices = {price for price, _ in entry_fill_pv}
+            if len(entry_prices) == 1:
+                entry_price = entry_fill_pv[0][0]
+            else:
+                entry_price = (
+                    sum(price * volume for price, volume in entry_fill_pv)
+                    / entry_volume
+                    if entry_volume
+                    else entry_fill_pv[0][0]
+                )
 
             typ_entry = MT5HTMLImporter._get_str(entry_row, col_typ, "").lower()
             # DV-B42: only plain buy/sell entries carry a derivable direction.
