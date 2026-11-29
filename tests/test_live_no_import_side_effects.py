@@ -42,14 +42,17 @@ print(f"imported {len(names)} live_runner modules")
 """
 
 
-def _sandbox_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
+def _sandbox_env(tmp_path: Path) -> dict[str, str]:
     sandbox = tmp_path / "import-sandbox"
-    env = sandboxed_env(
+    return sandboxed_env(
         DATA_DIR=str(sandbox / "data"),
         LOG_DIR=str(sandbox / "logs"),
         HOME=str(sandbox / "home"),
     )
-    return env, sandbox
+
+
+def _sandbox(tmp_path: Path) -> Path:
+    return tmp_path / "import-sandbox"
 
 
 def _created_files(sandbox: Path) -> list[Path]:
@@ -58,7 +61,8 @@ def _created_files(sandbox: Path) -> list[Path]:
 
 def test_importing_every_live_runner_module_is_side_effect_free(tmp_path: Path) -> None:
     """No live_runner module may create files or initialise Sentry at import."""
-    env, sandbox = _sandbox_env(tmp_path)
+    env = _sandbox_env(tmp_path)
+    sandbox = _sandbox(tmp_path)
     result = subprocess.run(
         [sys.executable, "-c", _IMPORT_EVERYTHING],
         cwd=REPO_ROOT,
@@ -74,7 +78,8 @@ def test_importing_every_live_runner_module_is_side_effect_free(tmp_path: Path) 
 
 def test_daemon_help_exits_without_touching_disk_or_sentry(tmp_path: Path) -> None:
     """``python -m live_runner.daemon --help`` prints usage and exits 0."""
-    env, sandbox = _sandbox_env(tmp_path)
+    env = _sandbox_env(tmp_path)
+    sandbox = _sandbox(tmp_path)
     result = subprocess.run(
         [sys.executable, "-m", "live_runner.daemon", "--help"],
         cwd=REPO_ROOT,
