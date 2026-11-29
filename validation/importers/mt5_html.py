@@ -743,7 +743,7 @@ class MT5HTMLImporter(BaseImporter):
                 quantity=entry_volume,
                 exits=exits,
                 pnl=pnl,
-                fees=fees if fees != 0.0 else None,
+                fees=fees or None,
                 net_pnl=pnl - fees,
                 stop_loss=sl,
                 take_profit=tp,
@@ -754,8 +754,8 @@ class MT5HTMLImporter(BaseImporter):
                     "order_id": order_id if order_id else None,
                     "stop_loss": sl,
                     "take_profit": tp,
-                    "swap": swap if swap != 0.0 else None,
-                    "commission": commission if commission != 0.0 else None,
+                    "swap": swap or None,
+                    "commission": commission or None,
                 },
             )
             trades.append(trade)
