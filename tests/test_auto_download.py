@@ -1,4 +1,8 @@
-from data_tools.auto_download import _auto_download_source, _build_requirements
+from data_tools.auto_download import (
+    _auto_download_source,
+    _build_requirements,
+    _uses_us_equity_calendar,
+)
 
 
 def test_index_cfd_aliases_use_dukascopy_source():
@@ -23,3 +27,10 @@ def test_build_requirements_canonicalizes_dukascopy_aliases():
     # The pipeline stores US100 under its canonical name NAS100; coverage
     # checks and downloads must target that dataset (#488).
     assert by_symbol == {"NAS100", "EURUSD"}
+
+
+def test_us_equity_calendar_rejects_dukascopy_aliases(tmp_path):
+    """Legacy spellings must stay recognized as Dukascopy symbols so they do
+    not fall through to the US-equity venue calendar (#488)."""
+    for alias in ("US100", "USTEC", "US500", "USOIL", "UKOIL"):
+        assert _uses_us_equity_calendar(alias, "1h", data_dir=tmp_path) is False

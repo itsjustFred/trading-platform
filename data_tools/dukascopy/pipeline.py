@@ -555,7 +555,8 @@ def _parse_date(value: str | date | None) -> date | None:
         return None
     if isinstance(value, date):
         return value
-    return date.fromisoformat(str(value).strip())
+    # Accept ISO datetimes as well as dates; callers only ever mean the day.
+    return datetime.fromisoformat(str(value).strip()).date()
 
 
 def exclusive_end_for_inclusive(end: str | date | None) -> str | None:

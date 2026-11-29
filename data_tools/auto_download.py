@@ -1701,16 +1701,10 @@ def _is_forex_symbol(symbol: str) -> bool:
         return True
     if len(normalized) == 6 and normalized.isalpha():
         return True
-    # native.py still ships and is used by other tools; if it is ever
-    # removed this import must fail loudly rather than silently misroute
-    # forex-looking symbols to the equity vendors (#488).
-    from data_tools.dukascopy.native import SYMBOL_CONFIG
-
-    return normalized in {
-        key.upper()
-        for key, value in SYMBOL_CONFIG.items()
-        if str(value.get("asset_class", "")).strip().lower() == "forex"
-    }
+    # Every forex entry in the retired native SYMBOL_CONFIG is a 6-letter
+    # pair already caught above, so no config lookup is needed here; keeping
+    # one would make routing depend on native.py staying importable (#488).
+    return False
 
 
 def _dukascopy_canonical_symbol(symbol: str) -> str | None:
