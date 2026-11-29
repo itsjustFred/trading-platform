@@ -267,39 +267,46 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     return attribute_reads, nested_from_reads, opaque
 
 
-def _source_fingerprint() -> tuple[tuple[str, int], ...]:
-    """(path, mtime) for every scanned source - the cache key for ``_repo_reads``."""
-    fingerprint: list[tuple[str, int]] = []
+def _source_fingerprint() -> tuple[tuple[str, int, int], ...]:
+    """(path, mtime, size) for every scanned source - the cache key for ``_repo_reads``."""
+    fingerprint: list[tuple[str, int, int]] = []
     for path in _iter_source_files():
         try:
-            mtime = path.stat().st_mtime_ns
+            stat = path.stat()
+            fingerprint.append((str(path), stat.st_mtime_ns, stat.st_size))
         except OSError:
-            mtime = -1
-        fingerprint.append((str(path), mtime))
+            fingerprint.append((str(path), -1, -1))
     return tuple(fingerprint)
 
 
 _REPO_READS: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
-_REPO_READS_FP: tuple[tuple[str, int], ...] | None = None
+_REPO_READS_FP: tuple[tuple[str, int, int], ...] | None = None
+_UNPARSEABLE: frozenset[str] = frozenset()
 
 
 def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """Every attribute read of a ``live_runner.*`` name anywhere in the repo.
 
-    Cached on the sources' mtimes: a file added or rewritten mid-session
-    invalidates the scan instead of serving stale reads.
+    Cached on the sources' mtimes and sizes: a file added or rewritten
+    mid-session invalidates the scan instead of serving stale reads. Files
+    that fail to parse are recorded in ``_UNPARSEABLE`` (they make every
+    patch count as live via the ``_OPAQUE_ALL`` sentinel).
     """
-    global _REPO_READS, _REPO_READS_FP
+    global _REPO_READS, _REPO_READS_FP, _UNPARSEABLE
     fingerprint = _source_fingerprint()
     if _REPO_READS is None or fingerprint != _REPO_READS_FP:
         attribute_reads: set[str] = set()
         nested_from_reads: set[str] = set()
         opaque: set[str] = set()
+        unparseable: set[str] = set()
         for path in _iter_source_files():
             reads, from_reads, op = _scan_file(path)
             attribute_reads |= reads
             nested_from_reads |= from_reads
             opaque |= op
+            if _OPAQUE_ALL in op:
+                unparseable.add(str(path))
+        _UNPARSEABLE = frozenset(unparseable)
         _REPO_READS = (
             frozenset(attribute_reads),
             frozenset(nested_from_reads),
@@ -307,6 +314,16 @@ def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
         )
         _REPO_READS_FP = fingerprint
     return _REPO_READS
+
+
+def unparseable_scanned_files() -> frozenset[str]:
+    """Paths of scanned source files that failed to parse.
+
+    Each one forces the guard to treat every patch as live, so a non-empty
+    result means the guard currently cannot prove anything is dead.
+    """
+    _repo_reads()
+    return _UNPARSEABLE
 
 
 def _is_namespace_call(node: ast.AST, in_function: bool) -> bool:

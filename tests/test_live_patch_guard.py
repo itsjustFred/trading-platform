@@ -17,6 +17,7 @@ from tests.live_patch_guard import (
     _recorded_patch,
     _scan_file,
     patch_target_is_live,
+    unparseable_scanned_files,
 )
 
 
@@ -299,3 +300,9 @@ def test_guard_report_passes_on_live_patch(
     finally:
         live_runner_patch_guard.records.clear()
         sys.modules.pop("live_runner._guard_probe", None)
+
+
+def test_no_scanned_source_file_is_unparseable() -> None:
+    """An unparseable scanned file disables the guard (every patch counts as
+    live), so the suite fails here instead of silently losing coverage."""
+    assert unparseable_scanned_files() == frozenset()
