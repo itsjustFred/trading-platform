@@ -2552,7 +2552,10 @@ _BACKTEST_MEASURED_SORT_FIELDS = {
 
 def _backtest_sort_key(item: dict[str, Any], sort_field: str) -> Any:
     if sort_field in {"trade_count"}:
-        return int(item.get(sort_field, 0) or 0)
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        return int(_safe_float(value, 0.0) or 0)
     if sort_field == "win_rate":
         return _normalize_win_rate(item.get("win_rate"))
     if sort_field in {"total_return", "sharpe_ratio", "cagr", "psr", "p_value", "max_drawdown"}:
@@ -2614,7 +2617,10 @@ _PORTFOLIO_MEASURED_SORT_FIELDS = {
 
 def _portfolio_sort_key(item: dict[str, Any], sort_field: str) -> Any:
     if sort_field in {"trade_count"}:
-        return int(_safe_float(item.get("trade_count"), 0))
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        return int(_safe_float(value, 0.0) or 0)
     if sort_field == "created_at":
         return str(item.get("created_at") or "")
     if sort_field in _PORTFOLIO_MEASURED_SORT_FIELDS:

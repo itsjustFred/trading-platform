@@ -4533,6 +4533,33 @@ def test_backtests_list_sorts_unmeasured_metrics_last_in_both_directions(
     ]
 
 
+def test_measured_sort_field_sets_cover_every_numeric_sort_field():
+    """A new numeric sort field must join the measured-last sets, or it would
+    sort an unmeasured ``None`` as a fabricated 0/string."""
+    import viewer.main as viewer_app_module
+
+    assert viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS == {
+        "trade_count",
+        "win_rate",
+        "total_return",
+        "sharpe_ratio",
+        "cagr",
+        "psr",
+        "p_value",
+        "max_drawdown",
+    }
+    assert viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS == {
+        "trade_count",
+        "total_return",
+        "sharpe_ratio",
+        "psr",
+        "p_value",
+        "cagr",
+        "max_drawdown",
+        "win_rate",
+    }
+
+
 def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
 

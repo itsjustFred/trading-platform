@@ -1040,15 +1040,13 @@ def _safe_calmar_ratio(annualized_return: float, max_drawdown_pct: float) -> flo
 def _safe_qs(func, returns: pd.Series, **kwargs) -> float | None:
     """Safely call a quantstats function; ``None`` means "unknown", not 0."""
     try:
-        result = func(returns, **kwargs)
-        if result is None or (
-            isinstance(result, float) and (math.isnan(result) or math.isinf(result))
-        ):
-            return None
-        return float(result)
+        # Coerce before the finiteness check: quantstats returns numpy
+        # scalars, and isinstance(result, float) misses np.float32 and kin.
+        value = float(func(returns, **kwargs))
     except Exception as e:  # except-kind: best-effort - QuantStats failure is unknown, not 0.0
         logger.debug("QuantStats %s failed: %s", func.__name__, e, exc_info=True)
         return None
+    return value if math.isfinite(value) else None
 
 
 # ─── Manual fallback helpers ─────────────────────────────────────────────────
