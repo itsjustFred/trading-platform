@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from risk.config import RiskConfig
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from signal_bots.nitro import NitroSignalProcessor
 from signal_bots.ramjet import RamJetSignalProcessor
@@ -55,7 +55,10 @@ def test_signal_with_sl_sizes_from_stop_distance() -> None:
     risk_distance = abs(signal.entry_price - float(sized.resolved_stop_loss))
     assert risk_distance > 0
     assert sized.risk_amount == pytest.approx(1_000.0)
-    notional_cap = 100_000.0 * engine.config.max_notional_per_trade
+    # Unset config cap resolves to the shared 1.0 default for a direct
+    # RiskEngine caller (N01); the engine re-validates the caller ceiling.
+    assert engine.config.max_notional_per_trade is None
+    notional_cap = 100_000.0 * DEFAULT_MAX_NOTIONAL_PER_TRADE
     expected = min(1_000.0 / risk_distance, notional_cap / signal.entry_price)
     assert sized.position_size == pytest.approx(expected)
 
