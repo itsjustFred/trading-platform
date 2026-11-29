@@ -930,12 +930,18 @@ class FakeAlpacaTradingClient:
             # Alpaca drops a flat position from its listing.
             self.positions.pop(key, None)
             return
-        if sign > 0.0:
+        if before == 0.0 or (before > 0.0) == (sign > 0.0):
+            # Same side (or a fresh open): the entry is the size-weighted
+            # average of every fill on this side, short or long.
             row.avg_entry_price = (
-                (before * _float(row.avg_entry_price) + qty * price) / after
-                if before > 0.0
-                else price
-            )
+                abs(before) * _float(row.avg_entry_price) + qty * price
+            ) / (abs(before) + qty)
+        elif (before > 0.0) != (after > 0.0):
+            # The fill crossed flat: the residual opens on the other side
+            # at the fill price — blending it with the closed side's entry
+            # would price the new position wrong.
+            row.avg_entry_price = price
+        # Otherwise the fill only reduced the old side: entry unchanged.
         row.qty = after
         row.current_price = price
         row.market_value = after * price

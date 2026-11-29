@@ -397,6 +397,49 @@ def test_a_two_way_book_may_go_short() -> None:
     assert client.position(AAPL) == -5.0
 
 
+def test_short_entries_accumulate_and_a_flip_resets_to_the_fill() -> None:
+    """``avg_entry_price`` must weight both sides and reset on a flip.
+
+    Shorts accumulate like longs; a fill that only reduces the short keeps
+    its entry; a fill that crosses flat re-seeds the residual at the fill
+    price — blending the two sides would misprice the new position.
+    """
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0}, allow_shorting=True)
+
+    def _sell(qty: float, cid: str) -> MarketOrderRequest:
+        return MarketOrderRequest(
+            symbol=AAPL,
+            qty=qty,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            client_order_id=cid,
+        )
+
+    client.submit_order(_sell(5.0, "short-1"))
+    client.advance(5.0)
+    client.set_mark_price(AAPL, 90.0)
+    client.submit_order(_sell(5.0, "short-2"))
+    client.advance(5.0)
+
+    row = client.positions[AAPL]
+    assert _float(row.qty) == -10.0
+    assert _float(row.avg_entry_price) == pytest.approx(95.0)
+
+    # A partial cover shrinks the short but keeps its entry.
+    client.set_mark_price(AAPL, 80.0)
+    client.submit_order(_buy(qty=4.0, client_order_id="cover-1"))
+    client.advance(5.0)
+    assert _float(client.positions[AAPL].avg_entry_price) == pytest.approx(95.0)
+
+    # Crossing flat leaves a long whose entry is the flip fill, not a blend.
+    client.set_mark_price(AAPL, 70.0)
+    client.submit_order(_buy(qty=10.0, client_order_id="flip"))
+    client.advance(5.0)
+    row = client.positions[AAPL]
+    assert _float(row.qty) == 4.0
+    assert _float(row.avg_entry_price) == pytest.approx(70.0)
+
+
 # ── bracket / OTO legs ───────────────────────────────────────────────────────
 
 
