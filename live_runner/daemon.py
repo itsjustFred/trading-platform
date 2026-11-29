@@ -197,7 +197,7 @@ from shared.database import (
     update_service_status,
 )
 from shared.fill_keys import canonical_utc_timestamp
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.lot_grid import floor_qty_to_step
 from shared.models import (
     LiveAccountConfig,
@@ -284,6 +284,11 @@ def initialize_runtime() -> None:
     NOT add non-idempotent startup work (alert sink installs, DB connects,
     thread spawns) here; that belongs in ``run_daemon``/``main``.
     """
+    # ``ensure_log_dir`` restores the fail-fast the old import-time
+    # ``get_logger`` mkdir gave: a bad LOG_DIR raises here at startup rather
+    # than silently dropping records at first emit. Idempotent
+    # (``exist_ok=True``), so the per-order calls stay cheap.
+    ensure_log_dir()
     initialize_sentry("live-runner")
 
 

@@ -100,11 +100,12 @@ def test_initialize_runtime_initializes_sentry_for_the_daemon(
 
     calls: list[str] = []
     monkeypatch.setattr(daemon, "initialize_sentry", lambda service: calls.append(service) or True)
+    monkeypatch.setattr(daemon, "ensure_log_dir", lambda: calls.append("log-dir"))
 
     daemon.initialize_runtime()
     daemon.initialize_runtime()
 
-    assert calls == ["live-runner", "live-runner"]
+    assert calls == ["log-dir", "live-runner", "log-dir", "live-runner"]
 
 
 def test_run_daemon_initializes_runtime_before_the_locked_body(
@@ -230,10 +231,10 @@ def test_lazy_handler_retries_the_open_after_the_cooldown(
     assert err.count("cannot open log file") == 2
 
 
-def test_initialize_runtime_only_calls_initialize_sentry() -> None:
+def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
     """Pins the cheap-and-idempotent contract: ``initialize_runtime`` sits on
-    per-order paths, so its body must remain a single ``initialize_sentry``
-    call - anything more belongs in ``run_daemon``/``main``."""
+    per-order paths, so its body must remain bare calls to the whitelisted
+    helpers - anything more belongs in ``run_daemon``/``main``."""
     import ast
 
     import live_runner.daemon as daemon
@@ -244,15 +245,19 @@ def test_initialize_runtime_only_calls_initialize_sentry() -> None:
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "initialize_runtime"
     )
-    # The body must be exactly the docstring plus one bare call statement: a
-    # ``try/except`` around the call would keep a naive call count at one while
-    # swallowing init failures process-wide.
-    assert len(fn.body) == 2
-    stmt = fn.body[1]
-    assert isinstance(stmt, ast.Expr)
-    assert isinstance(stmt.value, ast.Call)
-    assert isinstance(stmt.value.func, ast.Name)
-    assert stmt.value.func.id == "initialize_sentry"
+    # The body must be exactly the docstring plus bare call statements to the
+    # whitelisted helpers: a ``try/except`` around a call would keep a naive
+    # call count unchanged while swallowing init failures process-wide.
+    allowed = {"initialize_sentry", "ensure_log_dir"}
+    stmts = fn.body[1:]
+    assert stmts
+    called = set()
+    for stmt in stmts:
+        assert isinstance(stmt, ast.Expr)
+        assert isinstance(stmt.value, ast.Call)
+        assert isinstance(stmt.value.func, ast.Name)
+        called.add(stmt.value.func.id)
+    assert called == allowed
 
 
 def test_every_runtime_entry_point_calls_initialize_runtime() -> None:

@@ -417,6 +417,19 @@ def get_logger(service: str) -> logging.Logger:
     return logger
 
 
+def ensure_log_dir() -> None:
+    """Create ``LOG_DIR`` (and parents) at the runtime boundary.
+
+    ``get_logger`` defers file creation to the first emitted record (G28),
+    which also deferred the old import-time ``mkdir`` - and with it the
+    fail-fast on a bad ``LOG_DIR``. Entry points call this via
+    ``initialize_runtime`` so misconfiguration still surfaces at startup,
+    before any trading logic runs, instead of silently dropping the first
+    records inside the open-retry cool-down.
+    """
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
 def managed_service_loggers() -> list[logging.Logger]:
     """Loggers created through :func:`get_logger`, for shared.alerts install/close."""
     return list(_loggers.values())
