@@ -260,10 +260,15 @@ Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
 Submission-Claim, unmittelbar vor `adapter.submit_order()`. Sie wird an beiden
 Submit-Chokepoints aufgerufen (`submit_order_with_risk()` und der Discord-
 Dispatch in `_prepare_claim_and_submit_signal()`). Innerhalb von
-`scripts/live_smoke.py` laufen nur die direkten `adapter.submit_order`-Aufrufe
-(:596 Einstieg, :1481 Close) an den Caps vorbei; die Aufrufe über
-`submit_order_with_risk` (:702, :1130, :1570) unterliegen ihnen wie jeder
-Daemon-Pfad. `live_runner/test_signal_trigger.py:86` ist ein weiterer direkter
+`scripts/live_smoke.py` laufen nur die direkten Order-Calls an den Caps
+vorbei: die `submit_order`-Aufrufe in
+`scripts/live_smoke.py::_ctrader_order_worker` (Einstieg),
+`scripts/live_smoke.py::_alpaca_roundtrip_check` (Einstieg) und
+`scripts/live_smoke.py::_close_filled_alpaca_position` (Close) sowie die
+cTrader-Close-Requests per `ProtoOAClosePositionReq`. Der Aufruf über
+`submit_order_with_risk` in `scripts/live_smoke.py::_ctrader_strategy_e2e_worker`
+unterliegt ihnen wie jeder Daemon-Pfad.
+`live_runner/test_signal_trigger.py::_run` ist ein weiterer direkter
 Submit. Alles Operator-Werkzeuge für manuelle Tests, kein Daemon-Pfad; ein
 Fehler dort hat damit kein Cap-Backstop.
 **Unabhängig vom Sizing-Code** sind die Broker-Fakten: Quote, Pip-Value,
@@ -530,7 +535,7 @@ The three cases this file used to list as a wish list are pinned on main as foll
 
 Not pinned as a backtest-vs-live parity case: an ATR-based fallback stop computed in both
 paths. The fallback itself is one shared `RiskEngine` function
-(`risk/engine.py::_fallback_stop_loss`: ATR × `default_sl_atr_multiplier`, otherwise
+(`risk/engine.py::RiskEngine::_fallback_stop_loss`: ATR × `default_sl_atr_multiplier`, otherwise
 `entry_price * fallback_stop_pct`) and is covered on the engine side by
 `tests/test_live_execution_safety.py::test_fallback_stop_is_below_entry_for_buys_and_above_for_sells`
 (ATR 1.5) and
