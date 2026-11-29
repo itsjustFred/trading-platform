@@ -622,6 +622,17 @@ class MT5HTMLImporter(BaseImporter):
         # pairing anyway).
         col_position_id = MT5HTMLImporter._find_col_index(header, ["Trade", "Deal", "Auftrag"])
 
+        # DV-B44: detect the report locale once over the whole deals table so
+        # grouped values like "2.500" (2500 German) are not misread as 2.5 by
+        # an ASCII-first parse. Cells the detected locale cannot split still
+        # fall back to the other convention inside _to_float.
+        decimal_comma = detect_decimal_comma(
+            [cell for row in data_rows for cell in row]
+        )
+
+        def _num(row: list[str], col: int | None, default: float | None = None) -> float | None:
+            return MT5HTMLImporter._to_float(row, col, default, decimal_comma=decimal_comma)
+
         def _row_direction(row: list[str]) -> str:
             return MT5HTMLImporter._get_str(row, col_direction, "").lower()
 
@@ -633,7 +644,7 @@ class MT5HTMLImporter(BaseImporter):
             )
 
         def _row_quantity(row: list[str]) -> float:
-            value = MT5HTMLImporter._to_float(row, col_volume)
+            value = _num(row, col_volume)
             if value is None or not math.isfinite(value) or value <= 0.0:
                 raise ValueError("Trade fill quantity must be a positive finite number")
             return value
@@ -664,9 +675,10 @@ class MT5HTMLImporter(BaseImporter):
             symbol = MT5HTMLImporter._get_str(entry_row, col_symbol, "")
             entry_time_raw = MT5HTMLImporter._get_str(entry_row, col_time, "")
 
-            entry_price = MT5HTMLImporter._to_float(entry_row, col_price)
+            entry_price = _num(entry_row, col_price)
             entry_volume = sum(
-                (MT5HTMLImporter._to_float(r, col_volume) or 0.0) for r in fills.entries
+                (_num(r, col_volume) or 0.0)
+                for r in fills.entries
             )
 
             typ_entry = MT5HTMLImporter._get_str(entry_row, col_typ, "").lower()
@@ -687,11 +699,11 @@ class MT5HTMLImporter(BaseImporter):
             # DV-B43: commission/swap accumulate over every fill of the
             # position (entry fills included), not just the last exit row.
             commission = sum(
-                (MT5HTMLImporter._to_float(r, col_commission, default=0.0) or 0.0)
+                (_num(r, col_commission, 0.0) or 0.0)
                 for r in fills.entries + exit_rows
             )
             swap = sum(
-                (MT5HTMLImporter._to_float(r, col_swap, default=0.0) or 0.0)
+                (_num(r, col_swap, 0.0) or 0.0)
                 for r in fills.entries + exit_rows
             )
             # MT5 reports commission and swap signed from the account's point
@@ -704,9 +716,9 @@ class MT5HTMLImporter(BaseImporter):
             exits: list[TradeExit] = []
             for exit_row in exit_rows:
                 exit_time_raw = MT5HTMLImporter._get_str(exit_row, col_time, "")
-                exit_price = MT5HTMLImporter._to_float(exit_row, col_price)
-                exit_volume = MT5HTMLImporter._to_float(exit_row, col_volume)
-                exit_pnl = MT5HTMLImporter._to_float(exit_row, col_profit)
+                exit_price = _num(exit_row, col_price)
+                exit_volume = _num(exit_row, col_volume)
+                exit_pnl = _num(exit_row, col_profit)
 
                 exit_comment = MT5HTMLImporter._get_str(exit_row, col_comment, "")
                 exit_reason = MT5HTMLImporter._infer_exit_reason(exit_comment)
@@ -822,20 +834,32 @@ class MT5HTMLImporter(BaseImporter):
         return str(val).strip() if val is not None else default
 
     @staticmethod
-    def _to_float(row: list[str], col: int | None, default: float | None = None) -> float | None:
+    def _to_float(
+        row: list[str],
+        col: int | None,
+        default: float | None = None,
+        *,
+        decimal_comma: bool | None = None,
+    ) -> float | None:
         if col is None or col >= len(row):
             return default
         val = row[col]
         if not val:
             return default
         # DV-B44: MT5 reports can be German-locale ("1.234,56", "2.500").
-        # The dot-decimal reading is tried first; when it is ambiguous or
-        # fails, the comma-decimal reading is used, so a PnL or commission
-        # of "1.234,56" is neither dropped nor corrupted.
-        parsed = parse_locale_number(val, decimal_comma=False)
-        if parsed is None:
-            parsed = parse_locale_number(val, decimal_comma=True)
-        return default if parsed is None else parsed
+        # The table-detected locale is tried first so a grouped "2.500" is
+        # not misread as 2.5; the other convention remains as fallback for
+        # mixed-format cells.
+        order = (
+            (decimal_comma, not decimal_comma)
+            if decimal_comma is not None
+            else (False, True)
+        )
+        for dc in order:
+            parsed = parse_locale_number(val, decimal_comma=dc)
+            if parsed is not None:
+                return parsed
+        return default
 
     @staticmethod
     def _to_iso(

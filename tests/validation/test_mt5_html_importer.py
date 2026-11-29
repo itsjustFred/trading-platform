@@ -266,6 +266,15 @@ class TestGermanNumberParsing:
         assert I._to_float(["-499.60"], 0) == pytest.approx(-499.60)
         assert I._to_float(["n/a"], 0) is None
 
+    def test_to_float_detected_locale_wins_over_ascii(self):
+        """A table detected as German must read "2.500" as 2500, not 2.5."""
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        assert I._to_float(["2.500"], 0, decimal_comma=True) == pytest.approx(2500.0)
+        assert I._to_float(["1.08500"], 0, decimal_comma=True) == pytest.approx(1.085)
+        # The other convention remains as fallback for mixed-format cells.
+        assert I._to_float(["1.234,56"], 0, decimal_comma=False) == pytest.approx(1234.56)
+
     def test_sltp_map_parses_german_formats(self):
         ref = MT5HTMLImporter().load(
             Path("tests/fixtures/validation/mt5_html/german_sltp.html")

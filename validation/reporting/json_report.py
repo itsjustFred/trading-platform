@@ -69,9 +69,10 @@ def _stats_from_values(
     allowed_fields = set(TradeStatistics.model_fields.keys())
     filtered = {k: v for k, v in values.items() if k in allowed_fields}
     # MT5 reports print win_rate/max_drawdown_pct as percentages (0-100)
-    # while canonical stats use fractions; match the whole mt5_* family so a
-    # renamed or added MT5 importer cannot silently skip the conversion.
-    if source_framework is not None and source_framework.startswith("mt5"):
+    # while canonical stats use fractions. Opt-in per framework name: a new
+    # importer must declare itself here explicitly rather than being caught
+    # by a prefix match.
+    if source_framework in _MT5_PERCENT_FRAMEWORKS:
         for field in ("win_rate", "max_drawdown_pct"):
             value = filtered.get(field)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -85,6 +86,11 @@ def _stats_from_reference(reference: ValidationReference) -> TradeStatistics:
 
 
 # Statistics fields compared when no pre-computed stats_delta is provided.
+# Frameworks whose imported stats carry win_rate/max_drawdown_pct as
+# percentages (0-100) instead of fractions. Add a framework here only when
+# its importer really reports percent-scale values.
+_MT5_PERCENT_FRAMEWORKS = frozenset({"mt5_html"})
+
 _STATS_FIELDS = [
     "risk_free_rate",
     "win_rate",
