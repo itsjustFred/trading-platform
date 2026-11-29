@@ -4850,6 +4850,11 @@ def _discard_coalesced_download_registration(task_id: str) -> None:
 
 def _download_request_key_for_source(identity: dict[str, Any]) -> str:
     source = str(identity.get("source") or "")
+    # "jforex" is the retired spelling of the same pipeline source; collapse
+    # it here too so a spec that skips _prepare_download_request cannot
+    # split the single-flight key (#488).
+    if source == "jforex":
+        source = "dukascopy"
     request_identity = {
         "source": source,
         "symbols": identity.get("symbols", []),
@@ -15524,12 +15529,10 @@ def _dukascopy_pipeline_timeframes() -> set[str]:
     """Genesis-spelling timeframe set the Dukascopy pipeline can publish."""
     from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
-    allowed = {
+    return {
         _normalize_dukascopy_genesis_timeframe(timeframe)
         for timeframe in dukascopy_pipeline.TIMEFRAME_WHITELIST
     }
-    allowed.add("w1")
-    return allowed
 
 
 def _validate_download_limits(request: _PreparedDownloadRequest) -> None:

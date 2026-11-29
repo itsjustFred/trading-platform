@@ -1171,6 +1171,7 @@ def _normalize_dukascopy_genesis_timeframe(timeframe: str) -> str:
         "1h": "h1",
         "4h": "h4",
         "1d": "d1",
+        "1w": "w1",
     }
     return aliases.get(normalized, normalized)
 
