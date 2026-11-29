@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import importlib
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -312,13 +313,16 @@ def patch_target_is_live(module: ModuleType, name: str) -> bool:
 
 def _recorded_patch(target: Any, name: Any, value: Any) -> tuple[str, str] | None:
     """The (module path, attribute) a MonkeyPatch.setattr call patches, if any."""
-    if value is _OMITTED:
-        # String-target form: setattr("live_runner.daemon.name", value).
-        if isinstance(target, str) and "." in target:
+    if isinstance(target, str) and "." in target:
+        if value is _OMITTED or not isinstance(name, str):
+            # ``setattr("pkg.mod.attr", value)``: the value arrives in the
+            # ``name`` slot positionally. A non-str ``name`` alongside a value
+            # is rejected by today's pytest, but recording it keeps the guard
+            # correct if a future pytest makes ``name`` optional.
             module_path, _, attr = target.rpartition(".")
             return module_path, attr
         return None
-    if isinstance(target, ModuleType) and isinstance(name, str):
+    if isinstance(target, ModuleType) and isinstance(name, str) and value is not _OMITTED:
         return getattr(target, "__name__", "") or "", name
     return None
 
@@ -365,7 +369,13 @@ class LiveRunnerPatchGuard:
             seen.add((module_path, name))
             module = sys.modules.get(module_path)
             if not isinstance(module, ModuleType):
-                continue  # cannot inspect -> do not fail
+                try:
+                    # A test may have dropped the module from sys.modules
+                    # (importlib.reload-style tests do); re-importing is what
+                    # the patch itself would have done anyway.
+                    module = importlib.import_module(module_path)
+                except Exception:
+                    continue  # cannot inspect -> do not fail
             if not patch_target_is_live(module, name):
                 dead.append(f"{module_path}.{name}")
         if dead:
