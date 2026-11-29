@@ -209,7 +209,6 @@ def test_exit_only_close_takes_broker_qty_and_ignores_payload_quantities(monkeyp
     # broker position of 7), never a payload quantity.
     for name, value in (
         ("get_account_net_filled_qty_by_deployment", lambda a, s: {str(deployment.id): 7.0}),
-        ("get_live_deployment_net_filled_qty", lambda d, s: 7.0),
         ("list_live_deployment_unfilled_exit_orders", lambda d, s: []),
         ("list_account_unfilled_exit_orders", lambda a, s, **k: []),
     ):

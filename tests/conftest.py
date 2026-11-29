@@ -1249,6 +1249,24 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
 
 
 @pytest.fixture(autouse=True)
+def live_runner_patch_guard():
+    """G28: fail a test whose ``monkeypatch.setattr`` on a ``live_runner.*``
+    module names an attribute nothing reads - a dead patch that the #283
+    daemon split would turn into a silent no-op. Defined before the other
+    autouse fixtures so their ``MonkeyPatch.context()`` patches are recorded
+    too; see ``tests/live_patch_guard.py`` for the mechanism."""
+    from tests.live_patch_guard import LiveRunnerPatchGuard
+
+    guard = LiveRunnerPatchGuard()
+    guard.install()
+    try:
+        yield guard
+    finally:
+        guard.uninstall()
+        guard.report()
+
+
+@pytest.fixture(autouse=True)
 def _no_external_credentials():
     """Keep a credential-shaped variable set without ``monkeypatch`` out of the next test."""
     _clear_external_credential_env()
