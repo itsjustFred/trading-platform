@@ -57,6 +57,11 @@ CANONICAL_ALIASES: dict[str, str] = {
     "UKOIL": "BRENT",
 }
 
+_PUBLISHED_CANONICAL = {name for name, _factor in INSTRUMENTS.values()}
+assert all(
+    target in _PUBLISHED_CANONICAL for target in CANONICAL_ALIASES.values()
+), "every CANONICAL_ALIASES target must be a published canonical symbol"
+
 
 def canonical_symbol(key: str) -> str | None:
     """Map a user-facing symbol spelling to the pipeline's canonical name.

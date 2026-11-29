@@ -60,6 +60,15 @@ TIMEFRAME_WHITELIST = frozenset(
     ohlcv_store.platform_timeframe(token) for token in TIMEFRAMES
 )
 
+# The viewer validates download requests by mapping genesis spellings (m1,
+# h1, ...) back to these platform tokens; a new timeframe without a spelling
+# alias would be refused even though the pipeline serves it (#488).
+assert all(
+    convert.platform_timeframe_spelling(convert.genesis_timeframe_spelling(token))
+    == token
+    for token in TIMEFRAME_WHITELIST
+), "TIMEFRAME_WHITELIST token missing a genesis/platform spelling alias"
+
 logger = logging.getLogger(__name__)
 
 #: The OHLCV store source this pipeline owns.

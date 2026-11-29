@@ -948,8 +948,7 @@ def _download_request_from_recovery_spec(
     if source not in _RECOVERY_DOWNLOAD_SOURCES:
         raise ValueError("unsupported recovery download source")
     # Retired "jforex" specs resume through the Dukascopy pipeline (#488).
-    if source == "jforex":
-        source = "dukascopy"
+    source = _normalize_download_source(source)
     symbols = _recovery_symbols(spec, required=source != "dolthub")
     timeframes = _recovery_timeframes(spec, required=source != "dolthub")
     offer_side = str(spec.get("offer_side") or spec.get("price_type") or "bid").strip().lower()
@@ -1206,7 +1205,7 @@ def _resume_interrupted_downloader_task(
             record, task_id, raw_config, "downloader source is not allowlisted"
         )
         return
-    if requested_source != downloader:
+    if _normalize_download_source(requested_source) != _normalize_download_source(downloader):
         _mark_task_manual_required(record, task_id, raw_config, "downloader source mismatch")
         return
     if not _dispatch_typed_data_recovery(record, task_id, raw_config, spec):
@@ -4849,12 +4848,7 @@ def _discard_coalesced_download_registration(task_id: str) -> None:
 
 
 def _download_request_key_for_source(identity: dict[str, Any]) -> str:
-    source = str(identity.get("source") or "")
-    # "jforex" is the retired spelling of the same pipeline source; collapse
-    # it here too so a spec that skips _prepare_download_request cannot
-    # split the single-flight key (#488).
-    if source == "jforex":
-        source = "dukascopy"
+    source = _normalize_download_source(identity.get("source"))
     request_identity = {
         "source": source,
         "symbols": identity.get("symbols", []),
@@ -8484,7 +8478,7 @@ def _download_missing_ohlcv_data(
         )
         return
 
-    if selected_source in {"dukascopy", "jforex"}:
+    if _normalize_download_source(selected_source) == "dukascopy":
         # The pipeline is the only writer of ohlcv/dukascopy; the shared
         # helper validates the timeframe/symbol and runs update_dataset
         # without upload (#488).
@@ -15493,6 +15487,17 @@ async def invalidate_data_cache(
     )
 
 
+def _normalize_download_source(source: object) -> str:
+    """Collapse retired download-source spellings to the canonical name.
+
+    "jforex" is the retired spelling of the same Dukascopy dataset; every
+    request-prep, keying and recovery path routes it through the in-repo
+    pipeline (#488).
+    """
+    normalized = str(source or "").strip().lower()
+    return "dukascopy" if normalized == "jforex" else normalized
+
+
 @dataclass(frozen=True)
 class _PreparedDownloadRequest:
     source: str
@@ -15530,7 +15535,7 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
         raise HTTPException(status_code=400, detail="batch_size must be between 1 and 50")
     if request.pause_ms < 0 or request.pause_ms > 60000:
         raise HTTPException(status_code=400, detail="pause_ms must be between 0 and 60000")
-    if request.source in {"dukascopy", "jforex"} and (
+    if request.source == "dukascopy" and (
         request.query_timeout_seconds < 30
         or request.query_timeout_seconds > legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS
     ):
@@ -15541,7 +15546,7 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
                 f"{int(legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS)}"
             ),
         )
-    if request.source in {"dukascopy", "jforex"}:
+    if request.source == "dukascopy":
         # The pipeline always publishes its full timeframe set from M1; a
         # request for tick/s1/m30/mn1 cannot be served and must fail loudly
         # instead of silently writing the wrong layout (#488). Requests carry
@@ -15602,7 +15607,7 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
 
 
 def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
-    if request.source not in {"dukascopy", "jforex"} or not request.start:
+    if request.source != "dukascopy" or not request.start:
         return
 
     genesis_index = _load_dukascopy_genesis()
@@ -15626,11 +15631,10 @@ def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
 
 
 def _prepare_download_request(payload: DataDownloadRequest) -> _PreparedDownloadRequest:
-    raw_source = str(payload.source or "dukascopy").strip().lower()
     # "jforex" is the retired spelling of the same Dukascopy dataset; both
     # route to the in-repo pipeline, which is the only writer of
     # ohlcv/dukascopy (#488).
-    source = "dukascopy" if raw_source == "jforex" else raw_source
+    source = _normalize_download_source(payload.source or "dukascopy")
     request = _PreparedDownloadRequest(
         source=source,
         symbols=payload.symbols,
