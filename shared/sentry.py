@@ -23,7 +23,7 @@ _INITIALIZED_SERVICE: str | None = None
 # Set once the env-derived config evaluated to disabled, so the per-order
 # ``initialize_runtime`` calls do not re-parse env forever. Only the env
 # path caches: an explicit ``config=`` argument is always honoured.
-_ENV_DISABLED = False
+_CACHED_ENV_DISABLED = False
 _INIT_LOCK = threading.Lock()
 _REDACTED = "[Filtered]"
 
@@ -119,14 +119,14 @@ def initialize_sentry(
     SENTRY_ENABLED=true was explicitly configured.
 
     The disabled decision from the env-derived config is cached for the
-    process lifetime (``_ENV_DISABLED``): ``initialize_runtime`` calls this
+    process lifetime (``_CACHED_ENV_DISABLED``): ``initialize_runtime`` calls this
     per order, and env does not change mid-process. Mutating SENTRY_* env
     vars after the first call will not re-enable Sentry - restart instead.
     An explicit ``config=`` argument bypasses the cache and is always
     honoured.
     """
 
-    global _INITIALIZED, _INITIALIZED_SERVICE, _ENV_DISABLED
+    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED
     # ``initialize_runtime`` reaches this from order-path entry points that can
     # run on worker threads, so the check-and-init must be atomic: two callers
     # racing past the ``_INITIALIZED`` check would init the SDK twice.
@@ -136,13 +136,13 @@ def initialize_sentry(
         # Process-lifetime cache: env is static after boot, so a disabled
         # decision stands until restart (or ``_reset_for_tests`` in tests).
         # Mutating SENTRY_* mid-process will not re-enable reporting.
-        if _ENV_DISABLED and config is None:
+        if _CACHED_ENV_DISABLED and config is None:
             return False
 
         resolved = config or SentryConfig.from_env()
         if not resolved.enabled:
             if config is None:
-                _ENV_DISABLED = True
+                _CACHED_ENV_DISABLED = True
             return False
 
         sentry_integrations = [
@@ -290,8 +290,8 @@ def _detect_release() -> str | None:
 
 
 def _reset_for_tests() -> None:
-    global _INITIALIZED, _INITIALIZED_SERVICE, _ENV_DISABLED
+    global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED
     with _INIT_LOCK:
         _INITIALIZED = False
         _INITIALIZED_SERVICE = None
-        _ENV_DISABLED = False
+        _CACHED_ENV_DISABLED = False

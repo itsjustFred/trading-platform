@@ -171,9 +171,9 @@ def test_get_logger_survives_an_uncreatable_log_dir(
     err = captured.err
     assert err.count("cannot open log file") == 1
     assert "RecursionError" not in err
-    # Only the first record reached ``handleError``; the second was dropped by
-    # the cool-down guard instead of retrying the open and re-warning.
-    assert err.count("Traceback") <= 1
+    # ``emit`` opens the stream itself, so the failure produces the once-only
+    # stderr warning and no ``handleError`` traceback at all.
+    assert "Traceback" not in err
     # The file handler gives up for the cool-down window, but the console
     # StreamHandler is unaffected: both records still reach stdout, which is
     # the operator-visible fallback.
@@ -192,16 +192,14 @@ def test_lazy_handler_retries_the_open_after_the_cooldown(
     monkeypatch.setattr(shared_logging, "LOG_DIR", blocker)
     monkeypatch.setattr(shared_logging, "_loggers", {})
 
+    now = [0.0]
+    monkeypatch.setattr(shared_logging, "_monotonic", lambda: now[0])
+
     logger = shared_logging.get_logger("lazy-probe-retry")
-    file_handler = next(
-        handler
-        for handler in logger.handlers
-        if isinstance(handler, shared_logging._LazyRotatingFileHandler)  # noqa: SLF001
-    )
 
     logger.info("first record")
     # Simulate the cool-down window having elapsed.
-    file_handler._open_failed_at -= 61  # noqa: SLF001
+    now[0] += 61
     logger.info("second record")
 
     err = capsys.readouterr().err

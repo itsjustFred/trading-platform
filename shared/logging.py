@@ -16,6 +16,7 @@ Configuration via environment variables:
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 from shared.constants import LOG_DIR
+
+_monotonic = time.monotonic  # module-level so tests can inject a fake clock
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 LOG_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -269,16 +272,20 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     """
 
     _OPEN_RETRY_SECONDS = 60.0
+    # ``delay``'s position in ``*args`` for ``RotatingFileHandler.__init__``
+    # (its parameters minus ``self``), derived from the signature so a stdlib
+    # reorder cannot silently retarget the forced-lazy write.
+    _DELAY_POSITIONAL_INDEX = (
+        list(inspect.signature(RotatingFileHandler.__init__).parameters).index("delay") - 1
+    )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # ``delay`` is forced in every call shape: without it
         # RotatingFileHandler opens the file in __init__, restoring the
-        # import-time disk I/O this class removes. It is the 6th positional
-        # parameter of RotatingFileHandler.__init__, so rewrite it there or
-        # set it via kwargs when fewer positionals were passed.
+        # import-time disk I/O this class removes.
         args = list(args)
-        if len(args) >= 6:
-            args[5] = True
+        if len(args) > self._DELAY_POSITIONAL_INDEX:
+            args[self._DELAY_POSITIONAL_INDEX] = True
             kwargs.pop("delay", None)  # avoid a duplicate-value TypeError
         else:
             kwargs["delay"] = True
@@ -303,7 +310,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # LOG_DIR pointing at a file or an unwritable path must not fail
             # silently at first emit.
             self._open_failed = True
-            self._open_failed_at = time.monotonic()
+            self._open_failed_at = _monotonic()
             dropped = self._dropped
             self._dropped = 0
             suffix = f" ({dropped} records dropped)" if dropped else ""
@@ -319,11 +326,21 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # Clamp the window: a zero/negative cool-down would retry (and
             # re-warn) on every record.
             window = max(float(self._OPEN_RETRY_SECONDS), 1.0)
-            if time.monotonic() - self._open_failed_at < window:
+            if _monotonic() - self._open_failed_at < window:
                 self._dropped += 1
                 return
             self._open_failed = False
             self._warned = False
+        if self.stream is None:
+            # Open here so a failure is reported by _open's once-per-window
+            # stderr warning instead of propagating through handleError as a
+            # traceback on top of it. Handler.handle holds the per-handler
+            # lock, so this state is only mutated under it.
+            try:
+                self.stream = self._open()
+            except OSError:
+                self._dropped += 1
+                return
         super().emit(record)
 
 
