@@ -375,7 +375,12 @@ def _is_violation(test: SkippedTest) -> bool:
     expected-failure there would hide the adapter breakage the contract
     tests exist to catch.
     """
-    if not is_money_path(test.module) or is_allowed_skip(test.module, test.reason):
+    # ``tests.fakes`` is money-path by identity, not by pattern: the
+    # contract tests are the money path's tripwire, so their classification
+    # must not depend on a regex entry surviving a future cleanup.
+    if not (is_money_path(test.module) or _is_fakes_module(test.module)):
+        return False
+    if is_allowed_skip(test.module, test.reason):
         return False
     # An xfail on tests.fakes hides the adapter breakage the contract tests
     # exist to catch — keep the fakes carve-out. An unclassifiable module

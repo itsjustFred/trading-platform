@@ -227,6 +227,29 @@ def test_a_fakes_helper_module_xfail_is_a_violation(tmp_path: Path) -> None:
     assert violations([test]) == [test]
 
 
+def test_a_fakes_skip_is_a_violation_without_the_pattern(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``tests.fakes`` is money-path by identity, not by regex.
+
+    A cleanup that dropped the ``fakes`` entry from
+    ``MUST_NOT_SKIP_PATTERNS`` must not let a fakes skip through: the
+    module check stands on its own.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    monkeypatch.setattr(skip_report, "MUST_NOT_SKIP_PATTERNS", ())
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests.fakes.test_alpaca" name="t">'
+        '<skipped type="pytest.skip" message="needs broker"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
 def test_a_dotless_classname_fails_closed(tmp_path: Path) -> None:
     # A JUnit classname with no dotted module (a future pytest shape that
     # drops the module path) cannot be proven safe: it classifies as
