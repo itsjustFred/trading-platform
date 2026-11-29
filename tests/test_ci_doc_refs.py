@@ -66,15 +66,15 @@ def test_line_reference_range_is_rejected(repo: Path) -> None:
 
 
 def test_line_reference_in_adr_is_exempt(repo: Path) -> None:
-    doc = _write(repo, "docs/adr/0001-x.md", "See `pkg/mod.py:12`.\n")
+    doc = _write(repo, "docs/adr/0001-indicator-contract-warmup-and-shift.md", "See `pkg/mod.py:12`.\n")
     assert check_file(doc, repo) == []
 
 
 def test_adr_files_are_not_scanned(repo: Path) -> None:
-    _write(repo, "docs/adr/0001-x.md", "`pkg/mod.py:12`\n")
+    _write(repo, "docs/adr/0001-indicator-contract-warmup-and-shift.md", "`pkg/mod.py:12`\n")
     _write(repo, "docs/guide.md", "clean\n")
     scanned = {p.relative_to(repo).as_posix() for p in iter_doc_files(repo)}
-    assert "docs/adr/0001-x.md" not in scanned
+    assert "docs/adr/0001-indicator-contract-warmup-and-shift.md" not in scanned
     assert "docs/guide.md" in scanned
 
 
@@ -224,7 +224,7 @@ def test_scanned_globs(repo: Path) -> None:
     _write(repo, "CLAUDE.md", "x\n")
     _write(repo, ".agents/skills/s/SKILL.md", "x\n")
     _write(repo, "README.md", "not scanned\n`pkg/mod.py:1`\n")
-    _write(repo, "docs/adr/0001-x.md", "`pkg/mod.py:1`\n")
+    _write(repo, "docs/adr/0001-indicator-contract-warmup-and-shift.md", "`pkg/mod.py:1`\n")
     scanned = {p.relative_to(repo).as_posix() for p in iter_doc_files(repo)}
     assert scanned == {
         "AGENTS.md",
