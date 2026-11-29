@@ -359,7 +359,15 @@ def _find_trades_table(
 
 
 def _deal_id_column(idx: dict[str, int]) -> str:
-    return next(c for c in ("Trade", "Deal", "Auftrag") if c in idx)
+    # Mirror the importer: only Trade/Deal may key position rows —
+    # "Auftrag" is the per-fill order ticket and would misgroup partials.
+    for col in ("Trade", "Deal"):
+        if col in idx:
+            return col
+    raise ValueError(
+        "deals table has no Trade/Deal position-id column; refusing to "
+        "pair fills by order ticket"
+    )
 
 
 def _deal_rows(trades_table: list[list[str]]) -> list[dict]:

@@ -1142,13 +1142,18 @@ class MT5HTMLImporter(BaseImporter):
             for row in entry_rows
         ]
         total_volume = sum(volume for _, volume in fill_pv)
+        if not total_volume > 0.0:
+            raise ValueError(
+                "Position entry fills have zero total volume; cannot "
+                "derive an entry price"
+            )
         prices = {price for price, _ in fill_pv}
         if len(prices) == 1:
             entry_price = fill_pv[0][0]
-        elif total_volume:
-            entry_price = sum(price * volume for price, volume in fill_pv) / total_volume
         else:
-            entry_price = fill_pv[0][0]
+            entry_price = (
+                sum(price * volume for price, volume in fill_pv) / total_volume
+            )
         return entry_price, total_volume
 
     @staticmethod
