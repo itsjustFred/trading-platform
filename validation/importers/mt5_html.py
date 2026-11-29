@@ -43,11 +43,20 @@ def decode_report_html(raw_bytes: bytes) -> str:
     utf-8-sig also accepts plain UTF-8 and strips a UTF-8 BOM, which would
     otherwise stick to the first cell's label. Decoding is strict: a
     truncated or corrupt report must fail loudly rather than import
-    replacement characters as labels or numbers.
+    replacement characters as labels or numbers. A UTF-16 export missing
+    its BOM fails UTF-8 decoding or decodes with NUL bytes between
+    characters; retry as UTF-16 in either case (which still raises on
+    genuinely corrupt input).
     """
     if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw_bytes.decode("utf-16")
-    return raw_bytes.decode("utf-8-sig")
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw_bytes.decode("utf-16")
+    if "\x00" in text:
+        return raw_bytes.decode("utf-16")
+    return text
 
 
 def detect_report_locale_cells(cells: list[str]) -> bool:

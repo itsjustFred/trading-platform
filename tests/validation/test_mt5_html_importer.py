@@ -707,6 +707,12 @@ class TestUtf8Bom:
         assert ref.source_framework == "mt5_html"
         assert ref.trades
 
+    def test_utf16_without_bom_is_decoded(self, tmp_path):
+        from validation.importers.mt5_html import decode_report_html
+
+        src = _sample_path().read_text(encoding="utf-8")
+        assert decode_report_html(src.encode("utf-16-le")) == src
+
 
 class TestInitialCapitalFallback:
     def test_missing_capital_warns_and_uses_default(self, caplog):
