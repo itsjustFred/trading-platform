@@ -710,7 +710,7 @@ class TradeEngine:
         shares: float,
         *,
         entry_price: float,
-        exposure_limit: float | None,
+        exposure_limit: float,
         lot_step: float,
         cap_by_leverage: bool = True,
     ) -> float:
@@ -724,10 +724,6 @@ class TradeEngine:
         ``cap_by_leverage=False`` is the
         fixed-risk ``cap_fixed_risk_by_leverage=false`` opt-out.
         """
-        if exposure_limit is None:
-            # N01: there is no uncapped path — an unset cap resolves to the
-            # shared 1.0 default, never math.inf.
-            exposure_limit = DEFAULT_MAX_NOTIONAL_PER_TRADE
         exposure_qty_cap = (
             self._sizing_equity * exposure_limit / float(entry_price)
         )
@@ -1113,10 +1109,9 @@ class TradeEngine:
                 # #347: only the realized-cash exposure cap goes into the
                 # risk engine; the leverage/margin ceiling is applied
                 # afterwards on free margin. N01: the cap defaults to 1.0
-                # (DEFAULT_MAX_NOTIONAL_PER_TRADE), so ``exposure_limit``
-                # is a real ceiling on every path; a None here falls back
-                # to the RiskConfig default (also 1.0) — never uncapped —
-                # and the post-cap is the real leverage bound.
+                # (DEFAULT_MAX_NOTIONAL_PER_TRADE) and ``exposure_limit``
+                # is typed non-optional, so it is a real ceiling on every
+                # path — the post-cap is the real leverage bound.
                 max_notional_per_trade=exposure_limit,
                 max_positions=estimate_max_positions,
                 max_total_exposure=estimate_max_exposure,
