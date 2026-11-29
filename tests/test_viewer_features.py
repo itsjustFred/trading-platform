@@ -393,11 +393,11 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
     (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
         "EURUSD": {
             "d1": "1999-01-01",
-            "s1": "2003-05-04",
+            "m1": "2005-01-01",
         },
         "XAUUSD": {
             "d1": "1999-01-01",
-            "s1": "2003-05-04",
+            "m1": "2005-01-01",
         },
     }))
 
@@ -406,7 +406,7 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
         json={
             "source": "dukascopy",
             "symbols": "EURUSD,XAUUSD",
-            "timeframes": "d1,sec",
+            "timeframes": "d1,m1",
             "start": "2000-01-01",
             "end": "2000-01-02",
             "price_type": "bid",
@@ -417,8 +417,8 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
     payload = resp.json()
     message = payload.get("error") or payload.get("detail", "")
     assert "precedes Dukascopy genesis" in message
-    assert "EURUSD/s1 >= 2003-05-04" in message
-    assert "XAUUSD/s1 >= 2003-05-04" in message
+    assert "EURUSD/m1 >= 2005-01-01" in message
+    assert "XAUUSD/m1 >= 2005-01-01" in message
 
 
 def test_trade_detail_includes_meta(viewer_client, tmp_path):
@@ -875,6 +875,9 @@ def test_data_endpoints_read_fast_date_ranges_without_catalog(viewer_client, tmp
             "file_count": 1,
             "files": [str(parquet_path)],
             "sources": ["test_source"],
+            "asset_class": "equity",
+            "asset_classes": ["equity"],
+            "columns": ["close", "high", "low", "open", "timestamp", "volume"],
             "start": "2024-03-01",
             "end": "2024-03-03",
             "source": "test_source",
@@ -1166,6 +1169,43 @@ def test_data_endpoints_group_symbol_prefixed_segmented_files(viewer_client, tmp
     assert [segment["segment"] for segment in symbols[0]["segments"]] == ["2024_01", "2024_02"]
 
 
+def test_data_category_lists_manifest_two_sided_dukascopy_layout(
+    viewer_client, tmp_path
+):
+    """The Data page payload exposes the pipeline layout: manifest sources,
+    asset class, row counts and the two-sided bid_/ask_ columns (#488)."""
+    side_cols = [f"{side}_{c}" for side in ("bid", "ask") for c in ("open", "high", "low", "close", "volume")]
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2024-01-02T00:00:00Z", "2024-01-02T00:01:00Z"], utc=True
+            ),
+            **{col: [1.0, 2.0] for col in side_cols},
+        }
+    )
+    path = ohlcv_store.data_path(tmp_path, "dukascopy", "EURUSD", "1m")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(path, index=False)
+    ohlcv_store.register_file(
+        tmp_path, "dukascopy", "EURUSD", "1m", path, asset_class="forex"
+    )
+
+    resp = viewer_client.get("/api/data/category/Forex")
+
+    assert resp.status_code == 200
+    symbols = resp.json()["symbols"]
+    assert len(symbols) == 1
+    entry = symbols[0]
+    assert entry["symbol"] == "EURUSD"
+    assert entry["timeframe"] == "1m"
+    assert entry["source"] == "dukascopy"
+    assert entry["sources"] == ["dukascopy"]
+    assert entry["asset_class"] == "forex"
+    assert entry["asset_classes"] == ["forex"]
+    assert entry["row_count"] == 2
+    assert {"bid_open", "ask_open", "bid_close", "ask_close"} <= set(entry["columns"])
+
+
 def test_data_category_includes_warning_message_from_catalog(viewer_client, tmp_path):
     catalog = {
         "ohlcv": [
@@ -1249,6 +1289,9 @@ def test_dolthub_exports_appear_as_equities(viewer_client, tmp_path):
             "file_count": 1,
             "files": [str(parquet_path)],
             "sources": ["dolthub"],
+            "asset_class": "equity",
+            "asset_classes": ["equity"],
+            "columns": ["close", "high", "low", "open", "timestamp", "volume"],
             "start": "2024-04-01",
             "end": "2024-04-02",
             "source": "dolthub",
@@ -1279,7 +1322,8 @@ def test_dolthub_repo_entries_are_marked_ok(viewer_client, tmp_path):
     assert symbols[0]["validation_message"] == ""
 
 
-def test_data_download_passes_price_type_and_merge_flags(viewer_client, monkeypatch):
+def test_data_download_routes_dukascopy_through_pipeline(viewer_client, monkeypatch):
+    """Manual Dukascopy downloads run the in-repo pipeline without --upload (#488)."""
     import viewer.main as viewer_app_module
 
     captured: dict[str, object] = {}
@@ -1290,34 +1334,54 @@ def test_data_download_passes_price_type_and_merge_flags(viewer_client, monkeypa
         captured.update(kwargs)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
         json={
             "source": "dukascopy",
             "symbols": "EURUSD",
-            "timeframes": "tick,sec,m1",
+            "timeframes": "m1,h1,d1",
+            "start": "2026-01-01",
+            "end": "2026-01-02",
             "price_type": "ask",
             "merge_tick": True,
-            "merge_s1": True,
             "batch_size": 7,
             "pause_ms": 2500,
         },
     )
 
     assert resp.status_code == 200
-    assert captured["cmd"].count("--price-type") == 1
-    assert "data_tools.downloaders.jforex_dl" in captured["cmd"]
-    assert "ask" in captured["cmd"]
-    assert "--query-timeout-seconds" in captured["cmd"]
-    assert captured["source_label"] == "dukascopy"
-    assert captured["allow_native_fallback"] is True
-    assert captured["total_items"] == 3
-    assert captured["symbols"] == ["EURUSD"]
-    assert captured["timeframes"] == ["tick", "s1", "m1"]
-    assert captured["batch_size"] == 7
-    assert captured["pause_ms"] == 2500
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-m") + 1] == "data_tools.dukascopy"
+    assert "update" in cmd
+    assert "--upload" not in cmd
+    assert "data_tools.downloaders.jforex_dl" not in cmd
+    assert "data_tools.dukascopy.native" not in cmd
+    assert cmd[cmd.index("--data-dir") + 1] == str(viewer_app_module.DATA_DIR)
+    assert cmd[cmd.index("--symbols") + 1] == "EURUSD"
+    assert cmd[cmd.index("--start") + 1] == "2026-01-01"
+    # The UI end date is inclusive; the pipeline fetch window is exclusive.
+    assert cmd[cmd.index("--end") + 1] == "2026-01-03"
+    assert "--price-type" not in cmd
+    assert captured["source"] == "dukascopy"
+
+
+def test_data_download_rejects_unsupported_dukascopy_timeframe(viewer_client):
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "tick,m30",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "Dukascopy pipeline downloads support timeframes" in message
+    assert "tick" in message
+    assert "m30" in message
 
 
 def test_data_download_coalesces_identical_active_request(viewer_client, monkeypatch):
@@ -1557,7 +1621,7 @@ def test_data_download_does_not_coalesce_different_options_or_finished_task(
 
     first = viewer_client.post("/api/data/download", json=payload)
     different = viewer_client.post(
-        "/api/data/download", json={**payload, "price_type": "ask"}
+        "/api/data/download", json={**payload, "end": "2026-01-03"}
     )
     viewer_app_module._mark_task_finished(
         first.json()["task_id"], status="completed", returncode=0
@@ -1624,21 +1688,26 @@ def test_data_download_coalesces_options_irrelevant_to_source(
 
 
 @pytest.mark.parametrize(
-    ("option", "different_value"),
+    "overrides",
     [
-        ("offer_side", "ask"),
-        ("merge_tick", True),
-        ("merge_s1", True),
-        ("batch_size", 23),
-        ("pause_ms", 4000),
-        ("query_timeout_seconds", 1200),
+        {"offer_side": "ask"},
+        {"merge_tick": True},
+        {"merge_s1": True},
+        {"batch_size": 23},
+        {"pause_ms": 4000},
+        {"query_timeout_seconds": 1200},
+        {"timeframes": ["d1"]},
     ],
 )
-def test_jforex_request_key_includes_execution_options(option, different_value):
+def test_dukascopy_request_key_ignores_pipeline_irrelevant_options(overrides):
+    """The pipeline publishes its full timeframe set, both sides, with its own
+    pacing — offer side, merge flags, batch/pause, timeout and the
+    validation-only timeframe selection cannot change the outcome, so they
+    must not split the single-flight key (#488)."""
     import viewer.main as viewer_app_module
 
     identity = {
-        "source": "jforex",
+        "source": "dukascopy",
         "symbols": ["EURUSD"],
         "timeframes": ["m1"],
         "start": "2026-01-01",
@@ -1653,10 +1722,10 @@ def test_jforex_request_key_includes_execution_options(option, different_value):
 
     baseline_key = viewer_app_module._download_request_key_for_source(identity)
     different_key = viewer_app_module._download_request_key_for_source(
-        {**identity, option: different_value}
+        {**identity, **overrides}
     )
 
-    assert different_key != baseline_key
+    assert different_key == baseline_key
 
 
 def test_data_download_coalesces_dolthub_requests_with_unused_fields(
@@ -2308,7 +2377,8 @@ def test_task_snapshot_hides_cached_task_when_cleanup_marker_appears(
     assert task_id not in viewer_app_module.DATA_TASKS
 
 
-def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
+def test_data_download_accepts_jforex_source_as_pipeline_alias(viewer_client, monkeypatch):
+    """The retired "jforex" source spelling routes to the same pipeline command (#488)."""
     import viewer.main as viewer_app_module
 
     captured: dict[str, object] = {}
@@ -2319,7 +2389,7 @@ def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
         captured.update(kwargs)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
@@ -2333,11 +2403,11 @@ def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
     )
 
     assert resp.status_code == 200
-    assert "data_tools.downloaders.jforex_dl" in captured["cmd"]
-    assert "--query-timeout-seconds" in captured["cmd"]
-    assert "1200" in captured["cmd"]
-    assert captured["source_label"] == "jforex"
-    assert captured["allow_native_fallback"] is False
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-m") + 1] == "data_tools.dukascopy"
+    assert "update" in cmd
+    assert "data_tools.downloaders.jforex_dl" not in cmd
+    assert captured["source"] == "dukascopy"
 
 
 def test_data_download_rejects_invalid_query_timeout_for_jforex(viewer_client):
@@ -2365,7 +2435,9 @@ def test_data_download_rejects_invalid_query_timeout_for_jforex(viewer_client):
     assert "query_timeout_seconds" in message
 
 
-def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch):
+def test_data_download_dukascopy_and_jforex_alias_share_pipeline_command(
+    viewer_client, monkeypatch
+):
     import viewer.main as viewer_app_module
 
     captured: list[dict[str, object]] = []
@@ -2376,7 +2448,7 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
         captured.append(payload)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     dukascopy_resp = viewer_client.post(
         "/api/data/download",
@@ -2393,7 +2465,7 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
         "/api/data/download",
         json={
             "source": "jforex",
-            "symbols": "EURUSD",
+            "symbols": "EURGBP",
             "timeframes": "h1",
             "price_type": "bid",
         },
@@ -2401,10 +2473,10 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
     assert jforex_resp.status_code == 200
 
     assert len(captured) == 2
-    assert captured[0]["source_label"] == "dukascopy"
-    assert captured[0]["allow_native_fallback"] is True
-    assert captured[1]["source_label"] == "jforex"
-    assert captured[1]["allow_native_fallback"] is False
+    assert all("data_tools.dukascopy" in str(payload["cmd"]) for payload in captured)
+    assert all("data_tools.downloaders.jforex_dl" not in str(payload["cmd"]) for payload in captured)
+    assert captured[0]["source"] == "dukascopy"
+    assert captured[1]["source"] == "dukascopy"
 
 
 def test_data_download_builds_yfinance_command_with_timeframes_and_dates(viewer_client, monkeypatch):
@@ -2508,7 +2580,10 @@ def test_auto_download_source_prefers_yfinance_for_non_forex_symbols(viewer_clie
     assert viewer_app_module._auto_download_source("SP500", "1m") == "dukascopy"
     assert viewer_app_module._auto_download_source("NAS100", "15m") == "dukascopy"
     assert viewer_app_module._auto_download_source("US100", "15m") == "dukascopy"
-    assert viewer_app_module._auto_download_source("BTC/USD", "1h") == "dukascopy"
+    # The pipeline serves only its instrument set; unserved forex-looking
+    # symbols fall through to the generic vendors instead of failing (#488).
+    assert viewer_app_module._auto_download_source("BTC/USD", "1h") == "yfinance"
+    assert viewer_app_module._auto_download_source("EURGBP", "1h") == "yfinance"
     assert viewer_app_module._auto_download_source("EURUSD", "1h") == "dukascopy"
 
 

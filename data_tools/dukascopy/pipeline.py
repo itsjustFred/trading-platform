@@ -34,7 +34,7 @@ import os
 import stat as stat_mod
 import tempfile
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -46,8 +46,19 @@ if TYPE_CHECKING:
 
 from data_tools.dukascopy import calendar as duk_calendar
 from data_tools.dukascopy import convert, fetch, validate
-from data_tools.dukascopy.convert import CANONICAL_SYMBOLS, INSTRUMENTS, TIMEFRAMES
+from data_tools.dukascopy.convert import (
+    CANONICAL_SYMBOLS,
+    INSTRUMENTS,
+    TIMEFRAMES,
+    canonical_symbol,
+)
 from shared import ohlcv_store
+
+#: Platform timeframe strings (``1m``…``1w``) the pipeline publishes, derived
+#: from the bi5 file tokens so the two spellings cannot drift apart.
+TIMEFRAME_WHITELIST = frozenset(
+    ohlcv_store.platform_timeframe(token) for token in TIMEFRAMES
+)
 
 logger = logging.getLogger(__name__)
 
@@ -469,11 +480,13 @@ def _symbol_window(
 
 
 def _resolve_symbol(key: str) -> tuple[str, str, int] | None:
-    """Map a canonical name or Dukascopy code to ``(canonical, code, factor)``."""
-    upper = key.strip().upper()
-    for code, (name, factor) in INSTRUMENTS.items():
-        if upper in {code, name}:
-            return name, code, factor
+    """Map a canonical name, alias or Dukascopy code to ``(canonical, code, factor)``."""
+    name = canonical_symbol(key)
+    if name is None:
+        return None
+    for code, (canonical, factor) in INSTRUMENTS.items():
+        if canonical == name:
+            return canonical, code, factor
     return None
 
 
@@ -534,6 +547,20 @@ def _parse_date(value: str | date | None) -> date | None:
     if isinstance(value, date):
         return value
     return date.fromisoformat(str(value).strip())
+
+
+def exclusive_end_for_inclusive(end: str | date | None) -> str | None:
+    """Convert an inclusive end date to the exclusive ``end`` update_dataset expects.
+
+    Callers that take a user-facing "through this date" range (the viewer's
+    manual download, backtest auto-download) mean the end date is included;
+    the pipeline fetch window is ``[start, end)``. ``None`` stays ``None``
+    (pipeline default: through the last complete UTC day).
+    """
+    parsed = _parse_date(end)
+    if parsed is None:
+        return None
+    return (parsed + timedelta(days=1)).isoformat()
 
 
 def _normalize_entry(

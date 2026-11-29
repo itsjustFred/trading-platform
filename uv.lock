@@ -880,23 +880,6 @@ wheels = [
 ]
 
 [[package]]
-name = "jpype1"
-version = "1.7.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "packaging" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/48/a2/5d27e81d24eef64668bf702bfe0e091cc48388b4666f36e025243eb9d827/jpype1-1.7.1.tar.gz", hash = "sha256:3cd88838dc3d2d546f7eaeadaaff864e590010c15f2b6a44b6f37e60796a14b2", size = 783791, upload-time = "2026-05-06T23:55:10.664Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/79/32/8b2279b12364f260111c7843bf9ede7dc442d5521d6d2ca728b3d522d445/jpype1-1.7.1-1-cp312-cp312-macosx_11_0_universal2.whl", hash = "sha256:b3ddd9f9099202212a34679dfb95dda590bcfbd23289559d104e24abec9120d1", size = 569654, upload-time = "2026-05-19T20:19:36.41Z" },
-    { url = "https://files.pythonhosted.org/packages/87/76/6a3aef14a4f21e0254a20f3ae446566274cf84e6079bad00ec784dab4dfa/jpype1-1.7.1-cp312-cp312-macosx_14_0_x86_64.whl", hash = "sha256:7328a61ae4945bd2963c15b7d7ead1d8dfc71ea784dec43dedbea4437d645843", size = 374560, upload-time = "2026-05-06T23:54:14.007Z" },
-    { url = "https://files.pythonhosted.org/packages/72/ad/e2db5dae7cd821385096f607deb79bcdd25331c07a58608318d4dade2e48/jpype1-1.7.1-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:158aee356b2c0bf489939d85f6fb31e54a800bd2d95a89b83e5bd7c07fdb048e", size = 407331, upload-time = "2026-05-06T23:54:15.87Z" },
-    { url = "https://files.pythonhosted.org/packages/c3/97/f54c66ed8a9ce33fdc87991712260169c1f9ec514110e266b3a56b73ef13/jpype1-1.7.1-cp312-cp312-manylinux_2_24_i686.manylinux_2_28_i686.whl", hash = "sha256:1cde7f185ef36c2840daf9293423d609eace5b79c632e2267023d6c75ef52988", size = 453957, upload-time = "2026-05-06T23:54:18.684Z" },
-    { url = "https://files.pythonhosted.org/packages/03/ed/bc55cc34dd54864a5a717c3f76ff2771961154325aef683d8e4b85b7c51a/jpype1-1.7.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4de86ec7f9f381c7aea8cbbecaa189c020e5fb700620bd96f4762f954757656b", size = 438525, upload-time = "2026-05-06T23:54:21.395Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/80/c0098bedd014bc9a1a8a349e40a1fc1408c79af28f6c32bdbb1a2b839c7b/jpype1-1.7.1-cp312-cp312-win_amd64.whl", hash = "sha256:d7dad528c73d02987358485dc37fab36edb9ad8bce53533e65f54cff1b68a4bc", size = 356985, upload-time = "2026-05-06T23:54:23.663Z" },
-]
-
-[[package]]
 name = "json5"
 version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1358,7 +1341,7 @@ name = "pexpect"
 version = "4.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "ptyprocess" },
+    { name = "ptyprocess", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/42/92/cc564bf6381ff43ce1f4d06852fc19a2f11d180f23dc32d9588bee2f149d/pexpect-4.9.0.tar.gz", hash = "sha256:ee7d41123f3c9911050ea2c2dac107568dc43b2d3b0c7557a33212c398ead30f", size = 166450, upload-time = "2023-11-25T09:07:26.339Z" }
 wheels = [
@@ -2254,7 +2237,6 @@ dependencies = [
 all = [
     { name = "ctrader-open-api" },
     { name = "httpx" },
-    { name = "jpype1" },
     { name = "lean" },
     { name = "mypy" },
     { name = "protobuf" },
@@ -2287,9 +2269,6 @@ dev = [
     { name = "pytest-xdist" },
     { name = "ruff" },
 ]
-jforex = [
-    { name = "jpype1" },
-]
 lean = [
     { name = "lean" },
 ]
@@ -2312,7 +2291,6 @@ requires-dist = [
     { name = "filelock", specifier = ">=4.0,<5" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0,<1" },
     { name = "ipython", specifier = ">=9.0.0,<10" },
-    { name = "jpype1", marker = "extra == 'jforex'", specifier = ">=1.5.0,<2" },
     { name = "lean", marker = "extra == 'lean'", specifier = ">=1.0,<2" },
     { name = "lxml", specifier = ">=5.0,<7" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.4.1" },
@@ -2345,7 +2323,7 @@ requires-dist = [
     { name = "sqlalchemy", specifier = ">=2.0,<3" },
     { name = "sqlmodel", specifier = ">=0.0.22,<1" },
     { name = "starlette", specifier = ">=0.40,<2" },
-    { name = "trading-platform", extras = ["vectorbt", "lean", "jforex", "pynecore", "ctrader", "dev"], marker = "extra == 'all'" },
+    { name = "trading-platform", extras = ["vectorbt", "lean", "pynecore", "ctrader", "dev"], marker = "extra == 'all'" },
     { name = "twisted", marker = "extra == 'ctrader'", specifier = ">=24.3.0,<25" },
     { name = "tzdata", specifier = ">=2024.1,<2027" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30,<1" },
@@ -2353,7 +2331,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=16.0,<18" },
     { name = "yfinance", specifier = ">=1.2.0,<2" },
 ]
-provides-extras = ["vectorbt", "lean", "jforex", "pynecore", "ctrader", "dev", "all"]
+provides-extras = ["vectorbt", "lean", "pynecore", "ctrader", "dev", "all"]
 
 [[package]]
 name = "traitlets"

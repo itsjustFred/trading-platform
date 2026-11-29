@@ -1,7 +1,6 @@
 """CLI for the Dukascopy dataset pipeline.
 
     python -m data_tools.dukascopy update --data-dir /path/to/data [--upload]
-    python -m data_tools.dukascopy download --symbols EURUSD --timeframes d1 ...
 
 ``update`` runs the incremental (or ``--full``) pipeline and optionally
 mirrors the changed files to R2. It installs the shared ops alert sink so a
@@ -133,16 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
     parser = build_parser()
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] == "download":
-        # Reuse the native downloader CLI unchanged; its options are not
-        # declared here, so dispatch before argparse sees them.
-        sys.argv = ["dukascopy-native", *argv[1:]]
-        from data_tools.dukascopy import native
-
-        native.main()
-        return 0
-    args = parser.parse_args(argv)
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     return args.func(args)
 
 

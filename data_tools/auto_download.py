@@ -1707,14 +1707,15 @@ def _is_forex_symbol(symbol: str) -> bool:
         return False
 
 
-def _is_dukascopy_symbol(symbol: str) -> bool:
-    normalized = str(symbol or "").strip().upper()
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
+def _dukascopy_canonical_symbol(symbol: str) -> str | None:
+    """Canonical pipeline symbol for ``symbol``, or ``None`` if unserved."""
+    from data_tools.dukascopy.convert import canonical_symbol
 
-        return normalized in {key.upper() for key in SYMBOL_CONFIG}
-    except Exception:
-        return False
+    return canonical_symbol(symbol)
+
+
+def _is_dukascopy_symbol(symbol: str) -> bool:
+    return _dukascopy_canonical_symbol(symbol) is not None
 
 
 def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
@@ -1734,7 +1735,9 @@ def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
 def _auto_download_source(symbol: str, timeframe: str) -> str:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if _is_dukascopy_symbol(normalized_symbol) or _is_forex_symbol(normalized_symbol):
+    # Only symbols the Dukascopy pipeline can fetch route there; other
+    # forex-looking pairs fall through to the generic vendors (#488).
+    if _dukascopy_canonical_symbol(normalized_symbol) is not None:
         return "dukascopy"
     if _is_us_intraday_stock(normalized_symbol, normalized_timeframe):
         return "huggingface"
@@ -1880,15 +1883,28 @@ def _download_missing_ohlcv_data(
         return
 
     if selected_source in {"dukascopy", "jforex"}:
-        from data_tools.dukascopy.native import DukascopyDownloader
+        # The Dukascopy pipeline is the only writer of ohlcv/dukascopy: it
+        # fetches bi5, stores two-sided bid/ask M1 and rebuilds every higher
+        # timeframe from M1. There is no per-timeframe or single-side mode.
+        from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
-        DukascopyDownloader().download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=data_root,
-            start=start,
-            end=end,
-            offer_side="bid",
+        pipeline_timeframe = normalize_timeframe(normalized_timeframe)
+        if pipeline_timeframe not in dukascopy_pipeline.TIMEFRAME_WHITELIST:
+            raise ValueError(
+                f"Dukascopy pipeline does not provide timeframe "
+                f"'{normalized_timeframe}' for {normalized_symbol} "
+                f"(supported: {', '.join(sorted(dukascopy_pipeline.TIMEFRAME_WHITELIST))})"
+            )
+        dukascopy_symbol = _dukascopy_canonical_symbol(normalized_symbol)
+        if dukascopy_symbol is None:
+            raise ValueError(
+                f"Dukascopy pipeline does not serve symbol '{normalized_symbol}'"
+            )
+        dukascopy_pipeline.update_dataset(
+            data_root,
+            symbols=[dukascopy_symbol],
+            start=start or None,
+            end=dukascopy_pipeline.exclusive_end_for_inclusive(end),
         )
         return
 

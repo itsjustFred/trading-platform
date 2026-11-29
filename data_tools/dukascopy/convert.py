@@ -46,6 +46,32 @@ CANONICAL_SYMBOLS: tuple[str, ...] = tuple(
     dict.fromkeys(name for name, _ in INSTRUMENTS.values())
 )
 
+# User-facing spellings the retired native downloader accepted, mapped to the
+# canonical names this pipeline publishes. Symbols outside INSTRUMENTS (other
+# forex crosses, index/volatility underlyings, ...) are not served.
+CANONICAL_ALIASES: dict[str, str] = {
+    "US100": "NAS100",
+    "USTEC": "NAS100",
+    "US500": "SP500",
+    "USOIL": "CRUDE",
+    "UKOIL": "BRENT",
+}
+
+
+def canonical_symbol(key: str) -> str | None:
+    """Map a user-facing symbol spelling to the pipeline's canonical name.
+
+    Accepts canonical names, Dukascopy instrument codes and the legacy
+    ``CANONICAL_ALIASES`` spellings; returns ``None`` for anything the
+    pipeline cannot fetch.
+    """
+    upper = str(key or "").strip().upper().replace("/", "")
+    upper = CANONICAL_ALIASES.get(upper, upper)
+    for code, (name, _factor) in INSTRUMENTS.items():
+        if upper in {code, name}:
+            return name
+    return None
+
 REC = np.dtype([("s", ">i4"), ("o", ">i4"), ("c", ">i4"), ("l", ">i4"), ("h", ">i4"), ("v", ">f4")])
 # Native-endian view of REC: pandas/numpy take ops reject big-endian buffers.
 REC_NATIVE = REC.newbyteorder("<")

@@ -1422,21 +1422,12 @@ def test_upload_never_sends_manifest_before_data(tmp_path):
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def test_download_subcommand_forwards_options(monkeypatch):
+def test_download_subcommand_removed():
+    """The legacy native download passthrough is gone; only ``update`` remains."""
     import data_tools.dukascopy.__main__ as cli
-    from data_tools.dukascopy import native
 
-    seen = {}
-
-    def fake_main():
-        seen["argv"] = list(__import__("sys").argv)
-
-    monkeypatch.setattr(native, "main", fake_main)
-    rc = cli.main(["download", "--symbols", "EURUSD", "--timeframes", "d1"])
-    assert rc == 0
-    assert seen["argv"] == [
-        "dukascopy-native", "--symbols", "EURUSD", "--timeframes", "d1"
-    ]
+    with pytest.raises(SystemExit):
+        cli.main(["download", "--symbols", "EURUSD"])
 
 
 def test_update_cli_failure_emits_alert(monkeypatch, tmp_path):

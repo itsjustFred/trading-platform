@@ -59,7 +59,6 @@ dependencies = [
 [project.optional-dependencies]
 vectorbt = ["vectorbt>=0.26,<2"]
 lean = ["lean>=1.0,<2"]
-jforex = ["jpype1>=1.5.0,<2"]
 pynecore = ["pynesys-pynecore[cli]>=0.1.0,<7"]
 ctrader = [
     "ctrader-open-api>=0.9.2,<1",
@@ -81,7 +80,7 @@ dev = [
     # the gate (or start passing locally) without a deliberate bump.
     "mypy==2.4.1",
 ]
-all = ["trading-platform[vectorbt,lean,jforex,pynecore,ctrader,dev]"]
+all = ["trading-platform[vectorbt,lean,pynecore,ctrader,dev]"]
 
 [build-system]
 requires = ["hatchling"]

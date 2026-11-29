@@ -104,7 +104,7 @@ shape and the optimizer's `survivorship` view reports `bias_direction:
 
 | Source | Primary entrypoint | Current role | Typical asset classes |
 | --- | --- | --- | --- |
-| Dukascopy | `python -m data_tools.downloaders.jforex_dl` (fallback: `data_tools.dukascopy.native`) | Main downloader path for FX, metals, indices, energy | `forex`, `metals`, `indices`, `energy` |
+| Dukascopy | `python -m data_tools.dukascopy update` (manual downloads run it without `--upload`) | Sole writer of `ohlcv/dukascopy`: two-sided bid/ask M1 plus M5–W1 rebuilt from M1 | `forex`, `metals`, `indices`, `energy` |
 | Dolthub | `python -m data_tools.dolthub_manager update` and `python -m data_tools.downloaders.dolthub_dl` | Repo sync plus targeted SQL exports | `equity`, `options`, fundamentals |
 | HuggingFace | `python -m data_tools.downloaders.huggingface_dl` | Direct parquet / dataset ingestion | `equity`, `crypto`, dataset-dependent |
 | HistData | `python -m data_tools.downloaders.histdata_dl` | Free historical FX import | `forex` |
@@ -113,63 +113,39 @@ shape and the optimizer's `survivorship` view reports `bias_direction:
 
 ## Dukascopy
 
-File: `data_tools/dukascopy/native.py`
+On-demand Dukascopy downloads (viewer Data page, missing-data auto-download)
+run the in-repo pipeline described under
+[Dukascopy dataset pipeline](#dukascopy-dataset-pipeline-r2-mirror) —
+`python -m data_tools.dukascopy update` **without** `--upload`; only the
+weekly cron mirrors the dataset to R2. The pipeline is the only writer of
+`ohlcv/dukascopy`, so there is no per-timeframe or single-side download mode:
+every run fetches bi5 M1 for both offer sides and publishes the full
+timeframe set (M1, M5, M15, H1, H4, D1, W1).
 
-### What it uses
+`data_tools/dukascopy/native.py` remains only as a library for auxiliary
+tooling — `download_minute_candles`/`download_bi5_files` for
+`scripts/fetch_differential_slice.py` and `DukascopyDownloader` for
+`data_tools/download_grid_market_data.py`. The retired JForex/JPype path
+(`data_tools/downloaders/jforex_dl.py`) and the viewer's native fallback have
+been removed (#488); `jforex` is still accepted as a request alias that
+routes to the same pipeline command.
 
-- `aiohttp` for async `.bi5` file downloads directly from `datafeed.dukascopy.com`
-- `data_tools/config/dukascopy_genesis.json` plus optional runtime overrides in
-  `$TRADING_DATA_DIR/dukascopy_genesis.json`
-- Source metadata in `$TRADING_DATA_DIR/source_meta.json`
+### What the pipeline serves
 
-### What it supports
-
-- Forex majors and crosses
-- Metals (`XAUUSD`, `XAGUSD`)
-- Indices (`US30`, `US500`, `USTEC`)
-- Energy (`UKOIL`, `USOIL`)
-- Tick, second, minute, hour, day, and monthly frames depending on instrument
-
-### Notable behavior
-
-- `scripts/fetch_differential_slice.py` uses the minute-candle path of this
-  downloader for one fixed purpose: generating the 600-bar EURUSD 15m real-data
-  slice the differential engine tests run on (see
-  `docs/cross-engine-backtest-contract.md`). It fetches the window through
-  `data_tools.dukascopy.native.download_minute_candles`, which
-  returns the bars instead of writing them into the catalog, and caches the
-  result under `$DATA_DIR/differential_reference/`.
-- The viewer download API launches `jforex_dl` for source `dukascopy` and falls back to `dukascopy.native` when JForex/JPype/JVM is unavailable.
-- Once the JForex JVM is started it is never explicitly shut down: the process
-  exits and the OS reclaims it. JPype's interpreter-exit hook is disabled
-  (`jpype.config.onexit = False`, armed by `jforex_dl` immediately before it
-  starts the JVM) because an in-teardown JVM detach deadlocks in HotSpot's
-  `Threads::destroy_vm()` — this previously hung `pytest` after its summary until
-  CI's job timeout. The flag is process-global, so it is set at the JVM start
-  path rather than at import. A JVM started in one process cannot be restarted
-  after a shutdown, so treat the start as one-shot per interpreter.
-- It can merge bid/ask exports for `tick` and `s1` using `--merge-tick` or
-  `--merge-s1`.
-- Dukascopy coverage is exposed per timeframe in the API response
+- The 16 instruments in `data_tools/dukascopy/convert.py` `INSTRUMENTS`
+  (forex majors, `XAUUSD`/`XAGUSD`, `NAS100`/`SP500`/`US30`, `DAX`/`EURO50`/
+  `FTSE100`, `BRENT`/`CRUDE`) plus the legacy spellings in `CANONICAL_ALIASES`
+  (`US100`, `USTEC`, `US500`, `USOIL`, `UKOIL`). Other symbols that look like
+  forex pairs are not served and fall through to the generic vendors in
+  auto-download routing.
+- Timeframes `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w` (platform spellings;
+  bi5 tokens M1–W1). Tick, 1-second, 30-minute and monthly data are no
+  longer downloadable from this source.
+- Dukascopy coverage is still exposed per timeframe in the API response
   (`coverage.<timeframe>.available/start`) so the UI can show explicit
-  availability rows like `tick ✅ seit 2003-05-04` and `h4 ❌ Not found`.
-- Requested start dates are validated only against known timeframe-specific
-  genesis entries before the job starts.
-- Bulk downloads can raise `--pipeline-batches` to keep multiple URL batches in
-  flight before the inter-batch pause is applied. This improves long M1/tick
-  jobs while preserving the existing throttling backoff.
-
-### Example
-
-```bash
-python -m data_tools.dukascopy.native \
-  --symbols EURUSD,XAUUSD \
-  --timeframes h1,d1 \
-  --start 2024-01-01 \
-  --end 2024-12-31 \
-  --price-type bid \
-  --pipeline-batches 2
-```
+  availability rows; the genesis file also still lists the retired
+  tick/s1/m30/mn1 entries, which the download validation now rejects up
+  front.
 
 ## Dolthub
 
@@ -300,16 +276,13 @@ labels 00/04/08/12/16/20 UTC) and keeps the provider's native bucket size in
 the `source_bucket_timeframe` column. Cross-source comparisons must resample
 all sources onto the same bucket convention first.
 
-### Offer-side semantics (Dukascopy tick)
+### Offer-side semantics (Dukascopy)
 
-Hourly Dukascopy tick files (`.bi5`) carry **both** offer sides per record, so
-the native downloader fetches each file once and splits bid/ask afterwards.
-For `tick` timeframes the `offer_side`/`price_type` value is therefore
-**informational only**: it is validated (`bid`, `ask`, `both`) but does not
-change which files are downloaded or which columns the output contains. This
-differs from the JForex engine, which rejects `offer_side='both'` for tick
-outputs because it queries one side per request. Bar (`m1`+) downloads use the
-side to pick the per-side URL set, so there `price_type` is load-bearing.
+The Dukascopy pipeline always fetches both offer sides and stores them as
+`bid_*`/`ask_*` columns on every timeframe, so `offer_side`/`price_type`,
+`merge_tick`/`merge_s1`, `batch_size` and `pause_ms` no longer affect
+Dukascopy downloads (#488). They remain accepted request fields for
+backwards compatibility but are ignored when building the pipeline command.
 
 ### What gets migrated
 
@@ -365,12 +338,10 @@ Each symbol entry in `manifest.json` records `asset_class`, `region`,
   higher timeframes from the first affected bin, validates, then publishes
   staged files atomically with `manifest.json` written last under the
   per-source manifest lock. Stored M1 is normalised and re-validated before
-  it is split into sides, so minutes written by other store writers (the
-  viewer's JForex/native downloads, which leave plain `open`..`volume`
-  columns) survive as one-sided bid rows instead of being dropped; content
-  that cannot be represented fails the run loudly. `files` keys the
-  pipeline does not own (e.g. a viewer-written `EURUSD_M30`) are kept in
-  the published manifest. Leftover `*.tmp` publish files and
+  it is split into sides, so minutes written by other store writers that
+  leave plain `open`..`volume` columns survive as one-sided bid rows instead
+  of being dropped; content that cannot be represented fails the run loudly.
+  `files` keys the pipeline does not own are kept in the published manifest. Leftover `*.tmp` publish files and
   manifest/file drift are detected and repaired or fail loudly. `--full`
   rebuilds every symbol from 2015-01-01, bypassing the stored M1 and raw
   cache.
@@ -386,8 +357,7 @@ python -m data_tools.dukascopy update --data-dir /path/to/data [--upload] [--boo
 ```
 
 `--symbols`, `--full`, `--start`, `--end`, `--raw-dir`, `--concurrency` are
-also supported; `python -m data_tools.dukascopy download …` forwards to the
-native downloader unchanged. The pipeline is intentionally **not** a
+also supported. The pipeline is intentionally **not** a
 scheduler job — it is run standalone (weekly, Sunday night UTC) so its
 multi-GB peak memory never lands in the live-trading daemon:
 
@@ -443,8 +413,10 @@ with `--upload`.
 
 The FastAPI viewer uses these source names in `/api/data/download`:
 
-- `dukascopy` -> `python -m data_tools.downloaders.jforex_dl` with automatic fallback to `data_tools.dukascopy.native`
-- `jforex` -> `python -m data_tools.downloaders.jforex_dl` with automatic fallback to `data_tools.dukascopy.native`
+- `dukascopy` -> `python -m data_tools.dukascopy update` against `DATA_DIR`
+  without `--upload` (the in-repo pipeline; #488)
+- `jforex` -> same pipeline command; the retired spelling is normalised to
+  `dukascopy` at request time
 - `dolthub` -> `python -m data_tools.dolthub_manager update`
 - `yfinance` -> `python -m data_tools.downloaders.yfinance_dl`
   (`YFinanceDownloader`; CSV archives are additionally migrated via

@@ -747,31 +747,6 @@ def _consume_stub_hits(edge: str, nodeid: str) -> list[str]:
     return mine
 
 
-def test_jforex_classpath_resolution_cannot_reach_the_jnlp_endpoint(
-    monkeypatch, tmp_path: Path, request
-) -> None:
-    """The autouse stub turns an accidental JNLP bootstrap into a test failure (#381).
-
-    With no ``JFOREX_*`` override and no local jars, classpath resolution falls
-    through to ``_download_jforex_jars_from_jnlp``; the stubbed ``urlopen``
-    must stop it before any socket is opened.
-    """
-    from data_tools.downloaders import jforex_dl
-
-    monkeypatch.setattr(jforex_dl, "DATA_DIR", tmp_path)
-    for name in ("JFOREX_CLASSPATH", "JFOREX_JARS", "JFOREX_HOME"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(
-        "DUKASCOPY_JNLP_URL", "https://platform.dukascopy.com/demo/jforex.jnlp"
-    )
-
-    with pytest.raises(RuntimeError, match="must not fetch JForex SDK jars"):
-        jforex_dl._resolve_jforex_classpath_details()
-
-    (hit,) = _consume_stub_hits("jforex_dl.urlopen", request.node.nodeid)
-    assert request.node.nodeid in hit
-
-
 def test_dukascopy_native_fetch_is_stubbed_in_tests(request) -> None:
     """``_fetch_one`` is the single aiohttp edge to ``datafeed.dukascopy.com``."""
     import asyncio

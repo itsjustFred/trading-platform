@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { ArrowRight, Download, Loader2, RotateCcw } from "lucide-react";
 
@@ -24,59 +24,39 @@ const TIMEFRAME_OPTIONS = [
   "mn1",
 ];
 
+// The Dukascopy pipeline fetches bi5 M1 data and rebuilds every higher
+// timeframe from it, so only its published set is selectable (#488).
+const DUKASCOPY_TIMEFRAME_OPTIONS = ["m1", "m5", "m15", "h1", "h4", "d1", "w1"];
+const DUKASCOPY_TIMEFRAME_SET = new Set(DUKASCOPY_TIMEFRAME_OPTIONS);
+
 // The genesis-coverage endpoint proxies an external provider; debounced so typing
 // in the symbols field does not fire one request per keystroke.
 const COVERAGE_DEBOUNCE_MS = 400;
 
+// Canonical symbols the in-repo Dukascopy pipeline publishes, plus the
+// legacy spellings it still resolves (#488).
 const DUKASCOPY_INSTRUMENTS = [
   "EURUSD",
   "GBPUSD",
   "USDJPY",
-  "AUDUSD",
-  "USDCAD",
   "USDCHF",
-  "NZDUSD",
-  "EURGBP",
-  "EURJPY",
-  "GBPJPY",
-  "EURCHF",
-  "EURCAD",
-  "EURAUD",
-  "GBPCAD",
-  "GBPCHF",
-  "AUDJPY",
-  "AUDCAD",
-  "AUDCHF",
-  "AUDNZD",
-  "CADJPY",
-  "CHFJPY",
-  "NZDJPY",
-  "NZDCAD",
-  "NZDCHF",
-  "CADCHF",
+  "USDCAD",
+  "AUDUSD",
   "XAUUSD",
   "XAGUSD",
+  "NAS100",
+  "SP500",
   "US30",
-  "US500",
+  "DAX",
+  "EURO50",
+  "FTSE100",
+  "BRENT",
+  "CRUDE",
+  "US100",
   "USTEC",
-  "USA30IDXUSD",
-  "USA500IDXUSD",
-  "USATECHIDXUSD",
-  "DEUIDXEUR",
-  "GBRIDXGBP",
-  "AUSIDXAUD",
-  "FRAIDXEUR",
-  "ESPIDXEUR",
-  "HKGIDXHKD",
-  "EUSIDXEUR",
-  "CHEIDXCHF",
-  "JPNIDXJPY",
-  "UKOIL",
+  "US500",
   "USOIL",
-  "BRENTCMDUSD",
-  "LIGHTCMDUSD",
-  "DOLLARIDXUSD",
-  "VOLIDXUSD",
+  "UKOIL",
 ];
 
 function normalizeGenesisTimeframe(timeframe: string): string {
@@ -152,10 +132,6 @@ interface DownloadFormSnapshot {
   symbols: string;
   selectedTimeframes: string[];
   startDate: string;
-  batchSize: number;
-  pauseMs: number;
-  isDukascopy: boolean;
-  isDukascopyOrJForex: boolean;
   dukascopyMinStart: string;
 }
 
@@ -168,30 +144,15 @@ function validateDownloadForm(form: DownloadFormSnapshot): string | null {
     return "Select at least one timeframe.";
   }
   if (
-    form.isDukascopy &&
+    form.source === "dukascopy" &&
     form.dukascopyMinStart &&
     form.startDate &&
     form.startDate < form.dukascopyMinStart
   ) {
     return `Explicit start date must be on or after ${form.dukascopyMinStart} for all selected instruments and timeframes with Dukascopy coverage.`;
   }
-  if (
-    form.isDukascopy &&
-    (!Number.isFinite(form.batchSize) || form.batchSize < 1)
-  ) {
-    return "Batch Size must be at least 1.";
-  }
-  if (
-    form.isDukascopy &&
-    (!Number.isFinite(form.pauseMs) || form.pauseMs < 0)
-  ) {
-    return "Pause between batches must be 0 ms or greater.";
-  }
   return null;
 }
-
-/** Offer side / price type selector values. */
-type DownloadPriceTypeValue = "bid" | "ask" | "both";
 
 interface DownloadSourceFieldsProps {
   source: string;
@@ -231,7 +192,6 @@ function DownloadSourceFields({
           style={inputStyle}
         >
           <option value="dukascopy">Dukascopy</option>
-          <option value="jforex">JForex</option>
           <option value="yfinance">Yahoo Finance</option>
           <option value="huggingface">HuggingFace (OHLCV-1m)</option>
           <option value="alpaca">Alpaca</option>
@@ -311,235 +271,6 @@ function DownloadDateFields({
           value={endDate}
           onChange={(e) => onEndDateChange(e.target.value)}
           style={inputStyle}
-        />
-      </div>
-    </div>
-  );
-}
-
-interface DownloadAdvancedSettingsProps {
-  show: boolean;
-  onToggle: () => void;
-  batchSize: number;
-  pauseMs: number;
-  onBatchSizeChange: (value: number) => void;
-  onPauseMsChange: (value: number) => void;
-  inputStyle: CSSProperties;
-}
-
-function DownloadAdvancedSettings({
-  show,
-  onToggle,
-  batchSize,
-  pauseMs,
-  onBatchSizeChange,
-  onPauseMsChange,
-  inputStyle,
-}: Readonly<DownloadAdvancedSettingsProps>) {
-  return (
-    <div
-      style={{
-        display: "grid",
-        gap: "12px",
-        padding: "14px",
-        borderRadius: "16px",
-        border: "1px solid rgba(148, 163, 184, 0.16)",
-        background: "rgba(15, 23, 42, 0.56)",
-      }}
-    >
-      <button
-        type="button"
-        onClick={onToggle}
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: "12px",
-          border: "none",
-          background: "transparent",
-          color: "var(--color-text)",
-          padding: 0,
-          cursor: "pointer",
-          textAlign: "left",
-        }}
-      >
-        <div>
-          <div style={fieldLabelStyle}>Advanced settings</div>
-          <div
-            style={{
-              marginTop: "4px",
-              fontSize: "0.84rem",
-              color: "var(--color-text-muted)",
-            }}
-          >
-            Control Dukascopy batch concurrency and pacing.
-          </div>
-        </div>
-        <div
-          style={{
-            fontSize: "0.82rem",
-            color: "#7dd3fc",
-            fontWeight: 700,
-          }}
-        >
-          {show ? "Hide" : "Show"}
-        </div>
-      </button>
-
-      {show && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            gap: "14px",
-          }}
-        >
-          <div style={{ display: "grid", gap: "8px" }}>
-            <label htmlFor="download-batch-size" style={fieldLabelStyle}>
-              Batch Size
-            </label>
-            <input
-              id="download-batch-size"
-              type="number"
-              min={1}
-              value={batchSize}
-              onChange={(event) =>
-                onBatchSizeChange(
-                  Number.isFinite(event.target.valueAsNumber)
-                    ? Math.max(1, Math.floor(event.target.valueAsNumber))
-                    : 1,
-                )
-              }
-              style={inputStyle}
-            />
-            <div
-              style={{
-                fontSize: "0.76rem",
-                color: "var(--color-text-muted)",
-              }}
-            >
-              Maximum URLs fetched in one batch.
-            </div>
-          </div>
-
-          <div style={{ display: "grid", gap: "8px" }}>
-            <label htmlFor="download-pause-ms" style={fieldLabelStyle}>
-              Pause between batches (ms)
-            </label>
-            <input
-              id="download-pause-ms"
-              type="number"
-              min={0}
-              step={100}
-              value={pauseMs}
-              onChange={(event) =>
-                onPauseMsChange(
-                  Number.isFinite(event.target.valueAsNumber)
-                    ? Math.max(0, Math.floor(event.target.valueAsNumber))
-                    : 0,
-                )
-              }
-              style={inputStyle}
-            />
-            <div
-              style={{
-                fontSize: "0.76rem",
-                color: "var(--color-text-muted)",
-              }}
-            >
-              Applied after every batch; the downloader doubles it automatically
-              when rate-limit signals appear.
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-interface DownloadPriceTypeProps {
-  priceType: DownloadPriceTypeValue;
-  onPriceTypeChange: (value: DownloadPriceTypeValue) => void;
-  mergeTick: boolean;
-  mergeS1: boolean;
-  hasTickSelected: boolean;
-  hasS1Selected: boolean;
-  onMergeTickChange: (checked: boolean) => void;
-  onMergeS1Change: (checked: boolean) => void;
-}
-
-function DownloadPriceType({
-  priceType,
-  onPriceTypeChange,
-  mergeTick,
-  mergeS1,
-  hasTickSelected,
-  hasS1Selected,
-  onMergeTickChange,
-  onMergeS1Change,
-}: Readonly<DownloadPriceTypeProps>) {
-  return (
-    <div style={{ display: "grid", gap: "8px" }}>
-      <span id="download-price-type" style={fieldLabelStyle}>
-        Price type
-      </span>
-      <fieldset
-        aria-labelledby="download-price-type"
-        style={{
-          display: "flex",
-          gap: "10px",
-          flexWrap: "wrap",
-          border: "none",
-          margin: 0,
-          padding: 0,
-        }}
-      >
-        {(["bid", "ask", "both"] as const).map((option) => {
-          const active = priceType === option;
-          return (
-            <button
-              key={option}
-              type="button"
-              onClick={() => onPriceTypeChange(option)}
-              style={{
-                ...tfButtonStyle(active),
-                padding: "9px 14px",
-                textTransform: "uppercase",
-              }}
-            >
-              {option}
-            </button>
-          );
-        })}
-      </fieldset>
-      <div
-        style={{
-          display: "grid",
-          gap: "10px",
-          marginTop: "2px",
-        }}
-      >
-        <MergeOptionCard
-          checked={mergeTick}
-          disabled={!hasTickSelected}
-          label="Merge Bid & Ask for Tick data"
-          hint={
-            hasTickSelected
-              ? "When active, tick downloads ignore Price Type and store bid + ask together."
-              : "Select the tick timeframe to enable merged tick downloads."
-          }
-          onChange={onMergeTickChange}
-        />
-        <MergeOptionCard
-          checked={mergeS1}
-          disabled={!hasS1Selected}
-          label="Merge Bid & Ask for 1-Second (s1) data"
-          hint={
-            hasS1Selected
-              ? "When active, s1 downloads ignore Price Type and store bid + ask together."
-              : "Select the s1 timeframe to enable merged 1-second downloads."
-          }
-          onChange={onMergeS1Change}
         />
       </div>
     </div>
@@ -780,12 +511,6 @@ export function DownloadModal({
   );
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  const [priceType, setPriceType] = useState<DownloadPriceTypeValue>("bid");
-  const [mergeTick, setMergeTick] = useState(false);
-  const [mergeS1, setMergeS1] = useState(false);
-  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
-  const [batchSize, setBatchSize] = useState(10);
-  const [pauseMs, setPauseMs] = useState(1000);
   const [error, setError] = useState("");
   const [jobId, setJobId] = useState<string | null>(null);
   const [jobStatus, setJobStatus] = useState("idle");
@@ -802,9 +527,9 @@ export function DownloadModal({
   const [coverageResult, setCoverageResult] =
     useState<CoverageResult | null>(null);
 
-  const isDukascopy = source === "dukascopy";
-  const isJForex = source === "jforex";
-  const isDukascopyOrJForex = isDukascopy || isJForex;
+  // "jforex" was the retired spelling of the Dukascopy dataset; the backend
+  // still accepts it as an alias, but the picker only offers "dukascopy".
+  const isDukascopy = source === "dukascopy" || source === "jforex";
   const symbolsPlaceholder =
     source === "dolthub"
       ? "No symbol required"
@@ -939,17 +664,12 @@ export function DownloadModal({
   if (wasOpen !== open) {
     setWasOpen(open);
     if (open) {
-      setSource(defaultSource);
+      // Retired "jforex" defaults open as the Dukascopy pipeline source.
+      setSource(defaultSource === "jforex" ? "dukascopy" : defaultSource);
       setSymbols(defaultSymbols);
       setSelectedTimeframes(normalizedDefaultTimeframes);
       setStartDate("");
       setEndDate("");
-      setPriceType("bid");
-      setMergeTick(false);
-      setMergeS1(false);
-      setShowAdvancedSettings(false);
-      setBatchSize(10);
-      setPauseMs(1000);
       setError("");
       setJobId(null);
       setJobStatus("idle");
@@ -1030,8 +750,23 @@ export function DownloadModal({
     );
   };
 
-  const hasTickSelected = selectedTimeframes.includes("tick");
-  const hasS1Selected = selectedTimeframes.includes("s1");
+  const handleSourceChange = (value: string) => {
+    setSource(value);
+    if (value === "dukascopy") {
+      // The pipeline only publishes its own timeframe set; drop selections
+      // (e.g. tick/s1/m30/mn1 carried over from another source) that it
+      // cannot serve instead of failing the request later.
+      setSelectedTimeframes((prev) =>
+        prev.filter((tf) =>
+          DUKASCOPY_TIMEFRAME_SET.has(normalizeGenesisTimeframe(tf)),
+        ),
+      );
+    }
+  };
+
+  const timeframeOptions = isDukascopy
+    ? DUKASCOPY_TIMEFRAME_OPTIONS
+    : TIMEFRAME_OPTIONS;
 
   const resetStream = () => {
     setJobId(null);
@@ -1047,10 +782,6 @@ export function DownloadModal({
       symbols,
       selectedTimeframes,
       startDate,
-      batchSize,
-      pauseMs,
-      isDukascopy,
-      isDukascopyOrJForex,
       dukascopyMinStart,
     });
     if (validationError) {
@@ -1065,14 +796,6 @@ export function DownloadModal({
         timeframes: selectedTimeframes.join(","),
         start: startDate || undefined,
         end: endDate || undefined,
-        // Preferred new field
-        offer_side: isDukascopyOrJForex ? priceType : undefined,
-        // Legacy compatibility
-        price_type: isDukascopyOrJForex ? priceType : undefined,
-        merge_tick: isDukascopy ? mergeTick : undefined,
-        merge_s1: isDukascopy ? mergeS1 : undefined,
-        batch_size: isDukascopy ? batchSize : undefined,
-        pause_ms: isDukascopy ? pauseMs : undefined,
       });
       onTaskStarted?.(res.task_id);
       showToast(
@@ -1151,7 +874,7 @@ export function DownloadModal({
               <DownloadSourceFields
                 source={source}
                 symbols={symbols}
-                onSourceChange={setSource}
+                onSourceChange={handleSourceChange}
                 onSymbolsChange={setSymbols}
                 inputStyle={inputStyle}
                 isDukascopy={isDukascopy}
@@ -1183,7 +906,7 @@ export function DownloadModal({
                         padding: 0,
                       }}
                     >
-                      {TIMEFRAME_OPTIONS.map((tf) => (
+                      {timeframeOptions.map((tf) => (
                         <button
                           key={tf}
                           type="button"
@@ -1196,31 +919,19 @@ export function DownloadModal({
                     </fieldset>
                   </div>
 
-                  {isDukascopyOrJForex && (
-                    <DownloadPriceType
-                      priceType={priceType}
-                      onPriceTypeChange={setPriceType}
-                      mergeTick={mergeTick}
-                      mergeS1={mergeS1}
-                      hasTickSelected={hasTickSelected}
-                      hasS1Selected={hasS1Selected}
-                      onMergeTickChange={setMergeTick}
-                      onMergeS1Change={setMergeS1}
-                    />
-                  )}
-
                   {isDukascopy && (
-                    <DownloadAdvancedSettings
-                      show={showAdvancedSettings}
-                      onToggle={() =>
-                        setShowAdvancedSettings((current) => !current)
-                      }
-                      batchSize={batchSize}
-                      pauseMs={pauseMs}
-                      onBatchSizeChange={setBatchSize}
-                      onPauseMsChange={setPauseMs}
-                      inputStyle={inputStyle}
-                    />
+                    <div
+                      style={{
+                        fontSize: "0.8rem",
+                        color: "var(--color-text-muted)",
+                        lineHeight: 1.6,
+                      }}
+                    >
+                      Dukascopy downloads run the in-repo pipeline: it fetches
+                      minute data and publishes every supported timeframe with
+                      both bid and ask sides. Tick, 1-second, 30-minute and
+                      monthly data are not available from this source.
+                    </div>
                   )}
 
                   <DownloadDateFields
@@ -1439,61 +1150,3 @@ export function DownloadModal({
     </Modal>
   );
 }
-
-const MergeOptionCard = memo(function MergeOptionCard({
-  checked,
-  disabled,
-  label,
-  hint,
-  onChange,
-}: {
-  checked: boolean;
-  disabled: boolean;
-  label: string;
-  hint: string;
-  onChange: (checked: boolean) => void;
-}) {
-  return (
-    <label
-      style={{
-        display: "flex",
-        alignItems: "flex-start",
-        gap: "12px",
-        padding: "14px 16px",
-        borderRadius: "16px",
-        border: `1px solid ${checked ? "rgba(96, 165, 250, 0.3)" : "rgba(148, 163, 184, 0.18)"}`,
-        background: checked
-          ? "rgba(37, 99, 235, 0.12)"
-          : "rgba(15, 23, 42, 0.58)",
-        cursor: disabled ? "not-allowed" : "pointer",
-        opacity: disabled ? 0.58 : 1,
-      }}
-    >
-      <input
-        type="checkbox"
-        aria-label={label}
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-        style={{ marginTop: "2px" }}
-      />
-      <div style={{ display: "grid", gap: "4px" }}>
-        <div
-          style={{ fontWeight: 700, color: "var(--color-text)" }}
-          aria-hidden
-        >
-          {label}
-        </div>
-        <div
-          style={{
-            fontSize: "0.78rem",
-            color: "var(--color-text-muted)",
-            lineHeight: 1.6,
-          }}
-        >
-          {hint}
-        </div>
-      </div>
-    </label>
-  );
-});
