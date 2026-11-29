@@ -2535,14 +2535,46 @@ def _normalize_backtest_sort(value: str) -> str:
     return "created_at"
 
 
+#: Backtest-list sort fields whose payload value is a measurement: ``None``
+#: (or a non-finite leftover) means "not measured" and must sort last in BOTH
+#: directions, never as a fabricated 0.0.
+_BACKTEST_MEASURED_SORT_FIELDS = {
+    "trade_count",
+    "win_rate",
+    "total_return",
+    "sharpe_ratio",
+    "cagr",
+    "psr",
+    "p_value",
+    "max_drawdown",
+}
+
+
 def _backtest_sort_key(item: dict[str, Any], sort_field: str) -> Any:
     if sort_field in {"trade_count"}:
         return int(item.get(sort_field, 0) or 0)
     if sort_field == "win_rate":
-        return _normalize_win_rate(item.get("win_rate")) or 0.0
+        return _normalize_win_rate(item.get("win_rate"))
     if sort_field in {"total_return", "sharpe_ratio", "cagr", "psr", "p_value", "max_drawdown"}:
-        return float(item.get(sort_field, 0.0) or 0.0)
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        numeric = _safe_float(value, float("nan"))
+        return numeric if math.isfinite(numeric) else None
     return str(item.get(sort_field, "") or "")
+
+
+def _measured_last_sort_key(value: Any, *, descending: bool) -> tuple[int, float]:
+    """Ascending key that keeps unmeasured values last in both directions.
+
+    ``(0, oriented)`` for a measurement — negated when descending so the
+    ascending sort still yields largest-first — and ``(1, 0.0)`` for unknown,
+    which sorts after every measured value either way.
+    """
+    numeric = _safe_float(value, float("nan")) if value is not None else float("nan")
+    if not math.isfinite(numeric):
+        return (1, 0.0)
+    return (0, -numeric if descending else numeric)
 
 
 def _normalize_portfolio_sort(value: str) -> str:
@@ -2568,13 +2600,29 @@ def _normalize_portfolio_sort(value: str) -> str:
     return "created_at"
 
 
+_PORTFOLIO_MEASURED_SORT_FIELDS = {
+    "trade_count",
+    "total_return",
+    "sharpe_ratio",
+    "psr",
+    "p_value",
+    "cagr",
+    "max_drawdown",
+    "win_rate",
+}
+
+
 def _portfolio_sort_key(item: dict[str, Any], sort_field: str) -> Any:
     if sort_field in {"trade_count"}:
         return int(_safe_float(item.get("trade_count"), 0))
     if sort_field == "created_at":
         return str(item.get("created_at") or "")
-    if sort_field in {"total_return", "sharpe_ratio", "psr", "p_value", "cagr", "max_drawdown", "win_rate"}:
-        return float(_safe_float(item.get(sort_field), 0.0))
+    if sort_field in _PORTFOLIO_MEASURED_SORT_FIELDS:
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        numeric = _safe_float(value, float("nan"))
+        return numeric if math.isfinite(numeric) else None
     return str(item.get(sort_field) or "")
 
 
@@ -3853,6 +3901,16 @@ def _backtest_fingerprint(item: dict[str, Any]) -> str:
 def _backtest_meta_list_sorted(sort_field: str, order: str) -> list[dict[str, Any]]:
     items = _snapshot_backtest_meta_cache()
     reverse = order == "desc"
+    if sort_field in _BACKTEST_MEASURED_SORT_FIELDS:
+        # Unmeasured metrics sort last in BOTH directions (never as 0.0).
+        # Stable two-pass keeps the id tiebreak in the requested direction.
+        items.sort(key=lambda item: str(item.get("id") or ""), reverse=reverse)
+        items.sort(
+            key=lambda item: _measured_last_sort_key(
+                _backtest_sort_key(item, sort_field), descending=reverse
+            )
+        )
+        return items
     items.sort(
         key=lambda item: (_backtest_sort_key(item, sort_field), str(item.get("id") or "")),
         reverse=reverse,
@@ -7044,47 +7102,63 @@ def _compute_portfolio_contributions(
     return contributions
 
 
-def _empty_contribution_metrics() -> dict[str, float]:
+def _empty_contribution_metrics() -> dict[str, float | None]:
+    # None, not 0/1: a component with no linked stats has *unmeasured* metrics,
+    # and the fold must skip them rather than average a fabricated zero in.
     return {
-        "sharpe_ratio": 0.0,
-        "psr": 0.0,
-        "p_value": 1.0,
-        "max_drawdown": 0.0,
-        "win_rate": 0.0,
-        "cagr": 0.0,
-        "total_return": 0.0,
+        "sharpe_ratio": None,
+        "psr": None,
+        "p_value": None,
+        "max_drawdown": None,
+        "win_rate": None,
+        "cagr": None,
+        "total_return": None,
     }
 
 
 def _collect_component_contribution_metrics(
     components: list[dict[str, Any]],
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, float | None]]:
     """Load per-component stats from the linked backtest results."""
-    component_metrics: dict[str, dict[str, float]] = {}
+    component_metrics: dict[str, dict[str, float | None]] = {}
     for component in components:
         component_id = str(component.get("component_id") or "").strip()
         if not component_id:
             continue
         raw_win_rate = _normalize_win_rate(component.get("win_rate"))
         metrics = _empty_contribution_metrics()
-        metrics["win_rate"] = raw_win_rate if raw_win_rate is not None else 0.0
+        metrics["win_rate"] = raw_win_rate
         backtest_id = str(component.get("backtest_id") or "").strip()
         if backtest_id:
             result = _load_result(backtest_id)
             if result is not None:
                 try:
                     raw = legacy_viewer._canonical_stats_from_result(result)
-                    max_drawdown = abs(
-                        _safe_float(raw.get("max_drawdown_pct"), _safe_float(raw.get("max_drawdown"), 0.0))
-                    )
+                    if "max_drawdown_pct" in raw:
+                        drawdown_value = _optional_float(
+                            resolve_defined_stat(raw, "max_drawdown_pct", None)
+                        )
+                    else:
+                        drawdown_value = _optional_float(raw.get("max_drawdown"))
                     metrics = {
-                        "sharpe_ratio": _safe_float(raw.get("sharpe_ratio"), 0.0),
-                        "psr": _safe_float(raw.get("psr"), 0.0),
-                        "p_value": _safe_float(raw.get("p_value"), 1.0),
-                        "max_drawdown": max_drawdown,
-                        "win_rate": _normalize_win_rate(raw.get("win_rate")) or 0.0,
-                        "cagr": _safe_float(raw.get("cagr"), 0.0),
-                        "total_return": _safe_float(raw.get("total_return"), 0.0),
+                        # resolve_defined_stat honours undefined_metrics: a QS
+                        # failure publishes sharpe_ratio as null and named, so
+                        # the contribution fold skips it instead of averaging 0.
+                        "sharpe_ratio": _optional_float(
+                            resolve_defined_stat(raw, "sharpe_ratio", None)
+                        ),
+                        "psr": _optional_float(resolve_defined_stat(raw, "psr", None)),
+                        "p_value": _optional_float(resolve_defined_stat(raw, "p_value", None)),
+                        "max_drawdown": (
+                            abs(drawdown_value) if drawdown_value is not None else None
+                        ),
+                        "win_rate": _normalize_win_rate(
+                            resolve_defined_stat(raw, "win_rate", None)
+                        ),
+                        "cagr": _optional_float(resolve_defined_stat(raw, "cagr", None)),
+                        "total_return": _optional_float(
+                            resolve_defined_stat(raw, "total_return", None)
+                        ),
                     }
                 except Exception as exc:
                     logger.warning(
@@ -7193,7 +7267,10 @@ def _derived_contribution(
 
 
 def _fold_contribution_values(
-    bucket: dict[str, Any], component: dict[str, Any], metrics: dict[str, float], weight: float
+    bucket: dict[str, Any],
+    component: dict[str, Any],
+    metrics: dict[str, float | None],
+    weight: float,
 ) -> None:
     return_contribution = _derived_contribution(
         component.get("return_contribution"),
@@ -7210,31 +7287,44 @@ def _fold_contribution_values(
     )
 
 
+#: Metrics folded per-component into a weighted group average. ``None`` means
+#: unmeasured: it is skipped for THAT metric only, so an unknown Sharpe does
+#: not drag the group's Sharpe to 0 while its measured siblings still count.
+_FOLDABLE_CONTRIBUTION_METRICS = (
+    "sharpe_ratio",
+    "psr",
+    "p_value",
+    "max_drawdown",
+    "win_rate",
+    "cagr",
+    "total_return",
+)
+
+
 def _fold_metric_sums(
-    bucket: dict[str, Any], metrics: dict[str, float], weight: float
+    bucket: dict[str, Any], metrics: dict[str, float | None], weight: float
 ) -> None:
     """Accumulate weighted metric sums into the group bucket."""
     metric_weight = max(weight, 0.000001)
     bucket["metric_weight"] = _safe_float(bucket.get("metric_weight"), 0.0) + metric_weight
-    bucket["sharpe_sum"] = _safe_float(bucket.get("sharpe_sum"), 0.0) + _safe_float(
-        metrics.get("sharpe_ratio"), 0.0
-    ) * metric_weight
-    bucket["psr_sum"] = _safe_float(bucket.get("psr_sum"), 0.0) + _safe_float(
-        metrics.get("psr"), 0.0
-    ) * metric_weight
-    bucket["p_value_sum"] = _safe_float(bucket.get("p_value_sum"), 0.0) + _safe_float(
-        metrics.get("p_value"), 1.0
-    ) * metric_weight
-    bucket["max_drawdown_sum"] = _safe_float(bucket.get("max_drawdown_sum"), 0.0) + abs(
-        _safe_float(metrics.get("max_drawdown"), 0.0)
-    ) * metric_weight
-    bucket["win_rate_sum"] = _safe_float(bucket.get("win_rate_sum"), 0.0) + (
-        _normalize_win_rate(metrics.get("win_rate")) or 0.0
-    ) * metric_weight
-    bucket["cagr_sum"] = _safe_float(bucket.get("cagr_sum"), 0.0) + _safe_float(metrics.get("cagr"), 0.0) * metric_weight
-    bucket["total_return_sum"] = _safe_float(bucket.get("total_return_sum"), 0.0) + _safe_float(
-        metrics.get("total_return"), 0.0
-    ) * metric_weight
+    for key in _FOLDABLE_CONTRIBUTION_METRICS:
+        numeric = _optional_float(metrics.get(key))
+        if numeric is None:
+            continue
+        if key == "max_drawdown":
+            numeric = abs(numeric)
+        bucket[f"{key}_sum"] = _safe_float(bucket.get(f"{key}_sum"), 0.0) + numeric * metric_weight
+        bucket[f"{key}_weight"] = (
+            _safe_float(bucket.get(f"{key}_weight"), 0.0) + metric_weight
+        )
+
+
+def _folded_metric(bucket: dict[str, Any], key: str) -> float | None:
+    """Weighted mean of one folded metric, or None when nothing was measured."""
+    weight = _safe_float(bucket.get(f"{key}_weight"), 0.0)
+    if weight <= 0:
+        return None
+    return _safe_float(bucket.get(f"{key}_sum"), 0.0) / weight
 
 
 def _accumulate_trade_pnls(
@@ -7295,13 +7385,12 @@ def _portfolio_contribution_payload(
     drawdown_pct = 0.0 if total_drawdown == 0 else (drawdown_value / total_drawdown) * 100.0
     pnl_value = _safe_float(bucket.get("pnl_total"), 0.0)
     pnl_pct = 0.0 if total_pnl == 0 else (pnl_value / total_pnl) * 100.0
-    metric_weight = _safe_float(bucket.get("metric_weight"), 0.0) or 1.0
-    sharpe_ratio = _safe_float(bucket.get("sharpe_sum"), 0.0) / metric_weight
-    psr = _safe_float(bucket.get("psr_sum"), 0.0) / metric_weight
-    p_value = _safe_float(bucket.get("p_value_sum"), 1.0) / metric_weight
-    max_drawdown = _safe_float(bucket.get("max_drawdown_sum"), 0.0) / metric_weight
-    metric_win_rate = _safe_float(bucket.get("win_rate_sum"), 0.0) / metric_weight
-    cagr = _safe_float(bucket.get("cagr_sum"), 0.0) / metric_weight
+    sharpe_ratio = _folded_metric(bucket, "sharpe_ratio")
+    psr = _folded_metric(bucket, "psr")
+    p_value = _folded_metric(bucket, "p_value")
+    max_drawdown = _folded_metric(bucket, "max_drawdown")
+    metric_win_rate = _folded_metric(bucket, "win_rate")
+    cagr = _folded_metric(bucket, "cagr")
     display_value = _portfolio_contribution_display_value(
         bucket, group, str(bucket.get("group_value") or "")
     )
@@ -7319,13 +7408,15 @@ def _portfolio_contribution_payload(
         "drawdown_contribution": round(drawdown_value, 8),
         "drawdown_contribution_pct": round(drawdown_pct, 3),
         "trade_count": trade_count,
-        "win_rate": round(metric_win_rate * 100.0, 2),
+        "win_rate": (
+            round(metric_win_rate * 100.0, 2) if metric_win_rate is not None else None
+        ),
         "wins": wins,
         "sharpe_ratio": _round_optional(sharpe_ratio, 6),
         "psr": _round_optional(psr, 6),
         "p_value": _round_optional(p_value, 6),
-        "max_drawdown": round(max_drawdown, 6),
-        "cagr": round(cagr, 6),
+        "max_drawdown": _round_optional(max_drawdown, 6),
+        "cagr": _round_optional(cagr, 6),
         "pnl_total": round(pnl_value, 6),
         "pnl_contribution": round(pnl_value, 6),
         "pnl_contribution_pct": round(pnl_pct, 3),
@@ -12419,9 +12510,19 @@ async def list_portfolios(
     normalized_order = _normalize_order(order, default="desc")
     summaries = _snapshot_portfolio_meta_cache()
     summaries = _filter_portfolios_by_name(summaries, name)
+    descending = normalized_order == "desc"
+    if normalized_sort in _PORTFOLIO_MEASURED_SORT_FIELDS:
+        # Unmeasured metrics sort last in BOTH directions (never as 0.0).
+        summaries.sort(key=lambda item: str(item.get("id") or ""), reverse=descending)
+        summaries.sort(
+            key=lambda item: _measured_last_sort_key(
+                _portfolio_sort_key(item, normalized_sort), descending=descending
+            )
+        )
+        return summaries
     summaries.sort(
         key=lambda item: (_portfolio_sort_key(item, normalized_sort), str(item.get("id") or "")),
-        reverse=normalized_order == "desc",
+        reverse=descending,
     )
     return summaries
 

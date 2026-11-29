@@ -4478,6 +4478,61 @@ def test_backtests_list_filters_and_sorts_new_stat_fields(viewer_client, monkeyp
     assert payload["items"][0]["id"] == "bt-a"
 
 
+def test_backtests_list_sorts_unmeasured_metrics_last_in_both_directions(
+    viewer_client, monkeypatch
+):
+    """A null sharpe_ratio is 'not measured', not a measured 0: it sorts after
+    every measured value ascending AND descending."""
+    import viewer.main as viewer_app_module
+
+    def _row(row_id: str, sharpe: float | None) -> dict:
+        return {
+            "id": row_id,
+            "engine": "vectorbt",
+            "strategy_name": row_id,
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "total_return": 0.10,
+            "cagr": 0.08,
+            "sharpe_ratio": sharpe,
+            "psr": 0.5,
+            "p_value": 0.2,
+            "max_drawdown": -0.10,
+            "trade_count": 5,
+            "created_at": "2026-03-07T15:00:00Z",
+        }
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "list_backtest_metadata_rows",
+        lambda: [
+            _row("bt-unknown", None),
+            _row("bt-neg", -0.5),
+            _row("bt-pos", 0.2),
+        ],
+    )
+    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
+        viewer_app_module._BACKTEST_META_CACHE.clear()
+
+    desc = viewer_client.get("/api/backtests?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    assert [item["id"] for item in desc.json()["items"]] == [
+        "bt-pos",
+        "bt-neg",
+        "bt-unknown",
+    ]
+
+    asc = viewer_client.get("/api/backtests?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [item["id"] for item in asc.json()["items"]] == [
+        "bt-neg",
+        "bt-pos",
+        "bt-unknown",
+    ]
+
+
 def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
 
@@ -5414,6 +5469,78 @@ def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, mon
     assert row["drawdown_contribution"] == pytest.approx(0.06, abs=1e-9)
     assert row["cagr"] == pytest.approx(0.24, abs=1e-9)
     assert row["trade_count"] == 1
+
+
+def test_portfolio_contributions_keep_unmeasured_metrics_null(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A component whose sharpe_ratio is undefined must not average in as 0."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "portfolio-contrib-unknown.json").write_text(
+        json.dumps(
+            {
+                "id": "portfolio-contrib-unknown",
+                "name": "Unknown Metrics",
+                "account_capital": 100000.0,
+                "components": [
+                    {
+                        "component_id": "component-unknown",
+                        "strategy_name": "Unknown Strat",
+                        "symbol": "AAPL",
+                        "timeframe": "1h",
+                        "weight": 1.0,
+                        "risk_config": {},
+                        "settings": {},
+                        "backtest_id": "unknown-backtest",
+                    }
+                ],
+                "trades": [],
+                "combined_stats": {"total_return": 0.1, "max_drawdown": 0.1},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_load_result",
+        lambda backtest_id: (
+            SimpleNamespace(stats={}, trades=[]) if backtest_id == "unknown-backtest" else None
+        ),
+    )
+    monkeypatch.setattr(
+        viewer_app_module.legacy_viewer,
+        "_canonical_stats_from_result",
+        lambda _result: {
+            "total_return": 0.1,
+            "max_drawdown_pct": 0.1,
+            "sharpe_ratio": None,
+            "undefined_metrics": ["sharpe_ratio"],
+            "psr": None,
+            "p_value": None,
+            "win_rate": 0.5,
+            "cagr": 0.2,
+        },
+    )
+
+    response = viewer_client.get(
+        "/api/portfolios/portfolio-contrib-unknown/contributions?group_by=strategy"
+    )
+    assert response.status_code == 200
+    row = response.json()[0]
+    assert row["sharpe_ratio"] is None
+    assert row["psr"] is None
+    assert row["p_value"] is None
+    assert row["cagr"] == pytest.approx(0.2, abs=1e-9)
+    assert row["win_rate"] == pytest.approx(50.0, abs=1e-9)
 
 
 def test_remove_empty_portfolios_endpoint_removes_only_empty(viewer_client, monkeypatch, tmp_path):

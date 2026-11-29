@@ -350,6 +350,55 @@ def load_strategy_meta(
     return dict(meta) if isinstance(meta, dict) else {}
 
 
+def load_strategy_meta_strict(
+    path: Path, strategies_dir: Path | None = None
+) -> dict[str, Any]:
+    """Like :func:`load_strategy_meta`, but raises when metadata cannot load.
+
+    Listing-time lookups stay lenient (``{}`` for anything unreadable or
+    dynamic); engine runs need the opposite: a strategy whose ``STRATEGY_META``
+    cannot be read must not silently run on caller-supplied overrides alone.
+    A module with no ``STRATEGY_META`` assignment is legitimate and returns
+    ``{}`` — only unreadable source, invalid syntax, or a present-but-not-a-
+    literal-dict assignment is an error.
+    """
+    source = _contained_strategy_source(path, strategies_dir or DEFAULT_STRATEGIES_DIR)
+    if source is None:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: strategy source is "
+            "unreadable or outside its allowed directory"
+        )
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: invalid Python syntax ({exc})"
+        ) from exc
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        if not any(
+            isinstance(target, ast.Name) and target.id == "STRATEGY_META" for target in targets
+        ):
+            continue
+        try:
+            value = ast.literal_eval(node.value)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META is not a "
+                "literal dict"
+            ) from exc
+        if not isinstance(value, dict):
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META is not a dict"
+            )
+        return dict(value)
+    return {}
+
+
 def read_strategy_source(path: Path, strategies_dir: Path | None = None) -> str | None:
     """Return a strategy file's source without executing it.
 

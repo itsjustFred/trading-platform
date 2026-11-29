@@ -1796,19 +1796,41 @@ class TestProtectiveExitGapHelpers:
         assert (kind, gapped) == ("stop", False)
 
 
-def test_resolve_strategy_parameters_warns_when_meta_read_fails(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+def test_resolve_strategy_parameters_raises_when_meta_cannot_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A strategy-meta read that raises must warn, not silently drop defaults."""
-    import logging
-
+    """A strategy-meta load failure must name the strategy and the cause."""
     from runner.engines import base as engine_base
+
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text("STRATEGY_META = {}\n")
 
     def _boom(*args: object, **kwargs: object) -> dict:
         raise RuntimeError("meta exploded")
 
-    monkeypatch.setattr(engine_base, "load_strategy_meta", _boom)
-    with caplog.at_level(logging.WARNING):
-        params = engine_base.resolve_strategy_parameters(tmp_path / "strategy.py", {"x": 1})
-    assert params == {"x": 1}
-    assert "Could not load strategy meta" in caplog.text
+    monkeypatch.setattr(engine_base, "load_strategy_meta_strict", _boom)
+    with pytest.raises(ValueError, match="meta exploded") as excinfo:
+        engine_base.resolve_strategy_parameters(strategy_path, {"x": 1})
+    assert str(strategy_path) in str(excinfo.value)
+
+
+def test_resolve_strategy_parameters_rejects_non_literal_meta(tmp_path: Path) -> None:
+    """A present-but-dynamic STRATEGY_META is a load failure, not 'no defaults'."""
+    from runner.engines import base as engine_base
+
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text("STRATEGY_META = object()\n")
+
+    with pytest.raises(ValueError, match="STRATEGY_META") as excinfo:
+        engine_base.resolve_strategy_parameters(strategy_path, {"x": 1})
+    assert str(strategy_path) in str(excinfo.value)
+
+
+def test_resolve_strategy_parameters_allows_missing_meta(tmp_path: Path) -> None:
+    """A strategy with no STRATEGY_META legitimately has no parameter defaults."""
+    from runner.engines import base as engine_base
+
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text("def generate_signals(df, params):\n    return None\n")
+
+    assert engine_base.resolve_strategy_parameters(strategy_path, {"x": 1}) == {"x": 1}

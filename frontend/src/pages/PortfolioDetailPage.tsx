@@ -257,6 +257,15 @@ export function PortfolioDetailPage() {
         const right = b[contributionSort.key];
         const leftNum = toFiniteNumber(left);
         const rightNum = toFiniteNumber(right);
+        // Every column but group_value is numeric. An unmeasured metric
+        // (null) sorts after every measured value in both directions — it is
+        // not a measured 0.
+        const numericColumn = contributionSort.key !== "group_value";
+        if (numericColumn) {
+          if (leftNum == null && rightNum == null) return 0;
+          if (leftNum == null) return 1;
+          if (rightNum == null) return -1;
+        }
         if (leftNum != null && rightNum != null) {
           return contributionSort.direction === "asc"
             ? leftNum - rightNum

@@ -1293,7 +1293,7 @@ def test_one_sided_p_value_failure_is_logged_with_traceback(caplog):
 
 
 def test_safe_qs_failure_is_logged_with_traceback(caplog):
-    """A QuantStats failure degrades to 0.0 but must not be silent."""
+    """A QuantStats failure is unknown (None), not a measured 0.0."""
     import logging
 
     import pandas as pd
@@ -1304,6 +1304,24 @@ def test_safe_qs_failure_is_logged_with_traceback(caplog):
         raise RuntimeError("qs exploded")
 
     with caplog.at_level(logging.DEBUG, logger="runner.stats"):
-        assert stats_module._safe_qs(boom, pd.Series([0.01, -0.02])) == 0.0
+        assert stats_module._safe_qs(boom, pd.Series([0.01, -0.02])) is None
     record = next(r for r in caplog.records if "QuantStats" in r.getMessage())
     assert record.exc_info is not None
+
+
+def test_quantstats_metric_failure_publishes_undefined_not_zero(monkeypatch):
+    """A failed QS metric must be named undefined so consumers render n/a."""
+    import runner.stats as stats_module
+
+    def boom(returns, **kwargs):
+        raise RuntimeError("qs exploded")
+
+    monkeypatch.setattr(stats_module.qs.stats, "sharpe", boom)
+    curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
+
+    stats = compute_stats([], equity_curve=curve)
+
+    assert stats["sharpe_ratio"] is None
+    assert "sharpe_ratio" in stats["undefined_metrics"]
+    assert stats["sortino_ratio"] is not None
+    assert "sortino_ratio" not in stats["undefined_metrics"]

@@ -259,6 +259,12 @@ def compute_stats(
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
+                # A failed QS call is unknown, not a measured 0: name it so
+                # consumers render n/a and rankers treat it as unrankable.
+                if sharpe_ratio is None:
+                    undefined_metrics.add("sharpe_ratio")
+                if sortino_ratio is None:
+                    undefined_metrics.add("sortino_ratio")
                 psr = _probabilistic_sharpe(returns_series, sharpe_ratio)
         else:
             if return_frequency == "daily" and len(daily_returns) > 1:
@@ -1031,18 +1037,18 @@ def _safe_calmar_ratio(annualized_return: float, max_drawdown_pct: float) -> flo
     return float(annualized_return) / drawdown
 
 
-def _safe_qs(func, returns: pd.Series, **kwargs) -> float:
-    """Safely call a quantstats function, returning 0.0 on failure."""
+def _safe_qs(func, returns: pd.Series, **kwargs) -> float | None:
+    """Safely call a quantstats function; ``None`` means "unknown", not 0."""
     try:
         result = func(returns, **kwargs)
         if result is None or (
             isinstance(result, float) and (math.isnan(result) or math.isinf(result))
         ):
-            return 0.0
+            return None
         return float(result)
-    except Exception as e:  # except-kind: best-effort - QuantStats failure degrades to 0.0
+    except Exception as e:  # except-kind: best-effort - QuantStats failure is unknown, not 0.0
         logger.debug("QuantStats %s failed: %s", func.__name__, e, exc_info=True)
-        return 0.0
+        return None
 
 
 # ─── Manual fallback helpers ─────────────────────────────────────────────────
@@ -1210,7 +1216,11 @@ def _daily_returns_from_equity_curve(
 
 
 def _one_sided_p_value(returns: list[float]) -> float:
-    """Compute the one-sided p-value for mean returns > 0; return 1.0 on failure."""
+    """One-sided p-value for mean returns > 0.
+
+    1.0 on failure/empty input is intentional: it is the conservative
+    "no evidence against the null" publication, never a fabricated significance.
+    """
     try:
         clean_returns = [float(value) for value in returns if pd.notna(value)]
         if not clean_returns:
@@ -1305,7 +1315,7 @@ def _sortino_manual(
 
 
 def _probabilistic_sharpe(
-    returns_series: pd.Series, _sharpe_unused: float, sr_benchmark: float = 0.0
+    returns_series: pd.Series, _sharpe_unused: float | None, sr_benchmark: float = 0.0
 ) -> float | None:
     """Probabilistic Sharpe Ratio using returns series (QuantStats path).
     PSR = Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))
@@ -1329,7 +1339,7 @@ def _probabilistic_sharpe(
 
 
 def _probabilistic_sharpe_manual(
-    returns: list[float], _sharpe_unused: float, sr_benchmark: float = 0.0
+    returns: list[float], _sharpe_unused: float | None, sr_benchmark: float = 0.0
 ) -> float | None:
     """PSR from raw returns list (manual fallback). Uses per-observation SR."""
     n = len(returns)

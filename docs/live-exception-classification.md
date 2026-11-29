@@ -157,7 +157,7 @@ These broad handlers landed on main while this classification was in review, and
 | `runner/backtest_grid.py` | loop-survival / best-effort | cell failures become `failed` rows with traceback; SQLite persist is secondary to the saved JSON (warning + traceback) |
 | `runner/backtest_matrix.py` | loop-survival | per-cell and per-strategy failures are logged and recorded as error/failed rows; unloadable strategy meta becomes `skipped_unavailable` |
 | `runner/cli.py` | loop-survival / best-effort | an unreadable OHLCV file is logged with traceback and the all-symbols check refuses to fabricate a date range; SQLite persist is secondary to the saved JSON |
-| `runner/engines/base.py` | best-effort | strategy-meta read failure falls back to overrides only (warning + traceback; flagged for maintainer review — failing closed would change runs) |
+| `runner/engines/base.py` | propagate | strategy-meta load failure is re-raised as a `ValueError` naming the strategy and the cause — running on overrides alone would silently drop `STRATEGY_META.parameters` defaults |
 | `runner/engines/native_adapter.py` | best-effort | unparseable config dates degrade to `duration_days=0` in run meta |
 | `runner/engines/vectorbt_adapter.py` | propagate | per-symbol failures are collected and re-raised as one aggregate `RuntimeError` with per-symbol tracebacks |
 | `runner/grid_tester.py` | loop-survival | a failing grid cell returns an `error` row; the grid continues |
@@ -165,4 +165,4 @@ These broad handlers landed on main while this classification was in review, and
 | `runner/llm_providers/nim_provider.py` | propagate | error metadata is recorded, then the exception re-raises |
 | `runner/portfolio_optimizer.py` | propagate | equity-curve load failure is wrapped in `ValueError` naming the backtest id |
 | `runner/slippage.py` | best-effort | an undescribable slippage model is treated as cost-declaring (conservative) |
-| `runner/stats.py` | best-effort | metric fallbacks degrade to documented sentinels (`None`, `0.0`, `1.0`) with debug-level tracebacks; the plausible-number defaults (`_safe_qs` → `0.0`, `_one_sided_p_value` → `1.0`) are flagged for maintainer review |
+| `runner/stats.py` | best-effort | metric fallbacks degrade to documented sentinels (`None`, `0.0`, `1.0`) with debug-level tracebacks; `_safe_qs` → `None` (unknown, named in `undefined_metrics`), `_one_sided_p_value` → `1.0` (conservative "no evidence against the null") |
