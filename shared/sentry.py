@@ -124,6 +124,10 @@ def initialize_sentry(
     vars after the first call will not re-enable Sentry - restart instead.
     An explicit ``config=`` argument bypasses the cache and is always
     honoured.
+
+    Once the SDK is initialised it cannot be disabled in-process: a later
+    call with a disabled ``config`` still returns True because the SDK
+    remains active. Disabling Sentry requires a restart.
     """
 
     global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED
