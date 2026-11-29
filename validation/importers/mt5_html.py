@@ -541,10 +541,12 @@ class MT5HTMLImporter(BaseImporter):
         # table before parsing any single cell.  Only the SL/TP columns are
         # parsed with this locale, but a grouped value anywhere in the table
         # is evidence for it — keep the scan table-wide so locale
-        # detection cannot disagree with the deal rows (DV-B43).
+        # detection cannot disagree with the deal rows (DV-B43).  When no
+        # grouped value exists, the German order-id label is the remaining
+        # locale evidence (English reports use "Order").
         decimal_comma = detect_decimal_comma(
             [row[col] for row in data_rows for col in range(len(row))]
-        )
+        ) or "Auftrag" in header
 
         for row in data_rows:
             if col_order_id >= len(row):
@@ -867,6 +869,7 @@ class MT5HTMLImporter(BaseImporter):
             parsed = parse_locale_number(val, decimal_comma=dc)
             if parsed is not None:
                 return parsed
+        logger.warning("Unparseable numeric cell value %r", val)
         return default
 
     @staticmethod

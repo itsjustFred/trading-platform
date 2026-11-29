@@ -125,6 +125,18 @@ class TestCanonicalStats:
         assert stats.win_rate == pytest.approx(0.4512)
         assert stats.max_drawdown_pct == pytest.approx(0.0552)
 
+    def test_mt5_percent_frameworks_cover_all_mt5_frameworks(self) -> None:
+        """Every ``mt5*`` framework must opt into percent→fraction scaling.
+
+        Guards the registration contract: adding an MT5 importer framework
+        to ``ALLOWED_FRAMEWORKS`` without listing it in
+        ``_MT5_PERCENT_FRAMEWORKS`` would silently keep percent-scale stats.
+        """
+        from validation.reference import ALLOWED_FRAMEWORKS
+
+        mt5_frameworks = {f for f in ALLOWED_FRAMEWORKS if f.startswith("mt5")}
+        assert mt5_frameworks <= json_report._MT5_PERCENT_FRAMEWORKS
+
 
 class TestRiskEvidenceGate:
     def test_empty_statistics_evidence_fails_report(self) -> None:
