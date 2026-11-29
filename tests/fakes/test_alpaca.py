@@ -149,6 +149,60 @@ def test_a_nan_notional_is_refused_instead_of_skipping_qty_checks() -> None:
     assert client.orders == []
 
 
+def test_a_non_finite_limit_price_is_refused_not_dropped() -> None:
+    # A provided NaN price must reach a broker refusal, not silently become
+    # "no limit" and rest in the book — the same rule replace_order applies.
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    request = LimitOrderRequest(
+        symbol=AAPL,
+        qty=10.0,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.GTC,
+        limit_price=95.0,
+        client_order_id="signal-limit-nan",
+    )
+    request.limit_price = float("nan")
+
+    with pytest.raises(APIError, match="invalid limit_price"):
+        client.submit_order(request)
+
+    assert client.orders == []
+
+
+def test_a_non_finite_bracket_leg_price_is_refused() -> None:
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    request = MarketOrderRequest(
+        symbol=AAPL,
+        qty=10.0,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.GTC,
+        order_class=OrderClass.BRACKET,
+        stop_loss=StopLossRequest(stop_price=95.0),
+        take_profit=TakeProfitRequest(limit_price=110.0),
+        client_order_id="signal-bracket-nan",
+    )
+    assert request.stop_loss is not None
+    request.stop_loss.stop_price = float("nan")
+
+    with pytest.raises(APIError, match="invalid stop_price"):
+        client.submit_order(request)
+
+    assert client.orders == []
+
+
+def test_a_non_finite_close_qty_is_refused() -> None:
+    # A NaN close quantity must not read as "no qty given" and close the
+    # whole position.
+    client = FakeAlpacaTradingClient(mark_prices={AAPL: 100.0})
+    client.submit_order(_buy())
+    client.advance(30.0)
+
+    with pytest.raises(APIError, match="invalid qty"):
+        client.close_position(AAPL, SimpleNamespace(qty=float("nan")))
+
+    assert client.position(AAPL) == 10.0
+
+
 def test_a_raising_rejection_rule_surfaces_instead_of_accepting() -> None:
     def _boom(request):
         raise RuntimeError("rule bug")

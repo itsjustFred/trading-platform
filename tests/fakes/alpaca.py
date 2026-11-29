@@ -125,6 +125,19 @@ def _optional_float(raw: Any) -> float | None:
     return value if value == value and abs(value) != float("inf") else None
 
 
+def _sent_float(raw: Any, field: str) -> float | None:
+    """An optional numeric the caller sent: absent stays ``None``.
+
+    A provided NaN/inf/unparseable value is a broker-side refusal, not a
+    silent drop — the same rule ``_replacement_float`` applies — so a
+    poison price cannot rest in the book as "no limit".
+    """
+    value = _optional_float(raw)
+    if raw is not None and value is None:
+        raise _api_error(40310000, f"invalid {field} ({raw!r})", 403)
+    return value
+
+
 def _replacement_float(order_data: Any, attr: str) -> float | None:
     """A replace field the caller actually sent must be finite.
 
@@ -477,9 +490,11 @@ class FakeAlpacaTradingClient:
             # unreserved quantity - or any short sale on a long-only account -
             # never gets as far as a fill.
             raise _api_error(40310000, qty_refusal, 403)
+        # Legs attach before the order reaches the book: a refusal raised
+        # while parsing them must not leave a half-built parent behind.
+        self._attach_legs(order_data, order)
         self.submissions.append(order)
         self.orders.append(order)
-        self._attach_legs(order_data, order)
         # The acknowledgement happens inside the submit call, as it does at the
         # broker; the fill never does - that is the point of the fake clock.
         self.advance(0.0)
@@ -556,8 +571,8 @@ class FakeAlpacaTradingClient:
                 "working orders reserve the quantity",
                 403,
             )
-        requested = _optional_float(getattr(close_options, "qty", None))
-        percentage = _optional_float(getattr(close_options, "percentage", None))
+        requested = _sent_float(getattr(close_options, "qty", None), "qty")
+        percentage = _sent_float(getattr(close_options, "percentage", None), "percentage")
         if requested is None and percentage is not None:
             requested = abs(open_qty) * (percentage / 100.0)
         if requested is None:
@@ -673,8 +688,8 @@ class FakeAlpacaTradingClient:
             order_type=getattr(request, "type", OrderType.MARKET),
             order_class=getattr(request, "order_class", OrderClass.SIMPLE),
             time_in_force=getattr(request, "time_in_force", TimeInForce.GTC),
-            limit_price=_optional_float(getattr(request, "limit_price", None)),
-            stop_price=_optional_float(getattr(request, "stop_price", None)),
+            limit_price=_sent_float(getattr(request, "limit_price", None), "limit_price"),
+            stop_price=_sent_float(getattr(request, "stop_price", None), "stop_price"),
             status=OrderStatus.PENDING_NEW,
             asset_class=getattr(request, "asset_class", AssetClass.US_EQUITY),
             extended_hours=bool(getattr(request, "extended_hours", False)),
@@ -698,8 +713,8 @@ class FakeAlpacaTradingClient:
         for leg in legs:
             if leg is None:
                 continue
-            leg_stop = _optional_float(getattr(leg, "stop_price", None))
-            leg_limit = _optional_float(getattr(leg, "limit_price", None))
+            leg_stop = _sent_float(getattr(leg, "stop_price", None), "stop_price")
+            leg_limit = _sent_float(getattr(leg, "limit_price", None), "limit_price")
             parent.legs.append(
                 FakeAlpacaOrder(
                     id=self._next_order_id(),
