@@ -335,6 +335,26 @@ def compute_stats(
     total_pnl = _finite_or_undefined(total_pnl, "total_pnl", undefined_metrics)
     total_return = _finite_or_undefined(total_return, "total_return", undefined_metrics)
 
+    # A non-finite value is not a measurement: an unreadable/NaN/inf equity
+    # point can leak NaN through the manual fallbacks or a degenerate QS
+    # result, and a published NaN either 500s the JSON response or reads as
+    # a number. Name them so the nulling below publishes undefined, not NaN.
+    for _metric_name, _metric_value in (
+        ("sharpe_ratio", sharpe_ratio),
+        ("sortino_ratio", sortino_ratio),
+        ("psr", psr),
+        ("cagr", cagr),
+        ("calmar_ratio", calmar_ratio),
+        ("max_drawdown_pct", max_drawdown_pct),
+    ):
+        if _metric_value is not None and not math.isfinite(float(_metric_value)):
+            undefined_metrics.add(_metric_name)
+    if p_value is not None and not math.isfinite(float(p_value)):
+        # p_value keeps its pinned default on the undefined paths that name
+        # it, so it is handled here rather than through the nulling chain.
+        undefined_metrics.add("p_value")
+        p_value = None
+
     # A metric named in `undefined_metrics` must publish null, not the 0.0
     # its local variable initialised to: ranking and the cross-platform
     # parity check read the value, and a fabricated 0.0 is a measurement
@@ -345,10 +365,6 @@ def compute_stats(
         sharpe_ratio = None
     if "sortino_ratio" in undefined_metrics:
         sortino_ratio = None
-    # A non-finite PSR is not a measurement either: NaN survives round() and
-    # would publish as a number consumers cannot distinguish from a result.
-    if psr is not None and not math.isfinite(float(psr)):
-        undefined_metrics.add("psr")
     if "psr" in undefined_metrics:
         psr = None
     if "cagr" in undefined_metrics:

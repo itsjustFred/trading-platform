@@ -1337,6 +1337,22 @@ def test_quantstats_metric_failure_publishes_undefined_not_zero(monkeypatch):
     assert "sortino_ratio" not in stats["undefined_metrics"]
 
 
+def test_non_finite_manual_ratio_is_named_undefined(monkeypatch):
+    """A NaN from the manual fallback is undefined, not a published NaN."""
+    import runner.stats as stats_module
+
+    monkeypatch.setattr(stats_module, "HAS_QUANTSTATS", False)
+    monkeypatch.setattr(
+        stats_module, "_sharpe_manual", lambda *a, **k: float("nan")
+    )
+    curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
+
+    stats = compute_stats([], equity_curve=curve)
+
+    assert stats["sharpe_ratio"] is None
+    assert "sharpe_ratio" in stats["undefined_metrics"]
+
+
 def test_psr_formula_rejects_non_finite_inputs():
     """NaN skew/kurtosis must yield None, not a published NaN PSR."""
     import math
