@@ -100,6 +100,60 @@ def test_recorded_patch_string_and_module_forms() -> None:
     )
     assert _recorded_patch(module, "_foo", object()) == ("live_runner.daemon", "_foo")
     assert _recorded_patch(object(), "_foo", object()) is None
+    # A dotted-path target with a non-str ``name`` is the same patch shape a
+    # future pytest with an optional ``name`` would produce; record it.
+    assert _recorded_patch("live_runner.daemon._foo", None, object()) == (
+        "live_runner.daemon",
+        "_foo",
+    )
+    # str target + str name + value is rejected by pytest itself: not recorded.
+    assert _recorded_patch("live_runner.daemon", "_foo", object()) is None
+    # Module target without a value is not a valid setattr call: not recorded.
+    assert _recorded_patch(module, "_foo", _OMITTED_SENTINEL) is None
+
+
+def test_scan_dirs_cover_every_top_level_python_dir() -> None:
+    """``_SCAN_DIRS`` must list every top-level directory that contains Python
+    sources, or reads of ``live_runner.*`` names there would be invisible."""
+    import tests.live_patch_guard as guard
+
+    root = Path(guard.__file__).resolve().parents[1]
+    patterns = ("*.py", "*/*.py", "*/*/*.py", "*/*/*/*.py")
+    expected = {
+        entry.name
+        for entry in root.iterdir()
+        if entry.is_dir()
+        and not entry.name.startswith(".")
+        and any(f for pattern in patterns for f in entry.glob(pattern))
+    }
+    assert set(guard._SCAN_DIRS) == expected
+
+
+def test_guard_report_imports_module_missing_from_sys_modules(
+    live_runner_patch_guard: LiveRunnerPatchGuard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A module dropped from ``sys.modules`` before teardown is re-imported
+    for inspection rather than silently skipped."""
+    import live_runner
+
+    file_path = tmp_path / "_guard_probe_reimport.py"
+    file_path.write_text("DEAD_NAME = 1\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    # ``live_runner._guard_probe_reimport`` resolves through the package's
+    # __path__; extend it so the probe is importable without touching the repo.
+    monkeypatch.setattr(live_runner, "__path__", [*live_runner.__path__, str(tmp_path)])
+    sys.modules.pop("live_runner._guard_probe_reimport", None)
+    live_runner_patch_guard.records.append(("live_runner._guard_probe_reimport", "DEAD_NAME"))
+    try:
+        live_runner_patch_guard.report()
+    except Failed as exc:
+        # Re-imported and inspected: the unread name must be reported dead.
+        assert "live_runner._guard_probe_reimport.DEAD_NAME" in str(exc)
+    else:  # pragma: no cover - a skipped module would pass silently
+        raise AssertionError("report() skipped a module missing from sys.modules")
+    finally:
+        live_runner_patch_guard.records.clear()
+        sys.modules.pop("live_runner._guard_probe_reimport", None)
 
 
 def test_guard_records_and_report_fails_on_dead_patch(
