@@ -55,7 +55,6 @@ from runner.engines.contract import (
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
 from shared.lot_grid import floor_qty_to_step
-from shared.money import is_bool_value
 from shared.models import (
     BacktestResult,
     EquityPoint,
@@ -64,6 +63,7 @@ from shared.models import (
     TradeExit,
     normalize_direction_value,
 )
+from shared.money import is_bool_value
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +160,7 @@ def _sizing_value(name: str, raw: Any, default: float, *, positive: bool = False
     """
     if raw is None:
         return default
-    if isinstance(raw, bool):
+    if is_bool_value(raw):
         raise ValueError(f"{name} must be a number, got {raw!r}")
     try:
         value = float(raw)

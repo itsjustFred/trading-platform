@@ -31,7 +31,7 @@ from risk.signal_levels import (
     resolve_signal_level,
 )
 from shared.models import LiveSignal
-from shared.money import parse_money, parse_optional
+from shared.money import is_bool_value, parse_money, parse_optional
 
 
 def resolve_live_levels(signal: LiveSignal) -> tuple[float, float | None, float | None]:
@@ -90,7 +90,7 @@ def _gate_setting(settings: Mapping[str, Any], key: str, default: float) -> floa
     if key not in settings:
         return default
     raw = settings[key]
-    if raw is None or isinstance(raw, bool):
+    if raw is None or is_bool_value(raw):
         raise ValueError(f"{key} must be a number, got {raw!r}")
     try:
         value = float(raw)
