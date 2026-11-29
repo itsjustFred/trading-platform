@@ -365,9 +365,11 @@ class TestFeeSign:
         assert trades[0].fees == pytest.approx(-1.0)
         assert trades[0].net_pnl == pytest.approx(101.0)
 
-    def test_zero_commission_and_swap_read_as_no_fees(self):
+    def test_zero_commission_and_swap_read_as_zero_fees(self):
+        # Fee columns are present but net to zero: fees is 0.0, not None
+        # (None is reserved for reports without fee columns at all).
         trades, _ = MT5HTMLImporter._build_trades(self._table("0", "0"), {})
-        assert trades[0].fees is None
+        assert trades[0].fees == pytest.approx(0.0)
         assert trades[0].net_pnl == pytest.approx(trades[0].pnl)
 
 

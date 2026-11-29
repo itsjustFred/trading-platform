@@ -34,6 +34,17 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+
+from bs4 import BeautifulSoup  # noqa: E402
+
+# The audit script shares the importer's locale-aware number parsing; the
+# helpers module is private to validation.importers by design.
+from validation.importers._numbers import (  # noqa: E402, PLC2701
+    detect_decimal_comma_evidence,
+    parse_locale_number,
+)
+
 REFERENCE_ENV_VAR = "TRADING_PLATFORM_REFERENCES"
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REFERENCE_DIR = (
@@ -210,8 +221,6 @@ def parse_log_trades(log_path: pathlib.Path, contract: float) -> list[dict]:
 
 def _report_tables(report_path: pathlib.Path) -> list[list[list[str]]]:
     """Read an MT5 HTML report into per-table row/cell text grids."""
-    from bs4 import BeautifulSoup
-
     raw = report_path.read_bytes()
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         text = raw.decode("utf-16", errors="replace")
@@ -276,8 +285,36 @@ def parse_report_summary(report_path: pathlib.Path) -> dict:
     return summary
 
 
-def _summary_number(raw) -> float:
-    return float(str(raw).replace("\xa0", "").replace(" ", "").replace("%", ""))
+def _tables_decimal_comma(tables: list[list[list[str]]]) -> bool:
+    """Detect the decimal convention from a report's grouped numbers.
+
+    These reference reports are German-locale MT5 exports, so absent any
+    numeric evidence the German convention is the right default.
+    """
+    cells = [cell for table in tables for row in table for cell in row]
+    try:
+        evidence = detect_decimal_comma_evidence(cells)
+    except ValueError:
+        evidence = None
+    return True if evidence is None else evidence
+
+
+def _report_decimal_comma(report_path: pathlib.Path) -> bool:
+    return _tables_decimal_comma(_report_tables(report_path))
+
+
+def _num(raw, decimal_comma: bool) -> float:
+    """Parse a report number cell in the detected locale (fail loudly)."""
+    text = str(raw).replace("\xa0", "").replace(" ", "").replace("%", "")
+    for dc in (decimal_comma, not decimal_comma):
+        parsed = parse_locale_number(text, decimal_comma=dc)
+        if parsed is not None:
+            return parsed
+    raise ValueError(f"unparseable report number: {raw!r}")
+
+
+def _summary_number(raw, decimal_comma: bool) -> float:
+    return _num(raw, decimal_comma)
 
 
 def _summary_won_fraction(raw) -> float:
@@ -318,23 +355,32 @@ def _deal_rows(trades_table: list[list[str]]) -> list[dict]:
     return [r for r in body if r.get("Typ") != "balance"]
 
 
-def _paired_trade(a: dict, b: dict) -> dict:
-    net = float(b["Gewinn"]) + float(b["Kommission"]) + float(b["Swap"])
+def _paired_trade(a: dict, b: dict, decimal_comma: bool) -> dict:
+    net = (
+        _num(b["Gewinn"], decimal_comma)
+        + _num(b["Kommission"], decimal_comma)
+        + _num(b["Swap"], decimal_comma)
+    )
     return {
         "entry_time": a["Zeit"],
         "exit_time": b["Zeit"],
         "dir": "LONG" if a["Typ"] == "buy" else "SHORT",
-        "vol": float(a["Volumen"]),
-        "entry": float(a["Preis"]),
-        "exit": float(b["Preis"]),
-        "swap": float(b["Swap"]),
-        "profit": float(b["Gewinn"]),
+        "vol": _num(a["Volumen"], decimal_comma),
+        "entry": _num(a["Preis"], decimal_comma),
+        "exit": _num(b["Preis"], decimal_comma),
+        "swap": _num(b["Swap"], decimal_comma),
+        "profit": _num(b["Gewinn"], decimal_comma),
         "net": round(net, 2),
     }
 
 
-def parse_report_trades(report_path: pathlib.Path) -> list[dict]:
-    body = _deal_rows(_find_trades_table(_report_tables(report_path), report_path))
+def parse_report_trades(
+    report_path: pathlib.Path, decimal_comma: bool | None = None
+) -> list[dict]:
+    tables = _report_tables(report_path)
+    if decimal_comma is None:
+        decimal_comma = _tables_decimal_comma(tables)
+    body = _deal_rows(_find_trades_table(tables, report_path))
     if not body:
         raise ValueError(f"{report_path}: no trades parsed")
     entries = [r["Richtung"] for r in body[0::2]]
@@ -344,9 +390,9 @@ def parse_report_trades(report_path: pathlib.Path) -> list[dict]:
     trades = []
     for i in range(0, len(body), 2):
         a, b = body[i], body[i + 1]
-        if float(a["Volumen"]) != float(b["Volumen"]):
+        if _num(a["Volumen"], decimal_comma) != _num(b["Volumen"], decimal_comma):
             raise ValueError(f"{report_path}: volume mismatch at row {i}")
-        trades.append(_paired_trade(a, b))
+        trades.append(_paired_trade(a, b, decimal_comma))
     return trades
 
 
@@ -369,7 +415,9 @@ def main() -> int:
     ok = True
     for name, (log_rel, report_name, contract) in JOBS.items():
         log_trades = parse_log_trades(ref / log_rel, contract)
-        report_trades = parse_report_trades(REFERENCE_DIR / report_name)
+        report_path = REFERENCE_DIR / report_name
+        decimal_comma = _report_decimal_comma(report_path)
+        report_trades = parse_report_trades(report_path, decimal_comma)
 
         import csv as _csv
 
@@ -409,20 +457,36 @@ def main() -> int:
         # MT5 computes the summary on the NET per-trade result (Gewinn +
         # Kommission + Swap), so the gross classification uses `net`, not
         # the raw `Gewinn` column.
-        summary = parse_report_summary(REFERENCE_DIR / report_name)
+        summary = parse_report_summary(report_path)
         gross_profit = sum(t["net"] for t in report_trades if t["net"] > 0)
         gross_loss = sum(t["net"] for t in report_trades if t["net"] < 0)
         report_wins = sum(1 for t in report_trades if t["net"] > 0)
         pf = abs(gross_profit / gross_loss) if gross_loss else float("inf")
         wr = report_wins / len(report_trades) if report_trades else 0.0
         summary_checks = {
-            "net": (report_net, _summary_number(summary["net"]), 0.01),
-            "gross_profit": (gross_profit, _summary_number(summary["gross_profit"]), 0.01),
-            "gross_loss": (gross_loss, _summary_number(summary["gross_loss"]), 0.01),
-            "profit_factor": (pf, _summary_number(summary["profit_factor"]), 1e-4),
+            "net": (
+                report_net,
+                _summary_number(summary["net"], decimal_comma),
+                0.01,
+            ),
+            "gross_profit": (
+                gross_profit,
+                _summary_number(summary["gross_profit"], decimal_comma),
+                0.01,
+            ),
+            "gross_loss": (
+                gross_loss,
+                _summary_number(summary["gross_loss"], decimal_comma),
+                0.01,
+            ),
+            "profit_factor": (
+                pf,
+                _summary_number(summary["profit_factor"], decimal_comma),
+                1e-4,
+            ),
             "trade_count": (
                 float(len(report_trades)),
-                _summary_number(summary["trade_count"]),
+                _summary_number(summary["trade_count"], decimal_comma),
                 0.0,
             ),
             "win_rate": (wr, _summary_won_fraction(summary["won"]), 1e-4),

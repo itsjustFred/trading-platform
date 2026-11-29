@@ -15,7 +15,10 @@ from bs4 import BeautifulSoup
 
 from shared.broker_clock import BrokerClock, resolve_broker_clock
 from shared.models import Trade, TradeExit
-from validation.importers._numbers import detect_decimal_comma, parse_locale_number
+from validation.importers._numbers import (
+    detect_decimal_comma_evidence,
+    parse_locale_number,
+)
 from validation.importers._pairing import (
     closed_positions,
     entry_side_scope,
@@ -302,8 +305,7 @@ class MT5HTMLImporter(BaseImporter):
             for cell in soup.find_all(("td", "th"))
         ]
         try:
-            if detect_decimal_comma(cells):
-                return True
+            evidence = detect_decimal_comma_evidence(cells)
         except ValueError:
             # Conflicting grouped evidence (e.g. an ASCII-formatted number
             # inside a free-text comment): the label heuristic below is the
@@ -312,7 +314,9 @@ class MT5HTMLImporter(BaseImporter):
                 "MT5 HTML report has conflicting number-locale evidence; "
                 "falling back to UI-label detection"
             )
-            pass
+            evidence = None
+        if evidence is not None:
+            return evidence
         return any(
             cell.strip().rstrip(":").strip()
             in MT5HTMLImporter._GERMAN_LOCALE_MARKERS
@@ -377,11 +381,14 @@ class MT5HTMLImporter(BaseImporter):
             ):
                 # A date-leading row narrower than the header is a malformed
                 # deal/order row (e.g. a missing trailing cell), not section
-                # furniture — surface it instead of dropping it silently.
+                # furniture.  MT5 omits trailing empty <td> cells, so pad it
+                # back to the header width — dropping it would lose the trade
+                # — and still surface the repair in the log.
+                kept.append(row + [""] * (width - len(row)))
                 dropped.append(row)
         if dropped:
             logger.warning(
-                "MT5 HTML section: dropped %d row(s) narrower than the "
+                "MT5 HTML section: padded %d row(s) narrower than the "
                 "header (first: %r)",
                 len(dropped),
                 dropped[0],
@@ -650,7 +657,7 @@ class MT5HTMLImporter(BaseImporter):
         # before (with the German "Auftrag" label as locale evidence).
         if decimal_comma is None:
             try:
-                decimal_comma = detect_decimal_comma(
+                evidence = detect_decimal_comma_evidence(
                     [row[col] for row in data_rows for col in range(len(row))]
                 )
             except ValueError:
@@ -658,8 +665,12 @@ class MT5HTMLImporter(BaseImporter):
                     "MT5 HTML orders table has conflicting number-locale "
                     "evidence; falling back to UI-label detection"
                 )
-                decimal_comma = False
-            decimal_comma = decimal_comma or "Auftrag" in header
+                evidence = None
+            # Grouped-number evidence wins; the "Auftrag" label is only the
+            # tiebreaker when no numeric cell proves a convention.
+            decimal_comma = (
+                "Auftrag" in header if evidence is None else evidence
+            )
 
         for row in data_rows:
             if col_order_id >= len(row):
@@ -768,7 +779,7 @@ class MT5HTMLImporter(BaseImporter):
         # scanned as before (German column labels are the fallback evidence).
         if decimal_comma is None:
             try:
-                decimal_comma = detect_decimal_comma(
+                evidence = detect_decimal_comma_evidence(
                     [cell for row in data_rows for cell in row]
                 )
             except ValueError:
@@ -776,13 +787,26 @@ class MT5HTMLImporter(BaseImporter):
                     "MT5 HTML deals table has conflicting number-locale "
                     "evidence; falling back to UI-label detection"
                 )
-                decimal_comma = False
-            decimal_comma = decimal_comma or (
-                "Richtung" in header or "Gewinn" in header
+                evidence = None
+            # Grouped-number evidence wins; German column labels are only
+            # the tiebreaker when no numeric cell proves a convention.
+            decimal_comma = (
+                ("Richtung" in header or "Gewinn" in header)
+                if evidence is None
+                else evidence
             )
 
         def _num(row: list[str], col: int | None, default: float | None = None) -> float | None:
-            return MT5HTMLImporter._to_float(row, col, default, decimal_comma=decimal_comma)
+            column_name = (
+                header[col] if col is not None and col < len(header) else None
+            )
+            return MT5HTMLImporter._to_float(
+                row,
+                col,
+                default,
+                decimal_comma=decimal_comma,
+                column_name=column_name,
+            )
 
         def _req_num(row: list[str], col: int | None, label: str) -> float:
             """Required numeric cell: refuse the import rather than emit a
@@ -887,6 +911,11 @@ class MT5HTMLImporter(BaseImporter):
             # importer boundary. A net swap credit therefore yields a
             # negative fee. ``meta`` keeps the raw MT5-signed values.
             fees = -(commission + swap)
+            # A net-zero fee is still a fee: None means both fee columns
+            # were absent from the report, not that they cancelled out.
+            fees_field = (
+                fees if (col_commission is not None or col_swap is not None) else None
+            )
 
             exits: list[TradeExit] = []
             for exit_row in exit_rows:
@@ -930,7 +959,7 @@ class MT5HTMLImporter(BaseImporter):
                 quantity=entry_volume,
                 exits=exits,
                 pnl=pnl,
-                fees=fees or None,
+                fees=fees_field,
                 net_pnl=pnl - fees,
                 stop_loss=sl,
                 take_profit=tp,
@@ -1016,6 +1045,7 @@ class MT5HTMLImporter(BaseImporter):
         default: float | None = None,
         *,
         decimal_comma: bool | None = None,
+        column_name: str | None = None,
     ) -> float | None:
         if col is None or col >= len(row):
             return default
@@ -1027,7 +1057,7 @@ class MT5HTMLImporter(BaseImporter):
                 # downstream, so make it observable like unparseable cells.
                 logger.warning(
                     "Empty numeric cell in column %s of row starting %r",
-                    col,
+                    column_name or col,
                     row[0] if row else "",
                 )
             return default
@@ -1044,7 +1074,11 @@ class MT5HTMLImporter(BaseImporter):
             parsed = parse_locale_number(val, decimal_comma=dc)
             if parsed is not None:
                 return parsed
-        logger.warning("Unparseable numeric cell value %r", val)
+        logger.warning(
+            "Unparseable numeric cell value %r in column %s",
+            val,
+            column_name or col,
+        )
         return default
 
     @staticmethod

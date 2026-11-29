@@ -22,13 +22,13 @@ _GERMAN_GROUPED = re.compile(r"^\d{1,3}(\.\d{3})+,\d{1,4}$")
 # ASCII grouping: "12,345.67".
 _ASCII_GROUPED = re.compile(r"^\d{1,3}(,\d{3})+\.\d{1,4}$")
 
-def detect_decimal_comma(values: list[str | None]) -> bool:
-    """Return True when any value proves the report uses German formatting.
+def detect_decimal_comma_evidence(values: list[str | None]) -> bool | None:
+    """Return True (German), False (ASCII) or None (no grouped evidence).
 
     A value matching the German grouped pattern ("1.234,56") selects the
     German convention; an ASCII grouped value ("12,345.67") selects the
     ASCII convention. Conflicting evidence raises ``ValueError``; ambiguous
-    or ungrouped values decide nothing.
+    or ungrouped values decide nothing (None).
     """
     detected: bool | None = None
     for raw in values:
@@ -43,7 +43,17 @@ def detect_decimal_comma(values: list[str | None]) -> bool:
             if detected is True:
                 raise ValueError("conflicting German and ASCII number formats")
             detected = False
-    return bool(detected)
+    return detected
+
+
+def detect_decimal_comma(values: list[str | None]) -> bool:
+    """Return True when any value proves the report uses German formatting.
+
+    Convenience wrapper over :func:`detect_decimal_comma_evidence`; see it
+    for the evidence rules. ``None`` (no grouped evidence) reads as False.
+    """
+    return bool(detect_decimal_comma_evidence(values))
+
 
 def _normalise_number(raw: str | None) -> str | None:
     """Return the stripped, separator-free text of *raw* (or None)."""

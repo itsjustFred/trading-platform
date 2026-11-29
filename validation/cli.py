@@ -62,7 +62,7 @@ def _load_validation_reference(
     """
     suffix = path.suffix.lower()
 
-    if suffix == ".xlsx":
+    if suffix in {".xlsx", ".xls"}:
         raise ValueError(
             "XLSX reports are not parsed; save the MT5 Strategy Tester "
             "report as HTML and pass the .html/.htm file"

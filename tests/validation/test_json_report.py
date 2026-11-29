@@ -137,6 +137,33 @@ class TestCanonicalStats:
         mt5_frameworks = {f for f in ALLOWED_FRAMEWORKS if f.startswith("mt5")}
         assert mt5_frameworks <= json_report._MT5_PERCENT_FRAMEWORKS
 
+    def test_every_allowed_framework_is_classified_for_stat_scaling(self) -> None:
+        """A new framework must declare its stat scale, not drift silently.
+
+        ``_MT5_PERCENT_FRAMEWORKS`` holds the percent-scale (0-100)
+        frameworks; everything else in ``ALLOWED_FRAMEWORKS`` must be named
+        in the fraction-scale set below, so adding a framework without
+        choosing a scale fails this test instead of guessing wrong in
+        ``_stats_from_values``.
+        """
+        from validation.reference import ALLOWED_FRAMEWORKS
+
+        fraction_scale_frameworks = {
+            # QuantConnect/lean normalises % statistics to fractions on
+            # import; the rest are legacy deserialization-only aliases
+            # whose stored stats predate percent normalization concerns.
+            "lean",
+            "stockkit",
+            "vectorbt",
+            "pynecore",
+            "unknown",
+        }
+        classified = (
+            json_report._MT5_PERCENT_FRAMEWORKS | fraction_scale_frameworks
+        )
+        assert ALLOWED_FRAMEWORKS <= classified
+        assert json_report._MT5_PERCENT_FRAMEWORKS <= ALLOWED_FRAMEWORKS
+
 
 class TestRiskEvidenceGate:
     def test_empty_statistics_evidence_fails_report(self) -> None:
