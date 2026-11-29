@@ -154,6 +154,24 @@ def test_get_logger_creates_its_file_on_first_record_only(
     assert (log_dir / "lazy-probe.log").is_file()
 
 
+def test_get_logger_creates_nested_log_dirs_on_first_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``LOG_DIR`` may point at a path whose parents do not exist yet; the
+    first record must create the whole chain, not just the leaf."""
+    import shared.logging as shared_logging
+
+    log_dir = tmp_path / "a" / "b" / "logs"
+    monkeypatch.setattr(shared_logging, "LOG_DIR", log_dir)
+    monkeypatch.setattr(shared_logging, "_loggers", {})
+
+    logger = shared_logging.get_logger("nested-probe")
+    assert not log_dir.exists()
+
+    logger.info("first record")
+    assert (log_dir / "nested-probe.log").is_file()
+
+
 def test_get_logger_survives_an_uncreatable_log_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
