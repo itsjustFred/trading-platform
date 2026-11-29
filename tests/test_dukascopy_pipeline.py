@@ -812,6 +812,17 @@ def test_exclusive_end_for_inclusive_bounds():
     assert pipeline.exclusive_end_for_inclusive("2026-01-02") == "2026-01-03"
 
 
+def test_parse_date_normalizes_datetime_inputs():
+    """datetime is a date subclass; callers only ever mean the day (#488)."""
+    assert pipeline._parse_date(
+        datetime(2026, 1, 2, 13, 45, tzinfo=timezone.utc)
+    ) == date(2026, 1, 2)
+    assert pipeline._parse_date("2026-01-02T13:45:00") == date(2026, 1, 2)
+    assert pipeline.exclusive_end_for_inclusive(
+        datetime(2026, 1, 2, 13, 45, tzinfo=timezone.utc)
+    ) == "2026-01-03"
+
+
 def test_index_symbol_gets_indices_asset_class(tmp_path):
     data = tmp_path / "data"
     root = ohlcv_store.source_dir(data, "dukascopy")

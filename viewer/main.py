@@ -4856,7 +4856,7 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
     from data_tools.dukascopy.convert import canonical_symbol
 
     symbols = [
-        canonical_symbol(str(symbol)) or symbol
+        canonical_symbol(str(symbol)) or str(symbol).strip().upper()
         for symbol in identity.get("symbols", [])
     ]
     request_identity = {
@@ -11051,7 +11051,10 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
     from data_tools.dukascopy.convert import canonical_symbol
 
     symbols = list(
-        dict.fromkeys(canonical_symbol(str(symbol)) or symbol for symbol in symbols)
+        dict.fromkeys(
+            canonical_symbol(str(symbol)) or str(symbol).strip().upper()
+            for symbol in symbols
+        )
     )
 
     params = payload.parameters or {}

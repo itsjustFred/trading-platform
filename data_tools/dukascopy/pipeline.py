@@ -553,6 +553,9 @@ def _merge_missing_days(entry: dict, missing: dict[str, list[str]]) -> None:
 def _parse_date(value: str | date | None) -> date | None:
     if value is None:
         return None
+    # datetime is a date subclass; normalize it to the day callers mean.
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     # Accept ISO datetimes as well as dates; callers only ever mean the day.
