@@ -1616,6 +1616,42 @@ def test_data_download_coalesces_dukascopy_scope_the_pipeline_ignores(
     assert second.json()["coalesced"] is True
 
 
+def test_data_download_coalesces_dukascopy_symbol_aliases(viewer_client, monkeypatch):
+    """A legacy spelling and its canonical name fetch the same dataset, so
+    they must share the single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+
+    starts = 0
+
+    class _NoStartThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+
+    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    payload = {
+        "source": "dukascopy",
+        "timeframes": "m1",
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    first = viewer_client.post(
+        "/api/data/download", json={**payload, "symbols": "US100"}
+    )
+    second = viewer_client.post(
+        "/api/data/download", json={**payload, "symbols": "NAS100"}
+    )
+
+    assert first.status_code == second.status_code == 200
+    assert starts == 1
+    assert second.json()["task_id"] == first.json()["task_id"]
+    assert second.json()["coalesced"] is True
+
+
 def test_data_download_coalesces_equivalent_timeframe_aliases(
     viewer_client, monkeypatch
 ):

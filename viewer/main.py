@@ -4849,9 +4849,19 @@ def _discard_coalesced_download_registration(task_id: str) -> None:
 
 def _download_request_key_for_source(identity: dict[str, Any]) -> str:
     source = _normalize_download_source(identity.get("source"))
+    # Legacy spellings (US100, US500, ...) must key on the canonical pipeline
+    # name, or an alias request and a canonical request would not coalesce
+    # and could run two pipeline updates on the same dataset concurrently
+    # (#488). Non-pipeline symbols pass through unchanged.
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    symbols = [
+        canonical_symbol(str(symbol)) or symbol
+        for symbol in identity.get("symbols", [])
+    ]
     request_identity = {
         "source": source,
-        "symbols": identity.get("symbols", []),
+        "symbols": symbols,
         "timeframes": identity.get("timeframes", []),
         "start": identity.get("start") or None,
         "end": identity.get("end") or None,
@@ -11020,6 +11030,15 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
     symbols = list(payload.symbols or [])
     if not strategy or not symbols:
         raise HTTPException(status_code=400, detail="strategy and symbols required")
+
+    # Legacy spellings (US100 -> NAS100) resolve to the canonical names the
+    # OHLCV store publishes, so the availability check, the download and the
+    # runner all read the same dataset (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    symbols = list(
+        dict.fromkeys(canonical_symbol(str(symbol)) or symbol for symbol in symbols)
+    )
 
     params = payload.parameters or {}
     if not isinstance(params, dict):
