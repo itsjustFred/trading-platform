@@ -158,24 +158,22 @@ def engine_dead_signal_keys_for_path(
 
 
 def vectorbt_only_signal_keys(path: Path) -> frozenset[str]:
-    """Return the :data:`VECTORBT_ONLY_SIGNAL_KEYS` a strategy file emits."""
-    return _published_signal_keys(path) & VECTORBT_ONLY_SIGNAL_KEYS
+    """Return the :data:`VECTORBT_ONLY_SIGNAL_KEYS` a strategy file emits.
+
+    Legacy name kept for callers that only need one group; new code should
+    use :func:`engine_dead_signal_keys_for_path`, which scans the file once
+    and returns both dead-key groups.
+    """
+    return engine_dead_signal_keys_for_path(path)[0]
 
 
 def atr_sizing_keys_without_stop(path: Path) -> frozenset[str]:
     """``atr*``-prefixed signal keys emitted with no stop-level key.
 
-    Vectorbt uses any ``atr*`` column/indicator as an implicit stop distance —
-    sizing risk AND placing a 1xATR stop — only when the strategy publishes no
-    stop-level key (``stop_loss``/``sl_price`` or the ``sizing_stop`` family).
-    Native never reads ``atr*`` series, so such a strategy produces different
-    sizing and stops per engine. Returns the ``atr*`` keys found (empty when a
-    stop key is present or none are emitted).
+    Legacy single-group helper — see :func:`vectorbt_only_signal_keys`;
+    prefer :func:`engine_dead_signal_keys_for_path`.
     """
-    published = _published_signal_keys(path)
-    if published & _STOP_LEVEL_SIGNAL_KEYS:
-        return frozenset()
-    return frozenset(key for key in published if key.startswith("atr"))
+    return engine_dead_signal_keys_for_path(path)[1]
 
 
 #: Directories inside ``strategies/`` that hold source/reference material, not

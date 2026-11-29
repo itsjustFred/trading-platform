@@ -361,3 +361,28 @@ def test_grid_record_defaults_to_native_engine():
     from shared.database import GridRecord
 
     assert GridRecord(id="g1", strategy="s").engine == "native"
+
+
+def test_stored_vectorbt_artifact_still_deserializes(tmp_path: Path):
+    """#484: removing the engine must not break reading stored results —
+    viewer/optimizer consumers still load ``engine="vectorbt"`` artifacts."""
+    from shared.models import BacktestMeta, BacktestResult
+
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id="legacy-vectorbt",
+            created_at="2024-01-01T00:00:00+00:00",
+            engine="vectorbt",
+            strategies=["example_sma"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-10",
+            initial_capital=100_000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+    )
+    path = result.save(tmp_path / "legacy-vectorbt.trades.json")
+
+    loaded = BacktestResult.load(path)
+    assert loaded.meta.engine == "vectorbt"
+    assert loaded.meta.id == "legacy-vectorbt"
