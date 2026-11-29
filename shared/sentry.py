@@ -191,8 +191,9 @@ def flush_sentry(timeout: float) -> bool:
     rather than propagated: the caller is on its way out, and losing the exit
     code it is about to report costs more than losing the events.
     """
-    if not _INITIALIZED:
-        return False
+    with _INIT_LOCK:
+        if not _INITIALIZED:
+            return False
     try:
         sentry_sdk.flush(timeout=timeout)
     except Exception:

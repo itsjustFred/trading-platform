@@ -258,6 +258,12 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     from being side-effect free. ``delay=True`` already defers the ``open``;
     this adds the ``mkdir`` to the same moment so the directory appears exactly
     when the first record does.
+
+    If ``_open`` fails (``LOG_DIR`` is a file or unwritable) the handler warns
+    once on stderr and then drops later records for the file only - there is
+    deliberately no retry, so a transient failure does not spam a traceback
+    per record. File-log recovery requires a restart; the logger's console
+    ``StreamHandler`` is unaffected and keeps emitting to stdout/stderr.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

@@ -166,9 +166,33 @@ def test_get_logger_survives_an_uncreatable_log_dir(
     logger.info("first record")
     logger.info("second record")
 
-    err = capsys.readouterr().err
+    captured = capsys.readouterr()
+    err = captured.err
     assert err.count("cannot open log file") == 1
     assert "RecursionError" not in err
     # Only the first record reached ``handleError``; the second was dropped by
     # the failed-open guard instead of retrying the open and re-warning.
     assert err.count("Traceback") <= 1
+    # The file handler gives up, but the console StreamHandler is unaffected:
+    # both records still reach stdout, which is the operator-visible fallback.
+    assert captured.out.count("lazy-probe-bad") == 2
+
+
+def test_initialize_runtime_only_calls_initialize_sentry() -> None:
+    """Pins the cheap-and-idempotent contract: ``initialize_runtime`` sits on
+    per-order paths, so its body must remain a single ``initialize_sentry``
+    call - anything more belongs in ``run_daemon``/``main``."""
+    import ast
+
+    import live_runner.daemon as daemon
+
+    tree = ast.parse(Path(daemon.__file__).read_text(encoding="utf-8"))
+    fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "initialize_runtime"
+    )
+    calls = [node for node in ast.walk(fn) if isinstance(node, ast.Call)]
+    assert len(calls) == 1
+    assert isinstance(calls[0].func, ast.Name)
+    assert calls[0].func.id == "initialize_sentry"
