@@ -3778,7 +3778,11 @@ def _warm_backtest_equity_preview_cache(limit: int = 50) -> None:
 def _normalize_win_rate(value: Any) -> float | None:
     if value is None:
         return None
-    numeric = _safe_float(value, default=0.0)
+    # _optional_float, not _safe_float: a NaN/inf/unparseable stored value is
+    # unmeasured (None), not a measured 0% win rate.
+    numeric = _optional_float(value)
+    if numeric is None:
+        return None
     if numeric > 1.0 and numeric <= 100.0:
         numeric = numeric / 100.0
     if numeric < 0.0:

@@ -718,3 +718,21 @@ def test_load_strategy_meta_strict_last_assignment_wins(tmp_path: Path) -> None:
     assert load_strategy_meta_strict(
         strategy_dir / "rebind_meta.py", strategy_dir
     ) == {"b": 2}
+
+
+def test_lenient_and_strict_meta_readers_agree_on_valid_sources(tmp_path: Path) -> None:
+    """Both readers share ``_strategy_meta_statements``: on a resolvable
+    literal they must return the same metadata, or listing-time and
+    run-time parameter defaults would disagree."""
+    from shared.strategy_registry import load_strategy_meta, load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "agree_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "agree_meta.py").write_text(
+        "STRATEGY_META: dict = {'a': 1}\nSTRATEGY_META = {'b': 2}\n",
+        encoding="utf-8",
+    )
+    path = strategy_dir / "agree_meta.py"
+
+    assert load_strategy_meta(path, strategy_dir) == {"b": 2}
+    assert load_strategy_meta_strict(path, strategy_dir) == {"b": 2}

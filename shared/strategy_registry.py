@@ -272,6 +272,32 @@ def load_strategy_module(path: Path, strategies_dir: Path = DEFAULT_STRATEGIES_D
     return module
 
 
+def _strategy_meta_statements(tree: ast.Module) -> list[ast.stmt]:
+    """Top-level statements that bind ``STRATEGY_META``, in source order.
+
+    The single walker both metadata readers share: ``Assign``,
+    ``AnnAssign`` and ``AugAssign`` all count as bindings, so a parser
+    improvement lands in listing-time and run-time reads at once instead of
+    drifting apart. Callers decide what an unreadable binding means — the
+    lenient reader skips it, the strict reader raises.
+    """
+    statements: list[ast.stmt] = []
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
+        if any(
+            isinstance(target, ast.Name) and target.id == "STRATEGY_META"
+            for target in targets
+        ):
+            statements.append(node)
+    return statements
+
+
 def _strategy_meta_literal(source: str) -> dict[str, Any] | None:
     """Return the STRATEGY_META literal parsed from source, or None.
 
@@ -284,18 +310,7 @@ def _strategy_meta_literal(source: str) -> dict[str, Any] | None:
     except SyntaxError:
         return None
     meta: dict[str, Any] | None = None
-    for node in tree.body:
-        targets: list[ast.expr] = []
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign):
-            targets = [node.target]
-        elif isinstance(node, ast.AugAssign):
-            targets = [node.target]
-        if not any(
-            isinstance(target, ast.Name) and target.id == "STRATEGY_META" for target in targets
-        ):
-            continue
+    for node in _strategy_meta_statements(tree):
         if isinstance(node, ast.AugAssign):
             # `STRATEGY_META += ...` mutates a binding the literal reader
             # cannot resolve; skipping it would look like "no metadata".
@@ -399,18 +414,7 @@ def load_strategy_meta_strict(
             f"cannot load strategy metadata for {path}: invalid Python syntax ({exc})"
         ) from exc
     meta: dict[str, Any] | None = None
-    for node in tree.body:
-        targets: list[ast.expr] = []
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign):
-            targets = [node.target]
-        elif isinstance(node, ast.AugAssign):
-            targets = [node.target]
-        if not any(
-            isinstance(target, ast.Name) and target.id == "STRATEGY_META" for target in targets
-        ):
-            continue
+    for node in _strategy_meta_statements(tree):
         if isinstance(node, ast.AugAssign):
             # An augmented assignment cannot be resolved to a literal dict
             # statically; treating it as "no metadata" would let the run
