@@ -87,6 +87,11 @@ def _native_size(engine: TradeEngine) -> float:
 
 
 def test_live_default_notional_cap_is_100pct() -> None:
+    import risk
+
+    # The constant is part of the package's public surface.
+    assert "DEFAULT_MAX_NOTIONAL_PER_TRADE" in risk.__all__
+    assert risk.DEFAULT_MAX_NOTIONAL_PER_TRADE == DEFAULT_MAX_NOTIONAL_PER_TRADE
     assert DEFAULT_MAX_NOTIONAL_PER_TRADE == 1.0
     assert RiskConfig().max_notional_per_trade == 1.0
     config = daemon._risk_config_for_deployment(_deployment())
@@ -135,8 +140,23 @@ def test_live_sizing_explicit_cap_still_binds() -> None:
 
 
 def test_backtest_notional_constant_is_the_shared_default() -> None:
-    """The backtest fallback and ``RiskConfig`` share one constant — no drift."""
+    """The backtest fallback and ``RiskConfig`` share one constant — no drift.
+
+    Identity, not just equality: a hardcoded ``= 1.0`` literal would keep the
+    values equal today but silently drift the day the shared constant moves.
+    """
     assert BACKTEST_MAX_NOTIONAL_PER_TRADE == DEFAULT_MAX_NOTIONAL_PER_TRADE
+    assert BACKTEST_MAX_NOTIONAL_PER_TRADE is DEFAULT_MAX_NOTIONAL_PER_TRADE
+
+
+def test_native_engine_risk_config_uses_shared_default() -> None:
+    """The engine's ``RiskConfig`` carries the shared 1.0 default, not a
+    hardcoded copy — a literal here would drift from live the same way."""
+    engine = _engine()
+    assert (
+        engine._risk_engine.config.max_notional_per_trade
+        == DEFAULT_MAX_NOTIONAL_PER_TRADE
+    )
 
 
 def test_native_backtest_default_caps_notional_at_100pct() -> None:
