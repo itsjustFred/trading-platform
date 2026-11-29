@@ -112,6 +112,36 @@ def test_recorded_patch_string_and_module_forms() -> None:
     assert _recorded_patch(module, "_foo", _OMITTED_SENTINEL) is None
 
 
+def test_omitted_sentinel_is_pytests_own() -> None:
+    """The guard must fail loudly (at import) if pytest ever drops
+    ``_pytest.compat.NOTSET`` - a substitute sentinel would silently
+    misclassify every string-target patch."""
+    import tests.live_patch_guard as guard
+
+    assert guard._OMITTED is _OMITTED_SENTINEL
+
+
+def test_unparseable_reader_makes_everything_live(tmp_path: Path) -> None:
+    """A scanned file that cannot be parsed could read any name, so the guard
+    must treat every patch as live rather than report false dead patches."""
+    source = tmp_path / "probe_broken.py"
+    source.write_text("def broken(:\n", encoding="utf-8")
+    _reads, _from_reads, opaque = _scan_file(source)
+    assert "*" in opaque
+
+
+def test_scan_file_marks_module_opaque_on_computed_dict_key(tmp_path: Path) -> None:
+    source = tmp_path / "probe_dict.py"
+    source.write_text(
+        "import live_runner.daemon as daemon\n"
+        "def f(key):\n"
+        "    return daemon.__dict__[key]\n",
+        encoding="utf-8",
+    )
+    _reads, _from_reads, opaque = _scan_file(source)
+    assert "live_runner.daemon" in opaque
+
+
 def test_scan_dirs_cover_every_top_level_python_dir() -> None:
     """``_SCAN_DIRS`` must list every top-level directory that contains Python
     sources, or reads of ``live_runner.*`` names there would be invisible."""
