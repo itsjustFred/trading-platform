@@ -16,7 +16,6 @@ Configuration via environment variables:
 
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 import os
@@ -274,30 +273,15 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     # One minute balances stderr/traceback spam against audit-trail gaps; the
     # console StreamHandler keeps emitting every record during the window.
     _OPEN_RETRY_COOLDOWN_SECONDS = 60.0
-    # ``delay``'s position in ``*args`` for ``RotatingFileHandler.__init__``
-    # (its parameters minus ``self``), derived from the signature so a stdlib
-    # reorder cannot silently retarget the forced-lazy write. Only used when
-    # ``delay`` is still passable positionally; a keyword-only ``delay`` in a
-    # future stdlib falls through to the keyword path.
-    _OPEN_PARAMS = inspect.signature(RotatingFileHandler.__init__).parameters
-    _DELAY_POSITIONAL_INDEX = (
-        list(_OPEN_PARAMS).index("delay") - 1
-        if "delay" in _OPEN_PARAMS
-        and _OPEN_PARAMS["delay"].kind
-        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        else -1
-    )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        # ``delay`` is forced in every call shape: without it
-        # RotatingFileHandler opens the file in __init__, restoring the
-        # import-time disk I/O this class removes.
-        args = list(args)
-        if 0 <= self._DELAY_POSITIONAL_INDEX < len(args):
-            args[self._DELAY_POSITIONAL_INDEX] = True
-            kwargs.pop("delay", None)  # avoid a duplicate-value TypeError
-        else:
-            kwargs["delay"] = True
+        # ``delay`` is forced: without it RotatingFileHandler opens the file
+        # in __init__, restoring the import-time disk I/O this class removes.
+        # The only caller (``get_logger``) passes every option by keyword; a
+        # hypothetical caller passing ``delay`` positionally now fails loudly
+        # with a duplicate-keyword TypeError instead of silently opening
+        # eagerly, and the post-init assertion below catches any stdlib drift.
+        kwargs["delay"] = True
         super().__init__(*args, **kwargs)
         if not getattr(self, "delay", False):
             # A stdlib signature change could have retargeted the forced

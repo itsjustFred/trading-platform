@@ -138,9 +138,9 @@ def initialize_sentry(
 
     global _INITIALIZED, _INITIALIZED_SERVICE, _CACHED_ENV_DISABLED
     global _CACHE_HIT_WARNED, _SERVICE_MISMATCH_WARNED
-    # ``initialize_runtime`` reaches this from order-path entry points that can
-    # run on worker threads, so the check-and-init must be atomic: two callers
-    # racing past the ``_INITIALIZED`` check would init the SDK twice.
+    # ``initialize_runtime`` reaches this from order-path entry points; embedders
+    # may call it from worker threads, so the check-and-init must be atomic:
+    # two callers racing past the ``_INITIALIZED`` check would init twice.
     with _INIT_LOCK:
         if _INITIALIZED:
             if (
