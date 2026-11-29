@@ -81,26 +81,28 @@ cannot distinguish the two bases, because none of them ever sizes while a
 position is open:
 
 - **MT5 (basis-independent fixed cash):** the EA's `CalculateLotSize`
-  (`strategies/intraday_volatility_breakout/mt5/IntradayVolatilityBreakout.mq5:381-395`)
+  (`strategies/intraday_volatility_breakout/mt5/IntradayVolatilityBreakout.mq5::CalculateLotSize`)
   sizes from the `Fixed_Risk_Amount` input
-  (`IntradayVolatilityBreakout.mq5:46`) — a fixed cash amount — and never reads
+  (`strategies/intraday_volatility_breakout/mt5/IntradayVolatilityBreakout.mq5::Fixed_Risk_Amount`)
+  — a fixed cash amount — and never reads
   the account value at all (no `AccountInfoDouble`, `ACCOUNT_BALANCE` or
   `ACCOUNT_EQUITY` anywhere in the EA), so its lots are the same on either
   basis. The repo's MT5 sizing code matches that: lots come from
-  `fixed_risk_amount` (`scripts/regenerate_mt5_parity_artifacts.py`
-  `_mt5_raw_lots`, line 344), with a 2% default stop distance when the report
-  carries no stop (line 437) — the fixed-risk branch is taken whenever that
-  distance is positive (line 443). Its only equity-denominated branch is the
-  degenerate non-positive-distance fallback `equity / entry_price` (line 446),
-  and that `equity` starts at the starting capital (line 367) and is credited
-  with a *closed* trade's PnL at its exit (line 486) — realized cash. The
+  `fixed_risk_amount` (`scripts/regenerate_mt5_parity_artifacts.py::_mt5_raw_lots`),
+  with a 2% default stop distance when the report
+  carries no stop — the fixed-risk branch is taken whenever that
+  distance is positive. Its only equity-denominated branch is the
+  degenerate non-positive-distance fallback `equity / entry_price`,
+  and that `equity` starts at the starting capital and is credited
+  with a *closed* trade's PnL at its exit — realized cash (all inside
+  `scripts/regenerate_mt5_parity_artifacts.py::_build_trades`). The
   script pairs one entry with one exit (`entry_indices` / `exit_cursor`), so
   it never sizes while a position is open either.
-- **vectorbt (credited only at the close):** `runner/engines/vectorbt_adapter.py`
-  seeds `equity = config.initial_capital` (line 403) and credits `pnl - fees`
-  at each close (line 651), so `_size_trade`'s sizing basis is realized cash;
-  its `trade.meta["risk_math"]["equity_at_entry"]` records that same figure
-  (line 570). The runner holds one position at a time (`in_trade`, line 401)
+- **vectorbt (credited only at the close):** `runner/engines/vectorbt_adapter.py::_process_symbol`
+  seeds `equity = config.initial_capital` and credits `pnl - fees`
+  at each close, so `_size_trade`'s sizing basis is realized cash;
+  its `trade.meta["risk_math"]["equity_at_entry"]` records that same figure.
+  The runner holds one position at a time (`in_trade`)
   and has no partial exit, so it never sizes while a position is open.
 
 **Therefore the references are consistent with realized cash but cannot decide
