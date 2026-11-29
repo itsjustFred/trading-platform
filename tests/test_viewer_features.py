@@ -7487,6 +7487,30 @@ def test_verify_missing_download_coverage_uses_given_timeframe(monkeypatch):
     assert checked == ["1m"]
 
 
+def test_ensure_backtest_data_availability_canonicalizes_dukascopy_aliases(monkeypatch):
+    """Availability, download and verify must all key on the canonical
+    pipeline symbol, not the legacy spelling the caller passed (#488)."""
+    import viewer.main as viewer_app_module
+
+    seen: dict[str, object] = {}
+
+    def _fake_collect(**kwargs):
+        seen["symbol_list"] = list(kwargs["symbol_list"])
+        return []
+
+    monkeypatch.setattr(
+        viewer_app_module, "_collect_missing_backtest_data", _fake_collect
+    )
+
+    result = viewer_app_module._ensure_backtest_data_availability(
+        symbols=["US100", "NAS100", "AAPL"],
+        timeframe="1h",
+    )
+
+    assert result == []
+    assert seen["symbol_list"] == ["NAS100", "AAPL"]
+
+
 def test_resume_dispatches_backtest_recovery_to_bound_helper(monkeypatch):
     import viewer.main as viewer_app_module
 

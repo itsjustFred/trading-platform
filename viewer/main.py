@@ -8656,6 +8656,20 @@ def _ensure_backtest_data_availability(
     if not symbol_list or not normalized_timeframe:
         return []
 
+    # Legacy spellings (US100 -> NAS100) must resolve to the canonical names
+    # the pipeline publishes, or the availability check, the download and the
+    # post-download verify would each key on a different symbol (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    deduped_symbols: list[str] = []
+    seen_symbols: set[str] = set()
+    for symbol in symbol_list:
+        resolved = canonical_symbol(symbol) or symbol
+        if resolved not in seen_symbols:
+            seen_symbols.add(resolved)
+            deduped_symbols.append(resolved)
+    symbol_list = deduped_symbols
+
     missing_items = _collect_missing_backtest_data(
         symbol_list=symbol_list,
         timeframe=normalized_timeframe,
