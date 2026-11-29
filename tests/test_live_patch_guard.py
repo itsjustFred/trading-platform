@@ -216,6 +216,29 @@ def test_guard_fixture_is_declared_before_other_autouse_fixtures() -> None:
     )
 
 
+def test_string_target_setattr_is_recorded_and_checked(
+    live_runner_patch_guard: LiveRunnerPatchGuard, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """End-to-end through the real ``MonkeyPatch.setattr``: the two-arg string
+    form ``setattr("pkg.mod.name", value)`` must be recorded by the wrapper and
+    pass ``report()`` for a live name - this pins the arg-shape contract
+    against the installed pytest, not just ``_recorded_patch`` in isolation."""
+    import live_runner
+
+    file_path = tmp_path / "_guard_probe_str.py"
+    file_path.write_text("LIVE_NAME = 1\n\ndef reader():\n    return LIVE_NAME\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(live_runner, "__path__", [*live_runner.__path__, str(tmp_path)])
+    sys.modules.pop("live_runner._guard_probe_str", None)
+    try:
+        monkeypatch.setattr("live_runner._guard_probe_str.LIVE_NAME", 2)
+        assert ("live_runner._guard_probe_str", "LIVE_NAME") in live_runner_patch_guard.records
+        live_runner_patch_guard.report()  # live name: must not raise
+    finally:
+        live_runner_patch_guard.records.clear()
+        sys.modules.pop("live_runner._guard_probe_str", None)
+
+
 def test_guard_report_imports_module_missing_from_sys_modules(
     live_runner_patch_guard: LiveRunnerPatchGuard, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
