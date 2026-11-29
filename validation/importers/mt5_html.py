@@ -736,6 +736,16 @@ class MT5HTMLImporter(BaseImporter):
         def _num(row: list[str], col: int | None, default: float | None = None) -> float | None:
             return MT5HTMLImporter._to_float(row, col, default, decimal_comma=decimal_comma)
 
+        def _req_num(row: list[str], col: int | None, label: str) -> float:
+            """Required numeric cell: refuse the import rather than emit a
+            trade with a fabricated 0.0 price/volume/PnL."""
+            value = _num(row, col)
+            if value is None:
+                raise ValueError(
+                    f"MT5 report row is missing {label}: {row[0] if row else '?'}"
+                )
+            return value
+
         def _row_direction(row: list[str]) -> str:
             return MT5HTMLImporter._get_str(row, col_direction, "").lower()
 
@@ -778,10 +788,9 @@ class MT5HTMLImporter(BaseImporter):
             symbol = MT5HTMLImporter._get_str(entry_row, col_symbol, "")
             entry_time_raw = MT5HTMLImporter._get_str(entry_row, col_time, "")
 
-            entry_price = _num(entry_row, col_price)
+            entry_price = _req_num(entry_row, col_price, "entry price")
             entry_volume = sum(
-                (_num(r, col_volume) or 0.0)
-                for r in fills.entries
+                _req_num(r, col_volume, "entry volume") for r in fills.entries
             )
 
             typ_entry = MT5HTMLImporter._get_str(entry_row, col_typ, "").lower()
@@ -819,9 +828,9 @@ class MT5HTMLImporter(BaseImporter):
             exits: list[TradeExit] = []
             for exit_row in exit_rows:
                 exit_time_raw = MT5HTMLImporter._get_str(exit_row, col_time, "")
-                exit_price = _num(exit_row, col_price)
-                exit_volume = _num(exit_row, col_volume)
-                exit_pnl = _num(exit_row, col_profit)
+                exit_price = _req_num(exit_row, col_price, "exit price")
+                exit_volume = _req_num(exit_row, col_volume, "exit volume")
+                exit_pnl = _req_num(exit_row, col_profit, "exit profit")
 
                 exit_comment = MT5HTMLImporter._get_str(exit_row, col_comment, "")
                 exit_reason = MT5HTMLImporter._infer_exit_reason(exit_comment)
