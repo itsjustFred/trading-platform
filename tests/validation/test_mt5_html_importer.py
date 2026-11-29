@@ -713,6 +713,12 @@ class TestUtf8Bom:
         src = _sample_path().read_text(encoding="utf-8")
         assert decode_report_html(src.encode("utf-16-le")) == src
 
+    def test_corrupt_bytes_raise_instead_of_mojibake(self):
+        from validation.importers.mt5_html import decode_report_html
+
+        with pytest.raises(UnicodeDecodeError):
+            decode_report_html(b"<html>\xc3\x28invalid utf-8</html>")
+
 
 class TestInitialCapitalFallback:
     def test_missing_capital_warns_and_uses_default(self, caplog):

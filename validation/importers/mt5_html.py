@@ -262,7 +262,9 @@ class _DealsView:
         # DV-B43: only a real deal/trade id may drive position
         # reconstruction: "Auftrag"/"Order" is the order ticket, which is
         # per-fill and would misgroup partial fills, so a report without
-        # Trade/Deal is refused outright.
+        # Trade/Deal is refused outright. The header match is deliberately
+        # exact (case-insensitive): variants like "Trade #" are not
+        # position ids and must not be accepted.
         if self.col_position_id is None:
             raise ValueError(
                 "Trades table is missing required column (Trade|Deal): "
