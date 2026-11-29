@@ -286,6 +286,44 @@ class TestGermanNumberParsing:
         assert 2.5 in tp_values
         assert 1.095 in tp_values
 
+    def test_locale_float_detected_locale_first(self):
+        """Meta/summary numbers honour the report locale, not ASCII-first."""
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        assert I._locale_float("100.000", True) == 100000.0
+        assert I._locale_float("100.000", False) == 100.0
+        assert I._locale_float("1.000,00", True) == 1000.0
+        assert I._locale_float("1,000.00", False) == 1000.0
+        assert I._locale_float("n/a", True) is None
+
+    def test_coerce_stat_uses_report_locale(self):
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        assert I._coerce_stat("1.234,56", decimal_comma=True) == 1234.56
+        assert I._coerce_stat("1,234.56", decimal_comma=False) == 1234.56
+        assert I._coerce_stat("2.500", decimal_comma=True) == 2500.0
+        assert I._coerce_stat("2.500", decimal_comma=False) == 2.5
+
+    def test_initial_capital_german_grouping(self):
+        """"Ersteinlage: 100.000" is 100000, not 100 (silent misread)."""
+        meta: dict = {"initial_capital": None}
+        MT5HTMLImporter._apply_meta_label(
+            "Ersteinlage:", "100.000", meta, decimal_comma=True
+        )
+        assert meta["initial_capital"] == 100000.0
+
+    def test_detect_report_locale_from_german_labels(self):
+        soup = BeautifulSoup(
+            "<table><tr><td>Ersteinlage:</td><td>10000</td></tr></table>",
+            "lxml",
+        )
+        assert MT5HTMLImporter._detect_report_locale(soup) is True
+        soup_en = BeautifulSoup(
+            "<table><tr><td>Initial Deposit:</td><td>10000</td></tr></table>",
+            "lxml",
+        )
+        assert MT5HTMLImporter._detect_report_locale(soup_en) is False
+
 
 class TestFeeSign:
     """Rule 5 of docs/mt5_html_report.md: MT5 signs costs negative, ``fees`` is a positive cost."""

@@ -199,9 +199,14 @@ class MT5HTMLImporter(BaseImporter):
             html_text = raw_bytes.decode("utf-8", errors="replace")
         soup = BeautifulSoup(html_text, kwargs.pop("features", "lxml"))
 
-        meta = self._parse_meta(soup)
+        decimal_comma = self._detect_report_locale(soup)
+        meta = self._parse_meta(soup, decimal_comma=decimal_comma)
         settings = meta.pop("settings", {})
-        stats = self._parse_stats(soup, initial_capital=meta.get("initial_capital"))
+        stats = self._parse_stats(
+            soup,
+            initial_capital=meta.get("initial_capital"),
+            decimal_comma=decimal_comma,
+        )
         raw_metadata = {
             "parsed_meta": meta,
             "parsed_stats": stats,
@@ -253,6 +258,45 @@ class MT5HTMLImporter(BaseImporter):
             source_path=str(path.resolve()),
         )
     # ── helpers ───────────────────────────────────────────────────────────
+
+    # German-only UI labels; an English report never carries them, so they
+    # are locale evidence when no grouped number exists to prove it.
+    _GERMAN_LOCALE_MARKERS = ("Richtung", "Ersteinlage", "Kommission", "Periode")
+
+    @staticmethod
+    def _detect_report_locale(soup: BeautifulSoup) -> bool:
+        """Return True when the report uses German decimal-comma formatting.
+
+        Grouped numeric cells are the primary evidence; when none exist the
+        German UI labels are — mirroring the fallback used for the deals
+        table (DV-B44).
+        """
+        cells = [
+            cell.get_text(strip=True)
+            for cell in soup.find_all(("td", "th"))
+        ]
+        try:
+            if detect_decimal_comma(cells):
+                return True
+        except ValueError:
+            # Conflicting grouped evidence (e.g. an ASCII-formatted number
+            # inside a free-text comment): the label heuristic below is the
+            # safer signal for the whole document.
+            pass
+        return any(
+            marker in cell
+            for cell in cells
+            for marker in MT5HTMLImporter._GERMAN_LOCALE_MARKERS
+        )
+
+    @staticmethod
+    def _locale_float(text: str, decimal_comma: bool) -> float | None:
+        """Parse *text" under the detected locale, then the other convention."""
+        for dc in (decimal_comma, not decimal_comma):
+            parsed = parse_locale_number(text, decimal_comma=dc)
+            if parsed is not None:
+                return parsed
+        return None
 
     @staticmethod
     def _find_section_rows(
@@ -329,7 +373,7 @@ class MT5HTMLImporter(BaseImporter):
     # ── meta parsing ──────────────────────────────────────────────────────
 
     @staticmethod
-    def _parse_meta(soup: BeautifulSoup) -> dict[str, Any]:
+    def _parse_meta(soup: BeautifulSoup, *, decimal_comma: bool) -> dict[str, Any]:
         meta: dict[str, Any] = {
             "strategy_name": "unknown",
             "symbol": "",
@@ -346,18 +390,24 @@ class MT5HTMLImporter(BaseImporter):
                 if len(cells) >= 2:
                     label = cells[0].get_text(strip=True)
                     val = cells[1].get_text(strip=True) if len(cells) > 1 else ""
-                    MT5HTMLImporter._apply_meta_label(label, val, meta)
+                    MT5HTMLImporter._apply_meta_label(
+                        label, val, meta, decimal_comma=decimal_comma
+                    )
 
         # Scan for settings sections (key=value patterns in any table cell)
         for table in soup.find_all("table"):
             for tr in table.find_all("tr"):
                 for cell in tr.find_all(("td", "th")):
-                    MT5HTMLImporter._apply_setting_cell(cell, meta)
+                    MT5HTMLImporter._apply_setting_cell(
+                        cell, meta, decimal_comma=decimal_comma
+                    )
 
         return meta
 
     @staticmethod
-    def _apply_meta_label(label: str, val: str, meta: dict[str, Any]) -> None:
+    def _apply_meta_label(
+        label: str, val: str, meta: dict[str, Any], *, decimal_comma: bool
+    ) -> None:
         """Apply one 'label: value' meta row to the meta dict."""
         if label in ("Expertenprogramm:", "Expert:"):
             meta["strategy_name"] = val if val else "unknown"
@@ -367,20 +417,16 @@ class MT5HTMLImporter(BaseImporter):
             tf_match = re.search(r"^(\w+)\s*\(", val)
             meta["timeframe"] = tf_match.group(1).lower() if tf_match else val.lower()
         elif label in ("Ersteinlage:", "Initial Deposit:"):
-            try:
-                meta["initial_capital"] = float(val.replace(" ", "").replace(",", "."))
-            except (ValueError, TypeError):
-                parsed = parse_locale_number(val, decimal_comma=True)
-                meta["initial_capital"] = (
-                    parsed
-                    if parsed is not None
-                    else parse_locale_number(val, decimal_comma=False)
-                )
+            meta["initial_capital"] = MT5HTMLImporter._locale_float(
+                val, decimal_comma
+            )
         elif label in ("Hebel:", "Leverage:"):
             meta["leverage"] = val
 
     @staticmethod
-    def _apply_setting_cell(cell: Any, meta: dict[str, Any]) -> None:
+    def _apply_setting_cell(
+        cell: Any, meta: dict[str, Any], *, decimal_comma: bool
+    ) -> None:
         """Add a 'key=value' settings cell to the meta settings, if applicable."""
         text = cell.get_text(strip=True)
         if "=" not in text or text.startswith("http"):
@@ -389,10 +435,12 @@ class MT5HTMLImporter(BaseImporter):
         key = key.strip()
         v = v.strip()
         if key and v:
-            meta["settings"][key] = MT5HTMLImporter._coerce_setting(v)
+            meta["settings"][key] = MT5HTMLImporter._coerce_setting(
+                v, decimal_comma=decimal_comma
+            )
 
     @staticmethod
-    def _coerce_setting(value: str) -> Any:
+    def _coerce_setting(value: str, *, decimal_comma: bool = False) -> Any:
         v_lower = value.lower()
         if v_lower in ("true", "yes", "on"):
             return True
@@ -402,10 +450,9 @@ class MT5HTMLImporter(BaseImporter):
             return int(value)
         except ValueError:
             pass
-        try:
-            return float(value.replace(",", "."))
-        except ValueError:
-            pass
+        parsed = MT5HTMLImporter._locale_float(value, decimal_comma)
+        if parsed is not None:
+            return parsed
         return value
 
     # ── stats parsing ─────────────────────────────────────────────────────
@@ -414,6 +461,8 @@ class MT5HTMLImporter(BaseImporter):
     def _parse_stats(
         soup: BeautifulSoup,
         initial_capital: Any | None = None,
+        *,
+        decimal_comma: bool = False,
     ) -> dict[str, Any]:
         stats: dict[str, Any] = {}
 
@@ -424,7 +473,12 @@ class MT5HTMLImporter(BaseImporter):
                 # with an empty spacer cell (colspan) that shifts every pair,
                 # so scan each adjacent pair instead of a fixed stride.
                 for index in range(len(cells) - 1):
-                    MT5HTMLImporter._apply_stat(cells[index], cells[index + 1], stats)
+                    MT5HTMLImporter._apply_stat(
+                        cells[index],
+                        cells[index + 1],
+                        stats,
+                        decimal_comma=decimal_comma,
+                    )
 
         if "total_pnl" in stats and initial_capital is not None:
             try:
@@ -439,7 +493,13 @@ class MT5HTMLImporter(BaseImporter):
         return stats
 
     @staticmethod
-    def _apply_stat(label: str, val: str, stats: dict[str, Any]) -> None:
+    def _apply_stat(
+        label: str,
+        val: str,
+        stats: dict[str, Any],
+        *,
+        decimal_comma: bool = False,
+    ) -> None:
         if not label or not val:
             return
         key = _STAT_LABEL_MAP.get(label.rstrip(":"))
@@ -449,44 +509,51 @@ class MT5HTMLImporter(BaseImporter):
             return
 
         if key == "winners_with_pct":
-            w, pct = MT5HTMLImporter._parse_count_pct(val)
+            w, pct = MT5HTMLImporter._parse_count_pct(
+                val, decimal_comma=decimal_comma
+            )
             if w is not None:
                 stats["winners"] = w
             if pct is not None:
                 stats["win_rate"] = pct
             return
         if key == "losers_with_pct":
-            losses, pct = MT5HTMLImporter._parse_count_pct(val)
+            losses, pct = MT5HTMLImporter._parse_count_pct(
+                val, decimal_comma=decimal_comma
+            )
             if losses is not None:
                 stats["losers"] = losses
             return
         drawdown = _DRAWDOWN_KEYS.get(key)
         if drawdown is not None:
             pct_key, abs_key = drawdown
-            pct = MT5HTMLImporter._extract_first_percent(val)
+            pct = MT5HTMLImporter._extract_first_percent(
+                val, decimal_comma=decimal_comma
+            )
             if pct is not None:
                 stats[pct_key] = pct
-            abs_val = MT5HTMLImporter._extract_parenthesized_number(val)
+            abs_val = MT5HTMLImporter._extract_parenthesized_number(
+                val, decimal_comma=decimal_comma
+            )
             if abs_val is not None:
                 stats[abs_key] = abs_val
             return
 
-        parsed = MT5HTMLImporter._coerce_stat(val)
+        parsed = MT5HTMLImporter._coerce_stat(val, decimal_comma=decimal_comma)
         if parsed is not None:
             stats[key] = parsed
 
     @staticmethod
-    def _parse_count_pct(val: str) -> tuple[int | None, float | None]:
+    def _parse_count_pct(
+        val: str, *, decimal_comma: bool = False
+    ) -> tuple[int | None, float | None]:
         if not val:
             return None, None
         m = re.match(r"(\d+)\s*\(([^)]+)\)", val)
         if m:
             count = int(m.group(1))
             pct_str = m.group(2).replace("%", "").strip()
-            try:
-                pct = float(pct_str.replace(",", "."))
-            except ValueError:
-                pct = None
+            pct = MT5HTMLImporter._locale_float(pct_str, decimal_comma)
             return count, pct
         try:
             return int(val), None
@@ -494,45 +561,36 @@ class MT5HTMLImporter(BaseImporter):
             return None, None
 
     @staticmethod
-    def _extract_first_percent(val: str) -> float | None:
+    def _extract_first_percent(val: str, *, decimal_comma: bool = False) -> float | None:
         if not val:
             return None
-        m = re.search(r"([0-9]+[.,]?[0-9]*)\s*%", val)
+        m = re.search(r"([0-9][0-9.,\s\u00a0]*?)\s*%", val)
         if m:
-            try:
-                return float(m.group(1).replace(",", "."))
-            except ValueError:
-                return None
+            return MT5HTMLImporter._locale_float(m.group(1), decimal_comma)
         return None
 
     @staticmethod
-    def _extract_parenthesized_number(val: str) -> float | None:
+    def _extract_parenthesized_number(
+        val: str, *, decimal_comma: bool = False
+    ) -> float | None:
         if not val:
             return None
         m = re.search(r"\(([^)]+)\)", val)
         if m:
-            raw = m.group(1).replace(" ", "").replace(",", ".")
-            try:
-                return float(raw)
-            except ValueError:
-                return None
+            return MT5HTMLImporter._locale_float(m.group(1), decimal_comma)
         return None
 
     @staticmethod
-    def _coerce_stat(val: str) -> Any:
+    def _coerce_stat(val: str, *, decimal_comma: bool = False) -> Any:
         if not val:
             return None
         text = val.strip()
-        m = re.match(r"([0-9]+[.,]?[0-9]*)\s*\(([^)]+)\)", text)
+        m = re.match(r"([0-9][0-9.,]*)\s*\(([^)]+)\)", text)
         if m:
-            try:
-                return float(m.group(1).replace(",", "."))
-            except ValueError:
-                return text
-        try:
-            return float(text.replace(",", ".").replace(" ", ""))
-        except ValueError:
-            return text if text else None
+            parsed = MT5HTMLImporter._locale_float(m.group(1), decimal_comma)
+            return parsed if parsed is not None else text
+        parsed = MT5HTMLImporter._locale_float(text, decimal_comma)
+        return parsed if parsed is not None else text
 
     # ── SL/TP from Orders ─────────────────────────────────────────────────
 
