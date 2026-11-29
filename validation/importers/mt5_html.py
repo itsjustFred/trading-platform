@@ -37,6 +37,17 @@ logger = logging.getLogger(__name__)
 GERMAN_LOCALE_MARKERS = ("Richtung", "Ersteinlage", "Kommission", "Periode")
 
 
+def decode_report_html(raw_bytes: bytes) -> str:
+    """Decode an MT5 HTML report: UTF-16 by BOM, else UTF-8 (BOM stripped).
+
+    utf-8-sig also accepts plain UTF-8 and strips a UTF-8 BOM, which would
+    otherwise stick to the first cell's label.
+    """
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw_bytes.decode("utf-16", errors="replace")
+    return raw_bytes.decode("utf-8-sig", errors="replace")
+
+
 def detect_report_locale_cells(cells: list[str]) -> bool:
     """Return True when report cells prove German decimal-comma formatting.
 
@@ -233,13 +244,7 @@ class MT5HTMLImporter(BaseImporter):
         # The tester writes the report as UTF-16LE with a BOM; older
         # exports and fixtures are UTF-8. Decode by BOM so neither is
         # mangled into unreadable labels.
-        raw_bytes = path.read_bytes()
-        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
-            html_text = raw_bytes.decode("utf-16", errors="replace")
-        else:
-            # utf-8-sig also accepts plain UTF-8 and strips a UTF-8 BOM,
-            # which would otherwise stick to the first cell's label.
-            html_text = raw_bytes.decode("utf-8-sig", errors="replace")
+        html_text = decode_report_html(path.read_bytes())
         soup = BeautifulSoup(html_text, kwargs.pop("features", "lxml"))
 
         decimal_comma = self._detect_report_locale(soup)
@@ -449,6 +454,7 @@ class MT5HTMLImporter(BaseImporter):
             "timeframe": "",
             "initial_capital": None,
             "leverage": None,
+            "report_period": None,
             "settings": {},
         }
 
@@ -484,6 +490,14 @@ class MT5HTMLImporter(BaseImporter):
         elif label in ("Periode:", "Period:"):
             tf_match = re.search(r"^(\w+)\s*\(", val)
             meta["timeframe"] = tf_match.group(1).lower() if tf_match else val.lower()
+            period_match = re.search(
+                r"\((\d{4}\.\d{2}\.\d{2})\s*-\s*(\d{4}\.\d{2}\.\d{2})\)", val
+            )
+            if period_match:
+                meta["report_period"] = {
+                    "start": period_match.group(1).replace(".", "-"),
+                    "end": period_match.group(2).replace(".", "-"),
+                }
         elif label in ("Ersteinlage:", "Initial Deposit:"):
             meta["initial_capital"] = MT5HTMLImporter._locale_float(
                 val, decimal_comma
@@ -974,6 +988,8 @@ class MT5HTMLImporter(BaseImporter):
             fees_field = (
                 fees if (col_commission is not None or col_swap is not None) else None
             )
+            if fees_field == 0.0:
+                fees_field = 0.0  # normalize -0.0
 
             exits: list[TradeExit] = []
             for exit_row in exit_rows:

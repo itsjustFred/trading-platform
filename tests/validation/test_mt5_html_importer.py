@@ -697,3 +697,27 @@ class TestInitialCapitalFallback:
         with caplog.at_level("WARNING", logger="validation.reference"):
             assert resolve_initial_capital(ref) == pytest.approx(100_000.0)
         assert "initial_capital" in caplog.text
+
+
+class TestConflictingLocaleEvidence:
+    def test_conflict_falls_back_to_german_labels(self, caplog):
+        from validation.importers.mt5_html import detect_report_locale_cells
+
+        cells = ["1.234,56", "12,345.67", "Richtung"]
+        with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
+            assert detect_report_locale_cells(cells) is True
+        assert "conflicting number-locale" in caplog.text
+
+    def test_conflict_without_markers_reads_ascii(self, caplog):
+        from validation.importers.mt5_html import detect_report_locale_cells
+
+        cells = ["1.234,56", "12,345.67"]
+        with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
+            assert detect_report_locale_cells(cells) is False
+
+    def test_ascii_grouped_evidence_beats_german_labels(self):
+        from validation.importers.mt5_html import detect_report_locale_cells
+
+        # "12,345.67" is unambiguous ASCII grouping; a German label elsewhere
+        # must not flip the decision the way the old `or` fallback did.
+        assert detect_report_locale_cells(["12,345.67", "Richtung"]) is False

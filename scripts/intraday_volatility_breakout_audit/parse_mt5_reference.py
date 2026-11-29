@@ -45,6 +45,7 @@ from validation.importers._numbers import (  # noqa: E402, PLC2701
     parse_locale_number,
 )
 from validation.importers.mt5_html import (  # noqa: E402
+    decode_report_html,
     detect_report_locale_cells,
 )
 
@@ -224,11 +225,7 @@ def parse_log_trades(log_path: pathlib.Path, contract: float) -> list[dict]:
 
 def _report_tables(report_path: pathlib.Path) -> list[list[list[str]]]:
     """Read an MT5 HTML report into per-table row/cell text grids."""
-    raw = report_path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = raw.decode("utf-16", errors="replace")
-    else:
-        text = raw.decode("utf-8", errors="replace")
+    text = decode_report_html(report_path.read_bytes())
     soup = BeautifulSoup(text, "lxml")
     tables = []
     for table in soup.find_all("table"):

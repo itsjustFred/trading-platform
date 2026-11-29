@@ -455,7 +455,7 @@ def _normalize_mt5_stats(
     normalized = _normalize_reference_stats(stats)
     meta = raw_metadata.get("parsed_meta", {}) if isinstance(raw_metadata, dict) else {}
     initial_capital = _safe_float(meta.get("initial_capital"))
-    period = _extract_mt5_period(reference_path)
+    period = _meta_report_period(meta) or _extract_mt5_period(reference_path)
     if (
         normalized["cagr"] is None
         and initial_capital
@@ -514,14 +514,29 @@ def _load_platform_stats(
     return normalized
 
 
+def _meta_report_period(meta: Any) -> tuple[datetime, datetime] | None:
+    """Read the period the importer already parsed into ``parsed_meta``."""
+    if not isinstance(meta, dict):
+        return None
+    period = meta.get("report_period")
+    if not isinstance(period, dict):
+        return None
+    try:
+        start = datetime.fromisoformat(str(period["start"])).replace(
+            tzinfo=timezone.utc
+        )
+        end = datetime.fromisoformat(str(period["end"])).replace(tzinfo=timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return start, end
+
+
 def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
     """Read the report period ("Periode:"/"Period:" meta row) from an MT5 HTML report."""
     try:
-        raw = path.read_bytes()
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            text = raw.decode("utf-16", errors="replace")
-        else:
-            text = raw.decode("utf-8", errors="replace")
+        from validation.importers.mt5_html import decode_report_html
+
+        text = decode_report_html(path.read_bytes())
     except OSError:
         return None
 
