@@ -1,37 +1,31 @@
-"""SL/TP level resolution from signal metadata: one allowlist, three copies.
+"""SL/TP level resolution from signal metadata: one allowlist, one parsing.
 
-Proposal G19 (improvement run W08): the accepted SL/TP alias keys and the
-"first present value" resolver are copied in three places on the live path —
+Proposal G19 (improvement run W08) unified the accepted SL/TP alias keys and
+the "first present value" resolver into ``risk.signal_levels``; the
+maintainer decision of 2026-11-29 (improvement run N03) closed the strictness
+question the module was created with: a boolean is never a valid price level,
+so every copy parses with ``shared.money.parse_money`` and there is no lenient
+mode left to pin.
 
-* ``risk.live.resolve_live_levels`` (money parsing, strict),
+This file pins the behaviour of every caller over a table of alias keys x
+values:
+
+* ``risk.live.resolve_live_levels`` (sizing and the daemon's levels),
 * ``live_runner.alpaca_adapter.AlpacaLiveAdapter._resolve_broker_sl_tp``
-  plus ``_round_bracket_levels_in_place`` (bare ``float()``, lenient),
-* ``live_runner.ctrader_adapter.CTraderLiveAdapter._build_new_order_request``
-  (bare ``float()``, lenient) —
+  plus ``_round_bracket_levels_in_place``,
+* ``live_runner.ctrader_adapter.CTraderLiveAdapter._build_new_order_request``.
 
-and the copies do not agree on strictness. This file pins the CURRENT behaviour
-of every copy over a table of alias keys x values BEFORE any of them is
-rewired onto the shared resolver (``risk.signal_levels``); the rewiring must be
-behaviour-identical, so every test here must keep passing unchanged.
-
-Two outcomes differ between the copies today and are pinned as such (do NOT
-"fix" them here without the maintainer's decision):
-
-* a **boolean** level is refused by the strict copy (``True`` is not a price)
-  and silently coerced to ``1.0`` by both broker adapters;
-* an **unparseable** value raises ``"<key>: unreadable money value: <value>"``
-  in the strict copy and ``"Invalid <key>: <value>"`` in the adapters.
-
-Both are operator-visible texts, so the shared resolver keeps both shapes.
+A present but unreadable value — non-numeric, boolean, non-finite — raises
+``"<key>: unreadable money value: <value>"`` in every copy; an absent level
+resolves to ``None`` and each caller's own guard decides what that means.
 
 The lower half of this file pins the shared resolver itself: one allowlist per
-level, one resolution order, one result type, and both parsings.
+level, one resolution order, one result type.
 """
 
 from __future__ import annotations
 
 import ast
-import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -47,7 +41,6 @@ from risk.live import resolve_live_levels
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
-    LevelParsing,
     SignalLevel,
     resolve_signal_level,
 )
@@ -62,20 +55,21 @@ TAKE_ALIASES = ("take_profit", "tp_price")
 
 # Outcomes used by the tables below.
 ACCEPT = "accept"  # resolves to the value as a float
-COERCE = "coerce"  # resolves to float(value) although value is not a number
 REFUSE = "refuse"  # raises ValueError
 ABSENT = "absent"  # resolves to None (the strict copy only)
 
 #: (value, strict copy, alpaca copy, cTrader copy) for ONE stop alias, the
-#: other level being a valid take profit.
+#: other level being a valid take profit. Every copy now parses money-strict:
+#: a boolean, a non-finite number and a non-numeric value are all refused.
 STOP_VALUE_TABLE: list[tuple[Any, str, str, str]] = [
     (95.0, ACCEPT, ACCEPT, ACCEPT),
     ("95.0", ACCEPT, ACCEPT, ACCEPT),
     (" 95.0 ", ACCEPT, ACCEPT, ACCEPT),
     (95, ACCEPT, ACCEPT, ACCEPT),
     (Decimal("95.0"), ACCEPT, ACCEPT, ACCEPT),
-    # The pinned difference: a boolean is not a price, but float() takes it.
-    (True, REFUSE, COERCE, COERCE),
+    # A boolean is never a price (maintainer decision 2026-11-29): True must
+    # not coerce to 1.0 and False must not read as 0.0.
+    (True, REFUSE, REFUSE, REFUSE),
     (False, REFUSE, REFUSE, REFUSE),
     (float("nan"), REFUSE, REFUSE, REFUSE),
     ("nan", REFUSE, REFUSE, REFUSE),
@@ -89,15 +83,14 @@ STOP_VALUE_TABLE: list[tuple[Any, str, str, str]] = [
 ]
 
 #: The same table for ONE take-profit alias, the other level being a valid
-#: stop. cTrader refuses the coerced ``True`` (1.0 below its sell-side
-#: reference) through its own wrong-side guard, not through the resolver.
+#: stop.
 TAKE_VALUE_TABLE: list[tuple[Any, str, str, str]] = [
     (95.0, ACCEPT, ACCEPT, ACCEPT),
     ("95.0", ACCEPT, ACCEPT, ACCEPT),
     (" 95.0 ", ACCEPT, ACCEPT, ACCEPT),
     (95, ACCEPT, ACCEPT, ACCEPT),
     (Decimal("95.0"), ACCEPT, ACCEPT, ACCEPT),
-    (True, REFUSE, COERCE, COERCE),
+    (True, REFUSE, REFUSE, REFUSE),
     (False, REFUSE, REFUSE, REFUSE),
     (float("nan"), REFUSE, REFUSE, REFUSE),
     ("nan", REFUSE, REFUSE, REFUSE),
@@ -328,32 +321,42 @@ def test_strict_copy_names_the_key_in_the_money_error() -> None:
         _strict({"stop_loss": float("nan"), "take_profit": 105.0})
 
 
-def test_adapters_name_the_key_in_the_invalid_error() -> None:
+def test_adapters_name_the_key_in_the_money_error() -> None:
+    """Every copy raises the money parser's text, naming the alias it read."""
     for alias in STOP_ALIASES + TAKE_ALIASES:
         metadata = {alias: "not-a-price"}
         if alias in STOP_ALIASES:
             metadata["take_profit"] = 105.0
         else:
             metadata["stop_loss"] = 95.0
-        with pytest.raises(ValueError, match=f"Invalid {alias}: 'not-a-price'"):
+        expected = f"{alias}: unreadable money value: 'not-a-price'"
+        with pytest.raises(ValueError, match=expected):
             _alpaca(metadata)
-        with pytest.raises(ValueError, match=f"Invalid {alias}: 'not-a-price'"):
+        with pytest.raises(ValueError, match=expected):
             _ctrader(metadata, action="buy" if alias in STOP_ALIASES else "sell")
 
 
-def test_adapters_coerce_a_boolean_stop_to_one() -> None:
-    """Pinned difference (G19): the adapters read `True` as a stop at 1.0.
+@pytest.mark.parametrize("value", [True, False])
+def test_adapters_refuse_a_boolean_level(value) -> None:
+    """A boolean is never a price (maintainer decision 2026-11-29, N03).
 
-    The recommended direction is fail-closed — `True` is not a price — but that
-    is a behaviour change on the money path and stays a maintainer decision, so
-    the coercion is pinned here rather than removed.
+    Before the switch both adapters coerced ``True`` to the price ``1.0`` —
+    a stop or take profit the signal never asked for. The order is now
+    refused before it reaches the broker, with the money parser naming the
+    alias.
     """
-    metadata = {"stop_loss": True, "take_profit": 105.0}
-
-    stop, take = _alpaca(metadata)
-    assert (stop, take) == (1.0, 105.0)
-
-    assert _ctrader(metadata)[0] == pytest.approx(1.0)
+    for alias in STOP_ALIASES:
+        metadata = {alias: value, "take_profit": 105.0}
+        with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
+            _alpaca(metadata)
+        with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
+            _ctrader(metadata)
+    for alias in TAKE_ALIASES:
+        metadata = {"stop_loss": 95.0, alias: value}
+        with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
+            _alpaca(metadata)
+        with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
+            _ctrader(metadata, action="sell")
 
 
 
@@ -382,60 +385,51 @@ LEVEL_KEYS = ((SL_METADATA_KEYS, STOP_ALIASES), (TP_METADATA_KEYS, TAKE_ALIASES)
 @pytest.mark.parametrize("alias", STOP_ALIASES + TAKE_ALIASES)
 def test_the_resolver_names_the_key_a_level_came_from(alias, keys, aliases) -> None:
     """The result names the alias that carried the level, not just its price."""
-    for parsing in LevelParsing:
-        resolved = resolve_signal_level({alias: 95.0}, keys, parsing=parsing)
+    resolved = resolve_signal_level({alias: 95.0}, keys)
 
-        if alias in aliases:
-            assert resolved == SignalLevel(price=95.0, key=alias)
-        else:
-            # An alias of the OTHER level is not a level of this tuple.
-            assert resolved == SignalLevel(None, None)
+    if alias in aliases:
+        assert resolved == SignalLevel(price=95.0, key=alias)
+    else:
+        # An alias of the OTHER level is not a level of this tuple.
+        assert resolved == SignalLevel(None, None)
 
 
 def test_absent_metadata_resolves_to_an_absent_level() -> None:
     for metadata in (None, {}, {key: None for key in SL_METADATA_KEYS}):
-        for parsing in LevelParsing:
-            assert resolve_signal_level(metadata, SL_METADATA_KEYS, parsing=parsing) == (
-                SignalLevel(None, None)
-            )
+        assert resolve_signal_level(metadata, SL_METADATA_KEYS) == SignalLevel(None, None)
 
 
 def test_an_alias_outside_the_allowlist_resolves_to_an_absent_level() -> None:
     """`stoploss`/`sl`/`tp1_price`/`sizing_sl_price` are in neither tuple: the
     payload carries no level and the caller's guard decides what to do."""
     for alias in ("stoploss", "stop", "sl", "tp1_price", "sizing_sl_price"):
-        for parsing in LevelParsing:
-            assert resolve_signal_level({alias: 95.0}, SL_METADATA_KEYS, parsing=parsing) == (
-                SignalLevel(None, None)
-            )
+        assert resolve_signal_level({alias: 95.0}, SL_METADATA_KEYS) == SignalLevel(
+            None, None
+        )
 
 
 def test_the_first_alias_the_payload_carries_wins() -> None:
     """Precedence comes from the allowlist order, never from key insertion."""
-    for parsing in LevelParsing:
-        for published in (
-            {"sl_price": 95.0, "stop_loss": 90.0},
-            {"stop_loss": 90.0, "sl_price": 95.0},
-        ):
-            resolved = resolve_signal_level(published, SL_METADATA_KEYS, parsing=parsing)
-            assert resolved == SignalLevel(price=90.0, key="stop_loss")
+    for published in (
+        {"sl_price": 95.0, "stop_loss": 90.0},
+        {"stop_loss": 90.0, "sl_price": 95.0},
+    ):
+        resolved = resolve_signal_level(published, SL_METADATA_KEYS)
+        assert resolved == SignalLevel(price=90.0, key="stop_loss")
 
 
 def test_an_absent_alias_falls_through_to_the_next_spelling() -> None:
     resolved = resolve_signal_level(
-        {"stop_loss": None, "sl_price": 95.0}, SL_METADATA_KEYS, parsing=LevelParsing.MONEY
+        {"stop_loss": None, "sl_price": 95.0}, SL_METADATA_KEYS
     )
     assert resolved == SignalLevel(price=95.0, key="sl_price")
 
 
-@pytest.mark.parametrize("parsing", list(LevelParsing), ids=lambda parsing: parsing.value)
-def test_a_present_but_unreadable_alias_never_falls_through(parsing) -> None:
+def test_a_present_but_unreadable_alias_never_falls_through() -> None:
     """An unparseable value is an error, not a skip onto the next alias."""
     with pytest.raises(ValueError):
         resolve_signal_level(
-            {"stop_loss": "not-a-price", "sl_price": 95.0},
-            SL_METADATA_KEYS,
-            parsing=parsing,
+            {"stop_loss": "not-a-price", "sl_price": 95.0}, SL_METADATA_KEYS
         )
 
 
@@ -448,49 +442,20 @@ def test_money_parsing_refuses_a_boolean_and_a_non_finite_number() -> None:
     """
     for value in (True, False, float("nan"), float("inf"), "nan"):
         with pytest.raises(ValueError, match="stop_loss: "):
-            resolve_signal_level(
-                {"stop_loss": value}, SL_METADATA_KEYS, parsing=LevelParsing.MONEY
-            )
+            resolve_signal_level({"stop_loss": value}, SL_METADATA_KEYS)
 
 
-def test_any_float_parsing_coerces_a_boolean_and_passes_a_non_finite_number() -> None:
-    """Pinned as the adapters' current behaviour (maintainer decision, G19)."""
-    for value, expected in ((True, 1.0), (False, 0.0)):
-        resolved = resolve_signal_level(
-            {"stop_loss": value}, SL_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-        )
-        assert resolved == SignalLevel(price=expected, key="stop_loss")
-    non_finite = resolve_signal_level(
-        {"stop_loss": float("nan")}, SL_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-    )
-    assert non_finite.key == "stop_loss"
-    assert math.isnan(non_finite.price)
-    with pytest.raises(ValueError, match="Invalid stop_loss"):
-        resolve_signal_level(
-            {"stop_loss": "not-a-price"}, SL_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-        )
-
-
-@pytest.mark.parametrize("parsing", list(LevelParsing), ids=lambda parsing: parsing.value)
-def test_each_parsing_keeps_its_own_operator_visible_error_text(parsing) -> None:
-    """The two texts the live path already raises; unifying them is its own change."""
+def test_the_operator_visible_error_text_is_the_money_parsers() -> None:
+    """One parsing remains, so one error text: ``"<key>: <money reason>"``."""
     with pytest.raises(ValueError) as excinfo:
-        resolve_signal_level({"stop_loss": "abc"}, SL_METADATA_KEYS, parsing=parsing)
-    expected = (
-        "stop_loss: unreadable money value: 'abc'"
-        if parsing is LevelParsing.MONEY
-        else "Invalid stop_loss: 'abc'"
-    )
-    assert str(excinfo.value) == expected
+        resolve_signal_level({"stop_loss": "abc"}, SL_METADATA_KEYS)
+    assert str(excinfo.value) == "stop_loss: unreadable money value: 'abc'"
 
 
 @pytest.mark.parametrize("alias", STOP_ALIASES + TAKE_ALIASES)
-@pytest.mark.parametrize("parsing", list(LevelParsing), ids=lambda parsing: parsing.value)
-def test_the_error_names_the_alias_that_could_not_be_read(alias, parsing) -> None:
+def test_the_error_names_the_alias_that_could_not_be_read(alias) -> None:
     with pytest.raises(ValueError, match=alias):
-        resolve_signal_level(
-            {alias: "abc"}, SL_METADATA_KEYS + TP_METADATA_KEYS, parsing=parsing
-        )
+        resolve_signal_level({alias: "abc"}, SL_METADATA_KEYS + TP_METADATA_KEYS)
 
 
 ALIAS_UNIVERSE = frozenset((*SL_METADATA_KEYS, *TP_METADATA_KEYS))
@@ -623,17 +588,47 @@ def test_alpaca_rewrites_every_alias_from_the_shared_resolution() -> None:
     broken = dict(
         signal.metadata or {}, stop_loss="not-a-price", stop_price="still-one-alias"
     )
-    with pytest.raises(ValueError, match="Invalid stop_loss"):
+    with pytest.raises(ValueError, match="stop_loss: unreadable money value"):
         module._round_bracket_levels_in_place(  # noqa: SLF001 - the caller under test
             broken, entry_price=354.85, signal=signal
+        )
+
+
+@pytest.mark.parametrize(
+    "alias,other_level",
+    [(alias, {"take_profit": 369.0}) for alias in STOP_ALIASES]
+    + [(alias, {"stop_loss": 354.0}) for alias in TAKE_ALIASES],
+)
+def test_alpaca_bracket_rounding_refuses_a_boolean_level(alias, other_level) -> None:
+    """The pre-persistence rounding reads the same strict level (N03).
+
+    ``_round_bracket_levels_in_place`` runs before the signal row is saved
+    (B-8): a boolean level must refuse here, not be rewritten to a rounded
+    ``1.0`` and persisted as if it were a real price. The OTHER level stays
+    valid so the bool alias is the one the resolver reads.
+    """
+    from live_runner import alpaca_adapter as module
+
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=354.85,
+        timestamp=datetime.now(timezone.utc),
+        metadata={**other_level, alias: True},
+    )
+    metadata = dict(signal.metadata or {})
+
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
+        module._round_bracket_levels_in_place(  # noqa: SLF001 - the caller under test
+            metadata, entry_price=354.85, signal=signal
         )
 
 
 # ── zero-distance and empty-payload edges the mutation bot flagged ────────────
 
 
-@pytest.mark.parametrize("parsing", list(LevelParsing), ids=lambda parsing: parsing.value)
-def test_an_empty_string_is_unreadable_not_absent(parsing) -> None:
+def test_an_empty_string_is_unreadable_not_absent() -> None:
     """An empty payload value is a value, not an absent level (G19 / mutation gap).
 
     A publisher that sends ``{"stop_loss": ""}`` has answered the question
@@ -641,9 +636,7 @@ def test_an_empty_string_is_unreadable_not_absent(parsing) -> None:
     stand in for the refused one and disarm the bracket.
     """
     with pytest.raises(ValueError, match="stop_loss"):
-        resolve_signal_level(
-            {"stop_loss": "", "sl_price": 95.0}, SL_METADATA_KEYS, parsing=parsing
-        )
+        resolve_signal_level({"stop_loss": "", "sl_price": 95.0}, SL_METADATA_KEYS)
 
 
 #: (leg, stop, take, the message fragment the refusal must name) for a level

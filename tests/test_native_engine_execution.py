@@ -43,6 +43,45 @@ def test_native_engine_reads_native_stop_and_take_profit_aliases():
     assert take_profit_levels == [{"name": "tp", "price": 1.1100, "fraction": 1.0, "filled": False}]
 
 
+@pytest.mark.parametrize("field", ["stop_loss", "sl_price"])
+@pytest.mark.parametrize("value", [True, False])
+def test_native_engine_refuses_a_boolean_stop_level(field, value):
+    """A boolean is never a price (maintainer decision 2026-11-29, N03).
+
+    ``float(True)`` is ``1.0``: a strategy row carrying ``stop_loss=True``
+    used to extract a stop at price 1.0, which the live internal path then
+    submitted as a real bracket level. The row is refused instead — the same
+    refusal an unparseable level already gets.
+    """
+    engine = _engine()
+    row = pd.Series({field: value, "take_profit": 1.1100})
+
+    with pytest.raises(ValueError, match="boolean"):
+        engine._extract_levels(row)
+
+
+@pytest.mark.parametrize("field", ["take_profit", "tp_price", "tp1"])
+@pytest.mark.parametrize("value", [True, False])
+def test_native_engine_refuses_a_boolean_take_profit_level(field, value):
+    """Same refusal for every take-profit spelling, numbered levels included."""
+    engine = _engine()
+    row = pd.Series({"stop_loss": 1.0950, field: value})
+
+    with pytest.raises(ValueError, match="boolean"):
+        engine._extract_levels(row)
+
+
+def test_native_engine_still_reads_numeric_string_levels():
+    """Characterization: the strict parse keeps every input ``float()`` took."""
+    engine = _engine()
+    row = pd.Series({"stop_loss": "1.0950", "take_profit": " 1.1100 "})
+
+    stop_loss, take_profit_levels = engine._extract_levels(row)
+
+    assert stop_loss == pytest.approx(1.0950)
+    assert take_profit_levels[0]["price"] == pytest.approx(1.1100)
+
+
 def test_native_engine_fixed_risk_amount_sizes_from_actual_stop():
     engine = _engine({"fixed_risk_amount": 500.0})
 

@@ -7,6 +7,11 @@ from uuid import uuid4
 
 
 def _finite_float(value: Any, field_name: str) -> float:
+    # A boolean is never a number here: ``float(True)`` is ``1.0``, so without
+    # the guard a ``stop_loss=True`` signal would size and submit a bracket
+    # whose stop sits at price 1.0 (maintainer decision 2026-11-29).
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be numeric")
     try:
         numeric = float(value)
     except (TypeError, ValueError, OverflowError) as exc:

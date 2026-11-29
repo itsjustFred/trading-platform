@@ -4210,7 +4210,7 @@ def test_ctrader_rejects_malformed_stop_alias(alias: str) -> None:
     )
 
     volume = _submit_resolved_volume(adapter, signal)
-    with pytest.raises(ValueError, match=f"Invalid {alias}"):
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
         adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
 
 
@@ -4247,7 +4247,7 @@ def test_ctrader_relative_sl_tp_direction_and_rejections():
     with pytest.raises(ValueError, match="wrong side of the reference price"):
         wrong_side(wrong_side_signal, symbol_id=7, volume=1000)
     nan_signal = _signal("buy", float("nan"), 1.2)
-    with pytest.raises(ValueError, match="Invalid SL price"):
+    with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
         wrong_side(nan_signal, symbol_id=7, volume=1000)
     zero_distance_signal = _signal("buy", 1.1, 1.2)
     with pytest.raises(ValueError, match="wrong side of the reference price"):
@@ -4378,7 +4378,7 @@ def test_alpaca_rejects_non_finite_sl_tp_prices():
             timestamp=datetime.now(timezone.utc),
             metadata={"stop_loss": bad, "take_profit": 110.0},
         )
-        with pytest.raises(ValueError, match="Invalid stop_loss price"):
+        with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
             adapter._resolve_broker_sl_tp(signal)
 
 
@@ -4423,7 +4423,7 @@ def test_alpaca_rejects_malformed_stop_alias(alias: str) -> None:
         metadata={alias: "not-a-price", "take_profit": 110.0},
     )
 
-    with pytest.raises(ValueError, match=f"Invalid {alias}"):
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
         adapter._resolve_broker_sl_tp(signal)
 
 
@@ -4712,7 +4712,12 @@ def test_alpaca_unbounded_tp_rejects_invalid_stop() -> None:
 
     stop, _ = adapter._resolve_broker_sl_tp(_signal(95.0))
     assert stop == pytest.approx(95.0)
-    for bad in (float("nan"), float("inf"), -5.0, 0.0):
+    # Non-finite levels are refused by the money parser at resolve time; the
+    # finite-but-illegal ones still reach the adapter's own price guard.
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
+            adapter._resolve_broker_sl_tp(_signal(bad))
+    for bad in (-5.0, 0.0):
         with pytest.raises(ValueError, match="Invalid stop_loss"):
             adapter._resolve_broker_sl_tp(_signal(bad))
 
@@ -5302,7 +5307,7 @@ def test_ctrader_relative_distances_floor_toward_entry(
 def test_ctrader_relative_distance_error_names_the_leg() -> None:
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
-    with pytest.raises(ValueError, match="TP price"):
+    with pytest.raises(ValueError, match="take_profit: non-finite money value"):
         adapter._build_new_order_request(
             _ethusd_signal(1925.50 - 5.0, float("nan")), symbol_id=9, volume=1
         )

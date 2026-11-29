@@ -201,6 +201,13 @@ def _armable_take_profit(value: Any) -> float | None:
     """
     if pd.isna(value):
         return None
+    # A boolean is never a price (maintainer decision 2026-11-29): ``float(True)``
+    # is ``1.0``, which would arm a take profit the row never asked for. Refuse
+    # loudly like an unparseable stop does — returning None here would read the
+    # malformed level as "no level" and, on the live internal path, mint an
+    # unbounded-take-profit order.
+    if pd.api.types.is_bool(value):
+        raise ValueError(f"take-profit level must be a price, got boolean {value!r}")
     try:
         price = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -426,6 +433,11 @@ class TradeEngine:
         stop_loss = row.get("stop_loss")
         if pd.isna(stop_loss):
             stop_loss = row.get("sl_price")
+        # A boolean is never a price (maintainer decision 2026-11-29):
+        # ``float(True)`` is ``1.0``, which the live internal path would submit
+        # as a real stop. Refuse like any other unreadable level.
+        if pd.api.types.is_bool(stop_loss):
+            raise ValueError(f"stop_loss must be a price, got boolean {stop_loss!r}")
         stop_loss = float(stop_loss) if pd.notna(stop_loss) else None
 
         tp_levels: list[dict[str, Any]] = []

@@ -56,7 +56,6 @@ from live_runner.symbol_class import (
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
-    LevelParsing,
     resolve_signal_level,
 )
 from shared import venue_calendar
@@ -267,7 +266,7 @@ def _round_bracket_levels_in_place(
         ("stop_loss", SL_METADATA_KEYS),
         ("take_profit", TP_METADATA_KEYS),
     ):
-        level = resolve_signal_level(metadata, keys, parsing=LevelParsing.ANY_FLOAT).price
+        level = resolve_signal_level(metadata, keys).price
         if level is None or not math.isfinite(level) or level <= 0:
             # Missing/invalid levels are refused by _resolve_broker_sl_tp.
             continue
@@ -2728,15 +2727,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         opening orders only.
         """
         metadata = signal.metadata or {}
-        # One allowlist and one resolver for both levels (G19). ANY_FLOAT keeps
-        # this adapter's own leniency: it refuses non-finite and non-positive
-        # levels itself, below, after the missing-level guard.
-        stop_loss = resolve_signal_level(
-            metadata, SL_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-        ).price
-        take_profit = resolve_signal_level(
-            metadata, TP_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-        ).price
+        # One allowlist and one resolver for both levels (G19). Money parsing
+        # is the only mode (maintainer decision 2026-11-29): a boolean level
+        # refuses here instead of reaching the broker as the price 1.0, and a
+        # non-finite or non-positive level is still refused below, after the
+        # missing-level guard.
+        stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+        take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
         exit_only = (
             str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE
         )

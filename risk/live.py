@@ -28,7 +28,6 @@ from typing import Any
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
-    LevelParsing,
     resolve_signal_level,
 )
 from shared.models import LiveSignal
@@ -59,18 +58,14 @@ def resolve_live_levels(signal: LiveSignal) -> tuple[float, float | None, float 
         raise ValueError(f"entry_price: {exc}") from exc
     if entry <= 0:
         raise ValueError("entry_price must be > 0")
-    # Money parsing (LevelParsing.MONEY) is LOAD-BEARING here and must stay
-    # strict: the risk engine divides the risk budget by |entry - stop|, so a
-    # boolean, a non-finite or a non-numeric stop must be a refusal, never a
-    # level the sizing arithmetic walks past. The alias allowlist and its
-    # strictness live in risk.signal_levels (G19), which is also why this site
-    # names the mode explicitly instead of taking a default.
-    stop = resolve_signal_level(
-        metadata, SL_METADATA_KEYS, parsing=LevelParsing.MONEY
-    ).price
-    take = resolve_signal_level(
-        metadata, TP_METADATA_KEYS, parsing=LevelParsing.MONEY
-    ).price
+    # Money parsing is LOAD-BEARING here and must stay strict: the risk
+    # engine divides the risk budget by |entry - stop|, so a boolean, a
+    # non-finite or a non-numeric stop must be a refusal, never a level the
+    # sizing arithmetic walks past. The alias allowlist and its strictness
+    # live in risk.signal_levels (G19; the lenient mode was removed by the
+    # maintainer decision of 2026-11-29 — a boolean is never a price).
+    stop = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+    take = resolve_signal_level(metadata, TP_METADATA_KEYS).price
     if stop is not None and stop <= 0:
         raise ValueError("stop_loss must be > 0")
     if take is not None and take <= 0:

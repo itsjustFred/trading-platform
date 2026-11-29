@@ -731,6 +731,30 @@ def test_a_non_finite_entry_price_is_refused_at_the_model():
         )
 
 
+@pytest.mark.parametrize("field", ["entry_price", "stop_loss", "take_profit"])
+@pytest.mark.parametrize("value", [True, False])
+def test_a_boolean_price_field_is_refused_at_the_model(field, value):
+    """A boolean is never a price (maintainer decision 2026-11-29, N03).
+
+    ``float(True)`` is ``1.0``: without the guard a ``stop_loss=True`` signal
+    would size and submit a bracket whose stop sits at price 1.0 — a level the
+    signal never asked for. The model refuses it at construction, before the
+    daemon copies the field into order metadata.
+    """
+    kwargs = {
+        "action": "buy",
+        "symbol": "AAPL",
+        "entry_price": 100.0,
+        "stop_loss": 95.0,
+        "take_profit": 105.0,
+        "timeframe": "1h",
+        "metadata": {},
+    }
+    kwargs[field] = value
+    with pytest.raises(ValueError, match=f"{field} must be numeric"):
+        TradeSignal(**kwargs)
+
+
 def test_a_non_finite_stop_is_refused_before_the_distance_is_computed():
     """A stop the fallback path rewrote to a non-finite value never gets sized.
 
