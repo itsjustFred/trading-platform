@@ -320,8 +320,11 @@ def test_secret_scan_covers_only_the_change_range() -> None:
     assert "curl" in install
     assert "gitleaks" in install
     # The download retries a transient release-CDN failure instead of failing
-    # the required check on the first error.
+    # the required check on the first error, and the curl timeouts keep a
+    # stalled connection from hanging until the job timeout with no retry.
     assert "for attempt in 1 2 3" in install
+    assert "--connect-timeout" in install
+    assert "--max-time" in install
     version = re.search(r"/v([0-9][0-9.]*)/gitleaks_", install)
     assert version, install
 

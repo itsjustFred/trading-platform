@@ -85,7 +85,7 @@ frontend/public/matrix-grid-overview.json
 # Cache / temp
 .pytest_cache/
 .ruff_cache/
-.cache/
+/.cache/
 temp/
 tmp/
 
