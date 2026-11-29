@@ -308,9 +308,9 @@ class MT5HTMLImporter(BaseImporter):
             )
             pass
         return any(
-            marker in cell
+            cell.strip().rstrip(":").strip()
+            in MT5HTMLImporter._GERMAN_LOCALE_MARKERS
             for cell in cells
-            for marker in MT5HTMLImporter._GERMAN_LOCALE_MARKERS
         )
 
     @staticmethod
