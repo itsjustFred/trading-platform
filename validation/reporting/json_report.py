@@ -61,6 +61,15 @@ def _sanitize_json_numbers(obj: Any) -> Any:
     return _sanitize_for_json(obj)
 
 
+# Percent-scale (0-100) frameworks are registered in
+# ``validation.reference.PERCENT_SCALE_FRAMEWORKS``, the single point that
+# sits next to ``ALLOWED_FRAMEWORKS`` so a new importer cannot reach report
+# generation unclassified. MT5 reports print win_rate/max_drawdown_pct as
+# percentages while canonical stats use fractions; opt-in per framework
+# name, never a prefix match.
+_MT5_PERCENT_FRAMEWORKS = PERCENT_SCALE_FRAMEWORKS
+
+
 def _stats_from_values(
     values: dict[str, Any],
     source_framework: str | None = None,
@@ -68,10 +77,6 @@ def _stats_from_values(
     """Build canonical TradeStatistics from a raw stats mapping."""
     allowed_fields = set(TradeStatistics.model_fields.keys())
     filtered = {k: v for k, v in values.items() if k in allowed_fields}
-    # MT5 reports print win_rate/max_drawdown_pct as percentages (0-100)
-    # while canonical stats use fractions. Opt-in per framework name: a new
-    # importer must declare itself here explicitly rather than being caught
-    # by a prefix match.
     if source_framework in _MT5_PERCENT_FRAMEWORKS:
         for field in ("win_rate", "max_drawdown_pct"):
             value = filtered.get(field)
@@ -86,12 +91,6 @@ def _stats_from_reference(reference: ValidationReference) -> TradeStatistics:
 
 
 # Statistics fields compared when no pre-computed stats_delta is provided.
-# Percent-scale (0-100) frameworks are registered in
-# ``validation.reference.PERCENT_SCALE_FRAMEWORKS``, the single point that
-# sits next to ``ALLOWED_FRAMEWORKS`` so a new importer cannot reach report
-# generation unclassified.
-_MT5_PERCENT_FRAMEWORKS = PERCENT_SCALE_FRAMEWORKS
-
 _STATS_FIELDS = [
     "risk_free_rate",
     "win_rate",
