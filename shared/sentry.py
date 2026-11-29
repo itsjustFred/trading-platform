@@ -133,6 +133,9 @@ def initialize_sentry(
     with _INIT_LOCK:
         if _INITIALIZED:
             return True
+        # Process-lifetime cache: env is static after boot, so a disabled
+        # decision stands until restart (or ``_reset_for_tests`` in tests).
+        # Mutating SENTRY_* mid-process will not re-enable reporting.
         if _ENV_DISABLED and config is None:
             return False
 

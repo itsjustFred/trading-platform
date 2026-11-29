@@ -286,6 +286,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         self._warned = False
         self._open_failed = False
         self._open_failed_at = 0.0
+        self._dropped = 0
 
     def _warn_once(self, message: str) -> None:
         # stderr bypasses the logging system: a logger here could recurse back
@@ -303,7 +304,10 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # silently at first emit.
             self._open_failed = True
             self._open_failed_at = time.monotonic()
-            self._warn_once(f"cannot open log file {self.baseFilename}: {exc}\n")
+            dropped = self._dropped
+            self._dropped = 0
+            suffix = f" ({dropped} records dropped)" if dropped else ""
+            self._warn_once(f"cannot open log file {self.baseFilename}: {exc}{suffix}\n")
             raise
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -316,6 +320,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # re-warn) on every record.
             window = max(float(self._OPEN_RETRY_SECONDS), 1.0)
             if time.monotonic() - self._open_failed_at < window:
+                self._dropped += 1
                 return
             self._open_failed = False
             self._warned = False
