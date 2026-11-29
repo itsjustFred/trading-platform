@@ -55,6 +55,7 @@ from runner.engines.contract import (
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
 from shared.lot_grid import floor_qty_to_step
+from shared.money import is_bool_value
 from shared.models import (
     BacktestResult,
     EquityPoint,
@@ -206,7 +207,7 @@ def _armable_take_profit(value: Any) -> float | None:
     # loudly like an unparseable stop does — returning None here would read the
     # malformed level as "no level" and, on the live internal path, mint an
     # unbounded-take-profit order.
-    if pd.api.types.is_bool(value):
+    if is_bool_value(value):
         raise ValueError(f"take-profit level must be a price, got boolean {value!r}")
     try:
         price = float(value)
@@ -436,7 +437,7 @@ class TradeEngine:
         # A boolean is never a price (maintainer decision 2026-11-29):
         # ``float(True)`` is ``1.0``, which the live internal path would submit
         # as a real stop. Refuse like any other unreadable level.
-        if pd.api.types.is_bool(stop_loss):
+        if is_bool_value(stop_loss):
             raise ValueError(f"stop_loss must be a price, got boolean {stop_loss!r}")
         stop_loss = float(stop_loss) if pd.notna(stop_loss) else None
 
@@ -1208,7 +1209,7 @@ class TradeEngine:
             if (
                 raw_sizing is not None
                 and pd.notna(raw_sizing)
-                and not pd.api.types.is_bool(raw_sizing)
+                and not is_bool_value(raw_sizing)
             ):
                 try:
                     sizing_only_stop = float(raw_sizing)
@@ -1218,8 +1219,7 @@ class TradeEngine:
         stop_distance_raw = row.get("stop_distance")
         stop_distance = (
             float(stop_distance_raw)
-            if pd.notna(stop_distance_raw)
-            and not pd.api.types.is_bool(stop_distance_raw)
+            if pd.notna(stop_distance_raw) and not is_bool_value(stop_distance_raw)
             else None
         )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None

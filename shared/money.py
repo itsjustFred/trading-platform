@@ -23,13 +23,23 @@ import numpy as np
 
 class MoneyParseError(ValueError):
     """A broker money field that is present but not readable as a finite float.
-
     A ``ValueError`` subclass so every existing ``except ValueError`` keeps
     working, but distinct enough for a caller to catch *only* parse failures:
     ``reconcile_executions`` skips one malformed order per pass without also
     swallowing programming errors or database-layer ``ValueError``s as
     "unreadable order data".
     """
+
+
+def is_bool_value(value: Any) -> bool:
+    """``True`` for Python ``bool`` and ``numpy.bool_`` — never a price.
+
+    The one boolean check for every money-path coercion: ``float(True)`` and
+    ``float(np.True_)`` are both ``1.0``, so a level, quantity or distance
+    that arrives as either must be refused, not parsed. ``np.bool_`` counts
+    because a value lifted out of a pandas cell arrives as one.
+    """
+    return isinstance(value, (bool, np.bool_))
 
 
 def parse_money(value: Any) -> float:
@@ -42,7 +52,7 @@ def parse_money(value: Any) -> float:
     downstream. ``np.bool_`` counts as a boolean: a level read out of a pandas
     cell arrives as one, and ``float(np.True_)`` is just as much ``1.0``.
     """
-    if value is None or isinstance(value, (bool, np.bool_)):
+    if value is None or is_bool_value(value):
         raise MoneyParseError(f"unreadable money value: {value!r}")
     try:
         parsed = float(value)
