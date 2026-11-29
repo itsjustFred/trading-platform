@@ -13,6 +13,8 @@ below; the allowed skips are ``ALLOWED_SKIPS`` — ``(module, reason)`` pairs fo
 gates that can never open in CI, each scoped to the module that emits it.
 XFail outcomes (``<skipped type="pytest.xfail">``) are reported separately and
 never count as violations: an xfail is an expected outcome, not a hidden skip.
+The exception is ``tests.fakes`` — its contract tests must actually run, so an
+xfail there counts as a violation like any other skip.
 """
 
 from __future__ import annotations
@@ -31,6 +33,66 @@ GITHUB_STEP_SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # The per-run pytest sandbox dir (tests/conftest.py) is embedded in dataset-gate
 # skip messages; normalising it keeps one logical reason in one table row.
 _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
+
+#: Leaf module names of the shared broker fakes' contract tests, used when
+#: a JUnit classname loses its package (``fakes.test_alpaca`` emitted as
+#: ``test_alpaca``). Derived from ``tests/fakes`` at import; discovery
+#: fails closed — a missing directory or a contract-module set that differs
+#: from ``_FAKES_FLOOR`` raises — so the gate cannot silently degrade.
+#: ``fakes`` itself is matched as a dotted segment in ``_is_fakes_module``
+#: and in the money-path pattern below — both derive from this one set.
+#:
+#: Location contract: every broker-fake contract test must live under
+#: ``tests/fakes``. A contract module placed elsewhere is not discovered by
+#: the glob, carries no ``fakes`` path segment, and would lose money-path
+#: protection silently — so a missing directory fails the import loudly.
+_FAKES_TEST_DIR = Path(__file__).resolve().parents[2] / "tests" / "fakes"
+_FAKES_FLOOR = {"test_alpaca", "test_ctrader"}
+if not _FAKES_TEST_DIR.is_dir():
+    raise RuntimeError(
+        "tests/fakes is missing: broker-fake contract tests lost their "
+        "money-path gate"
+    )
+# The expected contract-module set is pinned exactly: adding a broker fake
+# or renaming one is a deliberate act that must update this floor, so a
+# contract test cannot appear or disappear without a gate-visible change.
+# The ``!=`` below is load-bearing — weakening it to a subset check would
+# let a new contract module lose money-path gating silently.
+# Both of pytest's default test-file globs: a contract module named
+# ``alpaca_test.py`` is collected exactly like ``test_alpaca.py``.
+_discovered_tests = {
+    p.stem
+    for pattern in ("test_*.py", "*_test.py")
+    for p in _FAKES_TEST_DIR.rglob(pattern)
+}
+if _discovered_tests != _FAKES_FLOOR:
+    raise RuntimeError(
+        "tests/fakes contract-module set changed "
+        f"(found {sorted(_discovered_tests)}): update _FAKES_FLOOR so the "
+        "money-path gate vouches for every broker fake"
+    )
+# Only collected-test-module stems (``test_*.py`` and ``*_test.py``) join
+# the leaf set: a package-less JUnit classname can only come from a
+# collected test module, and a helper stem (``utils.py``) would over-gate
+# every unrelated module sharing that name. Helpers under tests/fakes
+# stay gated through the ``fakes`` path segment in ``_is_fakes_module``
+# regardless.
+FAKES_TEST_MODULES = frozenset(_FAKES_FLOOR | _discovered_tests)
+
+#: The gate's own tests are money-path by identity too: a rename that
+#: moved ``tests/test_ci_skip_report.py`` would otherwise leave the
+#: pattern below matching a module that no longer exists, letting the
+#: deselection scan skip silently. The import fails closed if the file
+#: is gone, so a rename must update the gate in the same change.
+_GATE_TEST_MODULE = "tests.test_ci_skip_report"
+_GATE_TEST_PATH = (
+    Path(__file__).resolve().parents[2] / "tests" / "test_ci_skip_report.py"
+)
+if not _GATE_TEST_PATH.is_file():
+    raise RuntimeError(
+        "tests/test_ci_skip_report.py is missing: the skip gate's own "
+        "tests lost their money-path protection"
+    )
 
 #: Money-path surfaces that must never skip silently in CI. Each pattern is
 #: matched against the JUnit ``classname`` — pytest's dotted module path, e.g.
@@ -62,6 +124,19 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # Live signal-level resolution shared by the broker adapters
         # (risk.signal_levels / risk.live).
         r"^tests\.test_signal_levels",
+        # The gate's own tests: a skip here would disable the deselection
+        # scan and every other check this script performs, silently.
+        r"^tests\.test_ci_skip_report",
+        # tests/fakes/** — shared broker fakes with contract tests that drive
+        # the real live adapters; a silent skip would hide adapter breakage.
+        # ``fakes`` is matched as a dotted segment so a different
+        # rootdir/import-mode classname (``fakes.test_alpaca``) still
+        # gates; the FAKES_TEST_MODULES leaf fallback covers a
+        # package-less classname (``test_alpaca``). ``(\.|$)`` also
+        # matches the bare package.
+        rf"(?:^|\.)fakes(?:\.|$)|(?:^|\.)"
+        rf"(?:{'|'.join(re.escape(m) for m in sorted(FAKES_TEST_MODULES))})"
+        r"(?:\.|$)",
         # risk/ engine and its parity/validation coverage.
         r"^tests\.test_risk",
         r"^tests\.validation\.test_.*risk",
@@ -174,11 +249,62 @@ class SkippedTest:
         return f"{self.module}::{self.name}"
 
 
+def _is_fakes_module(module: str) -> bool:
+    # ``fakes`` as a dotted segment covers ``tests.fakes.*`` and the
+    # ``fakes.*`` classname a different rootdir/import-mode can emit; the
+    # leaf names cover a fully package-less classname. Both directions
+    # fail closed: an over-match only makes the gate stricter.
+    parts = module.split(".")
+    # ``any`` covers a class-based testcase, whose JUnit classname appends
+    # the class after the module (``test_alpaca.TestFoo``).
+    return "fakes" in parts or any(part in FAKES_TEST_MODULES for part in parts)
+
+
+def _is_unclassifiable(module: str) -> bool:
+    """Whether the module string carries no dotted path to classify.
+
+    ``tests/`` is a package, so every classname pytest emits today is
+    dotted. A bare name (``TestBracket``, or an empty string folded in
+    from a malformed entry) means a future JUnit shape dropped the module
+    — there is no way to prove the surface is not money-path, so callers
+    fail closed on it.
+    """
+    return "." not in module
+
+
+def _is_gate_module(module: str) -> bool:
+    return module == _GATE_TEST_MODULE or module.startswith(
+        _GATE_TEST_MODULE + "."
+    )
+
+
+def _is_protected_module(module: str) -> bool:
+    """Modules whose skips and xfails must never pass the gate silently.
+
+    ``tests.fakes`` and the gate's own tests are protected by identity,
+    not by pattern: neither may depend on a regex entry surviving a
+    future cleanup or rename. An unclassifiable (dotless) module is
+    protected too — with no path to inspect, fail closed.
+    """
+    return (
+        _is_unclassifiable(module)
+        or _is_fakes_module(module)
+        or _is_gate_module(module)
+    )
+
+
 def is_money_path(module: str) -> bool:
+    if _is_protected_module(module):
+        return True
     return any(pattern.search(module) for pattern in MUST_NOT_SKIP_PATTERNS)
 
 
 def is_allowed_skip(module: str, reason: str) -> bool:
+    # Protected modules — the broker fakes' contract tests (the money
+    # path's tripwire), the gate's own tests, unclassifiable names — may
+    # never be exempted by a reason-scoped allowance.
+    if _is_protected_module(module):
+        return False
     return any(
         module_pattern.search(module) and reason_pattern.search(reason)
         for module_pattern, reason_pattern in ALLOWED_SKIPS
@@ -225,19 +351,34 @@ def _module_from_case(classname: str, name: str) -> str:
     pytest version still classifies as money-path rather than slipping
     through as an unmatched module.
     """
-    module = (classname or name).replace("/", ".").replace("\\", ".")
+    # A nodeid-shaped value (``tests/fakes/test_alpaca.py::Test::test_x``)
+    # keeps only its module part: the ``::`` tail is the test address, not
+    # the module the gate classifies.
+    module = (classname or name).split("::", 1)[0]
+    module = module.replace("/", ".").replace("\\", ".")
     if module.endswith(".py"):
         module = module[: -len(".py")]
     return module
+
+
+def _local_name(tag: str) -> str:
+    """An element's local name, ignoring any ``{ns}`` prefix.
+
+    A pytest version emitting namespaced JUnit XML would otherwise make
+    every ``iter("testcase")`` match nothing and pass the gate vacuously.
+    """
+    return tag.rsplit("}", 1)[-1]
 
 
 def parse_junit(path: Path) -> list[SkippedTest]:
     """Every skipped testcase in one pytest JUnit XML file."""
     root = ET.parse(path).getroot()
     skipped: list[SkippedTest] = []
-    for case in root.iter("testcase"):
+    for case in root.iter():
+        if _local_name(case.tag) != "testcase":
+            continue
         for child in case:
-            if child.tag != "skipped":
+            if _local_name(child.tag) != "skipped":
                 continue
             classname = (case.get("classname") or "").strip()
             name = (case.get("name") or "").strip()
@@ -266,19 +407,39 @@ def collect_skips(paths: list[Path]) -> tuple[list[SkippedTest], list[str]]:
     return skipped, missing
 
 
-def violations(skipped: list[SkippedTest]) -> list[SkippedTest]:
-    """Money-path skips whose (module, reason) pair is not on the allowed list.
+#: The JUnit ``type`` spellings that mark an expected failure. Matched
+#: explicitly — a suffix match would let an unrelated type ending in
+#: "xfail" exempt a real money-path skip. The set is closed on purpose:
+#: an unrecognised spelling fails closed as a regular skip (a loud CI
+#: failure on the money path), never a silent exemption.
+_XFAIL_TYPES = frozenset({"pytest.xfail", "xfail"})
 
-    XFail outcomes are excluded: ``pytest.xfail`` is an expected result the
-    suite already reports, not a hidden skip.
+
+def _is_xfail(test: SkippedTest) -> bool:
+    """Whether the JUnit ``type`` marks an expected failure."""
+    return test.kind.strip().lower() in _XFAIL_TYPES
+
+
+def _is_violation(test: SkippedTest) -> bool:
+    """Whether one skipped testcase fails the money-path gate.
+
+    XFail outcomes are excluded everywhere except the protected modules
+    (``tests.fakes``, the gate's own tests, unclassifiable names): an
+    expected failure there would hide the breakage they exist to catch.
     """
-    return [
-        test
-        for test in skipped
-        if test.kind != "pytest.xfail"
-        and is_money_path(test.module)
-        and not is_allowed_skip(test.module, test.reason)
-    ]
+    # Protected modules — the fakes, the gate's own tests, unclassifiable
+    # names — are money-path by identity inside ``is_money_path``, and an
+    # xfail on any of them hides exactly what they exist to catch.
+    if not is_money_path(test.module):
+        return False
+    if is_allowed_skip(test.module, test.reason):
+        return False
+    return not _is_xfail(test) or _is_protected_module(test.module)
+
+
+def violations(skipped: list[SkippedTest]) -> list[SkippedTest]:
+    """Money-path skips whose (module, reason) pair is not on the allowed list."""
+    return [test for test in skipped if _is_violation(test)]
 
 
 def _truncate(text: str, limit: int = 160) -> str:
@@ -300,12 +461,7 @@ def _reason_table(
     for reason in sorted(groups, key=lambda r: (-len(groups[r]), r)):
         members = groups[reason]
         money = [t for t in members if is_money_path(t.module)]
-        bad = [
-            t
-            for t in money
-            if t.kind != "pytest.xfail"
-            and not is_allowed_skip(t.module, t.reason)
-        ]
+        bad = [t for t in money if _is_violation(t)]
         if not money_markers:
             marker = ""
         elif bad:
@@ -327,14 +483,18 @@ def _reason_table(
 
 def build_report(skipped: list[SkippedTest], sources: list[str]) -> str:
     """The markdown report appended to the step summary and stdout."""
-    skips = [t for t in skipped if t.kind != "pytest.xfail"]
-    xfails = [t for t in skipped if t.kind == "pytest.xfail"]
+    skips = [t for t in skipped if not _is_xfail(t)]
+    xfails = [t for t in skipped if _is_xfail(t)]
 
     lines = ["## Pytest skip report", ""]
     lines.append(f"JUnit input: {', '.join(sources)}")
     lines.append(f"Skipped tests: {len(skips)}")
     if xfails:
-        lines.append(f"XFailed tests: {len(xfails)} (expected outcomes, not counted)")
+        fakes_xfails = sum(1 for t in xfails if _is_fakes_module(t.module))
+        note = "expected outcomes, not counted"
+        if fakes_xfails:
+            note += f"; {fakes_xfails} tests.fakes xfail(s) DO count as violations"
+        lines.append(f"XFailed tests: {len(xfails)} ({note})")
     if not skipped:
         lines.append("")
         lines.append("No skips.")

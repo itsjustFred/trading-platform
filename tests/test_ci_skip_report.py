@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import fnmatch
+import importlib
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts.ci.skip_report import (
+    ALLOWED_SKIPS,
+    FAKES_TEST_MODULES,
+    MUST_NOT_SKIP_PATTERNS,
     build_report,
     collect_skips,
     is_allowed_skip,
@@ -152,6 +159,48 @@ def test_parse_junit_collection_skip_with_path_shaped_name(tmp_path: Path) -> No
     assert violations([test]) == [test]
 
 
+def test_parse_junit_reads_namespaced_xml(tmp_path: Path) -> None:
+    """A ``{ns}`` prefix on the tags must not make the parse vacuous."""
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite xmlns="http://example.com/junit">'
+        '<testcase classname="tests.fakes.test_alpaca" name="t">'
+        '<skipped type="pytest.skip" message="needs broker"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
+def test_the_skip_gate_itself_is_money_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A skip on this module would disable the deselection scan and every
+    # other check the script performs — it must fail the gate loudly, and
+    # by identity so dropping the pattern cannot reopen the hole.
+    import scripts.ci.skip_report as skip_report
+
+    assert is_money_path("tests.test_ci_skip_report")
+    assert is_money_path("tests.test_ci_skip_report.TestGate")
+    monkeypatch.setattr(skip_report, "MUST_NOT_SKIP_PATTERNS", ())
+    assert skip_report.is_money_path("tests.test_ci_skip_report")
+
+
+def test_an_xfail_on_the_gate_itself_is_a_violation(tmp_path: Path) -> None:
+    # An expected failure on the gate's own tests would hide the scan
+    # stopping — the carve-out covers the gate module like the fakes.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests.test_ci_skip_report" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
 def test_parse_junit_xfail_is_not_a_violation(tmp_path: Path) -> None:
     path = tmp_path / "junit.xml"
     path.write_text(
@@ -168,6 +217,150 @@ def test_parse_junit_xfail_is_not_a_violation(tmp_path: Path) -> None:
     assert "### XFail by reason" in report
 
 
+def test_xfail_type_spellings_are_pinned(tmp_path: Path) -> None:
+    """Only the known xfail ``type`` spellings exempt a skip; a type that
+    merely ends in ``xfail`` still counts as a violation."""
+    path = tmp_path / "junit.xml"
+    cases = "".join(
+        f'<testcase classname="tests.live_runner.test_x" name="{name}">'
+        f'<skipped type="{kind}">r</skipped></testcase>'
+        for name, kind in (
+            ("real_xfail", "pytest.xfail"),
+            ("bare_xfail", "xfail"),
+            ("upper_xfail", "PYTEST.XFAIL"),
+            ("suffix_trap", "pytest.skip.xfail"),
+            ("prefix_trap", "notxfail"),
+        )
+    )
+    path.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+    skipped = parse_junit(path)
+    assert [t.name for t in violations(skipped)] == [
+        "suffix_trap",
+        "prefix_trap",
+    ]
+
+
+def test_a_fakes_xfail_is_a_violation(tmp_path: Path) -> None:
+    # An expected-failure on the broker fakes would hide the adapter
+    # breakage their contract tests exist to catch.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests.fakes.test_alpaca" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
+def test_a_fakes_helper_module_xfail_is_a_violation(tmp_path: Path) -> None:
+    # ``tests.fakes`` gates by path segment, not only the contract-module
+    # leaf set: a helper module's expected failure must not slip through
+    # the xfail carve-out either.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests.fakes.helpers" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
+def test_a_fakes_skip_is_a_violation_without_the_pattern(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``tests.fakes`` is money-path by identity, not by regex.
+
+    A cleanup that dropped the ``fakes`` entry from
+    ``MUST_NOT_SKIP_PATTERNS`` must not let a fakes skip through: the
+    module check stands on its own.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    monkeypatch.setattr(skip_report, "MUST_NOT_SKIP_PATTERNS", ())
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests.fakes.test_alpaca" name="t">'
+        '<skipped type="pytest.skip" message="needs broker"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
+def test_a_dotless_classname_fails_closed(tmp_path: Path) -> None:
+    # A JUnit classname with no dotted module (a future pytest shape that
+    # drops the module path) cannot be proven safe: it classifies as
+    # money-path and gets no xfail exemption.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="TestBracket" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert test.module == "TestBracket"
+    assert violations([test]) == [test]
+
+
+def test_no_xfail_spelling_exempts_the_fakes(tmp_path: Path) -> None:
+    """Every recognised xfail spelling must still flag ``tests.fakes``.
+
+    Iterating the live ``_XFAIL_TYPES`` set means a spelling added later
+    is exercised here automatically: the fakes carve-out must dominate
+    whatever the set grows to contain.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    kinds = sorted(skip_report._XFAIL_TYPES)
+    assert kinds, "the xfail spelling set must not be empty"
+    cases = "".join(
+        f'<testcase classname="tests.fakes.test_alpaca" name="t{i}">'
+        f'<skipped type="{kind}" message="x"/></testcase>'
+        for i, kind in enumerate(kinds)
+    )
+    path = tmp_path / "junit.xml"
+    path.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+    skipped = parse_junit(path)
+    assert violations(skipped) == skipped
+
+
+def test_parse_junit_nodeid_shaped_classname(tmp_path: Path) -> None:
+    # A ``::``-carrying classname keeps only its module part: the test
+    # address is not part of the module the gate classifies.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests/fakes/test_alpaca.py::TestBracket::test_x" name="t">'
+        '<skipped type="pytest.skip" message="why"/></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert test.module == "tests.fakes.test_alpaca"
+    assert violations([test]) == [test]
+
+
+def test_a_package_less_fakes_classname_xfail_is_a_violation(
+    tmp_path: Path,
+) -> None:
+    # ``test_alpaca.TestBracket`` has a dot, so it is classifiable — the
+    # leaf fallback in ``_is_fakes_module`` is what keeps its xfail a
+    # violation rather than an exempted expected failure.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="test_alpaca.TestBracket" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
 def test_collect_skips_warns_on_missing_files(tmp_path: Path) -> None:
     present = _write(tmp_path, "a.xml", [("tests.test_a", "t", "why")])
     skipped, missing = collect_skips([present, tmp_path / "absent.xml"])
@@ -180,8 +373,491 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     assert is_money_path("tests.test_risk_engine.TestGrouping")
     assert is_money_path("tests.test_vectorbt_sizing_semantics")
     assert is_money_path("tests.test_live_daemon_sizing")
+    # The shared broker fakes' contract tests drive the real adapters; a skip
+    # there must fail CI, so the classification is pinned here — including
+    # the classname variants a different rootdir/import-mode can emit.
+    assert is_money_path("tests.fakes.test_alpaca")
+    assert is_money_path("tests.fakes.test_ctrader")
+    assert is_money_path("fakes.test_alpaca")
+    assert is_money_path("test_alpaca")
+    # A class-based testcase appends the class to the classname.
+    assert is_money_path("test_alpaca.TestBracket")
+    # Every contract module on disk is gated even in a package-less
+    # import mode — the leaf set is derived, not hand-maintained.
+    fakes_test_dir = (
+        Path(__file__).resolve().parents[1] / "tests" / "fakes"
+    )
+    # Recursive: a contract module in a subdirectory is discovered too.
+    test_modules = {
+        p.stem
+        for pattern in ("test_*.py", "*_test.py")
+        for p in fakes_test_dir.rglob(pattern)
+    }
+    # Exact set, not just non-empty: a renamed contract module (``test_x``
+    # matching neither ``python_files`` pattern, or a move out of
+    # tests/fakes) must fail here rather than slip past a vacuous subset
+    # check. Adding
+    # a broker fake is a deliberate act — update this set with it.
+    assert test_modules == {"test_alpaca", "test_ctrader"}
+    # The gated leaf set is exactly the contract modules: helper stems
+    # (conftest, the fake modules themselves) must not join it — they are
+    # covered by the ``fakes`` path segment instead, and a common helper
+    # name would over-gate unrelated modules.
+    assert set(FAKES_TEST_MODULES) == {"test_alpaca", "test_ctrader"}
+    # Pin the pattern itself: dropping the fakes entry while keeping
+    # is_money_path green for other modules would silently un-gate them.
+    assert any("fakes" in p.pattern for p in MUST_NOT_SKIP_PATTERNS)
+    # No allowed-skip pair may match the fakes either: a reason-scoped
+    # exemption would let a flaky contract test skip silently.
+    assert not any(
+        module_pattern.search(module)
+        for module_pattern, _reason in ALLOWED_SKIPS
+        for module in ("tests.fakes.test_alpaca", "tests.fakes.test_ctrader")
+    )
+    # The fakes carve-out in is_allowed_skip is an invariant, not a side
+    # effect of the current pairs: no reason may exempt them. One verbatim
+    # reason per ALLOWED_SKIPS pair — extend this list with the pairs.
+    allowed_reasons = (
+        "set TP_TEST_OHLCV_DIR=/data to run this real-data smoke test",
+        "the differential real-data slice is missing at /x",
+        "documented: vectorbt has no protective exits without intrabar data",
+    )
+    assert len(allowed_reasons) == len(ALLOWED_SKIPS)
+    for module in (
+        "tests.fakes.test_alpaca",
+        "tests.fakes.test_ctrader",
+        "fakes.test_alpaca",
+        "test_alpaca",
+        "test_alpaca.TestBracket",
+    ):
+        for reason in allowed_reasons:
+            assert not is_allowed_skip(module, reason)
+    # A pytest marker on a fakes test lets a negating ``-m`` expression
+    # deselect it under ``-m "not <mark>"`` — invisible to the JUnit skip
+    # gate — and ``collect_ignore`` hides it from collection outright.
+    # ``parametrize`` cannot deselect, so it stays allowed; every other
+    # ``pytest.mark.`` spelling is banned, ``slow`` included.
+    fakes_root = Path(__file__).resolve().parents[1] / "tests" / "fakes"
+    fakes_marker = re.compile(r"pytest\.mark\.(?!parametrize\b)")
+    for path in sorted(fakes_root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        assert not fakes_marker.search(source), (
+            f"{path.name} must not carry a pytest marker: a negating -m "
+            "expression would deselect it before the skip report"
+        )
+        assert "collect_ignore" not in source, (
+            f"{path.name} must not ignore collection: deselected tests "
+            "never reach the skip report"
+        )
+    # Deselection can also come from outside tests/fakes: an --ignore, a
+    # collect_ignore, a collection hook, a pytest-config knob or a
+    # PYTEST_ADDOPTS aimed at the fakes would hide every contract test just
+    # as thoroughly. Scan every tracked file — workflows, actions,
+    # conftest.py at any depth, pytest/tox/nox/just config, scripts, env
+    # files, docs — so a deselection cannot hide in a location the scan
+    # does not enumerate. Two file-level rules apply, however far apart
+    # the token and the target sit:
+    #
+    # 1. ``fakes`` gate: a file carrying both a deselection token and the
+    #    word ``fakes`` fails — it names the fakes directly.
+    # 2. Broad-root gate: a path-taking token followed by a root that
+    #    covers tests/fakes without naming it (``tests``, ``tests/``,
+    #    ``tests/*``, ``.``) fails, as do collection hooks near such a
+    #    root, a ``testpaths`` that excludes ``tests``, and ``-k``/``-m``
+    #    expressions in a file that runs pytest over the tests root
+    #    (``-m`` only when the expression is not a ``not ...`` form,
+    #    which keeps unmarked fakes selected).
+    #
+    # Option tokens need non-alphanumeric boundaries so ``-m`` inside
+    # "in-memory" cannot match; ``python -m``/``-m pytest`` is excluded
+    # because it is the interpreter flag, not a pytest markexpr.
+    _OPTION_TOKENS = (
+        "--ignore",
+        "--deselect",
+        "--ignore-glob",
+        "--keyword",
+        "--markexpr",
+        "-k",
+    )
+    _WORD_TOKENS = (
+        "PYTEST_ADDOPTS",
+        "addopts",
+        "norecursedirs",
+        "python_files",
+        "python_classes",
+        "python_functions",
+        "pytest_ignore_collect",
+        "pytest_collection_modifyitems",
+        "collect_ignore",
+        "markexpr",
+        "mark.slow",
+    )
+
+    def _bounded(token: str) -> re.Pattern[str]:
+        return re.compile(
+            rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])"
+        )
+
+    fakes_gate_patterns = [_bounded(t) for t in _OPTION_TOKENS] + [
+        # ``python -m pytest`` and ``-m pytest`` are the interpreter flag;
+        # only a ``-m`` that is neither can be a pytest markexpr.
+        re.compile(
+            r"(?<![A-Za-z0-9])(?<!python )(?<!python3 )"
+            r"-m(?![A-Za-z0-9])"
+        ),
+    ]
+    fakes_gate_patterns += [
+        re.compile(rf"(?<![\w]){re.escape(t)}(?![\w])") for t in _WORD_TOKENS
+    ]
+
+    # A root argument that covers tests/fakes: bare ``tests``, ``tests/``,
+    # ``tests/*``, ``.`` or ``./`` — but not a deeper path like
+    # ``tests/strategies``.
+    _BROAD_ARG = r"(?<![\w./-])(?:\./)?(?:\.|tests)/?\*?(?![\w./-])"
+    _GAP = r"[=\s\"'\[\]]{0,6}"
+    _OPT_BOUND = r"(?<![\w-])(?:{})(?![\w-])"
+    # Path tokens immediately followed by a broad root argument, in
+    # either CLI (``--ignore=tests``) or ini (``norecursedirs = tests``)
+    # spelling.
+    broad_path_arg = re.compile(
+        _OPT_BOUND.format(
+            "--ignore|--ignore-glob|--deselect|norecursedirs"
+            "|python_files|python_classes|python_functions|addopts"
+            "|PYTEST_ADDOPTS|collect_ignore|collect_ignore_glob"
+        )
+        + _GAP
+        + _BROAD_ARG
+    )
+    # A deselection argument that reaches tests/fakes through a glob
+    # instead of spelling it: ``--ignore=tests/f*``, ``tests/fa?es`` or
+    # ``tests/[f]akes`` match the fakes directory without containing the
+    # literal word, so neither the ``fakes`` gate nor ``_BROAD_ARG`` sees
+    # them. fnmatch decides whether the argument pattern matches the
+    # ``tests/fakes`` path, covering every glob spelling at once. ``=``
+    # stays in the capture so ``PYTEST_ADDOPTS=--ignore=tests/f*`` still
+    # yields ``tests/f*`` after splitting.
+    _DESELECT_ARG = re.compile(
+        _OPT_BOUND.format(
+            "--ignore|--ignore-glob|--deselect|norecursedirs"
+            "|python_files|python_classes|python_functions|addopts"
+            "|PYTEST_ADDOPTS|collect_ignore|collect_ignore_glob"
+        )
+        + _GAP
+        + r"[\"']?([^\s\"'\]\),]+)"
+    )
+
+    def _arg_reaches_fakes(arg: str) -> bool:
+        for piece in arg.split("="):
+            piece = (
+                piece.strip("\"'")
+                .removeprefix("./")
+                .rstrip("/")
+            )
+            if fnmatch.fnmatchcase("tests/fakes", piece):
+                return True
+        return False
+
+    def _glob_arg_hit(collapsed: str) -> bool:
+        return any(
+            _arg_reaches_fakes(match.group(1))
+            for match in _DESELECT_ARG.finditer(collapsed)
+        )
+    # ``testpaths`` is a space-separated path list: it must contain a root
+    # that actually covers tests/fakes (``tests``, ``tests/fakes`` or the
+    # repo root ``.``). ``tests/unit`` starts with ``tests`` but narrows
+    # collection away from the fakes, so a prefix check is not enough —
+    # compare whole tokens instead.
+    _TESTPATHS_LINE = re.compile(r"(?<![\w])testpaths\s*=\s*(.+)")
+    _TESTPATHS_TOKEN = re.compile(r"[^\s,\"'\[\]]+")
+    _TESTPATHS_ROOTS = {"tests", "tests/fakes", "."}
+
+    def _testpaths_excludes(text: str) -> bool:
+        for line in text.splitlines():
+            match = _TESTPATHS_LINE.search(line)
+            if match is None:
+                continue
+            tokens = [
+                token.rstrip("/")
+                for token in _TESTPATHS_TOKEN.findall(match.group(1))
+            ]
+            tokens = [t for t in tokens if t and not t.startswith("#")]
+            if tokens and not any(t in _TESTPATHS_ROOTS for t in tokens):
+                return True
+        return False
+    has_pytest = re.compile(r"\bpytest\b")
+    collection_hook = re.compile(
+        r"(?<![\w])(?:pytest_ignore_collect"
+        r"|pytest_collection_modifyitems)(?![\w])"
+    )
+    # A reference to the tests root in a position that can drive
+    # collection: a ``pytest``/``testpaths`` argument (flags may sit
+    # between), a quoted ``"tests"`` path literal, or ``pytest .``.
+    # Prose mentions like "the tests write" or "ok`. The" cannot match.
+    broad_ref = re.compile(
+        r"(?:\bpytest\b|\btestpaths\b)[=\s\"'\[\]:A-Za-z0-9_./-]{0,60}?"
+        r"(?:\./)?tests/?\*?(?![\w./-])"
+        r"|[\"'](?:\./)?tests[\"']"
+        r"|\bpytest\b\s*[\"']?\.(?![\w./-])"
+    )
+    # ``-k``/``--keyword`` can exclude fakes by name; ``-m``/``--markexpr``
+    # can exclude them by selecting a marked subset (fakes carry no
+    # markers, so a ``not ...`` expression keeps them selected). Marker
+    # names are identifiers — a dotted argument is a ``python -m`` module,
+    # not a markexpr — and the segment since the last command separator
+    # must not name an interpreter (``python``, ``sys.executable`` …).
+    # The alnum lookahead forces the gap to consume quotes so
+    # ``-m "not slow"`` cannot backtrack into a match.
+    keyword_token = re.compile(_OPT_BOUND.format("-k|--keyword") + _GAP)
+    positive_markexpr = re.compile(
+        _OPT_BOUND.format("-m|--markexpr")
+        + r"[=\s\"']{0,4}(?=[A-Za-z0-9_])(?!not\b|pytest\b)"
+        r"(?![A-Za-z0-9_]*\.)"
+    )
+    _COMMAND_SEP = re.compile(r"[;&|]+")
+    _INTERPRETER = re.compile(r"python|executable", re.IGNORECASE)
+    # A contract test must live under tests/fakes: anywhere else its
+    # classname loses the ``fakes`` segment and, named differently, the
+    # leaf fallback too — the money-path gate would never see it. Any
+    # import spelling that reaches the fakes package counts.
+    _FAKE_IMPORT = re.compile(
+        r"\bfrom\s+\.*(?:tests\.)?fakes(?=[.\s#]|$)"
+        r"|\bimport\s+\.*(?:tests\.)?fakes(?=[.\s#]|$)"
+        r"|\bfrom\s+tests\s+import\s+[^\n]*\bfakes\b",
+        re.MULTILINE,
+    )
+
+    def _markexpr_hit(text: str) -> bool:
+        for match in positive_markexpr.finditer(text):
+            segment = _COMMAND_SEP.split(text[: match.start()])[-1]
+            if not _INTERPRETER.search(segment):
+                return True
+        return False
+
+    def _broad_hit(raw: str) -> bool:
+        collapsed = re.sub(r"\s+", " ", raw)
+        return (
+            broad_path_arg.search(collapsed) is not None
+            or _glob_arg_hit(collapsed)
+            or _testpaths_excludes(raw)
+            or (collection_hook.search(collapsed) is not None
+                and broad_ref.search(collapsed) is not None)
+        )
+
+    # Only files that can drive the suite's own collection matter for the
+    # expression check: a ``-k`` in a test file's throwaway subprocess or
+    # a ``-m`` in unrelated tooling cannot deselect CI's run.
+    _CONFIG_NAMES = {
+        "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile",
+        "noxfile.py", "pytest.ini", "pyproject.toml", "setup.cfg",
+        "tox.ini",
+    }
+
+    def _is_invocation_surface(rel: str) -> bool:
+        name = rel.rsplit("/", 1)[-1]
+        return (
+            rel.startswith(".github/")
+            or name == "conftest.py"
+            or name in _CONFIG_NAMES
+            or name.startswith(".env")
+            or name.endswith((".sh", ".yml", ".yaml"))
+            or (rel.startswith("scripts/") and name.endswith(".py"))
+        )
+
+    # Positive control: the patterns must fire on canonical deselection
+    # spellings, or the file scan below could pass vacuously — and must
+    # not fire on the interpreter flag, hyphenated prose, or a narrower
+    # deselection like ``--ignore=tests/strategies``.
+    for sample in (
+        "pytest --ignore=tests",
+        "pytest --ignore tests/",
+        "pytest --deselect tests",
+        "norecursedirs = tests",
+        "collect_ignore = [\"tests\"]",
+        "addopts = --ignore tests/*",
+        "testpaths = strategies",
+        "testpaths = tests/unit",
+        "testpaths = tests/unit tests/integration",
+        "pytest --ignore=tests/f*",
+        "pytest --ignore tests/fa?es",
+        "PYTEST_ADDOPTS=--ignore=tests/f*",
+        "norecursedirs = tests/[f]akes",
+        'def pytest_ignore_collect(path): pass  # "tests"',
+    ):
+        assert _broad_hit(re.sub(r"\s+", " ", sample)), sample
+    for sample in (
+        "pytest --ignore=tests/unit",
+        "pytest --ignore=tests/strategies",
+        "pytest --ignore=tests/fixtures",
+        "pytest tests/f*",
+        "addopts = -p no:randomly",
+        "testpaths = tests",
+        "testpaths = tests/fakes",
+        "testpaths = tests/unit tests/fakes",
+        "testpaths = .",
+        'collect_ignore = ["tests/fixtures"]',
+        "def pytest_ignore_collect(path): pass",
+        "in-memory state, market-hours close",
+    ):
+        assert not _broad_hit(re.sub(r"\s+", " ", sample)), sample
+    assert keyword_token.search('pytest -k "not full_roster" tests/x.py')
+    assert _markexpr_hit('pytest -m "slow" tests')
+    assert _markexpr_hit("pytest --markexpr=integration tests")
+    assert not _markexpr_hit('pytest -m "not slow" tests')
+    assert not _markexpr_hit("python -m pytest tests")
+    assert not _markexpr_hit("python -m scripts.fetch_slice tests")
+    assert not _markexpr_hit('run: "$PYTHON" -m ruff check')
+
+    repo_root = Path(__file__).resolve().parents[1]
+    listing = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        env=sandboxed_env(),
+        check=True,
+    ).stdout
+    self_path = Path(__file__).resolve()
+    for rel in listing.split("\0"):
+        if not rel:
+            continue
+        source_path = repo_root / rel
+        if source_path.resolve() == self_path or not source_path.is_file():
+            continue  # this file names every token; gitlinks are dirs
+        raw = source_path.read_text(encoding="utf-8", errors="ignore")
+        collapsed = re.sub(r"\s+", " ", raw)
+        if "fakes" in collapsed:
+            assert not any(
+                p.search(collapsed) for p in fakes_gate_patterns
+            ), f"{rel} may deselect tests/fakes"
+        assert not _broad_hit(raw), (
+            f"{rel} may broadly deselect tests/fakes"
+        )
+        name = rel.rsplit("/", 1)[-1]
+        if (
+            name.startswith("test_")
+            and name.endswith(".py")
+            and not rel.startswith("tests/fakes/")
+            and _FAKE_IMPORT.search(raw)
+        ):
+            raise AssertionError(
+                f"{rel} imports the broker fakes outside tests/fakes: "
+                "its contract tests would lose money-path gating"
+            )
+        if _is_invocation_surface(rel):
+            for line in raw.splitlines():
+                line = line.strip()
+                if (
+                    not line
+                    or line.startswith("#")
+                    or not has_pytest.search(line)
+                    or not (
+                        keyword_token.search(line)
+                        or _markexpr_hit(line)
+                    )
+                ):
+                    continue
+                # A positional ``tests/<subdir>`` narrows the run away
+                # from the fakes (flag values like ``--ignore=tests/x``
+                # do not — they are excluded by the lookbehind); a bare
+                # ``tests`` root, ``pytest .`` or no path at all (the
+                # testpaths default) still covers them.
+                narrow = re.search(
+                    r"(?<![\w=/.~-])tests/[\w.*-]", line
+                )
+                broad = re.search(
+                    r"(?<![\w=/.~-])(?:\./)?tests/?(?:[\"'\s)\]*,}]|$)"
+                    r"|pytest\s+[\"']?\.(?![\w./-])",
+                    line,
+                )
+                covers_fakes = broad or not narrow
+                assert not covers_fakes, (
+                    f"{rel} may deselect tests/fakes by expression: "
+                    f"{line[:80]}"
+                )
     assert not is_money_path("tests.test_safe_path")
     assert not is_money_path("tests.strategies.test_channel_breakout")
+
+
+def test_a_drifted_fakes_contract_set_fails_the_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The import-time floor check must actually fire, not just exist.
+
+    A contract module added or renamed under ``tests/fakes`` makes the
+    discovered set differ from ``_FAKES_FLOOR``; the module import must
+    raise rather than let the new module escape the money-path gate.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    drifted = [
+        Path("/nonexistent/test_alpaca.py"),
+        Path("/nonexistent/test_ctrader.py"),
+        Path("/nonexistent/test_new_fake.py"),
+    ]
+    real_rglob = Path.rglob
+
+    def rglob(self: Path, pattern: str):
+        if self == skip_report._FAKES_TEST_DIR:
+            return iter(drifted)
+        return real_rglob(self, pattern)
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+    try:
+        with pytest.raises(RuntimeError, match="contract-module set changed"):
+            importlib.reload(skip_report)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(skip_report)
+
+
+def test_a_removed_fakes_contract_module_fails_the_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other drift direction: a renamed or deleted contract module.
+
+    ``_discovered_tests != _FAKES_FLOOR`` must fire when the on-disk set
+    shrinks below the floor too — a module that vanished would otherwise
+    stop being money-path with no signal.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    drifted = [Path("/nonexistent/test_alpaca.py")]
+    real_rglob = Path.rglob
+
+    def rglob(self: Path, pattern: str):
+        if self == skip_report._FAKES_TEST_DIR:
+            return iter(drifted)
+        return real_rglob(self, pattern)
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+    try:
+        with pytest.raises(RuntimeError, match="contract-module set changed"):
+            importlib.reload(skip_report)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(skip_report)
+
+
+def test_no_allowed_skip_reason_covers_a_protected_module() -> None:
+    """Every protected module fails closed in ``is_allowed_skip``.
+
+    An ``ALLOWED_SKIPS`` pair whose patterns happened to match the gate's
+    own module or an unclassifiable name must not exempt it — the identity
+    rule is shared with ``is_money_path``.
+    """
+    reasons = [
+        "needs TP_TEST_OHLCV_DIR",
+        "differential real-data slice",
+        "vectorbt has no protective exits",
+    ]
+    for module in (
+        "tests.fakes.test_alpaca",
+        "tests.fakes.helpers",
+        "tests.test_ci_skip_report",
+        "TestBracket",
+    ):
+        for reason in reasons:
+            assert not is_allowed_skip(module, reason), (module, reason)
 
 
 def test_is_allowed_skip_is_scoped_to_the_emitting_module() -> None:
@@ -406,8 +1082,15 @@ def test_every_money_path_importing_module_is_classified() -> None:
     )
 
     tests_root = Path(__file__).resolve().parents[1] / "tests"
+    # Both pytest test-file globs: a module named ``x_test.py`` is
+    # collected exactly like ``test_x.py`` and must be classified too.
+    test_files = {
+        p
+        for pattern in ("test_*.py", "*_test.py")
+        for p in tests_root.rglob(pattern)
+    }
     unclassified: list[str] = []
-    for path in sorted(tests_root.rglob("test_*.py")):
+    for path in sorted(test_files):
         classname = "tests." + ".".join(
             path.relative_to(tests_root).with_suffix("").parts
         )
