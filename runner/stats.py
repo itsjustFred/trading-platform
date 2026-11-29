@@ -345,6 +345,10 @@ def compute_stats(
         sharpe_ratio = None
     if "sortino_ratio" in undefined_metrics:
         sortino_ratio = None
+    # A non-finite PSR is not a measurement either: NaN survives round() and
+    # would publish as a number consumers cannot distinguish from a result.
+    if psr is not None and not math.isfinite(float(psr)):
+        undefined_metrics.add("psr")
     if "psr" in undefined_metrics:
         psr = None
     if "cagr" in undefined_metrics:
@@ -1375,11 +1379,18 @@ def _probabilistic_sharpe_manual(
 
 def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
     """Core PSR formula: Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))"""
+    if not all(math.isfinite(v) for v in (sr, sr_bench, skew, kurt)):
+        return None
     denom_inner = 1 - skew * sr + ((kurt - 1) / 4) * sr**2
-    if denom_inner <= 0:
+    # NaN fails `<= 0`, so finiteness must be checked explicitly: a NaN
+    # denominator would publish cdf(NaN) = NaN as a measured PSR.
+    if not math.isfinite(denom_inner) or denom_inner <= 0:
         return None
     z = (sr - sr_bench) * math.sqrt(n - 1) / math.sqrt(denom_inner)
-    return float(_norm_dist.cdf(z))
+    if not math.isfinite(z):
+        return None
+    result = float(_norm_dist.cdf(z))
+    return result if math.isfinite(result) else None
 
 
 def daily_returns_moments(

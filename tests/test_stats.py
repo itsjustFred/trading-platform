@@ -1335,3 +1335,15 @@ def test_quantstats_metric_failure_publishes_undefined_not_zero(monkeypatch):
     assert "sharpe_ratio" in stats["undefined_metrics"]
     assert stats["sortino_ratio"] is not None
     assert "sortino_ratio" not in stats["undefined_metrics"]
+
+
+def test_psr_formula_rejects_non_finite_inputs():
+    """NaN skew/kurtosis must yield None, not a published NaN PSR."""
+    import math
+
+    from runner.stats import _psr_formula
+
+    assert _psr_formula(0.5, 0.0, 100, math.nan, 3.0) is None
+    assert _psr_formula(0.5, 0.0, 100, 0.0, math.inf) is None
+    assert _psr_formula(math.nan, 0.0, 100, 0.0, 3.0) is None
+    assert _psr_formula(0.5, 0.0, 100, 0.0, 3.0) is not None
