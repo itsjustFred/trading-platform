@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup
 from shared.broker_clock import BrokerClock, resolve_broker_clock
 from shared.models import Trade, TradeExit
 from validation.importers._numbers import (
+    GERMAN_LOCALE_MARKERS,
     detect_decimal_comma_evidence,
     parse_locale_number,
 )
@@ -29,12 +30,6 @@ from validation.importers.base import BaseImporter
 from validation.reference import ValidationReference
 
 logger = logging.getLogger(__name__)
-
-# German-only UI labels; an English report never carries them, so they are
-# locale evidence when no grouped number exists to prove it. The scan covers
-# every cell, but grouped-number evidence always wins, so a stray label word
-# inside a deal comment cannot flip the decision on its own.
-GERMAN_LOCALE_MARKERS = ("Richtung", "Ersteinlage", "Kommission", "Periode")
 
 
 def decode_report_html(raw_bytes: bytes) -> str:

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -119,9 +118,7 @@ def build_comparison_matrix(
 
 def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
     reference = MT5HTMLImporter().load(case.reference_path, broker_clock=case.broker_clock)
-    reference_stats = _normalize_mt5_stats(
-        reference.stats, case.reference_path, reference.raw_metadata
-    )
+    reference_stats = _normalize_mt5_stats(reference.stats, reference.raw_metadata)
     platform_stats = _load_platform_stats(
         case.platform_path, risk_free_rate=REFERENCE_RISK_FREE_RATE
     )
@@ -449,13 +446,12 @@ def _metric_delta(
 
 def _normalize_mt5_stats(
     stats: dict[str, Any],
-    reference_path: Path,
     raw_metadata: dict[str, Any],
 ) -> dict[str, float | None]:
     normalized = _normalize_reference_stats(stats)
     meta = raw_metadata.get("parsed_meta", {}) if isinstance(raw_metadata, dict) else {}
     initial_capital = _safe_float(meta.get("initial_capital"))
-    period = _meta_report_period(meta) or _extract_mt5_period(reference_path)
+    period = _meta_report_period(meta)
     if (
         normalized["cagr"] is None
         and initial_capital
@@ -536,44 +532,6 @@ def _iso_to_utc(value: Any) -> datetime:
     if parsed.tzinfo is not None:
         return parsed.astimezone(timezone.utc)
     return parsed.replace(tzinfo=timezone.utc)
-
-
-def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
-    """Read the report period ("Periode:"/"Period:" meta row) from an MT5 HTML report."""
-    try:
-        from validation.importers.mt5_html import decode_report_html
-
-        text = decode_report_html(path.read_bytes())
-    except (OSError, UnicodeDecodeError, ValueError):
-        # A missing file, a legacy non-HTML artifact, or a corrupt
-        # encoding all mean "no period extractable" — the caller treats
-        # None as "fall back / skip", not as a hard failure.
-        return None
-
-    pattern = re.compile(r"\((\d{4}\.\d{2}\.\d{2})\s*-\s*(\d{4}\.\d{2}\.\d{2})\)")
-    # Anchor on the meta label, then search forward only: the label and its
-    # value may be split across lines or tags in a real report. Searching
-    # the whole document could latch onto an unrelated parenthesised date
-    # range, so there is deliberately no unanchored fallback.
-    label = re.search(r"Periode\s*:|Period\s*:", text)
-    if label is None:
-        return None
-    # The value sits in the same row, so bound the search to the end of the
-    # label's own table row, falling back to the end of its table. When
-    # neither tag closes (a truncated export), there is no safe window left:
-    # guessing a period from unrelated text is worse than reporting none.
-    # Searching any wider could latch onto an unrelated parenthesised date
-    # range, so there is deliberately no unanchored fallback.
-    bound = re.search(r"</(?:tr|table)\s*>", text[label.end() :], re.IGNORECASE)
-    if bound is None:
-        return None
-    window = text[label.end() : label.end() + bound.start()]
-    match = pattern.search(window)
-    if not match:
-        return None
-    start = datetime.strptime(match.group(1), "%Y.%m.%d").replace(tzinfo=timezone.utc)
-    end = datetime.strptime(match.group(2), "%Y.%m.%d").replace(tzinfo=timezone.utc)
-    return start, end
 
 
 def _safe_float(value: Any) -> float | None:

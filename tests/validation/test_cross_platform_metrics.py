@@ -641,82 +641,31 @@ def test_reference_sharpe_books_pnl_at_the_last_exit_for_partial_exits():
     assert sharpe == pytest.approx(expected, abs=1e-4)
 
 
-class TestExtractMt5Period:
-    def test_reads_period_from_german_reference_report(self):
-        from validation.statistics.cross_platform import _extract_mt5_period
+class TestMetaReportPeriod:
+    """``_meta_report_period`` is the sole period source: the importer writes
+    ``parsed_meta.report_period`` and cross-platform CAGR consumes it. A
+    second HTML parser would drift silently, so none exists."""
 
-        period = _extract_mt5_period(
+    def test_importer_parses_period_from_german_reference_report(self):
+        from validation.statistics.cross_platform import _meta_report_period
+
+        reference = MT5HTMLImporter().load(
             PROJECT_ROOT
-            / "strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm"
+            / "strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm",
+            broker_clock="dukascopy_mt5_forex",
         )
+        period = _meta_report_period(reference.raw_metadata["parsed_meta"])
         assert period is not None
         start, end = period
         assert (start.year, start.month, start.day) == (2018, 1, 1)
         assert (end.year, end.month, end.day) == (2026, 6, 23)
 
-    def test_reads_period_from_english_label(self, tmp_path):
-        from validation.statistics.cross_platform import _extract_mt5_period
+    def test_meta_report_period_rejects_missing_or_malformed(self):
+        from validation.statistics.cross_platform import _meta_report_period
 
-        report = tmp_path / "report.htm"
-        report.write_text(
-            "<table><tr><td>Period:</td><td>M15 (2024.03.01 - 2024.03.31)</td></tr></table>",
-            encoding="utf-8",
-        )
-        period = _extract_mt5_period(report)
-        assert period is not None
-        assert period[0].strftime("%Y-%m-%d") == "2024-03-01"
-        assert period[1].strftime("%Y-%m-%d") == "2024-03-31"
-
-    def test_ignores_date_ranges_after_the_meta_table(self, tmp_path):
-        from validation.statistics.cross_platform import _extract_mt5_period
-
-        report = tmp_path / "report.htm"
-        report.write_text(
-            "<table><tr><td>Periode:</td><td>H1 (2020.01.01 - 2020.12.31)</td></tr></table>"
-            "<table><tr><td>Kommentar</td><td>rerun (1999.01.01 - 1999.12.31)</td></tr></table>",
-            encoding="utf-8",
-        )
-        period = _extract_mt5_period(report)
-        assert period is not None
-        assert period[0].strftime("%Y-%m-%d") == "2020-01-01"
-
-    def test_ignores_date_ranges_later_in_the_same_table(self, tmp_path):
-        from validation.statistics.cross_platform import _extract_mt5_period
-
-        # The period value lives in the label's own row; a parenthesised
-        # range on a later row of the same table must not be latched when
-        # the period row itself carries no parseable range.
-        report = tmp_path / "report.htm"
-        report.write_text(
-            "<table>"
-            "<tr><td>Periode:</td><td>H1</td></tr>"
-            "<tr><td>Kommentar</td><td>rerun (1999.01.01 - 1999.12.31)</td></tr>"
-            "</table>",
-            encoding="utf-8",
-        )
-        assert _extract_mt5_period(report) is None
-
-    def test_returns_none_for_corrupt_or_legacy_artifact(self, tmp_path):
-        from validation.statistics.cross_platform import _extract_mt5_period
-
-        corrupt = tmp_path / "corrupt.htm"
-        corrupt.write_bytes(b"<html>\xc3\x28invalid utf-8</html>")
-        assert _extract_mt5_period(corrupt) is None
-
-        legacy = tmp_path / "legacy.xlsx"
-        legacy.write_bytes(b"PK\x03\x04not-html")
-        assert _extract_mt5_period(legacy) is None
-
-    def test_returns_none_without_label_or_range(self, tmp_path):
-        from validation.statistics.cross_platform import _extract_mt5_period
-
-        no_label = tmp_path / "no_label.htm"
-        no_label.write_text("<table><tr><td>x</td></tr></table>", encoding="utf-8")
-        assert _extract_mt5_period(no_label) is None
-
-        no_range = tmp_path / "no_range.htm"
-        no_range.write_text(
-            "<table><tr><td>Periode:</td><td>H1</td></tr></table>",
-            encoding="utf-8",
-        )
-        assert _extract_mt5_period(no_range) is None
+        assert _meta_report_period({}) is None
+        assert _meta_report_period({"report_period": "2018-01-01"}) is None
+        assert _meta_report_period(
+            {"report_period": {"start": "not-a-date", "end": "2026-06-23"}}
+        ) is None
+        assert _meta_report_period("junk") is None

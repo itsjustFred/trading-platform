@@ -21,6 +21,13 @@ import re
 _GERMAN_GROUPED = re.compile(r"^\d{1,3}(\.\d{3})+,\d{1,4}$")
 # ASCII grouping: "12,345.67".
 _ASCII_GROUPED = re.compile(r"^\d{1,3}(,\d{3})+\.\d{1,4}$")
+# Bare dot-grouped integer ("2.500"): thousands under the German convention.
+_GROUPED_DOT = re.compile(r"^\d{1,3}(\.\d{3})+$")
+
+# German UI labels that prove a report uses decimal-comma formatting when no
+# grouped numeric cell decides the locale. Shared by the importer and the
+# audit parser so a new MT5 build's labels are updated in one place.
+GERMAN_LOCALE_MARKERS = ("Richtung", "Ersteinlage", "Kommission", "Periode")
 
 def detect_decimal_comma_evidence(values: list[str | None]) -> bool | None:
     """Return True (German), False (ASCII) or None (no grouped evidence).
@@ -154,9 +161,6 @@ def parse_locale_number(raw: str | None, decimal_comma: bool) -> float | None:
     if not math.isfinite(value):
         return None
     return -value if negative else value
-
-
-_GROUPED_DOT = re.compile(r"^\d{1,3}(\.\d{3})+$")
 
 
 def parse_german_number(raw: str | None) -> float | None:
