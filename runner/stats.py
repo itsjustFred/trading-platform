@@ -1080,6 +1080,12 @@ def _safe_qs(
 ) -> float | None:
     """Safely call a quantstats function; ``None`` means "unknown", not 0.
 
+    ``undefined_metrics`` and ``metric_name`` are keyword-only without
+    defaults on purpose: a call site that omits them fails loudly with a
+    ``TypeError`` instead of silently skipping the undefined-metric naming.
+    ``test_safe_qs_call_sites_pass_metric_naming_kwargs`` pins every call
+    site in this module.
+
     Every ``None`` result — exception, null return, or non-finite number —
     names ``metric_name`` in ``undefined_metrics`` so a consumer can never
     read the missing value as a measured 0.

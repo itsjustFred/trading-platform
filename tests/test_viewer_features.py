@@ -4416,7 +4416,10 @@ def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
     assert item["sharpe_ratio"] == 7.777
     assert item["cagr"] == 3.45
     assert item["max_drawdown_pct"] == 23.45
-    assert item["net_profit"] == 0.0
+    # The metadata payload never carries total_pnl, so net_profit is
+    # honestly null rather than a fabricated 0.0; net_profit_pct still comes
+    # from the measured total_return.
+    assert item["net_profit"] is None
     assert item["net_profit_pct"] == 1.23
     assert item["psr"] == pytest.approx(0.8123, abs=1e-4)
     assert item["p_value"] == pytest.approx(0.012345, abs=1e-6)

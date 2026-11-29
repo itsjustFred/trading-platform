@@ -339,6 +339,39 @@ def test_backtest_summary_keeps_an_undefined_metric_absent():
     assert summary["p_value"] is None
 
 
+def test_backtest_summary_keeps_unmeasured_total_pnl_null():
+    """An undefined total_pnl must not surface as a measured 0.00 profit.
+
+    ``_safe_float(meta.get("total_pnl"), 0.0)`` used to publish net_profit
+    and net_profit_pct as measured zeroes for a run whose PnL was
+    unmeasurable; the null convention applies here too. A measured
+    ``total_return`` still yields net_profit_pct when pnl is absent.
+    """
+    import viewer.main as viewer_main_module
+
+    unmeasured = viewer_main_module._backtest_summary_from_meta(
+        {
+            "id": "no-pnl",
+            "initial_capital": 100000.0,
+            "total_pnl": None,
+            "total_return": None,
+        }
+    )
+    assert unmeasured["net_profit"] is None
+    assert unmeasured["net_profit_pct"] is None
+
+    return_only = viewer_main_module._backtest_summary_from_meta(
+        {
+            "id": "ret-only",
+            "initial_capital": 100000.0,
+            "total_pnl": None,
+            "total_return": 0.25,
+        }
+    )
+    assert return_only["net_profit"] is None
+    assert return_only["net_profit_pct"] == 25.0
+
+
 def test_undefined_metrics_are_not_published_as_zero():
     """The database layer must tell "declared undefined" from "computed as 0"."""
     from shared.database import _stat_number_or_undefined

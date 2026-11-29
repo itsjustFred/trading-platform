@@ -58,6 +58,7 @@ type ContributionSort = {
 // directions — it is not a measured 0. String columns are not listed.
 const NUMERIC_CONTRIBUTION_SORT_KEYS = new Set<keyof PortfolioContribution>([
   "return_contribution",
+  "total_return",
   "drawdown_contribution",
   "sharpe_ratio",
   "psr",

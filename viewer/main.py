@@ -3804,11 +3804,13 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
     start = str(meta.get("start_date") or "")
     end = str(meta.get("end_date") or "")
     total_return_decimal = _optional_float(meta.get("total_return"))
-    total_pnl = _safe_float(meta.get("total_pnl"), 0.0)
+    # _optional_float, not _safe_float: an undefined total_pnl (null in the
+    # stored stats) is unmeasured, not a measured 0.00 profit.
+    total_pnl = _optional_float(meta.get("total_pnl"))
     initial_capital = _safe_float(meta.get("initial_capital"), 0.0)
     net_profit_pct = (
         total_pnl / initial_capital * 100.0
-        if initial_capital > 0
+        if total_pnl is not None and initial_capital > 0
         else (
             total_return_decimal * 100.0
             if total_return_decimal is not None
@@ -3854,7 +3856,7 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
             if max_drawdown_decimal is not None
             else None
         ),
-        "net_profit": round(total_pnl, 6),
+        "net_profit": round(total_pnl, 6) if total_pnl is not None else None,
         "net_profit_pct": _round_optional(net_profit_pct, 2),
         "psr": _round_optional(psr, 4),
         "p_value": _round_optional(p_value, 6),
