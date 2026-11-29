@@ -305,7 +305,16 @@ def parse_report_summary(report_path: pathlib.Path) -> dict:
 def _tables_decimal_comma(tables: list[list[list[str]]]) -> bool:
     """Detect the decimal convention exactly as the importer does."""
     cells = [cell for table in tables for row in table for cell in row]
-    return detect_report_locale_cells(cells)
+    # UI-label evidence is only trustworthy outside the deals table: a
+    # German marker word inside a deal comment must not flip the locale.
+    label_cells = [
+        cell
+        for table in tables
+        if not _is_trades_table(table)
+        for row in table
+        for cell in row
+    ]
+    return detect_report_locale_cells(cells, label_cells=label_cells)
 
 
 def _report_decimal_comma(report_path: pathlib.Path) -> bool:
@@ -335,12 +344,16 @@ def _summary_won_fraction(raw) -> float:
     return float(match.group(1).replace(",", ".")) / 100.0
 
 
+def _is_trades_table(table: list[list[str]]) -> bool:
+    header = table[0] if table else []
+    return "Zeit" in header and "Gewinn" in header and "Richtung" in header
+
+
 def _find_trades_table(
     tables: list[list[list[str]]], report_path: pathlib.Path
 ) -> list[list[str]]:
     for table in tables:
-        header = table[0] if table else []
-        if "Zeit" in header and "Gewinn" in header and "Richtung" in header:
+        if _is_trades_table(table):
             return table
     raise ValueError(f"{report_path}: trades block not found")
 

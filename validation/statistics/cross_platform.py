@@ -564,12 +564,10 @@ def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
     # guessing a period from unrelated text is worse than reporting none.
     # Searching any wider could latch onto an unrelated parenthesised date
     # range, so there is deliberately no unanchored fallback.
-    row_end = text.find("</tr>", label.end())
-    table_end = text.find("</table>", label.end())
-    bounds = [end for end in (row_end, table_end) if end != -1]
-    if not bounds:
+    bound = re.search(r"</(?:tr|table)\s*>", text[label.end() :], re.IGNORECASE)
+    if bound is None:
         return None
-    window = text[label.end() : min(bounds)]
+    window = text[label.end() : label.end() + bound.start()]
     match = pattern.search(window)
     if not match:
         return None

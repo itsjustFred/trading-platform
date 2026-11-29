@@ -50,8 +50,8 @@ def decode_report_html(raw_bytes: bytes) -> str:
     if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw_bytes.decode("utf-16")
     head = raw_bytes[:512]
-    if len(head) >= 32:
-        half = len(head[1::2])
+    half = len(head[1::2])
+    if half:
         if head[1::2].count(0) > half * 0.8:
             return raw_bytes.decode("utf-16-le")
         if head[0::2].count(0) > half * 0.8:
