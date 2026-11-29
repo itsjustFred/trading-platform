@@ -44,27 +44,32 @@ def decode_report_html(raw_bytes: bytes) -> str:
     otherwise stick to the first cell's label. Decoding is strict: a
     truncated or corrupt report must fail loudly rather than import
     replacement characters as labels or numbers. A UTF-16 export missing
-    its BOM fails UTF-8 decoding or decodes with NUL bytes between
-    characters; retry as UTF-16 in either case (which still raises on
-    genuinely corrupt input).
+    its BOM still interleaves NUL bytes through ASCII-range text, which is
+    detected structurally before UTF-8 is attempted.
     """
     if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw_bytes.decode("utf-16")
-    try:
-        text = raw_bytes.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return raw_bytes.decode("utf-16")
-    if "\x00" in text:
-        return raw_bytes.decode("utf-16")
-    return text
+    head = raw_bytes[:512]
+    if len(head) >= 32:
+        half = len(head[1::2])
+        if head[1::2].count(0) > half * 0.8:
+            return raw_bytes.decode("utf-16-le")
+        if head[0::2].count(0) > half * 0.8:
+            return raw_bytes.decode("utf-16-be")
+    return raw_bytes.decode("utf-8-sig")
 
 
-def detect_report_locale_cells(cells: list[str]) -> bool:
+def detect_report_locale_cells(
+    cells: list[str], *, label_cells: list[str] | None = None
+) -> bool:
     """Return True when report cells prove German decimal-comma formatting.
 
     Grouped numeric cells are the primary evidence; when none exist (or the
     evidence conflicts) the German UI labels decide — mirroring the fallback
-    used for the deals table (DV-B44).
+    used for the deals table (DV-B44). ``label_cells`` restricts where the
+    label heuristic may look (callers pass the report-header rows so a
+    German word inside a deal comment cannot impersonate a UI label);
+    it defaults to ``cells``.
     """
     try:
         evidence = detect_decimal_comma_evidence(cells)
@@ -79,8 +84,10 @@ def detect_report_locale_cells(cells: list[str]) -> bool:
         evidence = None
     if evidence is not None:
         return evidence
+    markers = cells if label_cells is None else label_cells
     return any(
-        cell.strip().rstrip(":").strip() in GERMAN_LOCALE_MARKERS for cell in cells
+        cell.strip().rstrip(":").strip() in GERMAN_LOCALE_MARKERS
+        for cell in markers
     )
 
 
@@ -493,7 +500,18 @@ class MT5HTMLImporter(BaseImporter):
             cell.get_text(strip=True)
             for cell in soup.find_all(("td", "th"))
         ]
-        return detect_report_locale_cells(cells)
+        # UI-language labels are only trustworthy in the report header:
+        # the same words can appear inside deal comments or order notes.
+        label_cells: list[str] = []
+        for tr in soup.find_all("tr"):
+            row_cells = [
+                cell.get_text(strip=True)
+                for cell in tr.find_all(("td", "th"))
+            ]
+            if MT5HTMLImporter._section_header_kind(row_cells) is not None:
+                break
+            label_cells.extend(row_cells)
+        return detect_report_locale_cells(cells, label_cells=label_cells)
 
     @staticmethod
     def _locale_float(text: str, decimal_comma: bool) -> float | None:
@@ -1173,39 +1191,6 @@ class MT5HTMLImporter(BaseImporter):
         return fees_field, commission, swap, fees
 
     @staticmethod
-    def _group_trade_rows(
-        data_rows: list[list[str]],
-        col_typ: int | None,
-        col_direction: int | None,
-        col_trade_id: int | None,
-    ) -> dict[str, dict[str, list[str]]]:
-        """Build mapping: trade_id -> {entry_row, exit_row}.
-
-        MT5 exports each trade as two rows: entry (in) and exit (out) with the
-        same Trade/Order ID.
-        """
-        trade_rows: dict[str, dict[str, list[str]]] = {}
-
-        for row in data_rows:
-            typ = MT5HTMLImporter._get_str(row, col_typ, "").lower()
-            direction = MT5HTMLImporter._get_str(row, col_direction, "").lower()
-
-            if typ == "balance" or direction not in ("in", "out"):
-                continue
-
-            tid = (
-                MT5HTMLImporter._get_str(row, col_trade_id, "")
-                if col_trade_id is not None
-                else ""
-            )
-            if not tid:
-                continue
-
-            trade_rows.setdefault(tid, {})[direction] = row
-
-        return trade_rows
-
-    @staticmethod
     def _lookup_sltp(
         sltp_map: dict[str, dict[str, float | None]], order_id: str
     ) -> tuple[float | None, float | None]:
@@ -1263,9 +1248,21 @@ class MT5HTMLImporter(BaseImporter):
             if decimal_comma is not None
             else (False, True)
         )
-        for dc in order:
+        for index, dc in enumerate(order):
             parsed = parse_locale_number(val, decimal_comma=dc)
             if parsed is not None:
+                if index > 0 and decimal_comma is not None:
+                    # The detected convention rejected this cell but the
+                    # opposite one accepted it: either a genuinely mixed
+                    # cell or a wrong document-level detection. Make the
+                    # fallback observable rather than silently picking.
+                    logger.warning(
+                        "Cell %r in column %s parsed with the fallback "
+                        "number locale (detected decimal_comma=%s)",
+                        val,
+                        column_name or col,
+                        decimal_comma,
+                    )
                 return parsed
         logger.warning(
             "Unparseable numeric cell value %r in column %s",
