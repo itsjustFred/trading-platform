@@ -126,6 +126,11 @@ def test_live_default_notional_cap_is_100pct() -> None:
     assert effective_max_notional_per_trade(None, None) == 1.0
     assert effective_max_notional_per_trade(None, 30.0) == 1.0
     assert effective_max_notional_per_trade(None, 0.5) == 0.5
+    # Direct callers bypassing RiskConfig validation fail fast on garbage
+    # instead of propagating NaN/inf into sizing.
+    for bad in (float("nan"), float("inf"), 0.0, -1.0, "abc"):
+        with pytest.raises(ValueError):
+            effective_max_notional_per_trade(bad, None)  # type: ignore[arg-type]
     config = daemon._risk_config_for_deployment(_deployment())
     assert config.max_notional_per_trade is None
     assert effective_max_notional_per_trade(config.max_notional_per_trade, None) == 1.0
@@ -298,10 +303,15 @@ def test_signal_replay_unset_is_bounded_by_leverage() -> None:
     bounded = _run_unset_replay(max_leverage=3.0)
     # ceiling = 3.0 -> qty = 3 * 100_000 / 100.5 (fill at bar-1 open).
     assert bounded.trades[0].quantity == pytest.approx(300_000.0 / 100.5, rel=0.01)
+    assert bounded.meta.max_leverage == 3.0
+    assert bounded.meta.parameters["effective_max_notional_per_trade"] == pytest.approx(3.0)
 
     unknown = _run_unset_replay(max_leverage=None)
-    # Undeclared leverage fails closed to 1x.
+    # Undeclared leverage fails closed to 1x — and stays recorded as unset
+    # (None), not silently rewritten to 1.0.
     assert unknown.trades[0].quantity == pytest.approx(100_000.0 / 100.5, rel=0.01)
+    assert unknown.meta.max_leverage is None
+    assert unknown.meta.parameters["effective_max_notional_per_trade"] == pytest.approx(1.0)
 
 
 def test_signal_replay_explicit_notional_cap_wins() -> None:

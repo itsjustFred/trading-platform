@@ -343,10 +343,13 @@ class RiskEngine:
             else self._caller_notional_limit(max_notional_per_trade)
         )
         if notional_limit is None:
-            # Unset config cap resolves to the shared 1.0 default — every
-            # live/fixed-fraction path fails closed here; paths that want
-            # the leverage bound pass an explicit caller ceiling
-            # (``math.inf`` or the resolved leverage) instead.
+            # Fallback for direct RiskEngine callers that pass no caller
+            # ceiling and whose config left the cap unset: resolve to the
+            # shared 1.0 default — fail closed. Paths that want the
+            # leverage bound pass an explicit caller ceiling (``math.inf``
+            # or the resolved leverage) instead: the live daemon resolves
+            # via ``effective_max_notional_per_trade`` and the backtest
+            # engines pass ``exposure_limit``/``math.inf``.
             notional_limit = DEFAULT_MAX_NOTIONAL_PER_TRADE
         # Caller-specific cap overrides (#279): ``None`` keeps the config
         # limit; ``math.inf`` is the documented uncapped value so a protocol

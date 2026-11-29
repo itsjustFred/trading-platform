@@ -271,7 +271,17 @@ def effective_max_notional_per_trade(
     callers pass it as the ``max_notional_per_trade``
     caller ceiling of ``RiskEngine.calculate_position_size``, which re-validates
     it.
+
+    ``configured`` is normally ``RiskConfig``-validated; a direct caller
+    bypassing that validation gets a ``ValueError`` for a non-finite or
+    non-positive value rather than a NaN propagating into sizing.
     """
     if configured is None:
         configured = DEFAULT_MAX_NOTIONAL_PER_TRADE
-    return min(float(configured), effective_max_leverage(broker_max_leverage))
+    try:
+        configured_value = float(configured)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid max_notional_per_trade: {configured!r}") from exc
+    if not math.isfinite(configured_value) or configured_value <= 0:
+        raise ValueError(f"max_notional_per_trade must be > 0, got {configured!r}")
+    return min(configured_value, effective_max_leverage(broker_max_leverage))
