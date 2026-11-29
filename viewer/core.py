@@ -1428,7 +1428,16 @@ def _quick_stats_and_equity(
     net_profit_pct = round(total_return_fraction * 100, 2)
 
     if "max_drawdown_pct" in derived_stats:
-        max_drawdown_pct = round(abs(_safe_float(derived_stats.get("max_drawdown_pct"))) * 100, 2)
+        # A present-but-null drawdown is *unmeasured* (named in
+        # undefined_metrics upstream), not a measured 0%: _safe_float would
+        # publish the fabricated flat curve the null convention exists to
+        # prevent. resolve via _defined_stat_value like cagr/sharpe below.
+        drawdown_value = _defined_stat_value(derived_stats, "max_drawdown_pct")
+        max_drawdown_pct = (
+            round(abs(drawdown_value) * 100, 2)
+            if drawdown_value is not None
+            else None
+        )
     else:
         peak = equity[0]
         max_dd = 0.0
