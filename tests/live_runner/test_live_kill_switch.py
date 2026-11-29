@@ -588,6 +588,28 @@ def test_a_halted_account_without_an_adapter_is_reported(
     assert "no connected adapter" in caplog.text
 
 
+def test_an_unavailable_account_is_reported_with_its_reason(
+    isolated_db_sandbox, account, caplog
+) -> None:
+    """A caller-known adapter block is still an unenforceable halt, loudly."""
+    set_live_kill_switch(account, "flatten", actor="operator")
+
+    with caplog.at_level(logging.ERROR):
+        report = asyncio.run(
+            enforce_live_kill_switch(
+                {},
+                [],
+                state=read_kill_switch_state(),
+                unavailable_accounts={account: "cTrader auth-blocked"},
+            )
+        )
+
+    assert report.swept == ()
+    assert report.without_adapter == (account,)
+    assert "halted in 'flatten' mode" in caplog.text
+    assert "cTrader auth-blocked" in caplog.text
+
+
 def test_an_adapter_that_cannot_flatten_is_reported_not_swallowed(
     isolated_db_sandbox, account, caplog
 ) -> None:

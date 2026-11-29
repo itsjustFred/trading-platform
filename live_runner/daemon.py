@@ -5117,10 +5117,15 @@ async def sync_deployments_loop(
             ) - _CTRADER_AUTH_BLOCKED_ACCOUNTS
             # A halt in a mode that has to touch the broker needs an adapter for
             # the same reason (#300). Retention only: the runnable set below is
-            # what may trade.
-            halt_enforcement_account_ids = _accounts_needing_halt_enforcement(
+            # what may trade. The reporting set keeps the pre-block accounts:
+            # an auth-blocked account cannot be retained, but its halt must
+            # still be named unenforceable rather than vanish with the adapter.
+            halt_reporting_account_ids = _accounts_needing_halt_enforcement(
                 halt_state, deployments, (account.id for account in accounts)
-            ) - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+            )
+            halt_enforcement_account_ids = (
+                halt_reporting_account_ids - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+            )
             retained_account_ids = (
                 runnable_account_ids | enforcement_account_ids | halt_enforcement_account_ids
             )
@@ -5159,12 +5164,18 @@ async def sync_deployments_loop(
             # STOPPED sweep above just used, plus every connected adapter.
             kill_switch_report = await enforce_live_kill_switch(
                 active_adapters,
-                halt_enforcement_account_ids | retained_account_ids | set(active_adapters),
+                halt_reporting_account_ids | retained_account_ids | set(active_adapters),
                 state=halt_state,
                 # A sweep is broker work like the STOPPED enforcement above:
                 # the drain waits for one already running and none may start
                 # once the stop flag is set.
                 mutation_gate=_broker_mutation,
+                unavailable_accounts={
+                    account_id: "cTrader auth-blocked"
+                    for account_id in (
+                        _CTRADER_AUTH_BLOCKED_ACCOUNTS & halt_reporting_account_ids
+                    )
+                },
             )
             if kill_switch_report.modes:
                 logger.warning(

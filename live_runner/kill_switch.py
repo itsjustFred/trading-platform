@@ -402,7 +402,8 @@ class KillSwitchEnforcementReport:
     swept: tuple[str, ...] = ()
     #: Accounts whose sweep fell short, so the next tick must try again.
     unmet: tuple[str, ...] = ()
-    #: Halted accounts with no connected adapter, so nothing could be enforced.
+    #: Halted accounts with no connected adapter or a caller-known adapter
+    #: block, so nothing could be enforced.
     without_adapter: tuple[str, ...] = ()
     #: ``{account_id: mode}`` for every account the halt reached this tick.
     modes: Mapping[str, KillSwitchMode] = field(default_factory=dict)
@@ -672,6 +673,7 @@ async def enforce_live_kill_switch(
     *,
     state: KillSwitchState | None = None,
     mutation_gate: BrokerMutationGate | None = None,
+    unavailable_accounts: Mapping[str, str] | None = None,
 ) -> KillSwitchEnforcementReport:
     """Enforce every halt that needs the broker, once per tick.
 
@@ -694,6 +696,11 @@ async def enforce_live_kill_switch(
     reported ``unmet`` - the sweep ledger is only written on a completed sweep,
     so the halt stays due and the next tick or the next daemon start retries
     it.
+
+    ``unavailable_accounts`` names accounts the caller knows cannot have a
+    usable adapter (for example a terminal cTrader auth block). They stay
+    candidates so a broker-touching halt is still reported every tick instead
+    of disappearing with the adapter.
     """
     resolved = state if state is not None else await asyncio.to_thread(read_kill_switch_state)
     if not resolved.readable:
@@ -704,10 +711,18 @@ async def enforce_live_kill_switch(
         )
         return KillSwitchEnforcementReport()
 
+    unavailable = {
+        str(account_id): str(reason)
+        for account_id, reason in (unavailable_accounts or {}).items()
+    }
     if account_ids is None:
-        candidates = set(resolved.halted_accounts()) | {str(key) for key in adapters}
+        candidates = (
+            set(resolved.halted_accounts())
+            | {str(key) for key in adapters}
+            | set(unavailable)
+        )
     else:
-        candidates = {str(account_id) for account_id in account_ids}
+        candidates = {str(account_id) for account_id in account_ids} | set(unavailable)
 
     swept: list[str] = []
     unmet: list[str] = []
@@ -722,17 +737,37 @@ async def enforce_live_kill_switch(
         if adapter is None:
             # The account is retained for adapter connection while it is halted
             # (the sync loop connects it), so this is a connect that has not
-            # landed yet - or has failed. Silence here would read as "halted and
+            # landed yet - or has failed. A caller-known block (a terminal
+            # cTrader auth failure, say) names why instead of reading as a
+            # connect still in flight. Silence here would read as "halted and
             # flat", which is the one claim a kill switch must not make loosely.
             without_adapter.append(account_id)
-            logger.error(
-                "Account %s is halted in '%s' mode with no connected adapter, so "
-                "the halt cannot be enforced against the broker; its entries are "
-                "still refused",
-                account_id,
-                mode.value,
-                extra={"data": {"account_id": account_id, "mode": mode.value}},
-            )
+            unavailable_reason = unavailable.get(account_id)
+            if unavailable_reason is None:
+                logger.error(
+                    "Account %s is halted in '%s' mode with no connected adapter, so "
+                    "the halt cannot be enforced against the broker; its entries are "
+                    "still refused",
+                    account_id,
+                    mode.value,
+                    extra={"data": {"account_id": account_id, "mode": mode.value}},
+                )
+            else:
+                logger.error(
+                    "Account %s is halted in '%s' mode but its adapter is unavailable "
+                    "(%s), so the halt cannot be enforced against the broker; its "
+                    "entries are still refused",
+                    account_id,
+                    mode.value,
+                    unavailable_reason,
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "mode": mode.value,
+                            "adapter_unavailable_reason": unavailable_reason,
+                        }
+                    },
+                )
             continue
         if not resolved.sweep_is_due(account_id, mode):
             continue

@@ -1247,8 +1247,14 @@ daemon reads it again on its first tick after starting.
 | Mode | New entries | Working orders | Open positions |
 |------|-------------|----------------|----------------|
 | `entries` | refused | left alone | left alone |
-| `orders` | refused | cancelled | left alone |
+| `orders` | refused | cancelled, except a live position's protective SL/TP legs | left alone |
 | `flatten` | refused | cancelled | closed, then the protections the flatten orphaned are swept |
+
+`orders` deliberately leaves a live position's protective SL/TP legs resting on both brokers:
+Alpaca's `_cancel_open_orders_locked` excludes them so a failed flatten cannot leave the
+position naked, and cTrader's `cancel_open_orders` cancels only detached `LIMIT`, `STOP` and
+`STOP_LIMIT` orders - it never touches `STOP_LOSS_TAKE_PROFIT`, so a live position's protections
+stay resting and an already-orphaned one waits for `flatten`'s orphan sweep.
 
 Two checkpoints, both fail closed:
 
@@ -1334,10 +1340,11 @@ Every attempt, refused ones included, is attributed in `live_control_audit`
   transition; the kill switch is an account- or platform-level halt that stays in force until it
   is lifted.
 - It is not a guarantee about the broker. An account whose halt cannot be enforced (no adapter
-  can be connected, the broker refuses a cancel, or a cancel is still settling in
-  `pending_cancel` - such an order can still fill in a cancel/fill race) is reported as `unmet`
-  or `without_adapter` in an ERROR every tick, and its entries are still refused. A halt that
-  could not be enforced says so rather than looking clean.
+  can be connected - including a cTrader account in a terminal auth block - the broker refuses
+  a cancel, or a cancel is still settling in `pending_cancel` - such an order can still fill in
+  a cancel/fill race) is reported as `unmet` or `without_adapter` in an ERROR every tick, and
+  its entries are still refused. A halt that could not be enforced says so rather than looking
+  clean.
 - It does not cover manual order paths that bypass the daemon's entry gate.
   `live_runner/test_signal_trigger.py --live` calls `adapter.submit_order` directly for
   slippage-pipeline testing, so the kill switch does not see it. `scripts/live_smoke.py`
