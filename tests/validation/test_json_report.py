@@ -139,23 +139,23 @@ class TestCanonicalStats:
 
         Guards the registration contract: adding an MT5 importer framework
         to ``ALLOWED_FRAMEWORKS`` without listing it in
-        ``_MT5_PERCENT_FRAMEWORKS`` would silently keep percent-scale stats.
+        ``PERCENT_SCALE_FRAMEWORKS`` would silently keep percent-scale stats.
         """
-        from validation.reference import ALLOWED_FRAMEWORKS
+        from validation.reference import ALLOWED_FRAMEWORKS, PERCENT_SCALE_FRAMEWORKS
 
         mt5_frameworks = {f for f in ALLOWED_FRAMEWORKS if f.startswith("mt5")}
-        assert mt5_frameworks <= json_report._MT5_PERCENT_FRAMEWORKS
+        assert mt5_frameworks <= PERCENT_SCALE_FRAMEWORKS
 
     def test_every_allowed_framework_is_classified_for_stat_scaling(self) -> None:
         """A new framework must declare its stat scale, not drift silently.
 
-        ``_MT5_PERCENT_FRAMEWORKS`` holds the percent-scale (0-100)
+        ``PERCENT_SCALE_FRAMEWORKS`` holds the percent-scale (0-100)
         frameworks; everything else in ``ALLOWED_FRAMEWORKS`` must be named
         in the fraction-scale set below, so adding a framework without
         choosing a scale fails this test instead of guessing wrong in
         ``_stats_from_values``.
         """
-        from validation.reference import ALLOWED_FRAMEWORKS
+        from validation.reference import ALLOWED_FRAMEWORKS, PERCENT_SCALE_FRAMEWORKS
 
         fraction_scale_frameworks = {
             # QuantConnect/lean normalises % statistics to fractions on
@@ -167,11 +167,9 @@ class TestCanonicalStats:
             "pynecore",
             "unknown",
         }
-        classified = (
-            json_report._MT5_PERCENT_FRAMEWORKS | fraction_scale_frameworks
-        )
+        classified = PERCENT_SCALE_FRAMEWORKS | fraction_scale_frameworks
         assert ALLOWED_FRAMEWORKS <= classified
-        assert json_report._MT5_PERCENT_FRAMEWORKS <= ALLOWED_FRAMEWORKS
+        assert PERCENT_SCALE_FRAMEWORKS <= ALLOWED_FRAMEWORKS
 
 
 class TestRiskEvidenceGate:
