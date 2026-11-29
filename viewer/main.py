@@ -8367,69 +8367,9 @@ def _data_check_result(
     return {"available": available, "missing_range": missing_range}
 
 
-US_INTRADAY_TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h"}
-# Vendor intraday coverage windows live in data_tools.auto_download and are
-# configurable via HF_INTRADAY_COVERAGE_END / ALPACA_INTRADAY_START env vars;
-# _auto_download_source_plan re-reads them, so no module-level mirror here.
-_US_STOCK_SYMBOL_PATTERN = re.compile(r"^[A-Z][A-Z.\-]{0,9}$")
-
-
-def _is_forex_symbol(symbol: str) -> bool:
-    normalized_symbol = str(symbol or "").strip().upper()
-    if "/" in normalized_symbol:
-        return True
-    if len(normalized_symbol) == 6 and normalized_symbol.isalpha():
-        return True
-
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
-
-        known_forex_symbols = {
-            key.upper()
-            for key, value in SYMBOL_CONFIG.items()
-            if str(value.get("asset_class", "")).strip().lower() == "forex"
-        }
-    except Exception:
-        known_forex_symbols = set()
-
-    return normalized_symbol in known_forex_symbols
-
-
-def _dukascopy_canonical_symbol(symbol: str) -> str | None:
-    """Canonical pipeline symbol for ``symbol``, or ``None`` if unserved."""
-    from data_tools.dukascopy.convert import canonical_symbol
-
-    return canonical_symbol(symbol)
-
-
-def _is_dukascopy_symbol(symbol: str) -> bool:
-    return _dukascopy_canonical_symbol(symbol) is not None
-
-
-def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if normalized_timeframe not in US_INTRADAY_TIMEFRAMES:
-        return False
-    if _is_forex_symbol(normalized_symbol) or _is_dukascopy_symbol(normalized_symbol):
-        return False
-    if not _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized_symbol):
-        return False
-    if normalized_symbol.endswith("USD") and len(normalized_symbol) > 5:
-        return False
-    return True
-
-
 def _auto_download_source(symbol: str, timeframe: str) -> str:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    # Only symbols the Dukascopy pipeline can fetch route there; other
-    # forex-looking pairs fall through to the generic vendors (#488).
-    if _dukascopy_canonical_symbol(normalized_symbol) is not None:
-        return "dukascopy"
-    if _is_us_intraday_stock(normalized_symbol, normalized_timeframe):
-        return "huggingface"
-    return "yfinance"
+    """Vendor plan source; the routing rules live in data_tools.auto_download."""
+    return _auto_download_config._auto_download_source(symbol, timeframe)
 
 
 def _auto_download_source_plan(
