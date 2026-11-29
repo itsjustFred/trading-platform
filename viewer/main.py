@@ -6155,7 +6155,14 @@ def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
 
 def _live_account_stats_payload(account_id: str) -> dict[str, Any]:
     balances, execution_rows = load_live_account_stats_inputs(account_id)
+    return _live_account_stats_payload_from_inputs(account_id, balances, execution_rows)
 
+
+def _live_account_stats_payload_from_inputs(
+    account_id: str,
+    balances: list[Any],
+    execution_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
     total_pnl_realized, wins, losses = _calculate_realized_live_pnl(execution_rows)
     # A fill at an unknown price makes realized PnL unknown, like an unknown fee makes net PnL
     # unknown: never a 0.0 price.
