@@ -200,10 +200,26 @@ class MT5HTMLImporter(BaseImporter):
         soup = BeautifulSoup(html_text, kwargs.pop("features", "lxml"))
 
         decimal_comma = self._detect_report_locale(soup)
-        meta = self._parse_meta(soup, decimal_comma=decimal_comma)
+
+        # Meta, settings and stats live in the report header, before the
+        # Orders/Deals sections. Bound those scans to the rows preceding the
+        # first section header so a deal comment cannot impersonate a label
+        # (single-table reports share one <table> for everything).
+        all_rows = list(soup.find_all("tr"))
+        section_start = len(all_rows)
+        for index, tr in enumerate(all_rows):
+            header_cells = [
+                cell.get_text(strip=True) for cell in tr.find_all(("td", "th"))
+            ]
+            if MT5HTMLImporter._section_header_kind(header_cells) is not None:
+                section_start = index
+                break
+        header_rows = all_rows[:section_start]
+
+        meta = self._parse_meta(header_rows, decimal_comma=decimal_comma)
         settings = meta.pop("settings", {})
         stats = self._parse_stats(
-            soup,
+            header_rows,
             initial_capital=meta.get("initial_capital"),
             decimal_comma=decimal_comma,
         )
@@ -228,9 +244,13 @@ class MT5HTMLImporter(BaseImporter):
         if deals_rows is None:
             raise ValueError("Could not locate 'Trades' table in the HTML report.")
 
-        sltp_map = self._build_sltp_map(orders_rows)
+        sltp_map = self._build_sltp_map(orders_rows, decimal_comma=decimal_comma)
         trades, fill_summary = self._build_trades(
-            deals_rows, sltp_map, resolved_timezone, resolved_clock
+            deals_rows,
+            sltp_map,
+            resolved_timezone,
+            resolved_clock,
+            decimal_comma=decimal_comma,
         )
         raw_metadata["position_fills"] = fill_summary
         raw_metadata["open_positions"] = fill_summary
@@ -303,6 +323,21 @@ class MT5HTMLImporter(BaseImporter):
         return None
 
     @staticmethod
+    def _section_header_kind(header: list[str]) -> str | None:
+        """Classify a row as an Orders or Deals section header, else None."""
+        cells = {cell.strip().lower() for cell in header}
+        has_time = bool(cells & {"zeit", "time", "open time"})
+        has_direction = bool(cells & {"richtung", "direction"})
+        has_order = bool(cells & {"auftrag", "order"})
+        has_price = bool(cells & {"preis", "price"})
+        has_sltp = bool(cells & {"s / l", "s/l"})
+        if has_order and has_sltp:
+            return "orders"
+        if has_time and has_direction and has_price and not has_sltp:
+            return "deals"
+        return None
+
+    @staticmethod
     def _find_section_rows(
         soup: BeautifulSoup,
         kind: str,
@@ -317,21 +352,7 @@ class MT5HTMLImporter(BaseImporter):
         for table in soup.find_all("table"):
             rows = MT5HTMLImporter._table_to_rows(table)
             for index, header in enumerate(rows):
-                cells = {cell.strip().lower() for cell in header}
-                has_time = bool(cells & {"zeit", "time", "open time"})
-                has_direction = bool(cells & {"richtung", "direction"})
-                has_order = bool(cells & {"auftrag", "order"})
-                has_price = bool(cells & {"preis", "price"})
-                has_sltp = bool(cells & {"s / l", "s/l"})
-                if kind == "orders" and has_order and has_sltp:
-                    return [header, *MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))]
-                if (
-                    kind == "deals"
-                    and has_time
-                    and has_direction
-                    and has_price
-                    and not has_sltp
-                ):
+                if MT5HTMLImporter._section_header_kind(header) == kind:
                     return [header, *MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))]
         return None
 
@@ -377,7 +398,7 @@ class MT5HTMLImporter(BaseImporter):
     # ── meta parsing ──────────────────────────────────────────────────────
 
     @staticmethod
-    def _parse_meta(soup: BeautifulSoup, *, decimal_comma: bool) -> dict[str, Any]:
+    def _parse_meta(trs: list[Any], *, decimal_comma: bool) -> dict[str, Any]:
         meta: dict[str, Any] = {
             "strategy_name": "unknown",
             "symbol": "",
@@ -387,24 +408,23 @@ class MT5HTMLImporter(BaseImporter):
             "settings": {},
         }
 
-        # Scan all tables for key/value rows like "Expertenprogramm: value"
-        for table in soup.find_all("table"):
-            for tr in table.find_all("tr"):
-                cells = tr.find_all(("td", "th"))
-                if len(cells) >= 2:
-                    label = cells[0].get_text(strip=True)
-                    val = cells[1].get_text(strip=True) if len(cells) > 1 else ""
-                    MT5HTMLImporter._apply_meta_label(
-                        label, val, meta, decimal_comma=decimal_comma
-                    )
+        # Scan the report-header rows for key/value pairs like
+        # "Expertenprogramm: value".
+        for tr in trs:
+            cells = tr.find_all(("td", "th"))
+            if len(cells) >= 2:
+                label = cells[0].get_text(strip=True)
+                val = cells[1].get_text(strip=True) if len(cells) > 1 else ""
+                MT5HTMLImporter._apply_meta_label(
+                    label, val, meta, decimal_comma=decimal_comma
+                )
 
-        # Scan for settings sections (key=value patterns in any table cell)
-        for table in soup.find_all("table"):
-            for tr in table.find_all("tr"):
-                for cell in tr.find_all(("td", "th")):
-                    MT5HTMLImporter._apply_setting_cell(
-                        cell, meta, decimal_comma=decimal_comma
-                    )
+        # Scan for settings sections (key=value patterns in header rows)
+        for tr in trs:
+            for cell in tr.find_all(("td", "th")):
+                MT5HTMLImporter._apply_setting_cell(
+                    cell, meta, decimal_comma=decimal_comma
+                )
 
         return meta
 
@@ -463,26 +483,25 @@ class MT5HTMLImporter(BaseImporter):
 
     @staticmethod
     def _parse_stats(
-        soup: BeautifulSoup,
+        trs: list[Any],
         initial_capital: Any | None = None,
         *,
         decimal_comma: bool = False,
     ) -> dict[str, Any]:
         stats: dict[str, Any] = {}
 
-        for table in soup.find_all("table"):
-            for tr in table.find_all("tr"):
-                cells = [cell.get_text(strip=True) for cell in tr.find_all(("td", "th"))]
-                # A row holds one or two label/value pairs, and some rows start
-                # with an empty spacer cell (colspan) that shifts every pair,
-                # so scan each adjacent pair instead of a fixed stride.
-                for index in range(len(cells) - 1):
-                    MT5HTMLImporter._apply_stat(
-                        cells[index],
-                        cells[index + 1],
-                        stats,
-                        decimal_comma=decimal_comma,
-                    )
+        for tr in trs:
+            cells = [cell.get_text(strip=True) for cell in tr.find_all(("td", "th"))]
+            # A row holds one or two label/value pairs, and some rows start
+            # with an empty spacer cell (colspan) that shifts every pair,
+            # so scan each adjacent pair instead of a fixed stride.
+            for index in range(len(cells) - 1):
+                MT5HTMLImporter._apply_stat(
+                    cells[index],
+                    cells[index + 1],
+                    stats,
+                    decimal_comma=decimal_comma,
+                )
 
         if "total_pnl" in stats and initial_capital is not None:
             try:
@@ -599,7 +618,11 @@ class MT5HTMLImporter(BaseImporter):
     # ── SL/TP from Orders ─────────────────────────────────────────────────
 
     @staticmethod
-    def _build_sltp_map(orders_table: BeautifulSoup) -> dict[str, dict[str, float | None]]:
+    def _build_sltp_map(
+        orders_table: BeautifulSoup | list[list[str]],
+        *,
+        decimal_comma: bool | None = None,
+    ) -> dict[str, dict[str, float | None]]:
         mapping: dict[str, dict[str, float | None]] = {}
         rows = MT5HTMLImporter._table_to_rows(orders_table)
         if not rows:
@@ -615,17 +638,14 @@ class MT5HTMLImporter(BaseImporter):
         if col_order_id is None:
             return mapping
 
-        # DV-B44: "2.500" alone is ambiguous (2.5 ASCII vs 2500 German), so
-        # the report locale is detected from grouped values across the whole
-        # table before parsing any single cell.  Only the SL/TP columns are
-        # parsed with this locale, but a grouped value anywhere in the table
-        # is evidence for it — keep the scan table-wide so locale
-        # detection cannot disagree with the deal rows (DV-B43).  When no
-        # grouped value exists, the German order-id label is the remaining
-        # locale evidence (English reports use "Order").
-        decimal_comma = detect_decimal_comma(
-            [row[col] for row in data_rows for col in range(len(row))]
-        ) or "Auftrag" in header
+        # DV-B44/B43: SL/TP must use the same report locale as the deal rows.
+        # ``load()`` always passes the document-level detection; direct
+        # callers may omit it, in which case the orders table is scanned as
+        # before (with the German "Auftrag" label as locale evidence).
+        if decimal_comma is None:
+            decimal_comma = detect_decimal_comma(
+                [row[col] for row in data_rows for col in range(len(row))]
+            ) or "Auftrag" in header
 
         for row in data_rows:
             if col_order_id >= len(row):
@@ -654,10 +674,12 @@ class MT5HTMLImporter(BaseImporter):
 
     @staticmethod
     def _build_trades(
-        trades_table: BeautifulSoup,
+        trades_table: BeautifulSoup | list[list[str]],
         sltp_map: dict[str, dict[str, float | None]],
         source_timezone: str | tzinfo | None = None,
         broker_clock: BrokerClock | None = None,
+        *,
+        decimal_comma: bool | None = None,
     ) -> tuple[list[Trade], dict[str, Any]]:
         rows = MT5HTMLImporter._table_to_rows(trades_table)
         if not rows:
@@ -714,24 +736,26 @@ class MT5HTMLImporter(BaseImporter):
                 )
 
         # DV-B43: group all fills per position id, then reconstruct one
-        # Trade per position with one TradeExit per out row. The deal-id
-        # column drives position reconstruction: German reports
-        # label it "Trade", English ones "Deal"; "Auftrag"/"Order" is the
-        # order ticket and only a last-resort fallback for reports that carry
-        # no deal-id column at all (unique ids degrade to the sequential
-        # pairing anyway).
-        col_position_id = MT5HTMLImporter._find_col_index(header, ["Trade", "Deal", "Auftrag"])
+        # Trade per position with one TradeExit per out row. Only a real
+        # deal/trade id may drive position reconstruction: "Auftrag"/"Order"
+        # is the order ticket, which is per-fill and would misgroup partial
+        # fills. Reports without a deal-id column degrade to the
+        # quantity-matching pairing inside group_position_fills.
+        col_position_id = MT5HTMLImporter._find_col_index(header, ["Trade", "Deal"])
+        if col_position_id is None:
+            logger.warning(
+                "Trades table has no Trade/Deal id column; "
+                "falling back to quantity-based position pairing"
+            )
 
-        # DV-B44: detect the report locale once over the whole deals table so
-        # grouped values like "2.500" (2500 German) are not misread as 2.5 by
-        # an ASCII-first parse. Cells the detected locale cannot split still
-        # fall back to the other convention inside _to_float. When no grouped
-        # value exists to prove the locale, the German column labels
-        # (Richtung/Gewinn/...) are the remaining evidence — an English
-        # report never carries them.
-        decimal_comma = detect_decimal_comma(
-            [cell for row in data_rows for cell in row]
-        ) or ("Richtung" in header or "Gewinn" in header)
+        # DV-B44/B43: deal cells must use the same report locale as the
+        # SL/TP map. ``load()`` always passes the document-level detection;
+        # direct callers may omit it, in which case the deals table is
+        # scanned as before (German column labels are the fallback evidence).
+        if decimal_comma is None:
+            decimal_comma = detect_decimal_comma(
+                [cell for row in data_rows for cell in row]
+            ) or ("Richtung" in header or "Gewinn" in header)
 
         def _num(row: list[str], col: int | None, default: float | None = None) -> float | None:
             return MT5HTMLImporter._to_float(row, col, default, decimal_comma=decimal_comma)
@@ -933,8 +957,9 @@ class MT5HTMLImporter(BaseImporter):
     @staticmethod
     def _find_col_index(header: list[str], candidates: list[str]) -> int | None:
         for cand in candidates:
+            target = cand.lower()
             for idx, h in enumerate(header):
-                if h == cand or str(h).strip() == cand:
+                if str(h).strip().lower() == target:
                     return idx
         return None
 
