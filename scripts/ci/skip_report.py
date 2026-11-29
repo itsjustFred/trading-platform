@@ -71,11 +71,12 @@ if _discovered_tests != _FAKES_FLOOR:
         f"(found {sorted(_discovered_tests)}): update _FAKES_FLOOR so the "
         "money-path gate vouches for every broker fake"
     )
-# Only ``test_*.py`` stems join the leaf set: a package-less JUnit
-# classname can only come from a collected test module, and a helper
-# stem (``utils.py``) would over-gate every unrelated module sharing that
-# name. Helpers under tests/fakes stay gated through the ``fakes`` path
-# segment in ``_is_fakes_module`` regardless.
+# Only collected-test-module stems (``test_*.py`` and ``*_test.py``) join
+# the leaf set: a package-less JUnit classname can only come from a
+# collected test module, and a helper stem (``utils.py``) would over-gate
+# every unrelated module sharing that name. Helpers under tests/fakes
+# stay gated through the ``fakes`` path segment in ``_is_fakes_module``
+# regardless.
 FAKES_TEST_MODULES = frozenset(_FAKES_FLOOR | _discovered_tests)
 
 #: The gate's own tests are money-path by identity too: a rename that
@@ -277,15 +278,23 @@ def _is_gate_module(module: str) -> bool:
     )
 
 
-def is_money_path(module: str) -> bool:
-    # ``tests.fakes`` and the gate's own tests are money-path by identity,
-    # matching ``_is_violation``: neither may depend on a pattern entry
-    # surviving a future cleanup or rename.
-    if (
+def _is_protected_module(module: str) -> bool:
+    """Modules whose skips and xfails must never pass the gate silently.
+
+    ``tests.fakes`` and the gate's own tests are protected by identity,
+    not by pattern: neither may depend on a regex entry surviving a
+    future cleanup or rename. An unclassifiable (dotless) module is
+    protected too — with no path to inspect, fail closed.
+    """
+    return (
         _is_unclassifiable(module)
         or _is_fakes_module(module)
         or _is_gate_module(module)
-    ):
+    )
+
+
+def is_money_path(module: str) -> bool:
+    if _is_protected_module(module):
         return True
     return any(pattern.search(module) for pattern in MUST_NOT_SKIP_PATTERNS)
 
@@ -413,26 +422,18 @@ def _is_xfail(test: SkippedTest) -> bool:
 def _is_violation(test: SkippedTest) -> bool:
     """Whether one skipped testcase fails the money-path gate.
 
-    XFail outcomes are excluded everywhere except ``tests.fakes``: an
-    expected-failure there would hide the adapter breakage the contract
-    tests exist to catch.
+    XFail outcomes are excluded everywhere except the protected modules
+    (``tests.fakes``, the gate's own tests, unclassifiable names): an
+    expected failure there would hide the breakage they exist to catch.
     """
-    # ``tests.fakes`` is money-path by identity, not by pattern: the
-    # contract tests are the money path's tripwire, so their classification
-    # must not depend on a regex entry surviving a future cleanup.
-    if not (is_money_path(test.module) or _is_fakes_module(test.module)):
+    # Protected modules — the fakes, the gate's own tests, unclassifiable
+    # names — are money-path by identity inside ``is_money_path``, and an
+    # xfail on any of them hides exactly what they exist to catch.
+    if not is_money_path(test.module):
         return False
     if is_allowed_skip(test.module, test.reason):
         return False
-    # An xfail on tests.fakes or the gate's own tests hides the breakage
-    # they exist to catch — keep both carve-outs. An unclassifiable module
-    # gets no xfail exemption either: with no path to inspect, fail closed.
-    return (
-        not _is_xfail(test)
-        or _is_fakes_module(test.module)
-        or _is_gate_module(test.module)
-        or _is_unclassifiable(test.module)
-    )
+    return not _is_xfail(test) or _is_protected_module(test.module)
 
 
 def violations(skipped: list[SkippedTest]) -> list[SkippedTest]:
