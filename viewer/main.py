@@ -15611,9 +15611,17 @@ def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
         return
 
     genesis_index = _load_dukascopy_genesis()
+    from data_tools.dukascopy.convert import canonical_symbol
+
     too_early: dict[str, str] = {}
     for symbol in request.symbol_list:
-        symbol_data = genesis_index.get(symbol, {})
+        # The genesis index is keyed by canonical names; legacy spellings
+        # (US100 -> NAS100) must resolve before the lookup or the guard is
+        # silently skipped (#488).
+        canonical = canonical_symbol(symbol)
+        if canonical is None:
+            continue
+        symbol_data = genesis_index.get(canonical, {})
         for timeframe in request.timeframe_list:
             genesis = symbol_data.get(timeframe)
             if genesis and request.start < genesis:

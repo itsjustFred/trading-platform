@@ -421,6 +421,31 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
     assert "XAUUSD/m1 >= 2005-01-01" in message
 
 
+def test_data_download_rejects_dates_before_genesis_for_alias(viewer_client, tmp_path):
+    """Legacy spellings resolve to canonical names before the genesis lookup;
+    without that the start-date guard is skipped (#488)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "NAS100": {
+            "m1": "2015-01-01",
+        },
+    }))
+
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "US100",
+            "timeframes": "m1",
+            "start": "2010-01-01",
+            "end": "2010-01-02",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("error") or resp.json().get("detail", "")
+    assert "precedes Dukascopy genesis" in message
+
+
 def test_trade_detail_includes_meta(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir()
