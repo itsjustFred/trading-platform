@@ -192,7 +192,12 @@ def test_initialize_runtime_only_calls_initialize_sentry() -> None:
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "initialize_runtime"
     )
-    calls = [node for node in ast.walk(fn) if isinstance(node, ast.Call)]
-    assert len(calls) == 1
-    assert isinstance(calls[0].func, ast.Name)
-    assert calls[0].func.id == "initialize_sentry"
+    # The body must be exactly the docstring plus one bare call statement: a
+    # ``try/except`` around the call would keep a naive call count at one while
+    # swallowing init failures process-wide.
+    assert len(fn.body) == 2
+    stmt = fn.body[1]
+    assert isinstance(stmt, ast.Expr)
+    assert isinstance(stmt.value, ast.Call)
+    assert isinstance(stmt.value.func, ast.Name)
+    assert stmt.value.func.id == "initialize_sentry"

@@ -20,6 +20,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _INITIALIZED = False
 _INITIALIZED_SERVICE: str | None = None
+# Set once the env-derived config evaluated to disabled, so the per-order
+# ``initialize_runtime`` calls do not re-parse env forever. Only the env
+# path caches: an explicit ``config=`` argument is always honoured.
+_ENV_DISABLED = False
 _INIT_LOCK = threading.Lock()
 _REDACTED = "[Filtered]"
 
@@ -115,16 +119,20 @@ def initialize_sentry(
     SENTRY_ENABLED=true was explicitly configured.
     """
 
-    global _INITIALIZED, _INITIALIZED_SERVICE
+    global _INITIALIZED, _INITIALIZED_SERVICE, _ENV_DISABLED
     # ``initialize_runtime`` reaches this from order-path entry points that can
     # run on worker threads, so the check-and-init must be atomic: two callers
     # racing past the ``_INITIALIZED`` check would init the SDK twice.
     with _INIT_LOCK:
         if _INITIALIZED:
             return True
+        if _ENV_DISABLED and config is None:
+            return False
 
         resolved = config or SentryConfig.from_env()
         if not resolved.enabled:
+            if config is None:
+                _ENV_DISABLED = True
             return False
 
         sentry_integrations = [
@@ -272,7 +280,8 @@ def _detect_release() -> str | None:
 
 
 def _reset_for_tests() -> None:
-    global _INITIALIZED, _INITIALIZED_SERVICE
+    global _INITIALIZED, _INITIALIZED_SERVICE, _ENV_DISABLED
     with _INIT_LOCK:
         _INITIALIZED = False
         _INITIALIZED_SERVICE = None
+        _ENV_DISABLED = False

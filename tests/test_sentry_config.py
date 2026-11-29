@@ -79,6 +79,27 @@ def test_before_send_redacts_sensitive_payloads() -> None:
     assert "secret" not in redacted["extra"]["message"]
 
 
+def test_initialize_sentry_caches_the_disabled_env_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``initialize_runtime`` runs per order; with Sentry disabled via env the
+    config must be evaluated once, not re-parsed on every call."""
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    calls = 0
+    original = SentryConfig.from_env
+
+    def counting(cls: type[SentryConfig], env: object = None) -> SentryConfig:
+        nonlocal calls
+        calls += 1
+        return original(env)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SentryConfig, "from_env", classmethod(counting))
+
+    assert sentry_module.initialize_sentry("tests") is False
+    assert sentry_module.initialize_sentry("tests") is False
+    assert calls == 1
+
+
 def test_initialize_sentry_passes_validated_options(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 
