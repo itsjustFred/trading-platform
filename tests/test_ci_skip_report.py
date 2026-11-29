@@ -265,6 +265,37 @@ def test_no_xfail_spelling_exempts_the_fakes(tmp_path: Path) -> None:
     assert violations(skipped) == skipped
 
 
+def test_parse_junit_nodeid_shaped_classname(tmp_path: Path) -> None:
+    # A ``::``-carrying classname keeps only its module part: the test
+    # address is not part of the module the gate classifies.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="tests/fakes/test_alpaca.py::TestBracket::test_x" name="t">'
+        '<skipped type="pytest.skip" message="why"/></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert test.module == "tests.fakes.test_alpaca"
+    assert violations([test]) == [test]
+
+
+def test_a_package_less_fakes_classname_xfail_is_a_violation(
+    tmp_path: Path,
+) -> None:
+    # ``test_alpaca.TestBracket`` has a dot, so it is classifiable — the
+    # leaf fallback in ``_is_fakes_module`` is what keeps its xfail a
+    # violation rather than an exempted expected failure.
+    path = tmp_path / "junit.xml"
+    path.write_text(
+        '<testsuite><testcase classname="test_alpaca.TestBracket" name="t">'
+        '<skipped type="pytest.xfail" message="flaky"/>'
+        "</testcase></testsuite>",
+        encoding="utf-8",
+    )
+    (test,) = parse_junit(path)
+    assert violations([test]) == [test]
+
+
 def test_collect_skips_warns_on_missing_files(tmp_path: Path) -> None:
     present = _write(tmp_path, "a.xml", [("tests.test_a", "t", "why")])
     skipped, missing = collect_skips([present, tmp_path / "absent.xml"])
