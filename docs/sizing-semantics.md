@@ -14,7 +14,7 @@ exception is the #347 free-margin leverage check, which reads
 mark-to-market equity and used margin by design (MT5-style margin) — it is
 a clamp on the sized quantity, not a sizing basis (decision record
 D2 in `docs/cleanup-16d1-money-path-semantics.md`, which also records why MT5
-was *consistent* with this basis without being able to decide it). `signal replay` is the documented exception: it marks open
+is *consistent* with this basis without being able to decide it). `signal replay` is the documented exception: it marks open
 positions to market for sizing (decision record D9).
 
 ## The three knobs — one documented meaning each
