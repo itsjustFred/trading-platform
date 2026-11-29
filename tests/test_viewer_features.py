@@ -7559,6 +7559,72 @@ def test_availability_index_resolves_legacy_symbol_spellings(monkeypatch):
         assert result["available"] is True
 
 
+def test_availability_index_prefers_widest_alias_coverage(monkeypatch):
+    """Two legacy spellings for one canonical symbol must not let a
+    short-range alias hide the longer dataset (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2024-01-01",
+                "end": "2024-01-31",
+            },
+            {
+                "symbol": "USTEC",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2024-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    entry = index[("NAS100", "1h")]
+    assert entry["symbol"] == "USTEC"
+    assert entry["start"] == "2020-01-01"
+
+
+def test_verify_missing_download_coverage_resolves_alias_symbols(monkeypatch):
+    """The boundary-gap tolerance lookup must hit the canonical index key
+    even when the caller passes a legacy spelling (#488)."""
+    import viewer.main as viewer_app_module
+
+    index = {
+        ("NAS100", "1h"): {
+            "start": "2020-01-01",
+            "end": "2024-12-31",
+        }
+    }
+    monkeypatch.setattr(
+        viewer_app_module, "_build_ohlcv_availability_index", lambda: index
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_data_check_result",
+        lambda **kwargs: {"available": False},
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_allow_small_backtest_boundary_gap",
+        lambda **kwargs: (True, "within tolerance"),
+    )
+
+    viewer_app_module._verify_missing_download_coverage(
+        symbol="US100",
+        timeframe="1h",
+        start="2019-12-30",
+        end="2025-01-02",
+    )
+
+
 def test_ensure_backtest_data_availability_canonicalizes_dukascopy_aliases(monkeypatch):
     """Availability, download and verify must all key on the canonical
     pipeline symbol, not the legacy spelling the caller passed (#488)."""

@@ -23,7 +23,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
@@ -8246,6 +8246,25 @@ def _normalize_coverage_date(value: str | None) -> str | None:
     return parsed.date().isoformat()
 
 
+def _availability_entry_span(entry: dict[str, Any]) -> tuple[int, int]:
+    """(coverage span in days, row count) for picking the widest alias entry."""
+
+    def _day(value: Any) -> date | None:
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            return None
+
+    start = _day(entry.get("start") or entry.get("start_date"))
+    end = _day(entry.get("end") or entry.get("end_date"))
+    span = (end - start).days if start is not None and end is not None and end >= start else 0
+    try:
+        rows = int(entry.get("row_count") or 0)
+    except (TypeError, ValueError):
+        rows = 0
+    return span, rows
+
+
 def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
     from data_tools.dukascopy.convert import canonical_symbol
 
@@ -8259,15 +8278,20 @@ def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
             continue
         # Legacy spellings in older catalog entries resolve to the canonical
         # pipeline name so canonicalized requests still find them (#488). An
-        # entry stored under the canonical name always wins; alias-derived
-        # entries only fill keys no canonical entry claimed.
+        # entry stored under the canonical name always wins; between
+        # alias-derived entries the widest coverage wins so a short-range
+        # alias cannot hide a longer one.
         symbol = canonical_symbol(raw_symbol) or raw_symbol
         key = (symbol, timeframe)
         if symbol == raw_symbol:
             index[key] = entry
             canonical_keys.add(key)
         elif key not in canonical_keys:
-            index[key] = entry
+            existing = index.get(key)
+            if existing is None or _availability_entry_span(entry) > _availability_entry_span(
+                existing
+            ):
+                index[key] = entry
     return index
 
 
@@ -8564,7 +8588,11 @@ def _verify_missing_download_coverage(
     log_callback: Callable[[str], None] | None = None,
 ) -> None:
     """Re-check coverage after an auto-download; tolerate only small boundary gaps."""
+    from data_tools.dukascopy.convert import canonical_symbol
+
     availability_index = _build_ohlcv_availability_index()
+    canonical = canonical_symbol(symbol) or str(symbol).strip().upper()
+    timeframe_key = normalize_timeframe(str(timeframe or "").strip())
     verification = _data_check_result(
         symbol=symbol,
         timeframe=timeframe,
@@ -8574,7 +8602,7 @@ def _verify_missing_download_coverage(
     )
     if verification.get("available"):
         return
-    coverage_entry = availability_index.get((symbol, timeframe))
+    coverage_entry = availability_index.get((canonical, timeframe_key))
     tolerated_gap = False
     tolerated_reason: str | None = None
     if isinstance(coverage_entry, dict):
@@ -15543,6 +15571,9 @@ async def invalidate_data_cache(
     )
 
 
+_DUKASCOPY_SOURCE_ALIASES = frozenset({"jforex"})
+
+
 def _normalize_download_source(source: object) -> str:
     """Collapse retired download-source spellings to the canonical name.
 
@@ -15551,7 +15582,7 @@ def _normalize_download_source(source: object) -> str:
     pipeline (#488).
     """
     normalized = str(source or "").strip().lower()
-    return "dukascopy" if normalized == "jforex" else normalized
+    return "dukascopy" if normalized in _DUKASCOPY_SOURCE_ALIASES else normalized
 
 
 @dataclass(frozen=True)
