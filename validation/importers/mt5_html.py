@@ -1,0 +1,886 @@
+"""MT5 Strategy Tester HTML importer (German and English UI)."""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from datetime import datetime, timezone, tzinfo
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import pandas as pd
+from bs4 import BeautifulSoup
+
+from shared.broker_clock import BrokerClock, resolve_broker_clock
+from shared.models import Trade, TradeExit
+from validation.importers._numbers import detect_decimal_comma, parse_locale_number
+from validation.importers._pairing import (
+    closed_positions,
+    entry_side_scope,
+    group_position_fills,
+    position_fill_summary,
+)
+from validation.importers.base import BaseImporter
+from validation.reference import ValidationReference
+
+logger = logging.getLogger(__name__)
+
+# Known stat labels (German and English) → canonical keys
+_STAT_LABELS = [
+    ("Gesamtanzahl Trades", "total_trades"),
+    ("Gewonnene Trades (in % von Gesamt)", "winners_with_pct"),
+    ("Verlorene Trades (in % von Gesamt)", "losers_with_pct"),
+    ("Profitfaktor", "profit_factor"),
+    ("Sharpe-Ratio", "sharpe_ratio"),
+    ("Nettogewinn gesamt", "total_pnl"),
+    ("Rückgang Kontostand relativ", "max_drawdown_pct"),
+    ("Rückgang Kontostand absolut", "max_drawdown_abs"),
+    ("Rückgang Kontostand maximal", "max_drawdown_max"),
+    ("Rückgang Equity relativ", "max_drawdown_equity_pct"),
+    ("Rückgang Equity maximal", "max_drawdown_equity_max"),
+    ("Durchschnitt Gewinntrade", "avg_winner"),
+    ("Durchschnitt Verlusttrade", "avg_loser"),
+    ("Maximum Gewinntrades in Folge", "max_consecutive_wins"),
+    ("Maximum Gewinntrades in Folge (Gewinn in", "max_consecutive_wins"),
+    ("Maximum Verlusttrades in Folge", "max_consecutive_losses"),
+    ("Maximum Verlusttrades in Folge (Verlust ", "max_consecutive_losses"),
+    ("Bruttogewinn", "gross_profit"),
+    ("Bruttoverlust", "gross_loss"),
+    ("Erholungsfaktor", "recovery_factor"),
+    ("Erwartetes Ergebnis", "expected_payoff"),
+    ("AHPR", "ahpr"),
+    ("GHPR", "ghpr"),
+    ("Korrelation (Profit,MFE)", "corr_profit_mfe"),
+    ("Korrelation (Profit,MAE)", "corr_profit_mae"),
+    ("LR Korrelation", "lr_correlation"),
+    ("LR Standardfehler", "lr_std_error"),
+    ("Minimale Positionshaltedauer", "min_holding_time"),
+    ("Maximale Positionshaltedauer", "max_holding_time"),
+    ("Sell-Positionen (davon gewonnen %)", "sell_positions"),
+    ("Buy-Positionen (davon gewonnen %)", "buy_positions"),
+    ("Anzahl Deals", "total_deals"),
+    ("Größter Gewinntrade", "max_winner"),
+    ("Größter Verlusttrade", "max_loser"),
+    ("Durchschnitt Gewinntrades in Folge", "avg_consecutive_wins"),
+    ("Durchschnitt Verlusttrades in Folge", "avg_consecutive_losses"),
+    # English UI (report language follows the terminal UI language; CI runs an
+    # English windows-latest runner).
+    ("Total Trades", "total_trades"),
+    ("Profit Trades (% of total)", "winners_with_pct"),
+    ("Loss Trades (% of total)", "losers_with_pct"),
+    ("Total Net Profit", "total_pnl"),
+    ("Profit Factor", "profit_factor"),
+    ("Sharpe Ratio", "sharpe_ratio"),
+    ("Balance Drawdown Relative", "max_drawdown_pct"),
+    ("Balance Drawdown Absolute", "max_drawdown_abs"),
+    ("Balance Drawdown Maximal", "max_drawdown_max"),
+    ("Equity Drawdown Relative", "max_drawdown_equity_pct"),
+    ("Equity Drawdown Maximal", "max_drawdown_equity_max"),
+    ("Average profit trade", "avg_winner"),
+    ("Average loss trade", "avg_loser"),
+    ("Maximum consecutive wins ($)", "max_consecutive_wins"),
+    ("Maximum consecutive wins (count)", "max_consecutive_wins"),
+    ("Maximum consecutive losses ($)", "max_consecutive_losses"),
+    ("Maximum consecutive losses (count)", "max_consecutive_losses"),
+    ("Average consecutive wins", "avg_consecutive_wins"),
+    ("Average consecutive losses", "avg_consecutive_losses"),
+    ("Gross Profit", "gross_profit"),
+    ("Gross Loss", "gross_loss"),
+    ("Recovery Factor", "recovery_factor"),
+    ("Expected Payoff", "expected_payoff"),
+    ("LR Correlation", "lr_correlation"),
+    ("LR Standard Error", "lr_std_error"),
+    ("Minimal position holding time", "min_holding_time"),
+    ("Maximal position holding time", "max_holding_time"),
+    ("Short Trades (won %)", "sell_positions"),
+    ("Long Trades (won %)", "buy_positions"),
+    ("Total Deals", "total_deals"),
+    ("Largest profit trade", "max_winner"),
+    ("Largest loss trade", "max_loser"),
+    ("Correlation (Profits,MFE)", "corr_profit_mfe"),
+    ("Correlation (Profits,MAE)", "corr_profit_mae"),
+]
+
+_STAT_LABEL_MAP: dict[str, str] = {}
+for label, key in _STAT_LABELS:
+    _STAT_LABEL_MAP[label.rstrip(":")] = key
+    _STAT_LABEL_MAP[label] = key
+    _STAT_LABEL_MAP[label.rstrip(" :")] = key
+
+# Drawdown stats carry "pct% (absolute)" or "absolute (pct%)"; map the label
+# key to (percentage key, absolute key).
+_DRAWDOWN_KEYS: dict[str, tuple[str, str]] = {
+    "max_drawdown_pct": ("max_drawdown_pct", "max_drawdown_abs"),
+    "max_drawdown_max": ("max_drawdown_max_pct", "max_drawdown_abs"),
+    "max_drawdown_equity_pct": ("max_drawdown_equity_pct", "max_drawdown_equity_abs"),
+    "max_drawdown_equity_max": ("max_drawdown_equity_max_pct", "max_drawdown_equity_abs"),
+}
+
+
+def _resolve_source_timezone(source_tz: str | tzinfo | None) -> tzinfo | None:
+    if source_tz is None:
+        return None
+    if isinstance(source_tz, tzinfo):
+        return source_tz
+    try:
+        return ZoneInfo(str(source_tz))
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Unknown source timezone: {source_tz}") from exc
+
+
+def _resolve_report_clock(
+    broker_clock: str | BrokerClock | None,
+) -> BrokerClock | None:
+    if broker_clock is None:
+        return None
+    if isinstance(broker_clock, BrokerClock):
+        return broker_clock
+    if not str(broker_clock).strip():
+        # An empty name must not silently read server wall time as UTC.
+        raise ValueError("broker_clock must name a broker clock, got an empty string")
+    return resolve_broker_clock(broker_clock)
+
+
+class MT5HTMLImporter(BaseImporter):
+    """Import MT5 Strategy Tester HTML reports (German and English UI)."""
+
+    def load(
+        self,
+        source: str | Path,
+        source_timezone: str | tzinfo | None = None,
+        *,
+        broker_clock: str | BrokerClock | None = None,
+        **kwargs: Any,
+    ) -> ValidationReference:
+        """Read an MT5 HTML report and return a ``ValidationReference``.
+
+        Parameters
+        ----------
+        source:
+            Path to the ``.html``/``.htm`` file.
+        source_timezone:
+            Optional IANA timezone name (e.g. "Europe/Athens") or ``tzinfo`` of
+            the report's timestamps.
+            If provided, naive timestamps will be interpreted in this timezone and
+            converted to UTC. Defaults to UTC if not provided.
+        broker_clock:
+            Optional name of a broker server clock (``shared.broker_clock``) or
+            the clock itself. A report prints ``TimeCurrent()``, i.e. the
+            broker's server wall clock, which is not a civil time zone and has
+            changed offsets over the years; the clock resolves every timestamp
+            against its historical segments. Mutually exclusive with
+            ``source_timezone``.
+        **kwargs:
+            Forwarded to ``BeautifulSoup`` parser selection.
+        """
+        path = Path(source).resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"MT5 HTML report not found: {path}")
+        if not path.is_file():
+            raise ValueError(f"MT5 HTML report is not a file: {path}")
+
+        resolved_timezone = _resolve_source_timezone(source_timezone)
+        resolved_clock = _resolve_report_clock(broker_clock)
+        if resolved_timezone is not None and resolved_clock is not None:
+            raise ValueError(
+                "source_timezone and broker_clock are mutually exclusive: a report's "
+                "timestamps are either a civil zone's wall time or a broker server clock"
+            )
+
+        # The tester writes the report as UTF-16LE with a BOM; older
+        # exports and fixtures are UTF-8. Decode by BOM so neither is
+        # mangled into unreadable labels.
+        raw_bytes = path.read_bytes()
+        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            html_text = raw_bytes.decode("utf-16", errors="replace")
+        else:
+            html_text = raw_bytes.decode("utf-8", errors="replace")
+        soup = BeautifulSoup(html_text, kwargs.pop("features", "lxml"))
+
+        meta = self._parse_meta(soup)
+        settings = meta.pop("settings", {})
+        stats = self._parse_stats(soup, initial_capital=meta.get("initial_capital"))
+        raw_metadata = {
+            "parsed_meta": meta,
+            "parsed_stats": stats,
+            "source_timezone": (
+                str(resolved_timezone or timezone.utc) if resolved_clock is None else None
+            ),
+            "broker_clock": resolved_clock.name if resolved_clock is not None else None,
+        }
+
+        # Locate the Orders and Deals sections. The tester writes one
+        # table for the whole report, so a section starts at its header
+        # row (identified by its columns) and ends at the next row that is
+        # not a data row.
+        orders_rows = self._find_section_rows(soup, "orders")
+        deals_rows = self._find_section_rows(soup, "deals")
+
+        if orders_rows is None:
+            raise ValueError("Could not locate 'Orders' table in the HTML report.")
+        if deals_rows is None:
+            raise ValueError("Could not locate 'Trades' table in the HTML report.")
+
+        sltp_map = self._build_sltp_map(orders_rows)
+        trades, fill_summary = self._build_trades(
+            deals_rows, sltp_map, resolved_timezone, resolved_clock
+        )
+        raw_metadata["position_fills"] = fill_summary
+        raw_metadata["open_positions"] = fill_summary
+        if fill_summary.get("open_position_count_including_partial"):
+            logger.warning(
+                "MT5 HTML report ends with %d open or partial position(s): %s",
+                fill_summary["open_position_count_including_partial"],
+                fill_summary["open_position_ids"],
+            )
+        if fill_summary.get("orphan_exit_count"):
+            logger.warning(
+                "MT5 HTML report contains %d orphan exit position(s)",
+                fill_summary["orphan_exit_count"],
+            )
+
+        return ValidationReference(
+            strategy_name=meta.get("strategy_name", "unknown"),
+            source_framework="mt5_html",
+            symbol=meta.get("symbol", ""),
+            timeframe=meta.get("timeframe", ""),
+            settings=settings,
+            trades=trades,
+            stats=stats,
+            raw_metadata=raw_metadata,
+            source_path=str(path.resolve()),
+        )
+    # ── helpers ───────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _find_section_rows(
+        soup: BeautifulSoup,
+        kind: str,
+    ) -> list[list[str]] | None:
+        """Return the header row and data rows of the Orders or Deals section.
+
+        A report is either split into one table per section or written as a
+        single table (current builds). Both are handled by scanning every row
+        for a header row with the section's columns: Orders carry Auftrag/Order plus
+        S / L, Deals carry Richtung/Direction (and no S / L).
+        """
+        for table in soup.find_all("table"):
+            rows = MT5HTMLImporter._table_to_rows(table)
+            for index, header in enumerate(rows):
+                cells = {cell.strip().lower() for cell in header}
+                has_time = bool(cells & {"zeit", "time", "open time"})
+                has_direction = bool(cells & {"richtung", "direction"})
+                has_order = bool(cells & {"auftrag", "order"})
+                has_price = bool(cells & {"preis", "price"})
+                has_sltp = bool(cells & {"s / l", "s/l"})
+                if kind == "orders" and has_order and has_sltp:
+                    return [header] + MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))
+                if (
+                    kind == "deals"
+                    and has_time
+                    and has_direction
+                    and has_price
+                    and not has_sltp
+                ):
+                    return [header] + MT5HTMLImporter._data_rows(rows[index + 1 :], len(header))
+        return None
+
+    @staticmethod
+    def _data_rows(rows: list[list[str]], width: int) -> list[list[str]]:
+        """Keep the rows that belong to the section: same width, not empty."""
+        return [
+            row
+            for row in rows
+            if len(row) == width and any(cell.strip() for cell in row)
+        ]
+
+    @staticmethod
+    def _table_to_rows(table: BeautifulSoup | list[list[str]]) -> list[list[str]]:
+        """Convert a <table> (or an already tokenised row list) to rows."""
+        if isinstance(table, list):
+            return [list(row) for row in table]
+        rows: list[list[str]] = []
+        for tr in table.find_all("tr"):
+            cells = tr.find_all(("td", "th"))
+            row = [cell.get_text(separator=" ", strip=True) for cell in cells]
+            if any(cell for cell in row):
+                rows.append(row)
+        return rows
+
+    # ── meta parsing ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_meta(soup: BeautifulSoup) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "strategy_name": "unknown",
+            "symbol": "",
+            "timeframe": "",
+            "initial_capital": None,
+            "leverage": None,
+            "settings": {},
+        }
+
+        # Scan all tables for key/value rows like "Expertenprogramm: value"
+        for table in soup.find_all("table"):
+            for tr in table.find_all("tr"):
+                cells = tr.find_all(("td", "th"))
+                if len(cells) >= 2:
+                    label = cells[0].get_text(strip=True)
+                    val = cells[1].get_text(strip=True) if len(cells) > 1 else ""
+                    MT5HTMLImporter._apply_meta_label(label, val, meta)
+
+        # Scan for settings sections (key=value patterns in any table cell)
+        for table in soup.find_all("table"):
+            for tr in table.find_all("tr"):
+                for cell in tr.find_all(("td", "th")):
+                    MT5HTMLImporter._apply_setting_cell(cell, meta)
+
+        return meta
+
+    @staticmethod
+    def _apply_meta_label(label: str, val: str, meta: dict[str, Any]) -> None:
+        """Apply one 'label: value' meta row to the meta dict."""
+        if label in ("Expertenprogramm:", "Expert:"):
+            meta["strategy_name"] = val if val else "unknown"
+        elif label == "Symbol:":
+            meta["symbol"] = val
+        elif label in ("Periode:", "Period:"):
+            tf_match = re.search(r"^(\w+)\s*\(", val)
+            meta["timeframe"] = tf_match.group(1).lower() if tf_match else val.lower()
+        elif label in ("Ersteinlage:", "Initial Deposit:"):
+            try:
+                meta["initial_capital"] = float(val.replace(" ", "").replace(",", "."))
+            except (ValueError, TypeError):
+                meta["initial_capital"] = None
+        elif label in ("Hebel:", "Leverage:"):
+            meta["leverage"] = val
+
+    @staticmethod
+    def _apply_setting_cell(cell: Any, meta: dict[str, Any]) -> None:
+        """Add a 'key=value' settings cell to the meta settings, if applicable."""
+        text = cell.get_text(strip=True)
+        if "=" not in text or text.startswith("http"):
+            return
+        key, _, v = text.partition("=")
+        key = key.strip()
+        v = v.strip()
+        if key and v:
+            meta["settings"][key] = MT5HTMLImporter._coerce_setting(v)
+
+    @staticmethod
+    def _coerce_setting(value: str) -> Any:
+        v_lower = value.lower()
+        if v_lower in ("true", "yes", "on"):
+            return True
+        if v_lower in ("false", "no", "off"):
+            return False
+        try:
+            return int(value)
+        except ValueError:
+            pass
+        try:
+            return float(value.replace(",", "."))
+        except ValueError:
+            pass
+        return value
+
+    # ── stats parsing ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_stats(
+        soup: BeautifulSoup,
+        initial_capital: Any | None = None,
+    ) -> dict[str, Any]:
+        stats: dict[str, Any] = {}
+
+        for table in soup.find_all("table"):
+            for tr in table.find_all("tr"):
+                cells = [cell.get_text(strip=True) for cell in tr.find_all(("td", "th"))]
+                # A row holds one or two label/value pairs, and some rows start
+                # with an empty spacer cell (colspan) that shifts every pair,
+                # so scan each adjacent pair instead of a fixed stride.
+                for index in range(len(cells) - 1):
+                    MT5HTMLImporter._apply_stat(cells[index], cells[index + 1], stats)
+
+        if "total_pnl" in stats and initial_capital is not None:
+            try:
+                capital = float(initial_capital)
+                total_pnl = float(stats["total_pnl"])
+            except (TypeError, ValueError):
+                capital = 0.0
+                total_pnl = 0.0
+            if capital > 0.0 and math.isfinite(capital) and math.isfinite(total_pnl):
+                stats["total_return"] = total_pnl / capital
+
+        return stats
+
+    @staticmethod
+    def _apply_stat(label: str, val: str, stats: dict[str, Any]) -> None:
+        if not label or not val:
+            return
+        key = _STAT_LABEL_MAP.get(label.rstrip(":"))
+        if key is None:
+            key = _STAT_LABEL_MAP.get(label.rstrip(" :"))
+        if key is None:
+            return
+
+        if key == "winners_with_pct":
+            w, pct = MT5HTMLImporter._parse_count_pct(val)
+            if w is not None:
+                stats["winners"] = w
+            if pct is not None:
+                stats["win_rate"] = pct
+            return
+        if key == "losers_with_pct":
+            losses, pct = MT5HTMLImporter._parse_count_pct(val)
+            if losses is not None:
+                stats["losers"] = losses
+            return
+        drawdown = _DRAWDOWN_KEYS.get(key)
+        if drawdown is not None:
+            pct_key, abs_key = drawdown
+            pct = MT5HTMLImporter._extract_first_percent(val)
+            if pct is not None:
+                stats[pct_key] = pct
+            abs_val = MT5HTMLImporter._extract_parenthesized_number(val)
+            if abs_val is not None:
+                stats[abs_key] = abs_val
+            return
+
+        parsed = MT5HTMLImporter._coerce_stat(val)
+        if parsed is not None:
+            stats[key] = parsed
+
+    @staticmethod
+    def _parse_count_pct(val: str) -> tuple[int | None, float | None]:
+        if not val:
+            return None, None
+        m = re.match(r"(\d+)\s*\(([^)]+)\)", val)
+        if m:
+            count = int(m.group(1))
+            pct_str = m.group(2).replace("%", "").strip()
+            try:
+                pct = float(pct_str.replace(",", "."))
+            except ValueError:
+                pct = None
+            return count, pct
+        try:
+            return int(val), None
+        except ValueError:
+            return None, None
+
+    @staticmethod
+    def _extract_first_percent(val: str) -> float | None:
+        if not val:
+            return None
+        m = re.search(r"([0-9]+[.,]?[0-9]*)\s*%", val)
+        if m:
+            try:
+                return float(m.group(1).replace(",", "."))
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _extract_parenthesized_number(val: str) -> float | None:
+        if not val:
+            return None
+        m = re.search(r"\(([^)]+)\)", val)
+        if m:
+            raw = m.group(1).replace(" ", "").replace(",", ".")
+            try:
+                return float(raw)
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _coerce_stat(val: str) -> Any:
+        if not val:
+            return None
+        text = val.strip()
+        m = re.match(r"([0-9]+[.,]?[0-9]*)\s*\(([^)]+)\)", text)
+        if m:
+            try:
+                return float(m.group(1).replace(",", "."))
+            except ValueError:
+                return text
+        try:
+            return float(text.replace(",", ".").replace(" ", ""))
+        except ValueError:
+            return text if text else None
+
+    # ── SL/TP from Orders ─────────────────────────────────────────────────
+
+    @staticmethod
+    def _build_sltp_map(orders_table: BeautifulSoup) -> dict[str, dict[str, float | None]]:
+        mapping: dict[str, dict[str, float | None]] = {}
+        rows = MT5HTMLImporter._table_to_rows(orders_table)
+        if not rows:
+            return mapping
+
+        header = rows[0]
+        data_rows = rows[1:]
+
+        col_order_id = MT5HTMLImporter._find_col_index(header, ["Auftrag", "Order"])
+        col_sl = MT5HTMLImporter._find_col_index(header, ["S / L", "S/L"])
+        col_tp = MT5HTMLImporter._find_col_index(header, ["T / P", "T/P"])
+
+        if col_order_id is None:
+            return mapping
+
+        # DV-B44: "2.500" alone is ambiguous (2.5 ASCII vs 2500 German), so
+        # the report locale is detected from grouped values across the whole
+        # table before parsing any single cell.  Only the SL/TP columns are
+        # parsed with this locale, but a grouped value anywhere in the table
+        # is evidence for it — the XLSX importer must stay in agreement here
+        # (DV-B43), so do not narrow the scan to the SL/TP columns only.
+        decimal_comma = detect_decimal_comma(
+            [row[col] for row in data_rows for col in range(len(row))]
+        )
+
+        for row in data_rows:
+            if col_order_id >= len(row):
+                continue
+            oid = row[col_order_id]
+            if not oid:
+                continue
+            sl = row[col_sl] if (col_sl is not None and col_sl < len(row)) else ""
+            tp = row[col_tp] if (col_tp is not None and col_tp < len(row)) else ""
+            # Unparseable values stay None instead of raising (aborting the
+            # whole import) or being silently corrupted.  A non-empty cell
+            # that yields None is logged so the skip stays observable.
+            parsed_sl = parse_locale_number(sl, decimal_comma)
+            parsed_tp = parse_locale_number(tp, decimal_comma)
+            if sl and parsed_sl is None:
+                logger.warning("Order %s: unparseable S/L value %r", oid, sl)
+            if tp and parsed_tp is None:
+                logger.warning("Order %s: unparseable T/P value %r", oid, tp)
+            mapping[oid] = {
+                "sl": parsed_sl,
+                "tp": parsed_tp,
+            }
+        return mapping
+
+    # ── trade reconstruction ──────────────────────────────────────────────
+
+    @staticmethod
+    def _build_trades(
+        trades_table: BeautifulSoup,
+        sltp_map: dict[str, dict[str, float | None]],
+        source_timezone: str | tzinfo | None = None,
+        broker_clock: BrokerClock | None = None,
+    ) -> tuple[list[Trade], dict[str, Any]]:
+        rows = MT5HTMLImporter._table_to_rows(trades_table)
+        if not rows:
+            return [], position_fill_summary([])
+
+        header = rows[0]
+        data_rows = rows[1:]
+
+        col_time = MT5HTMLImporter._find_col_index(header, ["Zeit", "Time"])
+        col_typ = MT5HTMLImporter._find_col_index(header, ["Typ", "Type"])
+        col_direction = MT5HTMLImporter._find_col_index(header, ["Richtung", "Direction"])
+        col_symbol = MT5HTMLImporter._find_col_index(header, ["Symbol"])
+        col_volume = MT5HTMLImporter._find_col_index(header, ["Volumen", "Volume"])
+        col_price = MT5HTMLImporter._find_col_index(header, ["Preis", "Price"])
+        col_order_id = MT5HTMLImporter._find_col_index(header, ["Auftrag", "Order"])
+        col_commission = MT5HTMLImporter._find_col_index(header, ["Kommission", "Commission"])
+        col_swap = MT5HTMLImporter._find_col_index(header, ["Swap"])
+        col_profit = MT5HTMLImporter._find_col_index(header, ["Gewinn", "Profit"])
+        col_comment = MT5HTMLImporter._find_col_index(header, ["Kommentar", "Comment"])
+
+        # DV-B42: direction is derived from the Typ column, so it must be
+        # present.  Without this check a missing or locale-variant Typ column
+        # silently relabels every trade as SHORT.
+        required_columns = {
+            "Zeit": col_time,
+            "Typ": col_typ,
+            "Richtung": col_direction,
+            "Symbol": col_symbol,
+            "Volumen": col_volume,
+            "Preis": col_price,
+            "Gewinn": col_profit,
+        }
+        missing_columns = [name for name, index in required_columns.items() if index is None]
+        if missing_columns:
+            raise ValueError(
+                "Trades table is missing required columns "
+                "(Zeit|Time / Typ|Type / Richtung|Direction / Symbol / "
+                "Volumen|Volume / Preis|Price / Gewinn|Profit): "
+                + ", ".join(missing_columns)
+            )
+
+        # DV-B43: group all fills per position id, then reconstruct one
+        # Trade per position with one TradeExit per out row. The deal-id
+        # column drives position reconstruction: German reports
+        # label it "Trade", English ones "Deal"; "Auftrag"/"Order" is the
+        # order ticket and only a last-resort fallback for reports that carry
+        # no deal-id column at all (unique ids degrade to the sequential
+        # pairing anyway).
+        col_position_id = MT5HTMLImporter._find_col_index(header, ["Trade", "Deal", "Auftrag"])
+
+        def _row_direction(row: list[str]) -> str:
+            return MT5HTMLImporter._get_str(row, col_direction, "").lower()
+
+        def _row_position_id(row: list[str]) -> str:
+            return (
+                MT5HTMLImporter._get_str(row, col_position_id, "")
+                if col_position_id is not None
+                else ""
+            )
+
+        def _row_quantity(row: list[str]) -> float:
+            value = MT5HTMLImporter._to_float(row, col_volume)
+            if value is None or not math.isfinite(value) or value <= 0.0:
+                raise ValueError("Trade fill quantity must be a positive finite number")
+            return value
+
+        position_fills = group_position_fills(
+            data_rows,
+            position_id_of=_row_position_id,
+            direction_of=_row_direction,
+            is_trade_row=lambda row: (
+                MT5HTMLImporter._get_str(row, col_typ, "").lower() != "balance"
+            ),
+            quantity_of=_row_quantity,
+            scope_of=lambda row: entry_side_scope(
+                row,
+                lambda item: MT5HTMLImporter._get_str(item, col_symbol, ""),
+                lambda item: MT5HTMLImporter._get_str(item, col_typ, ""),
+                _row_direction,
+            ),
+        )
+
+        trades: list[Trade] = []
+        trade_id_counter = 1
+
+        for fills in closed_positions(position_fills):
+            entry_row = fills.entries[0]
+            exit_rows = fills.exits
+
+            symbol = MT5HTMLImporter._get_str(entry_row, col_symbol, "")
+            entry_time_raw = MT5HTMLImporter._get_str(entry_row, col_time, "")
+
+            entry_price = MT5HTMLImporter._to_float(entry_row, col_price)
+            entry_volume = sum(
+                (MT5HTMLImporter._to_float(r, col_volume) or 0.0) for r in fills.entries
+            )
+
+            typ_entry = MT5HTMLImporter._get_str(entry_row, col_typ, "").lower()
+            # DV-B42: only plain buy/sell entries carry a derivable direction.
+            # Anything else (pending-order types, locale variants) must fail
+            # the import instead of silently becoming SHORT.
+            if typ_entry == "buy":
+                direction_str = "LONG"
+            elif typ_entry == "sell":
+                direction_str = "SHORT"
+            else:
+                raise ValueError(
+                    f"Unsupported entry Typ {typ_entry!r} for trade "
+                    f"{trade_id_counter} (expected 'buy' or 'sell'); cannot "
+                    "derive trade direction."
+                )
+
+            # DV-B43: commission/swap accumulate over every fill of the
+            # position (entry fills included), not just the last exit row.
+            commission = sum(
+                (MT5HTMLImporter._to_float(r, col_commission, default=0.0) or 0.0)
+                for r in fills.entries + exit_rows
+            )
+            swap = sum(
+                (MT5HTMLImporter._to_float(r, col_swap, default=0.0) or 0.0)
+                for r in fills.entries + exit_rows
+            )
+            # MT5 reports commission and swap signed from the account's point
+            # of view (a cost is negative). The Trade contract defines ``fees``
+            # as a positive cost (net_pnl == pnl - fees), so negate at the
+            # importer boundary. A net swap credit therefore yields a
+            # negative fee. ``meta`` keeps the raw MT5-signed values.
+            fees = -(commission + swap)
+
+            exits: list[TradeExit] = []
+            for exit_row in exit_rows:
+                exit_time_raw = MT5HTMLImporter._get_str(exit_row, col_time, "")
+                exit_price = MT5HTMLImporter._to_float(exit_row, col_price)
+                exit_volume = MT5HTMLImporter._to_float(exit_row, col_volume)
+                exit_pnl = MT5HTMLImporter._to_float(exit_row, col_profit)
+
+                exit_comment = MT5HTMLImporter._get_str(exit_row, col_comment, "")
+                exit_reason = MT5HTMLImporter._infer_exit_reason(exit_comment)
+                exits.append(
+                    TradeExit(
+                        time=MT5HTMLImporter._to_iso(
+                            exit_time_raw, source_timezone, broker_clock
+                        ),
+                        price=exit_price if exit_price is not None else 0.0,
+                        quantity=exit_volume if exit_volume is not None else 0.0,
+                        pnl=exit_pnl,
+                        reason=exit_reason,
+                    )
+                )
+            last_exit_comment = MT5HTMLImporter._get_str(exit_rows[-1], col_comment, "")
+            exit_reason = MT5HTMLImporter._infer_exit_reason(last_exit_comment)
+
+            pnl = sum((e.pnl or 0.0) for e in exits)
+
+            entry_comment = MT5HTMLImporter._get_str(entry_row, col_comment, "")
+            tags = [entry_comment] if entry_comment else []
+
+            order_id = MT5HTMLImporter._get_str(entry_row, col_order_id, "")
+            sl, tp = MT5HTMLImporter._lookup_sltp(sltp_map, order_id)
+
+            trade = Trade(
+                id=trade_id_counter,
+                symbol=symbol,
+                direction=direction_str,
+                entry_time=MT5HTMLImporter._to_iso(
+                    entry_time_raw, source_timezone, broker_clock
+                ),
+                entry_price=entry_price if entry_price is not None else 0.0,
+                quantity=entry_volume,
+                exits=exits,
+                pnl=pnl,
+                fees=fees if fees != 0.0 else None,
+                net_pnl=pnl - fees,
+                stop_loss=sl,
+                take_profit=tp,
+                exit_reason=exit_reason,
+                tags=tags,
+                meta={
+                    "position_id": fills.position_id,
+                    "order_id": order_id if order_id else None,
+                    "stop_loss": sl,
+                    "take_profit": tp,
+                    "swap": swap if swap != 0.0 else None,
+                    "commission": commission if commission != 0.0 else None,
+                },
+            )
+            trades.append(trade)
+            trade_id_counter += 1
+
+        return trades, position_fill_summary(position_fills)
+
+    @staticmethod
+    def _group_trade_rows(
+        data_rows: list[list[str]],
+        col_typ: int | None,
+        col_direction: int | None,
+        col_trade_id: int | None,
+    ) -> dict[str, dict[str, list[str]]]:
+        """Build mapping: trade_id -> {entry_row, exit_row}.
+
+        MT5 exports each trade as two rows: entry (in) and exit (out) with the
+        same Trade/Order ID.
+        """
+        trade_rows: dict[str, dict[str, list[str]]] = {}
+
+        for row in data_rows:
+            typ = MT5HTMLImporter._get_str(row, col_typ, "").lower()
+            direction = MT5HTMLImporter._get_str(row, col_direction, "").lower()
+
+            if typ == "balance" or direction not in ("in", "out"):
+                continue
+
+            tid = (
+                MT5HTMLImporter._get_str(row, col_trade_id, "")
+                if col_trade_id is not None
+                else ""
+            )
+            if not tid:
+                continue
+
+            trade_rows.setdefault(tid, {})[direction] = row
+
+        return trade_rows
+
+    @staticmethod
+    def _lookup_sltp(
+        sltp_map: dict[str, dict[str, float | None]], order_id: str
+    ) -> tuple[float | None, float | None]:
+        """Resolve stop-loss/take-profit for an order id."""
+        if not order_id:
+            return None, None
+        mapped = sltp_map.get(order_id, {})
+        return mapped.get("sl"), mapped.get("tp")
+
+    @staticmethod
+    def _find_col_index(header: list[str], candidates: list[str]) -> int | None:
+        for cand in candidates:
+            for idx, h in enumerate(header):
+                if h == cand or str(h).strip() == cand:
+                    return idx
+        return None
+
+    @staticmethod
+    def _get_str(row: list[str], col: int | None, default: str) -> str:
+        if col is None or col >= len(row):
+            return default
+        val = row[col]
+        return str(val).strip() if val is not None else default
+
+    @staticmethod
+    def _to_float(row: list[str], col: int | None, default: float | None = None) -> float | None:
+        if col is None or col >= len(row):
+            return default
+        val = row[col]
+        if not val:
+            return default
+        # DV-B44: MT5 reports can be German-locale ("1.234,56", "2.500").
+        # The dot-decimal reading is tried first; when it is ambiguous or
+        # fails, the comma-decimal reading is used, so a PnL or commission
+        # of "1.234,56" is neither dropped nor corrupted.
+        parsed = parse_locale_number(val, decimal_comma=False)
+        if parsed is None:
+            parsed = parse_locale_number(val, decimal_comma=True)
+        return default if parsed is None else parsed
+
+    @staticmethod
+    def _to_iso(
+        raw: str,
+        source_tz: str | tzinfo | None = None,
+        broker_clock: BrokerClock | None = None,
+    ) -> str:
+        """Convert an MT5 datetime string to an ISO-8601 UTC string.
+
+        The report prints server wall time with no zone. ``source_tz`` reads it
+        as a civil zone's wall time; ``broker_clock`` reads it on the broker's
+        server clock, which is the only correct reading for a report that spans
+        the broker's offset changes.
+        """
+        text = raw.strip() if raw else ""
+        tz = _resolve_source_timezone(source_tz)
+        for fmt in ("%Y.%m.%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+            try:
+                # The report carries no zone in the string itself; `tz` is
+                # resolved explicitly above and the naive value is then
+                # converted, so a `%z` in the format would reject the input.
+                dt = datetime.strptime(text, fmt)  # noqa: DTZ007
+            except ValueError:
+                continue
+            # Only the format probe is guarded. A wall time the broker clock refuses
+            # (ValueError: skipped hour) must propagate, not fall through to `return text`.
+            if broker_clock is not None:
+                return broker_clock.to_utc([pd.Timestamp(dt)])[0].isoformat().replace("+00:00", "Z")
+            if tz:
+                dt = dt.replace(tzinfo=tz)
+                dt = dt.astimezone(timezone.utc)
+            else:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.isoformat().replace("+00:00", "Z")
+        # If parsing fails, return as-is (tests will catch obvious issues)
+        return text
+
+    @staticmethod
+    def _infer_exit_reason(comment: str) -> str | None:
+        comment = comment.lower()
+        if comment.startswith("sl "):
+            return "stop_loss"
+        if comment.startswith("tp "):
+            return "take_profit"
+        if comment.startswith("trailing "):
+            return "trailing_stop"
+        return None
+
