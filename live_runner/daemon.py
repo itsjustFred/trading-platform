@@ -271,6 +271,13 @@ def initialize_runtime() -> None:
     both is harmless; the order is unchanged - Sentry is up before the first
     log record, alert install or broker connect, exactly as the old
     import-time call guaranteed.
+
+    The order-path entry points (``prepare_order_with_risk``,
+    ``submit_order_with_risk``, ``_prepare_claim_and_submit_signal``) also
+    call this so embedders that skip ``main``/``run_daemon`` still get Sentry.
+    It is therefore on a per-order path: keep it cheap and idempotent - do
+    NOT add non-idempotent startup work (alert sink installs, DB connects,
+    thread spawns) here; that belongs in ``run_daemon``/``main``.
     """
     initialize_sentry("live-runner")
 

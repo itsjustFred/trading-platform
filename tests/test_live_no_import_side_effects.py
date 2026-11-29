@@ -153,8 +153,8 @@ def test_get_logger_survives_an_uncreatable_log_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A ``LOG_DIR`` that is a file (or unwritable) must not recurse or crash:
-    the mkdir failure is reported once on stderr and the open fails through
-    the normal ``handleError`` path."""
+    the open failure is reported once on stderr and later records do not
+    retry ``_open`` and spam a traceback per record."""
     import shared.logging as shared_logging
 
     blocker = tmp_path / "not-a-dir"
@@ -167,5 +167,8 @@ def test_get_logger_survives_an_uncreatable_log_dir(
     logger.info("second record")
 
     err = capsys.readouterr().err
-    assert err.count("cannot create log directory") == 1
+    assert err.count("cannot open log file") == 1
     assert "RecursionError" not in err
+    # Only the first record reached ``handleError``; the second was dropped by
+    # the failed-open guard instead of retrying the open and re-warning.
+    assert err.count("Traceback") <= 1

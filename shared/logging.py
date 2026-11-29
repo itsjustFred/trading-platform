@@ -262,21 +262,35 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._mkdir_warned = False
+        self._warned = False
+        self._open_failed = False
+
+    def _warn_once(self, message: str) -> None:
+        # stderr bypasses the logging system: a logger here could recurse back
+        # into this same handler.
+        if not self._warned:
+            self._warned = True
+            sys.stderr.write(message)
 
     def _open(self):
         try:
             Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+            return super()._open()
         except OSError as exc:
             # LOG_DIR pointing at a file or an unwritable path must not fail
-            # silently at first emit. stderr bypasses the logging system: a
-            # logger here could recurse back into this same handler.
-            if not self._mkdir_warned:
-                self._mkdir_warned = True
-                sys.stderr.write(
-                    f"cannot create log directory for {self.baseFilename}: {exc}\n"
-                )
-        return super()._open()
+            # silently at first emit.
+            self._open_failed = True
+            self._warn_once(f"cannot open log file {self.baseFilename}: {exc}\n")
+            raise
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # ``delay=True`` retries ``_open`` on every record while ``stream`` is
+        # None; once it has failed the outcome will not change within a
+        # record's lifetime, so stop retrying instead of emitting a traceback
+        # per record. The first failure already produced a stderr warning.
+        if self._open_failed:
+            return
+        super().emit(record)
 
 
 def get_logger(service: str) -> logging.Logger:
