@@ -23,8 +23,9 @@ the object at import time, so patching ``daemon._foo`` afterwards cannot reach
 it - exactly the silent dead patch this guard exists to catch.
 
 The check is deliberately conservative: anything it cannot resolve statically
-(a ``getattr`` with a computed attribute name, ``import_module`` with a
-computed module name, an unparseable module) counts as live, so the guard only
+(a ``getattr`` with a computed attribute name, an ``import_module`` with a
+computed module name - only constant ``live_runner.*`` strings mark the target
+opaque - an unparseable module) counts as live, so the guard only
 fails a patch it can prove is unread. It cannot prove the opposite - a name
 loaded in a code path the test never executes, or bound only as a local
 variable, still counts as live.
@@ -33,8 +34,8 @@ Covered mutators: ``MonkeyPatch.setattr``, ``delattr``, ``setitem`` and
 ``delitem`` (the dict mutators are recorded when the target mapping is a
 ``live_runner.*`` module's ``__dict__``).
 
-The repo-wide read set is computed once per process and assumes sources do
-not change mid-session, which holds for the test suite.
+The repo-wide read set is cached on the sources' mtimes, so a file rewritten
+mid-session invalidates the scan rather than serving stale reads.
 """
 
 from __future__ import annotations
@@ -266,18 +267,46 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     return attribute_reads, nested_from_reads, opaque
 
 
-@functools.lru_cache(maxsize=1)
-def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
-    """Every attribute read of a ``live_runner.*`` name anywhere in the repo."""
-    attribute_reads: set[str] = set()
-    nested_from_reads: set[str] = set()
-    opaque: set[str] = set()
+def _source_fingerprint() -> tuple[tuple[str, int], ...]:
+    """(path, mtime) for every scanned source - the cache key for ``_repo_reads``."""
+    fingerprint: list[tuple[str, int]] = []
     for path in _iter_source_files():
-        reads, from_reads, op = _scan_file(path)
-        attribute_reads |= reads
-        nested_from_reads |= from_reads
-        opaque |= op
-    return frozenset(attribute_reads), frozenset(nested_from_reads), frozenset(opaque)
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = -1
+        fingerprint.append((str(path), mtime))
+    return tuple(fingerprint)
+
+
+_REPO_READS: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
+_REPO_READS_FP: tuple[tuple[str, int], ...] | None = None
+
+
+def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Every attribute read of a ``live_runner.*`` name anywhere in the repo.
+
+    Cached on the sources' mtimes: a file added or rewritten mid-session
+    invalidates the scan instead of serving stale reads.
+    """
+    global _REPO_READS, _REPO_READS_FP
+    fingerprint = _source_fingerprint()
+    if _REPO_READS is None or fingerprint != _REPO_READS_FP:
+        attribute_reads: set[str] = set()
+        nested_from_reads: set[str] = set()
+        opaque: set[str] = set()
+        for path in _iter_source_files():
+            reads, from_reads, op = _scan_file(path)
+            attribute_reads |= reads
+            nested_from_reads |= from_reads
+            opaque |= op
+        _REPO_READS = (
+            frozenset(attribute_reads),
+            frozenset(nested_from_reads),
+            frozenset(opaque),
+        )
+        _REPO_READS_FP = fingerprint
+    return _REPO_READS
 
 
 def _is_namespace_call(node: ast.AST, in_function: bool) -> bool:
@@ -349,12 +378,16 @@ def _module_file(module: ModuleType) -> Path | None:
     return path if path.suffix == ".py" and path.is_file() else None
 
 
-def patch_target_is_live(module: ModuleType, name: str) -> bool:
+def patch_target_is_live(
+    module: ModuleType,
+    name: str,
+    reads: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None,
+) -> bool:
     """True unless the patch on ``module.name`` is provably never read."""
     module_name = getattr(module, "__name__", "") or ""
     if not _is_live_runner_module(module_name):
         return True
-    attribute_reads, nested_from_reads, opaque = _repo_reads()
+    attribute_reads, nested_from_reads, opaque = reads or _repo_reads()
     if _OPAQUE_ALL in opaque:
         return True
     key = f"{module_name}.{name}"
@@ -503,6 +536,9 @@ class LiveRunnerPatchGuard:
         dead: list[str] = []
         uninspectable: list[str] = []
         seen: set[tuple[str, str]] = set()
+        # One repo scan per test, and only when something was recorded: the
+        # fingerprint alone stats every source file.
+        reads = _repo_reads() if self.records else None
         for module_path, name in self.records:
             if (module_path, name) in seen:
                 continue
@@ -517,7 +553,7 @@ class LiveRunnerPatchGuard:
                 except Exception as exc:
                     uninspectable.append(f"{module_path} ({exc})")
                     continue
-            if not patch_target_is_live(module, name):
+            if not patch_target_is_live(module, name, reads):
                 dead.append(f"{module_path}.{name}")
         problems: list[str] = []
         if dead:
