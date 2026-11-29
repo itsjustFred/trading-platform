@@ -8540,28 +8540,15 @@ def _download_missing_ohlcv_data(
         return
 
     if selected_source in {"dukascopy", "jforex"}:
-        # The Dukascopy pipeline is the only writer of ohlcv/dukascopy: it
-        # fetches bi5, stores two-sided bid/ask M1 and rebuilds every higher
-        # timeframe from M1. There is no per-timeframe or single-side mode.
-        from data_tools.dukascopy import pipeline as dukascopy_pipeline
-
-        pipeline_timeframe = normalize_timeframe(normalized_timeframe)
-        if pipeline_timeframe not in dukascopy_pipeline.TIMEFRAME_WHITELIST:
-            raise ValueError(
-                f"Dukascopy pipeline does not provide timeframe "
-                f"'{normalized_timeframe}' for {normalized_symbol} "
-                f"(supported: {', '.join(sorted(dukascopy_pipeline.TIMEFRAME_WHITELIST))})"
-            )
-        dukascopy_symbol = _dukascopy_canonical_symbol(normalized_symbol)
-        if dukascopy_symbol is None:
-            raise ValueError(
-                f"Dukascopy pipeline does not serve symbol '{normalized_symbol}'"
-            )
-        dukascopy_pipeline.update_dataset(
-            DATA_DIR,
-            symbols=[dukascopy_symbol],
-            start=start or None,
-            end=dukascopy_pipeline.exclusive_end_for_inclusive(end),
+        # The pipeline is the only writer of ohlcv/dukascopy; the shared
+        # helper validates the timeframe/symbol and runs update_dataset
+        # without upload (#488).
+        _auto_download_config._download_dukascopy_pipeline_missing(
+            data_root=DATA_DIR,
+            symbol=normalized_symbol,
+            timeframe=normalized_timeframe,
+            start=start,
+            end=end,
         )
         return
 
