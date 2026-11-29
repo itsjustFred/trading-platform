@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 import math
-import warnings
 from typing import Any, Callable
 
 import pandas as pd
@@ -233,16 +232,6 @@ class TradeEngine:
         self.slippage_model = resolve_slippage_model(
             config.parameters, asset_class=self._slippage_asset_class
         )
-        if (config.parameters or {}).get("ask_ohlc"):
-            warnings.warn(
-                "The 'ask_ohlc' strategy parameter is deprecated on the "
-                "native engine: ask-side fills and triggers are the default "
-                "on two-sided data (#472), so the parameter changes nothing "
-                "here. It remains meaningful only for the frozen vectorbt "
-                "adapter.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
         self.equity = config.initial_capital
         self.positions: list[Position] = []
         self.pending_orders: list[Order] = []
@@ -263,7 +252,7 @@ class TradeEngine:
         # them ever sizes while a position is open — MT5 risks a fixed cash
         # amount and reads no account value at all (the repo's MT5 sizing
         # fallback starts at the capital and is credited only when a trade
-        # closes), and the vectorbt runner holds one position at a time
+        # closes), and the frozen bar-loop engines hold one position at a time
         # (``in_trade``) with no partial exit, so it credits ``equity`` with
         # ``pnl - fees`` only at the close and never sizes against an open
         # mark. Realized cash equals mark-to-market there.
@@ -1717,12 +1706,12 @@ class TradeEngine:
                             )
                             continue
                         order._equity_proportional = self._equity_proportional_for_stop(None)
-                # A-C2 inverted-stop guard (mirrors vectorbt_adapter): a stop
+                # A-C2 inverted-stop guard: a stop
                 # on the wrong side of the entry (LONG stop >= entry, SHORT
                 # stop <= entry) would produce an instantly-triggered,
                 # sign-flipped fantasy exit. Skip the trade loudly instead of
                 # compounding garbage into equity. Checked against the final
-                # fill price, like vectorbt checks against its final entry.
+                # fill price.
                 if order.stop_loss is not None:
                     inverted = (
                         order.direction == "LONG"

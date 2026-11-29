@@ -24,10 +24,6 @@ def get_engine(name: str) -> EngineAdapter:
         from runner.engines.native_adapter import NativeAdapter
 
         return NativeAdapter()
-    elif name == "vectorbt":
-        from runner.engines.vectorbt_adapter import VectorbtAdapter
-
-        return VectorbtAdapter()
     elif name == "lean":
         from runner.engines.lean_adapter import LeanAdapter
 
@@ -37,4 +33,4 @@ def get_engine(name: str) -> EngineAdapter:
 
         return PyneCoreAdapter()
     else:
-        raise ValueError(f"Unknown engine: {name}. Available: native, vectorbt, lean, pynecore")
+        raise ValueError(f"Unknown engine: {name}. Available: native, lean, pynecore")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the latest discovery grid trials as real vectorbt backtests.
+"""Run the latest discovery grid trials as real native backtests.
 
 The script intentionally does not depend on an LLM. It reads the discovery JSON,
 maps discovered strategies to executable repository strategies, waits for the
@@ -148,7 +148,7 @@ def run_trial(trial: dict[str, Any]) -> dict[str, Any]:
         "runner.cli",
         "run",
         "--engine",
-        "vectorbt",
+        "native",
         "--strategy",
         str(PROJECT_ROOT / STRATEGY_PATHS[strategy]),
         "--symbols",

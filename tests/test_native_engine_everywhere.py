@@ -34,7 +34,19 @@ def test_cli_run_engine_defaults_to_native():
 
 
 def test_cli_walkforward_engine_defaults_to_native():
-    args = build_parser().parse_args(["walkforward", "--strategy", "strategies/x/x.py"])
+    args = build_parser().parse_args(
+        [
+            "walkforward",
+            "--strategy",
+            "strategies/x/x.py",
+            "--symbols",
+            "EURUSD",
+            "--start",
+            "2024-01-01",
+            "--end",
+            "2024-06-30",
+        ]
+    )
     assert args.engine == "native"
 
 
@@ -111,6 +123,7 @@ def test_optimizer_accepts_native_base_backtest(monkeypatch, tmp_path: Path):
         base_backtest_id="bt_native_base",
         target_metric="sharpe",
         n_trials=1,
+        parameter_ranges={"fast": {"type": "int", "min": 1, "max": 5}},
     )
     # Past the engine gate the run fails resolving the strategy file — the
     # pre-#484 gate rejected every non-vectorbt base backtest up front.
@@ -118,7 +131,7 @@ def test_optimizer_accepts_native_base_backtest(monkeypatch, tmp_path: Path):
         optimizer.run_optimization(config)
 
 
-def _two_sided_frame(periods: int = 40) -> pd.DataFrame:
+def _two_sided_frame(periods: int = 72) -> pd.DataFrame:
     stamps = pd.date_range("2024-01-02", periods=periods, freq="h", tz="UTC")
     close = [100.0 + (i % 7) * 0.1 for i in range(periods)]
     frame = pd.DataFrame(
@@ -155,7 +168,10 @@ def test_backtest_grid_runs_native_and_fills_buy_at_ask(tmp_path: Path):
     _buy_once_strategy(strategy)
     data_dir = tmp_path / "data"
     frame = _two_sided_frame()
-    write_ohlcv(data_dir, "EURUSD", frame, timeframe="1h", source="test_source")
+    write_ohlcv(
+        data_dir, "EURUSD", frame, timeframe="1h", source="test_source",
+        asset_class="forex",
+    )
 
     summary = run_backtest_grid(
         strategy=str(strategy),

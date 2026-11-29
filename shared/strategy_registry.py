@@ -43,7 +43,7 @@ class StrategyEntry:
         configured = str(self.meta.get("engine") or "").strip().lower()
         if configured:
             return configured
-        return "pynecore" if self.file_path.stem.startswith("pynecore_") else "vectorbt"
+        return "pynecore" if self.file_path.stem.startswith("pynecore_") else "native"
 
     @property
     def created_at(self) -> str:
@@ -55,26 +55,25 @@ class StrategyEntry:
             return ""
 
 
-#: Signal-dict keys only the frozen vectorbt adapter executes (#318, ADR 0001).
-#: The native engine ignores them silently, so a strategy emitting one cannot
-#: be run faithfully off vectorbt — today that is ``entry_stop`` (the D2-strict
+#: Signal-dict keys only the removed vectorbt adapter executed (#318, ADR
+#: 0001; adapter deleted in #484). No remaining engine runs a strategy
+#: emitting one faithfully — today that is ``entry_stop`` (the D2-strict
 #: stop-entry fill, which the maintainer decided does not survive as a native
 #: option). ``exit_reason`` is deliberately absent: it is a label the native
 #: engine replaces with its own exit reasons, not a fill-semantics input.
-#: This is NOT the only engine difference: vectorbt also treats any
-#: ``atr*``-prefixed signal as an implicit stop distance — it sizes risk AND
-#: places a 1xATR stop when the strategy emits no ``stop_loss``/``sl_price`` —
-#: while native never reads ``atr*`` series. That case is conditional on the
-#: missing stop key, so it is detected separately by
-#: :func:`atr_sizing_keys_without_stop` rather than listed here.
+#: This is NOT the only engine difference the removed adapter had: it also
+#: treated any ``atr*``-prefixed signal as an implicit stop distance — it
+#: sized risk AND placed a 1xATR stop when the strategy emits no
+#: ``stop_loss``/``sl_price`` — while native never reads ``atr*`` series.
+#: That case is conditional on the missing stop key, so it is detected
+#: separately by :func:`atr_sizing_keys_without_stop` rather than listed here.
 VECTORBT_ONLY_SIGNAL_KEYS = frozenset({"entry_stop"})
 
-#: Stop-level spellings that keep vectorbt from falling back to the ``atr*``
-#: implicit stop distance. Mirrors the ``stop_loss`` and ``sizing_stop``
-#: tuples of ``runner.engines.vectorbt_adapter._LEVEL_ALIASES`` — the adapter
-#: resolves sizing distance from ``sizing_stop or stop_loss`` before trying
-#: ``atr*`` (pinned by a test; ``take_profit`` is not a stop distance).
-#: ``stop_distance`` is deliberately absent: vectorbt does not read that key.
+#: Stop-level spellings that kept the removed vectorbt adapter from falling
+#: back to the ``atr*`` implicit stop distance: it resolved sizing distance
+#: from ``sizing_stop or stop_loss`` before trying ``atr*`` (``take_profit``
+#: is not a stop distance). ``stop_distance`` is deliberately absent: the
+#: adapter did not read that key.
 _STOP_LEVEL_SIGNAL_KEYS = frozenset(
     {
         "stop_loss",

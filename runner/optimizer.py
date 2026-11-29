@@ -17,8 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from data_tools.auto_download import ensure_backtest_data, has_sufficient_segment_coverage
 from runner.cli import _detect_date_range
-from runner.engines.base import BacktestConfig, warn_if_engine_frozen
-from runner.engines.vectorbt_adapter import VectorbtAdapter
+from runner.engines.base import BacktestConfig
+from runner.engines.native_adapter import NativeAdapter
 from runner.optimization_diagnostics import (
     ThreeWaySplit,
     deflated_sharpe_ratio,
@@ -525,9 +525,9 @@ def run_optimization(
     progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     base_result = _load_base_backtest(config.base_backtest_id)
-    if base_result.meta.engine != "vectorbt":
+    if base_result.meta.engine != "native":
         raise ValueError(
-            "Optimization currently supports vectorbt base backtests only, "
+            "Optimization currently supports native base backtests only, "
             f"got {base_result.meta.engine!r}"
         )
     base_runtime = _runtime_config_from_base_result(base_result)
@@ -684,7 +684,7 @@ def run_optimization(
         combined_params.update(trial_params)
 
         try:
-            train_result = _run_vectorbt_backtest(
+            train_result = _run_native_backtest(
                 BacktestConfig(
                     strategy_name=strategy_slug,
                     symbols=trial_symbols,
@@ -978,7 +978,7 @@ def run_optimization(
         "id": optimization_id,
         "file": output_path.name,
         "created_at": now.isoformat(),
-        "engine": "vectorbt",
+        "engine": "native",
         "base_backtest_id": config.base_backtest_id,
         "strategy": {
             "identifier": strategy_identifier,
@@ -1246,7 +1246,7 @@ def _run_period_backtest(
     base_runtime: Mapping[str, Any],
 ) -> BacktestResult:
     """Run one trial's parameter set over one segment."""
-    return _run_vectorbt_backtest(
+    return _run_native_backtest(
         BacktestConfig(
             strategy_name=strategy_slug,
             symbols=list(symbols),
@@ -2185,7 +2185,7 @@ def _runtime_config_from_base_result(result: BacktestResult) -> dict[str, Any]:
     }
 
 
-def _run_vectorbt_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:
+def _run_native_backtest(config: BacktestConfig, strategy_path: Path) -> BacktestResult:
     ensure_backtest_data(
         symbols=config.symbols,
         timeframe=config.timeframe,
@@ -2195,8 +2195,7 @@ def _run_vectorbt_backtest(config: BacktestConfig, strategy_path: Path) -> Backt
         modeling_resolution=config.modeling_resolution,
         log_callback=lambda message: None,
     )
-    warn_if_engine_frozen("vectorbt", stacklevel=2)
-    result = VectorbtAdapter().run(config, str(strategy_path))
+    result = NativeAdapter().run(config, str(strategy_path))
     result.stats = {**result.stats, **compute_stats_for_result(result)}
     return result
 
@@ -2304,7 +2303,7 @@ def _run_risk_parity_covariance_optimization(
     _emit_progress(
         progress_callback, 70.0, "Running OOS backtest for selected risk parity universe."
     )
-    test_result = _run_vectorbt_backtest(
+    test_result = _run_native_backtest(
         BacktestConfig(
             strategy_name=strategy_slug,
             symbols=best_symbols,
@@ -2336,7 +2335,7 @@ def _run_risk_parity_covariance_optimization(
         "id": optimization_id,
         "file": output_path.name,
         "created_at": now.isoformat(),
-        "engine": "vectorbt",
+        "engine": "native",
         "base_backtest_id": config.base_backtest_id,
         "strategy": {
             "identifier": strategy_identifier,

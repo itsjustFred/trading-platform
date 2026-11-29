@@ -711,7 +711,7 @@ def _run_backtest_sync(runner: Callable[[Any], Any], payload: Any) -> Any:
 
 
 _RECOVERY_SPEC_VERSION = 1
-_RECOVERY_BACKTEST_ENGINES = {"native", "vectorbt", "lean", "pynecore"}
+_RECOVERY_BACKTEST_ENGINES = {"native", "lean", "pynecore"}
 _RECOVERY_DOWNLOAD_SOURCES = {"yfinance", "huggingface", "alpaca", "dolthub", "dukascopy", "jforex"}
 _RECOVERY_OPERATIONS = {"download", "resample", "harvest", "validate", "calibrate"}
 _RECOVERY_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+:-]{0,63}$")

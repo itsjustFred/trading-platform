@@ -76,7 +76,7 @@ def run_strategy_grid(
     timeframes: list[str],
     start: str,
     end: str,
-    engine_name: str = "vectorbt",
+    engine_name: str = "native",
     capital: float = 100_000.0,
     risk_per_trade_pct: float = 0.01,
     progress_callback: Callable[[float, str], None] | None = None,
