@@ -69,6 +69,14 @@ class TestFieldValidation:
         with pytest.raises(ValueError):
             _make_minimal_valid_reference(source_framework="not_allowed")
 
+    def test_legacy_mt5_xlsx_reference_still_deserializes(self):
+        """Stored references written before the XLSX importer was removed
+        carry ``source_framework="mt5_xlsx"``; the alias must keep
+        deserializing until those references are migrated."""
+        ref = _make_minimal_valid_reference(source_framework="mt5_xlsx")
+        restored = ValidationReference.model_validate(ref.model_dump())
+        assert restored.source_framework == "mt5_xlsx"
+
     def test_validation_status_must_be_allowed(self):
         for status in ALLOWED_STATUSES:
             ref = _make_minimal_valid_reference(validation_status=status)

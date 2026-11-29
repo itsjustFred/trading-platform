@@ -560,8 +560,9 @@ class MT5HTMLImporter(BaseImporter):
                 dropped.append(row)
             else:
                 # Any other non-empty row that does not span the header is
-                # not a usable deal/order row, but it may be real data —
-                # make the skip observable instead of silent.
+                # not a usable deal/order row — real MT5 reports carry
+                # footer/balance rows of this shape — but it may be real
+                # data, so make the skip observable instead of silent.
                 skipped.append(row)
         if dropped:
             logger.warning(

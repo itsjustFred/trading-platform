@@ -208,13 +208,21 @@ class TestHelpers:
     def test_data_rows_pads_date_leading_narrow_rows(self, caplog):
         rows = [
             ["2024.01.02", "buy", "1.10000"],  # missing trailing cells
-            ["footer", "not", "a", "deal", "row", "at", "all"],
             ["", "", ""],
         ]
         with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
             kept = MT5HTMLImporter._data_rows(rows, width=6)
         assert kept == [["2024.01.02", "buy", "1.10000", "", "", ""]]
         assert "padded 1 row(s)" in caplog.text
+
+    def test_data_rows_warns_on_unclassifiable_rows(self, caplog):
+        rows = [
+            ["2024.01.02", "buy", "1.10000"],
+            ["footer", "not", "a", "deal", "row", "at", "all"],
+        ]
+        with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
+            kept = MT5HTMLImporter._data_rows(rows, width=6)
+        assert kept == [["2024.01.02", "buy", "1.10000", "", "", ""]]
         assert "skipped 1 non-empty row(s)" in caplog.text
 
 

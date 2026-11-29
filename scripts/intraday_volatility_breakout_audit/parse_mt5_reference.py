@@ -389,7 +389,8 @@ def parse_report_trades(
     tables = _report_tables(report_path)
     if decimal_comma is None:
         decimal_comma = _tables_decimal_comma(tables)
-    body = _deal_rows(_find_trades_table(tables, report_path))
+    trades_table = _find_trades_table(tables, report_path)
+    body = _deal_rows(trades_table)
     if not body:
         raise ValueError(f"{report_path}: no trades parsed")
     entries = [r["Richtung"] for r in body[0::2]]
@@ -399,6 +400,14 @@ def parse_report_trades(
     trades = []
     for i in range(0, len(body), 2):
         a, b = body[i], body[i + 1]
+        # This export has no shared position-id column ("Trade" is the
+        # per-deal ticket), so pairing rests on alternation + volume. A
+        # closing deal must also oppose the entry side, which rules out
+        # pairing an entry with an unrelated same-size exit.
+        if {a["Typ"], b["Typ"]} != {"buy", "sell"}:
+            raise ValueError(
+                f"{report_path}: entry/exit sides do not oppose at row {i}"
+            )
         if _num(a["Volumen"], decimal_comma) != _num(b["Volumen"], decimal_comma):
             raise ValueError(f"{report_path}: volume mismatch at row {i}")
         trades.append(_paired_trade(a, b, decimal_comma))

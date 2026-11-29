@@ -125,6 +125,15 @@ class TestCanonicalStats:
         assert stats.win_rate == pytest.approx(0.4512)
         assert stats.max_drawdown_pct == pytest.approx(0.0552)
 
+    def test_legacy_mt5_xlsx_alias_still_scales_percent_stats(self) -> None:
+        """Stored ``mt5_xlsx`` references keep percent→fraction scaling."""
+        stats = _stats_from_values(
+            {"win_rate": 45.12, "max_drawdown_pct": 5.52},
+            source_framework="mt5_xlsx",
+        )
+        assert stats.win_rate == pytest.approx(0.4512)
+        assert stats.max_drawdown_pct == pytest.approx(0.0552)
+
     def test_mt5_percent_frameworks_cover_all_mt5_frameworks(self) -> None:
         """Every ``mt5*`` framework must opt into percent→fraction scaling.
 
