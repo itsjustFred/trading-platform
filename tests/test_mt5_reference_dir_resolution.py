@@ -237,7 +237,7 @@ def test_main_reads_logs_from_the_resolved_reference_dir(tmp_path, monkeypatch, 
         read_logs.append(log_path)
         return real_parse_log_trades(log_path, contract)
 
-    def _recording_parse_report_trades(report_path):  # type: ignore[no-untyped-def]
+    def _recording_parse_report_trades(report_path, decimal_comma=None):  # type: ignore[no-untyped-def]
         read_reports.append(report_path)
         return [dict(_REPORT_TRADE)]
 
