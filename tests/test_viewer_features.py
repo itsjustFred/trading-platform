@@ -1384,6 +1384,22 @@ def test_data_download_rejects_unsupported_dukascopy_timeframe(viewer_client):
     assert "m30" in message
 
 
+def test_data_download_rejects_unserved_dukascopy_symbol(viewer_client):
+    """Symbols the pipeline cannot fetch fail at the API boundary (#488)."""
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD,EURGBP",
+            "timeframes": "h1",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "does not serve symbol(s): EURGBP" in message
+
+
 def test_dukascopy_pipeline_timeframes_cover_whitelist(viewer_client):
     """Every pipeline-published timeframe must stay requestable through the
     viewer; a new TIMEFRAMES token without a genesis alias would 400 (#488)."""
@@ -2479,7 +2495,7 @@ def test_data_download_dukascopy_and_jforex_alias_share_pipeline_command(
         "/api/data/download",
         json={
             "source": "jforex",
-            "symbols": "EURGBP",
+            "symbols": "GBPUSD",
             "timeframes": "h1",
             "price_type": "bid",
         },

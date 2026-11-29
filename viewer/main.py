@@ -15564,6 +15564,25 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
                     + ", ".join(unsupported)
                 ),
             )
+        # Symbols the pipeline cannot fetch must fail at the request
+        # boundary, not inside the download subprocess (#488).
+        from data_tools.dukascopy.convert import canonical_symbol
+
+        unserved = sorted(
+            {
+                symbol
+                for symbol in request.symbol_list
+                if canonical_symbol(symbol) is None
+            }
+        )
+        if unserved:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Dukascopy pipeline does not serve symbol(s): "
+                    + ", ".join(unserved)
+                ),
+            )
 
 
 def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
