@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import types
 from pathlib import Path
@@ -12,6 +13,7 @@ from _pytest.outcomes import Failed
 
 from tests.live_patch_guard import (
     LiveRunnerPatchGuard,
+    _recorded_delattr,
     _recorded_patch,
     _scan_file,
     patch_target_is_live,
@@ -112,6 +114,18 @@ def test_recorded_patch_string_and_module_forms() -> None:
     assert _recorded_patch(module, "_foo", _OMITTED_SENTINEL) is None
 
 
+def test_recorded_delattr_forms() -> None:
+    module = types.ModuleType("live_runner.daemon")
+    assert _recorded_delattr("live_runner.daemon._foo", _OMITTED_SENTINEL) == (
+        "live_runner.daemon",
+        "_foo",
+    )
+    assert _recorded_delattr(module, "_foo") == ("live_runner.daemon", "_foo")
+    # str target + str name is rejected by pytest itself: not recorded.
+    assert _recorded_delattr("live_runner.daemon", "_foo") is None
+    assert _recorded_delattr(object(), "_foo") is None
+
+
 def test_omitted_sentinel_is_pytests_own() -> None:
     """The guard must fail loudly (at import) if pytest ever drops
     ``_pytest.compat.NOTSET`` - a substitute sentinel would silently
@@ -124,10 +138,12 @@ def test_omitted_sentinel_is_pytests_own() -> None:
 def test_unparseable_reader_makes_everything_live(tmp_path: Path) -> None:
     """A scanned file that cannot be parsed could read any name, so the guard
     must treat every patch as live rather than report false dead patches."""
+    import tests.live_patch_guard as guard
+
     source = tmp_path / "probe_broken.py"
     source.write_text("def broken(:\n", encoding="utf-8")
     _reads, _from_reads, opaque = _scan_file(source)
-    assert "*" in opaque
+    assert guard._OPAQUE_ALL in opaque
 
 
 def test_scan_file_marks_module_opaque_on_computed_dict_key(tmp_path: Path) -> None:
@@ -148,13 +164,22 @@ def test_scan_dirs_cover_every_top_level_python_dir() -> None:
     import tests.live_patch_guard as guard
 
     root = Path(guard.__file__).resolve().parents[1]
-    patterns = ("*.py", "*/*.py", "*/*/*.py", "*/*/*/*.py")
+
+    def contains_py(entry: Path) -> bool:
+        for _dirpath, dirnames, filenames in os.walk(entry):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in {"node_modules", ".venv", "dist", "build", "__pycache__"}
+            ]
+            if any(name.endswith(".py") for name in filenames):
+                return True
+        return False
+
     expected = {
         entry.name
         for entry in root.iterdir()
-        if entry.is_dir()
-        and not entry.name.startswith(".")
-        and any(f for pattern in patterns for f in entry.glob(pattern))
+        if entry.is_dir() and not entry.name.startswith(".") and contains_py(entry)
     }
     assert set(guard._SCAN_DIRS) == expected
 
