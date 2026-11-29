@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -859,6 +860,81 @@ def _untradeable_alerts(errors):
         for error in errors
         if error[2]["extra"]["data"].get("alert") == "untradeable_active_deployment"
     ]
+
+
+@pytest.mark.parametrize("global_scope", [False, True], ids=["account", "global"])
+@pytest.mark.parametrize(
+    ("stored_reason", "expected_reason"),
+    [("not authorized", "not authorized"), ("  ", "authorization failed")],
+    ids=["stored", "blank"],
+)
+def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
+    isolated_db_sandbox, caplog, monkeypatch, global_scope, stored_reason, expected_reason
+) -> None:
+    """A terminal cTrader auth block removes the adapter, not the halt.
+
+    The entry gate still refuses from the database; the tick must also keep
+    saying the broker-side halt cannot be enforced instead of going quiet.
+    """
+    from shared.database import (
+        KILL_SWITCH_GLOBAL_SCOPE,
+        ensure_live_account,
+        set_live_kill_switch,
+    )
+
+    account = ensure_live_account(
+        "acc-ctrader-blocked",
+        "ctrader",
+        name="Blocked",
+        ctid="12345",
+        is_demo=True,
+    )
+    set_live_kill_switch(
+        KILL_SWITCH_GLOBAL_SCOPE if global_scope else account.id,
+        "flatten",
+        actor="operator",
+    )
+
+    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
+    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
+    daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.add(account.id)
+    daemon._CTRADER_AUTH_BLOCKED_REASONS[account.id] = stored_reason
+
+    connected_account_ids: list[set[str]] = []
+
+    async def _connect(account_ids, _lookup, _adapters, **_kwargs):
+        connected_account_ids.append(set(account_ids))
+
+    monkeypatch.setattr(daemon, "_connect_active_accounts", _connect)
+
+    live_logger = logging.getLogger("trading.live-runner")
+    live_logger.addHandler(caplog.handler)
+    caplog.set_level(logging.ERROR, logger="trading.live-runner")
+    try:
+        _run_ticks_recorder([], ticks=2, accounts=[account], adapters={}, tasks={})
+        with pytest.raises(daemon.LiveHaltError):
+            asyncio.run(daemon.refuse_entry_while_halted(account.id))
+    finally:
+        live_logger.removeHandler(caplog.handler)
+        daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
+        daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
+        daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+
+    reports = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and account.id in record.getMessage()
+        and "auth-blocked" in record.getMessage()
+    ]
+    assert len(reports) == 2
+    assert all("halted in 'flatten' mode" in record.getMessage() for record in reports)
+    assert all(expected_reason in record.getMessage() for record in reports)
+    # Reporting must not leak into retention: a terminal auth block keeps the
+    # account out of the connect set even while its halt is reported.
+    assert connected_account_ids
+    assert all(account.id not in ids for ids in connected_account_ids)
 
 
 def test_sync_loop_alerts_an_untradeable_active_deployment() -> None:
