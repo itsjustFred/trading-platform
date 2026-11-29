@@ -353,7 +353,12 @@ class MT5HTMLImporter(BaseImporter):
             try:
                 meta["initial_capital"] = float(val.replace(" ", "").replace(",", "."))
             except (ValueError, TypeError):
-                meta["initial_capital"] = None
+                parsed = parse_locale_number(val, decimal_comma=True)
+                meta["initial_capital"] = (
+                    parsed
+                    if parsed is not None
+                    else parse_locale_number(val, decimal_comma=False)
+                )
         elif label in ("Hebel:", "Leverage:"):
             meta["leverage"] = val
 
@@ -625,10 +630,13 @@ class MT5HTMLImporter(BaseImporter):
         # DV-B44: detect the report locale once over the whole deals table so
         # grouped values like "2.500" (2500 German) are not misread as 2.5 by
         # an ASCII-first parse. Cells the detected locale cannot split still
-        # fall back to the other convention inside _to_float.
+        # fall back to the other convention inside _to_float. When no grouped
+        # value exists to prove the locale, the German column labels
+        # (Richtung/Gewinn/...) are the remaining evidence — an English
+        # report never carries them.
         decimal_comma = detect_decimal_comma(
             [cell for row in data_rows for cell in row]
-        )
+        ) or ("Richtung" in header or "Gewinn" in header)
 
         def _num(row: list[str], col: int | None, default: float | None = None) -> float | None:
             return MT5HTMLImporter._to_float(row, col, default, decimal_comma=decimal_comma)
