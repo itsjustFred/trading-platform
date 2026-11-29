@@ -448,6 +448,33 @@ def test_data_download_rejects_dates_before_genesis_for_alias(viewer_client, tmp
     assert "precedes Dukascopy genesis" in message
 
 
+def test_data_download_genesis_guard_uses_utc_day_for_aware_datetimes(
+    viewer_client, tmp_path
+):
+    """An offset-bearing start must be compared on its UTC day, matching
+    ``pipeline._parse_date`` — otherwise the genesis guard and the fetch
+    window disagree by a day (#488)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "2005-01-01"},
+    }))
+
+    # 2005-01-01T00:30+02:00 is 2004-12-31 22:30 UTC — before genesis.
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "m1",
+            "start": "2005-01-01T00:30:00+02:00",
+            "end": "2005-01-02",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("error") or resp.json().get("detail", "")
+    assert "precedes Dukascopy genesis" in message
+
+
 def test_trade_detail_includes_meta(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
     backtests_dir.mkdir()

@@ -15719,9 +15719,14 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
 
 def _iso_date_or_none(value: object) -> date | None:
     try:
-        return datetime.fromisoformat(str(value or "").strip()).date()
+        parsed = datetime.fromisoformat(str(value or "").strip())
     except ValueError:
         return None
+    # Match pipeline._parse_date: aware datetimes resolve to the UTC day,
+    # not the wall-clock day (#488).
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.date()
 
 
 def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:

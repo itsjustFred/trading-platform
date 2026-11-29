@@ -34,6 +34,7 @@ import os
 import re
 import stat as stat_mod
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -80,8 +81,10 @@ SOURCE = "dukascopy"
 #: timeframe selection, date bounds beyond its own window logic). While
 #: ``False`` every download publishes the same full dataset, so the viewer
 #: collapses scope fields out of the single-flight key; flipping this to
-#: ``True`` without updating that keying would silently merge differently
-#: scoped requests into one task (#488).
+#: ``True`` without implementing scoped fetch in ``update_dataset`` AND the
+#: paired scoped-fields branch in ``viewer/main.py``'s
+#: ``_download_request_key_for_source`` would silently merge differently
+#: scoped requests into one task (#488). Tests pin both flag states.
 SUPPORTS_SCOPED_FETCH = False
 
 #: First day of the published dataset (matches the R2 mirror).
@@ -942,6 +945,12 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+#: Temps whose embedded pid is alive are kept as a concurrent run's
+#: in-flight work — unless they are older than this, which means the pid
+#: was recycled by an unrelated process and the temp is orphaned litter.
+_TMP_ORPHAN_MAX_AGE_SECONDS = 7 * 24 * 3600
+
+
 def _clean_stale_tmps(src_dir: Path) -> int:
     """Remove leftover publish temps from an interrupted run.
 
@@ -961,7 +970,11 @@ def _clean_stale_tmps(src_dir: Path) -> int:
             continue
         owner = _tmp_owner_pid(tmp)
         if owner is not None and _pid_alive(owner):
-            continue
+            try:
+                if time.time() - tmp.stat().st_mtime < _TMP_ORPHAN_MAX_AGE_SECONDS:
+                    continue
+            except OSError:
+                continue
         tmp.unlink(missing_ok=True)
         removed += 1
     return removed
