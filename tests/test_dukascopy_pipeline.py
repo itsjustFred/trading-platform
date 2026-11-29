@@ -1820,10 +1820,20 @@ def test_scoped_fetch_flag_is_pinned_off():
     (#488). Flipping the flag requires adding the scope fields the viewer
     keys on to ``update_dataset`` and updating this test in the same
     change, so the pair cannot drift silently."""
-    assert pipeline.SUPPORTS_SCOPED_FETCH is False
     params = inspect.signature(pipeline.update_dataset).parameters
-    for scoped in ("timeframes", "price_type", "merge_tick", "merge_s1"):
-        assert scoped not in params
+    scoped_fields = ("timeframes", "price_type", "merge_tick", "merge_s1")
+    if pipeline.SUPPORTS_SCOPED_FETCH:
+        # Flag on means update_dataset honours the scope fields the viewer
+        # keys on; a bare flip without the implementation fails here.
+        for scoped in scoped_fields:
+            assert scoped in params, (
+                f"SUPPORTS_SCOPED_FETCH=True requires update_dataset to "
+                f"accept the {scoped!r} scope field"
+            )
+    else:
+        assert pipeline.SUPPORTS_SCOPED_FETCH is False
+        for scoped in scoped_fields:
+            assert scoped not in params
 
 
 def test_rebuild_manifest_collapses_alias_keys(tmp_path):

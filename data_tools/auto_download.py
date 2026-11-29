@@ -1699,6 +1699,10 @@ def _is_forex_symbol(symbol: str) -> bool:
     # Calendar heuristic only — it decides whether the US equity calendar
     # applies, not which vendor serves the symbol. Routing is decided by
     # ``_dukascopy_canonical_symbol``/``_is_dukascopy_symbol`` (#488).
+    # HARD CONSTRAINT: every forex spelling the platform accepts must be
+    # slash-delimited or exactly 6 ASCII letters, or this check silently
+    # classifies it as a US equity and applies the wrong session calendar.
+    # A differently-shaped forex instrument requires updating this check.
     normalized = str(symbol or "").strip().upper()
     if "/" in normalized:
         return True

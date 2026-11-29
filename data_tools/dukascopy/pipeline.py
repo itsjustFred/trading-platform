@@ -951,7 +951,10 @@ def _pid_alive(pid: int) -> bool:
 #: Temps whose embedded pid is alive are kept as a concurrent run's
 #: in-flight work — unless they are older than this, which means the pid
 #: was recycled by an unrelated process and the temp is orphaned litter.
-_TMP_ORPHAN_MAX_AGE_SECONDS = 7 * 24 * 3600
+#: The threshold is deliberately far larger than any plausible run: pid
+#: liveness is the primary guard and age is only the pid-reuse escape
+#: hatch, so a long-but-alive run's temps are never swept (#488).
+_TMP_ORPHAN_MAX_AGE_SECONDS = 30 * 24 * 3600
 
 
 def _clean_stale_tmps(src_dir: Path) -> int:
@@ -1163,9 +1166,12 @@ def _rebuild_manifest(
     new_manifest: dict[str, dict] = {}
     for symbol, members in grouped.items():
         # The entry stored under the canonical spelling is authoritative;
-        # alias-spelled entries merge into it.
+        # alias-spelled entries merge into it. With no canonical-spelled
+        # member the primary is the lexicographically first raw key so the
+        # choice is deterministic regardless of manifest ordering (#488).
         primary_index = next(
-            (i for i, (raw, _) in enumerate(members) if raw.upper() == symbol), 0
+            (i for i, (raw, _) in enumerate(members) if raw.upper() == symbol),
+            min(range(len(members)), key=lambda i: members[i][0]),
         )
         entry = members[primary_index][1]
         for index, (_, other) in enumerate(members):
