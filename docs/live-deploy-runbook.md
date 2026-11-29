@@ -1247,14 +1247,16 @@ daemon reads it again on its first tick after starting.
 | Mode | New entries | Working orders | Open positions |
 |------|-------------|----------------|----------------|
 | `entries` | refused | left alone | left alone |
-| `orders` | refused | cancelled, except a live position's protective SL/TP legs | left alone |
+| `orders` | refused | cancelled, except orders that protect or reduce a live position | left alone |
 | `flatten` | refused | cancelled | closed, then the protections the flatten orphaned are swept |
 
-`orders` deliberately leaves a live position's protective SL/TP legs resting on both brokers:
-Alpaca's `_cancel_open_orders_locked` excludes them so a failed flatten cannot leave the
-position naked, and cTrader's `cancel_open_orders` cancels only detached `LIMIT`, `STOP` and
-`STOP_LIMIT` orders - it never touches `STOP_LOSS_TAKE_PROFIT`, so a live position's protections
-stay resting and an already-orphaned one waits for `flatten`'s orphan sweep.
+`orders` deliberately leaves orders that protect or reduce a live position resting on both
+brokers: Alpaca's `_cancel_open_orders_locked` spares every leg nested under a working parent
+and any working order on the reducing side of an open position - a resting exit counts too -
+so a failed flatten cannot leave the position naked; and cTrader's `cancel_open_orders` cancels
+only detached `LIMIT`, `STOP` and `STOP_LIMIT` orders - it never touches `STOP_LOSS_TAKE_PROFIT`,
+so a live position's protections stay resting and an already-orphaned one waits for `flatten`'s
+orphan sweep.
 
 Two checkpoints, both fail closed:
 

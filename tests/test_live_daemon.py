@@ -862,15 +862,25 @@ def _untradeable_alerts(errors):
     ]
 
 
+@pytest.mark.parametrize("global_scope", [False, True], ids=["account", "global"])
+@pytest.mark.parametrize(
+    ("stored_reason", "expected_reason"),
+    [("not authorized", "not authorized"), ("  ", "authorization failed")],
+    ids=["stored", "blank"],
+)
 def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
-    isolated_db_sandbox, caplog, monkeypatch
+    isolated_db_sandbox, caplog, monkeypatch, global_scope, stored_reason, expected_reason
 ) -> None:
     """A terminal cTrader auth block removes the adapter, not the halt.
 
     The entry gate still refuses from the database; the tick must also keep
     saying the broker-side halt cannot be enforced instead of going quiet.
     """
-    from shared.database import ensure_live_account, set_live_kill_switch
+    from shared.database import (
+        KILL_SWITCH_GLOBAL_SCOPE,
+        ensure_live_account,
+        set_live_kill_switch,
+    )
 
     account = ensure_live_account(
         "acc-ctrader-blocked",
@@ -879,13 +889,17 @@ def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
         ctid="12345",
         is_demo=True,
     )
-    set_live_kill_switch(account.id, "flatten", actor="operator")
+    set_live_kill_switch(
+        KILL_SWITCH_GLOBAL_SCOPE if global_scope else account.id,
+        "flatten",
+        actor="operator",
+    )
 
     daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
     daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
     daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
     daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.add(account.id)
-    daemon._CTRADER_AUTH_BLOCKED_REASONS[account.id] = "not authorized"
+    daemon._CTRADER_AUTH_BLOCKED_REASONS[account.id] = stored_reason
 
     connected_account_ids: list[set[str]] = []
 
@@ -916,7 +930,7 @@ def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
     ]
     assert len(reports) == 2
     assert all("halted in 'flatten' mode" in record.getMessage() for record in reports)
-    assert all("not authorized" in record.getMessage() for record in reports)
+    assert all(expected_reason in record.getMessage() for record in reports)
     # Reporting must not leak into retention: a terminal auth block keeps the
     # account out of the connect set even while its halt is reported.
     assert connected_account_ids

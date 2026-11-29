@@ -640,6 +640,27 @@ def test_an_unavailable_reason_never_adds_a_candidate(
     assert dict(report.modes) == {}
 
 
+def test_a_blank_unavailable_reason_falls_back_to_the_generic_message(
+    isolated_db_sandbox, account, caplog
+) -> None:
+    """A whitespace-only reason is no reason: report the generic unenforceable."""
+    set_live_kill_switch(account, "flatten", actor="operator")
+
+    with caplog.at_level(logging.ERROR):
+        report = asyncio.run(
+            enforce_live_kill_switch(
+                {},
+                [account],
+                state=read_kill_switch_state(),
+                unavailable_account_reasons={account: "  "},
+            )
+        )
+
+    assert report.without_adapter == (account,)
+    assert "no connected adapter" in caplog.text
+    assert "halted in 'flatten' mode" in caplog.text
+
+
 def test_an_adapter_that_cannot_flatten_is_reported_not_swallowed(
     isolated_db_sandbox, account, caplog
 ) -> None:
