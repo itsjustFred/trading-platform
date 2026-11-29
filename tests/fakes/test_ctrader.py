@@ -1020,3 +1020,33 @@ def test_the_serial_guard_fails_closed_without_pytest_internals() -> None:
     # A suspect ini key refuses on a truthy value, not on a falsy one.
     assert _asks_for_workers(config(_inicfg={"workers": "4"})) is True
     assert _asks_for_workers(config(_inicfg={"workers": "0"})) is False
+
+
+def test_the_serial_guard_env_vocabulary_is_pinned() -> None:
+    """Positive and negative controls for ``_SUSPECT_ENV``.
+
+    The vocabulary is the guard's only env coverage, so the spellings it
+    must catch and the ordinary CI variables it must not are pinned
+    directly — a regex edit that silently narrows or widens it fails here.
+    """
+    from tests.fakes.conftest import _SUSPECT_ENV
+
+    for suspect in (
+        "PARALLEL",
+        "CI_PARALLEL",
+        "N_JOBS",
+        "XDIST_NUM_WORKERS",
+        "MY_WORKERS",
+        "PYTEST_XDIST_WORKER",
+        "CMAKE_BUILD_PARALLEL_LEVEL",
+    ):
+        assert _SUSPECT_ENV.search(suspect), suspect
+    for safe in (
+        "CI_JOB_ID",
+        "GITHUB_JOB",
+        "OMP_NUM_THREADS",
+        "NUMBER_OF_PROCESSORS",
+        "PATH",
+        "HOME",
+    ):
+        assert not _SUSPECT_ENV.search(safe), safe

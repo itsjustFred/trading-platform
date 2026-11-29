@@ -243,6 +243,28 @@ def test_a_dotless_classname_fails_closed(tmp_path: Path) -> None:
     assert violations([test]) == [test]
 
 
+def test_no_xfail_spelling_exempts_the_fakes(tmp_path: Path) -> None:
+    """Every recognised xfail spelling must still flag ``tests.fakes``.
+
+    Iterating the live ``_XFAIL_TYPES`` set means a spelling added later
+    is exercised here automatically: the fakes carve-out must dominate
+    whatever the set grows to contain.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    kinds = sorted(skip_report._XFAIL_TYPES)
+    assert kinds, "the xfail spelling set must not be empty"
+    cases = "".join(
+        f'<testcase classname="tests.fakes.test_alpaca" name="t{i}">'
+        f'<skipped type="{kind}" message="x"/></testcase>'
+        for i, kind in enumerate(kinds)
+    )
+    path = tmp_path / "junit.xml"
+    path.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+    skipped = parse_junit(path)
+    assert violations(skipped) == skipped
+
+
 def test_collect_skips_warns_on_missing_files(tmp_path: Path) -> None:
     present = _write(tmp_path, "a.xml", [("tests.test_a", "t", "why")])
     skipped, missing = collect_skips([present, tmp_path / "absent.xml"])
