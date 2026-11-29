@@ -26,7 +26,15 @@ The check is deliberately conservative: anything it cannot resolve statically
 (a ``getattr`` with a computed attribute name, ``import_module`` with a
 computed module name, an unparseable module) counts as live, so the guard only
 fails a patch it can prove is unread. It cannot prove the opposite - a name
-loaded in a code path the test never executes still counts as live.
+loaded in a code path the test never executes, or bound only as a local
+variable, still counts as live.
+
+Covered mutators: ``MonkeyPatch.setattr`` and ``MonkeyPatch.delattr``. The
+dict mutators (``setitem``/``delitem`` on ``module.__dict__``) are not
+recorded - their target is a plain dict with no link back to the module.
+
+The repo-wide read set is computed once per process and assumes sources do
+not change mid-session, which holds for the test suite.
 """
 
 from __future__ import annotations
@@ -44,7 +52,10 @@ import pytest
 from _pytest.compat import NOTSET as _OMITTED
 
 _LIVE_RUNNER_PREFIX = "live_runner."
-_OPAQUE_ALL = "*"  # sentinel: an unparseable reader could read anything
+_OPAQUE_ALL: Any = object()  # sentinel: an unparseable reader could read anything
+# Test-data directories that are never readers of live_runner names (Pine
+# scripts, intentional syntax errors). Helper code must not live under these.
+_FIXTURE_DIRS = (("tests", "fixtures"), ("tests", "parity", "fixtures"))
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCAN_DIRS = (
     "data_tools",
@@ -71,9 +82,10 @@ def _iter_source_files() -> list[Path]:
             files.extend(
                 path
                 for path in root.rglob("*.py")
-                # Test-data fixtures (Pine scripts, intentional syntax errors)
-                # are never readers of live_runner names.
-                if "fixtures" not in path.relative_to(_REPO_ROOT).parts
+                if not any(
+                    path.relative_to(_REPO_ROOT).parts[: len(prefix)] == prefix
+                    for prefix in _FIXTURE_DIRS
+                )
             )
     return files
 
@@ -88,9 +100,15 @@ def _package_of(path: Path) -> str:
 
 
 def _resolve_dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
-    """Resolve a Name/Attribute chain to a dotted path through import aliases."""
+    """Resolve a Name/Attribute chain to a dotted path through import aliases.
+
+    An unresolvable base falls back to its own name: ``live_runner.daemon.x``
+    can only appear in a module that bound ``live_runner`` somehow, and counting
+    the read anyway is the conservative direction (it can only mark a patch
+    live, never dead).
+    """
     if isinstance(node, ast.Name):
-        return aliases.get(node.id)
+        return aliases.get(node.id) or node.id
     if isinstance(node, ast.Attribute):
         base = _resolve_dotted(node.value, aliases)
         return f"{base}.{node.attr}" if base else None
@@ -277,15 +295,12 @@ def _module_own_reads(
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             loaded.add(node.id)
-        body = getattr(node, "body", None)
-        if (
-            isinstance(body, list)
-            and body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)
-        ):
-            docstring_ids.add(id(body[0].value))
+        if isinstance(node, (ast.Module, *_FUNCTION_NODES, ast.ClassDef)) and node.body:
+            # Only a real docstring (a plain string constant) is excluded;
+            # an f-string first statement is an expression, not a docstring.
+            first = node.body[0]
+            if ast.get_docstring(node) is not None and isinstance(first, ast.Expr):
+                docstring_ids.add(id(first.value))
     strings = {
         node.value
         for node in ast.walk(tree)
@@ -348,8 +363,22 @@ def _recorded_patch(target: Any, name: Any, value: Any) -> tuple[str, str] | Non
     return None
 
 
+def _recorded_delattr(target: Any, name: Any) -> tuple[str, str] | None:
+    """The (module path, attribute) a MonkeyPatch.delattr call targets, if any.
+
+    Same shapes as ``setattr`` minus the value: ``delattr("pkg.mod.attr")`` or
+    ``delattr(module, "attr")``. A deletion nothing reads is as dead as a set.
+    """
+    if isinstance(target, str) and "." in target and not isinstance(name, str):
+        module_path, _, attr = target.rpartition(".")
+        return module_path, attr
+    if isinstance(target, ModuleType) and isinstance(name, str):
+        return getattr(target, "__name__", "") or "", name
+    return None
+
+
 class LiveRunnerPatchGuard:
-    """Records ``MonkeyPatch.setattr`` calls on ``live_runner.*`` modules.
+    """Records ``MonkeyPatch.setattr``/``delattr`` calls on ``live_runner.*`` modules.
 
     Installed for the duration of one test; ``report()`` fails the test when a
     recorded patch names an attribute nothing can read (see module docstring).
@@ -357,28 +386,43 @@ class LiveRunnerPatchGuard:
 
     def __init__(self) -> None:
         self.records: list[tuple[str, str]] = []
-        self._original: Any = None
+        self._original_setattr: Any = None
+        self._original_delattr: Any = None
 
     def install(self) -> None:
-        self._original = pytest.MonkeyPatch.setattr
+        self._original_setattr = pytest.MonkeyPatch.setattr
+        self._original_delattr = pytest.MonkeyPatch.delattr
         records = self.records
-        original = self._original
+        original_setattr = self._original_setattr
+        original_delattr = self._original_delattr
 
-        def _guarded(mp_self: pytest.MonkeyPatch, *args: Any, **kwargs: Any) -> None:
+        def _guarded_setattr(mp_self: pytest.MonkeyPatch, *args: Any, **kwargs: Any) -> None:
             target = args[0] if args else kwargs.get("target")
             name = args[1] if len(args) > 1 else kwargs.get("name")
             value = args[2] if len(args) > 2 else kwargs.get("value", _OMITTED)
             recorded = _recorded_patch(target, name, value)
             if recorded is not None and _is_live_runner_module(recorded[0]):
                 records.append(recorded)
-            return original(mp_self, *args, **kwargs)
+            return original_setattr(mp_self, *args, **kwargs)
 
-        pytest.MonkeyPatch.setattr = _guarded  # type: ignore[assignment]
+        def _guarded_delattr(mp_self: pytest.MonkeyPatch, *args: Any, **kwargs: Any) -> None:
+            target = args[0] if args else kwargs.get("target")
+            name = args[1] if len(args) > 1 else kwargs.get("name", _OMITTED)
+            recorded = _recorded_delattr(target, name)
+            if recorded is not None and _is_live_runner_module(recorded[0]):
+                records.append(recorded)
+            return original_delattr(mp_self, *args, **kwargs)
+
+        pytest.MonkeyPatch.setattr = _guarded_setattr  # type: ignore[assignment]
+        pytest.MonkeyPatch.delattr = _guarded_delattr  # type: ignore[assignment]
 
     def uninstall(self) -> None:
-        if self._original is not None:
-            pytest.MonkeyPatch.setattr = self._original  # type: ignore[method-assign]
-            self._original = None
+        if self._original_setattr is not None:
+            pytest.MonkeyPatch.setattr = self._original_setattr  # type: ignore[method-assign]
+            self._original_setattr = None
+        if self._original_delattr is not None:
+            pytest.MonkeyPatch.delattr = self._original_delattr  # type: ignore[method-assign]
+            self._original_delattr = None
 
     def report(self) -> None:
         """Fail listing every recorded patch that nothing reads."""
@@ -395,8 +439,15 @@ class LiveRunnerPatchGuard:
                     # (importlib.reload-style tests do); re-importing is what
                     # the patch itself would have done anyway.
                     module = importlib.import_module(module_path)
-                except Exception:
-                    continue  # cannot inspect -> do not fail
+                except Exception as exc:
+                    # A skipped inspection must be visible: a dead patch here
+                    # would survive silently otherwise.
+                    warnings.warn(
+                        f"live_patch_guard: cannot inspect {module_path} "
+                        f"({exc}); its recorded patches go unchecked",
+                        stacklevel=2,
+                    )
+                    continue
             if not patch_target_is_live(module, name):
                 dead.append(f"{module_path}.{name}")
         if dead:
