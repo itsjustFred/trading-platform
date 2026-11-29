@@ -237,7 +237,9 @@ class MT5HTMLImporter(BaseImporter):
         if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
             html_text = raw_bytes.decode("utf-16", errors="replace")
         else:
-            html_text = raw_bytes.decode("utf-8", errors="replace")
+            # utf-8-sig also accepts plain UTF-8 and strips a UTF-8 BOM,
+            # which would otherwise stick to the first cell's label.
+            html_text = raw_bytes.decode("utf-8-sig", errors="replace")
         soup = BeautifulSoup(html_text, kwargs.pop("features", "lxml"))
 
         decimal_comma = self._detect_report_locale(soup)
@@ -966,8 +968,9 @@ class MT5HTMLImporter(BaseImporter):
             # importer boundary. A net swap credit therefore yields a
             # negative fee. ``meta`` keeps the raw MT5-signed values.
             fees = -(commission + swap)
-            # A net-zero fee is still a fee: None means both fee columns
-            # were absent from the report, not that they cancelled out.
+            # A net-zero fee is stored as 0.0; None is reserved for reports
+            # without fee columns at all, so "no fee data" is never
+            # conflated with "fees cancelled out".
             fees_field = (
                 fees if (col_commission is not None or col_swap is not None) else None
             )

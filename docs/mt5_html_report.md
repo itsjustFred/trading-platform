@@ -72,12 +72,18 @@ A report is one or more HTML `<table>` elements:
   `Richtung` (`in`/`out`); a missing `Typ` column or an unrecognised entry
   type fails the import.
 - **Fees:** MT5 signs costs negative, so `fees = -(commission + swap)` —
-  positive means cost. Raw signed values stay in `Trade.meta`.
+  positive means cost. Raw signed values stay in `Trade.meta`. `fees` is
+  `None` only when the report has no fee columns at all; present columns
+  that net to zero yield `0.0` (the retired XLSX importer collapsed exact
+  zero to `None`).
 - **Numbers:** German reports use `1.234,56` formatting; the report locale is
-  detected table-wide (`detect_decimal_comma`) before parsing SL/TP cells.
+  detected table-wide (`detect_decimal_comma_evidence`) before parsing
+  SL/TP cells.
 - **Timestamps:** naive report times are resolved via `--source-timezone`
   (IANA) or `--broker-clock` (named broker server clock, e.g.
-  `dukascopy_mt5_forex`); never assumed UTC.
+  `dukascopy_mt5_forex`). With neither given the importer warns and reads
+  the wall time as UTC — correct only for reports whose server clock is
+  UTC; always pass a clock for real broker exports.
 - **Refusals:** non-HTML input (including `.xlsx`) is rejected with a clear
   error — export the report as HTML from the Strategy Tester.
 

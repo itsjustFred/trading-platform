@@ -676,3 +676,24 @@ class TestTradeDealColumnRequired:
         )
         with pytest.raises(ValueError, match="Trade\\|Deal"):
             MT5HTMLImporter._build_trades(table, {})
+
+
+class TestUtf8Bom:
+    def test_utf8_bom_report_is_decoded(self, tmp_path):
+        src = _sample_path().read_text(encoding="utf-8")
+        bom_path = tmp_path / "bom.htm"
+        bom_path.write_bytes(b"\xef\xbb\xbf" + src.encode("utf-8"))
+        ref = MT5HTMLImporter().load(bom_path)
+        assert ref.source_framework == "mt5_html"
+        assert ref.trades
+
+
+class TestInitialCapitalFallback:
+    def test_missing_capital_warns_and_uses_default(self, caplog):
+        from tests.validation.data_factory import make_reference
+        from validation.reference import resolve_initial_capital
+
+        ref = make_reference([])
+        with caplog.at_level("WARNING", logger="validation.reference"):
+            assert resolve_initial_capital(ref) == pytest.approx(100_000.0)
+        assert "initial_capital" in caplog.text
