@@ -291,6 +291,12 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         else:
             kwargs["delay"] = True
         super().__init__(*args, **kwargs)
+        if not getattr(self, "delay", False):
+            # A stdlib signature change could have retargeted the forced
+            # write; fail loudly here rather than opening the file eagerly.
+            raise RuntimeError(
+                "_LazyRotatingFileHandler failed to force delay=True"
+            )
         self._warned = False
         self._open_failed = False
         self._open_failed_at = 0.0
