@@ -671,3 +671,50 @@ def test_load_strategy_meta_strict_returns_empty_for_missing_file(tmp_path: Path
     assert load_strategy_meta_strict(
         strategies_dir / "missing.py", strategies_dir
     ) == {}
+
+
+def test_load_strategy_meta_strict_raises_on_literal_eval_failure(tmp_path: Path) -> None:
+    """``STRATEGY_META = object()`` is present but not a literal: strict must
+    raise, not return ``{}`` and let the run proceed on overrides alone."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "call_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "call_meta.py").write_text(
+        "STRATEGY_META = object()\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="not a literal dict"):
+        load_strategy_meta_strict(strategy_dir / "call_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_augmented_assignment(tmp_path: Path) -> None:
+    """``STRATEGY_META += ...`` cannot be resolved to a literal dict — even
+    after a valid literal assignment, whose keys it would silently drop."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "aug_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "aug_meta.py").write_text(
+        "STRATEGY_META = {'a': 1}\nSTRATEGY_META += {'b': 2}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="augmented assignment"):
+        load_strategy_meta_strict(strategy_dir / "aug_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_last_assignment_wins(tmp_path: Path) -> None:
+    """A rebound STRATEGY_META resolves to the last literal, like the module."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "rebind_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "rebind_meta.py").write_text(
+        "STRATEGY_META = {'a': 1}\nSTRATEGY_META = {'b': 2}\n",
+        encoding="utf-8",
+    )
+
+    assert load_strategy_meta_strict(
+        strategy_dir / "rebind_meta.py", strategy_dir
+    ) == {"b": 2}

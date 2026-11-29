@@ -2761,11 +2761,15 @@ def _portfolio_summary_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 account_capital=account_capital,
             ),
         }
-    cagr = _safe_float(stats.get("cagr"), 0.0)
-    max_drawdown = abs(_safe_float(stats.get("max_drawdown"), 0.0))
-    net_profit = _safe_float(stats.get("net_profit"), 0.0)
-    total_return = _safe_float(stats.get("total_return"), 0.0)
-    win_rate = _normalize_win_rate(stats.get("win_rate")) or 0.0
+    # None stays None: combined_stats carries null for a metric the producer
+    # named in undefined_metrics, and coercing it to 0.0 here would publish a
+    # fabricated measurement that sorts as measured zero.
+    cagr = _optional_float(stats.get("cagr"))
+    max_drawdown_raw = _optional_float(stats.get("max_drawdown"))
+    max_drawdown = abs(max_drawdown_raw) if max_drawdown_raw is not None else None
+    net_profit = _optional_float(stats.get("net_profit"))
+    total_return = _optional_float(stats.get("total_return"))
+    win_rate = _normalize_win_rate(stats.get("win_rate"))
     p_value = _optional_float(stats.get("p_value"))
     components = payload.get("components") if isinstance(payload.get("components"), list) else []
     return {
@@ -2774,16 +2778,22 @@ def _portfolio_summary_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "account_capital": account_capital,
         "strategy_count": len(components),
         "total_return": total_return,
-        "sharpe_ratio": round(_safe_float(stats.get("sharpe"), 0.0), 6),
-        "sharpe": round(_safe_float(stats.get("sharpe"), 0.0), 3),
-        "cagr": round(cagr * 100.0, 2),
+        "sharpe_ratio": _round_optional(_optional_float(stats.get("sharpe")), 6),
+        "sharpe": _round_optional(_optional_float(stats.get("sharpe")), 3),
+        "cagr": _round_optional(cagr * 100.0 if cagr is not None else None, 2),
         "max_drawdown": max_drawdown,
-        "max_drawdown_pct": round(max_drawdown * 100.0, 2),
-        "net_profit": round(net_profit, 2),
-        "net_profit_pct": round(net_profit / account_capital * 100, 2) if account_capital else 0.0,
+        "max_drawdown_pct": _round_optional(
+            max_drawdown * 100.0 if max_drawdown is not None else None, 2
+        ),
+        "net_profit": _round_optional(net_profit, 2),
+        "net_profit_pct": _round_optional(
+            net_profit / account_capital * 100 if net_profit is not None else None, 2
+        ),
         "psr": stats.get("psr"),
         "p_value": round(p_value, 6) if p_value is not None else None,
-        "win_rate": round(win_rate * 100.0, 2),
+        "win_rate": _round_optional(
+            win_rate * 100.0 if win_rate is not None else None, 2
+        ),
         "trade_count": int(_safe_float(stats.get("trade_count"), len(normalized_trades))),
         "equity_mini": _portfolio_equity_preview(payload.get("combined_equity", []), limit=50),
         "created_at": str(payload.get("created_at", "")),
@@ -3790,13 +3800,17 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
     timeframe = normalize_timeframe(str(meta.get("timeframe") or ""))
     start = str(meta.get("start_date") or "")
     end = str(meta.get("end_date") or "")
-    total_return_decimal = _safe_float(meta.get("total_return"), 0.0)
+    total_return_decimal = _optional_float(meta.get("total_return"))
     total_pnl = _safe_float(meta.get("total_pnl"), 0.0)
     initial_capital = _safe_float(meta.get("initial_capital"), 0.0)
     net_profit_pct = (
         total_pnl / initial_capital * 100.0
         if initial_capital > 0
-        else total_return_decimal * 100.0
+        else (
+            total_return_decimal * 100.0
+            if total_return_decimal is not None
+            else None
+        )
     )
     # An undefined CAGR (ruined run, #132) stays undefined: falling back to the
     # total return would publish a measured-looking annualised figure.
@@ -3808,7 +3822,7 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
     sharpe_ratio = _optional_float(meta.get("sharpe_ratio"))
     psr = _optional_float(meta.get("psr"))
     p_value = _optional_float(meta.get("p_value"))
-    max_drawdown_decimal = abs(_safe_float(meta.get("max_drawdown"), 0.0))
+    max_drawdown_decimal = _magnitude_or_none(meta.get("max_drawdown"))
     trade_count = max(int(meta.get("trade_count", 0) or 0), 0)
     backtest_id = str(meta.get("id") or "").strip()
     win_rate = _normalize_win_rate(meta.get("win_rate"))
@@ -3832,9 +3846,13 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
         "sharpe": sharpe_ratio,
         "sharpe_ratio": sharpe_ratio,
         "cagr": round(cagr_decimal * 100.0, 2) if cagr_decimal is not None else None,
-        "max_drawdown_pct": round(max_drawdown_decimal * 100.0, 2),
+        "max_drawdown_pct": (
+            round(max_drawdown_decimal * 100.0, 2)
+            if max_drawdown_decimal is not None
+            else None
+        ),
         "net_profit": round(total_pnl, 6),
-        "net_profit_pct": round(net_profit_pct, 2),
+        "net_profit_pct": _round_optional(net_profit_pct, 2),
         "psr": _round_optional(psr, 4),
         "p_value": _round_optional(p_value, 6),
         "win_rate": round(win_rate, 6) if win_rate is not None else None,
@@ -7400,6 +7418,7 @@ def _portfolio_contribution_payload(
     max_drawdown = _folded_metric(bucket, "max_drawdown")
     metric_win_rate = _folded_metric(bucket, "win_rate")
     cagr = _folded_metric(bucket, "cagr")
+    total_return = _folded_metric(bucket, "total_return")
     display_value = _portfolio_contribution_display_value(
         bucket, group, str(bucket.get("group_value") or "")
     )
@@ -7426,6 +7445,7 @@ def _portfolio_contribution_payload(
         "p_value": _round_optional(p_value, 6),
         "max_drawdown": _round_optional(max_drawdown, 6),
         "cagr": _round_optional(cagr, 6),
+        "total_return": _round_optional(total_return, 6),
         "pnl_total": round(pnl_value, 6),
         "pnl_contribution": round(pnl_value, 6),
         "pnl_contribution_pct": round(pnl_pct, 3),

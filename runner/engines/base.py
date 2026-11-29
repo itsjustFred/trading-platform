@@ -376,11 +376,16 @@ def resolve_strategy_parameters(
     resolved = Path(strategy_path).resolve()
     try:
         # The run already trusts this explicit path (it is about to be imported
-        # by load_strategy_module); allow metadata reads outside the default
-        # strategy tree by containing to the file's own directory. Metadata
-        # that cannot be loaded is a hard failure: running on overrides alone
-        # would silently drop every STRATEGY_META.parameters default.
+        # by load_strategy_module), so the strict loader's containment check is
+        # satisfied vacuously by pinning it to the file's own directory — the
+        # same convention read_strategy_source documents. Metadata that cannot
+        # be loaded is a hard failure: running on overrides alone would
+        # silently drop every STRATEGY_META.parameters default.
         meta = load_strategy_meta_strict(resolved, resolved.parent)
+    except ValueError:
+        # Already names the strategy path and the cause; wrapping it again
+        # would only duplicate both ("cannot resolve ...: cannot load ...").
+        raise
     except Exception as exc:  # except-kind: propagate - re-raised as a named strategy error
         raise ValueError(
             f"cannot resolve strategy parameters for {resolved}: {exc}"

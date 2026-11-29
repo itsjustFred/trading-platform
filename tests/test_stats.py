@@ -1381,3 +1381,48 @@ def test_psr_formula_rejects_non_finite_inputs():
     assert _psr_formula(0.5, 0.0, 100, 0.0, math.inf) is None
     assert _psr_formula(math.nan, 0.0, 100, 0.0, 3.0) is None
     assert _psr_formula(0.5, 0.0, 100, 0.0, 3.0) is not None
+
+
+def test_psr_formula_rejects_non_finite_inputs_at_entry():
+    """inf skew AND kurt must yield None at the entry guard.
+
+    Every non-finite input also propagates into ``denom_inner``/``z``, so the
+    downstream checks happen to reject the same cases today — the entry check
+    is the contract that keeps that true if the formula is ever rearranged.
+    """
+    import math
+
+    from runner.stats import _psr_formula
+
+    assert _psr_formula(0.0, 0.0, 100, math.inf, math.inf) is None
+    assert _psr_formula(math.inf, 0.0, 100, 0.0, 3.0) is None
+
+
+def test_one_sided_p_value_empty_input_is_conservative_one():
+    """The pinned 1.0 fallback: empty input is 'no evidence', never 0."""
+    from runner.stats import _one_sided_p_value
+
+    assert _one_sided_p_value([]) == 1.0
+
+
+def test_psr_helper_none_result_is_named_undefined(monkeypatch):
+    """A PSR helper returning None must name 'psr' in undefined_metrics.
+
+    An unnamed null resolves to the consumer's default via
+    ``resolve_defined_stat``, which reads as a measured value — the same
+    failure the ``_safe_qs`` naming exists to prevent.
+    """
+    import runner.stats as stats_module
+
+    monkeypatch.setattr(stats_module, "_probabilistic_sharpe", lambda *a, **k: None)
+    monkeypatch.setattr(
+        stats_module, "_probabilistic_sharpe_manual", lambda *a, **k: None
+    )
+    curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
+
+    stats = compute_stats([], equity_curve=curve)
+
+    # to_dict omits a null psr unless the run was ruined; the undefined name
+    # is what consumers key on, and .get() reads the absent key as null.
+    assert stats.get("psr") is None
+    assert "psr" in stats["undefined_metrics"]

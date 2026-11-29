@@ -283,22 +283,33 @@ def _strategy_meta_literal(source: str) -> dict[str, Any] | None:
         tree = ast.parse(source)
     except SyntaxError:
         return None
+    meta: dict[str, Any] | None = None
     for node in tree.body:
         targets: list[ast.expr] = []
         if isinstance(node, ast.Assign):
             targets = node.targets
         elif isinstance(node, ast.AnnAssign):
             targets = [node.target]
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
         if not any(
             isinstance(target, ast.Name) and target.id == "STRATEGY_META" for target in targets
         ):
             continue
+        if isinstance(node, ast.AugAssign):
+            # `STRATEGY_META += ...` mutates a binding the literal reader
+            # cannot resolve; skipping it would look like "no metadata".
+            return None
         try:
             value = ast.literal_eval(node.value)
         except (ValueError, TypeError):
             return None
-        return dict(value) if isinstance(value, dict) else None
-    return None
+        if not isinstance(value, dict):
+            return None
+        # Last assignment wins, matching module semantics: an earlier literal
+        # is not the metadata the module would actually expose.
+        meta = dict(value)
+    return meta
 
 
 def _read_source(path: Path) -> str | None:
@@ -387,16 +398,27 @@ def load_strategy_meta_strict(
         raise ValueError(
             f"cannot load strategy metadata for {path}: invalid Python syntax ({exc})"
         ) from exc
+    meta: dict[str, Any] | None = None
     for node in tree.body:
         targets: list[ast.expr] = []
         if isinstance(node, ast.Assign):
             targets = node.targets
         elif isinstance(node, ast.AnnAssign):
             targets = [node.target]
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
         if not any(
             isinstance(target, ast.Name) and target.id == "STRATEGY_META" for target in targets
         ):
             continue
+        if isinstance(node, ast.AugAssign):
+            # An augmented assignment cannot be resolved to a literal dict
+            # statically; treating it as "no metadata" would let the run
+            # proceed on overrides alone.
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META "
+                "uses an augmented assignment, not a literal dict"
+            )
         try:
             value = ast.literal_eval(node.value)
         except (ValueError, TypeError) as exc:
@@ -408,8 +430,9 @@ def load_strategy_meta_strict(
             raise ValueError(
                 f"cannot load strategy metadata for {path}: STRATEGY_META is not a dict"
             )
-        return dict(value)
-    return {}
+        # Last assignment wins, matching module semantics.
+        meta = dict(value)
+    return meta if meta is not None else {}
 
 
 def read_strategy_source(path: Path, strategies_dir: Path | None = None) -> str | None:

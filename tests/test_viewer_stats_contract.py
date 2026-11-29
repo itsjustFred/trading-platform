@@ -496,6 +496,33 @@ def test_quick_stats_keep_undefined_ratios_absent():
     assert payload["max_drawdown_pct"] == 0
 
 
+def test_quick_stats_keep_undefined_drawdown_absent():
+    """A null ``max_drawdown_pct`` is unmeasured, not a measured 0% drawdown.
+
+    ``_safe_float`` used to fold the persisted null into ``0.0``, so the list
+    card showed a flat curve for a run whose drawdown was never computed.
+    """
+    from viewer import core
+
+    payload = core._quick_stats_and_equity(
+        _trades(),
+        100000.0,
+        "2021-01-01",
+        "2021-02-01",
+        cached_stats={
+            "total_pnl": 100.0,
+            "sharpe_ratio": 0.5,
+            "cagr": 0.1,
+            "max_drawdown_pct": None,
+            "psr": 0.9,
+            "p_value": 0.03,
+            "undefined_metrics": ["max_drawdown_pct"],
+        },
+    )
+
+    assert payload["max_drawdown_pct"] is None
+
+
 def test_backtest_all_item_preserves_an_undefined_cagr():
     """The list card must not turn a missing CAGR into a measured 0.00%.
 

@@ -4560,6 +4560,152 @@ def test_measured_sort_field_sets_cover_every_numeric_sort_field():
     }
 
 
+def test_measured_sort_fields_match_published_payload_keys():
+    """Every measured sort field must be a key its producer actually emits.
+
+    The allow-list pins above guard drift in the sets themselves; this pins
+    parity with the payloads the sort reads — a field the producer never
+    publishes would sort every row as unmeasured, and a published metric
+    missing from the set sorts its nulls as fabricated zeroes.
+    """
+    import viewer.main as viewer_app_module
+    from shared import database as shared_database
+
+    portfolio_summary = viewer_app_module._portfolio_summary_from_payload(
+        {
+            "id": "pf-parity",
+            "name": "parity",
+            "components": [],
+            "combined_stats": {},
+            "trades": [],
+        }
+    )
+    assert (
+        viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS
+        <= set(portfolio_summary)
+    )
+
+    backtest_row = shared_database._backtest_metadata_payload(
+        SimpleNamespace(
+            id="bt-parity",
+            engine="vectorbt",
+            strategies=["Parity"],
+            notes="",
+            tags_json=[],
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+            stats={},
+            backtest_start=None,
+            backtest_end=None,
+            created_at=None,
+            equity_curve=[],
+        ),
+        3,
+    )
+    assert (
+        viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS <= set(backtest_row)
+    )
+
+
+def test_portfolio_list_preserves_unmeasured_metrics_as_null(
+    viewer_client, monkeypatch, tmp_path
+):
+    """combined_stats nulls must reach the list payload as null.
+
+    ``_safe_float(stats.get(key), 0.0)`` used to publish a fabricated 0.0, so
+    an unmeasured Sharpe/CAGR sorted as a measured zero instead of last.
+    """
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "pf-unmeasured.json").write_text(
+        json.dumps(
+            {
+                "id": "pf-unmeasured",
+                "name": "Unmeasured",
+                "created_at": "2026-03-07T15:00:00Z",
+                "account_capital": 100000.0,
+                "components": [],
+                "trades": [],
+                "combined_stats": {
+                    "sharpe": None,
+                    "sortino": None,
+                    "cagr": None,
+                    "max_drawdown": None,
+                    "net_profit": None,
+                    "win_rate": None,
+                    "total_return": None,
+                    "psr": None,
+                    "p_value": None,
+                    "undefined_metrics": [
+                        "sharpe_ratio",
+                        "cagr",
+                        "max_drawdown_pct",
+                        "total_return",
+                        "total_pnl",
+                        "win_rate",
+                        "psr",
+                        "p_value",
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (portfolios_dir / "pf-measured.json").write_text(
+        json.dumps(
+            {
+                "id": "pf-measured",
+                "name": "Measured",
+                "created_at": "2026-03-08T15:00:00Z",
+                "account_capital": 100000.0,
+                "components": [],
+                "trades": [],
+                "combined_stats": {
+                    "sharpe": 0.5,
+                    "cagr": 0.1,
+                    "max_drawdown": -0.2,
+                    "net_profit": 1000.0,
+                    "win_rate": 0.6,
+                    "total_return": 0.1,
+                    "psr": 0.9,
+                    "p_value": 0.04,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    desc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    rows = desc.json()
+    assert [row["id"] for row in rows] == ["pf-measured", "pf-unmeasured"]
+
+    asc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [row["id"] for row in asc.json()] == ["pf-measured", "pf-unmeasured"]
+
+    unmeasured = next(row for row in rows if row["id"] == "pf-unmeasured")
+    for key in (
+        "sharpe_ratio",
+        "sharpe",
+        "cagr",
+        "max_drawdown",
+        "max_drawdown_pct",
+        "total_return",
+        "win_rate",
+        "net_profit",
+        "net_profit_pct",
+        "p_value",
+    ):
+        assert unmeasured[key] is None, key
+
+
 def test_backtests_run_returns_400_for_unloadable_strategy_meta(
     viewer_client, monkeypatch, tmp_path
 ):
@@ -4584,7 +4730,7 @@ def test_backtests_run_returns_400_for_unloadable_strategy_meta(
         },
     )
     assert response.status_code == 400
-    assert "cannot resolve strategy parameters" in response.json()["detail"]
+    assert "cannot load strategy metadata" in response.json()["detail"]
 
 
 def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatch):
@@ -5522,6 +5668,7 @@ def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, mon
     assert row["return_contribution"] == pytest.approx(0.09, abs=1e-9)
     assert row["drawdown_contribution"] == pytest.approx(0.06, abs=1e-9)
     assert row["cagr"] == pytest.approx(0.24, abs=1e-9)
+    assert row["total_return"] == pytest.approx(0.18, abs=1e-9)
     assert row["trade_count"] == 1
 
 
@@ -5640,7 +5787,7 @@ def test_portfolio_contributions_without_backtest_publish_null_metrics(
     )
     assert response.status_code == 200
     row = response.json()[0]
-    for key in ("sharpe_ratio", "psr", "p_value", "max_drawdown", "cagr"):
+    for key in ("sharpe_ratio", "psr", "p_value", "max_drawdown", "cagr", "total_return"):
         assert row[key] is None, key
 
 

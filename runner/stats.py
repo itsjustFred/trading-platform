@@ -265,8 +265,12 @@ def compute_stats(
                 )
                 # A failed QS call is unknown, not a measured 0: _safe_qs
                 # names the metric in undefined_metrics so consumers render
-                # n/a and rankers treat it as unrankable.
+                # n/a and rankers treat it as unrankable. The PSR helpers
+                # return None rather than raising, so the None result is
+                # named here — resolve_defined_stat only honours the name.
                 psr = _probabilistic_sharpe(returns_series)
+                if psr is None:
+                    undefined_metrics.add("psr")
         else:
             if return_frequency == "daily" and len(daily_returns) > 1:
                 sharpe_ratio = _sharpe_manual(
@@ -276,6 +280,8 @@ def compute_stats(
                     daily_returns, risk_free_rate, periods_per_year=annualization_periods
                 )
                 psr = _probabilistic_sharpe_manual(daily_returns)
+                if psr is None:
+                    undefined_metrics.add("psr")
             elif return_frequency == UNKNOWN_RETURN_FREQUENCY:
                 pass  # ratios already declared undefined above; p_value is period-free
             else:
