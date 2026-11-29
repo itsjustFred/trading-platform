@@ -838,6 +838,28 @@ def test_a_removed_fakes_contract_module_fails_the_import(
         importlib.reload(skip_report)
 
 
+def test_no_allowed_skip_reason_covers_a_protected_module() -> None:
+    """Every protected module fails closed in ``is_allowed_skip``.
+
+    An ``ALLOWED_SKIPS`` pair whose patterns happened to match the gate's
+    own module or an unclassifiable name must not exempt it — the identity
+    rule is shared with ``is_money_path``.
+    """
+    reasons = [
+        "needs TP_TEST_OHLCV_DIR",
+        "differential real-data slice",
+        "vectorbt has no protective exits",
+    ]
+    for module in (
+        "tests.fakes.test_alpaca",
+        "tests.fakes.helpers",
+        "tests.test_ci_skip_report",
+        "TestBracket",
+    ):
+        for reason in reasons:
+            assert not is_allowed_skip(module, reason), (module, reason)
+
+
 def test_is_allowed_skip_is_scoped_to_the_emitting_module() -> None:
     trade_engine = "tests.test_trade_engine"
     diff_ref = "tests.test_differential_reference_strategies"

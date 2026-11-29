@@ -300,9 +300,10 @@ def is_money_path(module: str) -> bool:
 
 
 def is_allowed_skip(module: str, reason: str) -> bool:
-    # The broker fakes' contract tests are the money path's tripwire: no
-    # reason-scoped exemption may ever cover them.
-    if _is_fakes_module(module):
+    # Protected modules — the broker fakes' contract tests (the money
+    # path's tripwire), the gate's own tests, unclassifiable names — may
+    # never be exempted by a reason-scoped allowance.
+    if _is_protected_module(module):
         return False
     return any(
         module_pattern.search(module) and reason_pattern.search(reason)
