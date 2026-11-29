@@ -53,13 +53,14 @@ def serialize_meta_value(value: Any) -> Any | None:
 def resolve_max_position_exposure_pct(explicit: float | None, asset_class: str) -> float:
     """Cap on notional as a fraction of equity; default 100% on every asset class.
 
-    Maintainer decision 2026-11-29 (improvement-run N01): unset defaults to
-    ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) regardless of asset class, the
-    same default live deployments and the native engine get from
-    ``RiskConfig.max_notional_per_trade``. An explicit positive value passes
-    through unchanged. Values above 1 are leverage: configurable on the
-    native engine and live paths, while the frozen vectorbt and pynecore
-    adapters still reject per-position caps above 1 (pre-existing).
+    Frozen-engine rule (vectorbt/pynecore, removed by #490): unset defaults
+    to ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) regardless of asset class —
+    the old equities-100%/other-20% differentiation is gone. The native
+    engine and signal replay resolve unset to the ``max_leverage`` bound
+    instead, and live deployments resolve it to 1.0 via
+    ``effective_max_notional_per_trade``. An explicit positive value passes
+    through unchanged. Values above 1 are leverage: the frozen adapters
+    still reject per-position caps above 1 (pre-existing).
     ``asset_class`` is retained for call-site compatibility; the default no
     longer differentiates by class.
     """

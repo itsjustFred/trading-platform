@@ -71,7 +71,7 @@ def test_empty_settings_build_the_dataclass_defaults() -> None:
         max_positions=5,
         default_sl_atr_multiplier=2.0,
         fallback_stop_pct=0.02,
-        max_notional_per_trade=DEFAULT_MAX_NOTIONAL_PER_TRADE,
+        max_notional_per_trade=None,
         allow_fallback_stop=True,
         reject_missing_stop=False,
     )
@@ -128,6 +128,10 @@ def test_from_settings_maps_every_dataclass_field() -> None:
             override: object = not default
         elif isinstance(default, int):
             override = default + 1
+        elif default is None:
+            # Optional fields (max_notional_per_trade unset = None) still
+            # need an explicit override to prove the mapping carries it.
+            override = 0.5
         else:
             override = default * 2
         config = RiskConfig.from_settings({field_info.name: override})
@@ -642,12 +646,13 @@ def test_risk_engine_fallback_stop_rejects_unknown_action(action) -> None:
 
 
 def test_backtest_and_live_share_one_notional_default() -> None:
-    """Improvement-run N01 resolved the G03 divergence: one default everywhere.
-
-    Live deployments, the native backtest engine and the vectorbt/pynecore
-    resolver all resolve an unset notional cap to
-    ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0). Values above 1 stay
-    configurable on every path.
-    """
+    """Improvement-run N01 + semantics follow-up: ``DEFAULT_MAX_NOTIONAL_PER_TRADE``
+    is the single source for the paths whose unset cap is a fixed 1.0 —
+    live deployments (resolved by ``effective_max_notional_per_trade``)
+    and the frozen vectorbt/pynecore resolver. ``RiskConfig`` itself keeps
+    ``None`` for unset; the native engine and signal replay resolve unset
+    to the ``max_leverage`` bound instead (pinned in
+    ``tests/test_notional_cap_default.py``)."""
     assert BACKTEST_MAX_NOTIONAL_PER_TRADE == DEFAULT_MAX_NOTIONAL_PER_TRADE
-    assert RiskConfig().max_notional_per_trade == DEFAULT_MAX_NOTIONAL_PER_TRADE == 1.0
+    assert DEFAULT_MAX_NOTIONAL_PER_TRADE == 1.0
+    assert RiskConfig().max_notional_per_trade is None

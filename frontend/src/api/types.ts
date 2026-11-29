@@ -49,6 +49,7 @@ export interface RunBacktestRequest {
   end: string;
   capital: number;
   risk_per_trade_pct?: number;
+  max_position_pct?: number;
   max_leverage?: number;
   modeling_resolution?: string;
   parameters?: Record<string, number | string>;

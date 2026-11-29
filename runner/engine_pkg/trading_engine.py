@@ -71,13 +71,15 @@ logger = logging.getLogger(__name__)
 #: parameter: strategy ``parameters`` must not rewrite engine risk policy.
 TRADE_ENGINE_MAX_POSITIONS = 5
 
-#: The native backtest engine's per-trade notional ceiling, as a fraction of
-#: balance. Maintainer decision 2026-11-29 (improvement-run N01): 1.0 (100 %)
-#: on every path, the same default live deployments get from
-#: ``RiskConfig.max_notional_per_trade`` — the two share
-#: ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` so they cannot drift again (the
-#: improvement-run G03 / #431 / #318 divergence is resolved). The leverage /
-#: margin policy is still applied afterwards on free margin (#347).
+#: The native backtest engine's ``RiskConfig`` notional fallback, as a
+#: fraction of balance — shared with the live default via
+#: ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` so the two cannot drift again
+#: (improvement-run G03 / #431 / #318 resolved by N01). It is a dormant
+#: fallback: sizing always passes an explicit caller ceiling — the
+#: ``max_position_exposure_pct`` value, or ``math.inf`` when unset, because
+#: an unset cap means "bounded by ``max_leverage``" on this engine
+#: (maintainer decision 2026-11-29, N01 follow-up), with the leverage /
+#: margin policy applied afterwards on free margin (#347).
 BACKTEST_MAX_NOTIONAL_PER_TRADE = DEFAULT_MAX_NOTIONAL_PER_TRADE
 
 
@@ -300,19 +302,15 @@ class TradeEngine:
         self._risk_enabled = configured_risk_pct > 0
         # B4 (16-E remainder): BacktestConfig folds the deprecated alias
         # into max_position_exposure_pct at construction (with warning), so
-        # only the canonical field is read here. Before N01 unset resolved
-        # to None ("leverage-only"); it now resolves to the shared 1.0
-        # default, named explicitly below.
+        # only the canonical field is read here. Unset stays None — the
+        # per-position notional ceiling is then bounded by ``max_leverage``
+        # on free margin (#347), the maintainer-decided backtest semantics
+        # (improvement-run N01 follow-up): every strategy may take as much
+        # as it needs, even above 100% with leverage. An explicit value
+        # always wins.
         _position_cap = self.config.max_position_exposure_pct
-        # Unset resolves to the shared 1.0 default (improvement-run N01):
-        # the notional ceiling applies on every path, live and backtest alike.
-        # Leverage above 1x requires an explicit max_position_exposure_pct,
-        # matching the live rule where values > 1 stay configurable and are
-        # bounded by the broker maximum.
         self._max_position_exposure_pct = (
-            float(_position_cap)
-            if _position_cap is not None
-            else DEFAULT_MAX_NOTIONAL_PER_TRADE
+            float(_position_cap) if _position_cap is not None else None
         )
         max_total_exposure = RiskConfig().max_total_exposure
         max_leverage = float(self.config.max_leverage or 1.0)
@@ -710,7 +708,7 @@ class TradeEngine:
         shares: float,
         *,
         entry_price: float,
-        exposure_limit: float,
+        exposure_limit: float | None,
         lot_step: float,
         cap_by_leverage: bool = True,
     ) -> float:
@@ -726,6 +724,8 @@ class TradeEngine:
         """
         exposure_qty_cap = (
             self._sizing_equity * exposure_limit / float(entry_price)
+            if exposure_limit is not None
+            else math.inf
         )
         shares = min(shares, exposure_qty_cap)
         if cap_by_leverage:
@@ -1108,11 +1108,15 @@ class TradeEngine:
                 ),
                 # #347: only the realized-cash exposure cap goes into the
                 # risk engine; the leverage/margin ceiling is applied
-                # afterwards on free margin. N01: the cap defaults to 1.0
-                # (DEFAULT_MAX_NOTIONAL_PER_TRADE) and ``exposure_limit``
-                # is typed non-optional, so it is a real ceiling on every
-                # path — the post-cap is the real leverage bound.
-                max_notional_per_trade=exposure_limit,
+                # afterwards on free margin. With no exposure cap there is
+                # no engine-level ceiling — math.inf is the documented
+                # "uncapped" value (the post-cap is the real leverage bound).
+                # N01 follow-up: unset means bounded by ``max_leverage``,
+                # restored deliberately — the maintainer wants every
+                # strategy to size up to its declared leverage.
+                max_notional_per_trade=(
+                    exposure_limit if exposure_limit is not None else math.inf
+                ),
                 max_positions=estimate_max_positions,
                 max_total_exposure=estimate_max_exposure,
             )
