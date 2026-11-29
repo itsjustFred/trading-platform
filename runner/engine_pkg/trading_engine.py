@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 import pandas as pd
 
-from risk.config import RiskConfig
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from risk.models import SizedOrder, TradeSignal
 from runner.engine_pkg._time import to_iso_utc
@@ -72,13 +72,13 @@ logger = logging.getLogger(__name__)
 TRADE_ENGINE_MAX_POSITIONS = 5
 
 #: The native backtest engine's per-trade notional ceiling, as a fraction of
-#: balance. It deliberately differs from the live default
-#: (``RiskConfig.max_notional_per_trade`` = 0.20): the backtest engine's
-#: leverage/margin policy is applied afterwards on free margin (#347), so this
-#: config value is a documented fallback rather than an active cap. Whether the
-#: backtest should use the live 0.20 instead is an OPEN maintainer decision
-#: (improvement-run G03, #431, #318) — the value is unchanged on purpose.
-BACKTEST_MAX_NOTIONAL_PER_TRADE = 1.0
+#: balance. Maintainer decision 2026-11-29 (improvement-run N01): 1.0 (100 %)
+#: on every path, the same default live deployments get from
+#: ``RiskConfig.max_notional_per_trade`` — the two share
+#: ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` so they cannot drift again (the
+#: improvement-run G03 / #431 / #318 divergence is resolved). The leverage /
+#: margin policy is still applied afterwards on free margin (#347).
+BACKTEST_MAX_NOTIONAL_PER_TRADE = DEFAULT_MAX_NOTIONAL_PER_TRADE
 
 
 def _floor_to_lot_grid(size: float, lot_step: float) -> float:
@@ -304,8 +304,15 @@ class TradeEngine:
         # fallback is gone — unset means the RiskConfig default, named
         # explicitly.
         _position_cap = self.config.max_position_exposure_pct
+        # Unset resolves to the shared 1.0 default (improvement-run N01):
+        # the notional ceiling applies on every path, live and backtest alike.
+        # Leverage above 1x requires an explicit max_position_exposure_pct,
+        # matching the live rule where values > 1 stay configurable and are
+        # bounded by the broker maximum.
         self._max_position_exposure_pct = (
-            float(_position_cap) if _position_cap is not None else None
+            float(_position_cap)
+            if _position_cap is not None
+            else DEFAULT_MAX_NOTIONAL_PER_TRADE
         )
         max_total_exposure = RiskConfig().max_total_exposure
         max_leverage = float(self.config.max_leverage or 1.0)

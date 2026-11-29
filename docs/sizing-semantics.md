@@ -64,13 +64,19 @@ documented here.
 ## Engine mapping
 
 - **vectorbt / pynecore**: `max_position_exposure_pct` caps the per-position
-  notional (`equity × max_position_exposure_pct`); asset-class defaults apply
-  when unset (equities 100%, other 20%). `risk_per_trade_pct` sizes from the
-  stop distance; the position is filled up to the cap, never beyond.
+  notional (`equity × max_position_exposure_pct`); when unset a single 100%
+  default applies on every asset class — `DEFAULT_MAX_NOTIONAL_PER_TRADE`,
+  the same constant `RiskConfig.max_notional_per_trade` and the native
+  engine use (improvement-run N01, maintainer decision 2026-11-29; the
+  earlier equities-100%/other-20% asset-class split is gone).
+  `risk_per_trade_pct` sizes from the stop distance; the position is filled
+  up to the cap, never beyond.
 - **native (`TradeEngine`)**: the flag caps one position's notional at
-  realized cash `× max_position_exposure_pct`; the aggregate `RiskConfig.max_total_exposure`
+  realized cash `× max_position_exposure_pct`; unset resolves to the same
+  1.0 default, so notional above 100% of equity requires an explicit value.
+  The aggregate `RiskConfig.max_total_exposure`
   remains the risk engine default (`0.05`). `max_leverage` is an independent
-  ceiling, so an omitted position cap preserves the native leverage behavior.
+  ceiling.
   Since #347 the leverage check is MT5-style: the order's margin
   (notional / `max_leverage`) must fit **free margin** — mark-to-market
   equity minus the margin already used by open positions — and an order that

@@ -11972,7 +11972,7 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                     "default_sl_atr_multiplier": 2.0,
                 }
                 if max_notional_per_trade is not None:
-                    # #240: unset keeps the RiskConfig default (0.20).
+                    # #240: unset keeps the RiskConfig default (1.0, N01).
                     risk_config_kwargs["max_notional_per_trade"] = max_notional_per_trade
                 adapter = SignalReplayAdapter(
                     risk_config=RiskConfig(**risk_config_kwargs),

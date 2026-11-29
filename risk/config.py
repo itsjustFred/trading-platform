@@ -21,6 +21,14 @@ from typing import Any
 UNIT_FRACTION = "fraction_of_balance"
 UNIT_QUANTITY = "account_currency_units_of_symbol"
 
+#: Default per-trade notional ceiling: position notional as a fraction of
+#: balance/equity. Maintainer decision 2026-11-29 (improvement-run N01): 1.0
+#: (100 %) on every path — live deployments, single backtests, signal-replay
+#: portfolio runs and optimization runs — configurable on each. This is the
+#: single source: ``RiskConfig.max_notional_per_trade`` and the backtest
+#: engines' unset-default resolution must not drift from it.
+DEFAULT_MAX_NOTIONAL_PER_TRADE: float = 1.0
+
 
 def coerce_setting_float(
     value: Any, *, field_name: str, minimum: float | None = None
@@ -70,7 +78,7 @@ class RiskConfig:
     max_positions: int = 5
     default_sl_atr_multiplier: float = 2.0
     fallback_stop_pct: float = 0.02
-    max_notional_per_trade: float = 0.20
+    max_notional_per_trade: float = DEFAULT_MAX_NOTIONAL_PER_TRADE
     allow_fallback_stop: bool = True
     reject_missing_stop: bool = False
 

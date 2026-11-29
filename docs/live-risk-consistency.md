@@ -50,7 +50,7 @@ Where:
 - `risk_amount = balance * risk_percent`
 - `risk_percent = min(max_risk_per_trade, max_total_exposure - current_exposure)`
 - `position_size = min(position_size, max_notional_per_trade * balance / (entry_price * pip_value))`
-  (notional ceiling, `max_notional_per_trade` as a fraction of the balance, default 0.20;
+  (notional ceiling, `max_notional_per_trade` as a fraction of the balance, default 1.0;
   values above 1 are leverage and are bounded by the broker maximum for the account and
   asset — `min(configured, broker_max_leverage)`, 1x when unknown, #240).
   The notional of one position in account currency is `position_size * entry_price * pip_value`
@@ -145,9 +145,10 @@ Consequence of the corrected notional cap: `RiskConfig` accepts
 maximum for the account and asset (#240; `risk/config.py` validates only
 `> 0`, the effective ceiling is `min(configured, broker_max_leverage)` with an
 undeterminable maximum failing closed to 1x). On a 100-USD account
-0.01 lot EURUSD (~1,100 USD notional) is already above the default 0.20 cap,
-so such entries are refused (below `minVolume`) unless the deployment raises
-`max_notional_per_trade` and the broker maximum allows it.
+0.01 lot EURUSD (~1,100 USD notional) is already above the default 1.0 cap
+on a small account, so such entries are refused (below `minVolume`) unless
+the deployment raises `max_notional_per_trade` above 1 and the broker
+maximum allows it.
 
 ## Single Level Resolver (#125)
 
@@ -332,7 +333,7 @@ bewusst zwei Audit-Zeilen — Klemme und Verweigerung); lässt die
 freie Marge nicht einmal einen Lot-Step zu, wird abgelehnt
 (`broker_leverage_cap`). Die Klemme ist damit ein Backstop gegen eine
 kaputte Größe, keine Platform-Notional-Policy: das Sizing deckelt den
-Notional pro Order bei `max_notional_per_trade` (Default 0.20; `RiskConfig`
+Notional pro Order bei `max_notional_per_trade` (Default 1.0; `RiskConfig`
 erlaubt seit #240 Werte > 1) — die effektive Obergrenze ist
 `min(konfiguriert, broker_max_leverage)`, bei unbestimmtem Broker-Maximum
 fail-closed 1× (`risk.config.effective_max_notional_per_trade`).

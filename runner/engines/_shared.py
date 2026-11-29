@@ -7,7 +7,7 @@ from typing import Any
 
 import pandas as pd
 
-from shared import venue_calendar
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE
 from shared.models import EquityPoint, Trade
 
 
@@ -51,15 +51,19 @@ def serialize_meta_value(value: Any) -> Any | None:
 
 
 def resolve_max_position_exposure_pct(explicit: float | None, asset_class: str) -> float:
-    """Cap on notional as a fraction of equity; asset-class default 20% (100% equities)."""
+    """Cap on notional as a fraction of equity; default 100% on every asset class.
+
+    Maintainer decision 2026-11-29 (improvement-run N01): unset defaults to
+    ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) regardless of asset class, the
+    same default live deployments and the native engine get from
+    ``RiskConfig.max_notional_per_trade``. An explicit positive value passes
+    through unchanged — values above 1 remain leverage and stay configurable.
+    ``asset_class`` is retained for call-site compatibility; the default no
+    longer differentiates by class.
+    """
     if explicit is not None and explicit > 0:
         return float(explicit)
-    # The canonical equity spellings live in shared.venue_calendar — the same
-    # set slippage and the OHLCV store ranking use, so "stock" cannot fall
-    # through to the 20% non-equity cap.
-    if str(asset_class).strip().lower() in venue_calendar.US_EQUITY_ASSET_CLASSES:
-        return 1.0
-    return 0.20
+    return DEFAULT_MAX_NOTIONAL_PER_TRADE
 
 
 def resolve_max_leverage(explicit: float | None) -> float:
