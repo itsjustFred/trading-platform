@@ -1333,6 +1333,12 @@ def _build_requirements(
         symbol = str(raw_symbol or "").strip().upper()
         if not symbol:
             continue
+        # Legacy spellings (US100, US500, ...) resolve to the canonical
+        # pipeline name so coverage checks and the download target the same
+        # dataset the store actually publishes (#488).
+        dukascopy_canonical = _dukascopy_canonical_symbol(symbol)
+        if dukascopy_canonical is not None:
+            symbol = dukascopy_canonical
         validate_dataset_component(symbol, name="symbol")
         for required_timeframe in timeframes:
             validate_dataset_component(required_timeframe, name="timeframe")

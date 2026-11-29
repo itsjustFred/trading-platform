@@ -1400,6 +1400,24 @@ def test_data_download_rejects_unserved_dukascopy_symbol(viewer_client):
     assert "does not serve symbol(s): EURGBP" in message
 
 
+def test_data_download_rejects_malformed_dukascopy_dates(viewer_client):
+    """Non-ISO start/end values fail with 400 before reaching the pipeline (#488)."""
+    for field, bad in (("start", "not-a-date"), ("end", "2026-13-99")):
+        payload = {
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "h1",
+            field: bad,
+        }
+        if field == "start":
+            payload["end"] = "2026-01-31"
+        else:
+            payload["start"] = "2026-01-01"
+        resp = viewer_client.post("/api/data/download", json=payload)
+        assert resp.status_code == 400
+        assert field in resp.json().get("detail", "")
+
+
 def test_dukascopy_pipeline_timeframes_cover_whitelist(viewer_client):
     """Every pipeline-published timeframe must stay requestable through the
     viewer; a new TIMEFRAMES token without a genesis alias would 400 (#488)."""
