@@ -33,10 +33,11 @@ with fake_alpaca_transport(client) as (client, stream, historical):
 `FakeTradingStream.deliver(client)` hands the recorded updates to subscribed
 callbacks; `client.trade_updates` holds them either way.
 
-Known gap: `fake_alpaca_transport` stubs `StockHistoricalDataClient` only.
-The adapter's crypto-bar path constructs `CryptoHistoricalDataClient`
-directly (`live_runner/alpaca_adapter.py`), so a test exercising crypto
-history would hit the real client — keep crypto coverage off this fake.
+`fake_alpaca_transport` also stubs `CryptoHistoricalDataClient`, but the
+stub refuses loudly: the adapter's crypto-bar path constructs it directly
+(`live_runner/alpaca_adapter.py`), so a test exercising crypto history
+fails with `NotImplementedError` rather than reaching the real client —
+keep crypto coverage off this fake.
 
 Key knobs: `mark_prices` (every traded symbol needs one — a missing mark
 raises `KeyError` rather than silently filling at a fabricated price),

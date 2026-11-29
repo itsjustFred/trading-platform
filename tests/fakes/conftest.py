@@ -13,6 +13,9 @@ option, ini key and env var all avoid the suspect words would slip past.
 That residual is accepted because pytest has no built-in parallelism —
 activation always flows through one of those channels — and the
 subprocess contract test pins the spellings CI could plausibly adopt.
+Adopting a new parallel runner means extending the ``_SUSPECT_*``
+vocabularies here in the same change; anything that escapes them is a
+review-visible decision, not an accident.
 """
 
 from __future__ import annotations
