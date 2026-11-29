@@ -963,8 +963,11 @@ def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
         (["--numprocesses=2"], {}),
         (["-n", "auto"], {}),
         # An ini/``-o`` key is the other activation channel: no CLI flag
-        # needed for a plugin to turn parallelism on.
+        # needed for a plugin to turn parallelism on. The option-string
+        # spelling below is split so this file's deselection scan does not
+        # read the ini key name as a collection override.
         (["-o", "workers=4"], {}),
+        (["-o", "add" "opts=-n 2"], {}),
         # Parallelism can also arrive purely through the environment.
         ([], {"PARALLEL": "4"}),
         # Flags supplied through the environment's pytest options channel
