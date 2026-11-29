@@ -117,6 +117,13 @@ def initialize_sentry(
 
     Returns True when the SDK is active. A missing DSN disables Sentry unless
     SENTRY_ENABLED=true was explicitly configured.
+
+    The disabled decision from the env-derived config is cached for the
+    process lifetime (``_ENV_DISABLED``): ``initialize_runtime`` calls this
+    per order, and env does not change mid-process. Mutating SENTRY_* env
+    vars after the first call will not re-enable Sentry - restart instead.
+    An explicit ``config=`` argument bypasses the cache and is always
+    honoured.
     """
 
     global _INITIALIZED, _INITIALIZED_SERVICE, _ENV_DISABLED

@@ -201,3 +201,37 @@ def test_initialize_runtime_only_calls_initialize_sentry() -> None:
     assert isinstance(stmt.value, ast.Call)
     assert isinstance(stmt.value.func, ast.Name)
     assert stmt.value.func.id == "initialize_sentry"
+
+
+def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
+    """Pins the init contract on every Sentry-dependent entry point: dropping
+    the call from an order path would silently lose error reporting for
+    embedders that skip ``main``/``run_daemon``."""
+    import ast
+
+    import live_runner.daemon as daemon
+
+    tree = ast.parse(Path(daemon.__file__).read_text(encoding="utf-8"))
+
+    def calls_initialize_runtime(fn_name: str) -> bool:
+        fn = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == fn_name
+        )
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "initialize_runtime"
+            for node in ast.walk(fn)
+        )
+
+    for entry_point in (
+        "main",
+        "run_daemon",
+        "prepare_order_with_risk",
+        "submit_order_with_risk",
+        "_prepare_claim_and_submit_signal",
+    ):
+        assert calls_initialize_runtime(entry_point), entry_point

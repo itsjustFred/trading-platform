@@ -319,6 +319,8 @@ def get_logger(service: str) -> logging.Logger:
 
     # File handler with rotation; the file itself is created on the first
     # emitted record (see _LazyRotatingFileHandler), not at import time.
+    # ``delay=True`` is load-bearing: without it RotatingFileHandler opens the
+    # file in __init__, restoring the import-time disk I/O this class removes.
     file_handler = _LazyRotatingFileHandler(
         LOG_DIR / f"{service}.log",
         maxBytes=MAX_BYTES,
