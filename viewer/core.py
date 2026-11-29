@@ -1203,39 +1203,30 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
 
     normalized: dict[str, dict[str, str]] = {}
 
-    def _merge(symbol: str, raw_value: Any, *, overwrite: bool) -> None:
-        if isinstance(raw_value, dict):
-            timeframe_map = {
-                _normalize_dukascopy_genesis_timeframe(str(timeframe)): str(genesis)
-                for timeframe, genesis in raw_value.items()
-                if str(genesis).strip()
-            }
-            if timeframe_map:
-                target = normalized.setdefault(symbol, {})
-                for timeframe_key, genesis in timeframe_map.items():
-                    if overwrite or timeframe_key not in target:
-                        target[timeframe_key] = genesis
-        elif str(raw_value).strip():
-            target = normalized.setdefault(symbol, {})
-            if overwrite or "default" not in target:
-                target["default"] = str(raw_value)
-
     # Genesis files may still carry legacy spellings (US100); key the index
     # by the canonical name the pipeline publishes so lookups by either
-    # spelling hit the same entry (#488). Canonical-spelled entries are
-    # merged first and win every conflicting key; alias entries then fill
-    # only timeframes the canonical entry lacks, so a stale alias cannot
-    # overwrite canonical genesis dates but still contributes coverage the
-    # canonical file never recorded.
-    alias_entries: list[tuple[str, Any]] = []
+    # spelling hit the same entry (#488). When spellings disagree on a
+    # timeframe, the earliest claimed date wins: genesis is a lower bound,
+    # so erring early only lets the pipeline's missing-day tracking report
+    # the real coverage, while a later date could falsely reject valid
+    # start dates.
     for raw_symbol, raw_value in data.items():
         symbol = canonical_symbol(str(raw_symbol)) or str(raw_symbol).upper()
-        if symbol != str(raw_symbol).upper():
-            alias_entries.append((symbol, raw_value))
+        if isinstance(raw_value, dict):
+            pairs = (
+                (_normalize_dukascopy_genesis_timeframe(str(timeframe)), str(genesis))
+                for timeframe, genesis in raw_value.items()
+                if str(genesis).strip()
+            )
+        elif str(raw_value).strip():
+            pairs = (("default", str(raw_value)),)
         else:
-            _merge(symbol, raw_value, overwrite=True)
-    for symbol, raw_value in alias_entries:
-        _merge(symbol, raw_value, overwrite=False)
+            continue
+        target = normalized.setdefault(symbol, {})
+        for timeframe_key, genesis in pairs:
+            existing = target.get(timeframe_key)
+            if existing is None or genesis < existing:
+                target[timeframe_key] = genesis
     return normalized
 
 

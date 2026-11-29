@@ -193,12 +193,14 @@ def parquet_non_null_ohlcv(path: Path) -> int:
 
 
 def symbol_asset_class(canonical_symbol: str) -> str:
-    # Pipeline-canonical names resolve through the store's asset-class
-    # table so new instruments classify without edits here; this tool's own
-    # legacy spellings (US500/USTEC/USOIL/UKOIL) are the fallback (#488).
+    # Resolve Dukascopy aliases/codes to the pipeline's canonical name so the
+    # store's asset-class table applies; this tool's own legacy spellings
+    # (US500/USTEC/USOIL/UKOIL) are the fallback (#488).
+    from data_tools.dukascopy.convert import canonical_symbol as _dukascopy_name
     from shared import ohlcv_store
 
-    resolved = ohlcv_store.default_asset_class("dukascopy", canonical_symbol)
+    resolved_name = _dukascopy_name(canonical_symbol) or canonical_symbol
+    resolved = ohlcv_store.default_asset_class("dukascopy", resolved_name)
     if resolved:
         return resolved
     if canonical_symbol in {"US500", "USTEC"}:
