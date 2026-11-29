@@ -43,6 +43,7 @@ from __future__ import annotations
 import ast
 import functools
 import importlib
+import inspect
 import sys
 import warnings
 from pathlib import Path
@@ -73,6 +74,21 @@ _SCAN_DIRS = (
     "viewer",
 )
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+# Pin the pytest contract the patch recorder's arg parsing depends on:
+# ``setattr``'s ``value`` and ``delattr``'s ``name`` must default to the same
+# ``NOTSET`` sentinel we compare against. A pytest upgrade that changes the
+# sentinel or signature fails loudly here instead of silently misclassifying.
+_setattr_params = inspect.signature(pytest.MonkeyPatch.setattr).parameters
+_delattr_params = inspect.signature(pytest.MonkeyPatch.delattr).parameters
+if (
+    _setattr_params["value"].default is not _OMITTED
+    or _delattr_params["name"].default is not _OMITTED
+):
+    raise RuntimeError(
+        "pytest MonkeyPatch signature changed; live_patch_guard's "
+        "setattr/delattr recording no longer matches the installed pytest"
+    )
 
 
 def _iter_source_files() -> list[Path]:
@@ -116,6 +132,18 @@ def _resolve_dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return None
 
 
+def _abs_module(module: str | None, level: int, package: str) -> str:
+    """Resolve a (possibly relative) import module to its absolute path."""
+    if not level:
+        return module or ""
+    base = package.split(".")
+    keep = len(base) - (level - 1)
+    parts = base[: max(keep, 0)]
+    if module:
+        parts += module.split(".")
+    return ".".join(parts)
+
+
 def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
     """``local name -> absolute module path`` for every import in the file.
 
@@ -124,16 +152,6 @@ def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
     never hide a real read.
     """
     aliases: dict[str, str] = {}
-
-    def abs_module(module: str | None, level: int) -> str:
-        if not level:
-            return module or ""
-        base = package.split(".")
-        keep = len(base) - (level - 1)
-        parts = base[: max(keep, 0)]
-        if module:
-            parts += module.split(".")
-        return ".".join(parts)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -145,7 +163,7 @@ def _collect_imports(tree: ast.AST, package: str) -> dict[str, str]:
                     # the rest, so only the root needs an entry.
                     aliases.setdefault(alias.name.split(".")[0], alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
-            module = abs_module(node.module, node.level)
+            module = _abs_module(node.module, node.level, package)
             for alias in node.names:
                 if alias.name == "*":
                     continue
@@ -164,21 +182,11 @@ def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str
     reads: set[str] = set()
     opaque: set[str] = set()
 
-    def abs_module(module: str | None, level: int) -> str:
-        if not level:
-            return module or ""
-        base = package.split(".")
-        keep = len(base) - (level - 1)
-        parts = base[: max(keep, 0)]
-        if module:
-            parts += module.split(".")
-        return ".".join(parts)
-
     def visit(node: ast.AST, in_function: bool) -> None:
         if isinstance(node, _FUNCTION_NODES):
             in_function = True
         elif isinstance(node, ast.ImportFrom) and in_function:
-            module = abs_module(node.module, node.level)
+            module = _abs_module(node.module, node.level, package)
             for alias in node.names:
                 if alias.name == "*":
                     if module.startswith(_LIVE_RUNNER_PREFIX):
@@ -342,10 +350,14 @@ def _is_namespace_call(node: ast.AST, in_function: bool) -> bool:
 
 @functools.lru_cache(maxsize=None)
 def _module_own_reads(
-    file_path: str, mtime_ns: int
+    file_path: str, mtime_ns: int, size: int
 ) -> tuple[frozenset[str], frozenset[str], bool] | None:
     """Names the module itself loads, names read via ``globals()``/``vars()``,
-    and whether a computed key makes every name reachable; None if unreadable."""
+    and whether a computed key makes every name reachable; None if unreadable.
+
+    Keyed on (path, mtime, size) like ``_source_fingerprint``: a rewrite that
+    preserves mtime but changes size still misses the cache.
+    """
     path = Path(file_path)
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=file_path)
@@ -418,7 +430,8 @@ def patch_target_is_live(
     if path is None:
         return True
     try:
-        own = _module_own_reads(str(path), path.stat().st_mtime_ns)
+        stat = path.stat()
+        own = _module_own_reads(str(path), stat.st_mtime_ns, stat.st_size)
     except OSError:
         return True
     if own is None:
@@ -439,7 +452,10 @@ def _recorded_patch(target: Any, name: Any, value: Any) -> tuple[str, str] | Non
             # correct if a future pytest makes ``name`` optional.
             module_path, _, attr = target.rpartition(".")
             return module_path, attr
-        return None
+        # ``setattr("pkg.mod", "attr", value)``: rejected by today's pytest
+        # (``getattr`` on the string target raises), but if a future pytest
+        # accepts a module-path target with a separate name, record it.
+        return target, name
     if isinstance(target, ModuleType) and isinstance(name, str) and value is not _OMITTED:
         return getattr(target, "__name__", "") or "", name
     return None
@@ -451,9 +467,13 @@ def _recorded_delattr(target: Any, name: Any) -> tuple[str, str] | None:
     Same shapes as ``setattr`` minus the value: ``delattr("pkg.mod.attr")`` or
     ``delattr(module, "attr")``. A deletion nothing reads is as dead as a set.
     """
-    if isinstance(target, str) and "." in target and not isinstance(name, str):
-        module_path, _, attr = target.rpartition(".")
-        return module_path, attr
+    if isinstance(target, str) and "." in target:
+        if not isinstance(name, str):
+            module_path, _, attr = target.rpartition(".")
+            return module_path, attr
+        # ``delattr("pkg.mod", "attr")``: rejected/no-op under today's pytest,
+        # recorded anyway so a future pytest accepting the shape stays covered.
+        return target, name
     if isinstance(target, ModuleType) and isinstance(name, str):
         return getattr(target, "__name__", "") or "", name
     return None
