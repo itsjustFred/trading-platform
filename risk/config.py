@@ -11,9 +11,10 @@ from typing import Any
 #   - max_total_exposure: aggregate open risk across all positions (same unit).
 #     Bounded to [0, 1].
 #   - max_notional_per_trade: upper bound on a single position's notional value
-#     as a fraction of account balance. Values above 1 are leverage and are
-#     bounded per sizing path by the broker's maximum leverage for the account
-#     and asset (#240); an undeterminable broker maximum fails closed to 1x —
+#     as a fraction of account balance. 1.0 is 100% of balance (no leverage);
+#     values above 1 are leverage, bounded per sizing path by the broker's
+#     maximum leverage for the account and asset (#240); an undeterminable
+#     broker maximum fails closed to 1x —
 #     see ``effective_max_notional_per_trade``.
 # Sizing quantities (SizedOrder.position_size) are in ACCOUNT-CURRENCY UNITS of
 # the traded symbol (shares/lots). Never mix the two unit domains; conversions

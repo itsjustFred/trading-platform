@@ -152,9 +152,10 @@ class GateConfig:
     only: tuple[str, ...] = ()
     max_symbols: int = 3
     # Sizing caps pinned explicitly on BOTH engines: each adapter otherwise
-    # falls back to its own defaults (native 50% notional, vectorbt the
-    # 20% non-equity cap and 2.0x leverage), which would make the default
-    # report config noise instead of engine-logic diffs.
+    # falls back to its own defaults (post-N01 a unified 1.0 notional cap
+    # and 2.0x leverage), which would make the default report config noise
+    # instead of engine-logic diffs. The pinned 0.2 is an arbitrary
+    # comparison value, not a platform default.
     max_position_exposure_pct: float = 0.2
     max_leverage: float = 2.0
 

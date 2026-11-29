@@ -57,7 +57,9 @@ def resolve_max_position_exposure_pct(explicit: float | None, asset_class: str) 
     ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) regardless of asset class, the
     same default live deployments and the native engine get from
     ``RiskConfig.max_notional_per_trade``. An explicit positive value passes
-    through unchanged — values above 1 remain leverage and stay configurable.
+    through unchanged. Values above 1 are leverage: configurable on the
+    native engine and live paths, while the frozen vectorbt and pynecore
+    adapters still reject per-position caps above 1 (pre-existing).
     ``asset_class`` is retained for call-site compatibility; the default no
     longer differentiates by class.
     """
