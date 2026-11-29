@@ -568,6 +568,9 @@ def _merge_missing_days(entry: dict, missing: dict[str, list[str]]) -> None:
 
 
 def _parse_date(value: str | date | None) -> date | None:
+    """Parse a date bound. Naive values are interpreted as UTC — there is no
+    local-time conversion, so a naive wall-clock datetime is treated as the
+    UTC day it names (#488)."""
     if value is None or not str(value).strip():
         return None
     # datetime is a date subclass; normalize it to the UTC day callers mean.

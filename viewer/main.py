@@ -4870,10 +4870,21 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
     dukascopy_scoped = (
         source == "dukascopy" and dukascopy_pipeline.SUPPORTS_SCOPED_FETCH
     )
+    timeframes = identity.get("timeframes", [])
+    if source == "dukascopy":
+        # Genesis spellings (m1, h1, ...) are the canonical key form; a
+        # caller bypassing _prepare_download_request could pass platform
+        # spellings (1m, 1h) that would otherwise split the single-flight
+        # key for the same dataset (#488).
+        timeframes = list(
+            dict.fromkeys(
+                _normalize_dukascopy_genesis_timeframe(str(t)) for t in timeframes
+            )
+        )
     request_identity = {
         "source": source,
         "symbols": symbols,
-        "timeframes": identity.get("timeframes", []),
+        "timeframes": timeframes,
         "start": identity.get("start") or None,
         "end": identity.get("end") or None,
         "price_type": (

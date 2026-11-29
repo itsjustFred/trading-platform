@@ -1182,6 +1182,19 @@ DUKASCOPY_COVERAGE_TIMEFRAMES: tuple[str, ...] = (
 )
 
 
+def _genesis_claim_key(value: str) -> tuple[int, str]:
+    """Chronological sort key for a genesis date claim.
+
+    Parseable ISO values sort before unparseable ones, and parseable values
+    compare by day rather than lexically, so a differently padded or
+    datetime-shaped claim cannot mask an earlier date (#488).
+    """
+    try:
+        return (0, datetime.fromisoformat(value.strip()).date().isoformat())
+    except ValueError:
+        return (1, value.strip())
+
+
 def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
     from shared.constants import resolve_genesis_path
 
@@ -1225,7 +1238,9 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
         target = normalized.setdefault(symbol, {})
         for timeframe_key, genesis in pairs:
             existing = target.get(timeframe_key)
-            if existing is None or genesis < existing:
+            if existing is None or _genesis_claim_key(genesis) < _genesis_claim_key(
+                existing
+            ):
                 target[timeframe_key] = genesis
     return normalized
 
