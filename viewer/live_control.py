@@ -1,9 +1,9 @@
 """Live-deployment control helpers: confirmation gates, audit, serialization.
 
-Moved out of ``viewer/main.py`` (improvement-run proposal S07), with a few
-fail-closed validation tightenings disclosed in the PR body. The public names
-below are the module's interface; ``viewer.main`` keeps private aliases so
-existing callers and tests are unaffected.
+Moved out of ``viewer/main.py`` (improvement-run proposal S07) as a pure move —
+no behaviour change. The public names below are the module's interface;
+``viewer.main`` keeps private aliases so existing callers and tests are
+unaffected.
 
 Every collaborator that used to be a ``viewer.main`` global is still resolved
 on that module at call time (``_main().<name>``), so monkeypatching
