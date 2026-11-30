@@ -500,3 +500,29 @@ def test_daemon_age_budget_derives_from_timeframe_seconds():
     for tf in ("mn1", "M15", "2h", "999999w"):
         with pytest.raises(ValueError):
             _timeframe_age_budget_seconds(tf)
+
+
+def test_signal_is_fresh_bounds_stamped_tick_signals():
+    """``tick`` has no bar length, but a stamped signal older than the
+    daemon's effective 600s floor is stale, not fresh (#488). Unstamped
+    still defers to the primary gate."""
+    from datetime import datetime, timedelta, timezone
+
+    from live_runner.signal_sources.execution_timing import signal_is_fresh
+    from risk import TradeSignal
+
+    def _tick_sig(age_seconds: float | None) -> TradeSignal:
+        metadata = {}
+        if age_seconds is not None:
+            metadata["received_at"] = (
+                datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+            ).isoformat()
+        return TradeSignal(
+            action="buy", symbol="EURUSD", entry_price=1.1,
+            stop_loss=None, take_profit=None, timeframe="tick",
+            metadata=metadata,
+        )
+
+    assert signal_is_fresh(_tick_sig(60.0), "tick") is True
+    assert signal_is_fresh(_tick_sig(601.0), "tick") is False
+    assert signal_is_fresh(_tick_sig(None), "tick") is True

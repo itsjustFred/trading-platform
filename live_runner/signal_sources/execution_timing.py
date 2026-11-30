@@ -123,10 +123,17 @@ def signal_is_fresh(
     """
     normalized = normalize_timeframe(timeframe)
     if normalized in {"", "tick"}:
-        # ``tick``/empty genuinely have no candle to be stale against -
-        # "no budget" is the correct answer, and this permissive branch
-        # exists for them alone (#488).
-        return True
+        # ``tick``/empty have no bar to be stale against, but a stamped
+        # signal still gets the daemon's effective floor
+        # ``max(300.0, 2 * 300.0)`` = 600s - a tick signal older than that
+        # is stale information, not a fresh tick (#488). An absent or
+        # unparseable stamp defers to `_validate_signal_age_before_wait`,
+        # the primary gate that raises on it.
+        received_at = _parse_signal_timestamp(signal.metadata.get("received_at"))
+        if received_at is None:
+            return True
+        current = now or datetime.now(timezone.utc)
+        return (current - received_at).total_seconds() <= 600.0
     # One vocabulary, one answer: a label outside ``VALID_TIMEFRAMES`` is
     # refused here exactly as `wait_for_candle_close` refuses it, and a
     # variable-duration timeframe that leaked into the vocabulary is stale

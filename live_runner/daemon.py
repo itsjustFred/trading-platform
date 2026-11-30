@@ -594,6 +594,13 @@ def _validate_signal_age_before_wait(
         raise ValueError("Signal has an invalid received_at timestamp") from exc
     if received_at.tzinfo is None:
         received_at = received_at.replace(tzinfo=timezone.utc)
+    # Vocabulary check before EITHER budget branch: an operator-pinned
+    # ``max_signal_age_seconds`` must not let an unrecognised or
+    # variable-duration timeframe skip the refusal the computed branch
+    # applies (#488). ``tick``/empty stay allowed - they are recognised
+    # labels with no bar length.
+    if normalize_timeframe(timeframe) not in {"", "tick"}:
+        _require_recognised_timeframe(timeframe, "_validate_signal_age_before_wait")
     configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
     if configured is None:
         max_age = max(300.0, 2.0 * _timeframe_age_budget_seconds(timeframe))
