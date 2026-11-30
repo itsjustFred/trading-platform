@@ -16,7 +16,7 @@ import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
 
 import shared.constants  # noqa: F401
-from shared.logging import get_logger, redact_value
+from shared.logging import redact_value
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -133,6 +133,9 @@ def initialize_sentry(
             # silently - its errors would be misattributed, and True would
             # claim coverage that does not exist for it.
             if service_name != _INITIALIZED_SERVICE:
+                # Only the first mismatch warns: the architecture assumes one
+                # service per process, so a third caller is already covered by
+                # the documented single-service contract.
                 if not _MISMATCH_WARNED:
                     _MISMATCH_WARNED = True
                     # stderr, not get_logger: logging under _INIT_LOCK would
@@ -236,14 +239,16 @@ def flush_sentry(timeout: float) -> bool:
             return False
     try:
         sentry_sdk.flush(timeout=timeout)
-    except Exception:
-        # Resolved here rather than at import: a logger created by this module
-        # adds a log file to every process that imports it, and nothing else in
-        # here writes one.
-        get_logger("shared.sentry").warning(
-            "Flushing Sentry failed; the events it had queued are lost",
-            exc_info=True,
-        )
+    except Exception as exc:
+        # stderr, not get_logger: this runs during shutdown after the log
+        # handlers are flushed, and routing through the logging system here
+        # could create a fresh log file (lazy handler) or contend on
+        # _LOGGERS_LOCK. A dead stderr must not crash the exit path either.
+        with contextlib.suppress(OSError):
+            print(
+                f"sentry: flush failed; queued events are lost: {exc}",
+                file=sys.stderr,
+            )
         return False
     return True
 

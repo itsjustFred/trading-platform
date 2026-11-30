@@ -466,7 +466,10 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
     # The body must be exactly the docstring plus bare call statements to the
     # whitelisted helpers, in order: a ``try/except`` around a call would keep
     # a naive call count unchanged while swallowing init failures
-    # process-wide, and a set comparison would miss a duplicated call.
+    # process-wide, and a set comparison would miss a duplicated call. The
+    # sequence order is intentional and must not be reordered: fail-fast
+    # ``ensure_log_dir`` first, then Sentry, then mark initialized last so a
+    # mid-init failure never leaves the flag set.
     stmts = fn.body[1:]
     assert stmts
     called = []

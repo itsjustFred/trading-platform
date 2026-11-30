@@ -356,7 +356,10 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # other's first warning; each mode owns its flag, so a boundary
             # in one mode can never mask or re-arm the other's warning.
             self._warned_open = False
-            self._warn_once(f"cannot open log file {self.baseFilename}: {exc}{suffix}\n", flag="_warned_open")
+            self._warn_once(
+                f"cannot open log file {self.baseFilename}: {exc}{suffix}\n",
+                flag="_warned_open",
+            )
             raise
         self._consecutive_open_failures = 0
         if self._had_open_failure:
@@ -364,7 +367,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # windows dropped so the gap in the audit trail is visible - both
             # the open-failure drops and any write-failure drops counted by
             # ``handleError``. Reset ``_warned_open`` afterwards: the recovery
-            # message consumed the once-flag, and without the reset the NEXT
+            # ``_warn_once`` just set the flag, and without the reset the NEXT
             # outage's first window would drop records silently for a whole
             # cool-down.
             self._had_open_failure = False
@@ -401,6 +404,8 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                 self._dropped_total += 1
                 return
             self._open_failed = False
+            # Open-mode window boundary: re-arm only ``_warned_open``; the
+            # write mode's ``_warned_emit`` is owned by ``handleError``.
             self._warned_open = False
         if self.stream is None:
             # Open here so a failure is reported by _open's once-per-window
@@ -449,6 +454,8 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             self._dropped_total += 1
             return
         self._emit_failed_at = now
+        # Write-mode window boundary: re-arm only ``_warned_emit``; the open
+        # mode's ``_warned_open`` is owned by ``_open``/``emit``.
         self._warned_emit = False
         self._had_emit_failure = True
         dropped = self._dropped_emit
