@@ -4,22 +4,19 @@ import importlib.util
 from pathlib import Path
 
 import pandas as pd
-import pytest
 
+from runner.engines._shared import resolve_max_leverage
 from runner.engines.pynecore_adapter import (
     _build_drawings,
     _enrich_trades_with_context,
     _load_strategy_artifacts,
     _normalize_trade_context,
 )
-from runner.engines.vectorbt_adapter import VectorbtAdapter, resolve_max_leverage
 from shared.models import Trade, TradeExit
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, iter_strategy_files
-from tests.builders import make_backtest_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STRATEGIES_DIR = DEFAULT_STRATEGIES_DIR
-
 
 def _write_ohlcv(data_root: Path, symbol: str, timeframe: str, frame: pd.DataFrame) -> None:
     from shared import ohlcv_store
@@ -28,15 +25,11 @@ def _write_ohlcv(data_root: Path, symbol: str, timeframe: str, frame: pd.DataFra
         data_root, "test_source", symbol, timeframe, frame, asset_class="equities"
     )
 
-
-
 def _load_module(path: Path):
     spec = importlib.util.spec_from_file_location(path.stem, str(path))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
 
 def _make_price_df(periods: int = 500, freq: str = "D") -> pd.DataFrame:
     timestamp = pd.date_range("2023-01-01", periods=periods, freq=freq, tz="UTC")
@@ -52,142 +45,7 @@ def _make_price_df(periods: int = 500, freq: str = "D") -> pd.DataFrame:
         }
     )
 
-
-
-def test_vectorbt_adapter_accepts_indicators_dict_and_sizes_from_sl_price(tmp_path: Path):
-    strategy_path = tmp_path / "tuple_strategy.py"
-    strategy_path.write_text(
-        """
-import pandas as pd
-
-def generate_signals(df: pd.DataFrame, params: dict):
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    entries.iloc[1] = True
-    exits.iloc[3] = True
-    indicators = {
-        'RSI': pd.Series([50, 25, 40, 65, 70], index=df.index),
-        'sl_price': pd.Series([None, 95.0, None, None, None], index=df.index),
-        'trailing_stop_at_exit': pd.Series([None, None, 99.0, 101.0, None], index=df.index),
-        'exit_price': pd.Series([None, None, None, 101.0, None], index=df.index),
-        'exit_reason': pd.Series([None, None, None, 'trailing_stop', None], index=df.index),
-    }
-    return entries, exits, indicators
-"""
-    )
-
-    data_root = tmp_path / "data"
-    df = pd.DataFrame(
-        {
-            "timestamp": pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC"),
-            "open": [100, 100, 102, 104, 106],
-            "high": [101, 101, 103, 105, 107],
-            "low": [99, 99, 101, 103, 105],
-            "close": [100, 100, 102, 104, 106],
-            "volume": [10, 11, 12, 13, 14],
-        }
-    )
-    _write_ohlcv(data_root, "AAPL", "1d", df)
-
-    adapter = VectorbtAdapter()
-    result = adapter.run(
-        make_backtest_config(signal_exit_fill="close", parameters={"fees": "zero"},
-            strategy_name="tuple_strategy",
-            symbols=["AAPL"],
-            timeframe="1d",
-            start_date="2024-01-01",
-            end_date="2024-01-05",
-            initial_capital=100000.0,
-            risk_per_trade_pct=0.01,
-            data_dir=str(data_root),
-        ),
-        str(strategy_path),
-    )
-
-    assert len(result.trades) == 1
-    trade = result.trades[0]
-    assert trade.quantity == 142.8571
-    # exit_price=101 sits below the exit bar's low (103): the level gapped the
-    # bar's open, so the fill is the open (104), not the never-traded level.
-    assert trade.exits[0].price == 104.0
-    assert trade.pnl == 285.71
-    assert trade.meta["exit_level_gapped"] is True
-    assert trade.meta["RSI"] == 25
-    assert trade.meta["sl_price"] == 95.0
-    assert trade.meta["trailing_stop_at_exit"] == 101.0
-    assert trade.meta["exit_price"] == 101.0
-    assert trade.meta["exit_reason"] == "trailing_stop"
-    assert trade.meta["risk_math"]["risk_target_usd"] == 1000.0
-    assert trade.meta["risk_math"]["entry_price"] == trade.entry_price
-    assert trade.meta["risk_math"]["sl_price"] == 95.0
-    assert trade.meta["risk_math"]["position_size"] == trade.quantity
-    assert trade.meta["risk_math"]["capped_by_max_leverage"] is False
-    assert trade.exits[0].reason == "trailing_stop"
-
-
-def test_vectorbt_adapter_emits_supertrend_split_indicator_series(tmp_path: Path):
-    strategy_path = tmp_path / "supertrend_strategy.py"
-    strategy_path.write_text(
-        """
-import pandas as pd
-
-def generate_signals(df: pd.DataFrame, params: dict):
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    entries.iloc[1] = True
-    exits.iloc[4] = True
-    indicators = {
-        "Supertrend_Trend": pd.Series([-1, -1, 1, 1, -1, -1], index=df.index),
-        "Supertrend_Lower": pd.Series([None, None, 101.0, 102.0, None, None], index=df.index),
-        "Supertrend_Upper": pd.Series([103.0, 104.0, None, None, 106.0, 107.0], index=df.index),
-    }
-    return entries, exits, indicators
-"""
-    )
-
-    data_root = tmp_path / "data"
-    _write_ohlcv(
-        data_root,
-        "AAPL",
-        "1d",
-        pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=6, freq="D", tz="UTC"),
-                "open": [100, 101, 102, 103, 104, 105],
-                "high": [101, 102, 103, 104, 105, 106],
-                "low": [99, 100, 101, 102, 103, 104],
-                "close": [100, 101, 102, 103, 104, 105],
-                "volume": [10, 11, 12, 13, 14, 15],
-            }
-        ),
-    )
-
-    result = VectorbtAdapter().run(
-        make_backtest_config(
-            signal_exit_fill="close", risk_per_trade_pct=0.01, parameters={"fees": "zero"},
-            strategy_name="supertrend_strategy",
-            symbols=["AAPL"],
-            timeframe="1d",
-            start_date="2024-01-01",
-            end_date="2024-01-06",
-            initial_capital=1000.0,
-            data_dir=str(data_root),
-        ),
-        str(strategy_path),
-    )
-
-    names = {indicator.name for indicator in result.indicators}
-    assert "supertrend_up" in names
-    assert "supertrend_down" in names
-
-    up = next(indicator for indicator in result.indicators if indicator.name == "supertrend_up")
-    down = next(indicator for indicator in result.indicators if indicator.name == "supertrend_down")
-    assert any(point.get("value") is None for point in up.data)
-    assert any(point.get("value") is None for point in down.data)
-
-
-
-def test_all_vectorbt_strategies_return_entries_exits_and_indicators_dict():
+def test_all_strategies_return_entries_exits_and_indicators_dict():
     df = _make_price_df()
 
     for strategy_path in iter_strategy_files(STRATEGIES_DIR):
@@ -210,237 +68,9 @@ def test_all_vectorbt_strategies_return_entries_exits_and_indicators_dict():
         if len(output) == 4:
             assert isinstance(output[3], list), strategy_path.name
 
-
-def test_vectorbt_adapter_merges_strategy_meta_parameters(tmp_path: Path):
-    strategy_path = tmp_path / "meta_params_strategy.py"
-    strategy_path.write_text(
-        """
-import pandas as pd
-
-STRATEGY_META = {
-    "name": "Meta Params",
-    "parameters": {"fast": 2, "slow": 4},
-}
-
-def generate_signals(df: pd.DataFrame, params: dict):
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    entries.iloc[0] = True
-    exits.iloc[-1] = True
-    indicators = {
-        "configured_fast": pd.Series([params["fast"]] * len(df), index=df.index),
-        "configured_slow": pd.Series([params["slow"]] * len(df), index=df.index),
-    }
-    return entries, exits, indicators
-"""
-    )
-
-    data_root = tmp_path / "data"
-    _write_ohlcv(
-        data_root,
-        "AAPL",
-        "1d",
-        pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=3, freq="D", tz="UTC"),
-                "open": [100, 101, 102],
-                "high": [101, 102, 103],
-                "low": [99, 100, 101],
-                "close": [100, 101, 102],
-                "volume": [10, 11, 12],
-            }
-        ),
-    )
-
-    result = VectorbtAdapter().run(
-        make_backtest_config(signal_exit_fill="close", risk_per_trade_pct=0.01,
-            strategy_name="meta_params_strategy",
-            symbols=["AAPL"],
-            timeframe="1d",
-            start_date="2024-01-01",
-            end_date="2024-01-03",
-            initial_capital=1000.0,
-            data_dir=str(data_root),
-            parameters={"fees": "zero", "slow": 6},
-        ),
-        str(strategy_path),
-    )
-
-    # #84: the fixture declares explicit zero fees; merge semantics unchanged.
-    assert result.meta.parameters == {"fast": 2, "slow": 6, "fees": "zero"}
-    assert result.trades[0].meta["configured_fast"] == 2
-    assert result.trades[0].meta["configured_slow"] == 6
-
-
-def test_vectorbt_adapter_uses_intrabar_take_profit_and_tracks_timeframes(tmp_path: Path):
-    strategy_path = tmp_path / "intrabar_strategy.py"
-    strategy_path.write_text(
-        """
-import pandas as pd
-
-STRATEGY_META = {"name": "Intrabar Strategy"}
-
-def generate_signals(df: pd.DataFrame, params: dict):
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    entries.iloc[0] = True
-    exits.iloc[2] = True
-    indicators = {
-        "tp_price": pd.Series([105.0, None, None], index=df.index),
-        "sl_price": pd.Series([95.0, None, None], index=df.index),
-    }
-    return entries, exits, indicators
-"""
-    )
-
-    data_root = tmp_path / "data"
-    _write_ohlcv(
-        data_root,
-        "AAPL",
-        "1h",
-        pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=3, freq="1h", tz="UTC"),
-                "open": [100, 101, 110],
-                "high": [101, 111, 112],
-                "low": [99, 100, 109],
-                "close": [100, 110, 111],
-                "volume": [10, 11, 12],
-            }
-        ),
-    )
-    _write_ohlcv(
-        data_root,
-        "AAPL",
-        "1m",
-        pd.DataFrame(
-            {
-                "timestamp": pd.to_datetime(
-                    [
-                        "2024-01-01T01:15:00Z",
-                        "2024-01-01T01:30:00Z",
-                        "2024-01-01T02:15:00Z",
-                    ],
-                    utc=True,
-                ),
-                "open": [100.5, 104.0, 104.5],
-                "high": [104.5, 105.5, 105.0],
-                "low": [100.0, 103.5, 104.0],
-                "close": [104.0, 105.0, 104.8],
-                "volume": [1, 1, 1],
-            }
-        ),
-    )
-
-    result = VectorbtAdapter().run(
-        make_backtest_config(
-            signal_exit_fill="close", risk_per_trade_pct=0.01, parameters={"fees": "zero"},
-            strategy_name="intrabar_strategy",
-            symbols=["AAPL"],
-            timeframe="1h",
-            start_date="2024-01-01",
-            end_date="2024-01-02",
-            initial_capital=1000.0,
-            data_dir=str(data_root),
-            modeling_resolution="1m",
-        ),
-        str(strategy_path),
-    )
-
-    assert result.meta.data["timeframes"] == ["1h", "1m"]
-    assert len(result.trades) == 1
-    trade = result.trades[0]
-    assert trade.exits[0].reason == "take_profit"
-    assert trade.exits[0].price == 105.0
-    assert trade.exits[0].time == "2024-01-01T01:30:00+00:00"
-    assert trade.meta["modeling_resolution"] == "1m"
-    # C1: explicit risk sizing (1% of 1000 = 10 risk on the 6.0 stop
-    # distance → qty 1.6667; exit x qty = 4.0 x 1.6667 ≈ 6.67).
-    assert trade.pnl == pytest.approx(6.67, rel=1e-3)
-
-
-def test_vectorbt_adapter_persists_custom_drawings(tmp_path: Path):
-    strategy_path = tmp_path / "drawing_strategy.py"
-    strategy_path.write_text(
-        """
-import pandas as pd
-
-def generate_signals(df: pd.DataFrame, params: dict):
-    entries = pd.Series(False, index=df.index)
-    exits = pd.Series(False, index=df.index)
-    entries.iloc[1] = True
-    exits.iloc[3] = True
-    indicators = {"Fast": pd.Series([1, 2, 3, 4, 5], index=df.index)}
-    drawings = [
-        {
-            "type": "marker",
-            "time": df.loc[1, "timestamp"],
-            "position": "belowBar",
-            "shape": "arrowUp",
-            "color": "#3fb950",
-            "text": "Entry",
-        },
-        {
-            "type": "line",
-            "start_time": df.loc[1, "timestamp"],
-            "end_time": df.loc[3, "timestamp"],
-            "val1": 100.0,
-            "val2": 104.0,
-            "color": "#58a6ff",
-        },
-    ]
-    return entries, exits, indicators, drawings
-"""
-    )
-
-    data_root = tmp_path / "data"
-    _write_ohlcv(
-        data_root,
-        "AAPL",
-        "1d",
-        pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC"),
-                "open": [100, 101, 102, 103, 104],
-                "high": [101, 102, 103, 104, 105],
-                "low": [99, 100, 101, 102, 103],
-                "close": [100, 101, 102, 103, 104],
-                "volume": [10, 11, 12, 13, 14],
-            }
-        ),
-    )
-
-    result = VectorbtAdapter().run(
-        make_backtest_config(
-            signal_exit_fill="close", risk_per_trade_pct=0.01, parameters={"fees": "zero"},
-            strategy_name="drawing_strategy",
-            symbols=["AAPL"],
-            timeframe="1d",
-            start_date="2024-01-01",
-            end_date="2024-01-05",
-            initial_capital=1000.0,
-            data_dir=str(data_root),
-        ),
-        str(strategy_path),
-    )
-
-    assert len(result.drawings) == 2
-    assert result.drawings[0]["type"] == "marker"
-    assert result.drawings[0]["symbol"] == "AAPL"
-    assert result.drawings[0]["time"] == "2024-01-02T00:00:00+00:00"
-    assert result.drawings[1]["type"] == "line"
-    assert result.drawings[1]["start_time"] == "2024-01-02T00:00:00+00:00"
-    assert result.drawings[1]["end_time"] == "2024-01-04T00:00:00+00:00"
-    # C1: the full-equity mode is removed; fixtures declare risk.
-    assert result.trades[0].meta["risk_math"]["sizing_mode"] == "risk_pct"
-    assert result.trades[0].meta["risk_math"]["position_size"] == result.trades[0].quantity
-
-
 def test_default_max_leverage_is_unlevered():
     assert resolve_max_leverage(None) == 2.0
     assert resolve_max_leverage(1.0) == 1.0
-
-
 
 def test_pynecore_trade_context_enrichment_promotes_directional_prices():
     df = pd.DataFrame(
@@ -481,7 +111,6 @@ def test_pynecore_trade_context_enrichment_promotes_directional_prices():
     assert trade.meta["tp_price"] == 95.0
     assert "sl_price_long" not in trade.meta
     assert "sl_price_short" not in trade.meta
-
 
 def test_pynecore_helper_namespace_supports_build_drawings(tmp_path: Path):
     strategy_path = tmp_path / "pyne_drawings.py"

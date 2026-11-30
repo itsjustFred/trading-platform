@@ -23,7 +23,7 @@ def test_build_strategy_ir_extracts_markdown_sections_and_reaches_full_confidenc
 
     strategy_ir = build_strategy_ir(
         strategy_slug="builder_demo",
-        engine="vectorbt",
+        engine="native",
         source_code="fast = ta.ema(close, 10)\nslow = ta.ema(close, 30)",
         markdown_doc=markdown,
         strategy_meta={
@@ -35,7 +35,7 @@ def test_build_strategy_ir_extracts_markdown_sections_and_reaches_full_confidenc
     )
 
     assert strategy_ir.name == "Builder Demo"
-    assert strategy_ir.engine_hint == EngineHint.VECTORBT
+    assert strategy_ir.engine_hint == EngineHint.NATIVE
     assert strategy_ir.confidence == 1.0
     assert [parameter.name for parameter in strategy_ir.parameters] == ["fast", "slow"]
     assert {indicator.name for indicator in strategy_ir.indicators} == {"Fast EMA", "Slow EMA"}
@@ -46,7 +46,7 @@ def test_build_strategy_ir_extracts_markdown_sections_and_reaches_full_confidenc
 def test_build_strategy_ir_falls_back_to_source_indicator_tokens():
     strategy_ir = build_strategy_ir(
         strategy_slug="source_fallback_demo",
-        engine="vectorbt",
+        engine="native",
         source_code="trend = ta.ema(close, 20)\nosc = vbt.RSI.run(close, 14)",
         markdown_doc="# Source Fallback\n\n### Entry\n- Entry condition\n\n### Exit\n- Exit condition",
         strategy_meta={

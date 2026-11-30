@@ -64,6 +64,7 @@ from shared.models import (
     normalize_direction_value,
 )
 from shared.money import is_bool_value
+from shared.strategy_registry import engine_dead_signal_keys
 
 logger = logging.getLogger(__name__)
 
@@ -251,11 +252,9 @@ class TradeEngine:
         )
         if (config.parameters or {}).get("ask_ohlc"):
             warnings.warn(
-                "The 'ask_ohlc' strategy parameter is deprecated on the "
-                "native engine: ask-side fills and triggers are the default "
-                "on two-sided data (#472), so the parameter changes nothing "
-                "here. It remains meaningful only for the frozen vectorbt "
-                "adapter.",
+                "The 'ask_ohlc' strategy parameter is deprecated: ask-side "
+                "fills and triggers are the default on two-sided data (#472), "
+                "so the parameter changes nothing.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -279,10 +278,9 @@ class TradeEngine:
         # them ever sizes while a position is open — MT5 risks a fixed cash
         # amount and reads no account value at all (the repo's MT5 sizing
         # fallback starts at the capital and is credited only when a trade
-        # closes), and the vectorbt runner holds one position at a time
-        # (``in_trade``) with no partial exit, so it credits ``equity`` with
-        # ``pnl - fees`` only at the close and never sizes against an open
-        # mark. Realized cash equals mark-to-market there.
+        # closes), and no frozen engine sizes against an open mark — they
+        # credit realized PnL only at the close. Realized cash equals
+        # mark-to-market there.
         self._sizing_equity = float(config.initial_capital)
         self._trade_counter = 0
         self._signals_frame: pd.DataFrame | None = None
@@ -1223,6 +1221,63 @@ class TradeEngine:
         risk_amount = _configured_risk_amount(self.config.parameters)
         return not (risk_amount > 0 and stop_loss_price is not None)
 
+    def _atr_sizing_distance(self, row: pd.Series) -> float | None:
+        """ATR sizing distance for a bar with no finite stop (#484 follow-up).
+
+        Parity with the removed vectorbt adapter's ``_resolve_stop_distance``:
+        the first published ``atr*``-prefixed signal supplies the risk
+        distance verbatim — ``stop_distance = ATR``, multiplier 1.0 (a
+        strategy's own ``atr_stop_mult`` only shaped the protective level it
+        emitted, never this sizing distance). "First" means the first
+        ``atr*`` column in ``_signals_frame`` column order — for tuple
+        output that is indicator publication order, the same selection the
+        adapter's ``_find_indicator_series`` made; pinned by
+        ``test_native_atr_first_published_column_wins``. A NaN value on the
+        first ``atr*`` column means no distance, exactly like vectorbt; an
+        uninterpretable or non-positive value is a loud error there too.
+        """
+        frame = self._signals_frame
+        if frame is None:
+            return None
+        key = next(
+            (
+                column
+                for column in frame.columns
+                if str(column).lower().startswith("atr")
+            ),
+            None,
+        )
+        if key is None:
+            return None
+        value = row.get(key)
+        if pd.isna(value):
+            return None
+        try:
+            atr_value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("ATR value must be numeric") from exc
+        if not math.isfinite(atr_value) or atr_value <= 0:
+            raise ValueError("ATR value must be finite and > 0")
+        return atr_value
+
+    @staticmethod
+    def _order_atr_sizing_stop(order: Order, entry_price: float) -> float | None:
+        """Synthetic sizing stop for an ATR-distance order at fill time.
+
+        The distance is exact — ``|fill - (fill -/+ d)| == d`` — and the
+        price exists only inside the sizing call: ``order.stop_loss`` stays
+        unset, so no protective stop is armed (vectorbt recorded the level
+        on the trade but never executed it).
+        """
+        distance = getattr(order, "_atr_sizing_distance", None)
+        if distance is None:
+            return None
+        return (
+            float(entry_price) - float(distance)
+            if order.direction == "LONG"
+            else float(entry_price) + float(distance)
+        )
+
     def _create_order(self, row: pd.Series, i: int, direction: str) -> None:
         entry_price = float(row["close"])
         stop_loss, tp_levels = self._extract_levels(row)
@@ -1266,17 +1321,34 @@ class TradeEngine:
         )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         size_from_stop = stop_loss if stop_loss is not None else sizing_only_stop
+        # vectorbt parity (#484 follow-up): with no finite stop level and no
+        # explicit ``stop_distance`` on the bar, the first published ``atr*``
+        # signal supplies the sizing distance verbatim (``stop_distance =
+        # ATR``, multiplier 1.0). The distance is sizing-only — it never
+        # becomes ``order.stop_loss``, so no protective stop is armed.
+        atr_distance = None
+        if size_from_stop is None and stop_distance is None:
+            atr_distance = self._atr_sizing_distance(row)
+        sizing_stop_price = size_from_stop
+        if sizing_stop_price is None and atr_distance is not None:
+            sizing_stop_price = (
+                entry_price - atr_distance
+                if direction == "LONG"
+                else entry_price + atr_distance
+            )
         exposure_stop = size_from_stop
         if exposure_stop is None and self._risk_enabled and self.config.allow_fallback_stop:
             # One fallback-stop computation for the whole engine path (G03).
             exposure_stop = self._risk_engine.fallback_stop(
                 action=direction,
                 entry_price=entry_price,
-                stop_distance=stop_distance,
+                stop_distance=(
+                    stop_distance if stop_distance is not None else atr_distance
+                ),
             )
         qty = self._calculate_position_size(
             entry_price=entry_price,
-            stop_loss_price=size_from_stop,
+            stop_loss_price=sizing_stop_price,
             direction=direction,
             take_profit_price=take_profit,
             stop_distance=stop_distance,
@@ -1316,6 +1388,7 @@ class TradeEngine:
         )
         order._sizing_stop_loss = exposure_stop
         order._sizing_only_stop = stop_loss is None and sizing_only_stop is not None
+        order._atr_sizing_distance = atr_distance
         # A-M4 (D5): fixed-amount sizing is absolute-$ (not equity
         # proportional) only while the declared amount fits the exposure
         # budget unclamped — a clamp-bound quantity is a function of the
@@ -1324,7 +1397,7 @@ class TradeEngine:
         self._record_fixed_risk_sizing(
             order,
             entry_price=entry_price,
-            stop_loss_price=size_from_stop,
+            stop_loss_price=sizing_stop_price,
             stop_distance=stop_distance,
         )
         # F21 (D2): the realized-cash basis this quantity was computed from. It
@@ -1599,7 +1672,11 @@ class TradeEngine:
                     order._sizing_stop_loss = self._risk_engine.fallback_stop(
                         action=order.direction,
                         entry_price=float(fill_price),
-                        stop_distance=order.stop_distance,
+                        stop_distance=(
+                            order.stop_distance
+                            if order.stop_distance is not None
+                            else getattr(order, "_atr_sizing_distance", None)
+                        ),
                     )
                 if (
                     order.order_type == OrderType.MARKET
@@ -1628,7 +1705,11 @@ class TradeEngine:
                     # distance as MARKET fills instead of |fill - stop|.
                     order.quantity = self._calculate_position_size(
                         entry_price=float(fill_price),
-                        stop_loss_price=order.stop_loss,
+                        stop_loss_price=(
+                            order.stop_loss
+                            if order.stop_loss is not None
+                            else self._order_atr_sizing_stop(order, float(fill_price))
+                        ),
                         direction=order.direction,
                         take_profit_price=(
                             float(order.take_profit_levels[0]["price"])
@@ -1752,7 +1833,9 @@ class TradeEngine:
                         # applied as equity * limit / entry_price).
                         order.quantity = self._calculate_position_size(
                             entry_price=float(fill_price),
-                            stop_loss_price=None,
+                            stop_loss_price=self._order_atr_sizing_stop(
+                                order, float(fill_price)
+                            ),
                             direction=order.direction,
                             take_profit_price=(
                                 float(order.take_profit_levels[0]["price"])
@@ -1780,12 +1863,12 @@ class TradeEngine:
                             )
                             continue
                         order._equity_proportional = self._equity_proportional_for_stop(None)
-                # A-C2 inverted-stop guard (mirrors vectorbt_adapter): a stop
+                # A-C2 inverted-stop guard: a stop
                 # on the wrong side of the entry (LONG stop >= entry, SHORT
                 # stop <= entry) would produce an instantly-triggered,
                 # sign-flipped fantasy exit. Skip the trade loudly instead of
                 # compounding garbage into equity. Checked against the final
-                # fill price, like vectorbt checks against its final entry.
+                # fill price.
                 if order.stop_loss is not None:
                     inverted = (
                         order.direction == "LONG"
@@ -2736,6 +2819,71 @@ class TradeEngine:
             drawings if isinstance(drawings, list) else [],
         )
 
+    def _dead_signal_key_has_values(
+        self,
+        dead_key: str,
+        indicators: dict[str, Any],
+    ) -> bool:
+        """Whether a dead signal key carries executable (non-NaN) values.
+
+        Key presence alone is not enough: an all-NaN ``entry_stop`` column
+        executes nothing, so it is inert like any other unused series. The
+        check inspects the values ``generate_signals`` actually published —
+        the signals frame for Series output, the indicators dict for
+        non-Series entries. Anything that cannot be proven empty refuses.
+        """
+        frame = self._signals_frame
+        if frame is not None:
+            for column in frame.columns:
+                if str(column).lower() != dead_key:
+                    continue
+                try:
+                    return bool(frame[column].notna().any())
+                except Exception:  # except-kind: money-decision - uninspectable values refuse
+                    return True
+        for key, value in indicators.items():
+            if str(key).lower() != dead_key:
+                continue
+            try:
+                return bool(pd.Series(value).notna().any())
+            except Exception:  # except-kind: money-decision - uninspectable values refuse
+                return True
+        return True
+
+    def _refuse_dead_signal_keys(self, indicators: dict[str, Any]) -> None:
+        """Refuse published signal keys no supported engine executes (#484).
+
+        Runtime backstop for the static scan in ``NativeAdapter.run``: it
+        sees the keys ``generate_signals`` actually published, including
+        ones built dynamically that the AST scan cannot detect. Called from
+        ``run`` — the backtest entry point — never from
+        ``_normalize_strategy_output``, which the live internal runner also
+        calls: this refusal is a backtest gate, not a live-trading one.
+        """
+        frame = self._signals_frame
+        columns = (
+            [column for column in frame.columns if column not in ("entries", "exits")]
+            if frame is not None
+            else []
+        )
+        candidates = set(columns) | set(indicators)
+        dead_keys = engine_dead_signal_keys(candidates)
+        if not dead_keys:
+            return
+        violating = sorted(
+            key
+            for key in dead_keys
+            if self._dead_signal_key_has_values(key, indicators)
+        )
+        if not violating:
+            return
+        raise ValueError(
+            f"Strategy {self.config.strategy_name} publishes signal keys no "
+            "engine executes: "
+            + ", ".join(violating)
+            + " — only the removed vectorbt adapter honoured them (#484)"
+        )
+
     def _build_indicator_series(
         self, indicators: dict[str, Any], data: pd.DataFrame
     ) -> list[IndicatorSeries]:
@@ -2801,6 +2949,7 @@ class TradeEngine:
 
         signal_output = self._call_strategy(strategy_fn, frame)
         entries, exits, indicators, drawings = self._normalize_strategy_output(signal_output, frame)
+        self._refuse_dead_signal_keys(indicators if isinstance(indicators, dict) else {})
         self._indicator_series = self._build_indicator_series(indicators, frame)
         self.drawings = drawings
 

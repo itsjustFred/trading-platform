@@ -642,7 +642,7 @@ class GridRecord(SQLModel, table=True):
         default_factory=dict,
         sa_column=Column("results", JSON, nullable=False),
     )
-    engine: str = Field(default="vectorbt", index=True)
+    engine: str = Field(default="native", index=True)
 
 
 def _utcnow_naive() -> datetime:
@@ -10637,7 +10637,7 @@ def save_grid_result_to_sqlite(grid_result: dict[str, Any]) -> None:
             symbols_json=grid_result.get("symbols", []),
             timeframes_json=grid_result.get("timeframes", []),
             results_json=grid_result.get("results", {}),
-            engine=grid_result.get("engine", "vectorbt"),
+            engine=grid_result.get("engine", "native"),
         )
         session.merge(record)
         session.commit()
@@ -10690,7 +10690,7 @@ def save_grid_result(
     symbols: list[str],
     timeframes: list[str],
     results: dict[str, Any],
-    engine: str = "vectorbt",
+    engine: str = "native",
 ) -> None:
     """Save grid test results to SQLite."""
     init_db()

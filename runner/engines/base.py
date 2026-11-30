@@ -1,7 +1,7 @@
 """
 Engine Adapter Interface — abstract base for all backtest engines.
 
-Every engine (vectorbt, LEAN, PyneCore, etc.) implements this interface
+Every engine (native, LEAN, PyneCore, etc.) implements this interface
 so the Runner CLI can invoke any of them uniformly.
 """
 
@@ -78,10 +78,6 @@ ProgressCallback = Callable[[float, str], None]
 #: ``lean`` covers the LEAN *run* path only — ``LeanAdapter.import_result``
 #: and the QC/LEAN importers stay supported as oracles.
 FROZEN_ENGINES: dict[str, str] = {
-    "vectorbt": (
-        "scheduled for removal in phase L once native covers its remaining "
-        "features; 'native' is the strategic engine going forward"
-    ),
     "pynecore": "scheduled for deletion in phase L of the #318 consolidation",
     "lean": (
         "the LEAN run path is frozen; LEAN becomes import-only "
@@ -430,7 +426,7 @@ class EngineAdapter(ABC):
     @property
     @abstractmethod
     def name(self) -> str:
-        """Short engine identifier, e.g. 'vectorbt', 'lean'."""
+        """Short engine identifier, e.g. 'native', 'lean'."""
         ...
 
     @abstractmethod

@@ -453,7 +453,7 @@ def plan_regeneration(
             plan.skipped.append(f"{strategy_path.name}: could not determine date range ({exc})")
             continue
 
-        engine_name = "pynecore" if strategy_path.stem.startswith("pynecore_") else "vectorbt"
+        engine_name = "pynecore" if strategy_path.stem.startswith("pynecore_") else "native"
         plan.entries.append(
             {
                 "strategy": strategy_path.stem,
@@ -501,7 +501,7 @@ def _run_strategy(
             modeling_resolution="open_close",
             data_dir=str(data_dir),
             parameters=parameters,
-            # Frozen engines (pynecore/vectorbt here) refuse next_open; declare
+            # Frozen engines (pynecore here) refuse next_open; declare
             # the legacy close fill they simulate so meta stays truthful.
             signal_exit_fill=default_signal_exit_fill_for_engine(engine_name),
         )

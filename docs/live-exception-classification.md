@@ -158,7 +158,6 @@ These broad handlers landed on main while this classification was in review, and
 | `runner/cli.py` | loop-survival / best-effort | an unreadable OHLCV file is logged with traceback and the all-symbols check refuses to fabricate a date range; SQLite persist is secondary to the saved JSON |
 | `runner/engines/base.py` | propagate | strategy-meta load failure propagates as a `ValueError` naming the strategy and the cause (unexpected errors are wrapped identically) — running on overrides alone would silently drop `STRATEGY_META.parameters` defaults |
 | `runner/engines/native_adapter.py` | best-effort | unparseable config dates degrade to `duration_days=0` in run meta |
-| `runner/engines/vectorbt_adapter.py` | propagate | per-symbol failures are collected and re-raised as one aggregate `RuntimeError` with per-symbol tracebacks |
 | `runner/grid_tester.py` | loop-survival | a failing grid cell returns an `error` row; the grid continues |
 | `runner/llm_providers/copilot_sdk_provider.py` | propagate | auth/model errors are classified and re-raised wrapped; the thread bridge stores the error for the caller to re-raise |
 | `runner/llm_providers/nim_provider.py` | propagate | error metadata is recorded, then the exception re-raises |

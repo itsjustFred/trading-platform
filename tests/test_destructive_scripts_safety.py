@@ -12,6 +12,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from sqlmodel import select
 
@@ -197,6 +198,40 @@ def test_regenerate_dry_run_reports_plan_without_destroying(isolated_db, monkeyp
         assert session.exec(select(database.BacktestRecord)).all()
     assert (backtests_dir / "bt-seed.trades.json").exists()
     assert hasattr(plan, "entries")
+
+
+def test_plan_regeneration_defaults_non_pynecore_strategies_to_native(
+    monkeypatch, tmp_path
+):
+    """plan_regeneration must plan engine="native" for regular strategies."""
+    from scripts import regenerate_backtests as script
+
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "demo_strategy"
+    strategy_dir.mkdir(parents=True)
+    strategy_file = strategy_dir / "demo_strategy.py"
+    strategy_file.write_text(
+        "STRATEGY_META = {'name': 'Demo Strategy'}\n", encoding="utf-8"
+    )
+
+    parquet_path = tmp_path / "ohlcv" / "EURUSD_1h.parquet"
+    parquet_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {"timestamp": pd.date_range("2024-01-01", periods=3, freq="h")}
+    ).to_parquet(parquet_path)
+
+    monkeypatch.setattr(script, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(script, "DEFAULT_STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(script, "_count_sqlite_backtests", lambda: 0)
+    monkeypatch.setattr(
+        script,
+        "_build_symbol_index",
+        lambda _data_dir: {"EURUSD": {"1h": [parquet_path]}},
+    )
+
+    plan = script.plan_regeneration(strategies=[str(strategy_file)])
+
+    assert [entry["engine"] for entry in plan.entries] == ["native"]
 
 
 def test_regenerate_confirmed_run_restores_corpus_when_all_runs_fail(
