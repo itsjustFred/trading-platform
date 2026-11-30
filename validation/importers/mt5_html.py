@@ -64,6 +64,14 @@ def detect_report_locale_cells(cells: list[str]) -> bool:
     still contain dot-decimal prices like ``"151.085"``.
     """
     evidence = detect_decimal_comma_evidence(cells)
+    if evidence is None:
+        # ASCII is the designed default, but a German report whose cells
+        # carry no grouped numbers would parse dot decimals wrong — make
+        # the assumption observable rather than silent.
+        logger.warning(
+            "No grouped numeric evidence for number-locale detection; "
+            "assuming ASCII convention"
+        )
     return evidence is True
 
 
@@ -995,6 +1003,12 @@ class MT5HTMLImporter(BaseImporter):
                 if col != exclude_col
             ]
         )
+        if evidence is None:
+            logger.warning(
+                "No grouped numeric evidence in %s table; assuming ASCII "
+                "number locale",
+                section,
+            )
         return evidence is True
 
     @staticmethod
