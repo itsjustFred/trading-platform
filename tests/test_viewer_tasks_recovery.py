@@ -117,8 +117,9 @@ def test_download_request_from_recovery_spec_rebuilds_lists():
 def test_download_request_from_recovery_spec_rejects_unknown_source():
     from viewer.tasks import recovery
 
+    spec = _data_spec(source="not-a-source")
     with pytest.raises(ValueError):
-        recovery.download_request_from_recovery_spec(_data_spec(source="not-a-source"))
+        recovery.download_request_from_recovery_spec(spec)
 
 
 def test_strip_executable_command_fields_removes_nested_keys():
@@ -177,3 +178,35 @@ def test_download_task_spec_round_trips_through_parser():
     assert recovered.timeframe_list == prepared.timeframe_list
     assert recovered.merge_tick is True
     assert "command" not in spec
+
+
+def test_viewer_main_collaborators_resolve_at_call_time(monkeypatch):
+    """``_main()`` must re-resolve ``viewer.main`` per call so patches propagate."""
+    import viewer.main as viewer_main_module
+    from viewer.tasks import recovery
+
+    monkeypatch.setattr(
+        viewer_main_module, "_contains_executable_command", lambda _value: True
+    )
+
+    assert recovery.parse_recovery_spec({"task_spec": _data_spec()}, "data") is None
+
+
+def test_every_main_lookup_has_a_viewer_main_attribute():
+    """Every ``_main().<name>`` recovery uses must exist on ``viewer.main``.
+
+    ``viewer.main`` keeps private aliases for the moved names; a new lookup
+    added in ``recovery.py`` without a matching alias would AttributeError on
+    the recovery path at runtime.
+    """
+    import re
+    from pathlib import Path
+
+    import viewer.main as viewer_main_module
+    from viewer.tasks import recovery
+
+    source = Path(recovery.__file__).read_text()
+    looked_up = set(re.findall(r"_main\(\)\.(_?[A-Za-z]\w*)", source))
+
+    missing = sorted(name for name in looked_up if not hasattr(viewer_main_module, name))
+    assert missing == []

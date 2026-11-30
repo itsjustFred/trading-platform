@@ -27,7 +27,12 @@ if TYPE_CHECKING:
 
 
 def _main() -> Any:
-    """The ``viewer.main`` module, resolved lazily to avoid an import cycle."""
+    """The ``viewer.main`` module, resolved lazily to avoid an import cycle.
+
+    Must return the live module on every call — never cache the result or
+    resolved collaborators — so monkeypatches on ``viewer.main`` keep
+    propagating into this module exactly as they did before the move.
+    """
     import viewer.main
 
     return viewer.main
