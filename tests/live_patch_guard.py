@@ -39,12 +39,15 @@ variable, still counts as live.
 
 Covered mutators: ``MonkeyPatch.setattr``, ``delattr``, ``setitem`` and
 ``delitem`` (the dict mutators are recorded when the target mapping is a
-``live_runner.*`` module's ``__dict__``).
+``live_runner.*`` module's ``__dict__``). Dunder targets (``__path__``,
+``__file__``, ...) are skipped: the import machinery and runtime read them in
+ways no static scan can see, so they can never be proven dead.
 
-The repo-wide read set is computed once per process: mid-session source edits
-are not a realistic CI case, and re-scanning ~700 files per test would cost
-minutes per run. ``TP_LIVE_PATCH_GUARD_RESCAN=1`` forces a re-scan for
-interactive use.
+The repo-wide read set is computed once per process: CI never edits sources
+mid-session, and re-scanning ~700 files per test would cost minutes per run.
+The accepted assumption is that a source file rewritten mid-session keeps the
+old read set until the process restarts - ``TP_LIVE_PATCH_GUARD_RESCAN=1``
+forces a re-scan for interactive use.
 """
 
 from __future__ import annotations
@@ -84,19 +87,27 @@ _SCAN_DIRS = (
 )
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 
-# Pin the pytest contract the patch recorder's arg parsing depends on:
-# ``setattr``'s ``value`` and ``delattr``'s ``name`` must default to the same
-# ``NOTSET`` sentinel we compare against. A pytest upgrade that changes the
-# sentinel or signature fails loudly here instead of silently misclassifying.
+# Pin the pytest contract the patch recorder's arg parsing depends on: the
+# parameter names/order of all four mutators plus ``setattr``'s ``value`` and
+# ``delattr``'s ``name`` defaulting to the same ``NOTSET`` sentinel we compare
+# against. A pytest upgrade that changes any of these fails loudly here
+# instead of silently misclassifying.
 _setattr_params = inspect.signature(pytest.MonkeyPatch.setattr).parameters
 _delattr_params = inspect.signature(pytest.MonkeyPatch.delattr).parameters
+_setitem_params = inspect.signature(pytest.MonkeyPatch.setitem).parameters
+_delitem_params = inspect.signature(pytest.MonkeyPatch.delitem).parameters
 if (
-    _setattr_params["value"].default is not _OMITTED
+    tuple(_setattr_params) != ("self", "target", "name", "value", "raising")
+    or tuple(_delattr_params) != ("self", "target", "name", "raising")
+    or tuple(_setitem_params) != ("self", "dic", "name", "value")
+    or tuple(_delitem_params) != ("self", "dic", "name", "raising")
+    or _setattr_params["value"].default is not _OMITTED
     or _delattr_params["name"].default is not _OMITTED
 ):
     raise RuntimeError(
         "pytest MonkeyPatch signature changed; live_patch_guard's "
-        "setattr/delattr recording no longer matches the installed pytest"
+        "setattr/delattr/setitem/delitem recording no longer matches the "
+        "installed pytest"
     )
 
 
@@ -178,8 +189,9 @@ def _nested_from_imports(tree: ast.AST, package: str) -> tuple[set[str], set[str
     """(reads, opaque) for ``from X import Y`` inside function bodies.
 
     A from-import at module level binds at import time, so patching the source
-    module afterwards cannot reach it. Inside a function the attribute is
-    resolved at call time - that IS a read of ``X.Y``.
+    module afterwards cannot reach it - it must NOT count as a read, which is
+    why only ``in_function`` bodies are visited. Inside a function the
+    attribute is resolved at call time - that IS a read of ``X.Y``.
     """
     reads: set[str] = set()
     opaque: set[str] = set()
