@@ -250,7 +250,9 @@ shape is covered by unit tests instead of by this matrix.
     and `meta.commission`/`meta.swap` now mirror that (real sums or `None`,
     never mixed); drawdown "maximal"/"relativ" absolute parts land in
     `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` instead of
-    clobbering `max_drawdown_abs`; `source_path` stores the path as passed.
+    clobbering `max_drawdown_abs`; `source_path` stores the resolved
+    absolute path at import, and the golden generator rewrites it relative
+    to the golden file's directory for portability.
   - Number locale: detected once per document from grouped numeric cells
     only; no evidence defaults to ASCII and UI labels never select a
     convention; ambiguous bare dot-grouped values are rejected rather than
