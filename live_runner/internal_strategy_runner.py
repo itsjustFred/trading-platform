@@ -135,7 +135,11 @@ from typing import Any
 import pandas as pd
 
 from live_runner.account_order_lock import account_order_placement
-from live_runner.base_adapter import UNBOUNDED_TP_POLICY, BaseLiveAdapter
+from live_runner.base_adapter import (
+    UNBOUNDED_TP_POLICY,
+    BaseLiveAdapter,
+    ControlOutcome,
+)
 from live_runner.exit_signals import (
     FULL_EXIT,
     SIGNAL_INTENT_EXIT,
@@ -800,9 +804,21 @@ class InternalStrategyRunner:
                 error=str(exc),
             )
             return
-        unidentified = tuple(getattr(outcome, "unidentified", ()) or ())
-        failed = tuple(getattr(outcome, "failed", ()) or ())
-        pending_cancel = tuple(getattr(outcome, "pending_cancel", ()) or ())
+        if not isinstance(outcome, ControlOutcome):
+            self._report_once(
+                deployment_id,
+                f"entry_cancel_outcome:{symbol}",
+                "Internal strategy exit got an unreadable cancel outcome; "
+                "the exit goes out without confirmed cancels",
+                deployment_id=deployment_id,
+                symbol=symbol,
+                refs=sorted(refs),
+                outcome_type=type(outcome).__name__,
+            )
+            return
+        unidentified = tuple(outcome.unidentified or ())
+        failed = tuple(outcome.failed or ())
+        pending_cancel = tuple(outcome.pending_cancel or ())
         if unidentified or failed or pending_cancel:
             logger.error(
                 "Internal strategy exit left working entry orders uncancelled",
