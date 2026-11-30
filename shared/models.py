@@ -32,6 +32,7 @@ from pydantic import (
 )
 
 from shared.atomic_io import write_text_atomically
+from shared.constants import VALID_TIMEFRAMES as VALID_TIMEFRAMES
 from shared.paths import PathContainmentError, safe_join
 from shared.trailing import (
     validate_live_deployment_trailing_override,
@@ -615,7 +616,10 @@ class Portfolio(BaseModel):
 
 # ─── Timeframe constants ────────────────────────────────────────────────────
 
-VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
+# ``VALID_TIMEFRAMES`` is re-exported from ``shared.constants`` (the single
+# definition — it gained ``mn1`` for the Dukascopy pipeline, #488); a second
+# literal here silently drifted and would refuse mn1 in engine/live checks.
+
 VALID_DIRECTIONS = ("LONG", "SHORT")
 
 
