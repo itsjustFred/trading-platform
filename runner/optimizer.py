@@ -528,7 +528,8 @@ def run_optimization(
     if base_result.meta.engine != "native":
         raise ValueError(
             "Optimization currently supports native base backtests only, "
-            f"got {base_result.meta.engine!r}"
+            f"got {base_result.meta.engine!r}; re-run the base backtest with "
+            "engine='native' (the vectorbt engine was removed)"
         )
     base_runtime = _runtime_config_from_base_result(base_result)
     coverage_session = _coverage_session_from_result(base_result)
