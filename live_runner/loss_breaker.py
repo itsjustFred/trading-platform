@@ -69,8 +69,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV as _ACCOUNTS_ENV
+from live_runner.accounts_env import load as load_accounts_env_values
 from live_runner.base_adapter import validate_live_quote_prices
-from live_runner.credential_env import load_accounts_env_values
 from shared.database import (
     get_account_deployment_trading_flows,
     get_live_deployment,
@@ -106,8 +107,6 @@ _ENV_DRAWDOWN = f"{_ENV_PREFIX}MAX_DRAWDOWN_FRACTION"
 _SETTINGS_ENABLED = "loss_breaker_enabled"
 _SETTINGS_DAILY = "loss_breaker_daily_loss_fraction"
 _SETTINGS_DRAWDOWN = "loss_breaker_max_drawdown_fraction"
-
-_ACCOUNTS_ENV = Path(__file__).resolve().parent.parent / ".accounts.env"
 
 #: Optional override for ``_ACCOUNTS_ENV``: ``run_daemon`` points it at the
 #: ``--accounts-env`` file it was started with, so per-account

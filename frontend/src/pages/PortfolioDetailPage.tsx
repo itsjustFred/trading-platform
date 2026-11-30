@@ -52,6 +52,26 @@ type ContributionSort = {
   direction: "asc" | "desc";
 };
 
+// Sortable contribution columns whose values are measurements — keep in
+// sync with the numeric metric fields _portfolio_contribution_payload
+// publishes in viewer/main.py (the _FOLDABLE_CONTRIBUTION_METRICS fold plus
+// the always-measured contribution/pnl columns). An unmeasured metric
+// (null) sorts after every measured value in both directions — it is not a
+// measured 0. String columns are not listed.
+const NUMERIC_CONTRIBUTION_SORT_KEYS = new Set<keyof PortfolioContribution>([
+  "return_contribution",
+  "total_return",
+  "drawdown_contribution",
+  "sharpe_ratio",
+  "psr",
+  "p_value",
+  "max_drawdown",
+  "cagr",
+  "win_rate",
+  "trade_count",
+  "pnl_total",
+]);
+
 type EquityPoint = { time: string; equity: number };
 type PortfolioStatsView = NonNullable<PortfolioDetail["combined_stats"]>;
 
@@ -257,6 +277,14 @@ export function PortfolioDetailPage() {
         const right = b[contributionSort.key];
         const leftNum = toFiniteNumber(left);
         const rightNum = toFiniteNumber(right);
+        const numericColumn = NUMERIC_CONTRIBUTION_SORT_KEYS.has(
+          contributionSort.key,
+        );
+        if (numericColumn) {
+          if (leftNum == null && rightNum == null) return 0;
+          if (leftNum == null) return 1;
+          if (rightNum == null) return -1;
+        }
         if (leftNum != null && rightNum != null) {
           return contributionSort.direction === "asc"
             ? leftNum - rightNum

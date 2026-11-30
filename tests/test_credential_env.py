@@ -55,7 +55,7 @@ def test_parse_bool_env_recognized_tokens(raw: str, expected: bool) -> None:
     assert parse_bool_env("SOME_FLAG", raw, default=True) is expected
 
 
-@pytest.mark.parametrize("raw", ["ture", "eanbled", "", "  ", "2", "wahr"])
+@pytest.mark.parametrize("raw", ["ture", "eanbled", "", "  ", "2", "wahr", "t", "f"])
 def test_parse_bool_env_typo_raises(raw: str) -> None:
     with pytest.raises(ValueError, match="SOME_FLAG"):
         parse_bool_env("SOME_FLAG", raw, default=True)
@@ -122,7 +122,7 @@ def test_load_accounts_env_values_unreadable_file_warns_and_uses_environ(
     """A file that exists but cannot be read is a config error: discovery decides
     which accounts exist from this result, so it must not silently look like
     "no accounts configured"."""
-    import live_runner.credential_env as credential_env_module
+    import live_runner.accounts_env as accounts_env_module
 
     unreadable = tmp_path / ".accounts.env"
     unreadable.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
@@ -130,13 +130,13 @@ def test_load_accounts_env_values_unreadable_file_warns_and_uses_environ(
     def _raise_oserror(_path: object) -> dict[str, str]:
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(credential_env_module, "dotenv_values", _raise_oserror)
+    monkeypatch.setattr(accounts_env_module, "dotenv_values", _raise_oserror)
     warnings: list[str] = []
 
     def _capture_warning(message: str, extra: dict | None = None) -> None:
         warnings.append(message)
 
-    monkeypatch.setattr(credential_env_module.logger, "warning", _capture_warning)
+    monkeypatch.setattr(accounts_env_module.logger, "warning", _capture_warning)
 
     values = load_accounts_env_values(unreadable, environ={"ALPACA_API_KEY": "os-key"})
 
@@ -281,3 +281,28 @@ class TestAdapterEnvValues:
                 account_id="test",
                 env_values={"ALPACA_API_KEY": "", "ALPACA_SECRET_KEY": "s"},
             )
+
+    def test_alpaca_adapter_defaults_to_paper_when_unset(self, monkeypatch) -> None:
+        """``ALPACA_PAPER`` absent everywhere must resolve to paper, never live."""
+        from live_runner import alpaca_adapter as module
+
+        monkeypatch.delenv("ALPACA_PAPER", raising=False)
+        adapter = module.AlpacaLiveAdapter(
+            account_id="test",
+            env_values={"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"},
+        )
+        assert adapter.paper is True
+
+    def test_ctrader_adapter_defaults_to_demo_when_unset(self, monkeypatch) -> None:
+        """``CTRADER_DEMO`` absent everywhere must resolve to demo, never live."""
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        monkeypatch.delenv("CTRADER_DEMO", raising=False)
+        adapter = CTraderLiveAdapter(
+            app_id="app",
+            app_secret="secret",
+            access_token="token",
+            account_id="10105152",
+            env_values={},
+        )
+        assert adapter.demo is True

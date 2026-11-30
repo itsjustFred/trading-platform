@@ -460,7 +460,9 @@
     "total_pnl": 462.71,
     "total_return": 0.004627,
     "total_trades": 3,
-    "undefined_metrics": [],
+    "undefined_metrics": [
+      "psr"
+    ],
     "win_rate": 0.3333,
     "winners": 1
   },

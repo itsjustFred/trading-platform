@@ -105,13 +105,13 @@ def test_sizing_sets_qty_and_risk_figures_for_valid_risk():
 
     sized = _size(signal, deployment)
 
-    # 1 % of 10k = 100 risk / distance 2 = 50, capped by the 20 % notional
-    # bound (2000 / 100 = 20).
-    assert sized.metadata["qty"] == pytest.approx(20.0)
-    assert sized.metadata["explicit_qty"] == pytest.approx(20.0)
+    # 1 % of 10k = 100 risk / distance 2 = 50; the default 100 % notional
+    # bound (10_000 / 100 = 100) does not bind.
+    assert sized.metadata["qty"] == pytest.approx(50.0)
+    assert sized.metadata["explicit_qty"] == pytest.approx(50.0)
     # #84: realised risk at the stop, not the policy budget.
-    assert sized.metadata["risk_amount"] == pytest.approx(40.0)
-    assert sized.metadata["risk_percent"] == pytest.approx(0.004)
+    assert sized.metadata["risk_amount"] == pytest.approx(100.0)
+    assert sized.metadata["risk_percent"] == pytest.approx(0.01)
     assert sized.metadata["risk_reward_ratio"] == pytest.approx(2.0)
     assert sized.metadata["risk_timeframe"] == "1h"
     assert sized.metadata["resolved_stop_loss"] == pytest.approx(98.0)
@@ -209,7 +209,6 @@ def test_exit_only_close_takes_broker_qty_and_ignores_payload_quantities(monkeyp
     # broker position of 7), never a payload quantity.
     for name, value in (
         ("get_account_net_filled_qty_by_deployment", lambda a, s: {str(deployment.id): 7.0}),
-        ("get_live_deployment_net_filled_qty", lambda d, s: 7.0),
         ("list_live_deployment_unfilled_exit_orders", lambda d, s: []),
         ("list_account_unfilled_exit_orders", lambda a, s, **k: []),
     ):

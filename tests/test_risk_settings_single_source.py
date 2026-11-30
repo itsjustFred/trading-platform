@@ -21,7 +21,7 @@ import pandas as pd
 import pytest
 
 from live_runner.daemon import _risk_config_for_deployment
-from risk.config import RiskConfig
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from risk.models import SizedOrder, TradeSignal
 from runner.engine_pkg.orders import Order, OrderType
@@ -71,7 +71,7 @@ def test_empty_settings_build_the_dataclass_defaults() -> None:
         max_positions=5,
         default_sl_atr_multiplier=2.0,
         fallback_stop_pct=0.02,
-        max_notional_per_trade=0.20,
+        max_notional_per_trade=None,
         allow_fallback_stop=True,
         reject_missing_stop=False,
     )
@@ -128,6 +128,10 @@ def test_from_settings_maps_every_dataclass_field() -> None:
             override: object = not default
         elif isinstance(default, int):
             override = default + 1
+        elif default is None:
+            # Optional fields (max_notional_per_trade unset = None) still
+            # need an explicit override to prove the mapping carries it.
+            override = 0.5
         else:
             override = default * 2
         config = RiskConfig.from_settings({field_info.name: override})
@@ -466,7 +470,7 @@ def test_native_engine_fill_time_fallback_stop_re_derives_from_fill(
 
 
 def test_sizing_returns_the_resolved_stop_without_hidden_channels() -> None:
-    engine = RiskEngine(RiskConfig())
+    engine = RiskEngine(RiskConfig(max_notional_per_trade=0.2))
     signal = TradeSignal(
         action="buy",
         symbol="T",
@@ -484,7 +488,8 @@ def test_sizing_returns_the_resolved_stop_without_hidden_channels() -> None:
         current_exposure=0.0,
     )
 
-    # risk 100 / distance 2 = 50 units, capped by 0.2 * 10_000 / 100 = 20.
+    # risk 100 / distance 2 = 50 units, capped by the explicit 0.2 *
+    # 10_000 / 100 = 20 notional bound.
     assert sized.position_size == pytest.approx(20.0)
     assert sized.risk_amount == pytest.approx(100.0)
     assert sized.risk_percent == pytest.approx(0.01)
@@ -563,7 +568,7 @@ def test_sized_order_rejects_an_invalid_resolved_stop(
 
 
 def test_sizing_on_an_explicit_stop_leaves_the_stop_alone() -> None:
-    engine = RiskEngine(RiskConfig())
+    engine = RiskEngine(RiskConfig(max_notional_per_trade=0.2))
     signal = TradeSignal(
         action="sell",
         symbol="T",
@@ -581,7 +586,8 @@ def test_sizing_on_an_explicit_stop_leaves_the_stop_alone() -> None:
         current_exposure=0.0,
     )
 
-    # risk 100 / distance 4.5 = 22.22 units, capped by 0.2 * 10_000 / 250.5.
+    # risk 100 / distance 4.5 = 22.22 units, capped by the explicit
+    # 0.2 * 10_000 / 250.5 notional bound.
     assert sized.position_size == pytest.approx(2_000.0 / 250.5)
     assert sized.decision is not None
     assert sized.decision.stop_price_used == pytest.approx(255.0)
@@ -639,12 +645,14 @@ def test_risk_engine_fallback_stop_rejects_unknown_action(action) -> None:
         engine.fallback_stop(action=action, entry_price=100.0)
 
 
-def test_backtest_notional_ceiling_deliberately_differs_from_live() -> None:
-    """The named backtest constant is not silently aligned with live.
-
-    Improvement-run G03: the backtest engine sizes with 1.0 while live
-    deployments default to 0.20; whether to align them is an open maintainer
-    decision, so the divergence is pinned rather than changed.
-    """
-    assert BACKTEST_MAX_NOTIONAL_PER_TRADE == 1.0
-    assert RiskConfig().max_notional_per_trade == 0.20
+def test_backtest_and_live_share_notional_constant() -> None:
+    """Improvement-run N01 + semantics follow-up: ``DEFAULT_MAX_NOTIONAL_PER_TRADE``
+    is the single source for the paths whose unset cap is a fixed 1.0 —
+    live deployments (resolved by ``effective_max_notional_per_trade``)
+    and the frozen vectorbt/pynecore resolver. ``RiskConfig`` itself keeps
+    ``None`` for unset; the native engine and signal replay resolve unset
+    to the ``max_leverage`` bound instead (pinned in
+    ``tests/test_notional_cap_default.py``)."""
+    assert BACKTEST_MAX_NOTIONAL_PER_TRADE == DEFAULT_MAX_NOTIONAL_PER_TRADE
+    assert DEFAULT_MAX_NOTIONAL_PER_TRADE == 1.0
+    assert RiskConfig().max_notional_per_trade is None

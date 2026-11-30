@@ -69,7 +69,7 @@ def test_position_size_scales_inversely_with_pip_value():
         take_profit=None,
         timeframe="1h",
     )
-    sized_pip_1 = _engine().calculate_position_size(
+    sized_pip_1 = _engine(max_notional_per_trade=0.2).calculate_position_size(
         signal=TradeSignal(**signal_kwargs, metadata={}),
         account_balance=10_000.0,
         pip_value=1.0,
@@ -77,7 +77,7 @@ def test_position_size_scales_inversely_with_pip_value():
     )
     # A cap of 100 % of balance does not bind for either pip value, so the
     # comparison sees the raw sizing formula (#146: the cap now counts
-    # notional as size * entry * pip, so the default 20 % would bind both).
+    # notional as size * entry * pip, so the explicit 20 % would bind both).
     uncapped = _engine(max_notional_per_trade=1.0)
     uncapped_pip_1 = uncapped.calculate_position_size(
         signal=TradeSignal(**signal_kwargs, metadata={}),
@@ -92,7 +92,7 @@ def test_position_size_scales_inversely_with_pip_value():
         current_exposure=0.0,
     )
 
-    # Notional cap binds: 0.2 * 10k = 2000 / entry 100 = 20 shares.
+    # Notional cap binds: explicit 0.2 * 10k = 2000 / entry 100 = 20 shares.
     assert sized_pip_1.position_size == pytest.approx(20.0)
     # Uncapped: 1 % of 10k = 100 / (2 * pip). pip 1 -> 50 (notional 5,000);
     # pip 10 -> 5 (notional 5 * 100 * 10 = 5,000). Dropping `* pip` gives 50,
@@ -139,15 +139,16 @@ def test_fallback_stop_without_atr_is_percent_of_price():
         action="buy", symbol="BTCUSD", entry_price=100_000.0, stop_loss=None,
         take_profit=None, timeframe="1h", metadata={},
     )
-    sized = _engine().calculate_position_size(
+    sized = _engine(max_notional_per_trade=0.2).calculate_position_size(
         signal=signal, account_balance=10_000.0, pip_value=1.0, current_exposure=0.0
     )
 
     expected_distance = 100_000.0 * 0.02
     assert sized.resolved_stop_loss == pytest.approx(100_000.0 - expected_distance)
     assert signal.stop_loss is None
-    # risk_amount (1% of 10k) = 100; the 20% notional cap (2000 / 100k entry)
-    # binds at 0.02 units — far below the uncapped 0.05, not hundreds of BTC.
+    # risk_amount (1% of 10k) = 100; the explicit 20% notional cap
+    # (2000 / 100k entry) binds at 0.02 units — far below the uncapped 0.05,
+    # not hundreds of BTC.
     assert sized.position_size == pytest.approx(0.02)
     assert sized.decision.metadata["capped_by_notional"] is True
 
@@ -387,12 +388,12 @@ def test_submit_order_with_risk_resolves_stop_for_stopless_signals():
 
     assert adapter.submitted_signal is not None
     metadata = adapter.submitted_signal.metadata
-    # Sizing: risk budget 1000 (1% of 100k) / distance 2 = 500; the 20%
-    # notional cap (20000 / entry 100) binds and reduces the position to 200.
-    assert metadata["qty"] == pytest.approx(200.0)
+    # Sizing: risk budget 1000 (1% of 100k) / distance 2 = 500; the default
+    # 100% notional cap (100000 / entry 100 = 1000) does not bind.
+    assert metadata["qty"] == pytest.approx(500.0)
     assert metadata["stop_loss"] == pytest.approx(98.0)
     assert metadata["take_profit"] == pytest.approx(110.0)
-    assert adapter.submitted_qty == pytest.approx(200.0)
+    assert adapter.submitted_qty == pytest.approx(500.0)
 
 
 def test_submit_order_with_risk_fails_closed_without_take_profit():
@@ -6387,7 +6388,7 @@ def test_create_live_deployment_validates_against_the_broker_identity(
     """
     database = isolated_db
     monkeypatch.setattr(
-        "live_runner.credential_env.load_accounts_env_values",
+        "live_runner.accounts_env.load",
         lambda *_args, **_kwargs: {
             "ALPACA_ACCOUNT_NAME_ACC1": "RamJet",
             "ALPACA_ACCOUNT_NUMBER_ACC1": "PA-LABELLED-RAMJET",

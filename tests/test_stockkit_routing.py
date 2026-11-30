@@ -302,7 +302,7 @@ def test_an_unreadable_accounts_env_is_logged_not_swallowed(isolated_db, monkeyp
     import logging
     from uuid import uuid4
 
-    import live_runner.credential_env as credential_env
+    import live_runner.accounts_env as accounts_env_module
     from shared.models import LiveDeploymentConfig
 
     database = isolated_db[0]
@@ -311,7 +311,7 @@ def test_an_unreadable_accounts_env_is_logged_not_swallowed(isolated_db, monkeyp
     def _boom(_path):
         raise OSError("accounts env unreadable")
 
-    monkeypatch.setattr(credential_env, "load_accounts_env_values", _boom)
+    monkeypatch.setattr(accounts_env_module, "load", _boom)
     deployment = LiveDeploymentConfig(
         id=uuid4(),
         strategy_name="plain",
