@@ -775,6 +775,8 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
     assert payload["train_stats"]["risk_parity_sharpe"] is not None
     saved_files = list(optimizations_dir.glob("rp_cov_rp-base_*.json"))
     assert len(saved_files) == 1
+    saved_payload = json.loads(saved_files[0].read_text(encoding="utf-8"))
+    assert saved_payload["engine"] == "native"
 
 
 def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_path: Path):
