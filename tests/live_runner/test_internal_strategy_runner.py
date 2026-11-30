@@ -2276,6 +2276,8 @@ def test_entry_cancel_refs_read_failure_is_an_error(
     )
     assert record.levelno == logging.ERROR
     assert record.data["error"] == "ledger unreadable"
+    assert record.data["deployment_id"] == str(deployment.id)
+    assert record.data["symbol"] == "AAPL"
     assert (str(deployment.id), "entry_cancel_read:AAPL") in runner._reported
 
 
@@ -2323,6 +2325,8 @@ def test_entry_cancel_raise_is_an_error(
     assert record.levelno == logging.ERROR
     assert record.data["refs"] == ["sig-open"]
     assert record.data["error"] == "broker refused"
+    assert record.data["deployment_id"] == str(deployment.id)
+    assert record.data["symbol"] == "AAPL"
     assert (str(deployment.id), "entry_cancel_raise:AAPL") in runner._reported
 
 
@@ -2522,6 +2526,8 @@ def test_entry_cancel_non_outcome_result_is_an_error(
     assert record.levelno == logging.ERROR
     assert record.data["refs"] == ["sig-open"]
     assert record.data["outcome_type"] == "NoneType"
+    assert record.data["deployment_id"] == str(deployment.id)
+    assert record.data["symbol"] == "AAPL"
     assert (
         str(deployment.id),
         "entry_cancel_outcome_type:AAPL",
@@ -2631,6 +2637,8 @@ def test_entry_cancel_unreadable_outcome_buckets_is_an_error(
         assert record.levelno == logging.ERROR
         assert record.data["refs"] == ["sig-open"]
         assert "not iterable" in record.data["error"]
+        assert record.data["deployment_id"] == str(deployment.id)
+        assert record.data["symbol"] == "AAPL"
         assert (
             str(deployment.id),
             "entry_cancel_outcome_read:AAPL",

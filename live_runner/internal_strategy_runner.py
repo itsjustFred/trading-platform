@@ -850,6 +850,9 @@ class InternalStrategyRunner:
                 level="error",
             )
             return
+        # ``ControlOutcome.complete`` deliberately ignores ``pending_cancel``
+        # (an accepted-but-unsettled cancel can still fill), so this alert
+        # must keep naming the three buckets explicitly.
         if unidentified or failed or pending_cancel:
             self._report_once(
                 deployment_id,
