@@ -152,8 +152,18 @@ async def wait_for_candle_close(signal: TradeSignal, timeframe: str) -> None:
         # "no wait", which turns the operator's requested candle-close entry into
         # an immediate market order at a different price than the strategy was
         # validated against - a silent change in what the strategy does.
+        # ``tick``/empty genuinely have no candle close; anything else that is
+        # recognised but has no fixed bar length (e.g. a variable-duration
+        # timeframe that leaked into ``VALID_TIMEFRAMES``) must fail loudly —
+        # there is no close to compute, and a silent return is the same wrong
+        # trade as an unrecognised label (#488).
+        if normalize_timeframe(timeframe) in {"", "tick"}:
+            return
         _require_recognised_timeframe(timeframe, "wait_for_candle_close")
-        return
+        raise ValueError(
+            f"wait_for_candle_close: timeframe {timeframe!r} has no fixed "
+            "bar length, so no candle close can be computed"
+        )
 
     received_at = _parse_signal_timestamp(signal.metadata.get("received_at"))
     reference = received_at or datetime.now(timezone.utc)

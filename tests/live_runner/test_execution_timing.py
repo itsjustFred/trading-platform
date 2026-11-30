@@ -406,3 +406,33 @@ class TestSignalTimestampParsingAndTimeframeRecognition:
             "the monthly spelling now resolves to something other than a minute; if that was "
             "deliberate, drop the KNOWN annotation from the daemon-side test too"
         )
+
+
+def test_variable_duration_timeframe_cannot_skip_the_candle_close_wait(monkeypatch):
+    """If a variable-duration token ever leaks into ``VALID_TIMEFRAMES``
+    (e.g. ``mn1`` is currently excluded by ``shared.models``), the wait must
+    fail loudly — ``timeframe_seconds`` returns None and a silent return
+    would turn the requested candle-close entry into an immediate market
+    order (#488)."""
+    import asyncio
+
+    from live_runner.signal_sources import execution_timing
+    from live_runner.signal_sources.execution_timing import wait_for_candle_close
+    from risk import TradeSignal
+
+    monkeypatch.setattr(
+        execution_timing,
+        "VALID_TIMEFRAMES",
+        (*execution_timing.VALID_TIMEFRAMES, "mn1"),
+    )
+    signal = TradeSignal(
+        action="buy",
+        symbol="EURUSD",
+        entry_price=1.1,
+        stop_loss=None,
+        take_profit=None,
+        timeframe="mn1",
+        metadata={},
+    )
+    with pytest.raises(ValueError, match="no fixed bar length"):
+        asyncio.run(wait_for_candle_close(signal, "mn1"))
