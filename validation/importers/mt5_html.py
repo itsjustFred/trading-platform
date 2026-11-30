@@ -972,7 +972,9 @@ class MT5HTMLImporter(BaseImporter):
         """Parse one orders row into ``(order_id, sl, tp)`` or ``None``."""
         if col_order_id >= len(row):
             return None
-        oid = row[col_order_id]
+        # Strip like _get_str does on the deal side: a padded id would
+        # otherwise key the SL/TP map differently from the lookup.
+        oid = str(row[col_order_id]).strip()
         if not oid:
             return None
         sl = row[col_sl] if (col_sl is not None and col_sl < len(row)) else ""

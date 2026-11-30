@@ -1061,3 +1061,18 @@ class TestDrawdownStatKeys:
         assert stats["max_drawdown_equity_abs"] == pytest.approx(923.54)
         assert stats["max_drawdown_equity_max_abs"] == pytest.approx(7284.04)
         assert stats["max_drawdown_equity_max_pct"] == pytest.approx(6.06)
+
+
+class TestSltpMapWhitespace:
+    """Pre-mortem: a padded order id in a raw row list must key the SL/TP
+    map the same way the stripped deal-side lookup expects."""
+
+    def test_padded_order_id_still_maps(self):
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        rows = [
+            ["Auftrag", "S / L", "T / P"],
+            [" 42 ", "1.5", "2.5"],
+        ]
+        mapping = I._build_sltp_map(rows, decimal_comma=False)
+        assert mapping["42"] == {"sl": 1.5, "tp": 2.5}
