@@ -57,7 +57,7 @@ from shared.database import (
     record_live_control_audit,
     set_live_kill_switch,
 )
-from shared.logging import get_logger, route_console_logs_to_stderr
+from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
 logger = get_logger("live-runner")
 
@@ -287,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     # stdout is the result document for --json callers; the log lines go to stderr.
     route_console_logs_to_stderr()
     args = _build_parser().parse_args(argv)
+    ensure_log_dir()
     command = _COMMANDS[args.command]
     try:
         return command(args)

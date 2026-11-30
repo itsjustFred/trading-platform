@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -19,6 +20,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _INITIALIZED = False
 _INITIALIZED_SERVICE: str | None = None
+# ``initialize_sentry`` (via ``initialize_runtime``), ``flush_sentry`` and
+# ``_reset_for_tests`` are reachable from worker threads in embedders, so
+# the ``_INITIALIZED`` check-and-set must be atomic: two callers racing
+# past the check would init the SDK twice.
+_INIT_LOCK = threading.RLock()
 _REDACTED = "[Filtered]"
 
 
@@ -114,42 +120,43 @@ def initialize_sentry(
     """
 
     global _INITIALIZED, _INITIALIZED_SERVICE
-    if _INITIALIZED:
+    with _INIT_LOCK:
+        if _INITIALIZED:
+            return True
+
+        resolved = config or SentryConfig.from_env()
+        if not resolved.enabled:
+            return False
+
+        sentry_integrations = [
+            LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
+            *(integrations or ()),
+        ]
+        sentry_sdk.init(
+            dsn=resolved.dsn,
+            environment=resolved.environment,
+            release=resolved.release,
+            sample_rate=resolved.sample_rate,
+            traces_sample_rate=resolved.traces_sample_rate,
+            profiles_sample_rate=resolved.profiles_sample_rate,
+            send_default_pii=resolved.send_default_pii,
+            enable_logs=resolved.enable_logs,
+            debug=resolved.debug,
+            attach_stacktrace=resolved.attach_stacktrace,
+            integrations=sentry_integrations,
+            before_send=_before_send,
+        )
+        sentry_sdk.set_tag("service", service_name)
+        sentry_sdk.set_context(
+            "trading_platform",
+            {
+                "service": service_name,
+                "environment": resolved.environment,
+            },
+        )
+        _INITIALIZED = True
+        _INITIALIZED_SERVICE = service_name
         return True
-
-    resolved = config or SentryConfig.from_env()
-    if not resolved.enabled:
-        return False
-
-    sentry_integrations = [
-        LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
-        *(integrations or ()),
-    ]
-    sentry_sdk.init(
-        dsn=resolved.dsn,
-        environment=resolved.environment,
-        release=resolved.release,
-        sample_rate=resolved.sample_rate,
-        traces_sample_rate=resolved.traces_sample_rate,
-        profiles_sample_rate=resolved.profiles_sample_rate,
-        send_default_pii=resolved.send_default_pii,
-        enable_logs=resolved.enable_logs,
-        debug=resolved.debug,
-        attach_stacktrace=resolved.attach_stacktrace,
-        integrations=sentry_integrations,
-        before_send=_before_send,
-    )
-    sentry_sdk.set_tag("service", service_name)
-    sentry_sdk.set_context(
-        "trading_platform",
-        {
-            "service": service_name,
-            "environment": resolved.environment,
-        },
-    )
-    _INITIALIZED = True
-    _INITIALIZED_SERVICE = service_name
-    return True
 
 
 def capture_exception(
@@ -185,8 +192,9 @@ def flush_sentry(timeout: float) -> bool:
     rather than propagated: the caller is on its way out, and losing the exit
     code it is about to report costs more than losing the events.
     """
-    if not _INITIALIZED:
-        return False
+    with _INIT_LOCK:
+        if not _INITIALIZED:
+            return False
     try:
         sentry_sdk.flush(timeout=timeout)
     except Exception:
@@ -266,5 +274,6 @@ def _detect_release() -> str | None:
 
 def _reset_for_tests() -> None:
     global _INITIALIZED, _INITIALIZED_SERVICE
-    _INITIALIZED = False
-    _INITIALIZED_SERVICE = None
+    with _INIT_LOCK:
+        _INITIALIZED = False
+        _INITIALIZED_SERVICE = None

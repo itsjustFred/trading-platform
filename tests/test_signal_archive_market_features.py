@@ -418,10 +418,10 @@ def test_module_help_exits_without_touching_data(tmp_path: Path) -> None:
     )
     assert result.returncode == 0
     assert "signal_archive_market_features" in result.stdout
-    # --help must not build the data trees; the only files the child may write
-    # are the import-time logs under LOG_DIR, all inside the sandbox.
+    # --help must not build the data trees or write any files at all.
     assert not (data_dir / "signal_log").exists()
     assert not (data_dir / "ohlcv").exists()
+    # Log files are created lazily on first record (G28), so a --help that
+    # emits nothing must not touch the disk at all.
     written = [p for p in data_dir.rglob("*") if p.is_file()]
-    assert written
-    assert all("logs" in p.relative_to(data_dir).parts for p in written)
+    assert written == []
