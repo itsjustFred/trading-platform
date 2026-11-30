@@ -4,7 +4,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Collection
 from contextlib import AbstractAsyncContextManager, contextmanager
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterator
 
@@ -385,32 +385,17 @@ class ControlOutcome:
 
     @property
     def outstanding(self) -> bool:
-        """Whether any item landed in a bucket that can still fill or stay
-        unaccounted for.
-
-        Unlike ``complete`` this includes ``pending_cancel`` (an
-        accepted-but-unsettled cancel can still fill in a cancel/fill race).
-        It is derived from every tuple bucket field except ``completed``,
-        so a future bucket is covered automatically while a non-bucket
-        field can neither crash it nor read as outstanding - alert paths
-        should key on this rather than ``complete`` or a hand-listed
-        subset of buckets.
-        """
-        for f in fields(self):
-            if f.name == "completed":
-                continue
-            bucket = getattr(self, f.name)
-            if isinstance(bucket, tuple) and bucket:
-                return True
-        return False
+        """``not complete`` plus ``pending_cancel``: anything that may still fill."""
+        return bool(self.unidentified or self.failed or self.pending_cancel or self.unknown)
 
     def describe(self) -> str:
         """A one-line summary for logs and operator messages."""
-        if self.complete:
+        if not self.outstanding:
             return f"{self.completed} completed, nothing outstanding"
         return (
             f"{self.completed} completed, {len(self.unidentified)} unidentifiable "
             f"{sorted(self.unidentified)}, {len(self.failed)} refused {sorted(self.failed)}, "
+            f"{len(self.pending_cancel)} pending cancel {sorted(self.pending_cancel)}, "
             f"{len(self.unknown)} unknown {sorted(self.unknown)}"
         )
 

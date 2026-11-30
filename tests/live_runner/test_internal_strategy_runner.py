@@ -2471,26 +2471,91 @@ def test_control_outcome_outstanding_covers_every_unresolved_bucket() -> None:
     assert ControlOutcome(completed=1, unidentified=("o-4",)).outstanding is True
 
 
-def test_control_outcome_outstanding_tracks_future_fields() -> None:
-    """``outstanding`` derives from the dataclass fields: a future tuple
-    bucket is covered automatically, while a non-bucket field can neither
-    crash it nor read as outstanding."""
-    from dataclasses import dataclass
+def test_entry_cancel_refs_read_alerts_on_every_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each exit that cannot even list the still-working entry orders is its
+    own incident: the ERROR must fire every time, not once per
+    deployment+symbol for the daemon's lifetime."""
+    import logging
 
-    from live_runner.base_adapter import ControlOutcome
+    import live_runner.internal_strategy_runner as runner_mod
 
-    @dataclass(frozen=True)
-    class _BucketedOutcome(ControlOutcome):
-        extra_refs: tuple[str, ...] = ()
+    def _unreadable(deployment_id: str, symbol: str | None = None) -> set[str]:
+        raise RuntimeError("ledger unreadable")
 
-    @dataclass(frozen=True)
-    class _ScalarOutcome(ControlOutcome):
-        retries: int = 0
-        note: str = ""
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        _unreadable,
+    )
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
 
-    assert _BucketedOutcome(completed=1, extra_refs=("o-9",)).outstanding is True
-    assert _BucketedOutcome(completed=1).outstanding is False
-    assert _ScalarOutcome(completed=1, retries=3, note="x").outstanding is False
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner._cancel_working_entry_orders(FakeAdapter(), deployment, "AAPL")
+        )
+        asyncio.run(
+            runner._cancel_working_entry_orders(FakeAdapter(), deployment, "AAPL")
+        )
+
+    records = [
+        r
+        for r in caplog.records
+        if "cannot prove which entry orders" in r.getMessage()
+    ]
+    assert len(records) == 2
+    assert all(r.levelno == logging.ERROR for r in records)
+
+
+def test_entry_cancel_raise_alerts_on_every_incident(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each exit whose ``cancel_orders`` call raises is its own incident:
+    the ERROR must fire every time, not once per deployment+symbol for the
+    daemon's lifetime."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+
+    class _BrokenCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            raise RuntimeError("broker refused")
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+    adapter = _BrokenCancelAdapter()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner._cancel_working_entry_orders(adapter, deployment, "AAPL")
+        )
+        asyncio.run(
+            runner._cancel_working_entry_orders(adapter, deployment, "AAPL")
+        )
+
+    records = [
+        r
+        for r in caplog.records
+        if "could not cancel the deployment's" in r.getMessage()
+    ]
+    assert len(records) == 2
+    assert all(r.levelno == logging.ERROR for r in records)
+    assert all(r.data["refs"] == ["sig-open"] for r in records)
 
 
 def test_uncancelled_entry_cancel_alerts_on_every_incident(
