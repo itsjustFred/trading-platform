@@ -270,7 +270,7 @@ def _find_summary_value(tables: list[list[list[str]]], label: str) -> str | None
                 ):
                     continue
                 matches.append(_value_after_label(row, j))
-    distinct = {value for value in matches}
+    distinct = set(matches)
     if len(distinct) > 1:
         raise ValueError(
             f"summary label {label!r} matched cells with different values: "

@@ -480,18 +480,19 @@ class MT5HTMLImporter(BaseImporter):
     # ── helpers ───────────────────────────────────────────────────────────
 
     @staticmethod
-    def _detect_report_locale(soup: BeautifulSoup) -> bool:
-        """Return True when the report uses German decimal-comma formatting."""
+    def _locale_evidence_cells(soup: BeautifulSoup) -> list[str]:
+        """Collect number-locale evidence cells from every report table.
+
+        Free-text comment columns are not number evidence: a grouped figure
+        inside a comment must not outvote the real cells (mirrors
+        ``_resolve_table_locale``'s ``exclude_col``).
+        """
         cells: list[str] = []
         header_done = False
         for table in soup.find_all("table"):
-            # Free-text comment columns are not number evidence: a grouped
-            # figure inside a comment must not outvote the real cells
-            # (mirrors ``_resolve_table_locale``'s ``exclude_col``).
             section_comment_col: int | None = None
             for row in MT5HTMLImporter._table_to_rows(table):
-                kind = MT5HTMLImporter._section_header_kind(row)
-                if kind is not None:
+                if MT5HTMLImporter._section_header_kind(row) is not None:
                     header_done = True
                     section_comment_col = MT5HTMLImporter._find_col_index(
                         row, ["Kommentar", "Comment"]
@@ -507,7 +508,14 @@ class MT5HTMLImporter(BaseImporter):
                     ):
                         continue
                     cells.append(text)
-        return detect_report_locale_cells(cells)
+        return cells
+
+    @staticmethod
+    def _detect_report_locale(soup: BeautifulSoup) -> bool:
+        """Return True when the report uses German decimal-comma formatting."""
+        return detect_report_locale_cells(
+            MT5HTMLImporter._locale_evidence_cells(soup)
+        )
 
     @staticmethod
     def _locale_float(text: str, decimal_comma: bool) -> float | None:
@@ -1144,7 +1152,7 @@ class MT5HTMLImporter(BaseImporter):
             for row in entry_rows
         ]
         total_volume = sum(volume for _, volume in fill_pv)
-        if not total_volume > 0.0:
+        if total_volume <= 0.0:
             raise ValueError(
                 "Position entry fills have zero total volume; cannot "
                 "derive an entry price"
@@ -1194,7 +1202,9 @@ class MT5HTMLImporter(BaseImporter):
         # A net-zero fee is stored as +0.0; None is reserved for reports
         # without fee columns at all, so "no fee data" is never
         # conflated with "fees cancelled out".
-        fees_field = (0.0 if not fees else fees) if has_fee_columns else None
+        fees_field = None
+        if has_fee_columns:
+            fees_field = fees if fees else 0.0
         # meta.commission/meta.swap mirror fees_field: real (possibly 0.0)
         # sums when the report has fee columns, None when it has none —
         # never a mix of fees=0.0 with meta values of None.
@@ -1251,10 +1261,23 @@ class MT5HTMLImporter(BaseImporter):
                     row[0] if row else "",
                 )
             return default
-        # DV-B44: MT5 reports can be German-locale ("1.234,56", "2.500").
-        # The table-detected locale is tried first so a grouped "2.500" is
-        # not misread as 2.5; the other convention remains as fallback for
-        # mixed-format cells.
+        return MT5HTMLImporter._parse_cell_locale(
+            val, col, default, decimal_comma=decimal_comma,
+            column_name=column_name,
+        )
+
+    @staticmethod
+    def _parse_cell_locale(
+        val: str,
+        col: int,
+        default: float | None,
+        *,
+        decimal_comma: bool | None,
+        column_name: str | None,
+    ) -> float | None:
+        # DV-B44: MT5 reports can be German-locale ("1.234,56").
+        # The table-detected locale is tried first; the other convention
+        # remains as fallback for mixed-format cells.
         order = (
             (decimal_comma, not decimal_comma)
             if decimal_comma is not None
