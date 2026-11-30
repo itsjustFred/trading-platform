@@ -199,6 +199,12 @@ def test_mtime_tracks_writes(tmp_path: Path) -> None:
     assert mtime(env_file) != before
 
 
+def test_mtime_is_nanosecond_resolution(tmp_path: Path) -> None:
+    env_file = _write_env(tmp_path / ".accounts.env", "A=1\n")
+
+    assert mtime(env_file) == env_file.stat().st_mtime_ns
+
+
 def test_resolve_env_value_file_first_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SOME_KEY", "env-value")
 
@@ -263,6 +269,18 @@ def test_redact_ignores_values_shorter_than_three_chars() -> None:
     assert redact("ab ab", values) == "ab ab"
 
 
+def test_redact_replaces_every_occurrence() -> None:
+    assert redact("abc abc abc", {"K": "abc"}) == "${K} ${K} ${K}"
+
+
+def test_redact_matches_repr_escaped_form() -> None:
+    """Exception text quoting a value with ``!r`` escapes backslashes and
+    quotes; the escaped form must still be rewritten."""
+    secret = 'a\\b"c'
+
+    assert redact(f"err: {secret!r}", {"K": secret}) == "err: '${K}'"
+
+
 def test_redaction_values_covers_file_values_and_referenced_expansion() -> None:
     values = redaction_values(
         env_values={"FILE_KEY": "file-secret"},
@@ -287,6 +305,14 @@ def test_redaction_values_without_references_covers_all_expansion() -> None:
         "REF_KEY": "ref-secret",
         "OTHER_KEY": "other-secret",
     }
+
+
+def test_redaction_values_covers_every_expansion_key_when_referenced_none() -> None:
+    expansion_env = {f"K{i}": f"secret-{i}" for i in range(5)}
+
+    values = redaction_values(env_values={}, expansion_env=expansion_env, referenced=None)
+
+    assert values == expansion_env
 
 
 def test_lookup_recorder_records_only_referenced_keys() -> None:

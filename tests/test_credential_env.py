@@ -55,7 +55,7 @@ def test_parse_bool_env_recognized_tokens(raw: str, expected: bool) -> None:
     assert parse_bool_env("SOME_FLAG", raw, default=True) is expected
 
 
-@pytest.mark.parametrize("raw", ["ture", "eanbled", "", "  ", "2", "wahr"])
+@pytest.mark.parametrize("raw", ["ture", "eanbled", "", "  ", "2", "wahr", "t", "f"])
 def test_parse_bool_env_typo_raises(raw: str) -> None:
     with pytest.raises(ValueError, match="SOME_FLAG"):
         parse_bool_env("SOME_FLAG", raw, default=True)

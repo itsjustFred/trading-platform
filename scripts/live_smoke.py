@@ -52,6 +52,11 @@ def _utc_now() -> str:
 
 
 def _env_values(path: Path) -> dict[str, str]:
+    # The shared reader warns-and-continues on an unreadable file; this
+    # operator-facing smoke keeps failing fast like the inline dotenv_values
+    # call it replaced did.
+    if path.exists() and not os.access(path, os.R_OK):
+        raise PermissionError(f"accounts env file is not readable: {path}")
     return accounts_env.read_file(path)
 
 
