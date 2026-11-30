@@ -1130,23 +1130,27 @@ class SignalReplayEngine:
     def _infer_replay_timeframe(
         signals: list[ReplaySignal],
         fallback: str,
-    ) -> str:
+    ) -> tuple[str, list[str]]:
+        """Return ``(grid, unreplayable_declared)``.
+
+        ``unreplayable_declared`` lists the distinct declared signal
+        timeframes the execution vocabulary filtered out (e.g. ``mn1`` -
+        monthly replay is unsupported because the engine contract validates
+        against the same set). The caller records them in the result
+        metadata so a substituted bar grid is never silent (#488).
+        """
         declared_raw = [
             normalize_timeframe(signal.timeframe)
             for signal in signals
             if str(getattr(signal, "timeframe", "") or "").strip()
         ]
         declared = [tf for tf in declared_raw if tf in VALID_TIMEFRAMES]
+        unreplayable = sorted(set(declared_raw) - set(declared))
         if not declared and declared_raw:
-            # Every declared timeframe fell outside the execution vocabulary
-            # (e.g. ``mn1`` monthly signals - the engine contract validates
-            # against the same set, so monthly replay is unsupported). Say so
-            # instead of silently picking a 1m/1d grid the signals were never
-            # generated on (#488).
             logger.warning(
                 "signal_replay: no declared signal timeframe is replayable "
                 "(%s); falling back to timestamp-shape inference",
-                sorted(set(declared_raw)),
+                unreplayable,
             )
         if declared:
             # Rank by position in the execution vocabulary itself: the store
@@ -1154,16 +1158,19 @@ class SignalReplayEngine:
             # gets a sensible rank automatically instead of silently sorting
             # last via the ``len(order)`` fallback (#488).
             order = {tf: i for i, tf in enumerate(VALID_TIMEFRAMES)}
-            return min(declared, key=lambda value: order.get(value, len(order)))
+            return (
+                min(declared, key=lambda value: order.get(value, len(order))),
+                unreplayable,
+            )
         has_intraday = any(
             any((signal.timestamp.hour, signal.timestamp.minute, signal.timestamp.second))
             for signal in signals
         )
         if has_intraday:
-            return "1m"
+            return "1m", unreplayable
         if signals:
-            return "1d"
-        return fallback
+            return "1d", unreplayable
+        return fallback, unreplayable
 
     def _load_ohlcv(
         self,
@@ -1261,10 +1268,15 @@ class SignalReplayEngine:
             ReplaySignal.from_payload(signal, default_timeframe=self.default_timeframe)
             for signal in signals
         ]
-        resolved_timeframe = normalize_timeframe(timeframe or "") or self._infer_replay_timeframe(
-            replay_signals,
-            self.default_timeframe,
-        )
+        explicit_timeframe = normalize_timeframe(timeframe or "")
+        if explicit_timeframe:
+            resolved_timeframe = explicit_timeframe
+            unreplayable_timeframes: list[str] = []
+        else:
+            resolved_timeframe, unreplayable_timeframes = self._infer_replay_timeframe(
+                replay_signals,
+                self.default_timeframe,
+            )
         selected_symbols = sorted(
             {
                 str(symbol or "").strip().upper()
@@ -1330,6 +1342,14 @@ class SignalReplayEngine:
             metadata={
                 "signal_source": "signal_replay",
                 "signal_processor": processor_name or None,
+                # Declared signal timeframes the replay grid could not honour
+                # (e.g. mn1 - unsupported by the engine contract): recorded so
+                # a substituted bar grid is visible in the result, not silent.
+                **(
+                    {"unreplayable_signal_timeframes": unreplayable_timeframes}
+                    if unreplayable_timeframes
+                    else {}
+                ),
             },
             progress_callback=progress_callback,
         )
