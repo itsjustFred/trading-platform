@@ -250,16 +250,27 @@ def compute_stats(
                 sharpe_ratio = _safe_qs(
                     qs.stats.sharpe,
                     returns_series,
+                    undefined_metrics=undefined_metrics,
+                    metric_name="sharpe_ratio",
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
                 sortino_ratio = _safe_qs(
                     qs.stats.sortino,
                     returns_series,
+                    undefined_metrics=undefined_metrics,
+                    metric_name="sortino_ratio",
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
-                psr = _probabilistic_sharpe(returns_series, sharpe_ratio)
+                # A failed QS call is unknown, not a measured 0: _safe_qs
+                # names the metric in undefined_metrics so consumers render
+                # n/a and rankers treat it as unrankable. The PSR helpers
+                # return None rather than raising, so the None result is
+                # named here — resolve_defined_stat only honours the name.
+                psr = _probabilistic_sharpe(returns_series)
+                if psr is None:
+                    undefined_metrics.add("psr")
         else:
             if return_frequency == "daily" and len(daily_returns) > 1:
                 sharpe_ratio = _sharpe_manual(
@@ -268,7 +279,9 @@ def compute_stats(
                 sortino_ratio = _sortino_manual(
                     daily_returns, risk_free_rate, periods_per_year=annualization_periods
                 )
-                psr = _probabilistic_sharpe_manual(daily_returns, sharpe_ratio)
+                psr = _probabilistic_sharpe_manual(daily_returns)
+                if psr is None:
+                    undefined_metrics.add("psr")
             elif return_frequency == UNKNOWN_RETURN_FREQUENCY:
                 pass  # ratios already declared undefined above; p_value is period-free
             else:
@@ -327,6 +340,29 @@ def compute_stats(
     # ratio (≈ -1.0): there the final equity is known.
     total_pnl = _finite_or_undefined(total_pnl, "total_pnl", undefined_metrics)
     total_return = _finite_or_undefined(total_return, "total_return", undefined_metrics)
+
+    # A non-finite value is not a measurement: an unreadable/NaN/inf equity
+    # point can leak NaN through the manual fallbacks or a degenerate QS
+    # result, and a published NaN either 500s the JSON response or reads as
+    # a number. Name them so the nulling below publishes undefined, not NaN.
+    # This list is explicit on purpose: a NEW published metric must be added
+    # here (or routed through `_finite_or_undefined` like total_pnl/
+    # total_return above) or its NaN would ship as a number.
+    for _metric_name, _metric_value in (
+        ("sharpe_ratio", sharpe_ratio),
+        ("sortino_ratio", sortino_ratio),
+        ("psr", psr),
+        ("cagr", cagr),
+        ("calmar_ratio", calmar_ratio),
+        ("max_drawdown_pct", max_drawdown_pct),
+    ):
+        if _metric_value is not None and not math.isfinite(float(_metric_value)):
+            undefined_metrics.add(_metric_name)
+    if p_value is not None and not math.isfinite(float(p_value)):
+        # p_value keeps its pinned default on the undefined paths that name
+        # it, so it is handled here rather than through the nulling chain.
+        undefined_metrics.add("p_value")
+        p_value = None
 
     # A metric named in `undefined_metrics` must publish null, not the 0.0
     # its local variable initialised to: ranking and the cross-platform
@@ -1026,23 +1062,49 @@ def _resolve_backtest_period_bounds(
 def _safe_calmar_ratio(annualized_return: float, max_drawdown_pct: float) -> float:
     """Avoid exploding Calmar ratios when drawdown is effectively zero."""
     drawdown = abs(float(max_drawdown_pct))
+    if not math.isfinite(float(annualized_return)) or not math.isfinite(drawdown):
+        # A non-finite input is not a measurement: hand back NaN so the
+        # finiteness loop in compute_stats names calmar_ratio undefined.
+        # Returning 0.0 here would publish a fabricated ratio off the
+        # tiny-drawdown shortcut below.
+        return float("nan")
     if drawdown < MIN_CALMAR_DRAWDOWN:
         return 0.0
     return float(annualized_return) / drawdown
 
 
-def _safe_qs(func, returns: pd.Series, **kwargs) -> float:
-    """Safely call a quantstats function, returning 0.0 on failure."""
+def _safe_qs(
+    func,
+    returns: pd.Series,
+    *,
+    undefined_metrics: set[str],
+    metric_name: str,
+    **kwargs,
+) -> float | None:
+    """Safely call a quantstats function; ``None`` means "unknown", not 0.
+
+    ``undefined_metrics`` and ``metric_name`` are keyword-only without
+    defaults on purpose: a call site that omits them fails loudly with a
+    ``TypeError`` instead of silently skipping the undefined-metric naming.
+    ``test_safe_qs_call_sites_pass_metric_naming_kwargs`` pins every call
+    site in this module.
+
+    Every ``None`` result — exception, null return, or non-finite number —
+    names ``metric_name`` in ``undefined_metrics`` so a consumer can never
+    read the missing value as a measured 0.
+    """
     try:
-        result = func(returns, **kwargs)
-        if result is None or (
-            isinstance(result, float) and (math.isnan(result) or math.isinf(result))
-        ):
-            return 0.0
-        return float(result)
-    except Exception as e:  # except-kind: best-effort - QuantStats failure degrades to 0.0
+        # Coerce before the finiteness check: quantstats returns numpy
+        # scalars, and isinstance(result, float) misses np.float32 and kin.
+        value = float(func(returns, **kwargs))
+    except Exception as e:  # except-kind: best-effort - QuantStats failure is unknown, not 0.0
         logger.debug("QuantStats %s failed: %s", func.__name__, e, exc_info=True)
-        return 0.0
+        undefined_metrics.add(metric_name)
+        return None
+    if not math.isfinite(value):
+        undefined_metrics.add(metric_name)
+        return None
+    return value
 
 
 # ─── Manual fallback helpers ─────────────────────────────────────────────────
@@ -1210,7 +1272,11 @@ def _daily_returns_from_equity_curve(
 
 
 def _one_sided_p_value(returns: list[float]) -> float:
-    """Compute the one-sided p-value for mean returns > 0; return 1.0 on failure."""
+    """One-sided p-value for mean returns > 0.
+
+    1.0 on failure/empty input is intentional: it is the conservative
+    "no evidence against the null" publication, never a fabricated significance.
+    """
     try:
         clean_returns = [float(value) for value in returns if pd.notna(value)]
         if not clean_returns:
@@ -1305,7 +1371,7 @@ def _sortino_manual(
 
 
 def _probabilistic_sharpe(
-    returns_series: pd.Series, _sharpe_unused: float, sr_benchmark: float = 0.0
+    returns_series: pd.Series, sr_benchmark: float = 0.0
 ) -> float | None:
     """Probabilistic Sharpe Ratio using returns series (QuantStats path).
     PSR = Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))
@@ -1329,7 +1395,7 @@ def _probabilistic_sharpe(
 
 
 def _probabilistic_sharpe_manual(
-    returns: list[float], _sharpe_unused: float, sr_benchmark: float = 0.0
+    returns: list[float], sr_benchmark: float = 0.0
 ) -> float | None:
     """PSR from raw returns list (manual fallback). Uses per-observation SR."""
     n = len(returns)
@@ -1350,11 +1416,18 @@ def _probabilistic_sharpe_manual(
 
 def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
     """Core PSR formula: Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))"""
+    if not all(math.isfinite(v) for v in (sr, sr_bench, skew, kurt)):
+        return None
     denom_inner = 1 - skew * sr + ((kurt - 1) / 4) * sr**2
-    if denom_inner <= 0:
+    # NaN fails `<= 0`, so finiteness must be checked explicitly: a NaN
+    # denominator would publish cdf(NaN) = NaN as a measured PSR.
+    if not math.isfinite(denom_inner) or denom_inner <= 0:
         return None
     z = (sr - sr_bench) * math.sqrt(n - 1) / math.sqrt(denom_inner)
-    return float(_norm_dist.cdf(z))
+    if not math.isfinite(z):
+        return None
+    result = float(_norm_dist.cdf(z))
+    return result if math.isfinite(result) else None
 
 
 def daily_returns_moments(
