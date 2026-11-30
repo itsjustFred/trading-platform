@@ -297,6 +297,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         # repeat when a test injects a clock starting at 0.
         self._emit_failed_at = float("-inf")
         self._dropped = 0
+        self._dropped_emit = 0
         self._had_open_failure = False
 
     def _warn_once(self, message: str) -> None:
@@ -375,18 +376,23 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         # (``logging.raiseExceptions``), bypassing the cool-down policy
         # ``_open`` failures get. Apply the same once-per-window stderr
         # warning and drop accounting instead. Open failures never reach this
-        # path (``emit`` returns before ``super().emit``), so sharing
-        # ``_warned``/``_dropped`` with them cannot mask either mode.
+        # path (``emit`` returns before ``super().emit``); ``_warned`` is
+        # shared but each mode resets it at its own window boundary, and the
+        # drop counters are per-mode so each warning reports only its own gap.
         now = _monotonic_clock()
         window = max(float(self._OPEN_RETRY_COOLDOWN_SECONDS), 1.0)
         if now - self._emit_failed_at < window:
-            self._dropped += 1
+            self._dropped_emit += 1
             return
         self._emit_failed_at = now
         self._warned = False
-        self._dropped += 1
+        dropped = self._dropped_emit
+        self._dropped_emit = 1
         exc = sys.exc_info()[1]
-        self._warn_once(f"cannot write log file {self.baseFilename}: {exc}\n")
+        suffix = f" ({dropped} records dropped)" if dropped else ""
+        self._warn_once(
+            f"cannot write log file {self.baseFilename}: {exc}{suffix}\n"
+        )
 
 
 def get_logger(service: str) -> logging.Logger:

@@ -1945,6 +1945,10 @@ async def prepare_order_with_risk(
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
     """
+    # Runtime init (``initialize_runtime``: Sentry + ``ensure_log_dir``)
+    # deliberately stays OFF this path - a logging failure here could refuse
+    # an exit that should flatten a position. Pinned by AST test; see
+    # ``initialize_runtime``'s docstring.
     metadata = dict(signal.metadata or {})
     if is_exit_order(signal.action, metadata):
         # Every exit closes only this deployment's own ledger quantity (#121),
@@ -2308,6 +2312,7 @@ async def submit_order_with_risk(
     alternative is sending an order through connections that are being torn down,
     outside the drain that would have waited for it.
     """
+    # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     async with _broker_mutation() as admitted:
         if not admitted:
             raise SubmissionRefusedError(
@@ -2785,6 +2790,7 @@ async def _prepare_claim_and_submit_signal(
     refuses with ``account_order_lock_timeout`` - the order is never sized or
     submitted on a read that may be stale.
     """
+    # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     # Refusal logs name the actual metadata source rather than a hardcoded
     # label: "internal" is the internal strategy runner's stamp.
     _metadata = getattr(live_signal, "metadata", None) or {}
