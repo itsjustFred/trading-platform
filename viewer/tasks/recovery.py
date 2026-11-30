@@ -17,7 +17,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Literal
 
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from pydantic import Field as PydanticField
 
 if TYPE_CHECKING:
@@ -103,6 +103,21 @@ class BacktestRecoveryParameters(BaseModel):
     modeling_resolution: str | None = None
     intrabar_resolution: str | None = None
     parameters: dict[str, Any] = PydanticField(default_factory=dict)
+
+    @field_validator(
+        "capital",
+        "risk_per_trade_pct",
+        "max_position_pct",
+        "max_leverage",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_sizing(cls, value: Any) -> Any:
+        # Pydantic lax mode coerces True to 1.0; a bool is never a real
+        # sizing value and must not silently become one.
+        if isinstance(value, bool):
+            raise ValueError("bool is not a valid sizing value")
+        return value
 
 
 class BacktestRecoverySpec(BaseModel):
@@ -195,6 +210,8 @@ def recovery_list(payload: dict[str, Any], key: str, *, required: bool) -> list[
         raise ValueError(f"{key} must be a list")
     values: list[str] = []
     for item in raw:
+        if isinstance(item, bool):
+            raise ValueError(f"{key} must be a list of strings")
         value = str(item or "").strip()
         if not value or value in values:
             continue
@@ -253,7 +270,7 @@ def recovery_int(payload: dict[str, Any], key: str, default: int, low: int, high
     return normalized
 
 
-def _recovery_optional_finite(payload: dict[str, Any], key: str) -> float | None:
+def _recovery_require_finite_if_present(payload: dict[str, Any], key: str) -> float | None:
     value = payload.get(key)
     if value is None:
         return None
@@ -304,9 +321,9 @@ def backtest_request_from_recovery_spec(
         start=str(payload.get("start") or ""),
         end=str(payload.get("end") or ""),
         capital=capital,
-        risk_per_trade_pct=_recovery_optional_finite(payload, "risk_per_trade_pct"),
-        max_position_pct=_recovery_optional_finite(payload, "max_position_pct"),
-        max_leverage=_recovery_optional_finite(payload, "max_leverage"),
+        risk_per_trade_pct=_recovery_require_finite_if_present(payload, "risk_per_trade_pct"),
+        max_position_pct=_recovery_require_finite_if_present(payload, "max_position_pct"),
+        max_leverage=_recovery_require_finite_if_present(payload, "max_leverage"),
         modeling_resolution=(
             str(payload["modeling_resolution"])
             if payload.get("modeling_resolution") is not None
@@ -374,11 +391,11 @@ def mark_task_manual_required(
         task = _main().DATA_TASKS.get(task_id)
         if task is not None:
             was_failed = str(task.get("status") or "").lower() == "failed"
-            # Normalized match, not exact keys: variants like "commandLine"
-            # must not survive into the persisted task state either.
-            for key in list(task.keys()):
-                if _main()._is_executable_recovery_key(key):
-                    task.pop(key, None)
+            # Recursive normalized scrub, same as the config path: variants
+            # like "commandLine" must not survive into persisted task state.
+            stripped_task = _main()._strip_executable_command_fields(dict(task))
+            task.clear()
+            task.update(stripped_task)
             task.pop("restart_config", None)
             task["status"] = "manual_required"
             task["error"] = config["recovery_rejected"]

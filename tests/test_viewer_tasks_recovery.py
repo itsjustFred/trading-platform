@@ -87,6 +87,34 @@ def test_backtest_request_from_recovery_spec_builds_typed_request():
     assert request.capital == 50000
 
 
+def test_parse_recovery_spec_rejects_bool_sizing_on_typed_path():
+    from viewer.tasks import recovery
+
+    spec = {
+        "task_spec": {
+            "version": 1,
+            "kind": "backtest",
+            "operation": "run",
+            "parameters": {
+                "strategy": "demo",
+                "engine": "native",
+                "symbols": ["AAPL"],
+                "capital": True,
+            },
+        }
+    }
+
+    assert recovery.parse_recovery_spec(spec, "backtest") is None
+
+
+def test_download_request_rejects_bool_list_items():
+    from viewer.tasks import recovery
+
+    spec = _data_spec(symbols=[True])
+    with pytest.raises(ValueError):
+        recovery.download_request_from_recovery_spec(spec)
+
+
 def test_backtest_request_rejects_non_finite_capital():
     from viewer.tasks import recovery
 
@@ -162,6 +190,7 @@ def test_contains_executable_command_detects_nested_keys():
     from viewer.tasks import recovery
 
     assert recovery.contains_executable_command({"a": {"b": [{"cmd": "x"}]}}) is True
+    assert recovery.contains_executable_command({"a": {"b": [{"commandLine": "x"}]}}) is True
     assert recovery.contains_executable_command({"a": {"b": [{"safe": "x"}]}}) is False
     assert recovery.is_executable_recovery_key("Command_Line") is True
     assert recovery.is_executable_recovery_key("safe") is False
