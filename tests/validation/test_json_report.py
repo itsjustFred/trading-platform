@@ -149,27 +149,22 @@ class TestCanonicalStats:
     def test_every_allowed_framework_is_classified_for_stat_scaling(self) -> None:
         """A new framework must declare its stat scale, not drift silently.
 
-        ``PERCENT_SCALE_FRAMEWORKS`` holds the percent-scale (0-100)
-        frameworks; everything else in ``ALLOWED_FRAMEWORKS`` must be named
-        in the fraction-scale set below, so adding a framework without
-        choosing a scale fails this test instead of guessing wrong in
+        ``PERCENT_SCALE_FRAMEWORKS`` and ``FRACTION_SCALE_FRAMEWORKS`` hold
+        the two stat scales; every ``ALLOWED_FRAMEWORKS`` member must be
+        named in one of them, so adding a framework without choosing a
+        scale fails this test instead of guessing wrong in
         ``_stats_from_values``.
         """
-        from validation.reference import ALLOWED_FRAMEWORKS, PERCENT_SCALE_FRAMEWORKS
+        from validation.reference import (
+            ALLOWED_FRAMEWORKS,
+            FRACTION_SCALE_FRAMEWORKS,
+            PERCENT_SCALE_FRAMEWORKS,
+        )
 
-        fraction_scale_frameworks = {
-            # QuantConnect/lean normalises % statistics to fractions on
-            # import; the rest are legacy deserialization-only aliases
-            # whose stored stats predate percent normalization concerns.
-            "lean",
-            "stockkit",
-            "vectorbt",
-            "pynecore",
-            "unknown",
-        }
-        classified = PERCENT_SCALE_FRAMEWORKS | fraction_scale_frameworks
+        classified = PERCENT_SCALE_FRAMEWORKS | FRACTION_SCALE_FRAMEWORKS
         assert ALLOWED_FRAMEWORKS <= classified
         assert PERCENT_SCALE_FRAMEWORKS <= ALLOWED_FRAMEWORKS
+        assert not (PERCENT_SCALE_FRAMEWORKS & FRACTION_SCALE_FRAMEWORKS)
 
 
 class TestRiskEvidenceGate:

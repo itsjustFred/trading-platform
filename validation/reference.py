@@ -41,10 +41,27 @@ ALLOWED_STATUSES = frozenset({"pending", "validated", "failed", "skipped"})
 # to the canonical fraction scale. This is the single registration point:
 # ``source_framework`` values are validated against ``ALLOWED_FRAMEWORKS``
 # above, so every framework that can reach report generation is classified
-# here or in the implicit fraction-scale default. Add a framework only when
-# its importer really reports percent-scale values; ``mt5_xlsx`` is a
-# legacy alias kept for stored references whose stats were percent-scale.
+# in one of the two sets below. Add a framework only when its importer
+# really reports percent-scale values; ``mt5_xlsx`` is a legacy alias kept
+# for stored references whose stats were percent-scale.
 PERCENT_SCALE_FRAMEWORKS = frozenset({"mt5_html", "mt5_xlsx"})
+
+# Every other allowed framework reports fraction-scale (0-1) statistics.
+# Kept next to ``PERCENT_SCALE_FRAMEWORKS`` so the stat-scale classification
+# of ``ALLOWED_FRAMEWORKS`` is single-sourced; the contract test asserts the
+# two sets partition ``ALLOWED_FRAMEWORKS``.
+FRACTION_SCALE_FRAMEWORKS = frozenset(
+    {
+        # QuantConnect/lean normalises % statistics to fractions on import;
+        # the rest are legacy deserialization-only aliases whose stored
+        # stats predate percent normalization concerns.
+        "lean",
+        "stockkit",
+        "vectorbt",
+        "pynecore",
+        "unknown",
+    }
+)
 
 
 class ValidationReference(BaseModel):
