@@ -56,7 +56,7 @@ from runner.risk_parity_optimizer import (
     resolve_weight_bounds,
 )
 from shared.constants import ensure_path_within_workspace
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 
 logger = get_logger("scripts.run-risk-parity-backtest")
 
@@ -972,6 +972,7 @@ def main() -> int:
         help="Backtest end date",
     )
     args = parser.parse_args()
+    ensure_log_dir()
 
     output_dir = ensure_path_within_workspace(Path(args.output_dir))
     output_dir.mkdir(parents=True, exist_ok=True)

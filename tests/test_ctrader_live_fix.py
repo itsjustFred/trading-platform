@@ -2098,6 +2098,21 @@ def test_describe_reports_a_clean_sweep_differently_from_a_partial_one() -> None
     assert "77" in description, description
 
 
+def test_describe_never_claims_nothing_outstanding_while_pending_cancel() -> None:
+    """``outstanding`` includes ``pending_cancel`` even though ``complete``
+    tolerates it (an accepted-but-unsettled cancel can still fill), so
+    ``describe`` must name it rather than call the sweep clean."""
+    from live_runner.base_adapter import ControlOutcome
+
+    pending = ControlOutcome(completed=1, pending_cancel=("order:9",))
+    assert pending.complete is True
+    assert pending.outstanding is True
+    description = pending.describe()
+    assert "nothing outstanding" not in description, description
+    assert "1 pending cancel" in description, description
+    assert "order:9" in description, description
+
+
 # ─── #121 review: what an exit needs to know before it is sized ──────────────
 
 

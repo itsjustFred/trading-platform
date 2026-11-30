@@ -376,16 +376,26 @@ class ControlOutcome:
 
     @property
     def complete(self) -> bool:
-        """Whether every item the adapter could see was acted on successfully."""
+        """Whether every item the adapter could see was acted on successfully.
+
+        Deliberately tolerates ``pending_cancel``; callers that must know
+        whether anything can still fill or rest should use ``outstanding``.
+        """
         return not self.unidentified and not self.failed and not self.unknown
+
+    @property
+    def outstanding(self) -> bool:
+        """``not complete`` plus ``pending_cancel``: anything that may still fill."""
+        return bool(self.unidentified or self.failed or self.pending_cancel or self.unknown)
 
     def describe(self) -> str:
         """A one-line summary for logs and operator messages."""
-        if self.complete:
+        if not self.outstanding:
             return f"{self.completed} completed, nothing outstanding"
         return (
             f"{self.completed} completed, {len(self.unidentified)} unidentifiable "
             f"{sorted(self.unidentified)}, {len(self.failed)} refused {sorted(self.failed)}, "
+            f"{len(self.pending_cancel)} pending cancel {sorted(self.pending_cancel)}, "
             f"{len(self.unknown)} unknown {sorted(self.unknown)}"
         )
 
