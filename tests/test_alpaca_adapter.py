@@ -190,11 +190,36 @@ class _FakeTradingClient:
         for order in self.orders:
             for leg in order.legs:
                 if leg.id == order_id:
-                    if self.cancel_settles:
-                        leg.status = "canceled"
-                    else:
-                        leg.status = "pending_cancel"
+                    self._settle_or_pending(leg)
+                    # OCO cascade: the group's remaining WORKING orders go
+                    # with it - sibling legs (``new`` counts: the TP leg of
+                    # a bracket rests as a plain open order), and an ``oco``
+                    # parent (which IS the take-profit order).
+                    for sibling in order.legs:
+                        if sibling is not leg and _working(sibling):
+                            self._settle_or_pending(sibling)
+                    if _class_text(order) == "oco" and _working(order):
+                        self._mark_cancelled(order)
                     return True
+        return False
+
+    def _settle_or_pending(self, order: _FakeOrder) -> None:
+        if self.cancel_settles:
+            order.status = "canceled"
+        else:
+            order.status = "pending_cancel"
+
+    def _cancel_parent_leg(self, order_id: str) -> bool:
+        """Cancel a leg resting under a ``parents`` entry (OCO cascade too)."""
+        for parent in self.parents:
+            for leg in parent.legs:
+                if leg.id != order_id:
+                    continue
+                self._settle_or_pending(leg)
+                for sibling in parent.legs:
+                    if sibling is not leg and _working(sibling):
+                        self._settle_or_pending(sibling)
+                return True
         return False
 
     def cancel_order_by_id(self, order_id: str) -> None:
@@ -205,7 +230,18 @@ class _FakeTradingClient:
                 return
         if self._cancel_nested(order_id):
             return
+        if self._cancel_parent_leg(order_id):
+            return
         raise RuntimeError(f"order {order_id} not found")
+
+    def get_order_by_client_id(self, client_order_id: str):
+        for order in (*self.orders, *self.parents, *self.history.values()):
+            if getattr(order, "client_order_id", "") == client_order_id:
+                return order
+            for leg in _order_legs(order):
+                if getattr(leg, "client_order_id", "") == client_order_id:
+                    return leg
+        raise RuntimeError(f"404: no order with client_order_id {client_order_id}")
 
     def _working_orders(self, symbol: str) -> list[_FakeOrder]:
         return [
@@ -7335,11 +7371,13 @@ def test_protective_stop_through_market_closes_at_market(
     )
 
 
-def test_protective_stop_through_market_stale_quote_fails_closed(
+def test_protective_stop_through_market_stale_quote_still_places_stop(
     monkeypatch, caplog
 ) -> None:
-    """An unavailable or stale quote means no close AND no stop placement:
-    the heal fails closed and alerts (decision 2)."""
+    """Maintainer decision: an unusable quote never blocks protection. Only
+    the through-market CLOSE decision is quote-gated; the stop itself goes
+    in at its recorded price - a stale feed must not leave the position
+    naked."""
     entry_id = str(uuid4())
     parent, _leg = _expired_entry_parent(
         entry_signal_id=entry_id, stop_price=150.0
@@ -7363,12 +7401,16 @@ def test_protective_stop_through_market_stale_quote_fails_closed(
 
     monkeypatch.setattr(adapter, "get_quote", _stale_quote)
 
-    with caplog.at_level("ERROR"):
+    with caplog.at_level("WARNING"):
         _run_heal(adapter)
 
-    assert client.submitted == []
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert _type_text(request) == "stop"
+    assert getattr(request, "stop_price", None) == pytest.approx(150.0)
+    assert _tif_text(request) == "gtc"
     assert client.positions
-    assert any(
+    assert not any(
         "heal_quote_unusable" in str(record.__dict__.get("data", {}))
         for record in caplog.records
     )
@@ -7822,11 +7864,12 @@ def test_protective_stop_through_market_unknown_session_retries(
     assert "heal_market_closed" in _caplog_reasons(caplog)
 
 
-def test_protective_stop_quote_exception_fails_closed(
+def test_protective_stop_quote_exception_still_places_stop(
     monkeypatch, caplog
 ) -> None:
-    """M20: a ``get_quote`` that raises is an unusable quote - no close and
-    no stop placement, just the deduped alert."""
+    """M20: a ``get_quote`` that raises is an unusable quote. Only the
+    through-market close is gated on it - the protective stop is still
+    placed at its recorded price so the position is never left naked."""
     entry_id = str(uuid4())
     parent, _leg = _expired_entry_parent(
         entry_signal_id=entry_id, stop_price=150.0
@@ -7846,12 +7889,14 @@ def test_protective_stop_quote_exception_fails_closed(
 
     monkeypatch.setattr(adapter, "get_quote", _boom)
 
-    with caplog.at_level("ERROR"):
+    with caplog.at_level("WARNING"):
         _run_heal(adapter)
 
-    assert client.submitted == []
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert _type_text(request) == "stop"
+    assert getattr(request, "stop_price", None) == pytest.approx(150.0)
     assert client.positions
-    assert "heal_quote_unusable" in _caplog_reasons(caplog)
 
 
 def test_protective_stop_expires_at_overrides_created_ttl(monkeypatch) -> None:
@@ -8297,6 +8342,260 @@ def test_expiring_stop_replace_writes_intent_before_cancel(monkeypatch) -> None:
         row.get("action") == alpaca_module._EXPIRED_STOP_REPLACE_CANCEL_ACTION
         for row in audits
     )
+
+
+def _expiring_bracket_group_setup(
+    monkeypatch, *, extra_tp_price: float | None = None
+):
+    """B1: a filled bracket whose stop leg nears its aged cancel while the
+    take-profit leg still rests. Canceling the stop leg cancels the TP at
+    the broker (OCO), so the heal must re-place BOTH as one ``oco`` order -
+    a lone stop would silently drop the exit target."""
+    entry_id = str(uuid4())
+    created = datetime.now(timezone.utc) - timedelta(days=86)
+    stop_leg = _FakeOrder(
+        "bracket-stop-1",
+        "",
+        "sell",
+        order_type="stop",
+        order_class="bracket",
+        qty=135.0,
+        stop_price=141.0,
+        status="held",
+    )
+    stop_leg.created_at = created
+    stop_leg.submitted_at = created
+    tp_leg = _FakeOrder(
+        "bracket-tp-1",
+        "NVDA",
+        "sell",
+        order_type="limit",
+        order_class="bracket",
+        qty=135.0,
+        limit_price=160.0,
+        status="new",
+    )
+    legs = [tp_leg, stop_leg]
+    orders = [tp_leg]
+    if extra_tp_price is not None:
+        extra_tp = _FakeOrder(
+            "bracket-tp-2",
+            "NVDA",
+            "sell",
+            order_type="limit",
+            order_class="bracket",
+            qty=135.0,
+            limit_price=extra_tp_price,
+            status="held",
+        )
+        legs.append(extra_tp)
+    parent = _FakeOrder(
+        "bracket-parent-1",
+        "NVDA",
+        "buy",
+        order_type="market",
+        order_class="bracket",
+        qty=135.0,
+        status="filled",
+        legs=legs,
+        client_order_id=entry_id,
+    )
+    client = _FakeTradingClient(
+        positions=[_FakePosition("NVDA", 135.0)],
+        parents=[parent],
+        orders=orders,
+    )
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=135.0, entry_signal_id=entry_id
+    )
+    adapter._trading_client = client
+    return client, adapter, audits, parent, stop_leg, tp_leg
+
+
+def test_expiring_bracket_stop_replaces_group_as_oco(monkeypatch) -> None:
+    """B1: canceling the expiring stop leg takes the take-profit with it, so
+    the replacement is ONE ``oco`` order carrying both recorded levels -
+    never a lone stop that drops the exit target."""
+    (
+        client,
+        adapter,
+        audits,
+        _parent,
+        stop_leg,
+        tp_leg,
+    ) = _expiring_bracket_group_setup(monkeypatch)
+
+    _run_heal(adapter)
+
+    assert client.cancelled == ["bracket-stop-1"]
+    assert stop_leg.status == "canceled"
+    assert tp_leg.status == "canceled"
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert _class_text(request) == "oco"
+    assert _tif_text(request) == "gtc"
+    take_profit = getattr(request, "take_profit", None)
+    stop_loss = getattr(request, "stop_loss", None)
+    assert take_profit is not None
+    assert float(take_profit.limit_price) == pytest.approx(160.0)
+    assert stop_loss is not None
+    assert float(stop_loss.stop_price) == pytest.approx(141.0)
+    assert str(getattr(request, "client_order_id", "")).startswith(
+        f"{_parent.client_order_id}-reprotect-"
+    )
+    assert any(
+        row.get("detail", {}).get("outcome")
+        == "oco_replaced_before_aged_cancel"
+        for row in audits
+    )
+
+
+def test_expiring_bracket_stop_ambiguous_take_profit_alerts(
+    monkeypatch, caplog
+) -> None:
+    """B1: two different resting take-profit prices in the group is
+    ambiguous - alert and touch nothing rather than guess which exit
+    target to restore."""
+    client, adapter, _audits, _parent, stop_leg, _tp_leg = (
+        _expiring_bracket_group_setup(monkeypatch, extra_tp_price=170.0)
+    )
+
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+
+    assert client.cancelled == []
+    assert stop_leg.status == "held"
+    assert client.submitted == []
+    assert "ambiguous_protection_group" in _caplog_reasons(caplog)
+
+
+def _through_market_close_setup(monkeypatch):
+    """Decision-2 close scenario: expired stop leg recorded through the
+    market (bid 149 < stop 150), open session, ledger proven."""
+    entry_id = str(uuid4())
+    parent, _leg = _expired_entry_parent(
+        entry_signal_id=entry_id, stop_price=150.0
+    )
+    client = _naked_position_client(parents=[parent])
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch,
+        ledger_qty=135.0,
+        entry_signal_id=entry_id,
+        quote_bid=149.0,
+        quote_ask=149.5,
+    )
+    adapter._trading_client = client
+    return client, adapter, audits, entry_id
+
+
+def test_protective_stop_close_submit_recovered_by_client_order_id(
+    monkeypatch,
+) -> None:
+    """B6: a close submit whose response was lost resolves by
+    ``client_order_id`` - the order IS working at the broker, so the heal
+    adopts it: attribution and the ``closed_at_market`` audit still land,
+    flagged ``submit_recovered``."""
+    client, adapter, audits, entry_id = _through_market_close_setup(
+        monkeypatch
+    )
+    recovered = _FakeOrder(
+        "close-ord-1",
+        "NVDA",
+        "sell",
+        order_type="market",
+        qty=135.0,
+        status="new",
+    )
+
+    def _lost_submit(order_data):
+        raise RuntimeError("response lost after accept")
+
+    client.submit_order = _lost_submit
+    client.get_order_by_client_id = lambda _coid: recovered
+
+    _run_heal(adapter)
+
+    rows = [
+        row
+        for row in audits
+        if row.get("detail", {}).get("outcome") == "closed_at_market"
+    ]
+    assert len(rows) == 1
+    detail = rows[0]["detail"]
+    assert detail.get("submit_recovered") is True
+    assert detail.get("broker_order_id") == "close-ord-1"
+    # The recovered order's fills attribute to the entry like the submit
+    # response's would have (M22).
+    assert entry_id in adapter._bracket_leg_order_id_to_signal_id.values()
+    assert not any(
+        reason in _alert_reasons(audits)
+        for reason in ("heal_close_place_failed", "heal_close_outcome_unknown")
+    )
+
+
+def test_protective_stop_close_submit_unknown_outcome_no_restore(
+    monkeypatch, caplog
+) -> None:
+    """B6: a close submit that raised AND cannot be resolved by
+    ``client_order_id`` alerts ``heal_close_outcome_unknown`` and returns -
+    it must NOT re-place a stop at the through-market price, which the
+    broker would reject or trigger at once."""
+    client, adapter, audits, _entry_id = _through_market_close_setup(
+        monkeypatch
+    )
+
+    def _lost_submit(order_data):
+        raise RuntimeError("response lost after accept")
+
+    def _lookup_miss(_coid):
+        raise RuntimeError("lookup itself failed")
+
+    client.submit_order = _lost_submit
+    client.get_order_by_client_id = _lookup_miss
+
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+
+    assert client.submitted == []
+    assert client.positions
+    assert "heal_close_outcome_unknown" in _alert_reasons(audits)
+    assert "heal_close_outcome_unknown" in _caplog_reasons(caplog)
+
+
+def test_protective_stop_close_cancel_failure_no_restore(
+    monkeypatch, caplog
+) -> None:
+    """B5/B6: a working order that refuses to cancel aborts the close BEFORE
+    any submit - and nothing re-places a stop at the through-market level.
+    The next pass re-decides."""
+    client, adapter, audits, _entry_id = _through_market_close_setup(
+        monkeypatch
+    )
+    # A working BUY-side limit is not protection and not an exit in flight,
+    # so the heal reaches the close path - where its cancel is refused.
+    bid_order = _FakeOrder(
+        "bid-1",
+        "NVDA",
+        "buy",
+        order_type="limit",
+        qty=135.0,
+        limit_price=140.0,
+        status="new",
+    )
+    client.orders.append(bid_order)
+
+    def _refusing_cancel(order_id):
+        raise RuntimeError("cancel refused")
+
+    client.cancel_order_by_id = _refusing_cancel
+
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+
+    assert client.submitted == []
+    assert client.positions
+    assert "heal_close_cancel_failed" in _alert_reasons(audits)
+    assert "heal_close_cancel_failed" in _caplog_reasons(caplog)
 
 
 def test_maintain_protective_stops_forced_call_queues_rerun(monkeypatch) -> None:

@@ -499,12 +499,28 @@ such orders before they age out (5 calendar days of lead, measured from
 `expires_at` or `created_at` + 90 days) and heals ones already lost - an
 `expired` leg, or a `canceled` order provably killed by the policy
 (`canceled_at` landing at the computed expiry; an operator or own cancel is
-alerted, never healed). A recorded stop already through the market closes
-the position at market instead of re-placing a stop that would fill
-instantly; a stale/missing quote or a closed session fails closed and
-retries next pass. The quote feed is stock-only, so a lost crypto stop
-always fails closed on `heal_quote_unusable` - the ERROR alert is the
-prompt to protect that position by hand. Every heal event alerts once and writes a
+alerted, never healed). The periodic loop's eligibility is its own helper -
+every connected adapter regardless of money mode, because this pass only
+restores or replaces protection an entry already carries; the platform's
+real-money hard block is the daemon's refusal to construct a non-paper
+adapter, not this filter.
+
+When the expiring stop is one leg of a bracket/OCO protection group, the
+cancel takes the whole group with it at the broker, so the heal waits for
+EVERY group member to leave the book and re-places the pair as ONE `oco`
+order through the same builder the exit re-protection uses - a lone stop
+would silently drop the take-profit. Two different resting take-profit
+prices in the group is ambiguous: alert, touch nothing. A recorded stop
+already through the market closes the position at market instead of
+re-placing a stop that would fill instantly; that close decision is the
+only quote-gated step - an unusable or stale quote still places the
+protective stop at its recorded price (a through-market placement is
+rejected or triggers like the resting order would have), and the quote
+feed being stock-only means a lost crypto stop always lands on that
+place-anyway path with a warning, never a naked position. A close submit
+whose response was lost is resolved by `client_order_id` lookup before
+anything else, and no failure path ever re-places a stop at a
+through-market price. Every heal event alerts once and writes a
 `alpaca_expired_entry_stop_heal` audit row; heals only run when the ledger
 proves the position is a single deployment's open lot matching the broker
 quantity, no exit is in flight, and no `exit_reprotection` marker is
