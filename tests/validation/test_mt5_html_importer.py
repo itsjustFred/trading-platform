@@ -980,7 +980,7 @@ class TestFailClosedGuards:
         view = _DealsView(header, False)
         rows = [["2024.01.02 08:00:00", "1", "EURUSD", "buy", "in",
                  "0", "1.08", "902", "0", "0", "0", "Entry"]]
-        with pytest.raises(ValueError, match="non-positive total volume"):
+        with pytest.raises(ValueError, match="positive and finite"):
             MT5HTMLImporter._entry_price_volume(rows, view)
 
     def test_entry_price_volume_negative_fill_raises(self):
@@ -999,8 +999,22 @@ class TestFailClosedGuards:
             ["2024.01.02 09:00:00", "1", "EURUSD", "buy", "in",
              "-0.05", "1.09", "902", "0", "0", "0", "Entry"],
         ]
-        with pytest.raises(ValueError, match="non-positive total volume"):
+        with pytest.raises(ValueError, match="positive and finite"):
             MT5HTMLImporter._entry_price_volume(rows, view)
+
+    def test_entry_price_volume_non_positive_price_raises(self):
+        from validation.importers.mt5_html import _DealsView
+
+        header = [
+            "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+            "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
+        ]
+        view = _DealsView(header, False)
+        for bad_price in ("0", "-1.08"):
+            rows = [["2024.01.02 08:00:00", "1", "EURUSD", "buy", "in",
+                     "0.10", bad_price, "902", "0", "0", "0", "Entry"]]
+            with pytest.raises(ValueError, match="positive and finite"):
+                MT5HTMLImporter._entry_price_volume(rows, view)
 
 
 class TestSyntheticFixtureImports:

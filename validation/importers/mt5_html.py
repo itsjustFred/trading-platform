@@ -316,13 +316,26 @@ class _DealsView:
             column_name=column_name,
         )
 
-    def req_num(self, row: list[str], col: int | None, label: str) -> float:
+    def req_num(
+        self,
+        row: list[str],
+        col: int | None,
+        label: str,
+        *,
+        positive: bool = False,
+    ) -> float:
         """Required numeric cell: refuse the import rather than emit a
-        trade with a fabricated 0.0 price/volume/PnL."""
+        trade with a fabricated 0.0 price/volume/PnL. ``positive`` guards
+        prices and volumes that must be finite and > 0."""
         value = self.num(row, col)
         if value is None:
             raise ValueError(
                 f"MT5 report row is missing {label}: {row[0] if row else '?'}"
+            )
+        if positive and (not math.isfinite(value) or value <= 0.0):
+            raise ValueError(
+                f"MT5 report {label} must be positive and finite, "
+                f"got {value!r}"
             )
         return value
 
@@ -923,6 +936,8 @@ class MT5HTMLImporter(BaseImporter):
 
     @staticmethod
     def _coerce_stat(val: str, *, decimal_comma: bool = False) -> Any:
+        # May return the raw string for non-numeric stat text; downstream
+        # consumers must coerce via ``_safe_float`` before numeric use.
         if not val:
             return None
         text = val.strip()
@@ -1178,9 +1193,14 @@ class MT5HTMLImporter(BaseImporter):
                         source_timezone,
                         broker_clock,
                     ),
-                    price=view.req_num(exit_row, view.col_price, "exit price"),
+                    price=view.req_num(
+                        exit_row, view.col_price, "exit price", positive=True
+                    ),
                     quantity=view.req_num(
-                        exit_row, view.col_volume, "exit volume"
+                        exit_row,
+                        view.col_volume,
+                        "exit volume",
+                        positive=True,
                     ),
                     pnl=view.req_num(exit_row, view.col_profit, "exit profit"),
                     reason=MT5HTMLImporter._infer_exit_reason(exit_comment),
@@ -1197,8 +1217,12 @@ class MT5HTMLImporter(BaseImporter):
         # entry fills, matching how the position's cost basis accrues.
         fill_pv = [
             (
-                view.req_num(row, view.col_price, "entry price"),
-                view.req_num(row, view.col_volume, "entry volume"),
+                view.req_num(
+                    row, view.col_price, "entry price", positive=True
+                ),
+                view.req_num(
+                    row, view.col_volume, "entry volume", positive=True
+                ),
             )
             for row in entry_rows
         ]
