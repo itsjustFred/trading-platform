@@ -219,18 +219,30 @@ for _alias, _canonical in CANONICAL_ALIASES.items():
 
 def _lookup() -> dict[str, Instrument]:
     """Normalized spelling -> instrument, covering symbol, code, alias and
-    display-name spellings (``EUR/USD``, ``eurjpy``, ``US100`` …)."""
+    display-name spellings (``EUR/USD``, ``eurjpy``, ``US100`` …).
+
+    A spelling claimed by two different instruments is a registry bug —
+    ``resolve`` would silently pick the first — so it raises at build time,
+    mirroring the canonical-symbol check in :func:`registry` (#488).
+    """
     lookup: dict[str, Instrument] = {}
     for inst in registry():
         spellings = [
             inst.symbol,
-            inst.code,
+            _NON_ALNUM_RE.sub("", inst.code.upper()),
             _NON_ALNUM_RE.sub("", inst.name.upper()),
             *_ALIASES_BY_SYMBOL.get(inst.symbol, ()),
         ]
         for spelling in spellings:
-            if spelling:
-                lookup.setdefault(spelling, inst)
+            if not spelling:
+                continue
+            prior = lookup.get(spelling)
+            if prior is not None and prior is not inst:
+                raise ValueError(
+                    f"dukascopy instruments {prior.code!r} and {inst.code!r} "
+                    f"share spelling {spelling!r}"
+                )
+            lookup[spelling] = inst
     return lookup
 
 
