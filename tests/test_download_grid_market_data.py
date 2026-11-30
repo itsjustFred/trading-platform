@@ -127,10 +127,12 @@ def test_download_symbol_invalid_timeframes(monkeypatch, tmp_path):
     assert result["status"] == "partial"
     assert "invalid_tf" in result["timeframe_errors"]
     assert result["timeframe_errors"]["invalid_tf"]
-    # The fetch went through the pipeline, scoped to this symbol and range.
+    # The fetch went through the pipeline, scoped to this symbol, range
+    # and the servable timeframes only.
     assert calls == [
         {
             "symbols": ["EURUSD"],
+            "timeframes": ["1m", "5m"],
             "start": "2024-01-01",
             "end": "2024-01-03",
             "full": False,
@@ -184,6 +186,7 @@ def test_download_symbol_routes_fetch_through_pipeline(monkeypatch, tmp_path):
     assert result["status"] == "ok"
     assert result["pipeline_symbol"] == "SP500"
     assert calls[0]["symbols"] == ["SP500"]
+    assert calls[0]["timeframes"] == ["1h", "4h"]
     assert calls[0]["end"] == "2024-02-01"  # inclusive end -> exclusive bound
     assert "upload" not in calls[0]
     assert {m["pipeline_symbol"] for m in materialized} == {"SP500"}
@@ -421,54 +424,44 @@ def test_normalize_bid_priority_with_provenance():
         assert result[OHLCV_SOURCE_COLUMN].tolist() == ["bid", "ask", "unresolved"]
 
 
-def test_resample_m1_to_30m_derives_from_stored_two_sided_m1(tmp_path):
-    """30m is derived from the pipeline's stored two-sided M1: canonical
-    columns are bid-priority and ask fills minutes the bid side missed, so
-    no traded minute is dropped from the resample (#488)."""
-    import numpy as np
+def test_materialize_timeframe_uses_pipeline_published_m30(tmp_path):
+    """30m is pipeline-published like every other timeframe: the scoped
+    fetch asks ``update_dataset`` for it and ``_materialize_timeframe``
+    returns the canonical M30 file — no derived single-side rewrite may
+    touch ``ohlcv/dukascopy`` (#488)."""
     import pandas as pd
 
     from data_tools import download_grid_market_data as dl
     from shared import ohlcv_store
 
-    idx = pd.date_range("2024-01-02 00:00", periods=4, freq="min", tz="UTC")
-    nan = np.nan
-    m1 = pd.DataFrame(
+    idx = pd.date_range("2024-01-02 00:00", periods=30, freq="min", tz="UTC")
+    m30 = pd.DataFrame(
         {
-            "timestamp": idx,
-            "bid_open": [1.00, 1.10, nan, 1.30],
-            "bid_high": [1.05, 1.15, nan, 1.35],
-            "bid_low": [0.95, 1.05, nan, 1.25],
-            "bid_close": [1.02, 1.12, nan, 1.32],
-            "bid_volume": [10.0, 20.0, nan, 40.0],
-            "ask_open": [1.01, 1.11, 1.21, 1.31],
-            "ask_high": [1.06, 1.16, 9.90, 1.36],
-            "ask_low": [0.96, 1.06, 0.01, 1.26],
-            "ask_close": [1.03, 1.13, 1.23, 1.33],
-            "ask_volume": [11.0, 21.0, 31.0, 41.0],
+            "timestamp": [idx[0]],
+            "bid_open": [1.0],
+            "bid_high": [1.1],
+            "bid_low": [0.9],
+            "bid_close": [1.05],
+            "bid_volume": [10.0],
+            "ask_open": [1.01],
+            "ask_high": [1.11],
+            "ask_low": [0.91],
+            "ask_close": [1.06],
+            "ask_volume": [11.0],
         }
     )
     ohlcv_store.write_frame(
-        tmp_path, "dukascopy", "SP500", "1m", m1, asset_class="indices"
+        tmp_path, "dukascopy", "SP500", "30m", m30, asset_class="indices"
     )
 
-    out = dl._resample_m1_to_30m(
+    out = dl._materialize_timeframe(
         tmp_path,
-        target_symbol="US500",
+        requested_symbol="US500",
         pipeline_symbol="SP500",
+        timeframe="30m",
         asset_class="indices",
-        start=None,
-        end=None,
     )
 
+    # US500 is an alias spelling: the canonical file is copied, not derived.
     assert out == ohlcv_store.data_path(tmp_path, "dukascopy", "US500", "30m")
-    frame = pd.read_parquet(out)
-    assert len(frame) == 1
-    row = frame.iloc[0]
-    # Bid priority: open/close come from the bid side; the ask-only minute
-    # (00:02) is still inside the bar's range via the ask fill — without it
-    # the resample would see NaN canonical values and drop that minute.
-    assert row["open"] == 1.00
-    assert row["close"] == 1.32
-    assert row["high"] == 9.90  # ask_high of the ask-only minute
-    assert row["low"] == 0.01  # ask_low of the ask-only minute
+    assert out.exists()

@@ -1923,6 +1923,7 @@ def _download_dukascopy_pipeline_missing(
     dukascopy_pipeline.update_dataset(
         data_root,
         symbols=[dukascopy_symbol],
+        timeframes=[pipeline_timeframe],
         start=start or None,
         end=dukascopy_pipeline.exclusive_end_for_inclusive(end),
     )

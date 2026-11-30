@@ -106,6 +106,7 @@ def test_download_dukascopy_pipeline_missing_calls_update_dataset(
         {
             "data_root": tmp_path,
             "symbols": ["NAS100"],
+            "timeframes": ["1h"],
             "start": "2024-01-01",
             "end": "2024-02-01",
         }

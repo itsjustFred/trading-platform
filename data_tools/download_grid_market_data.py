@@ -33,7 +33,6 @@ from typing import Any
 import pandas as pd
 
 from data_tools.file_fingerprint import file_fingerprint, files_have_same_content
-from data_tools.resample import merge_resampled_history, resample_ohlcv
 from shared import ohlcv_store
 from shared.atomic_io import atomic_replace, write_parquet_atomically
 from shared.constants import (
@@ -274,64 +273,6 @@ def _pipeline_symbol(tool_symbol: str) -> str | None:
     return canonical_symbol(tool_symbol)
 
 
-def _fill_canonical_from_ask(frame: pd.DataFrame) -> pd.DataFrame:
-    """Fill still-empty canonical OHLCV from ``ask_*`` (bid already applied).
-
-    Pipeline M1 outer-joins the two sides, so a minute only the ask side
-    traded has NaN canonical columns after the bid fill; without this the
-    30m resample would drop those bars entirely.
-    """
-    for column in ("open", "high", "low", "close", "volume"):
-        ask_col = f"ask_{column}"
-        if ask_col not in frame.columns:
-            continue
-        if column in frame.columns:
-            frame[column] = frame[column].fillna(frame[ask_col])
-        else:
-            frame[column] = frame[ask_col]
-    return frame
-
-
-def _resample_m1_to_30m(
-    output_dir: Path,
-    *,
-    target_symbol: str,
-    pipeline_symbol: str,
-    asset_class: str,
-    start: str | None,
-    end: str | None,
-) -> Path:
-    """Derive the 30m dataset from the pipeline's stored two-sided M1.
-
-    The pipeline publishes M1/M5/M15/H1/H4/D1/W1 only; 30m is a derived
-    store dataset (manifest-registered via ``write_frame``), resampled from
-    M1 with the same merge-with-history semantics ``resample_file`` used.
-    """
-    entry = ohlcv_store.find_dataset(
-        output_dir, pipeline_symbol, "1m", data_source="dukascopy"
-    )
-    if entry is None:
-        raise ValueError(
-            f"no dukascopy {pipeline_symbol}/1m dataset under {output_dir} "
-            "after the pipeline update"
-        )
-    frame = ohlcv_store.read_frame(entry, start=start, end=end)
-    frame = _fill_canonical_from_ask(frame)
-    resampled = resample_ohlcv(frame, "30m")
-    out_path = ohlcv_store.data_path(output_dir, "dukascopy", target_symbol, "30m")
-    if out_path.exists():
-        resampled = merge_resampled_history(out_path, resampled, "30m")
-    return ohlcv_store.write_frame(
-        output_dir,
-        "dukascopy",
-        target_symbol,
-        "30m",
-        resampled,
-        asset_class=asset_class,
-        source_symbol=pipeline_symbol,
-    )
-
-
 def _materialize_timeframe(
     output_dir: Path,
     *,
@@ -339,25 +280,15 @@ def _materialize_timeframe(
     pipeline_symbol: str,
     timeframe: str,
     asset_class: str,
-    start: str | None,
-    end: str | None,
 ) -> Path:
     """Path of the store dataset serving ``(requested_symbol, timeframe)``.
 
     Pipeline-published timeframes are already stored under the canonical
-    name; when the requested spelling differs (``OIL`` for ``CRUDE``) a
-    byte-identical alias copy is registered in the manifest. 30m is derived
-    from M1 on demand.
+    name — including M30, which the pipeline resamples from M1 itself —
+    so every requested timeframe is read from the store; when the requested
+    spelling differs (``OIL`` for ``CRUDE``) a byte-identical alias copy is
+    registered in the manifest.
     """
-    if timeframe == "30m":
-        return _resample_m1_to_30m(
-            output_dir,
-            target_symbol=requested_symbol,
-            pipeline_symbol=pipeline_symbol,
-            asset_class=asset_class,
-            start=start,
-            end=end,
-        )
     canonical_path = ohlcv_store.data_path(
         output_dir, "dukascopy", pipeline_symbol, timeframe
     )
@@ -428,11 +359,14 @@ def download_symbol(
                 f"Dukascopy pipeline does not serve symbol {canonical_symbol!r}"
             )
         if known_timeframes:
-            # Scoped fetch: this symbol only, the requested range, no
-            # upload — the weekly cron owns the R2 mirror (#488).
+            # Scoped fetch: this symbol only, the requested range and
+            # timeframes, no upload — the weekly cron owns the R2 mirror
+            # (#488). The pipeline publishes every requested timeframe
+            # itself (M30/MN1 included), so the store stays single-writer.
             report = dukascopy_pipeline.update_dataset(
                 output_dir,
                 symbols=[pipeline_symbol],
+                timeframes=known_timeframes,
                 start=start or None,
                 end=dukascopy_pipeline.exclusive_end_for_inclusive(end),
                 full=force,
@@ -450,10 +384,6 @@ def download_symbol(
                     pipeline_symbol=pipeline_symbol,
                     timeframe=timeframe,
                     asset_class=asset_class,
-                    start=start or None,
-                    # ``end`` is inclusive here; read_frame's date-only end
-                    # bound is inclusive of the day too (#488).
-                    end=end or None,
                 )
                 result["paths"][timeframe] = str(path)
                 result["paths"][f"rows_{timeframe}"] = parquet_rows(path)
