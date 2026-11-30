@@ -734,7 +734,8 @@ def test_scheduler_start_fails_fast_on_bad_log_dir_before_starting() -> None:
         and isinstance(node.func.value, ast.Attribute)
         and node.func.value.attr == "_scheduler"
     ]
-    assert ensure_lines and scheduler_start_lines
+    assert ensure_lines
+    assert scheduler_start_lines
     assert max(ensure_lines) < min(scheduler_start_lines)
 
 
@@ -752,7 +753,8 @@ def test_live_smoke_order_worker_initializes_runtime_first() -> None:
     )
     init_lines = _named_call_lines(worker, "initialize_runtime")
     order_lines = _named_call_lines(worker, "submit_order_with_risk")
-    assert init_lines and order_lines
+    assert init_lines
+    assert order_lines
     assert max(init_lines) < min(order_lines)
 
 
