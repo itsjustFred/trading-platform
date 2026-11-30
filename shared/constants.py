@@ -21,6 +21,10 @@ try:  # pragma: no cover - pwd is not available on Windows
 except ImportError:  # pragma: no cover - Windows
     pwd = None
 
+# STORE vocabulary only - includes ``mn1``, whose bars have no fixed
+# duration. Execution paths (live_runner, runner, risk, backtests) must
+# import ``VALID_TIMEFRAMES`` from ``shared.models`` instead, which
+# excludes the variable-duration tokens (#488); a test pins that split.
 VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1")
 VALID_DIRECTIONS = ("LONG", "SHORT")
 VALID_ENGINES = ("native", "lean", "pynecore")

@@ -653,7 +653,9 @@ if _UNCLASSIFIED_TIMEFRAMES:
 
 # Execution vocabulary, deliberately narrower than the store's
 # ``shared.constants.VALID_TIMEFRAMES``: monthly data is downloadable and
-# analysable but refused on the execution paths. Derived from the store set
+# analysable but refused on the execution paths. THIS is the import
+# execution-path code must use - ``shared.constants.VALID_TIMEFRAMES``
+# still contains the variable-duration tokens. Derived from the store set
 # so the two cannot silently drift; a test pins the exclusion.
 VALID_TIMEFRAMES = tuple(
     tf

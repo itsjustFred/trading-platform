@@ -273,6 +273,20 @@ def platform_timeframe(token: str) -> str:
     return result
 
 
+# Every store timeframe must round-trip through the file-token spellings: a
+# new ``VALID_TIMEFRAMES`` entry needs its ``tf_token``/``platform_timeframe``
+# case (like ``mn1``→``MN1``) or publishing raises mid-write with no token
+# (#488). Asserted at import so the vocabulary and the token grammar cannot
+# drift apart silently.
+for _tf in VALID_TIMEFRAMES:
+    if platform_timeframe(tf_token(_tf)) != _platform_timeframe(_tf):
+        raise ValueError(
+            f"OHLCV timeframe {_tf!r} does not round-trip through "
+            "tf_token/platform_timeframe; add its file-token spelling"
+        )
+del _tf
+
+
 def data_path(
     data_root: str | Path,
     source: str,

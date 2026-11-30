@@ -419,3 +419,28 @@ def test_execution_timeframes_are_store_set_minus_mn1() -> None:
     assert set(models.VALID_TIMEFRAMES) == (
         set(constants.VALID_TIMEFRAMES) - set(models._VARIABLE_DURATION_TIMEFRAMES)  # noqa: SLF001
     )
+
+
+def test_execution_paths_import_timeframes_from_models_not_constants() -> None:
+    """``shared.constants.VALID_TIMEFRAMES`` is the STORE vocabulary and
+    still contains ``mn1``; execution-path modules must take the narrower
+    ``shared.models.VALID_TIMEFRAMES`` or a variable-duration token can be
+    treated as executable (#488)."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    offenders: list[str] = []
+    for package in ("live_runner", "runner", "risk"):
+        for path in (root / package).rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(
+                r"from\s+shared\.constants\s+import\s+([^#\n]+)", text
+            ):
+                if re.search(r"\bVALID_TIMEFRAMES\b", match.group(1)):
+                    line = text[: match.start()].count("\n") + 1
+                    offenders.append(f"{path.relative_to(root)}:{line}")
+    assert offenders == [], (
+        "execution-path modules must import VALID_TIMEFRAMES from "
+        f"shared.models, not shared.constants: {offenders}"
+    )
