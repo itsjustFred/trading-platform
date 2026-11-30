@@ -1614,8 +1614,8 @@ def _merge_symbol_reports(primary: SymbolReport, secondary: SymbolReport) -> Non
         )
 
 
-def update_dataset(  # NOSONAR - flat kwargs are the public contract (CLI/tests/scoped key)
-    data_root: str | Path,
+def update_dataset(
+    data_root: str | Path,  # NOSONAR - flat kwargs are the public API contract
     *,
     symbols: list[str] | str | None = None,
     full: bool = False,
