@@ -87,6 +87,23 @@ def test_backtest_request_from_recovery_spec_builds_typed_request():
     assert request.capital == 50000
 
 
+def test_backtest_request_rejects_non_finite_capital():
+    from viewer.tasks import recovery
+
+    for bad in (float("nan"), float("inf"), "not-a-number", 0.0, -1.0):
+        with pytest.raises(ValueError):
+            recovery.backtest_request_from_recovery_spec(
+                {
+                    "parameters": {
+                        "strategy": "demo",
+                        "engine": "native",
+                        "symbols": ["AAPL"],
+                        "capital": bad,
+                    }
+                }
+            )
+
+
 def test_backtest_request_from_recovery_spec_rejects_invalid_engine():
     from viewer.tasks import recovery
 

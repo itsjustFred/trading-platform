@@ -244,7 +244,7 @@ def recovery_int(payload: dict[str, Any], key: str, default: int, low: int, high
         raise ValueError(f"invalid recovery {key}")
     try:
         normalized = int(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"invalid recovery {key}") from exc
     if normalized < low or normalized > high:
         raise ValueError(f"recovery {key} is out of range")
@@ -279,7 +279,10 @@ def backtest_request_from_recovery_spec(
         raise ValueError("invalid recovery backtest configuration")
     if _main()._RECOVERY_TIMEFRAME_RE.fullmatch(timeframe) is None:
         raise ValueError("invalid recovery timeframe")
-    capital = _main()._safe_float(payload.get("capital"), 100000.0)
+    # safe_float maps non-finite/unparseable input to its default, so the
+    # default must be NaN here: a present-but-invalid capital has to fail the
+    # finite check below, while an absent key still falls back to 100000.0.
+    capital = _main()._safe_float(payload.get("capital", 100000.0), float("nan"))
     if not math.isfinite(capital) or capital <= 0:
         raise ValueError("invalid recovery capital")
     parameters = payload.get("parameters")
