@@ -69,9 +69,11 @@ class DaemonRuntime:
         self.exit_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]
         ] = weakref.WeakKeyDictionary()
-        # ``run_daemon`` increments this for the duration of a run so
-        # ``install_runtime`` can refuse a mid-run replacement (G28).
+        # ``run_daemon`` brackets a run with ``begin_run``/``end_run`` so
+        # ``install_runtime`` can refuse a mid-run replacement (G28). The
+        # lock makes the check in ``install_runtime`` race-free.
         self.active_run_count = 0
+        self._run_count_lock = threading.Lock()
 
     # -- cTrader auth block ----------------------------------------------------
 
@@ -135,6 +137,23 @@ class DaemonRuntime:
             (str(account_id), str(symbol).upper()), asyncio.Lock()
         )
 
+    # -- run bracket -------------------------------------------------------------
+
+    def begin_run(self) -> None:
+        """Mark a daemon run live; ``install_runtime`` refuses until ``end_run``."""
+        with self._run_count_lock:
+            self.active_run_count += 1
+
+    def end_run(self) -> None:
+        """Mark the run finished; re-allows ``install_runtime``."""
+        with self._run_count_lock:
+            self.active_run_count -= 1
+
+    def run_is_active(self) -> bool:
+        """Whether a run is live (read under the same lock as the updates)."""
+        with self._run_count_lock:
+            return self.active_run_count > 0
+
     # -- shutdown ledger ---------------------------------------------------------
 
     def begin_submission(self) -> bool:
@@ -163,10 +182,8 @@ def install_runtime(runtime: DaemonRuntime) -> None:
     global _RUNTIME
     with _RUNTIME_LOCK:
         existing = _RUNTIME
-        if (
-            existing is not None
-            and existing is not runtime
-            and existing.active_run_count
+        if existing is not None and existing is not runtime and (
+            existing.run_is_active()
         ):
             raise RuntimeError(
                 "live_runner.runtime.install_runtime() refused: a daemon run "

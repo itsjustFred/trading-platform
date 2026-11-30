@@ -5629,10 +5629,10 @@ async def _run_daemon_locked(
     startup_phase = True
     deployment_snapshot: list[LiveDeploymentConfig] = []
     # Marks the run live so ``install_runtime`` refuses a mid-run swap of the
-    # process runtime (G28); decremented in the ``finally`` below. It is the
-    # last statement before ``try`` and every fallible setup step sits inside
-    # it, so no exit path can skip the ``active_shutdown`` restore.
-    runtime.active_run_count += 1
+    # process runtime (G28); ``end_run`` in the ``finally`` below re-allows it.
+    # It is the last statement before ``try`` and every fallible setup step
+    # sits inside it, so no exit path can skip the ``active_shutdown`` restore.
+    runtime.begin_run()
     try:
         # The submission gate must follow the coordinator this run drains on.
         runtime.active_shutdown = shutdown
@@ -5769,20 +5769,21 @@ async def _run_daemon_locked(
             )
         raise
     finally:
-        # Refuse new submissions on every exit path (crash, cancel, signal).
-        shutdown.request("run_daemon_exit")
-        if shutdown is not runtime.shutdown:
-            # An injected coordinator gates this run, but ``runtime.active_shutdown``
-            # is restored to the process-wide one below - and whatever reaches
-            # the submission gate after that consults it. Without the same
-            # verdict here a signal that was already refused by this run's
-            # coordinator could slip through the process gate and reach the
-            # broker while the daemon is on its way out. ``bind`` clears the
-            # flag for the next run, so this cannot leak into one.
-            runtime.shutdown.request("run_daemon_exit")
-        if stop_waiter is not None and not stop_waiter.done():
-            stop_waiter.cancel()
         try:
+            # Refuse new submissions on every exit path (crash, cancel, signal).
+            shutdown.request("run_daemon_exit")
+            if shutdown is not runtime.shutdown:
+                # An injected coordinator gates this run, but
+                # ``runtime.active_shutdown`` is restored to the process-wide
+                # one below - and whatever reaches the submission gate after
+                # that consults it. Without the same verdict here a signal
+                # that was already refused by this run's coordinator could
+                # slip through the process gate and reach the broker while the
+                # daemon is on its way out. ``bind`` clears the flag for the
+                # next run, so this cannot leak into one.
+                runtime.shutdown.request("run_daemon_exit")
+            if stop_waiter is not None and not stop_waiter.done():
+                stop_waiter.cancel()
             cleanup_ok = await _shutdown_cleanup(
                 loop_tasks=loop_tasks,
                 active_listener_tasks=active_listener_tasks,
@@ -5795,13 +5796,13 @@ async def _run_daemon_locked(
             shutdown.restore_signal_handlers()
         finally:
             # Only after the cleanup has awaited every in-flight submission's
-            # ``_end_submission``: the last submission of this run must still be
-            # accounted on the coordinator this run used, not on the process
-            # one. In a ``finally`` so a cleanup failure cannot leave the gate
-            # on a stale injected coordinator (G28 pre-mortem). The run count
-            # drops here too, re-allowing ``install_runtime`` for the next run.
+            # ``_end_submission``: the last submission of this run must still
+            # be accounted on the coordinator this run used, not on the
+            # process one. In a ``finally`` so no exit-path failure - cleanup,
+            # ``request`` or ``cancel`` - can leave the gate on a stale
+            # injected coordinator or the run marked live (G28 pre-mortem).
             runtime.active_shutdown = runtime.shutdown
-            runtime.active_run_count -= 1
+            runtime.end_run()
         logger.info(
             "Stopping live daemon",
             extra={

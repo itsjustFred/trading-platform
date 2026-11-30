@@ -131,13 +131,13 @@ def test_install_runtime_refuses_a_mid_run_replacement(
     monkeypatch.setattr(runtime_module, "_RUNTIME", None)
     active = DaemonRuntime()
     install_runtime(active)
-    active.active_run_count = 1
+    active.begin_run()
     with pytest.raises(RuntimeError, match="install_runtime"):
         install_runtime(DaemonRuntime())
     # Re-installing the same object changes nothing and is allowed.
     install_runtime(active)
     assert current_runtime() is active
-    active.active_run_count = 0
+    active.end_run()
     replacement = DaemonRuntime()
     install_runtime(replacement)
     assert current_runtime() is replacement

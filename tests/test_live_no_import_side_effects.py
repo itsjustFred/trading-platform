@@ -565,7 +565,8 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
     only via ``current_runtime()``/``ensure_runtime()`` - never by importing or
     rebinding ``live_runner.runtime._RUNTIME`` itself, which is ``None`` at
     import time and would stay stale (the module must remain import-side-effect
-    free, #499)."""
+    free, #499). The scan covers every ``live_runner`` module so a helper moved
+    out of ``daemon.py`` cannot smuggle the global out either."""
     import ast
 
     import live_runner.daemon as daemon
@@ -580,6 +581,29 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
     assert offenders == []
     assert _has_named_call(tree, "current_runtime")
     assert _has_named_call(tree, "ensure_runtime")
+
+    # No live_runner module may import ``_RUNTIME`` from live_runner.runtime -
+    # only that module may bind it. ``runtime.py`` itself is exempt.
+    live_runner_dir = Path(daemon.__file__).resolve().parent
+    for source in sorted(live_runner_dir.glob("*.py")):
+        if source.name == "runtime.py":
+            continue
+        mod_tree = ast.parse(source.read_text(encoding="utf-8"))
+        bad_imports = [
+            node.lineno
+            for node in ast.walk(mod_tree)
+            if isinstance(node, ast.ImportFrom)
+            and node.module == "live_runner.runtime"
+            and any(alias.name == "_RUNTIME" for alias in node.names)
+        ]
+        assert bad_imports == [], f"{source.name}:{bad_imports}"
+        bad_refs = [
+            node.lineno
+            for node in ast.walk(mod_tree)
+            if (isinstance(node, ast.Name) and node.id == "_RUNTIME")
+            or (isinstance(node, ast.Attribute) and node.attr == "_RUNTIME")
+        ]
+        assert bad_refs == [], f"{source.name}:{bad_refs}"
 
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
