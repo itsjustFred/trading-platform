@@ -2,8 +2,8 @@
 
 ``viewer.main`` moved its process-global caches, locks, flags and the
 live-stream broker into ``viewer.state``. ``viewer.main._X`` reads delegate
-via module ``__getattr__``; writes must target ``viewer.state`` so rebound
-scalars are not shadowed. These tests pin that contract.
+via module ``__getattr__`` and writes forward via module ``__setattr__`` so
+rebound scalars cannot be shadowed. These tests pin that contract.
 """
 
 def test_state_owns_the_moved_globals():
@@ -40,6 +40,36 @@ def test_state_scalars_are_not_shadowed_by_viewer_main():
         assert viewer_main._TASK_CACHE_HYDRATED is sentinel
     finally:
         viewer_state._TASK_CACHE_HYDRATED = original
+
+
+def test_viewer_main_write_to_state_name_forwards_to_state():
+    """``viewer.main._X = ...`` on a moved name writes through to state."""
+    import viewer.main as viewer_main
+    import viewer.state as viewer_state
+
+    sentinel = object()
+    original = viewer_state._TASK_CACHE_HYDRATED
+    try:
+        viewer_main._TASK_CACHE_HYDRATED = sentinel
+        assert viewer_state._TASK_CACHE_HYDRATED is sentinel
+        assert sentinel not in vars(viewer_main).values()
+    finally:
+        viewer_main._TASK_CACHE_HYDRATED = original
+    assert viewer_state._TASK_CACHE_HYDRATED is original
+
+
+def test_viewer_main_write_to_own_name_stays_on_main():
+    """Names that are real ``viewer.main`` attributes are not forwarded."""
+    import viewer.main as viewer_main
+    import viewer.state as viewer_state
+
+    sentinel = object()
+    assert not hasattr(viewer_state, "_state_write_probe")
+    try:
+        viewer_main._state_write_probe = sentinel
+        assert vars(viewer_main)["_state_write_probe"] is sentinel
+    finally:
+        del viewer_main._state_write_probe
 
 
 def test_viewer_main_does_not_shadow_state_names_in_its_dict():

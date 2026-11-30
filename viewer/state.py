@@ -7,11 +7,13 @@ and delegates reads of the moved names via module ``__getattr__`` so existing
 ``viewer.main._X`` readers keep working.
 
 Names that are *rebound* rather than mutated in place (the hydration,
-prewarm, migration and legacy-hook flags, the coalesced-cleanup cap) must be
+prewarm, migration and legacy-hook flags, the coalesced-cleanup cap) are
 read and written as ``_viewer_state._X`` attribute access — a plain
-``from viewer.state import _X`` would freeze the value at import time, and a
-``viewer.main._X = ...`` assignment would shadow ``viewer.state`` instead of
-updating it. Tests that rebind these names patch ``viewer.state`` directly.
+``from viewer.state import _X`` would freeze the value at import time.
+``viewer.main`` installs a module ``__setattr__`` that forwards writes to
+these names here, so ``viewer.main._X = ...`` and ``monkeypatch.setattr``
+on ``viewer.main`` keep updating the shared state instead of shadowing it;
+tests that rebind them may also patch ``viewer.state`` directly.
 
 The live-stream broker resolves its ``viewer.main`` collaborators
 (``_queue_live_ws_message``, ``_live_ws_error_detail``) lazily via ``_main()``

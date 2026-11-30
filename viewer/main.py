@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import traceback
+import types
 import uuid
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, suppress
@@ -241,14 +242,33 @@ def __getattr__(name: str) -> Any:
 
     Read-compat shim for ``viewer.main._X`` references that predate the move
     to ``viewer/state.py`` (tests, the conftest runtime-state reset). Writes
-    must go through ``_viewer_state._X`` — a ``viewer.main._X = ...``
-    assignment would shadow this delegation instead of updating
-    ``viewer.state``.
+    to those names are forwarded to ``viewer.state`` by the module
+    ``__setattr__`` installed below, so ``viewer.main._X = ...`` updates the
+    shared state instead of shadowing it.
     """
     try:
         return getattr(_viewer_state, name)
     except AttributeError:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+
+
+class _ViewerMainModule(types.ModuleType):
+    """Module type that writes state-backed globals through to ``viewer.state``.
+
+    ``viewer.main._X = ...`` for a name that lives on ``viewer.state`` (and is
+    not a real ``viewer.main`` attribute) forwards the write, preserving the
+    pre-move monkeypatch semantics. Names that exist on both modules — or on
+    neither — are set on ``viewer.main`` normally.
+    """
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name not in self.__dict__ and hasattr(_viewer_state, name):
+            setattr(_viewer_state, name, value)
+            return
+        super().__setattr__(name, value)
+
+
+sys.modules[__name__].__class__ = _ViewerMainModule
 
 
 initialize_sentry(
