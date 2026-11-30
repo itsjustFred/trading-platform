@@ -138,3 +138,14 @@ def test_download_dukascopy_pipeline_missing_open_ended_end(tmp_path, monkeypatc
 
     assert calls[0]["end"] is None
     assert calls[0]["start"] is None
+
+
+def test_mn1_coverage_entries_use_nominal_month_spacing():
+    """Monthly coverage math runs on a nominal 30-day spacing (real months
+    vary 28-31d); pinning the value keeps a silent edit from flipping
+    auto-download coverage verdicts (#488)."""
+    from data_tools import auto_download
+
+    assert "mn1" in auto_download.TIMEFRAME_ORDER
+    assert auto_download.TIMEFRAME_ORDER[-1] == "mn1"
+    assert auto_download.TIMEFRAME_MINUTES["mn1"] == 43200.0

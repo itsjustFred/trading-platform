@@ -1951,6 +1951,16 @@ def supports_scoped_fetch() -> bool:
     return all(field in params for field in SCOPED_FETCH_PARAMS)
 
 
+# Lockstep guard (#488): if a scope field is renamed or dropped on either
+# side, ``supports_scoped_fetch()`` flips False and the viewer's
+# single-flight key silently stops distinguishing scoped requests — a
+# tick-only download would then coalesce with a monthly one. Fail at import
+# instead of at request time.
+assert supports_scoped_fetch(), (
+    "SCOPED_FETCH_PARAMS must name real update_dataset parameters"
+)
+
+
 def verify_manifest(data_root: str | Path) -> list[str]:
     """Check manifest ``rows``/``first``/``last`` against parquet metadata.
 
