@@ -800,19 +800,19 @@ class InternalStrategyRunner:
                 "still-working entry orders; the exit goes out without them",
                 deployment_id=deployment_id,
                 symbol=symbol,
-                refs=sorted(refs),
+                refs=sorted(refs, key=str),
                 error=str(exc),
             )
             return
         if not isinstance(outcome, ControlOutcome):
             self._report_once(
                 deployment_id,
-                f"entry_cancel_outcome:{symbol}",
+                f"entry_cancel_outcome_type:{symbol}",
                 "Internal strategy exit got an unreadable cancel outcome; "
                 "the exit goes out without confirmed cancels",
                 deployment_id=deployment_id,
                 symbol=symbol,
-                refs=sorted(refs),
+                refs=sorted(refs, key=str),
                 outcome_type=type(outcome).__name__,
             )
             return
@@ -823,12 +823,12 @@ class InternalStrategyRunner:
         except Exception as exc:  # except-kind: money-decision
             self._report_once(
                 deployment_id,
-                f"entry_cancel_outcome:{symbol}",
+                f"entry_cancel_outcome_read:{symbol}",
                 "Internal strategy exit could not read the cancel outcome; "
                 "the exit goes out without confirmed cancels",
                 deployment_id=deployment_id,
                 symbol=symbol,
-                refs=sorted(refs),
+                refs=sorted(refs, key=str),
                 error=str(exc),
             )
             return

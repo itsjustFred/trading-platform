@@ -2518,7 +2518,7 @@ def test_entry_cancel_non_outcome_result_is_an_error(
     assert record.levelno == logging.ERROR
     assert (
         str(deployment.id),
-        "entry_cancel_outcome:AAPL",
+        "entry_cancel_outcome_type:AAPL",
     ) in runner._reported
 
 
@@ -2617,7 +2617,7 @@ def test_entry_cancel_unreadable_outcome_buckets_is_an_error(
     assert record.levelno == logging.ERROR
     assert (
         str(deployment.id),
-        "entry_cancel_outcome:AAPL",
+        "entry_cancel_outcome_read:AAPL",
     ) in runner._reported
 
 
