@@ -31,7 +31,7 @@ No dedicated stop-loss.
 - Position Sizing: fixed risk per trade
 
 ## Framework-Empfehlung
-vectorbt
+native
 """
 
 STEP_TWO_META = """STRATEGY_META = {
@@ -144,7 +144,7 @@ def test_run_auto_agent_writes_screened_draft_without_execution(tmp_path, monkey
     assert result["approval_required"] is True
     assert result["validation"] == "not_run"
     assert result["backtest_output"] == ""
-    assert result["engine"] == "vectorbt"
+    assert result["engine"] == "native"
     assert result["symbols"] == ["AAPL"]
     assert result["timeframe"] == "1h"
     assert result["attempts"] == 1
@@ -317,7 +317,7 @@ def test_normalize_markdown_doc_and_extract_engine_roundtrip():
     doc = normalize_markdown_doc("```markdown\n# T\n\nbody\n```", strategy_name=None)
     assert doc.startswith("# T")
     assert extract_engine("## Framework-Empfehlung\npynecore", requested_engine=None) == "pynecore"
-    assert extract_engine("no engine here", requested_engine=None) == "vectorbt"
+    assert extract_engine("no engine here", requested_engine=None) == "native"
 
 
 def test_run_backtest_kills_child_on_timeout(tmp_path):

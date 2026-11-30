@@ -198,7 +198,7 @@ def run_strategy_grid(
     timeframes: list[str],
     start: str,
     end: str,
-    engine_name: str = "vectorbt",
+    engine_name: str = "native",
     capital: float = 100_000.0,
     risk_per_trade_pct: float = 0.01,
     progress_callback: Callable[[float, str], None] | None = None,
@@ -284,7 +284,7 @@ if __name__ == "__main__":
     parser.add_argument("--timeframes", nargs="+", required=True)
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
-    parser.add_argument("--engine", default="vectorbt")
+    parser.add_argument("--engine", default="native")
     args = parser.parse_args()
 
     result = run_strategy_grid(

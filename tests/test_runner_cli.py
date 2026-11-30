@@ -11,7 +11,7 @@ from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, Trad
 
 
 class _DummyEngine:
-    name = "vectorbt"
+    name = "pynecore"
 
     def validate_config(self, config):
         return []
@@ -108,7 +108,7 @@ def test_cmd_run_persists_canonical_stats(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
 
     args = SimpleNamespace(
-        engine="vectorbt",
+        engine="pynecore",
         strategy="strategies/demo.py",
         symbols=["AAPL"],
         timeframe="1d",
@@ -145,7 +145,7 @@ def test_cmd_run_records_not_modeled_slippage_note_for_out_of_scope_engine(
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
 
     args = SimpleNamespace(
-        engine="vectorbt",
+        engine="pynecore",
         strategy="strategies/demo.py",
         symbols=["AAPL"],
         timeframe="1d",
@@ -174,7 +174,7 @@ def test_cmd_run_records_not_modeled_slippage_note_for_out_of_scope_engine(
 
 def _slippage_args(**overrides):
     base = dict(
-        engine="vectorbt",
+        engine="pynecore",
         strategy="strategies/demo.py",
         symbols=["AAPL"],
         timeframe="1d",
@@ -211,8 +211,8 @@ def _slippage_args(**overrides):
 def test_cmd_run_rejects_declared_slippage_on_out_of_scope_engine(
     monkeypatch, tmp_path: Path
 ):
-    """#130: ``run --engine vectorbt --slippage-bps 5`` must fail closed —
-    the engine has no slippage path, so the flag would be silently ignored."""
+    """#130: ``run --engine pynecore --slippage-bps 5`` must fail closed —
+    the frozen engine has no slippage path, so the flag would be silently ignored."""
     monkeypatch.setattr(runner_cli, "get_engine", lambda _: _DummyEngine())
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
 
@@ -224,8 +224,8 @@ def test_cmd_run_rejects_declared_slippage_on_out_of_scope_engine(
 def test_cmd_run_allows_explicit_none_slippage_on_out_of_scope_engine(
     monkeypatch, tmp_path: Path
 ):
-    """``slippage='none'`` declares the gross behaviour vectorbt already
-    has — allowed, and still recorded as 'not modeled'."""
+    """``slippage='none'`` declares the gross behaviour the frozen engines already
+    have — allowed, and still recorded as 'not modeled'."""
     output_path = tmp_path / "cli-demo.trades.json"
     monkeypatch.setattr(runner_cli, "get_engine", lambda _: _DummyEngine())
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
@@ -395,8 +395,8 @@ def test_cmd_matrix_forwards_slippage_flags(monkeypatch):
     assert captured["params"]["slippage_bps"] == 7.5
 
 
-def test_run_backtest_grid_rejects_declared_slippage_on_vectorbt(tmp_path: Path):
-    """The grid defaults to vectorbt — a declared slippage model must fail
+def test_run_backtest_grid_rejects_declared_slippage_on_frozen_engine(tmp_path: Path):
+    """The grid can target a frozen engine — a declared slippage model must fail
     before any cell runs, not produce gross artifacts."""
     from runner.backtest_grid import run_backtest_grid
 
@@ -407,17 +407,17 @@ def test_run_backtest_grid_rejects_declared_slippage_on_vectorbt(tmp_path: Path)
             timeframes=["1d"],
             start="2020-01-01",
             end="2021-01-01",
-            engine="vectorbt",
+            engine="pynecore",
             params={"slippage": "bps", "slippage_bps": 5.0},
             output_dir=tmp_path,
         )
 
 
-def test_run_walkforward_rejects_declared_slippage_on_vectorbt():
+def test_run_walkforward_rejects_declared_slippage_on_frozen_engine():
     from runner.walkforward import run_walkforward
 
     class _StubEngine:
-        name = "vectorbt"
+        name = "pynecore"
 
     with pytest.raises(ValueError, match="does not model slippage"):
         run_walkforward(
@@ -446,7 +446,7 @@ def test_cmd_run_refuses_unapproved_generated_strategy(monkeypatch, tmp_path: Pa
 
     monkeypatch.setattr(runner_cli, "get_engine", fake_get_engine)
     args = SimpleNamespace(
-        engine="vectorbt",
+        engine="pynecore",
         strategy=str(strategy),
         symbols=["AAPL"],
         timeframe="1d",
@@ -480,7 +480,7 @@ def test_cmd_run_normalizes_timeframe_alias(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
 
     args = SimpleNamespace(
-        engine="vectorbt",
+        engine="pynecore",
         strategy="strategies/demo.py",
         symbols=["AAPL"],
         timeframe="h1",
@@ -519,7 +519,7 @@ def test_cmd_walkforward_maps_cli_args_and_prints_json(monkeypatch, capsys, tmp_
 
     args = SimpleNamespace(
         strategy="strategies/demo.py",
-        engine="vectorbt",
+        engine="pynecore",
         symbols="SPY,TLT",
         timeframe="d1",
         start="2020-01-01",
@@ -651,14 +651,14 @@ class _NativeDummyEngine(_DummyEngine):
     name = "native"
 
 
-def test_cmd_run_vectorbt_defaults_signal_exit_fill_close(monkeypatch, tmp_path: Path):
+def test_cmd_run_frozen_engine_defaults_signal_exit_fill_close(monkeypatch, tmp_path: Path):
     """#208: a frozen engine with no explicit flag declares the legacy close
     fill it actually simulates, and the persisted meta records it."""
-    output_path = tmp_path / "vbt-default.trades.json"
+    output_path = tmp_path / "frozen-default.trades.json"
     monkeypatch.setattr(runner_cli, "get_engine", lambda _: _DummyEngine())
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
 
-    runner_cli.cmd_run(_cmd_run_args(output_path, engine="vectorbt"))
+    runner_cli.cmd_run(_cmd_run_args(output_path, engine="pynecore"))
 
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["meta"]["signal_exit_fill"] == "close"
@@ -675,19 +675,19 @@ def test_cmd_run_native_defaults_signal_exit_fill_next_open(monkeypatch, tmp_pat
     assert payload["meta"]["signal_exit_fill"] == "next_open"
 
 
-def test_cmd_run_vectorbt_explicit_next_open_fails_loud(monkeypatch, tmp_path: Path):
-    """#208: ``--engine vectorbt --signal-exit-fill next_open`` must raise in
+def test_cmd_run_frozen_engine_explicit_next_open_fails_loud(monkeypatch, tmp_path: Path):
+    """#208: ``--engine pynecore --signal-exit-fill next_open`` must raise in
     the real adapter guard, not silently simulate the legacy fill."""
-    from runner.engines.vectorbt_adapter import VectorbtAdapter
+    from runner.engines.pynecore_adapter import PyneCoreAdapter
 
-    monkeypatch.setattr(runner_cli, "get_engine", lambda _: VectorbtAdapter())
+    monkeypatch.setattr(runner_cli, "get_engine", lambda _: PyneCoreAdapter())
     monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
 
     with pytest.raises(ValueError, match="next_open"):
         runner_cli.cmd_run(
             _cmd_run_args(
-                tmp_path / "vbt-next-open.trades.json",
-                engine="vectorbt",
+                tmp_path / "frozen-next-open.trades.json",
+                engine="pynecore",
                 signal_exit_fill="next_open",
             )
         )
@@ -697,7 +697,6 @@ def test_default_signal_exit_fill_for_engine_covers_frozen_and_native():
     from runner.engines.contract import default_signal_exit_fill_for_engine
 
     assert default_signal_exit_fill_for_engine("native") == "next_open"
-    assert default_signal_exit_fill_for_engine("vectorbt") == "close"
     assert default_signal_exit_fill_for_engine("pynecore") == "close"
     assert default_signal_exit_fill_for_engine("lean") == "close"
     assert default_signal_exit_fill_for_engine("something-else") == "next_open"

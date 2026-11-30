@@ -7,7 +7,6 @@ import pytest
 
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
-from runner.engines.vectorbt_adapter import VectorbtAdapter
 from tests.builders import make_backtest_config
 
 STRATEGY = """
@@ -70,52 +69,11 @@ def _write_ohlcv(tmp_path: Path, symbol: str) -> None:
     )
 
 
-@pytest.mark.parametrize("adapter_factory", [VectorbtAdapter, NativeAdapter])
-def test_missing_symbol_data_fails_loudly(tmp_path, adapter_factory):
+def test_missing_symbol_data_fails_loudly(tmp_path):
     strategy = _write_strategy(tmp_path)
     _write_ohlcv(tmp_path, "SPY")  # QQQ deliberately missing
 
-    adapter = adapter_factory()
+    adapter = NativeAdapter()
     config = _config(tmp_path, ["QQQ"])
     with pytest.raises(RuntimeError, match="QQQ"):
         adapter.run(config, str(strategy))
-
-
-def test_vectorbt_partial_missing_symbol_fails_loudly(tmp_path):
-    strategy = _write_strategy(tmp_path)
-    _write_ohlcv(tmp_path, "SPY")  # QQQ deliberately missing
-
-    adapter = VectorbtAdapter()
-    config = _config(tmp_path, ["SPY", "QQQ"])
-    with pytest.raises(RuntimeError, match="QQQ"):
-        adapter.run(config, str(strategy))
-
-
-class _FailingSymbolProcessor:
-    """Module-level stand-in for _process_symbol: ProcessPoolExecutor needs a
-    picklable callable, so the failing symbol raises inside the worker."""
-
-    def __call__(self, symbol, config, strategy_path, resolved_parameters, data_root):
-        if symbol == "QQQ":
-            raise RuntimeError("No OHLCV data for QQQ/1d")
-        return [], [], [], [], 0, 0
-
-
-def test_vectorbt_parallel_branch_preserves_loud_failure(monkeypatch):
-    """Pre-mortem hardening (16-B #3): in the ProcessPoolExecutor branch a
-    per-symbol failure must still raise, not degrade into a partial success."""
-    from types import SimpleNamespace
-
-    import runner.engines.vectorbt_adapter as module
-
-    monkeypatch.setattr(module, "_process_symbol", _FailingSymbolProcessor())
-    monkeypatch.setattr(module, "resolve_strategy_parameters", lambda *a, **k: {})
-    monkeypatch.setattr(
-        module, "_load_strategy_module", lambda path: SimpleNamespace(generate_signals=None)
-    )
-
-    config = _config(Path("/tmp"), ["SPY", "QQQ"])
-    adapter = VectorbtAdapter()
-    with pytest.raises(RuntimeError, match="QQQ") as exc_info:
-        adapter.run(config, "unused.py")
-    assert "No OHLCV data" in str(exc_info.value.__cause__)

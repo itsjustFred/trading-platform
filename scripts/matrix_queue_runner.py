@@ -28,8 +28,8 @@ STATE_PATH = MATRIX_DIR / "queue_state.json"
 LOCK_PATH = MATRIX_DIR / "queue.lock"
 MAX_WORKERS = os.environ.get("MATRIX_MAX_WORKERS", "2")
 TIMEOUT_SECONDS = os.environ.get("MATRIX_TIMEOUT_SECONDS", "3600")
-# #318 / ADR 0001: the native engine is the single strategy engine; the
-# vectorbt adapter is frozen and queued only on explicit MATRIX_ENGINE opt-in.
+# #318 / ADR 0001 + #484: the native engine is the single strategy engine;
+# MATRIX_ENGINE remains as an explicit override for the frozen adapters.
 ENGINE = os.environ.get("MATRIX_ENGINE", "native").strip().lower()
 
 _LOCK_HANDLE = None
@@ -62,22 +62,19 @@ def engine_excluded_strategies(
 ) -> dict[str, str]:
     """slug -> reason for strategies the configured ENGINE cannot run faithfully.
 
-    Every engine except the frozen vectorbt adapter silently ignores
-    signal-dict keys only vectorbt executes (``entry_stop`` stop-entry fills —
-    dropped per the #318 maintainer decision), and native never reads the
-    ``atr*`` series vectorbt uses as an implicit stop distance when a strategy
-    publishes no ``stop_loss``/``sl_price``. Queueing either kind of strategy
-    would produce results dressed up as faithful, so the runner excludes it
-    loudly instead of falling back.
+    No remaining engine executes the signal-dict keys only the removed
+    vectorbt adapter understood (``entry_stop`` stop-entry fills — dropped
+    per the #318 maintainer decision). ``atr*`` sizing keys are NOT
+    excluded: the native engine sizes risk from them exactly like the
+    removed adapter did. Queueing a strategy that needs ``entry_stop``
+    would produce results dressed up as faithful, so the runner excludes
+    it loudly instead of falling back.
     """
-    if ENGINE == "vectorbt":
-        return {}
     _ensure_repo_on_path()
     from shared.strategy_registry import (
-        atr_sizing_keys_without_stop,
+        engine_dead_signal_keys_for_path,
         iter_strategy_files,
         strategy_slug_for_path,
-        vectorbt_only_signal_keys,
     )
 
     strategies_dir = strategies_dir or REPO / "strategies"
@@ -86,20 +83,12 @@ def engine_excluded_strategies(
         if path.name.endswith("_context.py"):
             continue
         slug = strategy_slug_for_path(path, strategies_dir)
-        keys = vectorbt_only_signal_keys(path)
-        if keys:
+        dead_keys = engine_dead_signal_keys_for_path(path)
+        if dead_keys:
             excluded[slug] = (
-                f"emits vectorbt-only signal key(s) {sorted(keys)}; engine "
+                f"emits vectorbt-only signal key(s) {sorted(dead_keys)}; engine "
                 f"{ENGINE!r} cannot execute them (stop-entry fills were dropped "
                 "per #318)"
-            )
-            continue
-        atr_keys = atr_sizing_keys_without_stop(path)
-        if atr_keys:
-            excluded[slug] = (
-                f"emits atr* sizing key(s) {sorted(atr_keys)} with no "
-                "stop_loss/sl_price; vectorbt sizes risk and places a 1xATR "
-                f"stop from them, engine {ENGINE!r} does not (#318)"
             )
     return excluded
 
@@ -342,7 +331,20 @@ def run_strategy(slug: str) -> dict:
         }
 
 
+def _validate_engine() -> None:
+    """Fail fast on an unknown MATRIX_ENGINE instead of mid-queue (#484)."""
+    _ensure_repo_on_path()
+    from shared.constants import VALID_ENGINES
+
+    if ENGINE not in VALID_ENGINES:
+        raise SystemExit(
+            f"MATRIX_ENGINE={ENGINE!r} is not a valid engine "
+            f"(valid: {', '.join(VALID_ENGINES)})"
+        )
+
+
 def main() -> int:
+    _validate_engine()
     if not acquire_lock():
         print("Matrix queue: another session is already running; skipping this tick.")
         return 0
@@ -353,8 +355,8 @@ def main() -> int:
         if excluded:
             print(
                 f"Matrix queue: ENGINE={ENGINE}; refusing to queue strategies "
-                "that only the frozen vectorbt engine can run faithfully "
-                "(#318) — every other engine ignores these signal keys:"
+                "that no remaining engine can run faithfully "
+                "(#318/#484) — every engine ignores these signal keys:"
             )
             for slug, reason in sorted(excluded.items()):
                 print(f"  - {slug}: {reason}")
