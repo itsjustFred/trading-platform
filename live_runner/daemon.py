@@ -5614,6 +5614,10 @@ async def _run_daemon_locked(
     crash re-raises after the bounded cleanup ran.
     """
     accounts_env = _accounts_env_file(accounts_env)
+    # The run binds the runtime resolved here for its whole lifetime: the
+    # ``active_shutdown`` swap below and its restore in ``finally`` must hit
+    # the same object. Replacing the runtime mid-run is unsupported - see
+    # ``install_runtime``'s contract in live_runner/runtime.py.
     runtime = current_runtime()
     shutdown = shutdown if shutdown is not None else runtime.shutdown
     # The submission gate must follow the coordinator this run drains on.

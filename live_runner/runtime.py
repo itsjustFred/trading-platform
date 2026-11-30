@@ -144,7 +144,15 @@ class DaemonRuntime:
 
 
 def install_runtime(runtime: DaemonRuntime) -> None:
-    """Install ``runtime`` as the process runtime (replaces any previous one)."""
+    """Install ``runtime`` as the process runtime (replaces any previous one).
+
+    Contract: call this (or let ``ensure_runtime`` create it) BEFORE any
+    daemon run starts. Replacing the runtime while ``run_daemon`` is live is
+    unsupported - the run keeps the runtime it resolved at start for its
+    ``active_shutdown`` swap/restore while every other reader resolves
+    ``current_runtime()`` at use, so a mid-run swap would split the
+    submission gate across two coordinators.
+    """
     global _RUNTIME
     with _RUNTIME_LOCK:
         _RUNTIME = runtime
