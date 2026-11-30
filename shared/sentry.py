@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import subprocess
@@ -144,11 +145,16 @@ def initialize_sentry(
             # run with zero signal that error reporting is off.
             if not _DISABLED_WARNED:
                 _DISABLED_WARNED = True
-                print(
-                    "sentry: disabled (missing DSN or SENTRY_ENABLED not set); "
-                    "error reporting is off for this process",
-                    file=sys.stderr,
-                )
+                # A dead stderr (closed pipe, broken container log driver)
+                # must not turn a disabled-Sentry warning into a startup
+                # crash: this runs inside initialize_runtime on the order
+                # path's entry points.
+                with contextlib.suppress(OSError):
+                    print(
+                        "sentry: disabled (missing DSN or SENTRY_ENABLED not set); "
+                        "error reporting is off for this process",
+                        file=sys.stderr,
+                    )
             return False
 
         sentry_integrations = [

@@ -308,6 +308,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         self._dropped = 0
         self._dropped_emit = 0
         self._had_open_failure = False
+        self._had_emit_failure = False
         self._consecutive_open_failures = 0
 
     def _warn_once(self, message: str) -> None:
@@ -400,6 +401,19 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             except OSError:
                 self._dropped += 1
                 return
+            if self._had_emit_failure:
+                # Write-failure recovery (handleError dropped the dead stream):
+                # report the drops the cool-down windows accumulated, mirroring
+                # _open's open-failure recovery report.
+                self._had_emit_failure = False
+                dropped = self._dropped_emit
+                self._dropped_emit = 0
+                if dropped:
+                    self._warn_once(
+                        f"log file {self.baseFilename} recovered; "
+                        f"{dropped} records were dropped to write failures\n"
+                    )
+                self._warned = False
         super().emit(record)
 
     def handleError(self, record: logging.LogRecord) -> None:
@@ -420,6 +434,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             return
         self._emit_failed_at = now
         self._warned = False
+        self._had_emit_failure = True
         dropped = self._dropped_emit
         self._dropped_emit = 1
         # Drop the dead stream so the next ``emit`` re-opens through ``_open``
@@ -525,7 +540,8 @@ def ensure_log_dir() -> None:
     # covers that case too instead of surfacing only as dropped records.
     probe = LOG_DIR / f".ensure_log_dir_probe_{os.getpid()}"
     probe.touch()
-    probe.unlink()
+    with contextlib.suppress(OSError):
+        probe.unlink()
 
 
 def managed_service_loggers() -> list[logging.Logger]:

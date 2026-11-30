@@ -561,7 +561,7 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                if alias.name in {"ensure_log_dir", "initialize_sentry"}:
+                if alias.name in {"ensure_log_dir", "initialize_sentry", "initialize_runtime"}:
                     assert alias.asname is None, (
                         f"{node.module}.{alias.name} must not be import-aliased"
                     )
