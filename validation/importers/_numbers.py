@@ -27,6 +27,10 @@ _COMMA_GROUPED = re.compile(r"^\d{1,3}(,\d{3})+$")
 # Bare dot-grouped integer ("2.500"): ambiguous — thousands under the
 # German convention but a decimal price under ASCII. Never auto-resolved.
 _GROUPED_DOT = re.compile(r"^\d{1,3}(\.\d{3})+$")
+# MT5's real thousands grouping is a plain space with a dot decimal
+# ("100 000.00", "6 617.58"). ``_normalise_number`` strips the spaces, so
+# this must be matched on the raw cell text — it is ASCII evidence.
+_SPACE_GROUPED_ASCII = re.compile(r"^\d{1,3}( \d{3})+\.\d+$")
 
 def detect_decimal_comma_evidence(values: list[str | None]) -> bool | None:
     """Return True (German), False (ASCII) or None (no grouped evidence).
@@ -39,14 +43,29 @@ def detect_decimal_comma_evidence(values: list[str | None]) -> bool | None:
     """
     detected: bool | None = None
     for raw in values:
-        text = _normalise_number(raw)
-        if text is None:
+        if raw is None:
             continue
-        if _GERMAN_GROUPED.match(text):
+        stripped = str(raw).strip()
+        if _SPACE_GROUPED_ASCII.match(stripped):
+            # Space-grouped dot-decimal is MT5's real ASCII format; the
+            # normalised text would lose the grouping and report no
+            # evidence at all.
+            evidence: bool | None = False
+        else:
+            text = _normalise_number(stripped)
+            if text is None:
+                continue
+            if _GERMAN_GROUPED.match(text):
+                evidence = True
+            elif _ASCII_GROUPED.match(text):
+                evidence = False
+            else:
+                continue
+        if evidence is True:
             if detected is False:
                 raise ValueError("conflicting German and ASCII number formats")
             detected = True
-        elif _ASCII_GROUPED.match(text):
+        else:
             if detected is True:
                 raise ValueError("conflicting German and ASCII number formats")
             detected = False

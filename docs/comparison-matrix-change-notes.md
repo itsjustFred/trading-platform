@@ -248,9 +248,13 @@ shape is covered by unit tests instead of by this matrix.
     volume-weighted average across entry fills (was the first fill's price);
     `fees` is `0.0` instead of `None` when fee columns exist but net to zero,
     and `meta.commission`/`meta.swap` now mirror that (real sums or `None`,
-    never mixed); drawdown "maximal"/"relativ" absolute parts land in
-    `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` instead of
-    clobbering `max_drawdown_abs`; `source_path` stores the resolved
+    never mixed); drawdown compound cells are split by the '%' marker —
+    the maximal row's money lands in
+    `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` and the relative
+    row's money in the new `max_drawdown_rel_abs`/
+    `max_drawdown_equity_rel_abs` keys, none of which clobber the
+    separate "absolut" row's `max_drawdown_abs`/`max_drawdown_equity_abs`;
+    `source_path` stores the resolved
     absolute path at import, and the golden generator rewrites it relative
     to the golden file's directory for portability.
   - Number locale: detected once per document from grouped numeric cells
@@ -273,5 +277,6 @@ shape is covered by unit tests instead of by this matrix.
   - The committed `.htm` baselines are derived, not real MT5 exports; a
     maintainer may re-export them from the MT5 GUI. The real German-UI
     number format is not yet pinned by a genuine export.
-  - `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` are new stats keys;
-    no matrix row consumes them today.
+  - `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` and the new
+    `max_drawdown_rel_abs`/`max_drawdown_equity_rel_abs` are stats keys no
+    matrix row consumes today.

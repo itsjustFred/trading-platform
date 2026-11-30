@@ -194,16 +194,19 @@ for label, key in _STAT_LABELS:
     _STAT_LABEL_MAP[label.rstrip(" :")] = key
 
 # Drawdown stats carry "pct% (absolute)" or "absolute (pct%)"; map the label
-# key to (percentage key, absolute key). The "maximal"/"relativ" rows both
-# describe the same peak-to-trough event, so their absolute part gets its
-# own *_max_abs keys — writing it into max_drawdown_abs would clobber the
-# separate "absolut" row's value.
+# key to (percentage key, absolute key). In each compound cell the number
+# carrying '%' is the percent and the other number is the money, whichever
+# order MT5 writes them (maximal rows are money-first "6 617.58 (5.52%)",
+# relative rows percent-first "5.52% (6 617.58)"). The "maximal" row's money
+# lands in *_max_abs; the "relativ" row's money gets its own *_rel_abs keys —
+# writing either into max_drawdown_abs would clobber the separate "absolut"
+# row's value.
 _DRAWDOWN_KEYS: dict[str, tuple[str, str]] = {
-    "max_drawdown_pct": ("max_drawdown_pct", "max_drawdown_max_abs"),
+    "max_drawdown_pct": ("max_drawdown_pct", "max_drawdown_rel_abs"),
     "max_drawdown_max": ("max_drawdown_max_pct", "max_drawdown_max_abs"),
     "max_drawdown_equity_pct": (
         "max_drawdown_equity_pct",
-        "max_drawdown_equity_max_abs",
+        "max_drawdown_equity_rel_abs",
     ),
     "max_drawdown_equity_max": (
         "max_drawdown_equity_max_pct",
@@ -338,6 +341,13 @@ class _DealsView:
         prices and volumes that must be finite and > 0."""
         value = self.num(row, col)
         if value is None:
+            raw = row[col].strip() if col is not None and col < len(row) else ""
+            if raw and self.decimal_comma and is_ambiguous_dot_grouped(raw):
+                # The cell was refused as ambiguous, not absent — say so.
+                raise ValueError(
+                    f"MT5 report {label} cell is ambiguous under the "
+                    f"German number locale: {raw!r}"
+                )
             raise ValueError(
                 f"MT5 report row is missing {label}: {row[0] if row else '?'}"
             )
@@ -926,16 +936,13 @@ class MT5HTMLImporter(BaseImporter):
         decimal_comma: bool,
     ) -> None:
         pct_key, abs_key = drawdown
-        pct = MT5HTMLImporter._extract_first_percent(
+        money, pct = MT5HTMLImporter._extract_drawdown_money_pct(
             val, decimal_comma=decimal_comma
         )
         if pct is not None:
             stats[pct_key] = pct
-        abs_val = MT5HTMLImporter._extract_parenthesized_number(
-            val, decimal_comma=decimal_comma
-        )
-        if abs_val is not None:
-            stats[abs_key] = abs_val
+        if money is not None:
+            stats[abs_key] = money
 
     @staticmethod
     def _parse_count_pct(
@@ -955,24 +962,30 @@ class MT5HTMLImporter(BaseImporter):
             return None, None
 
     @staticmethod
-    def _extract_first_percent(val: str, *, decimal_comma: bool = False) -> float | None:
-        if not val:
-            return None
-        m = re.search(r"(\d[\d.,\s]*?)%", val)
-        if m:
-            return MT5HTMLImporter._locale_float(m.group(1), decimal_comma)
-        return None
-
-    @staticmethod
-    def _extract_parenthesized_number(
+    def _extract_drawdown_money_pct(
         val: str, *, decimal_comma: bool = False
-    ) -> float | None:
+    ) -> tuple[float | None, float | None]:
+        """Split a compound drawdown cell into ``(money, percent)``.
+
+        The '%' suffix — not the position inside the cell — decides which
+        number is the percent: MT5 writes the maximal row money-first
+        (``6 617.58 (5.52%)``) and the relative row percent-first
+        (``5.52% (6 617.58)``), and neither order may be assumed.
+        """
         if not val:
-            return None
-        m = re.search(r"\(([^)]+)\)", val)
-        if m:
-            return MT5HTMLImporter._locale_float(m.group(1), decimal_comma)
-        return None
+            return None, None
+        money: float | None = None
+        pct: float | None = None
+        for match in re.finditer(r"[-+]?\d[\d.,\s]*%?", val):
+            token = match.group(0).strip()
+            if token.endswith("%"):
+                if pct is None:
+                    pct = MT5HTMLImporter._locale_float(
+                        token[:-1].strip(), decimal_comma
+                    )
+            elif money is None:
+                money = MT5HTMLImporter._locale_float(token, decimal_comma)
+        return money, pct
 
     @staticmethod
     def _coerce_stat(val: str, *, decimal_comma: bool = False) -> Any:

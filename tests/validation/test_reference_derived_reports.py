@@ -66,6 +66,11 @@ def test_derived_report_matches_xlsx_facts(name: str) -> None:
     assert ref.stats["max_drawdown_abs"] == pytest.approx(dd_abs)
     assert ref.stats["max_drawdown_max_abs"] == pytest.approx(dd_max_abs)
     assert ref.stats["max_drawdown_max_pct"] == pytest.approx(dd_max_pct)
+    # In these reports the relative and maximal troughs coincide, so the
+    # relative row's money equals the maximal row's; the keys stay distinct.
+    assert ref.stats["max_drawdown_rel_abs"] == pytest.approx(dd_max_abs)
+    assert ref.stats["max_drawdown_pct"] == pytest.approx(dd_max_pct)
+    assert "max_drawdown_equity_rel_abs" in ref.stats
 
     blob = json.dumps(
         [t.to_dict() for t in ref.trades], sort_keys=True, default=str

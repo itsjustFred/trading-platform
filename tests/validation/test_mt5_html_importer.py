@@ -186,9 +186,18 @@ class TestHelpers:
     def test_coerce_setting_float(self):
         assert MT5HTMLImporter._coerce_setting("3.14") == 3.14
 
-    def test_extract_first_percent(self):
-        assert MT5HTMLImporter._extract_first_percent("5.52% (6617.58)") == 5.52
-        assert MT5HTMLImporter._extract_first_percent("") is None
+    def test_extract_drawdown_money_pct(self):
+        money, pct = MT5HTMLImporter._extract_drawdown_money_pct(
+            "6 617.58 (5.52%)"
+        )
+        assert money == pytest.approx(6617.58)
+        assert pct == pytest.approx(5.52)
+        money, pct = MT5HTMLImporter._extract_drawdown_money_pct(
+            "5.52% (6 617.58)"
+        )
+        assert money == pytest.approx(6617.58)
+        assert pct == pytest.approx(5.52)
+        assert MT5HTMLImporter._extract_drawdown_money_pct("") == (None, None)
 
     def test_parse_count_pct(self):
         count, pct = MT5HTMLImporter._parse_count_pct("3 (60.00%)")
@@ -1160,6 +1169,67 @@ class TestDrawdownStatKeys:
         assert stats["max_drawdown_equity_max_abs"] == pytest.approx(7284.04)
         assert stats["max_drawdown_equity_max_pct"] == pytest.approx(6.06)
 
+    @pytest.mark.parametrize(
+        ("maximal_label", "relative_label"),
+        [
+            ("Rückgang Kontostand maximal:", "Rückgang Kontostand relativ:"),
+            ("Balance Drawdown Maximal:", "Balance Drawdown Relative:"),
+            ("Rückgang Equity maximal:", "Rückgang Equity relativ:"),
+            ("Equity Drawdown Maximal:", "Equity Drawdown Relative:"),
+        ],
+    )
+    def test_drawdown_money_is_the_number_without_percent(
+        self, maximal_label, relative_label
+    ):
+        """In each compound cell the '%' marker — not the position —
+        decides percent vs money, in either order (Opus #497 re-check A).
+        Maximal -> *_max_*, relative -> *_pct + *_rel_abs."""
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        equity = "Equity" in maximal_label or "equity" in maximal_label.lower()
+        pct_key = "max_drawdown_equity_pct" if equity else "max_drawdown_pct"
+        rel_abs_key = (
+            "max_drawdown_equity_rel_abs" if equity else "max_drawdown_rel_abs"
+        )
+        max_pct_key = (
+            "max_drawdown_equity_max_pct" if equity else "max_drawdown_max_pct"
+        )
+        max_abs_key = (
+            "max_drawdown_equity_max_abs" if equity else "max_drawdown_max_abs"
+        )
+
+        for maximal_cell, relative_cell in (
+            # MT5's own orders: maximal money-first, relative percent-first.
+            ("7 000.00 (5.00%)", "6.00% (6 000.00)"),
+            # The rule must not depend on cell order.
+            ("5.00% (7 000.00)", "6 000.00 (6.00%)"),
+        ):
+            stats: dict = {}
+            I._apply_stat(maximal_label, maximal_cell, stats)
+            I._apply_stat(relative_label, relative_cell, stats)
+            assert stats[max_abs_key] == pytest.approx(7000.0)
+            assert stats[max_pct_key] == pytest.approx(5.0)
+            assert stats[pct_key] == pytest.approx(6.0)
+            assert stats[rel_abs_key] == pytest.approx(6000.0)
+
+    def test_drawdown_decimal_comma_cells(self):
+        """Same rule under decimal-comma evidence."""
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        stats: dict = {}
+        I._apply_stat(
+            "Rückgang Kontostand maximal:", "7 000,00 (5,00%)", stats,
+            decimal_comma=True,
+        )
+        I._apply_stat(
+            "Rückgang Kontostand relativ:", "6,00% (6 000,00)", stats,
+            decimal_comma=True,
+        )
+        assert stats["max_drawdown_max_abs"] == pytest.approx(7000.0)
+        assert stats["max_drawdown_max_pct"] == pytest.approx(5.0)
+        assert stats["max_drawdown_pct"] == pytest.approx(6.0)
+        assert stats["max_drawdown_rel_abs"] == pytest.approx(6000.0)
+
 
 class TestSltpMapWhitespace:
     """Pre-mortem: a padded order id in a raw row list must key the SL/TP
@@ -1417,3 +1487,37 @@ def test_quantity_of_rejects_non_positive_fill_volume() -> None:
         row[5] = bad
         with pytest.raises(ValueError, match="positive finite number"):
             view.quantity_of(row)
+
+
+def test_real_mt5_report_has_grouped_ascii_evidence_no_locale_warning(
+    caplog,
+) -> None:
+    """MT5's real space-grouped numbers ("6 617.58") are ASCII evidence,
+    so importing a genuine-format report must not log the 'assuming ASCII'
+    fallback warning (Opus #497 re-check C)."""
+    import logging
+
+    from validation.importers.mt5_html import MT5HTMLImporter
+
+    report = (
+        Path("strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm")
+    )
+    with caplog.at_level(logging.WARNING):
+        MT5HTMLImporter().load(report)
+    assert "assuming ASCII" not in caplog.text
+
+
+def test_req_num_ambiguous_cell_reports_ambiguous_not_missing() -> None:
+    """An ambiguous dot-grouped cell under German detection must surface
+    as 'ambiguous', not 'missing' (Opus #497 re-check nit)."""
+    from validation.importers.mt5_html import _DealsView
+
+    header = [
+        "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+        "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
+    ]
+    view = _DealsView(header, True)
+    row = ["2024.01.02 08:00:00", "1", "EURUSD", "buy", "out",
+           "1.0", "151.085", "902", "0", "0", "0", "Exit"]
+    with pytest.raises(ValueError, match="ambiguous"):
+        view.req_num(row, view.col_price, "exit price")
