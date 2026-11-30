@@ -1235,20 +1235,26 @@ class TradeEngine:
         frame = self._signals_frame
         if frame is None:
             return None
-        for key in frame.columns:
-            if not str(key).lower().startswith("atr"):
-                continue
-            value = row.get(key)
-            if pd.isna(value):
-                return None
-            try:
-                atr_value = float(value)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("ATR value must be numeric") from exc
-            if not math.isfinite(atr_value) or atr_value <= 0:
-                raise ValueError("ATR value must be finite and > 0")
-            return atr_value
-        return None
+        key = next(
+            (
+                column
+                for column in frame.columns
+                if str(column).lower().startswith("atr")
+            ),
+            None,
+        )
+        if key is None:
+            return None
+        value = row.get(key)
+        if pd.isna(value):
+            return None
+        try:
+            atr_value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("ATR value must be numeric") from exc
+        if not math.isfinite(atr_value) or atr_value <= 0:
+            raise ValueError("ATR value must be finite and > 0")
+        return atr_value
 
     @staticmethod
     def _order_atr_sizing_stop(order: Order, entry_price: float) -> float | None:
