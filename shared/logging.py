@@ -262,7 +262,9 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     bare ``import live_runner.daemon`` (or ``--help`` before #310's CLI split)
     from being side-effect free. ``delay=True`` already defers the ``open``;
     this adds the ``mkdir`` to the same moment so the directory appears exactly
-    when the first record does.
+    when the first record does. ``delay`` is forced to ``True`` inside
+    ``__init__`` and is not caller-configurable: an eager open here would
+    reintroduce the import-time I/O this class exists to remove.
 
     If ``_open`` fails (``LOG_DIR`` is a file or unwritable) the handler warns
     once on stderr, drops records for a cool-down window, then retries the
@@ -487,7 +489,10 @@ def route_console_logs_to_stderr() -> None:
     """
     global _console_stream_name
     _console_stream_name = "stderr"
-    for logger in _loggers.values():
-        for handler in logger.handlers:
-            if getattr(handler, "_trading_console", False):
-                handler.setStream(sys.stderr)
+    # ``_loggers`` is mutated under ``_LOGGERS_LOCK`` by ``get_logger``; take
+    # the same lock so a concurrent first-call cannot resize the dict mid-loop.
+    with _LOGGERS_LOCK:
+        for logger in _loggers.values():
+            for handler in logger.handlers:
+                if getattr(handler, "_trading_console", False):
+                    handler.setStream(sys.stderr)
