@@ -250,3 +250,29 @@ class TestPairingClassificationBoundary:
         )
         assert symbol == "EURUSD"
         assert entry_side == expected_side
+
+    def test_small_residual_stays_partial_at_true_tolerance(self) -> None:
+        """A residual above the 1e-9-relative tolerance must classify as
+        partial; a 1000x larger tolerance would wrongly close it
+        (mutation survivor on ``_quantity_tolerance``)."""
+        from validation.importers._pairing import (
+            PositionFills,
+            _quantity_tolerance,
+            classify_position_fills,
+        )
+
+        # Pin the tolerance magnitude itself: max(1e-9, |q| * 1e-9).
+        assert _quantity_tolerance(1.0) == pytest.approx(1e-9)
+        assert _quantity_tolerance(1000.0) == pytest.approx(1e-6)
+
+        # residual 5e-7 > 1e-9 tolerance -> partial (would be closed under
+        # a mutated 1e-6 tolerance).
+        position = PositionFills(
+            position_id="p2",
+            entries=[{"v": 1}],
+            exits=[{"v": 1}],
+            entry_quantity=1.0,
+            exit_quantity=1.0 - 5e-7,
+        )
+        result = classify_position_fills([position])
+        assert result[0].status == "partial"
