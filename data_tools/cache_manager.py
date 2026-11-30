@@ -363,6 +363,36 @@ def get_catalog(
     return deepcopy(catalog)
 
 
+def peek_catalog_ohlcv_entries(
+    data_dir: Path | str | None = None,
+) -> list[dict[str, Any]] | None:
+    """Catalog OHLCV entries without ever triggering a catalog build.
+
+    Returns ``None`` when no usable catalog is already in memory or on disk —
+    callers (the viewer data listing) then fall back to the manifest store
+    scan, which is manifest-driven and does not need the full catalog
+    (fundamentals, universes, per-file parquet summaries). Building the
+    catalog on a read path costs seconds-to-minutes on large stores.
+    """
+    key = _cache_key(data_dir, False)
+    root = Path(key[0])
+
+    cached_catalog = _fresh_cached_catalog(key, root)
+    if cached_catalog is not None:
+        entries = cached_catalog.get("ohlcv", [])
+        return deepcopy(entries) if isinstance(entries, list) else None
+
+    catalog = _load_catalog_from_disk(root, include_validation=False)
+    if catalog is None:
+        return None
+    catalog = _normalize_catalog_payload(catalog, root)
+    with _CACHE_LOCK:
+        _CATALOG_CACHE.setdefault(key, catalog)
+        _OVERVIEW_CACHE.setdefault(key, _build_overview_metadata(catalog))
+    entries = catalog.get("ohlcv", [])
+    return deepcopy(entries) if isinstance(entries, list) else None
+
+
 def get_catalog_ohlcv_entries(
     data_dir: Path | str | None = None,
     *,
@@ -482,6 +512,7 @@ __all__ = [
     "get_catalog",
     "get_catalog_ohlcv_entries",
     "get_overview_metadata",
+    "peek_catalog_ohlcv_entries",
     "invalidate_cache",
     "invalidate_after_download",
     "invalidate_after_resample",
