@@ -59,35 +59,45 @@ def _quantity_tolerance(quantity: float) -> float:
     return max(1e-9, abs(quantity) * 1e-9)
 
 
+def _derive_quantities(
+    position: PositionFills,
+    quantity_of: Callable[[dict[str, Any]], Any] | None,
+) -> None:
+    """Fill entry/exit quantities from rows when not already set."""
+    quantities_unset = not (position.entry_quantity or position.exit_quantity)
+    if not quantities_unset:
+        return
+    if quantity_of is not None:
+        position.entry_quantity = sum(
+            _row_quantity(row, quantity_of) for row in position.entries
+        )
+        position.exit_quantity = sum(
+            _row_quantity(row, quantity_of) for row in position.exits
+        )
+        return
+    position.entry_quantity = sum(_row_quantity(row, None) for row in position.entries)
+    position.exit_quantity = sum(_row_quantity(row, None) for row in position.exits)
+    if (
+        not (position.entry_quantity or position.exit_quantity)
+        and (position.entries or position.exits)
+    ):
+        # Rows carried no quantity keys and no callback was given: leaving
+        # both at 0.0 would silently classify the position closed, so fail
+        # closed like the other quantity guards.
+        raise ValueError(
+            "Cannot derive fill quantities for position "
+            f"{position.position_id!r}: rows carry no quantity "
+            "and no quantity_of was provided"
+        )
+
+
 def classify_position_fills(
     fills: Sequence[PositionFills],
     quantity_of: Callable[[dict[str, Any]], Any] | None = None,
 ) -> list[PositionFills]:
     """Classify each position from its entry and exit quantities."""
     for position in fills:
-        if quantity_of is None and position.entry_quantity == position.exit_quantity == 0.0:
-            position.entry_quantity = sum(_row_quantity(row, None) for row in position.entries)
-            position.exit_quantity = sum(_row_quantity(row, None) for row in position.exits)
-            if (
-                position.entry_quantity == 0.0
-                and position.exit_quantity == 0.0
-                and (position.entries or position.exits)
-            ):
-                # Rows carried no quantity keys and no callback was given:
-                # leaving both at 0.0 would silently classify the position
-                # closed, so fail closed like the other quantity guards.
-                raise ValueError(
-                    "Cannot derive fill quantities for position "
-                    f"{position.position_id!r}: rows carry no quantity "
-                    "and no quantity_of was provided"
-                )
-        elif quantity_of is not None:
-            position.entry_quantity = sum(
-                _row_quantity(row, quantity_of) for row in position.entries
-            )
-            position.exit_quantity = sum(
-                _row_quantity(row, quantity_of) for row in position.exits
-            )
+        _derive_quantities(position, quantity_of)
 
         entry_quantity = position.entry_quantity
         exit_quantity = position.exit_quantity

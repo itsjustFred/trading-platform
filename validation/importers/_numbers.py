@@ -96,14 +96,14 @@ def _split_ascii(text: str, last_dot: int) -> tuple[str, str] | None:
         digits = text[:last_dot].replace(",", "")
         decimal = text[last_dot + 1 :]
         return digits, decimal
-    if last_dot == -1:
-        # No dot: a comma-grouped integer ("1,234", "12,345,678") is
-        # thousands under this convention. Any other comma is not a valid
-        # ASCII decimal mark — reject it so callers fall back to the
-        # detected convention observably instead of guessing 1,5 -> 1.5.
-        if _COMMA_GROUPED.match(text):
-            return text.replace(",", ""), ""
-        return None
+    # Reaching here means last_dot == -1: a comma-grouped integer
+    # ("1,234", "12,345,678") is thousands under this convention. Any other
+    # comma is not a valid ASCII decimal mark — reject it so callers fall
+    # back to the detected convention observably instead of guessing
+    # 1,5 -> 1.5.
+    if _COMMA_GROUPED.match(text):
+        return text.replace(",", ""), ""
+    return None
 
 
 def _split_sign(text: str | None) -> tuple[str | None, bool]:

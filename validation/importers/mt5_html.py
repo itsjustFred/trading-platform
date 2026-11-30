@@ -548,25 +548,38 @@ class MT5HTMLImporter(BaseImporter):
         cells: list[str] = []
         header_done = False
         for table in soup.find_all("table"):
-            section_comment_col: int | None = None
-            for row in MT5HTMLImporter._table_to_rows(table):
-                if MT5HTMLImporter._section_header_kind(row) is not None:
-                    header_done = True
-                    section_comment_col = MT5HTMLImporter._find_col_index(
-                        row, ["Kommentar", "Comment"]
-                    )
-                for col, cell in enumerate(row):
-                    text = cell.strip()
-                    if not text:
-                        continue
-                    if (
-                        header_done
-                        and section_comment_col is not None
-                        and col == section_comment_col
-                    ):
-                        continue
-                    cells.append(text)
+            table_cells, header_done = MT5HTMLImporter._table_locale_evidence(
+                table, header_done
+            )
+            cells.extend(table_cells)
         return cells
+
+    @staticmethod
+    def _table_locale_evidence(
+        table: Any, header_done: bool
+    ) -> tuple[list[str], bool]:
+        """Collect evidence cells from one table; ``header_done`` carries
+        the section-header state across tables."""
+        cells: list[str] = []
+        section_comment_col: int | None = None
+        for row in MT5HTMLImporter._table_to_rows(table):
+            if MT5HTMLImporter._section_header_kind(row) is not None:
+                header_done = True
+                section_comment_col = MT5HTMLImporter._find_col_index(
+                    row, ["Kommentar", "Comment"]
+                )
+            for col, cell in enumerate(row):
+                text = cell.strip()
+                if not text:
+                    continue
+                if (
+                    header_done
+                    and section_comment_col is not None
+                    and col == section_comment_col
+                ):
+                    continue
+                cells.append(text)
+        return cells, header_done
 
     @staticmethod
     def _detect_report_locale(soup: BeautifulSoup) -> bool:
