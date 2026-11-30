@@ -7,6 +7,7 @@ all deltas, summaries and explanations.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from datetime import datetime, timezone
 from typing import Any
@@ -29,8 +30,14 @@ from validation.comparison.delta_report import (
 from validation.comparison.matcher import MatchResult, TradeMatcher
 from validation.comparison.tolerances import finite_tolerance, relative_difference
 from validation.readiness.models import ReadinessReport
-from validation.reference import PERCENT_SCALE_FRAMEWORKS, ValidationReference
+from validation.reference import (
+    FRACTION_SCALE_FRAMEWORKS,
+    PERCENT_SCALE_FRAMEWORKS,
+    ValidationReference,
+)
 from validation.stats.calculator import TradeStatistics, compute_trade_statistics
+
+logger = logging.getLogger(__name__)
 
 
 class _SafeJSONEncoder(json.JSONEncoder):
@@ -70,7 +77,19 @@ def _stats_from_values(
     filtered = {k: v for k, v in values.items() if k in allowed_fields}
     # MT5 reports print win_rate/max_drawdown_pct as percentages (0-100)
     # while canonical stats use fractions. Opt-in per framework name via
-    # ``PERCENT_SCALE_FRAMEWORKS``, never a prefix match.
+    # ``PERCENT_SCALE_FRAMEWORKS``, never a prefix match. A framework that
+    # is not classified in either scale set is treated as fraction-scale;
+    # make that drift observable instead of silently picking a scale.
+    if (
+        source_framework is not None
+        and source_framework not in PERCENT_SCALE_FRAMEWORKS
+        and source_framework not in FRACTION_SCALE_FRAMEWORKS
+    ):
+        logger.warning(
+            "source_framework %r is not classified for stat scaling; "
+            "stats treated as fraction-scale",
+            source_framework,
+        )
     if source_framework in PERCENT_SCALE_FRAMEWORKS:
         for field in ("win_rate", "max_drawdown_pct"):
             value = filtered.get(field)
