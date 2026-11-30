@@ -235,6 +235,11 @@ class BacktestConfig(BaseModel):
     # (``max_leverage``, 1x when unset) bounds the notional at sizing time —
     # the native engine's MT5-style free-margin clamp (#347) — so the config
     # itself carries no upper bound.
+    # Unset means "bounded by ``max_leverage``" on the native engine — the
+    # maintainer-decided semantics (improvement-run N01 follow-up): every
+    # strategy may take as much as it needs, even above 100% with leverage.
+    # The frozen vectorbt/pynecore adapters resolve unset to
+    # ``risk.config.DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) instead.
     max_position_exposure_pct: float | None = Field(None, gt=0.0)
     max_leverage: float | None = Field(None, gt=0.0)
     # Fixed-risk (``fixed_risk_amount``) sizing policy (#279). The fixed-risk

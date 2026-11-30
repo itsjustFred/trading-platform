@@ -13,15 +13,27 @@ from shared.money import is_bool_value
 #   - max_total_exposure: aggregate open risk across all positions (same unit).
 #     Bounded to [0, 1].
 #   - max_notional_per_trade: upper bound on a single position's notional value
-#     as a fraction of account balance. Values above 1 are leverage and are
-#     bounded per sizing path by the broker's maximum leverage for the account
-#     and asset (#240); an undeterminable broker maximum fails closed to 1x —
+#     as a fraction of account balance. 1.0 is 100% of balance (no leverage);
+#     values above 1 are leverage, bounded per sizing path by the broker's
+#     maximum leverage for the account and asset (#240); an undeterminable
+#     broker maximum fails closed to 1x —
 #     see ``effective_max_notional_per_trade``.
 # Sizing quantities (SizedOrder.position_size) are in ACCOUNT-CURRENCY UNITS of
 # the traded symbol (shares/lots). Never mix the two unit domains; conversions
 # happen only inside RiskEngine.calculate_position_size.
 UNIT_FRACTION = "fraction_of_balance"
 UNIT_QUANTITY = "account_currency_units_of_symbol"
+
+#: Default per-trade notional ceiling: position notional as a fraction of
+#: balance/equity. Maintainer decision 2026-11-29 (improvement-run N01 +
+#: follow-up): 1.0 (100 %) is the unset resolution on the paths whose unset
+#: cap is a fixed fraction — live deployments (via
+#: ``effective_max_notional_per_trade``) and the frozen vectorbt/pynecore
+#: resolver. The native engine and signal replay instead resolve unset to
+#: the ``max_leverage`` bound. ``RiskConfig.max_notional_per_trade`` stays
+#: ``None`` for unset so each path can apply its own rule; this constant is
+#: the single source for the 1.0 paths and must not drift.
+DEFAULT_MAX_NOTIONAL_PER_TRADE: float = 1.0
 
 
 def coerce_setting_float(
@@ -72,7 +84,14 @@ class RiskConfig:
     max_positions: int = 5
     default_sl_atr_multiplier: float = 2.0
     fallback_stop_pct: float = 0.02
-    max_notional_per_trade: float = 0.20
+    # ``None`` means UNSET — each sizing path resolves it: live deployments
+    # take ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0) via
+    # ``effective_max_notional_per_trade``; the native engine and signal
+    # replay take the ``max_leverage`` bound; the frozen vectorbt/pynecore
+    # resolver takes ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` too. Maintainer
+    # decision 2026-11-29 (improvement-run N01 follow-up): every strategy
+    # may take as much as it needs, even above 100% with leverage.
+    max_notional_per_trade: float | None = None
     allow_fallback_stop: bool = True
     reject_missing_stop: bool = False
 
@@ -90,9 +109,10 @@ class RiskConfig:
         self.fallback_stop_pct = self._finite_float(
             self.fallback_stop_pct, "fallback_stop_pct"
         )
-        self.max_notional_per_trade = self._finite_float(
-            self.max_notional_per_trade, "max_notional_per_trade"
-        )
+        if self.max_notional_per_trade is not None:
+            self.max_notional_per_trade = self._finite_float(
+                self.max_notional_per_trade, "max_notional_per_trade"
+            )
         self.allow_fallback_stop = self._bool(self.allow_fallback_stop, "allow_fallback_stop")
         self.reject_missing_stop = self._bool(self.reject_missing_stop, "reject_missing_stop")
 
@@ -106,7 +126,10 @@ class RiskConfig:
             raise ValueError("default_sl_atr_multiplier must be > 0")
         if self.fallback_stop_pct <= 0 or self.fallback_stop_pct >= 1:
             raise ValueError("fallback_stop_pct must be between 0 and 1")
-        if not 0 < self.max_notional_per_trade:
+        if (
+            self.max_notional_per_trade is not None
+            and not 0 < self.max_notional_per_trade
+        ):
             raise ValueError("max_notional_per_trade must be > 0")
 
     @classmethod
@@ -159,12 +182,19 @@ class RiskConfig:
                 field_name="fallback_stop_pct",
                 minimum=0.0,
             ),
-            max_notional_per_trade=coerce_setting_float(
-                values.get(
+            max_notional_per_trade=(
+                None
+                if values.get(
                     "max_notional_per_trade", defaults.max_notional_per_trade
-                ),
-                field_name="max_notional_per_trade",
-                minimum=0.0,
+                )
+                is None
+                else coerce_setting_float(
+                    values.get(
+                        "max_notional_per_trade", defaults.max_notional_per_trade
+                    ),
+                    field_name="max_notional_per_trade",
+                    minimum=0.0,
+                )
             ),
             allow_fallback_stop=values.get(
                 "allow_fallback_stop", defaults.allow_fallback_stop
@@ -228,17 +258,32 @@ def effective_max_leverage(broker_max_leverage: float | None) -> float:
 
 
 def effective_max_notional_per_trade(
-    configured: float, broker_max_leverage: float | None
+    configured: float | None, broker_max_leverage: float | None
 ) -> float:
     """Effective per-trade notional ceiling (#240): ``min(configured, broker max)``.
 
     ``configured`` is ``RiskConfig.max_notional_per_trade`` — a fraction of
-    account equity that may exceed 1 (leverage). ``broker_max_leverage`` is the
+    account equity that may exceed 1 (leverage); ``None`` (unset) resolves
+    to ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` — the live-deployment rule
+    (improvement-run N01): live never auto-takes the broker leverage as the
+    default. ``broker_max_leverage`` is the
     broker's maximum leverage for the account and asset; ``None`` or any
     unusable value means the maximum cannot be determined and fails closed to
-    1x — never a guessed ceiling. The result is always finite and positive for
-    a valid ``RiskConfig``; callers pass it as the ``max_notional_per_trade``
+    1x — never a guessed ceiling. The result is always finite and positive;
+    callers pass it as the ``max_notional_per_trade``
     caller ceiling of ``RiskEngine.calculate_position_size``, which re-validates
     it.
+
+    ``configured`` is normally ``RiskConfig``-validated; a direct caller
+    bypassing that validation gets a ``ValueError`` for a non-finite or
+    non-positive value rather than a NaN propagating into sizing.
     """
-    return min(float(configured), effective_max_leverage(broker_max_leverage))
+    if configured is None:
+        configured = DEFAULT_MAX_NOTIONAL_PER_TRADE
+    try:
+        configured_value = float(configured)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid max_notional_per_trade: {configured!r}") from exc
+    if not math.isfinite(configured_value) or configured_value <= 0:
+        raise ValueError(f"max_notional_per_trade must be > 0, got {configured!r}")
+    return min(configured_value, effective_max_leverage(broker_max_leverage))
