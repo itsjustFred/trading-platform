@@ -326,7 +326,11 @@ def _manifest_payload(data_root: str | Path, source: str) -> Mapping[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"OHLCV manifest {path} is not a JSON object")
     shared = MappingProxyType(payload)
-    if stamp is not None:
+    # Cache only when the stamp survived the read: writers publish via
+    # ``os.replace`` (inode always changes), so an unchanged stamp across
+    # the read means the parsed content is the file the stamp describes.
+    # A replace mid-read would otherwise pin new content to the old stamp.
+    if stamp is not None and _manifest_stamp(path) == stamp:
         with _MANIFEST_CACHE_LOCK:
             if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_LIMIT:
                 _MANIFEST_CACHE.clear()
