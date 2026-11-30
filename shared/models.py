@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from datetime import datetime, timezone
@@ -623,6 +624,32 @@ class Portfolio(BaseModel):
 # Declared as a set so a future variable-duration timeframe (e.g. quarterly)
 # joins the exclusion by name, not by another hard-coded comparison.
 _VARIABLE_DURATION_TIMEFRAMES = frozenset({"mn1"})
+
+# The ``<n><unit>`` grammar ``execution_timing.timeframe_seconds`` parses,
+# plus the ``s1``/``tick`` spellings it special-cases. A store timeframe that
+# matches none of these has no fixed bar length, so it MUST be named in
+# ``_VARIABLE_DURATION_TIMEFRAMES`` - asserted below at import. Without the
+# check a new variable-duration store timeframe would flow straight into
+# ``VALID_TIMEFRAMES`` and every execution path would read "no fixed bar
+# length" as "no limit" (#488).
+_EXECUTION_TIMEFRAME_RE = re.compile(r"^\d+[smhdw]$")
+
+
+def _execution_timeframe(tf: str) -> bool:
+    return tf in {"", "tick", "s1"} or _EXECUTION_TIMEFRAME_RE.match(tf) is not None
+
+
+_UNCLASSIFIED_TIMEFRAMES = tuple(
+    tf
+    for tf in _STORE_VALID_TIMEFRAMES
+    if tf not in _VARIABLE_DURATION_TIMEFRAMES and not _execution_timeframe(tf)
+)
+if _UNCLASSIFIED_TIMEFRAMES:
+    raise ValueError(
+        "store timeframes with no execution classification: "
+        f"{_UNCLASSIFIED_TIMEFRAMES}; add each to "
+        "_VARIABLE_DURATION_TIMEFRAMES or give it a fixed bar length"
+    )
 
 # Execution vocabulary, deliberately narrower than the store's
 # ``shared.constants.VALID_TIMEFRAMES``: monthly data is downloadable and

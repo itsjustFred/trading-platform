@@ -78,7 +78,8 @@ TIMEFRAME_MINUTES: dict[str, float] = {
     "1d": 1440.0,
     "1w": 10080.0,
     # Monthly bars vary 28-31 days; 30 days is the nominal spacing the
-    # coverage/density math uses (#488).
+    # coverage/density math uses (#488). Nominal only - never use this as a
+    # bar length: it is not a fixed duration.
     "mn1": 43200.0,
 }
 SEGMENT_MIN_DENSITY = 0.95

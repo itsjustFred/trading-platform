@@ -155,6 +155,7 @@ from live_runner.signal_archive import (
     SignalDecisionRecorder,
     get_signal_archive,
 )
+from live_runner.signal_sources.execution_timing import timeframe_seconds
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
@@ -535,17 +536,14 @@ def _timeframe_age_budget_seconds(timeframe: str) -> float:
     # `execution_timing.timeframe_seconds` routes through it - so the two halves of the same signal
     # path disagreed on what `M1` means. Two spellings of one timeframe must not buy two policies.
     normalized = normalize_timeframe(timeframe)
-    seconds_by_timeframe = {
-        "1m": 60.0,
-        "5m": 300.0,
-        "15m": 900.0,
-        "30m": 1800.0,
-        "1h": 3600.0,
-        "4h": 14400.0,
-        "1d": 86400.0,
-        "1w": 604800.0,
-    }
-    return seconds_by_timeframe.get(normalized, 300.0)
+    # Derived from `timeframe_seconds`, not a hand-maintained dict: a fixed
+    # timeframe added to the store set gets its real bar length here
+    # automatically, where a parallel table silently fell through to the
+    # 300s default and judged long bars against a 5-minute budget (#488).
+    # `None` covers `tick`/empty and unrecognised labels - both keep the
+    # historical 300s floor via the caller's `max(300.0, 2 * budget)`.
+    seconds = timeframe_seconds(normalized)
+    return float(seconds) if seconds is not None else 300.0
 
 
 def _validate_signal_age_before_wait(

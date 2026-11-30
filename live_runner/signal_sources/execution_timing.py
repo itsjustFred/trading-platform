@@ -123,20 +123,19 @@ def signal_is_fresh(
     """
     max_age = max_signal_age_seconds(timeframe)
     if max_age is None:
-        # Deliberately permissive, and NOT changed here. This gate is secondary:
-        # `_validate_signal_age_before_wait` in the daemon is the primary one, it
-        # raises for a missing, invalid or stale stamp, and for a timeframe it
-        # cannot size it falls back to `max(300.0, 2 * timeframe_budget)`. That
-        # compensating gate is documented in `_validate_signal_age_before_wait`'s
-        # own docstring, which names this exact fail-open by name.
-        #
-        # An audit proposed refusing here too. It was rejected after reading that
-        # gate: it would add a second, weaker refusal in front of a stronger one,
-        # change a documented decision, and break a test that pins the behaviour on
-        # purpose. `wait_for_candle_close` below has no such compensating gate -
-        # skipping the wait silently changes what the strategy does - so that one is
-        # fixed and this one is left as designed.
-        return True
+        normalized = normalize_timeframe(timeframe)
+        if normalized in {"", "tick"}:
+            # ``tick``/empty genuinely have no candle to be stale against -
+            # "no budget" is the correct answer, and this permissive branch
+            # exists for them alone (#488).
+            return True
+        # Anything else with no fixed bar length is either unrecognised
+        # (refused below) or a variable-duration timeframe that leaked into
+        # ``VALID_TIMEFRAMES``: no staleness budget can be computed, so the
+        # only safe answer is stale - trading it would be the same silent
+        # wrong-trade `wait_for_candle_close` refuses to allow.
+        _require_recognised_timeframe(timeframe, "signal_is_fresh")
+        return False
     received_at = _parse_signal_timestamp(signal.metadata.get("received_at"))
     if received_at is None:
         return False
