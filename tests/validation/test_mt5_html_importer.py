@@ -818,6 +818,15 @@ class TestConflictingLocaleEvidence:
         assert detect_report_locale_cells(["12,345.67", "Richtung"]) is False
         assert detect_report_locale_cells(["1.234,56", "Richtung"]) is True
 
+    def test_no_grouped_evidence_defaults_to_ascii(self):
+        """``evidence is True`` contract: absent evidence (None) must resolve
+        to ASCII, never German — a truthy-collapse refactor would misparse
+        every ungrouped dot-decimal price."""
+        from validation.importers.mt5_html import detect_report_locale_cells
+
+        assert detect_report_locale_cells(["151.085", "Richtung", ""]) is False
+        assert detect_report_locale_cells([]) is False
+
 
 class TestFailClosedGuards:
     """Mutation-testing survivors: each guard that aborts a bad import must

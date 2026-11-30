@@ -309,10 +309,29 @@ def _tables_decimal_comma(tables: list[list[list[str]]]) -> bool:
     """Detect the decimal convention exactly as the importer does.
 
     Grouped numeric cells are the sole evidence; UI labels never select a
-    convention (a German report can still hold dot-decimal prices).
+    convention (a German report can still hold dot-decimal prices), and
+    free-text comment columns are excluded so a grouped figure inside a
+    comment cannot outvote the real cells.
     """
-    cells = [cell for table in tables for row in table for cell in row]
+    cells = []
+    for table in tables:
+        comment_col = _comment_column_index(table)
+        for row in table:
+            cells.extend(
+                cell for col, cell in enumerate(row) if col != comment_col
+            )
     return detect_report_locale_cells(cells)
+
+
+def _comment_column_index(table: list[list[str]]) -> int | None:
+    """Index of the free-text comment column in a table's header row."""
+    if not table:
+        return None
+    header = table[0]
+    for name in ("Kommentar", "Comment"):
+        if name in header:
+            return header.index(name)
+    return None
 
 
 def _report_decimal_comma(report_path: pathlib.Path) -> bool:
