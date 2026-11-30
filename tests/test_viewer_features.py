@@ -882,6 +882,103 @@ def test_data_endpoints_read_fast_date_ranges_without_catalog(viewer_client, tmp
     ]
 
 
+def test_data_overview_reads_each_manifest_once_without_parquet_opens(
+    viewer_client, monkeypatch, tmp_path
+):
+    """The overview listing must not scale manifest/parquet reads by datasets.
+
+    A few thousand manifest-declared datasets used to cost one full manifest
+    re-read (and one parquet footer open) *per file* through
+    ``segment_for_path``/``entry_for_path``. The build must read each source
+    manifest O(1) times and take rows/first/last from the manifest instead of
+    opening every parquet file.
+    """
+    import pyarrow.parquet as pq
+
+    import viewer.main as viewer_app_module
+
+    dataset_count = 1500
+    source = "bulk"
+    seed_dir = tmp_path / "ohlcv" / source / "SEED"
+    seed_dir.mkdir(parents=True)
+    seed_path = seed_dir / "SEED_H1.parquet"
+    pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=4, freq="h", tz="UTC"),
+            "open": [1.0] * 4,
+            "high": [1.0] * 4,
+            "low": [1.0] * 4,
+            "close": [1.0] * 4,
+            "volume": [1.0] * 4,
+        }
+    ).to_parquet(seed_path, index=False)
+
+    manifest: dict[str, dict] = {
+        "SEED": {
+            "asset_class": "equity",
+            "region": "",
+            "source_symbol": "SEED",
+            "files": {
+                "SEED_H1.parquet": {
+                    "rows": 4,
+                    "first": "2024-01-01 00:00:00+00:00",
+                    "last": "2024-01-01 03:00:00+00:00",
+                }
+            },
+        }
+    }
+    for index in range(dataset_count):
+        symbol = f"SYM{index:04d}"
+        symbol_dir = tmp_path / "ohlcv" / source / symbol
+        symbol_dir.mkdir(parents=True)
+        os.link(seed_path, symbol_dir / f"{symbol}_H1.parquet")
+        manifest[symbol] = {
+            "asset_class": "equity",
+            "region": "",
+            "source_symbol": symbol,
+            "files": {
+                f"{symbol}_H1.parquet": {
+                    "rows": 4,
+                    "first": "2024-01-01 00:00:00+00:00",
+                    "last": "2024-01-01 03:00:00+00:00",
+                }
+            },
+        }
+    ohlcv_store.write_manifest(tmp_path, source, manifest)
+
+    manifest_calls: list[str] = []
+    real_read_manifest = ohlcv_store.read_manifest
+
+    def counting_read_manifest(data_root, src):
+        manifest_calls.append(str(src))
+        return real_read_manifest(data_root, src)
+
+    monkeypatch.setattr(ohlcv_store, "read_manifest", counting_read_manifest)
+
+    parquet_opens: list[object] = []
+    real_parquet_file = pq.ParquetFile
+
+    class CountingParquetFile(real_parquet_file):
+        def __init__(self, *args, **kwargs):
+            parquet_opens.append(args[0] if args else kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", CountingParquetFile)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+
+    payload = viewer_app_module._get_data_views()
+
+    assert payload["overview_categories"]
+    assert len(manifest_calls) <= 10, (
+        f"overview build called read_manifest {len(manifest_calls)} times "
+        f"for {dataset_count + 1} datasets in one source"
+    )
+    assert not parquet_opens, (
+        f"overview build opened {len(parquet_opens)} parquet files "
+        f"for {dataset_count + 1} manifest-declared datasets"
+    )
+
+
 def test_data_endpoints_reuse_catalog_summary_for_unchanged_files(
     viewer_client, monkeypatch, tmp_path
 ):

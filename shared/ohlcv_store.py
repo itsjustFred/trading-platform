@@ -20,12 +20,14 @@ lives only in ``scripts/migrate_ohlcv_layout.py``.
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -58,6 +60,7 @@ __all__ = [
     "selection_rank",
     "source_dir",
     "store_root",
+    "store_signature",
     "tf_token",
     "timestamp_bounds",
     "validate_manifest",
@@ -140,6 +143,26 @@ class DatasetEntry:
     first: str
     last: str
     segments: tuple[Path, ...] = ()
+    #: ``filename -> (rows, first, last)`` as declared in the manifest —
+    #: per-file stats so listings never have to open the parquet files.
+    #: Derived manifest payload, excluded from equality/hash (unhashable).
+    file_stats: dict[str, tuple[int, str, str]] = field(
+        default_factory=dict, compare=False
+    )
+
+    def segment_label(self, path: str | Path) -> str:
+        """Segment label for ``path`` already known to belong to this dataset.
+
+        Same answer as :func:`segment_for_path` but without a manifest
+        lookup — for callers iterating ``self.segments``. String-based so
+        listings over tens of thousands of files stay cheap.
+        """
+        prefix = f"{self.symbol}_{tf_token(self.timeframe)}"
+        name = str(path).rsplit("/", 1)[-1]
+        stem = name.rsplit(".", 1)[0] if "." in name else name
+        if stem.startswith(f"{prefix}_"):
+            return stem[len(prefix) + 1 :]
+        return ""
 
 
 def _platform_timeframe(timeframe: str) -> str:
@@ -194,23 +217,32 @@ def tf_token(timeframe: str) -> str:
     return f"{match.group(2).upper()}{match.group(1)}"
 
 
+_PLATFORM_TF_CACHE: dict[str, str] = {}
+
+
 def platform_timeframe(token: str) -> str:
     """File token → platform timeframe string (``H1`` → ``1h``)."""
     text = str(token or "").strip().upper()
+    cached = _PLATFORM_TF_CACHE.get(text)
+    if cached is not None:
+        return cached
     if text == "TICK":
-        return "tick"
-    if text == "S1":
-        return "s1"
-    match = _FILE_TOKEN_RE.fullmatch(text)
-    if match is None:
-        raise ValueError(f"Unknown OHLCV file token: {token!r}")
-    unit, count = match.group(1).lower(), match.group(2)
-    if unit not in _TOKEN_UNIT:
-        raise ValueError(f"Unknown OHLCV file token: {token!r}")
-    candidate = f"{count}{unit}"
-    if candidate not in _PLATFORM_TIMEFRAMES:
-        raise ValueError(f"Unknown OHLCV file token: {token!r}")
-    return candidate
+        result = "tick"
+    elif text == "S1":
+        result = "s1"
+    else:
+        match = _FILE_TOKEN_RE.fullmatch(text)
+        if match is None:
+            raise ValueError(f"Unknown OHLCV file token: {token!r}")
+        unit, count = match.group(1).lower(), match.group(2)
+        if unit not in _TOKEN_UNIT:
+            raise ValueError(f"Unknown OHLCV file token: {token!r}")
+        candidate = f"{count}{unit}"
+        if candidate not in _PLATFORM_TIMEFRAMES:
+            raise ValueError(f"Unknown OHLCV file token: {token!r}")
+        result = candidate
+    _PLATFORM_TF_CACHE[text] = result
+    return result
 
 
 def data_path(
@@ -249,13 +281,39 @@ def parse_dataset_path(
     return parts[0], parts[1], parts[2]
 
 
+_MANIFEST_CACHE_LOCK = threading.Lock()
+_MANIFEST_CACHE: dict[Path, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_MANIFEST_CACHE_LIMIT = 64
+
+
+def _manifest_stamp(path: Path) -> tuple[int, int, int] | None:
+    """``(mtime_ns, size, inode)`` identifying one manifest's on-disk state."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
 def read_manifest(data_root: str | Path, source: str) -> dict[str, Any]:
     """The source's ``manifest.json`` as a dict; ``{}`` only when absent.
 
     A present-but-corrupt manifest raises: reading it as empty would
     silently drop every declared dataset and produce wrong backtests.
+
+    Parsed manifests are cached per path and re-validated by stat stamp, so
+    repeated reads of a multi-MB manifest (dataset listings, per-file path
+    resolution) do not re-parse JSON. The returned dict is shared: callers
+    that modify it must ``copy.deepcopy`` first (``write_frame`` /
+    ``register_file`` do).
     """
     path = manifest_path(data_root, source)
+    stamp = _manifest_stamp(path)
+    if stamp is not None:
+        with _MANIFEST_CACHE_LOCK:
+            cached = _MANIFEST_CACHE.get(path)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -266,6 +324,11 @@ def read_manifest(data_root: str | Path, source: str) -> dict[str, Any]:
         raise ValueError(f"Corrupt OHLCV manifest {path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise ValueError(f"OHLCV manifest {path} is not a JSON object")
+    if stamp is not None:
+        with _MANIFEST_CACHE_LOCK:
+            if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_LIMIT:
+                _MANIFEST_CACHE.clear()
+            _MANIFEST_CACHE[path] = (stamp, payload)
     return payload
 
 
@@ -384,72 +447,114 @@ def _file_stat(meta: Any) -> tuple[int, str, str]:
     return rows, str(meta.get("first") or ""), str(meta.get("last") or "")
 
 
+def _manifest_timestamp(raw: object):
+    """Parse a manifest ``first``/``last`` stat; ``None`` when unparseable."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        # Fast path: writers emit ISO-8601 strings.
+        return datetime.fromisoformat(text)
+    except ValueError:
+        pass
+    try:
+        return pd.Timestamp(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _dataset_entries_for_symbol(
+    src: str,
+    symbol: str,
+    meta: Mapping[str, Any],
+    *,
+    src_dir: str,
+) -> list[DatasetEntry]:
+    """Dataset entries for ONE manifest symbol (``symbol`` is the manifest key).
+
+    ``entry_for_path`` resolves a single file through this so a lookup never
+    rebuilds every dataset of a source; ``_dataset_entries_for_source`` is
+    the whole-manifest loop over it. ``src_dir`` is the source directory as
+    a string so file paths are built without repeated pathlib joins —
+    listings touch tens of thousands of files.
+    """
+    files = meta.get("files")
+    if not isinstance(files, Mapping):
+        return []
+    # Group the declared files by platform timeframe. File names carry
+    # the token; anything unparseable is skipped here and reported by
+    # validate_manifest.
+    grouped: dict[str, list[str]] = {}
+    for filename in files:
+        parsed = _parse_dataset_filename(symbol, str(filename))
+        if parsed is None:
+            continue
+        token, _segment = parsed
+        try:
+            timeframe = platform_timeframe(token)
+        except ValueError:
+            continue
+        grouped.setdefault(timeframe, []).append(str(filename))
+
+    path_prefix = f"{src_dir}/{symbol}/"
+    entries: list[DatasetEntry] = []
+    for timeframe, names in grouped.items():
+        rows = 0
+        firsts: list = []
+        lasts: list = []
+        file_stats: dict[str, tuple[int, str, str]] = {}
+        canonical_name = f"{symbol}_{tf_token(timeframe)}.parquet"
+        preferred: Path | None = None
+        paths: list[Path] = []
+        for filename in sorted(names):
+            file_rows, file_first, file_last = _file_stat(files[filename])
+            rows += file_rows
+            file_stats[filename] = (file_rows, file_first, file_last)
+            path = Path(f"{path_prefix}{filename}")
+            paths.append(path)
+            if filename == canonical_name:
+                preferred = path
+            for raw, sink in ((file_first, firsts), (file_last, lasts)):
+                stamp = _manifest_timestamp(raw)
+                if stamp is not None:
+                    sink.append(stamp)
+        first = min(firsts).isoformat() if firsts else ""
+        last = max(lasts).isoformat() if lasts else ""
+        entries.append(
+            DatasetEntry(
+                source=src,
+                symbol=symbol,
+                timeframe=timeframe,
+                asset_class=_entry_asset_class(meta, src, symbol),
+                region=str(meta.get("region") or "").strip().lower(),
+                source_symbol=_entry_source_symbol(meta, src, symbol),
+                path=preferred if preferred is not None else paths[0],
+                rows=rows,
+                first=first,
+                last=last,
+                segments=tuple(paths),
+                file_stats=file_stats,
+            )
+        )
+    return entries
+
+
 def _dataset_entries_for_source(
     data_root: str | Path, source: str
 ) -> list[DatasetEntry]:
     """All manifest-declared datasets of one source (manifest-driven)."""
     src = _source_name(source)
     manifest = read_manifest(data_root, src)
+    src_dir = str(source_dir(data_root, src))
     entries: list[DatasetEntry] = []
     for manifest_symbol, meta in manifest.items():
         if not isinstance(meta, Mapping):
             continue
-        symbol = str(manifest_symbol)
-        files = meta.get("files")
-        if not isinstance(files, Mapping):
-            continue
-        # Group the declared files by platform timeframe. File names carry
-        # the token; anything unparseable is skipped here and reported by
-        # validate_manifest.
-        grouped: dict[str, list[str]] = {}
-        for filename in files:
-            parsed = _parse_dataset_filename(symbol, str(filename))
-            if parsed is None:
-                continue
-            token, _segment = parsed
-            try:
-                timeframe = platform_timeframe(token)
-            except ValueError:
-                continue
-            grouped.setdefault(timeframe, []).append(str(filename))
-        for timeframe, names in grouped.items():
-            paths: list[Path] = []
-            rows = 0
-            firsts: list[pd.Timestamp] = []
-            lasts: list[pd.Timestamp] = []
-            canonical_name = f"{symbol}_{tf_token(timeframe)}.parquet"
-            preferred: Path | None = None
-            for filename in names:
-                file_rows, file_first, file_last = _file_stat(files[filename])
-                rows += file_rows
-                path = source_dir(data_root, src) / symbol / filename
-                paths.append(path)
-                if filename == canonical_name:
-                    preferred = path
-                for raw, sink in ((file_first, firsts), (file_last, lasts)):
-                    if raw:
-                        try:
-                            sink.append(pd.Timestamp(raw))
-                        except (TypeError, ValueError):
-                            continue
-            paths.sort(key=lambda path: path.name)
-            first = min(firsts).isoformat() if firsts else ""
-            last = max(lasts).isoformat() if lasts else ""
-            entries.append(
-                DatasetEntry(
-                    source=src,
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    asset_class=_entry_asset_class(meta, src, symbol),
-                    region=str(meta.get("region") or "").strip().lower(),
-                    source_symbol=_entry_source_symbol(meta, src, symbol),
-                    path=preferred if preferred is not None else paths[0],
-                    rows=rows,
-                    first=first,
-                    last=last,
-                    segments=tuple(paths),
-                )
+        entries.extend(
+            _dataset_entries_for_symbol(
+                src, str(manifest_symbol), meta, src_dir=src_dir
             )
+        )
     return entries
 
 
@@ -465,12 +570,25 @@ def _unmanifested_file_count(data_root: str | Path, source: str) -> int:
             for filename in meta["files"]:
                 declared.add(str(filename))
     count = 0
-    for symbol_dir in src_dir.iterdir():
-        if not symbol_dir.is_dir():
+    # scandir keeps dirent type info, so symbol dirs cost no extra stat and
+    # file names are matched without Path/glob overhead — this walks every
+    # symbol directory on large stores.
+    try:
+        with os.scandir(src_dir) as top:
+            symbol_dirs = [entry.path for entry in top if entry.is_dir()]
+    except OSError:
+        return 0
+    for symbol_dir in symbol_dirs:
+        try:
+            with os.scandir(symbol_dir) as files:
+                for parquet in files:
+                    if (
+                        parquet.name.endswith(".parquet")
+                        and parquet.name not in declared
+                    ):
+                        count += 1
+        except OSError:
             continue
-        for parquet in symbol_dir.glob("*.parquet"):
-            if parquet.name not in declared:
-                count += 1
     return count
 
 
@@ -485,6 +603,37 @@ def _warn_unmanifested(data_root: str | Path, source: str) -> None:
         )
 
 
+def store_signature(data_root: str | Path) -> tuple[tuple[str, tuple[int, int, int] | None], ...]:
+    """``(source, manifest stamp)`` for every source dir — the store's metadata fingerprint.
+
+    Changes whenever a manifest appears, disappears or is rewritten (writers
+    replace ``manifest.json`` atomically, so mtime/inode always move), and
+    when a source directory is added or removed. Parquet files themselves
+    are manifest-declared, so unmanifested disk churn does not change the
+    signature — listings are manifest-driven by design.
+    """
+    root = store_root(data_root)
+    if not root.is_dir():
+        return ()
+    signature: list[tuple[str, tuple[int, int, int] | None]] = []
+    for child in sorted(root.iterdir(), key=lambda item: item.name):
+        if not child.is_dir():
+            continue
+        try:
+            stamp = _manifest_stamp(manifest_path(data_root, child.name))
+        except ValueError:
+            stamp = None
+        signature.append((child.name, stamp))
+    return tuple(signature)
+
+
+_LIST_CACHE_LOCK = threading.Lock()
+_LIST_CACHE_LIMIT = 32
+# (source, symbol, timeframe, store signature) -> entries; the signature makes
+# every entry stale the moment any manifest changes.
+_LIST_DATASETS_CACHE: dict[tuple[Any, ...], list[DatasetEntry]] = {}
+
+
 def list_datasets(
     data_root: str | Path,
     *,
@@ -497,6 +646,11 @@ def list_datasets(
     Files on disk that the manifest does not declare are ignored (one logged
     warning per source). ``symbol``/``timeframe`` filters compare case-
     insensitively on the platform timeframe spelling.
+
+    Listings are cached per filter set and invalidated by
+    :func:`store_signature` — rebuilding a 20k-dataset store costs seconds,
+    so repeated lookups (per-symbol ``find_dataset`` calls, viewer scans)
+    must not rescan the manifests.
     """
     root = store_root(data_root)
     if str(source or "").strip():
@@ -514,6 +668,15 @@ def list_datasets(
         # Unknown spellings simply match nothing (filter semantics).
         wanted_timeframe = normalize_timeframe(str(timeframe).strip())
 
+    signature = tuple(
+        (src, _manifest_stamp(manifest_path(data_root, src))) for src in sources
+    )
+    cache_key = (str(source or "").strip().lower(), wanted_symbol, wanted_timeframe, signature)
+    with _LIST_CACHE_LOCK:
+        cached = _LIST_DATASETS_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
+
     entries: list[DatasetEntry] = []
     for src in sources:
         _warn_unmanifested(data_root, src)
@@ -523,7 +686,12 @@ def list_datasets(
             if wanted_timeframe and entry.timeframe != wanted_timeframe:
                 continue
             entries.append(entry)
-    return entries
+
+    with _LIST_CACHE_LOCK:
+        if len(_LIST_DATASETS_CACHE) >= _LIST_CACHE_LIMIT:
+            _LIST_DATASETS_CACHE.clear()
+        _LIST_DATASETS_CACHE[cache_key] = entries
+    return list(entries)
 
 
 def selection_rank(entry: DatasetEntry, symbol: str) -> tuple[Any, ...]:
@@ -629,6 +797,9 @@ def entry_for_path(data_root: str | Path, path: str | Path) -> DatasetEntry | No
     key = _manifest_symbol_key(manifest, symbol)
     if key is None:
         return None
+    meta = manifest.get(key)
+    if not isinstance(meta, Mapping):
+        return None
     parsed = _parse_dataset_filename(key, filename)
     if parsed is None:
         return None
@@ -637,8 +808,11 @@ def entry_for_path(data_root: str | Path, path: str | Path) -> DatasetEntry | No
         timeframe = platform_timeframe(token)
     except ValueError:
         return None
-    for entry in _dataset_entries_for_source(data_root, src):
-        if entry.symbol != key or entry.timeframe != timeframe:
+    # Only this symbol's files are expanded — rebuilding every dataset of
+    # the source per lookup made path resolution quadratic on large stores.
+    src_dir = str(source_dir(data_root, src))
+    for entry in _dataset_entries_for_symbol(src, key, meta, src_dir=src_dir):
+        if entry.timeframe != timeframe:
             continue
         if filename in {segment.name for segment in entry.segments}:
             return entry
@@ -1089,7 +1263,9 @@ def write_frame(
         raise
 
     with manifest_update_lock(data_root, src):
-        manifest = read_manifest(data_root, src)
+        # read_manifest may return the shared cached payload — copy before
+        # mutating so uncommitted entries never leak to other readers.
+        manifest = copy.deepcopy(read_manifest(data_root, src))
         meta = manifest.get(sym)
         if not isinstance(meta, dict):
             meta = {}
@@ -1149,7 +1325,8 @@ def register_file(
     rows = _parquet_row_count(target)
     bounds = timestamp_bounds(target)
     with manifest_update_lock(data_root, src):
-        manifest = read_manifest(data_root, src)
+        # See write_frame: the cached manifest payload must not be mutated.
+        manifest = copy.deepcopy(read_manifest(data_root, src))
         meta = manifest.get(sym)
         if not isinstance(meta, dict):
             meta = {}
