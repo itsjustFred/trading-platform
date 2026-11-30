@@ -46,8 +46,7 @@ def test_live_control_actor_reads_operator_header():
     assert live_control_actor(SimpleNamespace()) == "local-operator"
 
 
-@pytest.mark.asyncio
-async def test_audit_live_control_records_actor_and_never_raises(monkeypatch):
+def test_audit_live_control_records_actor_and_never_raises(monkeypatch):
     import viewer.main as viewer_main_module
     from viewer.live_control import audit_live_control
 
@@ -58,14 +57,17 @@ async def test_audit_live_control_records_actor_and_never_raises(monkeypatch):
         lambda **kwargs: recorded.append(kwargs),
     )
 
-    await audit_live_control(
-        action="deployment.status",
-        target_type="live_deployment",
-        target_id="dep-1",
-        request=SimpleNamespace(headers={"X-Operator": "alice"}),
-        succeeded=False,
-        detail={"reason": "test"},
-    )
+    async def _run() -> None:
+        await audit_live_control(
+            action="deployment.status",
+            target_type="live_deployment",
+            target_id="dep-1",
+            request=SimpleNamespace(headers={"X-Operator": "alice"}),
+            succeeded=False,
+            detail={"reason": "test"},
+        )
+
+    asyncio.run(_run())
 
     assert recorded == [
         {
@@ -82,15 +84,10 @@ async def test_audit_live_control_records_actor_and_never_raises(monkeypatch):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(viewer_main_module, "record_live_control_audit", _boom)
-    await audit_live_control(
-        action="deployment.status",
-        target_type="live_deployment",
-        target_id="dep-1",
-    )
+    asyncio.run(_run())
 
 
-@pytest.mark.asyncio
-async def test_require_live_control_confirmation_gates_and_audits(monkeypatch):
+def test_require_live_control_confirmation_gates_and_audits(monkeypatch):
     import viewer.main as viewer_main_module
     from viewer.live_control import require_live_control_confirmation
 
@@ -101,34 +98,27 @@ async def test_require_live_control_confirmation_gates_and_audits(monkeypatch):
         lambda **kwargs: recorded.append(kwargs),
     )
 
-    with pytest.raises(HTTPException) as missing:
+    async def _run(confirmation) -> None:
         await require_live_control_confirmation(
             action="deployment.delete",
             deployment_id="dep-1",
-            confirmation=None,
+            confirmation=confirmation,
             request=None,
         )
+
+    with pytest.raises(HTTPException) as missing:
+        asyncio.run(_run(None))
     assert missing.value.status_code == 428
     assert recorded[-1]["succeeded"] is False
     assert recorded[-1]["detail"]["reason"] == "no confirmation supplied"
 
     wrong = LiveControlConfirmation(confirmed_deployment_id="dep-2")
     with pytest.raises(HTTPException) as mismatch:
-        await require_live_control_confirmation(
-            action="deployment.delete",
-            deployment_id="dep-1",
-            confirmation=wrong,
-            request=None,
-        )
+        asyncio.run(_run(wrong))
     assert mismatch.value.status_code == 409
     assert recorded[-1]["detail"]["reason"] == "confirmation named a different deployment"
 
-    await require_live_control_confirmation(
-        action="deployment.delete",
-        deployment_id="dep-1",
-        confirmation=LiveControlConfirmation(confirmed_deployment_id="dep-1"),
-        request=None,
-    )
+    asyncio.run(_run(LiveControlConfirmation(confirmed_deployment_id="dep-1")))
     assert len(recorded) == 2
 
 
@@ -253,8 +243,7 @@ def test_promotion_gate_refusal_returns_reason_or_none(monkeypatch):
     assert promotion_gate_refusal(deployment, demo_flag=None) is None
 
 
-@pytest.mark.asyncio
-async def test_require_promotion_gate_raises_409_on_refusal(monkeypatch):
+def test_require_promotion_gate_raises_409_on_refusal(monkeypatch):
     import viewer.main as viewer_main_module
     from runner.promotion_gate import StrategyNotPromotedError
     from viewer.live_control import require_promotion_gate
@@ -264,7 +253,7 @@ async def test_require_promotion_gate_raises_409_on_refusal(monkeypatch):
 
     monkeypatch.setattr(viewer_main_module, "enforce_promotion_gate", _refuse)
     with pytest.raises(HTTPException) as refusal:
-        await require_promotion_gate(_deployment(), demo_flag=False)
+        require_promotion_gate(_deployment(), demo_flag=False)
     assert refusal.value.status_code == 409
     assert "no promotion ledger" in refusal.value.detail
 
@@ -339,8 +328,7 @@ def test_pause_non_demo_deployments_leaves_demo_and_paused_rows_untouched():
     assert paused == []
 
 
-@pytest.mark.asyncio
-async def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
+def test_drain_live_deployment_submissions_reports_drain_states(monkeypatch):
     import viewer.main as viewer_main_module
     from shared.database import LiveDeploymentSubmissionClaim
     from viewer.live_control import (
@@ -353,7 +341,7 @@ async def test_drain_live_deployment_submissions_reports_drain_states(monkeypatc
     monkeypatch.setattr(
         viewer_main_module, "list_live_deployment_submission_claims", lambda _id: []
     )
-    drained = await drain_live_deployment_submissions("dep-1")
+    drained = asyncio.run(drain_live_deployment_submissions("dep-1"))
     assert drained.outcome is LiveSubmissionDrainOutcome.DRAINED
     assert drained.complete is True
 
@@ -365,7 +353,9 @@ async def test_drain_live_deployment_submissions_reports_drain_states(monkeypatc
         "list_live_deployment_submission_claims",
         lambda _id: [live_claim],
     )
-    in_flight = await drain_live_deployment_submissions("dep-1", timeout_seconds=0.0)
+    in_flight = asyncio.run(
+        drain_live_deployment_submissions("dep-1", timeout_seconds=0.0)
+    )
     assert in_flight.outcome is LiveSubmissionDrainOutcome.IN_FLIGHT
     assert in_flight.in_flight == 1
     assert in_flight.complete is False
@@ -378,13 +368,12 @@ async def test_drain_live_deployment_submissions_reports_drain_states(monkeypatc
         "list_live_deployment_submission_claims",
         lambda _id: [expired_claim],
     )
-    indeterminate = await drain_live_deployment_submissions("dep-1")
+    indeterminate = asyncio.run(drain_live_deployment_submissions("dep-1"))
     assert indeterminate.outcome is LiveSubmissionDrainOutcome.INDETERMINATE
     assert indeterminate.expired_unreleased == 1
 
 
-@pytest.mark.asyncio
-async def test_broker_reported_demo_flag_reads_discovery(monkeypatch):
+def test_broker_reported_demo_flag_reads_discovery(monkeypatch):
     import viewer.main as viewer_main_module
     from viewer.live_control import broker_reported_demo_flag
 
@@ -398,21 +387,20 @@ async def test_broker_reported_demo_flag_reads_discovery(monkeypatch):
             {"id": "acc-4"},
         ],
     )
-    assert await broker_reported_demo_flag("acc-1") is True
-    assert await broker_reported_demo_flag("acc-2") is False
-    assert await broker_reported_demo_flag("acc-3") is None
-    assert await broker_reported_demo_flag("acc-4") is None
-    assert await broker_reported_demo_flag("acc-missing") is None
+    assert asyncio.run(broker_reported_demo_flag("acc-1")) is True
+    assert asyncio.run(broker_reported_demo_flag("acc-2")) is False
+    assert asyncio.run(broker_reported_demo_flag("acc-3")) is None
+    assert asyncio.run(broker_reported_demo_flag("acc-4")) is None
+    assert asyncio.run(broker_reported_demo_flag("acc-missing")) is None
 
     def _boom(*, force_refresh):
         raise RuntimeError("discovery down")
 
     monkeypatch.setattr(viewer_main_module, "_cached_live_accounts_payload", _boom)
-    assert await broker_reported_demo_flag("acc-1") is None
+    assert asyncio.run(broker_reported_demo_flag("acc-1")) is None
 
 
-@pytest.mark.asyncio
-async def test_reverify_account_against_broker_fails_closed(monkeypatch):
+def test_reverify_account_against_broker_fails_closed(monkeypatch):
     import viewer.main as viewer_main_module
     from viewer.live_control import reverify_account_against_broker
 
@@ -421,29 +409,28 @@ async def test_reverify_account_against_broker_fails_closed(monkeypatch):
         "_discover_live_accounts_payload",
         lambda: [{"id": "acc-1", "is_demo": True}],
     )
-    assert await reverify_account_against_broker("acc-1") is True
+    assert asyncio.run(reverify_account_against_broker("acc-1")) is True
 
     monkeypatch.setattr(
         viewer_main_module,
         "_discover_live_accounts_payload",
         lambda: [{"id": "acc-1", "is_demo": False}],
     )
-    assert await reverify_account_against_broker("acc-1") is False
+    assert asyncio.run(reverify_account_against_broker("acc-1")) is False
 
     monkeypatch.setattr(
         viewer_main_module, "_discover_live_accounts_payload", lambda: []
     )
-    assert await reverify_account_against_broker("acc-1") is False
+    assert asyncio.run(reverify_account_against_broker("acc-1")) is False
 
     def _boom():
         raise RuntimeError("discovery down")
 
     monkeypatch.setattr(viewer_main_module, "_discover_live_accounts_payload", _boom)
-    assert await reverify_account_against_broker("acc-1") is False
+    assert asyncio.run(reverify_account_against_broker("acc-1")) is False
 
 
-@pytest.mark.asyncio
-async def test_require_kill_switch_confirmation_gates_scope(monkeypatch):
+def test_require_kill_switch_confirmation_gates_scope(monkeypatch):
     import viewer.main as viewer_main_module
     from viewer.live_control import require_kill_switch_confirmation
 
@@ -454,40 +441,30 @@ async def test_require_kill_switch_confirmation_gates_scope(monkeypatch):
         lambda **kwargs: recorded.append(kwargs),
     )
 
-    with pytest.raises(HTTPException) as missing:
+    async def _run(confirmed_scope) -> None:
         await require_kill_switch_confirmation(
-            action="kill_switch.halt",
-            scope="global",
-            confirmed_scope=None,
+            action="kill_switch.resume",
+            scope="acc-1",
+            confirmed_scope=confirmed_scope,
             request=None,
-            why="moves money, so it must be confirmed.",
+            why="re-enables trading.",
         )
+
+    with pytest.raises(HTTPException) as missing:
+        asyncio.run(_run(None))
     assert missing.value.status_code == 428
     assert recorded[-1]["target_type"] == "live_kill_switch"
     assert recorded[-1]["succeeded"] is False
 
     with pytest.raises(HTTPException) as mismatch:
-        await require_kill_switch_confirmation(
-            action="kill_switch.resume",
-            scope="acc-1",
-            confirmed_scope="acc-2",
-            request=None,
-            why="re-enables trading.",
-        )
+        asyncio.run(_run("acc-2"))
     assert mismatch.value.status_code == 409
 
-    await require_kill_switch_confirmation(
-        action="kill_switch.resume",
-        scope="acc-1",
-        confirmed_scope="acc-1",
-        request=None,
-        why="re-enables trading.",
-    )
+    asyncio.run(_run("acc-1"))
     assert len(recorded) == 2
 
 
-@pytest.mark.asyncio
-async def test_live_kill_switch_state_payload_combines_state_and_history(monkeypatch):
+def test_live_kill_switch_state_payload_combines_state_and_history(monkeypatch):
     import viewer.main as viewer_main_module
     from viewer.live_control import live_kill_switch_state_payload
 
@@ -520,7 +497,7 @@ async def test_live_kill_switch_state_payload_combines_state_and_history(monkeyp
         viewer_main_module, "get_live_kill_switch_state", _state_for
     )
 
-    payload = await live_kill_switch_state_payload()
+    payload = asyncio.run(live_kill_switch_state_payload())
     assert payload["halted"] is True
     assert payload["scopes"] == ["global"]
     details = {item["scope"]: item for item in payload["halt_details"]}
@@ -613,13 +590,32 @@ def test_kill_switch_request_models():
     assert resume.confirmed_scope == "acc-1"
 
 
-def test_log_live_endpoint_request_emits_debug_record(caplog):
+def test_log_live_endpoint_request_emits_debug_record():
+    import viewer.main as viewer_main_module
     from viewer.live_control import log_live_endpoint_request
 
-    with caplog.at_level(logging.DEBUG, logger="viewer"):
-        log_live_endpoint_request("/api/live/deployments", deployment_id="dep-1")
+    # The service logger (``trading.viewer``) has propagate=False, so caplog
+    # cannot see it; attach a handler to the logger object itself.
+    records: list[logging.LogRecord] = []
 
-    record = next(r for r in caplog.records if r.name == "viewer")
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Capture(level=logging.DEBUG)
+    logger = viewer_main_module.logger
+    previous_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        log_live_endpoint_request("/api/live/deployments", deployment_id="dep-1")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+
+    assert len(records) == 1
+    record = records[0]
+    assert record.name == logger.name
     assert record.getMessage() == "Live API request params"
     assert record.data == {
         "endpoint": "/api/live/deployments",
