@@ -460,17 +460,18 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
 
 def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
     """Pins the init contract: ``main`` and ``run_daemon`` MUST call
-    ``initialize_runtime``, and the order-path functions must NOT - a
-    logging/Sentry failure there could refuse an exit that should flatten a
-    position (bundle-13 blocker: per-order init let a bad ``LOG_DIR`` block
-    order submission)."""
+    ``initialize_runtime``, and the order-path functions must NOT - neither
+    the wrapper nor the bare ``initialize_sentry``/``ensure_log_dir`` helpers
+    inlined - a logging/Sentry failure there could refuse an exit that should
+    flatten a position (bundle-13 blocker: per-order init let a bad
+    ``LOG_DIR`` block order submission)."""
     import ast
 
     import live_runner.daemon as daemon
 
     tree = ast.parse(Path(daemon.__file__).read_text(encoding="utf-8"))
 
-    def calls_initialize_runtime(fn_name: str) -> bool:
+    def calls_any(fn_name: str, names: set[str]) -> bool:
         fn = next(
             node
             for node in ast.walk(tree)
@@ -480,18 +481,25 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
         return any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "initialize_runtime"
+            and node.func.id in names
             for node in ast.walk(fn)
         )
 
     for entry_point in ("main", "run_daemon"):
-        assert calls_initialize_runtime(entry_point), entry_point
+        assert calls_any(entry_point, {"initialize_runtime"}), entry_point
     for order_path in (
         "prepare_order_with_risk",
         "submit_order_with_risk",
         "_prepare_claim_and_submit_signal",
     ):
-        assert not calls_initialize_runtime(order_path), order_path
+        # The order path must not run runtime init - neither through the
+        # ``initialize_runtime`` wrapper nor inlined as the bare helpers, so a
+        # bad LOG_DIR/Sentry config can never refuse an exit that should
+        # flatten a position (bundle-13 blocker).
+        assert not calls_any(
+            order_path,
+            {"initialize_runtime", "initialize_sentry", "ensure_log_dir"},
+        ), order_path
 
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
@@ -580,6 +588,54 @@ def test_live_smoke_order_worker_initializes_runtime_first() -> None:
     order_lines = _named_call_lines(worker, "submit_order_with_risk")
     assert init_lines and order_lines
     assert max(init_lines) < min(order_lines)
+
+
+def test_lazy_handler_rates_write_failures_instead_of_tracebacks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A write failure on an already-open stream (disk full mid-run) reaches
+    ``handleError``; it must get the same once-per-window stderr warning and
+    drop accounting as ``_open`` failures, not a traceback per record."""
+    import shared.logging as shared_logging
+
+    monkeypatch.setattr(shared_logging, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(shared_logging, "_loggers", {})
+
+    now = [0.0]
+    monkeypatch.setattr(shared_logging, "_monotonic_clock", lambda: now[0])
+
+    logger = shared_logging.get_logger("lazy-probe-writefail")
+    logger.info("opens the file")
+
+    handler = next(
+        h
+        for h in logger.handlers
+        if isinstance(h, shared_logging._LazyRotatingFileHandler)  # noqa: SLF001
+    )
+
+    class _FailingStream:
+        def write(self, _msg: str) -> int:
+            raise OSError("disk full")
+
+        def flush(self) -> None:
+            pass
+
+        def tell(self) -> int:
+            return 0
+
+    handler.stream = _FailingStream()  # type: ignore[assignment]
+
+    logger.info("record one")
+    logger.info("record two")
+    err = capsys.readouterr().err
+    assert err.count("cannot write log file") == 1
+    assert "Traceback" not in err
+
+    now[0] += 61
+    logger.info("record three")
+    err = capsys.readouterr().err
+    assert err.count("cannot write log file") == 1
+    assert "Traceback" not in err
 
 
 def test_lazy_handler_open_retry_cooldown_is_bounded() -> None:

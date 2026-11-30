@@ -287,11 +287,15 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # A stdlib signature change could have retargeted the forced
             # write; fail loudly here rather than opening the file eagerly.
             raise RuntimeError(
-                "_LazyRotatingFileHandler failed to force delay=True"
+                "_LazyRotatingFileHandler failed to force delay=True "
+                f"(got delay={getattr(self, 'delay', 'missing')!r})"
             )
         self._warned = False
         self._open_failed = False
         self._open_failed_at = 0.0
+        # ``-inf`` so the first failure is never mistaken for an in-window
+        # repeat when a test injects a clock starting at 0.
+        self._emit_failed_at = float("-inf")
         self._dropped = 0
         self._had_open_failure = False
 
@@ -360,6 +364,26 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                 return
         super().emit(record)
 
+    def handleError(self, record: logging.LogRecord) -> None:
+        # Write, flush and rollover failures on an already-open stream reach
+        # here through StreamHandler/RotatingFileHandler.emit; without this
+        # override each one prints a traceback per record
+        # (``logging.raiseExceptions``), bypassing the cool-down policy
+        # ``_open`` failures get. Apply the same once-per-window stderr
+        # warning and drop accounting instead. Open failures never reach this
+        # path (``emit`` returns before ``super().emit``), so sharing
+        # ``_warned``/``_dropped`` with them cannot mask either mode.
+        now = _monotonic_clock()
+        window = max(float(self._OPEN_RETRY_COOLDOWN_SECONDS), 1.0)
+        if now - self._emit_failed_at < window:
+            self._dropped += 1
+            return
+        self._emit_failed_at = now
+        self._warned = False
+        self._dropped += 1
+        exc = sys.exc_info()[1]
+        self._warn_once(f"cannot write log file {self.baseFilename}: {exc}\n")
+
 
 def get_logger(service: str) -> logging.Logger:
     """
@@ -381,13 +405,12 @@ def get_logger(service: str) -> logging.Logger:
 
     # File handler with rotation; the file itself is created on the first
     # emitted record (see _LazyRotatingFileHandler), not at import time.
-    # ``delay=True`` is enforced again inside the handler's __init__.
+    # ``delay`` is forced inside the handler's ``__init__``.
     file_handler = _LazyRotatingFileHandler(
         LOG_DIR / f"{service}.log",
         maxBytes=MAX_BYTES,
         backupCount=BACKUP_COUNT,
         encoding="utf-8",
-        delay=True,
     )
     file_handler.setFormatter(formatter)
     file_handler.setLevel(level)

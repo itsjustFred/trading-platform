@@ -20,8 +20,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _INITIALIZED = False
 _INITIALIZED_SERVICE: str | None = None
-# ``initialize_runtime`` is reachable from worker threads in embedders, so the
-# check-and-init must be atomic: two callers racing past the ``_INITIALIZED``
+# ``initialize_sentry`` (via ``initialize_runtime``), ``flush_sentry`` and
+# ``_reset_for_tests`` are reachable from worker threads in embedders, so the
+# ``_INITIALIZED`` check-and-set must be atomic: two callers racing past the
 # check would init the SDK twice.
 _INIT_LOCK = threading.Lock()
 _REDACTED = "[Filtered]"
