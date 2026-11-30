@@ -1270,6 +1270,16 @@ class SignalReplayEngine:
         ]
         explicit_timeframe = normalize_timeframe(timeframe or "")
         if explicit_timeframe:
+            # The explicit grid must honour the same execution vocabulary the
+            # engine contract validates against - ``mn1`` or any unlisted label
+            # would otherwise run a backtest on a bar grid live execution
+            # refuses (#488).
+            if explicit_timeframe not in VALID_TIMEFRAMES:
+                raise ValueError(
+                    f"Invalid replay timeframe {timeframe!r} "
+                    f"(normalised {explicit_timeframe!r}); expected one of "
+                    f"{', '.join(VALID_TIMEFRAMES)}"
+                )
             resolved_timeframe = explicit_timeframe
             unreplayable_timeframes: list[str] = []
         else:

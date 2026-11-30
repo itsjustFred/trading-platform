@@ -68,6 +68,11 @@ INTERNAL_GAP_WARN_DAYS = 1
 # counting would reject every multi-week segment); >=95% of expected bars
 # must be present and no single bar-to-bar gap may exceed 3x the timeframe
 # in trading minutes, regardless of density.
+#
+# Nominal spacing surrogate for ``mn1`` coverage/density math only - monthly
+# bars are 28-31 days, so this is deliberately NOT a fixed bar length and
+# must never feed candle-close, staleness or bar-duration logic (#488).
+MN1_NOMINAL_MINUTES = 43200.0
 TIMEFRAME_MINUTES: dict[str, float] = {
     "1m": 1.0,
     "5m": 5.0,
@@ -77,10 +82,9 @@ TIMEFRAME_MINUTES: dict[str, float] = {
     "4h": 240.0,
     "1d": 1440.0,
     "1w": 10080.0,
-    # Monthly bars vary 28-31 days; 30 days is the nominal spacing the
-    # coverage/density math uses (#488). Nominal only - never use this as a
-    # bar length: it is not a fixed duration.
-    "mn1": 43200.0,
+    # Nominal-only surrogate for monthly coverage/density math (bars are
+    # 28-31 days); NEVER a bar length - see MN1_NOMINAL_MINUTES (#488).
+    "mn1": MN1_NOMINAL_MINUTES,
 }
 SEGMENT_MIN_DENSITY = 0.95
 SEGMENT_MAX_GAP_MULTIPLIER = 3.0

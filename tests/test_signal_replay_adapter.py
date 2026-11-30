@@ -622,3 +622,29 @@ def test_replay_fallback_stop_entry_bounded_by_leverage(
     # signal back instead would leave the position unprotected (G03).
     assert result.trades[0].meta["signal_stop_loss"] == pytest.approx(99.9)
     assert result.trades[0].meta["final_stop_loss"] == pytest.approx(99.9)
+
+
+def test_run_backtest_rejects_explicit_timeframe_outside_execution_vocabulary():
+    """An explicit ``timeframe="mn1"`` must not bypass the vocabulary check:
+    the engine contract refuses monthly grids, so the replay must refuse
+    before loading any OHLCV (#488)."""
+    import pytest
+
+    engine = SignalReplayEngine()
+    signal = {
+        "symbol": "EURUSD",
+        "action": "buy",
+        "entry_price": 1.1,
+        "timestamp": "2024-01-01T00:00:00Z",
+        "timeframe": "1h",
+    }
+    with pytest.raises(ValueError, match="Invalid replay timeframe"):
+        engine.run_backtest(
+            signals=[signal],
+            signal_processor=None,
+            symbols=["EURUSD"],
+            start_date="2024-01-01",
+            end_date="2024-01-02",
+            initial_capital=100000.0,
+            timeframe="mn1",
+        )
