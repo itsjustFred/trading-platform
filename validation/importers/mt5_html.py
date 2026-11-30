@@ -1154,10 +1154,12 @@ class MT5HTMLImporter(BaseImporter):
             for row in entry_rows
         ]
         total_volume = sum(volume for _, volume in fill_pv)
-        if total_volume <= 0.0:
+        if total_volume <= 0.0 or any(volume <= 0.0 for _, volume in fill_pv):
+            # A non-positive fill volume would corrupt both the weight and
+            # the position quantity; fail closed like the other guards.
             raise ValueError(
-                "Position entry fills have zero total volume; cannot "
-                "derive an entry price"
+                "Position entry fills have non-positive total volume; "
+                "cannot derive an entry price"
             )
         prices = {price for price, _ in fill_pv}
         if len(prices) == 1:
