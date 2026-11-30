@@ -598,14 +598,14 @@ class LiveRunnerPatchGuard:
             pytest.MonkeyPatch.delitem = self._original_delitem  # type: ignore[method-assign]
             self._original_delitem = None
 
-    def report(self, records: list[tuple[str, str]] | None = None) -> None:
+    def report(self, records: list[tuple[str, str]]) -> None:
         """Fail listing every recorded patch that nothing reads.
 
-        ``records`` defaults to the live record list; the teardown hook passes
-        the detached list ``end_test`` returned.
+        ``records`` is required on purpose: a bare ``report()`` after
+        ``end_test()`` would read the empty pending list and silently check
+        nothing, so callers must pass either ``end_test()``'s return value
+        (the teardown hook) or ``self.records`` mid-test.
         """
-        if records is None:
-            records = self.records
         dead: list[str] = []
         uninspectable: list[str] = []
         seen: set[tuple[str, str]] = set()

@@ -259,7 +259,7 @@ def test_string_target_setattr_is_recorded_and_checked(
     try:
         monkeypatch.setattr("live_runner._guard_probe_str.LIVE_NAME", 2)
         assert ("live_runner._guard_probe_str", "LIVE_NAME") in live_runner_patch_guard.records
-        live_runner_patch_guard.report()  # live name: must not raise
+        live_runner_patch_guard.report(live_runner_patch_guard.records)  # live name: must not raise
     finally:
         live_runner_patch_guard.records.clear()
         sys.modules.pop("live_runner._guard_probe_str", None)
@@ -281,7 +281,7 @@ def test_guard_report_imports_module_missing_from_sys_modules(
     sys.modules.pop("live_runner._guard_probe_reimport", None)
     live_runner_patch_guard.records.append(("live_runner._guard_probe_reimport", "DEAD_NAME"))
     try:
-        live_runner_patch_guard.report()
+        live_runner_patch_guard.report(live_runner_patch_guard.records)
     except Failed as exc:
         # Re-imported and inspected: the unread name must be reported dead.
         assert "live_runner._guard_probe_reimport.DEAD_NAME" in str(exc)
@@ -304,7 +304,7 @@ def test_guard_records_and_report_fails_on_dead_patch(
         assert module.DEAD_NAME == 2
         assert ("live_runner._guard_probe", "DEAD_NAME") in live_runner_patch_guard.records
         try:
-            live_runner_patch_guard.report()
+            live_runner_patch_guard.report(live_runner_patch_guard.records)
         except Failed as exc:
             assert "live_runner._guard_probe.DEAD_NAME" in str(exc)
         else:  # pragma: no cover - the guard must fail
@@ -321,10 +321,20 @@ def test_guard_report_passes_on_live_patch(
     sys.modules["live_runner._guard_probe"] = module
     try:
         monkeypatch.setattr(module, "LIVE_NAME", 2)
-        live_runner_patch_guard.report()  # must not raise
+        live_runner_patch_guard.report(live_runner_patch_guard.records)  # must not raise
     finally:
         live_runner_patch_guard.records.clear()
         sys.modules.pop("live_runner._guard_probe", None)
+
+
+def test_report_requires_an_explicit_records_argument(
+    live_runner_patch_guard: LiveRunnerPatchGuard,
+) -> None:
+    """A bare ``report()`` after ``end_test()`` would read the empty pending
+    list and silently check nothing; the signature must keep forcing callers
+    to pass ``end_test()``'s return value or ``self.records``."""
+    with pytest.raises(TypeError):
+        live_runner_patch_guard.report()  # type: ignore[call-arg]
 
 
 def test_autouse_fixture_patches_are_recorded(
