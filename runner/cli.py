@@ -50,12 +50,11 @@ from runner.walkforward import run_walkforward
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.database import save_result_to_sqlite
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.models import StrategyType
 from shared.sentry import initialize_sentry
 from shared.strategy_registry import detect_strategy_type
 
-initialize_sentry("runner")
 logger = get_logger("runner")
 
 BACKTESTS_DIR = DATA_DIR / "backtests"
@@ -677,6 +676,10 @@ class _SizingAliasAction(argparse.Action):
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    # Runtime init after parse_args so ``--help`` stays side-effect free;
+    # same order as the daemon's ``initialize_runtime``.
+    ensure_log_dir()
+    initialize_sentry("runner")
     if not args.command:
         parser.print_help()
         sys.exit(1)

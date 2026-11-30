@@ -48,7 +48,7 @@ from runner.stats import merge_canonical_stats
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.database import save_result_to_sqlite
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.models import BacktestResult, StrategyType
 from shared.strategy_registry import detect_strategy_type
 
@@ -1023,6 +1023,7 @@ def main() -> None:
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
     parser.add_argument("--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite")
     args = parser.parse_args()
+    ensure_log_dir()
 
     summary = run_backtest_grid(
         strategy=args.strategy,

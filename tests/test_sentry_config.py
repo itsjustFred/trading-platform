@@ -109,6 +109,50 @@ def test_initialize_sentry_passes_validated_options(monkeypatch: pytest.MonkeyPa
     assert callable(calls["before_send"])
 
 
+def test_initialize_sentry_initializes_the_sdk_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``initialize_runtime`` is called by both ``main`` and ``run_daemon`` in
+    one process, so a second call must return early without touching
+    ``sentry_sdk.init`` again."""
+    init_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        sentry_module.sentry_sdk, "init", lambda **kwargs: init_calls.append(kwargs)
+    )
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
+    sentry_module._reset_for_tests()  # noqa: SLF001
+
+    config = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+
+    assert sentry_module.initialize_sentry("tests", config=config) is True
+    assert sentry_module.initialize_sentry("tests", config=config) is True
+    assert len(init_calls) == 1
+
+
+def test_initialize_sentry_returns_false_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The disabled path must report ``False`` so a caller can tell Sentry is
+    not active; a ``True`` here would claim coverage that does not exist."""
+    monkeypatch.setattr(sentry_module.sentry_sdk, "init", lambda **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
+    sentry_module._reset_for_tests()  # noqa: SLF001
+
+    config = SentryConfig.from_env({})
+    assert config.enabled is False
+    assert sentry_module.initialize_sentry("tests", config=config) is False
+
+    # Later tests in this file rely on _INITIALIZED staying True (the flush
+    # tests never initialize themselves), so restore the state this reset
+    # cleared.
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    enabled = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+    assert sentry_module.initialize_sentry("tests", config=enabled) is True
+
+
 def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 
@@ -170,13 +214,16 @@ def test_flush_sentry_is_a_noop_when_the_sdk_was_never_initialized(
 ) -> None:
     """Nothing to flush, and nothing to wait for, without an initialized SDK."""
 
-    def _unexpected(timeout: float) -> None:  # pragma: no cover - must not run
-        raise AssertionError(f"flush must not be called without a client ({timeout})")
-
-    monkeypatch.setattr(sentry_module.sentry_sdk, "flush", _unexpected)
+    calls: list[float] = []
+    monkeypatch.setattr(
+        sentry_module.sentry_sdk, "flush", lambda *, timeout: calls.append(timeout)
+    )
     sentry_module._reset_for_tests()  # noqa: SLF001
 
     assert sentry_module.flush_sentry(2.0) is False
+    # A removed early-return would still return False (the flush error is
+    # caught), so the call itself must be asserted absent.
+    assert calls == []
 
 
 def test_flush_sentry_reports_a_failing_flush_instead_of_raising(

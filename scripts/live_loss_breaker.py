@@ -100,7 +100,7 @@ from shared.database import (
     list_unresolved_ledger_reconciliation_flags,
     resolve_ledger_reconciliation_flag,
 )
-from shared.logging import get_logger, route_console_logs_to_stderr
+from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 from shared.models import LiveLossBreakerRecord
 
 logger = get_logger("live-runner")
@@ -652,6 +652,7 @@ def _cmd_resolve_ledger_flag(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     route_console_logs_to_stderr()
     args = _build_parser().parse_args(argv)
+    ensure_log_dir()
     if args.command == "status":
         return _cmd_status(args)
     if args.command == "reset-drawdown":

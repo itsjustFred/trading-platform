@@ -46,7 +46,7 @@ from runner.engines.contract import default_signal_exit_fill_for_engine
 from runner.slippage import assert_slippage_supported
 from shared.constants import DATA_DIR
 from shared.database import save_grid_result
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.strategy_registry import (
     StrategyEntry,
     find_strategy_entry,
@@ -745,6 +745,7 @@ def main() -> None:
         "--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite"
     )
     args = parser.parse_args()
+    ensure_log_dir()
 
     summary = run_backtest_matrix(
         strategy_identifiers=args.strategy,
