@@ -135,10 +135,7 @@ from typing import Any
 import pandas as pd
 
 from live_runner.account_order_lock import account_order_placement
-from live_runner.base_adapter import (
-    UNBOUNDED_TP_POLICY,
-    BaseLiveAdapter,
-)
+from live_runner.base_adapter import UNBOUNDED_TP_POLICY, BaseLiveAdapter
 from live_runner.exit_signals import (
     FULL_EXIT,
     SIGNAL_INTENT_EXIT,
@@ -782,7 +779,7 @@ class InternalStrategyRunner:
                 symbol,
             )
         except Exception as exc:  # except-kind: money-decision
-            logger.error(
+            logger.exception(
                 "Internal strategy exit cannot prove which entry orders are "
                 "still working; the exit goes out without cancelling them",
                 extra={
@@ -800,7 +797,7 @@ class InternalStrategyRunner:
             async with account_order_placement(str(deployment.account_id)):
                 outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
-            logger.error(
+            logger.exception(
                 "Internal strategy exit could not cancel the deployment's "
                 "still-working entry orders; the exit goes out without them",
                 extra={
