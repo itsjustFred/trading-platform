@@ -104,3 +104,17 @@ def test_main_rejects_non_html_report(tmp_path: Path, capsys) -> None:
 
     assert rc == 2
     assert ".html/.htm" in capsys.readouterr().err
+
+
+def test_negative_values_are_not_clamped_in_csv() -> None:
+    """Losses must render as negative numbers, not silently clamped to 0
+    (mutation survivor: a clamp would hide losing trades)."""
+    reference = MT5HTMLImporter().load(FIXTURE)
+    trade = reference.trades[0]
+    trade.net_pnl = -12.5
+    trade.exits[0].pnl = -12.5
+
+    rows = mt5_report_dump.trade_csv_rows(reference)
+
+    assert rows[0]["net_pnl"] == "-12.5"
+    assert rows[0]["exit_pnl"] == "-12.5"

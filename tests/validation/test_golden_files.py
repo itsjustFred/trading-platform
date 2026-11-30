@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from validation.reference import ValidationReference
 
 GOLDEN_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "validation" / "goldens"
@@ -72,3 +74,25 @@ class TestGoldenStats:
             ref = ValidationReference.model_validate(data)
             missing = required_stat_keys - set(ref.stats.keys())
             assert not missing, f"{path.name} missing stats: {missing}"
+
+
+def test_generator_writes_portable_relative_source_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-running the generator must keep source_path relative to the
+    golden dir — an absolute path would pin one machine's checkout
+    (mutation survivor)."""
+    import scripts.generate_golden_files as gen
+
+    report = next(
+        p for p, _ in gen.REPORTS if p.name == "EURUSD_H1.htm"
+    )
+    monkeypatch.setattr(gen, "FIXTURE_DIR", tmp_path)
+    monkeypatch.setattr(gen, "REPORTS", [(report, "eurusd_h1_golden.json")])
+
+    gen.generate()
+
+    data = json.loads((tmp_path / "eurusd_h1_golden.json").read_text())
+    source_path = data["source_path"]
+    assert not Path(source_path).is_absolute()
+    assert (tmp_path / source_path).resolve() == report.resolve()
