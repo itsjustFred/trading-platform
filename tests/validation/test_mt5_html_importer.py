@@ -1268,3 +1268,72 @@ class TestLookupSltpMultiFill:
                 None,
             )
         assert "matched no SL/TP order" not in caplog.text
+
+
+class TestMutationSurvivorGuards:
+    """Coverage for mutation-testing survivors on head 239cf14e."""
+
+    def test_locale_float_ambiguous_dot_grouped_fails_closed(self):
+        """SL/TP path: ``_locale_float`` must refuse ambiguous bare
+        dot-grouped values under German detection, not ASCII-fallback."""
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        assert I._locale_float("151.085", True) is None
+        assert I._locale_float("2.500", True) is None
+        # ASCII-detected reports still read it as a decimal.
+        assert I._locale_float("151.085", False) == pytest.approx(151.085)
+
+    def test_exit_price_zero_raises(self):
+        from validation.importers.mt5_html import _DealsView
+
+        header = [
+            "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+            "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
+        ]
+        view = _DealsView(header, False)
+        row = ["2024.01.02 10:00:00", "2", "EURUSD", "sell", "out",
+               "0.10", "0", "903", "0", "0", "-1.00", "Exit"]
+        with pytest.raises(ValueError, match="positive and finite"):
+            MT5HTMLImporter._build_exits([row], view, None, None)
+
+    def test_exit_volume_zero_raises(self):
+        from validation.importers.mt5_html import _DealsView
+
+        header = [
+            "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+            "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
+        ]
+        view = _DealsView(header, False)
+        row = ["2024.01.02 10:00:00", "2", "EURUSD", "sell", "out",
+               "0", "1.09", "903", "0", "0", "-1.00", "Exit"]
+        with pytest.raises(ValueError, match="positive and finite"):
+            MT5HTMLImporter._build_exits([row], view, None, None)
+
+    def test_missing_optional_columns_warn(self, caplog):
+        import logging
+
+        from validation.importers.mt5_html import _DealsView
+
+        header = [
+            "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+            "Preis", "Gewinn",
+        ]
+        with caplog.at_level(
+            logging.WARNING, logger="validation.importers.mt5_html"
+        ):
+            _DealsView(header, False)
+        assert "Kommission" in caplog.text
+        assert "Swap" in caplog.text
+
+    def test_entry_price_volume_empty_fills_raises(self):
+        """The aggregate non-positive-volume guard is the last line for an
+        empty fill list (per-fill ``positive=True`` cannot fire there)."""
+        from validation.importers.mt5_html import _DealsView
+
+        header = [
+            "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+            "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
+        ]
+        view = _DealsView(header, False)
+        with pytest.raises(ValueError, match="non-positive total volume"):
+            MT5HTMLImporter._entry_price_volume([], view)

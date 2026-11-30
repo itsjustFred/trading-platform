@@ -1017,8 +1017,11 @@ class MT5HTMLImporter(BaseImporter):
 
         # DV-B44/B43: SL/TP must use the same report locale as the deal rows.
         if decimal_comma is None:
+            comment_col = MT5HTMLImporter._find_col_index(
+                header, ["Kommentar", "Comment"]
+            )
             decimal_comma = MT5HTMLImporter._resolve_table_locale(
-                data_rows, header, "orders"
+                data_rows, header, "orders", exclude_col=comment_col
             )
 
         for row in data_rows:
@@ -1051,9 +1054,10 @@ class MT5HTMLImporter(BaseImporter):
         # Unparseable values stay None instead of raising (aborting the
         # whole import) or being silently corrupted.  A non-empty cell
         # that yields None is logged so the skip stays observable.
-        # Use the same detected-locale-then-fallback parse as deal prices:
-        # a bare dot-grouped SL/TP ("151.085") under German detection must
-        # resolve via ASCII fallback, not drop the stop silently.
+        # Use the same detected-locale-then-fallback parse as deal prices,
+        # including the fail-closed rule for ambiguous bare dot-grouped
+        # values ("151.085") under German detection: ``_locale_float``
+        # returns None rather than guess thousands vs decimal.
         parsed_sl = MT5HTMLImporter._locale_float(sl, decimal_comma)
         parsed_tp = MT5HTMLImporter._locale_float(tp, decimal_comma)
         if sl and parsed_sl is None:
