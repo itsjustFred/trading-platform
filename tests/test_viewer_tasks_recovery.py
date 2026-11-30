@@ -1,0 +1,179 @@
+"""Characterization tests for the public ``viewer.tasks.recovery`` seam.
+
+These pin the behaviour of the task-recovery spec parsing block that moved
+out of ``viewer/main.py``: typed-spec parsing, executable-command scrubbing,
+and request rebuilding. ``viewer.main`` keeps private aliases, so the route
+module and existing tests are unaffected.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+
+def _data_spec(**overrides):
+    spec = {
+        "version": 1,
+        "kind": "data",
+        "operation": "download",
+        "source": "yfinance",
+        "symbols": ["AAPL"],
+        "timeframes": ["1d"],
+    }
+    spec.update(overrides)
+    return spec
+
+
+def test_parse_recovery_spec_returns_typed_model():
+    from viewer.tasks import recovery
+
+    parsed = recovery.parse_recovery_spec({"task_spec": _data_spec()}, "data")
+
+    assert parsed is not None
+    assert parsed.kind == "data"
+    assert parsed.operation == "download"
+    assert parsed.source == "yfinance"
+
+
+def test_parse_recovery_spec_rejects_missing_wrong_kind_and_executables():
+    from viewer.tasks import recovery
+
+    assert recovery.parse_recovery_spec({}, "data") is None
+    assert recovery.parse_recovery_spec({"task_spec": _data_spec(kind="backtest")}, "data") is None
+    assert (
+        recovery.parse_recovery_spec(
+            {"task_spec": _data_spec(parameters={"commandLine": "echo secret"})}, "data"
+        )
+        is None
+    )
+    assert (
+        recovery.parse_recovery_spec(
+            {"task_spec": _data_spec(parameters={"nested": {"argv": ["sh"]}})}, "data"
+        )
+        is None
+    )
+
+
+def test_backtest_request_from_recovery_spec_builds_typed_request():
+    import viewer.main as viewer_main_module
+    from viewer.tasks import recovery
+
+    parsed = recovery.parse_recovery_spec(
+        {
+            "task_spec": {
+                "version": 1,
+                "kind": "backtest",
+                "operation": "run",
+                "parameters": {
+                    "strategy": "demo",
+                    "engine": "vectorbt",
+                    "symbols": ["aapl"],
+                    "timeframe": "1D",
+                    "capital": 50000,
+                },
+            }
+        },
+        "backtest",
+    )
+    assert parsed is not None
+
+    request = recovery.backtest_request_from_recovery_spec(parsed)
+
+    assert isinstance(request, viewer_main_module.BacktestRunRequest)
+    assert request.strategy == "demo"
+    assert request.engine == "vectorbt"
+    assert request.symbols == ["AAPL"]
+    assert request.timeframe == "1d"
+    assert request.capital == 50000
+
+
+def test_backtest_request_from_recovery_spec_rejects_invalid_engine():
+    from viewer.tasks import recovery
+
+    with pytest.raises(ValueError):
+        recovery.backtest_request_from_recovery_spec(
+            {
+                "parameters": {
+                    "strategy": "demo",
+                    "engine": "not-an-engine",
+                    "symbols": ["AAPL"],
+                }
+            }
+        )
+
+
+def test_download_request_from_recovery_spec_rebuilds_lists():
+    from viewer.tasks import recovery
+
+    request = recovery.download_request_from_recovery_spec(_data_spec(timeframes=["1d", "5m"]))
+
+    assert request.source == "yfinance"
+    assert request.symbol_list == ["AAPL"]
+    assert request.timeframe_list == ["1d", "5m"]
+    assert request.symbols == "AAPL"
+    assert request.timeframes == "1d,5m"
+
+
+def test_download_request_from_recovery_spec_rejects_unknown_source():
+    from viewer.tasks import recovery
+
+    with pytest.raises(ValueError):
+        recovery.download_request_from_recovery_spec(_data_spec(source="not-a-source"))
+
+
+def test_strip_executable_command_fields_removes_nested_keys():
+    from viewer.tasks import recovery
+
+    sanitized = recovery.strip_executable_command_fields(
+        {
+            "commandLine": "echo secret",
+            "nested": {"argv": ["echo", "secret"], "safe": "value"},
+            "items": [{"executable": "/bin/sh"}],
+            "tuple": ({"shell": "sh"},),
+        }
+    )
+
+    assert sanitized == {
+        "nested": {"safe": "value"},
+        "items": [{}],
+        "tuple": ({},),
+    }
+
+
+def test_contains_executable_command_detects_nested_keys():
+    from viewer.tasks import recovery
+
+    assert recovery.contains_executable_command({"a": {"b": [{"cmd": "x"}]}}) is True
+    assert recovery.contains_executable_command({"a": {"b": [{"safe": "x"}]}}) is False
+    assert recovery.is_executable_recovery_key("Command_Line") is True
+    assert recovery.is_executable_recovery_key("safe") is False
+
+
+def test_download_task_spec_round_trips_through_parser():
+    import viewer.main as viewer_main_module
+    from viewer.tasks import recovery
+
+    prepared = viewer_main_module._PreparedDownloadRequest(
+        source="yfinance",
+        symbols="AAPL",
+        timeframes="1d,5m",
+        start="2026-01-01",
+        end="2026-01-02",
+        offer_side="bid",
+        merge_tick=True,
+        merge_s1=False,
+        batch_size=10,
+        pause_ms=1000,
+        query_timeout_seconds=900,
+        symbol_list=["AAPL"],
+        timeframe_list=["1d", "5m"],
+    )
+    spec = recovery.download_task_spec(prepared)
+    parsed = recovery.parse_recovery_spec({"task_spec": spec}, "data")
+    assert parsed is not None
+
+    recovered = recovery.download_request_from_recovery_spec(parsed)
+    assert recovered.symbol_list == prepared.symbol_list
+    assert recovered.timeframe_list == prepared.timeframe_list
+    assert recovered.merge_tick is True
+    assert "command" not in spec
