@@ -64,11 +64,11 @@ def engine_excluded_strategies(
 
     No remaining engine executes the signal-dict keys only the removed
     vectorbt adapter understood (``entry_stop`` stop-entry fills — dropped
-    per the #318 maintainer decision), and native never reads the ``atr*``
-    series vectorbt used as an implicit stop distance when a strategy
-    publishes no ``stop_loss``/``sl_price``. Queueing either kind of strategy
-    would produce results dressed up as faithful, so the runner excludes it
-    loudly instead of falling back.
+    per the #318 maintainer decision). ``atr*`` sizing keys are NOT
+    excluded: the native engine sizes risk from them exactly like the
+    removed adapter did. Queueing a strategy that needs ``entry_stop``
+    would produce results dressed up as faithful, so the runner excludes
+    it loudly instead of falling back.
     """
     _ensure_repo_on_path()
     from shared.strategy_registry import (

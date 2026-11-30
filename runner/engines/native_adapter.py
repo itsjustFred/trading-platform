@@ -49,6 +49,12 @@ def native_unsupported_signal_key_errors(path: str) -> list[str]:
     would silently produce the wrong trade set — refuse instead, mirroring
     the matrix queue runner's exclusion. ``atr*`` keys are NOT refused: the
     native engine sizes risk from them exactly like the removed adapter did.
+
+    The static scan refuses on key *presence* — it cannot see values, so an
+    all-NaN ``entry_stop`` column is refused here even though the runtime
+    backstop in ``TradeEngine.run`` would treat it as inert. That
+    fail-closed asymmetry is deliberate: a strategy that publishes the key
+    at all is almost certainly relying on it.
     """
     strategy_path = Path(path)
     dead_keys = engine_dead_signal_keys_for_path(strategy_path)

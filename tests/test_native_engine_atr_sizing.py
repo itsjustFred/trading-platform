@@ -152,6 +152,24 @@ def test_native_atr_nan_falls_back_to_default_stop_distance(tmp_path: Path):
     assert result.trades[0].quantity == pytest.approx(1000.0 / (100.6 * 0.02))
 
 
+def test_native_atr_first_published_column_wins(tmp_path: Path):
+    """Multiple ``atr*`` keys: the first in publication order supplies the
+    distance — the same first-column scan the removed vectorbt adapter ran
+    (``_find_indicator_series`` iterated ``signals.columns`` in order)."""
+    strategy = tmp_path / "atr_two.py"
+    _strategy(
+        strategy,
+        "{'atr_wide': pd.Series(4.0, index=df.index), "
+        "'atr_narrow': pd.Series(1.0, index=df.index)}",
+    )
+
+    result = NativeAdapter().run(_config(tmp_path), str(strategy))
+
+    assert len(result.trades) == 1
+    # distance 4.0 (atr_wide, published first) -> qty 1000 / 4.0.
+    assert result.trades[0].quantity == pytest.approx(250.0)
+
+
 def test_native_atr_nonpositive_value_is_refused(tmp_path: Path):
     """vectorbt raised on a non-finite or non-positive ATR; native does too."""
     strategy = tmp_path / "atr_bad.py"

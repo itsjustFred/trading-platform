@@ -49,6 +49,16 @@ def test_matrix_queue_runner_normalizes_engine_override(monkeypatch, tmp_path: P
     monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
     assert module.ENGINE == "pynecore"
 
+def test_invalid_matrix_engine_fails_fast(monkeypatch, tmp_path: Path) -> None:
+    """An unknown MATRIX_ENGINE — including the removed ``vectorbt`` — is a
+    loud startup refusal, not a mid-queue crash (#484)."""
+    monkeypatch.setenv("MATRIX_ENGINE", "vectorbt")
+    module = _load_script("matrix_queue_runner.py")
+    monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
+
+    with pytest.raises(SystemExit, match="not a valid engine"):
+        module._validate_engine()
+
 def test_native_engine_excludes_entry_stop_strategies(queue_runner) -> None:
     """us100_scalper emits ``entry_stop``; native cannot honour stop-entry fills."""
     excluded = queue_runner.engine_excluded_strategies()
