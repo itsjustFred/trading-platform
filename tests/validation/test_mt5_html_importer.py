@@ -797,3 +797,159 @@ class TestConflictingLocaleEvidence:
         # "12,345.67" is unambiguous ASCII grouping; a German label elsewhere
         # must not flip the decision the way the old `or` fallback did.
         assert detect_report_locale_cells(["12,345.67", "Richtung"]) is False
+
+
+class TestFailClosedGuards:
+    """Mutation-testing survivors: each guard that aborts a bad import must
+    have a test proving the raise actually fires."""
+
+    _HEADER = (
+        "<th>Zeit</th><th>Trade</th><th>Symbol</th><th>Typ</th>"
+        "<th>Richtung</th><th>Volumen</th><th>Preis</th><th>Auftrag</th>"
+        "<th>Kommission</th><th>Swap</th><th>Gewinn</th><th>Kommentar</th>"
+    )
+
+    @staticmethod
+    def _entry(**over: str) -> str:
+        cells = {
+            "zeit": "2024.01.02 08:00:00",
+            "trade": "1",
+            "symbol": "EURUSD",
+            "typ": "buy",
+            "richtung": "in",
+            "volumen": "0.10",
+            "preis": "1.08",
+            "auftrag": "902",
+            "kommission": "0",
+            "swap": "0",
+            "gewinn": "0",
+            "kommentar": "Entry",
+        }
+        cells.update(over)
+        order = [
+            "zeit", "trade", "symbol", "typ", "richtung", "volumen",
+            "preis", "auftrag", "kommission", "swap", "gewinn", "kommentar",
+        ]
+        return "".join(f"<td>{cells[k]}</td>" for k in order)
+
+    @staticmethod
+    def _exit(**over: str) -> str:
+        cells_over = {
+            "zeit": "2024.01.02 16:00:00",
+            "typ": "sell",
+            "richtung": "out",
+            "preis": "1.09",
+            "auftrag": "903",
+            "gewinn": "100",
+            "kommentar": "TP",
+        }
+        cells_over.update(over)
+        return TestFailClosedGuards._entry(**cells_over)
+
+    @classmethod
+    def _table(cls, *rows: str, header: str | None = None):
+        return BeautifulSoup(
+            "<table><thead><tr>"
+            + (header if header is not None else cls._HEADER)
+            + "</tr></thead><tbody>"
+            + "".join(f"<tr>{row}</tr>" for row in rows)
+            + "</tbody></table>",
+            "lxml",
+        ).find("table")
+
+    def test_zero_volume_fill_raises(self):
+        table = self._table(self._entry(volumen="0"))
+        with pytest.raises(ValueError, match="quantity"):
+            MT5HTMLImporter._build_trades(table, {})
+
+    def test_missing_exit_price_raises(self):
+        table = self._table(self._entry(), self._exit(preis=""))
+        with pytest.raises(ValueError, match="exit price"):
+            MT5HTMLImporter._build_trades(table, {})
+
+    def test_unparseable_commission_raises(self):
+        table = self._table(self._entry(kommission="N/A"), self._exit())
+        with pytest.raises(ValueError, match="ommission"):
+            MT5HTMLImporter._build_trades(table, {})
+
+    def test_missing_required_column_raises(self):
+        # Drop the Gewinn column (header cell and every row cell).
+        header = self._HEADER.replace("<th>Gewinn</th>", "")
+        table = BeautifulSoup(
+            "<table><tr>" + header + "</tr><tr>"
+            + self._entry().replace("<td>0</td><td>Entry</td>", "<td>Entry</td>")
+            + "</tr></table>",
+            "lxml",
+        ).find("table")
+        with pytest.raises(ValueError, match="required columns"):
+            MT5HTMLImporter._build_trades(table, {})
+
+    def test_sltp_map_without_order_id_column_raises(self):
+        orders = BeautifulSoup(
+            "<table><tr><th>Zeit</th><th>Symbol</th><th>Volumen</th>"
+            "<th>Preis</th><th>S / L</th><th>T / P</th></tr>"
+            "<tr><td>2024.01.02 08:00:00</td><td>EURUSD</td><td>0.10</td>"
+            "<td>1.08</td><td>1.05</td><td>1.12</td></tr></table>",
+            "lxml",
+        ).find("table")
+        with pytest.raises(ValueError, match="Auftrag"):
+            MT5HTMLImporter._build_sltp_map(orders)
+
+    def test_unparseable_sltp_stays_none_not_zero(self):
+        orders = BeautifulSoup(
+            "<table><tr><th>Zeit</th><th>Auftrag</th><th>Symbol</th>"
+            "<th>Volumen</th><th>Preis</th><th>S / L</th><th>T / P</th></tr>"
+            "<tr><td>2024.01.02 08:00:00</td><td>902</td><td>EURUSD</td>"
+            "<td>0.10</td><td>1.08</td><td>N/A</td><td></td></tr></table>",
+            "lxml",
+        ).find("table")
+        mapping = MT5HTMLImporter._build_sltp_map(orders)
+        assert mapping["902"] == {"sl": None, "tp": None}
+
+    def test_load_without_orders_section_raises(self, tmp_path: Path):
+        report = tmp_path / "no_orders.htm"
+        report.write_text(
+            "<html><body><table><tr><td>Expertenprogramm:</td>"
+            "<td>Test</td></tr></table>"
+            "<table><tr><th>Zeit</th><th>Trade</th><th>Symbol</th>"
+            "<th>Typ</th><th>Richtung</th><th>Volumen</th><th>Preis</th>"
+            "<th>Gewinn</th></tr>"
+            "<tr><td>2024.01.02 08:00:00</td><td>1</td><td>EURUSD</td>"
+            "<td>buy</td><td>in</td><td>0.10</td><td>1.08</td><td>0</td></tr>"
+            "</table></body></html>",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Orders"):
+            MT5HTMLImporter().load(report)
+
+    def test_load_without_trades_section_raises(self, tmp_path: Path):
+        report = tmp_path / "no_trades.htm"
+        report.write_text(
+            "<html><body><table><tr><td>Expertenprogramm:</td>"
+            "<td>Test</td></tr></table>"
+            "<table><tr><th>Zeit</th><th>Auftrag</th><th>Symbol</th>"
+            "<th>Volumen</th><th>Preis</th><th>S / L</th><th>T / P</th></tr>"
+            "<tr><td>2024.01.02 08:00:00</td><td>902</td><td>EURUSD</td>"
+            "<td>0.10</td><td>1.08</td><td></td><td></td></tr>"
+            "</table></body></html>",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Trades"):
+            MT5HTMLImporter().load(report)
+
+    def test_unrecognised_timestamp_raises(self):
+        with pytest.raises(ValueError, match="timestamp"):
+            MT5HTMLImporter._to_iso("02.01.2024 09:00", None, None)
+
+    def test_entry_price_volume_zero_total_raises(self):
+        from validation.importers.mt5_html import _DealsView
+
+        header = [
+            "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+            "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
+        ]
+        view = _DealsView(header, False)
+        rows = [["2024.01.02 08:00:00", "1", "EURUSD", "buy", "in",
+                 "0", "1.08", "902", "0", "0", "0", "Entry"]]
+        with pytest.raises(ValueError, match="zero total volume"):
+            MT5HTMLImporter._entry_price_volume(rows, view)

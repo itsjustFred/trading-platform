@@ -37,6 +37,7 @@ def test_cross_platform_matrix_includes_reference_metrics():
         0.4492
     )
     assert rows["intraday_volatility_breakout_sp500_m1"]["reference"]["cagr"] is not None
+    assert rows["intraday_volatility_breakout_sp500_m1"]["reference_framework"] == "mt5_html"
     assert rows["intraday_volatility_breakout_sp500_m1"]["platform_path"].endswith(
         "data/backtests/intraday_volatility_breakout_sp500_m1.json"
     )
@@ -669,3 +670,16 @@ class TestMetaReportPeriod:
             {"report_period": {"start": "not-a-date", "end": "2026-06-23"}}
         ) is None
         assert _meta_report_period("junk") is None
+
+    def test_missing_period_warns_when_cagr_inputs_present(self, caplog):
+        import logging
+
+        from validation.statistics.cross_platform import _normalize_mt5_stats
+
+        with caplog.at_level(logging.WARNING):
+            normalized = _normalize_mt5_stats(
+                {"net_profit": 100.0, "total_pnl": 100.0},
+                {"parsed_meta": {"initial_capital": 100000.0}},
+            )
+        assert normalized["cagr"] is None
+        assert "report_period" in caplog.text

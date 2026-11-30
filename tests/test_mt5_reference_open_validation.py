@@ -97,3 +97,54 @@ def test_lots_mismatch_rejected(tmp_path: pathlib.Path) -> None:
     log = _write_log(tmp_path / "t.log", _valid_lines(open_lots="2.50"))
     with pytest.raises(ValueError, match="open lots mismatch"):
         _PARSER.parse_log_trades(log, 1.0)
+
+
+_REPORT_HEADER = (
+    "<th>Zeit</th><th>Trade</th><th>Typ</th><th>Richtung</th>"
+    "<th>Volumen</th><th>Preis</th><th>Kommission</th><th>Swap</th>"
+    "<th>Gewinn</th>"
+)
+
+
+def _report_row(
+    ts: str, trade: str, typ: str, direction: str, vol: str, price: str, pnl: str
+) -> str:
+    return (
+        f"<tr><td>{ts}</td><td>{trade}</td><td>{typ}</td><td>{direction}</td>"
+        f"<td>{vol}</td><td>{price}</td><td>0</td><td>0</td><td>{pnl}</td></tr>"
+    )
+
+
+def _write_report(
+    tmp_path: pathlib.Path, exit_typ: str = "sell", exit_vol: str = "1.0"
+) -> pathlib.Path:
+    report = tmp_path / "report.htm"
+    report.write_text(
+        "<html><body><table><tr>" + _REPORT_HEADER + "</tr>"
+        + _report_row("2024.01.02 08:00:00", "1", "buy", "in", "1.0", "1.08", "0")
+        + _report_row(
+            "2024.01.02 16:00:00", "1", exit_typ, "out", exit_vol, "1.09", "100"
+        )
+        + "</table></body></html>",
+        encoding="utf-8",
+    )
+    return report
+
+
+def test_report_trades_pairs_opposing_sides(tmp_path: pathlib.Path) -> None:
+    trades = _PARSER.parse_report_trades(_write_report(tmp_path), False)
+    assert len(trades) == 1
+    assert trades[0]["dir"] == "LONG"
+
+
+def test_report_trades_rejects_same_side_pair(tmp_path: pathlib.Path) -> None:
+    report = _write_report(tmp_path, exit_typ="buy")
+    # Entry buy + exit buy: sides do not oppose.
+    with pytest.raises(ValueError, match="do not oppose"):
+        _PARSER.parse_report_trades(report, False)
+
+
+def test_report_trades_rejects_volume_mismatch(tmp_path: pathlib.Path) -> None:
+    report = _write_report(tmp_path, exit_vol="0.5")
+    with pytest.raises(ValueError, match="volume mismatch"):
+        _PARSER.parse_report_trades(report, False)
