@@ -767,9 +767,9 @@ class InternalStrategyRunner:
         the refs read, the account lock or the cancel itself failing is
         reported and the exit still goes out - refusing to exit would leave
         the open lots exposed, which is worse. A cancel outcome that leaves
-        refs unidentified, failed or still ``pending_cancel`` is reported
-        at ERROR: such an order can still fill in a cancel/fill race after
-        the exit. Each report is a distinct incident, so every
+        refs unidentified, failed, still ``pending_cancel`` or ``unknown``
+        is reported at ERROR: such an order can still fill in a cancel/fill
+        race after the exit. Each report is a distinct incident, so every
         one is logged - the ops sink already dedupes identical alerts, and
         a ``_report_once`` marker would silence every later incident on the
         same deployment+symbol for the daemon's lifetime.
@@ -813,11 +813,11 @@ class InternalStrategyRunner:
                 },
             )
             return
-        # ``ControlOutcome.complete`` deliberately ignores ``pending_cancel``
-        # (an accepted-but-unsettled cancel can still fill), so this alert
-        # must keep naming the buckets explicitly rather than keying on
-        # ``complete``.
-        if outcome.unidentified or outcome.failed or outcome.pending_cancel:
+        # ``ControlOutcome.complete`` deliberately tolerates
+        # ``pending_cancel`` (an accepted-but-unsettled cancel can still
+        # fill), so this alert keys on ``outstanding`` - every bucket a ref
+        # can be left in - rather than on ``complete``.
+        if outcome.outstanding:
             logger.error(
                 "Internal strategy exit left working entry orders uncancelled",
                 extra={
@@ -827,6 +827,7 @@ class InternalStrategyRunner:
                         "unidentified": list(outcome.unidentified),
                         "failed": list(outcome.failed),
                         "pending_cancel": list(outcome.pending_cancel),
+                        "unknown": list(outcome.unknown),
                     }
                 },
             )

@@ -2206,6 +2206,52 @@ def test_strategy_exit_survives_a_failed_entry_cancel(
     assert record.data["refs"] == ["sig-open"]
 
 
+def test_strategy_exit_reports_an_unknown_entry_cancel_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unclassifiable cancel answer is ``unknown``, not done: the ERROR
+    must name it alongside unidentified/failed/pending_cancel so a
+    possibly-working entry order is never silently left resting past the
+    exit."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    class _UnknownCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            return ControlOutcome(completed=1, unknown=("sig-open",))
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open", "bo-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _UnknownCancelAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    record = next(
+        r
+        for r in caplog.records
+        if "uncancelled" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+    assert record.data["unknown"] == ["sig-open"]
+    assert "sig-open" in str(record.data)
+
+
 def test_strategy_exit_with_no_working_entries_skips_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2484,6 +2530,70 @@ def test_pending_cancel_entry_orders_outcome_is_an_error(
     assert record.levelno == logging.ERROR
     assert record.data["pending_cancel"] == ["sig-open"]
     assert record.data["failed"] == []
+
+
+def test_unknown_entry_orders_outcome_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An ``unknown`` ref is an answer the broker gave but the client could
+    not classify: the cancel may or may not have landed, so it must alert
+    exactly like a failure - the order may still be working past the
+    exit."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    class _UnknownCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            return ControlOutcome(completed=1, unknown=("sig-open",))
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _UnknownCancelAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    record = next(
+        r
+        for r in caplog.records
+        if "left working entry orders uncancelled" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+    assert record.data["unknown"] == ["sig-open"]
+    assert record.data["failed"] == []
+
+
+def test_control_outcome_outstanding_covers_every_unresolved_bucket() -> None:
+    """``outstanding`` is the alert predicate: it must be true for every
+    bucket a ref can be left in - including ``pending_cancel``, which
+    ``complete`` deliberately tolerates - and false only when nothing is
+    left unresolved."""
+    from live_runner.base_adapter import ControlOutcome
+
+    assert ControlOutcome(completed=1).outstanding is False
+    assert ControlOutcome(completed=1, pending_cancel=("o-1",)).complete is True
+    assert ControlOutcome(completed=1, pending_cancel=("o-1",)).outstanding is True
+    assert ControlOutcome(completed=1, unknown=("o-2",)).outstanding is True
+    assert ControlOutcome(completed=1, failed=("o-3",)).outstanding is True
+    assert ControlOutcome(completed=1, unidentified=("o-4",)).outstanding is True
 
 
 def test_uncancelled_entry_cancel_alerts_on_every_incident(
