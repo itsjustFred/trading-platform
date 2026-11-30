@@ -434,12 +434,30 @@ def test_execution_paths_import_timeframes_from_models_not_constants() -> None:
     for package in ("live_runner", "runner", "risk"):
         for path in (root / package).rglob("*.py"):
             text = path.read_text(encoding="utf-8")
+            rel = path.relative_to(root)
             for match in re.finditer(
                 r"from\s+shared\.constants\s+import\s+([^#\n]+)", text
             ):
                 if re.search(r"\bVALID_TIMEFRAMES\b", match.group(1)):
                     line = text[: match.start()].count("\n") + 1
-                    offenders.append(f"{path.relative_to(root)}:{line}")
+                    offenders.append(f"{rel}:{line}")
+            # The store vocabulary must not leak in by any other spelling:
+            # a star import, or attribute access through `shared.constants`
+            # or an alias of it (`constants`, `shared_constants`, `_constants`,
+            # ...). Only `models.VALID_TIMEFRAMES` / `shared.models.` resolve
+            # to the execution set.
+            for match in re.finditer(
+                r"from\s+shared\.constants\s+import\s+\*", text
+            ):
+                line = text[: match.start()].count("\n") + 1
+                offenders.append(f"{rel}:{line}")
+            for match in re.finditer(
+                r"\b(?!models\b|shared\.models\b)[A-Za-z_][\w.]*"
+                r"\.VALID_TIMEFRAMES\b",
+                text,
+            ):
+                line = text[: match.start()].count("\n") + 1
+                offenders.append(f"{rel}:{line}")
     assert offenders == [], (
         "execution-path modules must import VALID_TIMEFRAMES from "
         f"shared.models, not shared.constants: {offenders}"

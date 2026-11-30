@@ -101,6 +101,36 @@ def _next_candle_close(
     return datetime.fromtimestamp(next_epoch, tz=timezone.utc)
 
 
+def timeframe_age_budget_seconds(timeframe: str) -> float:
+    """Bar-length budget behind the daemon's ``max(300.0, 2 * budget)`` age gate.
+
+    Through `normalize_timeframe`, not a bare `.lower()`: `M1`/`m1` must size
+    the same budget, and every other consumer of this signal path routes
+    through the same normaliser. Membership in ``VALID_TIMEFRAMES`` is
+    required BEFORE ``timeframe_seconds`` is consulted: a grammar-parseable
+    but unlisted label (`2h`, `999999w`) is a configuration error, not a bar
+    length - without this check an unbounded ``<n><unit>`` count became an
+    unbounded staleness budget and an ancient signal passed the age gate
+    (#488). ``tick``/empty are recognised labels with genuinely no bar
+    length and keep the historical 300s floor the caller wraps in
+    ``max(300.0, 2 * budget)``.
+    """
+    normalized = normalize_timeframe(timeframe)
+    if normalized in {"", "tick"}:
+        return 300.0
+    _require_recognised_timeframe(timeframe, "timeframe_age_budget_seconds")
+    seconds = timeframe_seconds(normalized)
+    if seconds is None:
+        # Recognised but unbudgeted can only be a variable-duration
+        # timeframe that bypassed the ``shared.models`` classification;
+        # fail closed rather than invent a staleness budget.
+        raise ValueError(
+            f"timeframe_age_budget_seconds: timeframe {timeframe!r} has no "
+            "fixed bar length, so no staleness budget can be computed"
+        )
+    return float(seconds)
+
+
 def max_signal_age_seconds(timeframe: str) -> int | None:
     """Maximum live-signal age: one candle of the deployment timeframe (B2).
 
@@ -125,15 +155,18 @@ def signal_is_fresh(
     if normalized in {"", "tick"}:
         # ``tick``/empty have no bar to be stale against, but a stamped
         # signal still gets the daemon's effective floor
-        # ``max(300.0, 2 * 300.0)`` = 600s - a tick signal older than that
-        # is stale information, not a fresh tick (#488). An absent or
-        # unparseable stamp defers to `_validate_signal_age_before_wait`,
-        # the primary gate that raises on it.
+        # ``max(300.0, 2 * timeframe_age_budget_seconds("tick"))`` = 600s -
+        # derived, not duplicated, so the two gates cannot drift (#488). A
+        # tick signal older than that is stale information, not a fresh
+        # tick. An absent or unparseable stamp defers to
+        # `_validate_signal_age_before_wait`, the primary gate that raises
+        # on it.
         received_at = _parse_signal_timestamp(signal.metadata.get("received_at"))
         if received_at is None:
             return True
         current = now or datetime.now(timezone.utc)
-        return (current - received_at).total_seconds() <= 600.0
+        tick_max_age = max(300.0, 2.0 * timeframe_age_budget_seconds(normalized))
+        return (current - received_at).total_seconds() <= tick_max_age
     # One vocabulary, one answer: a label outside ``VALID_TIMEFRAMES`` is
     # refused here exactly as `wait_for_candle_close` refuses it, and a
     # variable-duration timeframe that leaked into the vocabulary is stale
