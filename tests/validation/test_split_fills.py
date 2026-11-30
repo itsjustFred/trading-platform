@@ -201,3 +201,52 @@ class TestPairingQuantityGuard:
 
         assert _quantity("1.5") == pytest.approx(1.5)
         assert _quantity(0.0) == 0.0
+
+
+class TestPairingClassificationBoundary:
+    """Mutation survivors: pin the exact partial/closed boundary and the
+    entry-side derivation for hedged positions."""
+
+    def test_exit_equal_entry_minus_tolerance_is_closed(self) -> None:
+        from validation.importers._pairing import (
+            PositionFills,
+            _quantity_tolerance,
+            classify_position_fills,
+        )
+
+        tolerance = _quantity_tolerance(1.0)
+        position = PositionFills(
+            position_id="p1",
+            entries=[{"v": 1}],
+            exits=[{"v": 1}],
+            entry_quantity=1.0,
+            exit_quantity=1.0 - tolerance,
+        )
+        result = classify_position_fills([position])
+        # exit == entry - tolerance is NOT strictly below the boundary,
+        # so the position is closed, not partial.
+        assert result[0].status == "closed"
+
+    @pytest.mark.parametrize(
+        ("direction", "deal_type", "expected_side"),
+        [
+            ("in", "buy", "buy"),
+            ("in", "sell", "sell"),
+            ("out", "sell", "buy"),
+            ("out", "buy", "sell"),
+        ],
+    )
+    def test_entry_side_scope_derives_position_side(
+        self, direction, deal_type, expected_side
+    ) -> None:
+        from validation.importers._pairing import entry_side_scope
+
+        row = {"dir": direction, "type": deal_type}
+        symbol_of = lambda r: "EURUSD"  # noqa: E731
+        deal_type_of = lambda r: r["type"]  # noqa: E731
+        direction_of = lambda r: r["dir"]  # noqa: E731
+        symbol, entry_side = entry_side_scope(
+            row, symbol_of, deal_type_of, direction_of
+        )
+        assert symbol == "EURUSD"
+        assert entry_side == expected_side

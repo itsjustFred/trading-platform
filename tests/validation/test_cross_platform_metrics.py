@@ -683,3 +683,16 @@ class TestMetaReportPeriod:
             )
         assert normalized["cagr"] is None
         assert "report_period" in caplog.text
+
+
+def test_metric_delta_zero_reference_leaves_relative_undefined():
+    """A zero reference has no proportion: relative_delta must stay None
+    rather than an invented value (mutation survivor)."""
+    from validation.statistics.cross_platform import _metric_delta
+
+    delta = _metric_delta("win_rate", 0.0, 0.5)
+    assert delta.reference == 0.0
+    assert delta.platform == 0.5
+    assert delta.absolute_delta == pytest.approx(0.5)
+    assert delta.relative_delta is None
+    assert "zero reference" in delta.note

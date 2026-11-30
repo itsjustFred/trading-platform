@@ -1350,8 +1350,9 @@ class MT5HTMLImporter(BaseImporter):
         column_name: str | None,
     ) -> float | None:
         # DV-B44: MT5 reports can be German-locale ("1.234,56").
-        # The table-detected locale is tried first; the other convention
-        # remains as fallback for mixed-format cells.
+        # With a detected locale that convention is tried first and the
+        # other remains as fallback for mixed-format cells; with no
+        # detection ASCII is tried first (the default convention).
         order = (
             (decimal_comma, not decimal_comma)
             if decimal_comma is not None
@@ -1360,14 +1361,14 @@ class MT5HTMLImporter(BaseImporter):
         for index, dc in enumerate(order):
             parsed = parse_locale_number(val, decimal_comma=dc)
             if parsed is not None:
-                if index > 0 and decimal_comma is not None:
-                    # The detected convention rejected this cell but the
-                    # opposite one accepted it: either a genuinely mixed
-                    # cell or a wrong document-level detection. Make the
-                    # fallback observable rather than silently picking.
+                if index > 0:
+                    # The primary convention rejected this cell but the
+                    # other one accepted it: either a genuinely mixed
+                    # cell or a wrong/absent document-level detection.
+                    # Make the fallback observable rather than silent.
                     logger.warning(
                         "Cell %r in column %s parsed with the fallback "
-                        "number locale (detected decimal_comma=%s)",
+                        "number locale (document decimal_comma=%s)",
                         val,
                         column_name or col,
                         decimal_comma,

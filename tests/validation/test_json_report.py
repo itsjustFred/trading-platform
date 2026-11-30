@@ -335,3 +335,26 @@ class TestCanonicalStatsPath:
         )
         assert net.actual == 0.0
         assert net.passed is False
+
+
+class TestMt5HtmlPercentScaleRegistration:
+    """``mt5_html`` must stay registered percent-scale end to end: a real
+    fixture import normalizes win_rate/drawdown to fractions (mutation
+    survivor: removing the framework from PERCENT_SCALE_FRAMEWORKS)."""
+
+    def test_fixture_stats_normalize_to_fractions(self) -> None:
+        from pathlib import Path
+
+        from validation.importers.mt5_html import MT5HTMLImporter
+        from validation.reporting.json_report import _stats_from_values
+
+        ref = MT5HTMLImporter().load(
+            Path("tests/fixtures/validation/mt5_html/sample_report.html")
+        )
+        raw_win_rate = ref.stats["win_rate"]
+        assert raw_win_rate > 1.0  # percent scale as printed by MT5
+        stats = _stats_from_values(ref.stats, ref.source_framework)
+        assert stats.win_rate == pytest.approx(raw_win_rate / 100.0)
+        assert stats.max_drawdown_pct == pytest.approx(
+            ref.stats["max_drawdown_pct"] / 100.0
+        )

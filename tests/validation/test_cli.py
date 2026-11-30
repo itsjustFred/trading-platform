@@ -584,3 +584,31 @@ class TestCliStdinStdoutBehavior:
         assert rc == 0
         # Default format is markdown, so verify markdown output on stdout
         assert "# Validation Report" in out
+
+
+class TestCliNegativeToleranceRejected:
+    """Mutation survivor: a negative tolerance is meaningless and must be
+    refused with exit code 2 before any comparison runs."""
+
+    @pytest.mark.parametrize(
+        "flag",
+        [
+            "--time-tolerance",
+            "--price-tolerance",
+            "--volume-tolerance",
+            "--pnl-absolute-tolerance",
+            "--stats-tolerance",
+        ],
+    )
+    def test_negative_tolerance_exits_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+    ):
+        rc, _ = _invoke_cli(
+            [
+                "--reference", str(tmp_path / "ref.json"),
+                "--platform", str(tmp_path / "plat.json"),
+                flag, "-1",
+            ],
+            capsys,
+        )
+        assert rc == 2
