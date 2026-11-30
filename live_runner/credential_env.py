@@ -4,7 +4,9 @@ The accounts-env rules - path resolution, file-first loading, ``${VAR}``
 expansion values, strict boolean parsing and secret redaction - live in
 ``live_runner.accounts_env``. This module keeps the historical import path and
 names so existing callers and test patch targets keep working; new code should
-import ``live_runner.accounts_env`` directly.
+import ``live_runner.accounts_env`` directly. Note that monkeypatching a name
+on THIS module does not reach the implementation - patch targets must name
+``live_runner.accounts_env``.
 """
 
 from live_runner.accounts_env import (
