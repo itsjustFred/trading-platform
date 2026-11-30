@@ -311,6 +311,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         self._dropped_emit = 0
         self._had_open_failure = False
         self._had_emit_failure = False
+        self._dropped_total = 0
         self._consecutive_open_failures = 0
 
     def _warn_once(self, message: str, *, flag: str) -> None:
@@ -334,7 +335,11 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             self._consecutive_open_failures += 1
             dropped = self._dropped
             self._dropped = 0
-            suffix = f" ({dropped} records dropped)" if dropped else ""
+            suffix = (
+                f" ({dropped} records dropped, {self._dropped_total} total)"
+                if dropped
+                else ""
+            )
             # After many consecutive failed windows the outage is persistent,
             # not transient: say so loudly so log monitoring does not have to
             # diff per-minute stderr lines to notice the audit trail is gone.
@@ -393,6 +398,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
             if _monotonic_clock() - self._open_failed_at < window:
                 self._dropped += 1
+                self._dropped_total += 1
                 return
             self._open_failed = False
             self._warned_open = False
@@ -405,6 +411,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                 self.stream = self._open()
             except OSError:
                 self._dropped += 1
+                self._dropped_total += 1
                 return
             if self._had_emit_failure:
                 # Write-failure recovery (handleError dropped the dead stream):
@@ -437,19 +444,25 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
         if now - self._emit_failed_at < window:
             self._dropped_emit += 1
+            self._dropped_total += 1
             return
         self._emit_failed_at = now
         self._warned_emit = False
         self._had_emit_failure = True
         dropped = self._dropped_emit
         self._dropped_emit = 1
+        self._dropped_total += 1
         # Drop the dead stream so the next ``emit`` re-opens through ``_open``
         # once the cool-down window elapses - without this a transient write
         # failure (disk full, then recovered) would leave the file handler
         # dead for the rest of the process.
         self.stream = None
         exc = sys.exc_info()[1]
-        suffix = f" ({dropped} records dropped)" if dropped else ""
+        suffix = (
+            f" ({dropped} records dropped, {self._dropped_total} total)"
+            if dropped
+            else ""
+        )
         self._warn_once(
             f"cannot write log file {self.baseFilename}: {exc}{suffix}\n",
             flag="_warned_emit",

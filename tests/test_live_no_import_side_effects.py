@@ -475,7 +475,7 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
         assert isinstance(stmt.value, ast.Call)
         assert isinstance(stmt.value.func, ast.Name)
         called.append(stmt.value.func.id)
-    assert called == ["ensure_log_dir", "initialize_sentry"]
+    assert called == ["ensure_log_dir", "initialize_sentry", "_mark_runtime_initialized"]
 
 
 def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
