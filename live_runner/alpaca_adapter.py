@@ -17,6 +17,7 @@ from alpaca.trading.enums import OrderClass
 from alpaca.trading.requests import ReplaceOrderRequest, StopLossRequest, TakeProfitRequest
 
 from live_runner.account_order_lock import AccountOrderLockTimeoutError
+from live_runner.accounts_env import parse_bool_env, resolve_env_value
 from live_runner.alpaca_fees import (
     ACTIVITY_WINDOW_OVERLAP,
     CFEE_LOOKBACK_MARGIN,
@@ -46,12 +47,16 @@ from live_runner.base_adapter import (
     is_unbounded_tp,
     order_not_submitted,
 )
-from live_runner.credential_env import parse_bool_env, resolve_env_value
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.symbol_class import (
     UnclassifiableSymbolError,
     canonical_crypto_symbol,
     classify_symbol,
+)
+from risk.signal_levels import (
+    SL_METADATA_KEYS,
+    TP_METADATA_KEYS,
+    resolve_signal_level,
 )
 from shared import venue_calendar
 from shared.alpaca_symbols import classify_alpaca_symbol, crypto_pair_key
@@ -102,8 +107,6 @@ logger = get_logger("live-runner")
 
 _ALPACA_ACC_RE = re.compile(r"^ALPACA_API_KEY_ACC(?P<index>\d+)$")
 
-_SL_METADATA_KEYS = ("stop_loss", "sl_price", "stop_price", "resolved_stop_loss")
-_TP_METADATA_KEYS = ("take_profit", "tp_price")
 #: Overnight Reg T ceiling for marginable stocks: Alpaca's ``multiplier`` = 4
 #: is intraday buying power only, so positions that may be held overnight are
 #: capped at 2x equity. No platform order is marked intraday-only.
@@ -259,11 +262,15 @@ def _round_bracket_levels_in_place(
             f"(signal_id={signal.id})."
         )
     buy = signal.action == "buy"
+    # Resolve, validate and round BOTH levels before touching metadata: this
+    # function rewrites the dict the signal row is persisted from, so a
+    # refusal on the second level must not leave the first already rounded.
+    rounded_levels: list[tuple[str, tuple[str, ...], float]] = []
     for canonical_key, keys in (
-        ("stop_loss", _SL_METADATA_KEYS),
-        ("take_profit", _TP_METADATA_KEYS),
+        ("stop_loss", SL_METADATA_KEYS),
+        ("take_profit", TP_METADATA_KEYS),
     ):
-        level = _resolve_optional_float(metadata, keys)
+        level = resolve_signal_level(metadata, keys).price
         if level is None or not math.isfinite(level) or level <= 0:
             # Missing/invalid levels are refused by _resolve_broker_sl_tp.
             continue
@@ -284,6 +291,8 @@ def _round_bracket_levels_in_place(
                 f"of the entry {entry_price!r}; refusing to submit "
                 f"(signal_id={signal.id})."
             )
+        rounded_levels.append((canonical_key, keys, rounded))
+    for canonical_key, keys, rounded in rounded_levels:
         for key in keys:
             if key in metadata:
                 metadata[key] = rounded
@@ -940,14 +949,6 @@ def _alpaca_market_data_start(
     )
 
 
-def _parse_bool_env(name: str, value: str | None, *, default: bool = True) -> bool:
-    """Strict boolean parsing shared with live_runner.credential_env.
-
-    A typo'd value raises instead of silently selecting live/paper mode.
-    """
-    return parse_bool_env(name, value, default=default)
-
-
 def _display_float(value: Any) -> float:
     """Best-effort float for display-only payload fields.
 
@@ -1172,21 +1173,6 @@ def _is_flat(qty: float) -> bool:
     return math.isclose(qty, 0.0, rel_tol=0.0, abs_tol=1e-12)
 
 
-def _resolve_optional_float(metadata: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
-    for key in keys:
-        if key not in metadata:
-            continue
-        value = metadata.get(key)
-        if value is None:
-            continue
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(f"Invalid {key}: {value!r}") from exc
-        return parsed
-    return None
-
-
 _DATE_TIME_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}")
 
 
@@ -1248,7 +1234,7 @@ def default_alpaca_credentials(values: Mapping[str, str]) -> tuple[str, str, boo
     secret_key = str(values.get("ALPACA_SECRET_KEY", "")).strip()
     if api_key and secret_key:
         raw_paper = values.get("ALPACA_PAPER")
-        paper = _parse_bool_env(
+        paper = parse_bool_env(
             "ALPACA_PAPER",
             str(raw_paper).strip() if raw_paper is not None else None,
             default=True,
@@ -1286,7 +1272,7 @@ def alpaca_credential_block(
         paper = "paper" in endpoint
     else:
         raw_paper = values.get(f"ALPACA_PAPER_ACC{idx}")
-        paper = _parse_bool_env(
+        paper = parse_bool_env(
             f"ALPACA_PAPER_ACC{idx}",
             str(raw_paper).strip() if raw_paper is not None else None,
             default=True,
@@ -1456,7 +1442,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         env_values: Mapping[str, str] | None = None,
     ):
         # C1: file-first credential precedence — explicit args win, then
-        # .accounts.env via credential_env, then os.environ for ABSENT keys.
+        # .accounts.env via accounts_env, then os.environ for ABSENT keys.
         # A present-but-empty file value stays empty (never shadowed).
         self.api_key = api_key or resolve_env_value(env_values, "ALPACA_API_KEY")
         self.secret_key = secret_key or resolve_env_value(env_values, "ALPACA_SECRET_KEY")
@@ -1466,7 +1452,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 extra={"data": {"account_id": account_id}},
             )
         self.paper = (
-            _parse_bool_env(
+            parse_bool_env(
                 "ALPACA_PAPER",
                 resolve_env_value(env_values, "ALPACA_PAPER") or None,
                 default=True,
@@ -2747,20 +2733,33 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         opening orders only.
         """
         metadata = signal.metadata or {}
-        stop_loss = _resolve_optional_float(metadata, _SL_METADATA_KEYS)
-        take_profit = _resolve_optional_float(metadata, _TP_METADATA_KEYS)
         exit_only = (
             str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE
         )
+        if exit_only:
+            # Exit-only orders are SIMPLE market closes: ``_build_order_request``
+            # passes ``stop_loss=None``/``take_profit=None``, so the resolved
+            # prices are never used and level parsing must not refuse the exit.
+            # The daemon strips every SL/TP alias before an exit reaches the
+            # adapter today; returning early keeps that true even if a stray
+            # or boolean level survives into the payload.
+            return float("nan"), float("nan")
+        # One allowlist and one resolver for both levels (G19). Money parsing
+        # is the only mode (maintainer decision 2026-11-29): a boolean level
+        # refuses here instead of reaching the broker as the price 1.0, and a
+        # non-finite or non-positive level is still refused below, after the
+        # missing-level guard.
+        stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+        take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
         # C1: explicit unbounded-take-profit policy (processor-declared) —
         # stop-only order, never an invented bracket.
-        unbounded_tp = not exit_only and take_profit is None and is_unbounded_tp(metadata)
+        unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
         missing = [
             name
             for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit))
             if value is None
         ]
-        if missing and not exit_only and not (unbounded_tp and missing == ["take_profit"]):
+        if missing and not (unbounded_tp and missing == ["take_profit"]):
             raise ValueError(
                 "Refusing to submit Alpaca order without "
                 f"{' and '.join(missing)} (signal_id={signal.id}, "
@@ -2790,6 +2789,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 f"(signal_id={signal.id}, symbol={signal.symbol}); "
                 "opening an unbounded position is not allowed."
             )
+        # parse_money enforces readability and finiteness, not positivity:
+        # a zero or negative level still resolves as a "price" and must be
+        # refused here before it reaches the bracket request.
         for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit)):
             if math.isnan(value) or math.isinf(value) or value <= 0:
                 raise ValueError(

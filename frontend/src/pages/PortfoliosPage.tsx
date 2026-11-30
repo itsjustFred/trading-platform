@@ -95,8 +95,8 @@ const PortfolioCard = memo(function PortfolioCard({
 }: {
   portfolio: PortfolioSummary & {
     equity_mini?: number[];
-    max_drawdown_pct?: number;
-    net_profit_pct?: number;
+    max_drawdown_pct?: number | null;
+    net_profit_pct?: number | null;
   };
   onDelete: (id: string, event: React.MouseEvent) => void;
 }) {
@@ -186,7 +186,7 @@ const PortfolioCard = memo(function PortfolioCard({
             flexWrap: "wrap",
           }}
         >
-          {portfolio.sharpe !== 0 && (
+          {portfolio.sharpe != null && portfolio.sharpe !== 0 && (
             <span>
               Sharpe (higher = better){" "}
               <b
@@ -199,7 +199,7 @@ const PortfolioCard = memo(function PortfolioCard({
               </b>
             </span>
           )}
-          {portfolio.cagr !== 0 && (
+          {portfolio.cagr != null && portfolio.cagr !== 0 && (
             <span>
               CAGR (higher = better){" "}
               <b style={{ color: portfolio.cagr >= 0 ? "#3fb950" : "#f85149" }}>

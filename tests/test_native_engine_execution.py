@@ -2,6 +2,7 @@ import logging
 import math
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -13,6 +14,17 @@ from runner.engines.base import BacktestConfig
 # is an ulp below `steps`, i.e. a second floor would lose a step.
 _NON_IDEMPOTENT_LOT_STEP = 0.01
 _NON_IDEMPOTENT_STEPS = 25602
+
+#: Every spelling a boolean level can arrive as — all ``float()``-readable
+#: as ``1.0``/``0.0`` without the guard.
+BOOLEAN_LEVEL_VALUES = [
+    True,
+    False,
+    np.bool_(True),
+    np.bool_(False),
+    np.array(True),
+    pd.array([True], dtype="boolean"),
+]
 
 
 def _engine(params=None, **config_overrides):
@@ -41,6 +53,136 @@ def test_native_engine_reads_native_stop_and_take_profit_aliases():
 
     assert stop_loss == 1.0950
     assert take_profit_levels == [{"name": "tp", "price": 1.1100, "fraction": 1.0, "filled": False}]
+
+
+@pytest.mark.parametrize("field", ["stop_loss", "sl_price"])
+@pytest.mark.parametrize("value", BOOLEAN_LEVEL_VALUES)
+def test_native_engine_refuses_a_boolean_stop_level(field, value):
+    """A boolean is never a price (maintainer decision 2026-11-29, N03).
+
+    ``float(True)`` is ``1.0``: a strategy row carrying ``stop_loss=True``
+    used to extract a stop at price 1.0, which the live internal path then
+    submitted as a real bracket level. The row is refused instead — the same
+    refusal an unparseable level already gets.
+    """
+    engine = _engine()
+    row = pd.Series({field: value, "take_profit": 1.1100})
+
+    with pytest.raises(ValueError, match="boolean"):
+        engine._extract_levels(row)
+
+
+@pytest.mark.parametrize("field", ["take_profit", "tp_price", "tp1"])
+@pytest.mark.parametrize("value", BOOLEAN_LEVEL_VALUES)
+def test_native_engine_refuses_a_boolean_take_profit_level(field, value):
+    """Same refusal for every take-profit spelling, numbered levels included."""
+    engine = _engine()
+    row = pd.Series({"stop_loss": 1.0950, field: value})
+
+    with pytest.raises(ValueError, match="boolean"):
+        engine._extract_levels(row)
+
+
+@pytest.mark.parametrize("hint", ["sizing_sl_price", "sizing_stop", "sizing_sl"])
+def test_native_engine_boolean_sizing_stop_hint_is_refused(hint):
+    """A boolean sizing hint is refused, never read as absent (N03 follow-up).
+
+    ``float(True)`` is ``1.0``: the sizing-only stop aliases and
+    ``stop_distance`` used bare ``float()`` next to the now-guarded
+    ``_extract_levels``, so a boolean hint sized the position against a stop
+    1.0 away from the entry. Maintainer decision 2026-11-29: a boolean hint
+    raises like a boolean ``stop_loss`` — a malformed first alias must never
+    let a lower-precedence spelling silently take over.
+    """
+    engine = _engine()
+    row = pd.Series(
+        {
+            "close": 100.0,
+            "timestamp": pd.Timestamp("2024-01-01"),
+            "take_profit": 110.0,
+            hint: True,
+        }
+    )
+
+    with pytest.raises(ValueError, match="boolean"):
+        engine._create_order(row, 0, "LONG")
+
+
+def test_native_engine_boolean_first_sizing_hint_does_not_fall_through():
+    """A bool ``sizing_sl_price`` refuses even when ``sizing_stop`` is valid.
+
+    The alias loop must not skip a malformed first spelling and size on the
+    next one — the same rule ``_parse_present_level`` applies to SL/TP
+    aliases: an unreadable value never yields to a fallback key.
+    """
+    engine = _engine()
+    row = pd.Series(
+        {
+            "close": 100.0,
+            "timestamp": pd.Timestamp("2024-01-01"),
+            "take_profit": 110.0,
+            "sizing_sl_price": True,
+            "sizing_stop": 95.0,
+        }
+    )
+
+    with pytest.raises(ValueError, match=r"sizing_sl_price.*boolean"):
+        engine._create_order(row, 0, "LONG")
+
+
+def test_native_engine_boolean_stop_distance_is_refused():
+    """Same refusal on ``stop_distance``: ``True`` must not become a 1.0 gap."""
+    engine = _engine()
+    row = pd.Series(
+        {
+            "close": 100.0,
+            "timestamp": pd.Timestamp("2024-01-01"),
+            "take_profit": 110.0,
+            "stop_distance": True,
+        }
+    )
+
+    with pytest.raises(ValueError, match=r"stop_distance.*boolean"):
+        engine._create_order(row, 0, "LONG")
+
+
+@pytest.mark.parametrize("bad_fraction", [True, np.bool_(True)])
+def test_native_engine_boolean_take_profit_fraction_reads_as_absent(bad_fraction):
+    """``tp_pct=True`` must not size that leg to the whole position (N03).
+
+    ``float(True)`` is ``1.0``: two take-profit legs default to a 0.5 share
+    each, and a boolean ``tp_pct`` used to override that with 1.0. It reads
+    as absent — a deliberate asymmetry with the sizing hints and levels,
+    which refuse: a bool TP *share* degrades to the equal split, while a
+    bool *price* or *distance* is a malformed level that must not trade.
+    """
+    engine = _engine()
+    row = pd.Series(
+        {
+            "stop_loss": 1.0950,
+            "take_profit": 1.1100,
+            "tp1": 1.1200,
+            "tp_pct": bad_fraction,
+            "tp1_pct": 0.25,
+        }
+    )
+
+    _, take_profit_levels = engine._extract_levels(row)
+
+    fractions = {level["name"]: level["fraction"] for level in take_profit_levels}
+    assert fractions["tp"] == pytest.approx(0.5)
+    assert fractions["tp1"] == pytest.approx(0.25)
+
+
+def test_native_engine_still_reads_numeric_string_levels():
+    """Characterization: the strict parse keeps every input ``float()`` took."""
+    engine = _engine()
+    row = pd.Series({"stop_loss": "1.0950", "take_profit": " 1.1100 "})
+
+    stop_loss, take_profit_levels = engine._extract_levels(row)
+
+    assert stop_loss == pytest.approx(1.0950)
+    assert take_profit_levels[0]["price"] == pytest.approx(1.1100)
 
 
 def test_native_engine_fixed_risk_amount_sizes_from_actual_stop():
@@ -798,7 +940,7 @@ def test_fixed_risk_boolean_sizing_parameters_are_refused():  # Issue #170
         "min_lot",
         "max_lot",
     ):
-        for bad_bool in (True, False):
+        for bad_bool in (True, False, np.bool_(True)):
             # The camelCase spelling is only read when `fixed_risk_amount`
             # is absent, so the alias case must not also set the canonical
             # key (otherwise the canonical value shadows the boolean).
@@ -1435,26 +1577,9 @@ def _ask_stop_strategy(df, params):
     return entries, exits, {"direction": direction, "sl_price": sl}, []
 
 
-def test_short_stop_uses_ask_high_when_enabled():
-    engine = TradeEngine(
-        BacktestConfig(risk_per_trade_pct=0.01,
-            strategy_name="test",
-            symbols=["T"],
-            timeframe="1m",
-            start_date="2024-01-01",
-            end_date="2024-01-02",
-            initial_capital=100_000.0,
-            parameters={"fees": "zero", "slippage": "none", "ask_ohlc": True},
-        ),
-        symbol="T",
-    )
-    result = engine.run(_ask_stop_frame(), _ask_stop_strategy)
-    assert len(result.trades) == 1
-    assert result.trades[0].exits[0].reason == "stop_loss"
-    assert result.trades[0].exits[0].price == 101.0
-
-
-def test_short_stop_stays_bid_based_by_default():
+def test_short_stop_uses_ask_high_by_default():
+    # #472: ask-side triggers need no strategy parameter — a two-sided frame
+    # always triggers a SHORT stop on the ask.
     engine = TradeEngine(
         BacktestConfig(risk_per_trade_pct=0.01,
             strategy_name="test",
@@ -1468,8 +1593,29 @@ def test_short_stop_stays_bid_based_by_default():
         symbol="T",
     )
     result = engine.run(_ask_stop_frame(), _ask_stop_strategy)
-    # Bid high (100.5) never reaches the 101 stop -> no exit, position open
-    # until end_of_data.
+    assert len(result.trades) == 1
+    assert result.trades[0].exits[0].reason == "stop_loss"
+    assert result.trades[0].exits[0].price == 101.0
+
+
+def test_short_stop_stays_bid_based_without_ask_columns():
+    # A frame with no ask data has ask == bid, so the same stop (101) needs the
+    # bid high to reach it. Bid high (100.5) never does -> the position runs to
+    # end_of_data.
+    engine = TradeEngine(
+        BacktestConfig(risk_per_trade_pct=0.01,
+            strategy_name="test",
+            symbols=["T"],
+            timeframe="1m",
+            start_date="2024-01-01",
+            end_date="2024-01-02",
+            initial_capital=100_000.0,
+            parameters={"fees": "zero", "slippage": "none"},
+        ),
+        symbol="T",
+    )
+    frame = _ask_stop_frame().drop(columns=["ask_high", "ask_low"])
+    result = engine.run(frame, _ask_stop_strategy)
     assert len(result.trades) == 1
     assert result.trades[0].exits[0].reason == "end_of_data"
 
@@ -1543,9 +1689,10 @@ def _short_spread_stop_strategy(df, params):
     return entries, exits, {"direction": direction, "stop_loss": stop}, []
 
 
-def test_short_stop_fill_adds_spread():
-    # A-H7: SHORT stop fills buy the ask (stop level + spread), LONG stops
-    # sell the bid (level as-is).
+def test_short_stop_fill_is_the_ask_level():
+    # #472: a SHORT stop level is ask-denominated — the ask reaching the level
+    # fills AT the level, never level + spread. The bid high (106) plus the
+    # 0.5 spread reaches the 105 stop, so the exit is 105.0.
     engine = TradeEngine(
         BacktestConfig(risk_per_trade_pct=0.01,
             strategy_name="test",
@@ -1563,7 +1710,7 @@ def test_short_stop_fill_adds_spread():
     trade = result.trades[0]
     assert trade.entry_price == 100.0
     assert trade.exits[0].reason == "stop_loss"
-    assert trade.exits[0].price == 105.0 + 0.5
+    assert trade.exits[0].price == 105.0
 
 
 def test_explicit_fees_reduce_net_pnl():
@@ -1685,7 +1832,7 @@ def test_native_engine_take_profit_alias_prefers_the_canonical_column():
     """Canonical ``take_profit`` wins over ``tp_price`` (#237).
 
     The precedence is the one every other resolver in the repo uses
-    (``risk.live._LIVE_TP_KEYS``, the comparison/extraction helpers), so a
+    (``risk.signal_levels.TP_METADATA_KEYS``, the comparison helpers), so a
     conflicting row resolves the same level here and in live.
     """
     engine = _engine()

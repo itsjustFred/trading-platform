@@ -3,14 +3,27 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import numpy as np
+import pandas as pd
 import pytest
 
 from live_runner.base_adapter import BaseLiveAdapter, LiveQuote
 from live_runner.daemon import submit_order_with_risk
-from risk.config import RiskConfig
+from risk.config import RiskConfig, coerce_setting_float
 from risk.engine import RiskEngine
 from risk.models import RiskDecision, SizedOrder, TradeSignal
 from shared.models import LiveDeploymentConfig, LiveSignal
+
+#: Every spelling a boolean level can arrive as — all ``float()``-readable
+#: as ``1.0``/``0.0`` without the guard.
+BOOLEAN_LEVEL_VALUES = [
+    True,
+    False,
+    np.bool_(True),
+    np.bool_(False),
+    np.array(True),
+    pd.array([True], dtype="boolean"),
+]
 
 
 @pytest.mark.parametrize(
@@ -120,6 +133,7 @@ def test_calculate_position_size_normal_case():
             max_total_exposure=0.05,
             max_positions=5,
             default_sl_atr_multiplier=2.0,
+            max_notional_per_trade=0.2,
         )
     )
     signal = TradeSignal(
@@ -142,7 +156,7 @@ def test_calculate_position_size_normal_case():
     assert sized.risk_percent == 0.01
     assert sized.risk_amount == 100.0
     # Notional cap: 50 shares * 100 = 5000 > 0.2 * 10000 -> capped at 20 shares.
-    assert sized.position_size == 20.0
+    assert sized.position_size == 20.0  # explicit max_notional_per_trade=0.2
     assert sized.decision.metadata["capped_by_notional"] is True
     assert sized.risk_reward_ratio == 2.0
     assert sized.decision is not None
@@ -464,7 +478,10 @@ def test_calculate_position_size_rejects_non_finite_inputs(
 
 def test_calculate_position_size_notional_cap_respects_entry_price():
     """The cap converts notional into quantity at the signal's own entry price."""
-    engine = RiskEngine(RiskConfig(max_risk_per_trade=0.01, max_total_exposure=0.05))
+    engine = RiskEngine(
+        RiskConfig(max_risk_per_trade=0.01, max_total_exposure=0.05,
+                   max_notional_per_trade=0.2)
+    )
     sized_high = engine.calculate_position_size(
         signal=TradeSignal(
             action="buy", symbol="HIGH", entry_price=1000.0, stop_loss=980.0,
@@ -480,7 +497,7 @@ def test_calculate_position_size_notional_cap_respects_entry_price():
         account_balance=10_000.0, pip_value=1.0, current_exposure=0.0,
     )
 
-    # Same notional ceiling (0.2 * 10k = 2000) expressed in each asset's units.
+    # Same notional ceiling (explicit 0.2 * 10k = 2000) in each asset's units.
     assert sized_high.position_size == pytest.approx(2.0)
     assert sized_low.position_size == pytest.approx(20.0)
     assert sized_high.position_size * 1000.0 == pytest.approx(
@@ -513,7 +530,10 @@ def test_calculate_position_size_notional_cap_converts_at_sub_unit_entry_price()
 def test_calculate_position_size_reports_realized_risk_when_capped():
     """risk_amount/risk_percent stay the policy figures; the realized stop-loss
     amount of the capped position is reported via metadata."""
-    engine = RiskEngine(RiskConfig(max_risk_per_trade=0.01, max_total_exposure=0.05))
+    engine = RiskEngine(
+        RiskConfig(max_risk_per_trade=0.01, max_total_exposure=0.05,
+                   max_notional_per_trade=0.2)
+    )
     signal = TradeSignal(
         action="buy", symbol="CAPPED", entry_price=100.0, stop_loss=98.0,
         take_profit=None, timeframe="1h", metadata={},
@@ -731,12 +751,53 @@ def test_a_non_finite_entry_price_is_refused_at_the_model():
         )
 
 
+@pytest.mark.parametrize("field", ["entry_price", "stop_loss", "take_profit"])
+@pytest.mark.parametrize("value", BOOLEAN_LEVEL_VALUES)
+def test_a_boolean_price_field_is_refused_at_the_model(field, value):
+    """A boolean is never a price (maintainer decision 2026-11-29, N03).
+
+    ``float(True)`` is ``1.0``: without the guard a ``stop_loss=True`` signal
+    would size and submit a bracket whose stop sits at price 1.0 — a level the
+    signal never asked for. The model refuses it at construction, before the
+    daemon copies the field into order metadata.
+    """
+    kwargs = {
+        "action": "buy",
+        "symbol": "AAPL",
+        "entry_price": 100.0,
+        "stop_loss": 95.0,
+        "take_profit": 105.0,
+        "timeframe": "1h",
+        "metadata": {},
+    }
+    kwargs[field] = value
+    with pytest.raises(ValueError, match=f"{field} must be numeric"):
+        TradeSignal(**kwargs)
+
+
+@pytest.mark.parametrize("value", [np.bool_(True), np.bool_(False), np.array(True)])
+def test_risk_config_refuses_numpy_boolean_settings(value):
+    """``is_bool_value`` covers every bool spelling, not just ``bool`` (N03).
+
+    ``isinstance(np.bool_(True), bool)`` is False and ``float(np.True_)`` is
+    ``1.0``, so a numpy boolean lifted out of a pandas cell used to pass the
+    config guards as the number 1.0 — a 100 % risk-per-trade setting. The
+    same guard ``parse_money`` uses now refuses it at every coercion.
+    """
+    with pytest.raises(ValueError, match="max_risk_per_trade must be numeric"):
+        RiskConfig(max_risk_per_trade=value)
+    with pytest.raises(ValueError, match="Invalid max_positions"):
+        RiskConfig.from_settings({"max_positions": value})
+    with pytest.raises(ValueError, match="Invalid pip_value"):
+        coerce_setting_float(value, field_name="pip_value", minimum=0.0)
+
+
 def test_a_non_finite_stop_is_refused_before_the_distance_is_computed():
     """A stop the fallback path rewrote to a non-finite value never gets sized.
 
-    The engine assigns ``signal.stop_loss`` itself when resolving a fallback, so
-    pin that it re-validates the price before the wrong-side distance maths
-    rather than reporting an ``inf`` risk distance.
+    A caller (or a bug) may still put a non-finite stop on the signal after
+    construction, so pin that the engine re-validates the price before the
+    wrong-side distance maths rather than reporting an ``inf`` risk distance.
     """
     signal = TradeSignal(
         action="buy",
@@ -784,13 +845,15 @@ def test_calculate_position_size_missing_stop_loss_uses_fallback():
         current_exposure=0.0,
     )
 
-    assert signal.stop_loss is not None
-    assert signal.metadata.get("resolved_stop_loss") == signal.stop_loss
+    assert sized.resolved_stop_loss == pytest.approx(signal.entry_price - 1.5 * 2.0)
+    # The engine returns the resolved stop; it does not write it back.
+    assert signal.stop_loss is None
+    assert "resolved_stop_loss" not in signal.metadata
     assert sized.position_size > 0.0
     assert sized.risk_amount == 100.0
     assert sized.decision is not None
     assert sized.decision.accepted is True
-    assert sized.decision.stop_price_used == signal.stop_loss
+    assert sized.decision.stop_price_used == sized.resolved_stop_loss
     assert sized.decision.metadata["stop_source"] == "fallback_atr"
     assert ":none:" in sized.decision.signal_id
 
@@ -918,6 +981,58 @@ def test_risk_decision_rejects_malformed_wire_values():
         )
 
 
+def _decision_with_accepted(**overrides: object) -> RiskDecision:
+    fields: dict[str, object] = {
+        "signal_id": "risk-1",
+        "accepted": True,
+        "quantity": 0.0,
+        "risk_amount": 0.0,
+        "risk_percent": 0.0,
+        "risk_distance": None,
+        "stop_price_used": None,
+        "take_profit_used": None,
+    }
+    fields.update(overrides)
+    return RiskDecision(**fields)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (True, True),
+        (False, False),
+        ("true", True),
+        ("TRUE", True),
+        (" true ", True),
+        ("1", True),
+        ("yes", True),
+        ("false", False),
+        ("0", False),
+        ("no", False),
+        (1, True),
+        (0, False),
+    ],
+)
+def test_risk_decision_accepted_parses_its_own_wire_tokens(value, expected) -> None:
+    """``risk.models._parse_bool`` is NOT the env parser (G08).
+
+    It reads a decision payload that may already be a bool or an int, accepts
+    neither ``y``/``n`` nor ``on``/``off``, and answers a different error text.
+    Pinned here so a later merge attempt starts from the current behaviour.
+    """
+
+    assert _decision_with_accepted(accepted=value).accepted is expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "ture", "y", "n", "on", "off", "maybe", 2, 1.5],
+)
+def test_risk_decision_rejects_a_value_its_bool_parser_does_not_know(value) -> None:
+    with pytest.raises(ValueError, match="accepted must be a boolean"):
+        _decision_with_accepted(accepted=value)
+
+
 @dataclass(slots=True)
 class _DummyAdapter(BaseLiveAdapter):
     submitted_signal: LiveSignal | None = None
@@ -1020,11 +1135,11 @@ class TestIssueC1FallbackGuards:
                 current_exposure=0.0,
             )
 
-    def test_unsupported_trailing_mode_rejected(self) -> None:
+    def test_removed_trailing_mode_rejected(self) -> None:
         """#150 (decided behaviour change): the old warned no-op is gone.
 
-        supertrend_flip is a known mode no executing path supports yet (#168);
-        the engine refuses it instead of trading the signal untrailed.
+        supertrend_flip was removed; the engine refuses it — naming the
+        removed mode — instead of trading the signal untrailed.
         """
         signal = self._signal(trailing_sl_config={"mode": "supertrend_flip"})
         signal.stop_loss = 98.0

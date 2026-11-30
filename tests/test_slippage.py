@@ -641,11 +641,12 @@ class TestNativeAdapterMetadata:
         # Classified equity run defaults to 5bps: entry 100 -> 100.05.
         assert result.trades[0].entry_price == pytest.approx(100.05)
 
-    def test_price_basis_reflects_resolved_model_on_two_sided_data(
+    def test_price_basis_reflects_two_sided_data_on_native(
         self, tmp_path: Path
     ) -> None:
-        """``price_basis`` is 'bid_ask' only when the bar-spread model can
-        use the ask columns; 'bid' when they exist but the model is none."""
+        """``price_basis`` is 'bid_ask' whenever the frame carries ask
+        columns — #472 makes ask-side fills/triggers the engine default, so
+        the basis no longer depends on which slippage model resolved."""
         from runner.engines.base import BacktestConfig
         from runner.engines.native_adapter import NativeAdapter
         from tests.helpers import write_ohlcv
@@ -688,7 +689,49 @@ class TestNativeAdapterMetadata:
         )
         model_meta = none_result.meta.data["slippage"]["models"]["EURUSD"]
         assert model_meta["model"] == "none"
-        assert model_meta["price_basis"] == "bid"
+        # slippage='none' skips the cost model, not the ask-side fills:
+        # buys still fill at the ask on a two-sided frame (#472).
+        assert model_meta["price_basis"] == "bid_ask"
+
+    def test_price_basis_single_price_on_all_nan_ask_columns(
+        self, tmp_path: Path
+    ) -> None:
+        """``ask_*`` columns that are entirely NaN carry no two-sided
+        information: ``price_basis`` reports ``single_price`` — the same
+        predicate the engine uses to keep ``spread_price_col`` applied."""
+        from runner.engines.base import BacktestConfig
+        from runner.engines.native_adapter import NativeAdapter
+        from tests.helpers import write_ohlcv
+
+        strategy_path = tmp_path / "strat.py"
+        strategy_path.write_text(
+            "import pandas as pd\n"
+            "def generate_signals(df, params):\n"
+            "    n = len(df)\n"
+            "    entries = pd.Series([i == 10 for i in range(n)], index=df.index)\n"
+            "    exits = pd.Series([i == 20 for i in range(n)], index=df.index)\n"
+            "    return entries, exits, {}, []\n"
+        )
+        frame = _forex_frame()
+        for column in ("ask_open", "ask_high", "ask_low", "ask_close"):
+            frame[column] = float("nan")
+        write_ohlcv(tmp_path, "EURUSD", frame, asset_class="forex")
+
+        config = BacktestConfig(
+            strategy_name="slip",
+            symbols=["EURUSD"],
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-01-31",
+            initial_capital=100_000,
+            risk_per_trade_pct=0.01,
+            modeling_resolution="main_timeframe",
+            data_dir=str(tmp_path),
+            parameters={"fees": "zero"},
+        )
+        result = NativeAdapter().run(config, str(strategy_path))
+        model_meta = result.meta.data["slippage"]["models"]["EURUSD"]
+        assert model_meta["price_basis"] == "single_price"
 
 
 class TestSignalReplaySlippage:
@@ -921,8 +964,10 @@ class TestNativeEngineForexSpread:
         trade = result.trades[0]
         # SHORT entry sells the bid: no spread on the sell side.
         assert trade.entry_price == pytest.approx(100.0)
-        # SHORT TP buys the ask: 98 + 0.4.
-        assert trade.exits[0].price == pytest.approx(98.4)
+        # #472: the SHORT TP level is ask-denominated — the ask low reaches
+        # 98 and the buy-back fills AT the ask level 98.0; the quoted
+        # spread is inside the fill, not added on top by the model.
+        assert trade.exits[0].price == pytest.approx(98.0)
 
     def test_long_stop_loss_sells_bid_level(self) -> None:
         """A LONG stop exits on the bid: the bar spread is NOT subtracted
@@ -954,7 +999,7 @@ class TestNativeEngineForexSpread:
         assert trade.exits[0].reason == "stop_loss"
         assert trade.exits[0].price == pytest.approx(98.0)
 
-    def test_short_stop_loss_buys_ask_level_plus_spread(self) -> None:
+    def test_short_stop_loss_buys_ask_level(self) -> None:
         from runner.engine import TradeEngine
 
         def stop_strategy(df, params):
@@ -978,16 +1023,17 @@ class TestNativeEngineForexSpread:
         trade = result.trades[0]
         # SHORT entry sells the bid at 100.0 (no spread on sells).
         assert trade.entry_price == pytest.approx(100.0)
-        # Stop 102 triggers on bar 15 (bid high 103); the buy-back lifts
-        # to the ask: 102 + 0.4 spread — charged once via the slippage
-        # model, not again on the sell side.
+        # #472: the stop is ask-denominated — the ask high (103.4) reaches
+        # the 102 stop and the buy-back fills AT the ask level 102.0, not
+        # 102 + spread; the quoted spread is paid once, inside the fill.
         assert trade.exits[0].reason == "stop_loss"
-        assert trade.exits[0].price == pytest.approx(102.4)
+        assert trade.exits[0].price == pytest.approx(102.0)
 
-    def test_ask_ohlc_short_stop_does_not_double_charge_spread(self) -> None:
-        """``ask_ohlc`` keeps the bar-spread model: an ask-triggered SHORT
-        stop fills at the ask-denominated level WITHOUT paying the spread
-        a second time, while a LONG entry still pays it once."""
+    def test_short_stop_does_not_double_charge_spread(self) -> None:
+        """#472: an ask-triggered SHORT stop fills at the ask-denominated
+        level WITHOUT paying the spread a second time — the behaviour is
+        now the default on two-sided data, so the legacy ``ask_ohlc``
+        parameter is passed only to pin that it changes nothing."""
         from runner.engine import TradeEngine
 
         def stop_strategy(df, params):
@@ -1015,199 +1061,6 @@ class TestNativeEngineForexSpread:
         # Ask-triggered level is already ask-denominated: 103.2 exactly,
         # not 103.2 + 0.4.
         assert trade.exits[0].price == pytest.approx(103.2)
-
-
-class TestReplayFlipSlippage:
-    """The supertrend_flip workflow legs are fills like any other (#130)."""
-
-    _FLIP_CONFIG = {
-        "mode": "supertrend_flip",
-        "breakeven_after_tp1": True,
-        "activation_phase": "wait_for_first_green_after_tp1",
-        "exit_phase": "exit_on_first_red_after_activation",
-        "supertrend_period": 3,
-        "supertrend_multiplier": 1.0,
-    }
-    _ENTRY_BAR = (100.0, 100.2, 99.8, 100.0)
-    _TP1_BAR = (103.0, 110.5, 102.0, 108.0)
-
-    def _frame(self, bars: list[tuple[float, float, float, float]]) -> pd.DataFrame:
-        return pd.DataFrame(
-            {
-                "timestamp": pd.date_range(
-                    "2026-01-01T00:00:00Z", periods=len(bars), freq="1min"
-                ),
-                "open": [b[0] for b in bars],
-                "high": [b[1] for b in bars],
-                "low": [b[2] for b in bars],
-                "close": [b[3] for b in bars],
-                "volume": [1000] * len(bars),
-            }
-        )
-
-    def _signal(self):
-        from runner.engines.signal_replay_adapter import ReplaySignal
-
-        return ReplaySignal.from_payload(
-            {
-                "timestamp": "2026-01-01T00:00:00Z",
-                "symbol": "AAA",
-                "action": "buy",
-                "entry_price": 100.0,
-                "stop_loss": 95.0,
-                "take_profit": 110.0,
-                "timeframe": "1m",
-                "metadata": {
-                    "trailing_sl_config": dict(self._FLIP_CONFIG),
-                    "tp1_price": 110.0,
-                    "tp1_exit_percent": 0.5,
-                },
-            },
-            default_timeframe="1m",
-        )
-
-    def _adapter(self, **kwargs):
-        from risk.config import RiskConfig
-        from runner.engines.signal_replay_adapter import SignalReplayAdapter
-
-        kwargs.setdefault("fee_params", {"fees": "zero"})
-        kwargs.setdefault("initial_capital", 100_000.0)
-        kwargs.setdefault(
-            "risk_config",
-            RiskConfig(
-                max_risk_per_trade=0.01,
-                max_total_exposure=0.5,
-                max_positions=5,
-                max_notional_per_trade=1.0,
-            ),
-        )
-        kwargs.setdefault("default_timeframe", "1m")
-        return SignalReplayAdapter(**kwargs)
-
-    @staticmethod
-    def _stub_supertrend(monkeypatch, states: str) -> None:
-        from runner.engines import signal_replay_adapter as replay_module
-
-        def _fake(df, period, multiplier):
-            out = df.copy()
-            out["supertrend"] = [s == "g" for s in states]
-            out["supertrend_ready"] = [s != "n" for s in states]
-            return out
-
-        monkeypatch.setattr(replay_module, "calculate_supertrend", _fake)
-
-    def _run(self, frame, adapter):
-        return adapter.run(
-            signals=[self._signal()],
-            ohlcv_by_symbol={"AAA": frame},
-            timeframe="1m",
-            backtest_start="2026-01-01",
-            backtest_end="2026-01-01",
-        )
-
-    def test_tp1_partial_leg_is_slipped(self, monkeypatch) -> None:
-        flat = (102.0, 102.5, 101.5, 102.0)
-        frame = self._frame([self._ENTRY_BAR, self._TP1_BAR, flat, flat])
-        self._stub_supertrend(monkeypatch, "rrrr")
-        adapter = self._adapter(slippage_params={"slippage_bps": 100.0})
-        trade = self._run(frame, adapter).trades[0]
-
-        tp1_leg = trade.exits[0]
-        assert tp1_leg.reason == "tp1"
-        # LONG sells lower by 1%: 110 -> 108.9.
-        assert tp1_leg.price == pytest.approx(108.9)
-
-    def test_flip_exit_slips_exactly_once(self, monkeypatch) -> None:
-        # bars: 0 entry, 1 TP1, 2 green (activates), 3 red (flip), 4 fill
-        flat = (102.0, 102.5, 101.5, 102.0)
-        fill_bar = (104.0, 105.0, 101.0, 101.5)
-        frame = self._frame(
-            [self._ENTRY_BAR, self._TP1_BAR, flat, flat, fill_bar]
-        )
-        self._stub_supertrend(monkeypatch, "rggrg")
-        adapter = self._adapter(slippage_params={"slippage_bps": 100.0})
-        trade = self._run(frame, adapter).trades[0]
-
-        flip_leg = trade.exits[-1]
-        assert flip_leg.reason == "supertrend_flip"
-        # Fill at the flip+1 bar OPEN (104.0), slipped once: 104 * 0.99.
-        assert flip_leg.price == pytest.approx(104.0 * 0.99)
-
-    # ── gap-at-open × slippage composition (#354 review) ─────────────────
-    #
-    # #364 made protective exits gap-fill at the bar's OPEN; #130 slips the
-    # fill price once. The two must compose exactly once on every gap leg:
-    # exit.price == gap_base * (1 -/+ bps). These pin that a later edit
-    # cannot slip the base twice, skip the slip on a gap path, or slip the
-    # pre-gap level instead of the open. The workflow is long-only, so the
-    # SHORT mirror lives in TestNativeEngineFillPriceSlippage (the native
-    # ``level`` exit's gap-at-open fill).
-
-    _GAP_BPS = 10.0
-
-    def _gap_adapter(self):
-        return self._adapter(slippage_params={"slippage_bps": self._GAP_BPS})
-
-    def test_gap_through_stop_slips_the_gap_open_once(self, monkeypatch) -> None:
-        flat = (102.0, 102.5, 101.5, 102.0)
-        gap_stop_bar = (94.0, 94.5, 93.0, 94.2)
-        frame = self._frame([self._ENTRY_BAR, flat, gap_stop_bar, flat])
-        self._stub_supertrend(monkeypatch, "gggg")
-        trade = self._run(frame, self._gap_adapter()).trades[0]
-
-        leg = trade.exits[0]
-        assert leg.reason == "stop_loss"
-        # LONG sells lower: base is the gap OPEN (94), not the 95 level.
-        assert leg.price == pytest.approx(94.0 * (1 - self._GAP_BPS / 1e4))
-        assert leg.pnl == pytest.approx(
-            (leg.price - trade.entry_price) * leg.quantity
-        )
-
-    def test_gap_through_tp1_slips_the_gap_open_once(self, monkeypatch) -> None:
-        flat = (102.0, 102.5, 101.5, 102.0)
-        gap_tp1_bar = (111.0, 112.0, 110.5, 111.5)
-        frame = self._frame([self._ENTRY_BAR, gap_tp1_bar, flat, flat])
-        self._stub_supertrend(monkeypatch, "rrrr")
-        trade = self._run(frame, self._gap_adapter()).trades[0]
-
-        tp1_leg = trade.exits[0]
-        assert tp1_leg.reason == "tp1"
-        assert tp1_leg.price == pytest.approx(111.0 * (1 - self._GAP_BPS / 1e4))
-        assert tp1_leg.pnl == pytest.approx(
-            (tp1_leg.price - trade.entry_price) * tp1_leg.quantity
-        )
-
-    def test_gap_through_breakeven_stop_slips_the_gap_open_once(
-        self, monkeypatch
-    ) -> None:
-        flat = (102.0, 102.5, 101.5, 102.0)
-        gap_bar = (99.0, 99.5, 98.0, 98.5)
-        frame = self._frame([self._ENTRY_BAR, self._TP1_BAR, flat, gap_bar, flat])
-        self._stub_supertrend(monkeypatch, "rrrrr")
-        trade = self._run(frame, self._gap_adapter()).trades[0]
-
-        remainder = trade.exits[1]
-        assert remainder.reason == "breakeven_stop"
-        assert remainder.price == pytest.approx(99.0 * (1 - self._GAP_BPS / 1e4))
-        assert remainder.pnl == pytest.approx(
-            (remainder.price - trade.entry_price) * remainder.quantity
-        )
-
-    def test_gap_tp1_then_level_stop_each_slip_once(self, monkeypatch) -> None:
-        """The TP1 tranche gap-fills at the open; the remainder's pre-TP1
-        stop still working that bar fills AT THE LEVEL (95) — and each leg
-        is slipped exactly once."""
-        flat = (102.0, 102.5, 101.5, 102.0)
-        gap_tp1_then_stop = (111.0, 112.0, 94.0, 105.0)
-        frame = self._frame([self._ENTRY_BAR, gap_tp1_then_stop, flat, flat])
-        self._stub_supertrend(monkeypatch, "rrrr")
-        trade = self._run(frame, self._gap_adapter()).trades[0]
-
-        tp1_leg, remainder = trade.exits
-        assert tp1_leg.reason == "tp1"
-        assert tp1_leg.price == pytest.approx(111.0 * (1 - self._GAP_BPS / 1e4))
-        assert remainder.reason == "stop_loss"
-        assert remainder.price == pytest.approx(95.0 * (1 - self._GAP_BPS / 1e4))
 
 
 class TestSignalReplayEngineAssetClass:
@@ -1294,39 +1147,38 @@ class TestViewerOhlcvAssetClass:
     def test_asset_class_comes_from_the_loaded_ohlcv_path(
         self, monkeypatch, tmp_path: Path
     ) -> None:
+        from tests.helpers import write_ohlcv
         from viewer import core
 
         monkeypatch.setattr(core, "DATA_DIR", tmp_path)
-        path = (
-            tmp_path
-            / "ohlcv"
-            / "dukascopy"
-            / "forex"
-            / "EURUSD"
-            / "1h.parquet"
+        write_ohlcv(
+            tmp_path,
+            "EURUSD",
+            _engine_frame(),
+            timeframe="1h",
+            source="dukascopy",
+            asset_class="forex",
         )
-        path.parent.mkdir(parents=True)
-        _engine_frame().to_parquet(path, index=False)
 
         assert core.ohlcv_asset_class("EURUSD", "1h") == "forex"
         assert core.ohlcv_asset_class("MISSING", "1h") == ""
         assert core.ohlcv_asset_class("*", "1h") == ""
 
-    def test_mixed_asset_class_matches_are_unclassified(
+    def test_best_source_wins_when_sources_disagree(
         self, monkeypatch, tmp_path: Path
     ) -> None:
-        """``_load_ohlcv_df`` merges every selected match; when they span
-        more than one asset class there is no single correct class, so the
-        symbol must classify as ``""`` (explicit ``none`` downstream)."""
+        """``_load_ohlcv_df`` merges only the best-priority source's matches;
+        the class must come from that same source, not from a competing
+        dataset the loader never reads (#471 manifest store)."""
         from tests.helpers import write_ohlcv
         from viewer import core
 
         monkeypatch.setattr(core, "DATA_DIR", tmp_path)
         frame = _engine_frame()
-        write_ohlcv(tmp_path, "MIXED", frame, asset_class="equities")
-        write_ohlcv(tmp_path, "MIXED", frame, asset_class="crypto")
+        write_ohlcv(tmp_path, "MIXED", frame, source="aaa_src", asset_class="equities")
+        write_ohlcv(tmp_path, "MIXED", frame, source="zzz_src", asset_class="crypto")
 
-        assert core.ohlcv_asset_class("MIXED", "1h") == ""
+        assert core.ohlcv_asset_class("MIXED", "1h") == "equities"
 
 
 class TestViewerSlippageWiring:

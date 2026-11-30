@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures.thread
+import copy
 import errno
 import json
 import logging
@@ -43,7 +44,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ValidationError
 from pydantic import Field as PydanticField
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
@@ -55,6 +56,7 @@ from data_tools import cache_manager
 from data_tools.auto_download import reload_coverage_windows
 from data_tools.catalog_builder import merge_ohlcv_entries
 from data_tools.signal_import import load_signals_from_csv
+from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -95,9 +97,6 @@ from runner.engines.base import native_strategy_parameter_errors
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from runner.grid_identity import data_staleness_reason, read_identity
 from runner.promotion_gate import StrategyNotPromotedError
-from shared.database import (
-    DB_PATH as BACKTEST_DB_PATH,
-)
 from shared.database import (
     BROKER_CLOSE_SIGNAL_SOURCE,
     ENTRIES_HALT_SETTINGS_KEY,
@@ -141,7 +140,6 @@ from shared.database import (
     load_backtest_equity_preview_points,
     load_backtest_metadata_row,
     load_backtest_result,
-    load_live_account_stats_inputs,
     mark_background_tasks_interrupted,
     migrate_json_to_sqlite,
     normalize_task_status,
@@ -155,6 +153,9 @@ from shared.database import (
     upsert_live_accounts,
     upsert_verification_evidence,
     utcnow_naive,
+)
+from shared.database import (
+    DB_PATH as BACKTEST_DB_PATH,
 )
 from shared.database import (
     delete_portfolio as delete_portfolio_record,
@@ -179,7 +180,6 @@ from shared.models import (
     TradeContractError,
     VerificationEvidenceRecord,
     VerificationEvidenceSummary,
-    execution_price_is_usable,
     resolve_defined_stat,
 )
 from shared.models import (
@@ -188,6 +188,7 @@ from shared.models import (
 from shared.models import (
     PortfolioComponent as PortfolioComponentModel,
 )
+from shared.paths import PathContainmentError, safe_join
 from shared.sentry import initialize_sentry
 from signal_bots.registry import get_signal_processor, list_signal_processor_options
 
@@ -223,6 +224,10 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
 )
 from viewer import core as legacy_viewer
+from viewer import live_stats  # module attribute: tests patch viewer.main.live_stats.<name>
+from viewer.tasks import recovery as _task_recovery
+from viewer.utils import safe_float as _safe_float
+from viewer.utils import serialize_live_timestamp as _serialize_live_timestamp
 
 initialize_sentry(
     "viewer",
@@ -243,6 +248,7 @@ MATRIX_GRID_OVERVIEW_FILE = "matrix-grid-overview.json"
 MATRIX_GRID_OVERVIEW_PATH = PROJECT_ROOT / "frontend" / "public" / MATRIX_GRID_OVERVIEW_FILE
 LIVE_DEPLOYMENTS_PATH = "/api/live/deployments"
 TASK_NOT_FOUND_DETAIL = "Task not found"
+INVALID_TASK_LOG_PATH_DETAIL = "Invalid task log path"
 PARQUET_SUFFIX = ".parquet"
 NOT_FOUND_DETAIL = "Not found"
 SAVED_TO_PREFIX = "saved to:"
@@ -706,539 +712,38 @@ def _run_backtest_sync(runner: Callable[[Any], Any], payload: Any) -> Any:
     return _run_coroutine_sync(lambda: _invoke())
 
 
-_RECOVERY_SPEC_VERSION = 1
-_RECOVERY_BACKTEST_ENGINES = {"native", "vectorbt", "lean", "pynecore"}
-_RECOVERY_DOWNLOAD_SOURCES = {"yfinance", "huggingface", "alpaca", "dolthub", "dukascopy", "jforex"}
-_RECOVERY_OPERATIONS = {"download", "resample", "harvest", "validate", "calibrate"}
-_RECOVERY_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+:-]{0,63}$")
-_RECOVERY_TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
-_RECOVERY_EXECUTABLE_KEYS = {
-    "argv",
-    "cmd",
-    "command",
-    "commandline",
-    "entrypoint",
-    "executable",
-    "shell",
-}
-
-
-def _is_executable_recovery_key(key: object) -> bool:
-    normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
-    return normalized in _RECOVERY_EXECUTABLE_KEYS
-
-
-def _contains_executable_command(value: Any) -> bool:
-    if isinstance(value, dict):
-        return any(
-            _is_executable_recovery_key(key) or _contains_executable_command(child)
-            for key, child in value.items()
-        )
-    if isinstance(value, (list, tuple)):
-        return any(_contains_executable_command(child) for child in value)
-    return False
-
-
-def _strip_executable_command_fields(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _strip_executable_command_fields(child)
-            for key, child in value.items()
-            if not _is_executable_recovery_key(key)
-        }
-    if isinstance(value, list):
-        return [_strip_executable_command_fields(child) for child in value]
-    if isinstance(value, tuple):
-        return tuple(_strip_executable_command_fields(child) for child in value)
-    return value
-
-
-class _BacktestRecoveryParameters(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    strategy: str
-    engine: str = "native"
-    symbols: list[str]
-    timeframe: str = "1d"
-    data_source: str = ""
-    start: str = ""
-    end: str = ""
-    capital: float = 100000.0
-    risk_per_trade_pct: float | None = None
-    max_position_pct: float | None = None
-    max_leverage: float | None = None
-    modeling_resolution: str | None = None
-    intrabar_resolution: str | None = None
-    parameters: dict[str, Any] = PydanticField(default_factory=dict)
-
-
-class _BacktestRecoverySpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[1]
-    kind: Literal["backtest"]
-    operation: Literal["run"]
-    parameters: _BacktestRecoveryParameters
-
-
-class _DataRecoverySpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[1]
-    kind: Literal["data"]
-    operation: Literal["download", "resample", "harvest", "validate", "calibrate"]
-    source: str | None = None
-    symbols: list[str] | str | None = None
-    timeframes: list[str] | str | None = None
-    target_timeframes: list[str] | str | None = None
-    symbol: str | None = None
-    start: str | None = None
-    end: str | None = None
-    offer_side: str | None = None
-    price_type: str | None = None
-    merge_tick: bool = False
-    merge_s1: bool = False
-    batch_size: int | None = None
-    pause_ms: int | None = None
-    query_timeout_seconds: int | None = None
-    source_path: str | None = None
-    asset_class: str | None = None
-    report: str | None = None
-    start_year: int | None = None
-    min_year: int | None = None
-    force: bool = False
-    verbose: bool = False
-    parameters: dict[str, Any] = PydanticField(default_factory=dict)
-
-
-def _parse_recovery_spec(
-    raw_config: dict[str, Any], expected_kind: Literal["backtest", "data"]
-) -> _BacktestRecoverySpec | _DataRecoverySpec | None:
-    if not isinstance(raw_config, dict):
-        return None
-    candidate = raw_config.get("task_spec")
-    if not isinstance(candidate, dict):
-        return None
-    if _contains_executable_command(candidate):
-        return None
-    kind = str(candidate.get("kind") or "").strip().lower()
-    if kind != expected_kind:
-        return None
-    if kind == "data":
-        model_candidate = dict(candidate)
-        nested = model_candidate.pop("parameters", None)
-        if isinstance(nested, dict):
-            for key, value in nested.items():
-                model_candidate.setdefault(key, value)
-        try:
-            return _DataRecoverySpec.model_validate(model_candidate)
-        except ValidationError:
-            return None
-    try:
-        return _BacktestRecoverySpec.model_validate(candidate)
-    except ValidationError:
-        return None
-
-
-def _recovery_spec(raw_config: dict[str, Any], kind: str) -> dict[str, Any] | None:
-    if kind not in {"backtest", "data"}:
-        return None
-    spec = _parse_recovery_spec(raw_config, kind)
-    return spec.model_dump() if spec is not None else None
-
-
-def _recovery_backtest_spec(raw_config: dict[str, Any]) -> dict[str, Any] | None:
-    spec = _parse_recovery_spec(raw_config, "backtest")
-    return spec.model_dump() if spec is not None else None
-
-
-def _recovery_list(payload: dict[str, Any], key: str, *, required: bool) -> list[str]:
-    raw = payload.get(key)
-    if raw is None and not required:
-        return []
-    if isinstance(raw, str):
-        raw = [item for item in raw.split(",") if item.strip()]
-    if not isinstance(raw, list):
-        raise ValueError(f"{key} must be a list")
-    values: list[str] = []
-    for item in raw:
-        value = str(item or "").strip()
-        if not value or value in values:
-            continue
-        values.append(value)
-    if required and not values:
-        raise ValueError(f"{key} is required")
-    if len(values) > 256:
-        raise ValueError(f"{key} has too many values")
-    return values
-
-
-def _recovery_symbols(payload: dict[str, Any], *, required: bool) -> list[str]:
-    values = _recovery_list(payload, "symbols", required=required)
-    for value in values:
-        if _RECOVERY_SYMBOL_RE.fullmatch(value) is None:
-            raise ValueError("invalid recovery symbol")
-    return [value.upper() for value in values]
-
-
-def _recovery_timeframes(payload: dict[str, Any], *, required: bool) -> list[str]:
-    values = _recovery_list(payload, "timeframes", required=required)
-    for value in values:
-        if _RECOVERY_TIMEFRAME_RE.fullmatch(value) is None:
-            raise ValueError("invalid recovery timeframe")
-    return [value.lower() for value in values]
-
-
-def _recovery_date(payload: dict[str, Any], key: str) -> str | None:
-    value = str(payload.get(key) or "").strip()
-    if not value:
-        return None
-    if len(value) > 64 or pd.isna(pd.to_datetime(value, utc=True, errors="coerce")):
-        raise ValueError(f"invalid recovery {key}")
-    return value
-
-
-def _recovery_bool(payload: dict[str, Any], key: str, default: bool = False) -> bool:
-    value = payload.get(key, default)
-    if not isinstance(value, bool):
-        raise ValueError(f"invalid recovery {key}")
-    return value
-
-
-def _recovery_int(payload: dict[str, Any], key: str, default: int, low: int, high: int) -> int:
-    value = payload.get(key, default)
-    if value is None:
-        value = default
-    if isinstance(value, bool):
-        raise ValueError(f"invalid recovery {key}")
-    try:
-        normalized = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"invalid recovery {key}") from exc
-    if normalized < low or normalized > high:
-        raise ValueError(f"recovery {key} is out of range")
-    return normalized
-
-
-def _backtest_request_from_recovery_spec(
-    spec: _BacktestRecoverySpec | dict[str, Any],
-) -> BacktestRunRequest:
-    if isinstance(spec, BaseModel):
-        spec = spec.model_dump()
-    nested_parameters = spec.get("parameters")
-    if isinstance(nested_parameters, dict) and "strategy" in nested_parameters:
-        payload = nested_parameters
-    else:
-        payload = spec
-    strategy = str(payload.get("strategy") or "").strip()
-    engine = str(payload.get("engine") or "native").strip().lower()
-    symbols = _recovery_symbols(payload, required=True)
-    timeframe = str(payload.get("timeframe") or "1d").strip().lower()
-    if not strategy or engine not in _RECOVERY_BACKTEST_ENGINES:
-        raise ValueError("invalid recovery backtest configuration")
-    if _RECOVERY_TIMEFRAME_RE.fullmatch(timeframe) is None:
-        raise ValueError("invalid recovery timeframe")
-    capital = _safe_float(payload.get("capital"), 100000.0)
-    if not math.isfinite(capital) or capital <= 0:
-        raise ValueError("invalid recovery capital")
-    parameters = payload.get("parameters")
-    if parameters is not None and not isinstance(parameters, dict):
-        raise ValueError("invalid recovery parameters")
-    return BacktestRunRequest(
-        strategy=strategy,
-        engine=engine,
-        symbols=symbols,
-        timeframe=timeframe,
-        data_source=str(payload.get("data_source") or ""),
-        start=str(payload.get("start") or ""),
-        end=str(payload.get("end") or ""),
-        capital=capital,
-        risk_per_trade_pct=payload.get("risk_per_trade_pct"),
-        max_position_pct=payload.get("max_position_pct"),
-        max_leverage=payload.get("max_leverage"),
-        modeling_resolution=(
-            str(payload["modeling_resolution"])
-            if payload.get("modeling_resolution") is not None
-            else None
-        ),
-        intrabar_resolution=(
-            str(payload["intrabar_resolution"])
-            if payload.get("intrabar_resolution") is not None
-            else None
-        ),
-        parameters=dict(parameters or {}),
-    )
-
-
-def _download_request_from_recovery_spec(
-    spec: _DataRecoverySpec | dict[str, Any],
-) -> _PreparedDownloadRequest:
-    if isinstance(spec, BaseModel):
-        spec = spec.model_dump()
-    source = str(spec.get("source") or "").strip().lower()
-    if source not in _RECOVERY_DOWNLOAD_SOURCES:
-        raise ValueError("unsupported recovery download source")
-    symbols = _recovery_symbols(spec, required=source != "dolthub")
-    timeframes = _recovery_timeframes(spec, required=source != "dolthub")
-    offer_side = str(spec.get("offer_side") or spec.get("price_type") or "bid").strip().lower()
-    if offer_side not in {"bid", "ask", "both"}:
-        raise ValueError("invalid recovery offer side")
-    request = _PreparedDownloadRequest(
-        source=source,
-        symbols=",".join(symbols),
-        timeframes=",".join(timeframes),
-        start=_recovery_date(spec, "start") or "",
-        end=_recovery_date(spec, "end") or "",
-        offer_side=offer_side,
-        merge_tick=_recovery_bool(spec, "merge_tick"),
-        merge_s1=_recovery_bool(spec, "merge_s1"),
-        batch_size=_recovery_int(spec, "batch_size", 10, 1, 50),
-        pause_ms=_recovery_int(spec, "pause_ms", 1000, 0, 60000),
-        query_timeout_seconds=_recovery_int(
-            spec,
-            "query_timeout_seconds",
-            900,
-            30,
-            int(legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS),
-        ),
-        symbol_list=symbols,
-        timeframe_list=timeframes,
-    )
-    _validate_download_limits(request)
-    return request
-
-
-def _mark_task_manual_required(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any], reason: str
-) -> None:
-    config = dict(raw_config)
-    for key in _RECOVERY_EXECUTABLE_KEYS:
-        config.pop(key, None)
-    config.pop("restart_config", None)
-    config["recovery_rejected"] = redact_text(str(reason))
-    config["recovery_mode"] = "manual"
-    config = _strip_executable_command_fields(config)
-    task = None
-    with DATA_TASKS_LOCK:
-        task = DATA_TASKS.get(task_id)
-        if task is not None:
-            was_failed = str(task.get("status") or "").lower() == "failed"
-            for key in _RECOVERY_EXECUTABLE_KEYS:
-                task.pop(key, None)
-            task.pop("restart_config", None)
-            task["status"] = "manual_required"
-            task["error"] = config["recovery_rejected"]
-            task["recovery_rejected"] = config["recovery_rejected"]
-            task["recovery_mode"] = "manual"
-            if was_failed:
-                progress_detail = dict(task.get("progress_detail") or {})
-                progress_detail["failed"] = max(1, int(progress_detail.get("failed", 0) or 0))
-                progress_detail["percent"] = 100.0
-                progress_detail["current"] = "Manual recovery required"
-                task["progress_detail"] = progress_detail
-                task["progress"] = 100.0
-            task["finished_at"] = _now_iso()
-            task["updated_at"] = task["finished_at"]
-            task_snapshot = dict(task)
-        else:
-            task_snapshot = None
-    if task_snapshot is not None:
-        _persist_task_snapshot(task_id, task_snapshot)
-        config["progress_detail"] = _json_safe(task_snapshot.get("progress_detail"))
-        config["progress_percent"] = float(task_snapshot.get("progress", 100.0) or 100.0)
-        config["finished_at"] = task_snapshot.get("finished_at")
-        config["error"] = config["recovery_rejected"]
-    upsert_background_task_record(
-        task_id=task_id,
-        task_type=str(record.get("type") or "data"),
-        status="manual_required",
-        config_json=config,
-        progress_message="Manual recovery required; typed operation was not executed",
-        name=str(record.get("name") or ""),
-        description=str(record.get("description") or ""),
-        source=str(record.get("source") or ""),
-        created_at=str(record.get("created_at") or ""),
-        updated_at=_now_iso(),
-    )
-
-
-def _queue_unrecoverable_task(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any], reason: str
-) -> None:
-    _mark_task_manual_required(record, task_id, raw_config, reason)
-
-
-def _dispatch_typed_data_recovery(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any], spec: _DataRecoverySpec
-) -> bool:
-    payload = spec.model_dump()
-    operation = spec.operation
-    if operation not in {"download", "resample"}:
-        _mark_task_manual_required(
-            record,
-            task_id,
-            raw_config,
-            f"typed data operation '{operation}' is unsupported for automatic recovery",
-        )
-        return False
-    try:
-        if operation == "download":
-            request = _download_request_from_recovery_spec(spec)
-            name = str(record.get("name") or "Recovered data task")
-            description = str(record.get("description") or "")
-            if request.source in {"dukascopy", "jforex"}:
-                _start_jforex_download(task_id, request, name=name, description=description)
-            else:
-                _start_generic_download(task_id, request, name=name, description=description)
-            return True
-        source_path = _contained_client_data_file(
-            str(payload.get("source_path") or ""), allowed_suffix=OHLCV_PARQUET_SUFFIX
-        )
-        target_timeframes = _recovery_timeframes(
-            {"timeframes": payload.get("target_timeframes")}, required=True
-        )
-        if source_path is None or not target_timeframes:
-            raise ValueError("invalid recovery resample input")
-        command = [
-            sys.executable,
-            "-u",
-            "-m",
-            "data_tools.resample",
-            "--source",
-            str(source_path),
-            "--timeframes",
-            ",".join(target_timeframes),
-        ]
-        _start_data_task(
-            task_id,
-            command,
-            total_items=1,
-            name=str(record.get("name") or "Recovered resample task"),
-            description=str(record.get("description") or ""),
-            source="resample",
-        )
-        _apply_recovery_data_metadata(
-            task_id,
-            command=command,
-            downloader="resample",
-            task_spec=payload,
-        )
-        return True
-    except Exception as exc:
-        _mark_task_manual_required(record, task_id, raw_config, str(exc))
-        return False
-
-
-def _resume_interrupted_tasks() -> None:
-    if not _LEGACY_HOOKS_INSTALLED:
-        raise RuntimeError(
-            "install_legacy_task_hooks() must run before _resume_interrupted_tasks: "
-            "the resume path writes task records through the persistence-aware "
-            "implementations, which only exist once the hooks are installed."
-        )
-    records = list_background_task_records(statuses=["interrupted", "queued"])
-    for record in records:
-        try:
-            task_id = str(record.get("id") or "").strip()
-            if not task_id or _TASK_ID_RE.fullmatch(task_id) is None:
-                continue
-            task_type = str(record.get("type") or "").strip().lower()
-            raw_config = dict(record.get("config_json") or {})
-            if task_type == "backtest":
-                _resume_interrupted_backtest_task(record, task_id, raw_config)
-            elif task_type == "data":
-                _resume_interrupted_data_task(record, task_id, raw_config)
-        except Exception as exc:
-            logger.warning("Failed to recover interrupted task %s: %s", record.get("id"), exc)
-
-
-def _resume_interrupted_backtest_task(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any]
-) -> None:
-    spec = _parse_recovery_spec(raw_config, "backtest")
-    if spec is None:
-        _mark_task_manual_required(record, task_id, raw_config, "missing typed backtest spec")
-        return
-    try:
-        request_payload = _backtest_request_from_recovery_spec(spec)
-    except (TypeError, ValueError) as exc:
-        _mark_task_manual_required(record, task_id, raw_config, str(exc))
-        return
-    logger.info(
-        "Auto-restarting backtest task %s (%s %s %s)",
-        task_id,
-        request_payload.strategy,
-        ",".join(request_payload.symbols),
-        request_payload.timeframe,
-    )
-    try:
-        restarted = _run_backtest_sync(run_backtest, request_payload)
-    except Exception as exc:
-        _mark_task_manual_required(
-            record,
-            task_id,
-            raw_config,
-            f"backtest recovery failed: {exc}",
-        )
-        return
-    restarted_task_id = restarted.get("task_id") if isinstance(restarted, dict) else None
-    upsert_background_task_record(
-        task_id=task_id,
-        task_type=str(record.get("type") or "backtest"),
-        status="completed",
-        config_json=_strip_executable_command_fields(raw_config),
-        progress_message=(
-            f"Auto-restarted as task {restarted_task_id}"
-            if restarted_task_id
-            else "Auto-restarted as new task"
-        ),
-        name=str(record.get("name") or ""),
-        description=str(record.get("description") or ""),
-        source=str(record.get("source") or ""),
-        created_at=str(record.get("created_at") or ""),
-        updated_at=_now_iso(),
-    )
-
-
-def _resume_interrupted_data_task(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any]
-) -> None:
-    spec = _parse_recovery_spec(raw_config, "data")
-    if spec is None:
-        _mark_task_manual_required(record, task_id, raw_config, "missing typed data spec")
-        return
-    _dispatch_typed_data_recovery(record, task_id, raw_config, spec)
-
-
-def _resume_interrupted_downloader_task(
-    *,
-    record: dict[str, Any],
-    task_id: str,
-    raw_config: dict[str, Any],
-    downloader: str,
-    symbols: list[str],
-    timeframes: list[str],
-    total_items: int,
-    name: str,
-    description: str,
-    start: str | None,
-    end: str | None,
-) -> None:
-    spec = _parse_recovery_spec(raw_config, "data")
-    if spec is None or spec.operation != "download":
-        _mark_task_manual_required(record, task_id, raw_config, "missing typed downloader spec")
-        return
-    requested_source = str(spec.source or "").strip().lower()
-    if requested_source not in {"dukascopy", "jforex"}:
-        _mark_task_manual_required(
-            record, task_id, raw_config, "downloader source is not allowlisted"
-        )
-        return
-    if requested_source != downloader:
-        _mark_task_manual_required(record, task_id, raw_config, "downloader source mismatch")
-        return
-    if not _dispatch_typed_data_recovery(record, task_id, raw_config, spec):
-        return
+_RECOVERY_SPEC_VERSION = _task_recovery.RECOVERY_SPEC_VERSION
+_RECOVERY_BACKTEST_ENGINES = _task_recovery.RECOVERY_BACKTEST_ENGINES
+_RECOVERY_DOWNLOAD_SOURCES = _task_recovery.RECOVERY_DOWNLOAD_SOURCES
+_RECOVERY_OPERATIONS = _task_recovery.RECOVERY_OPERATIONS
+_RECOVERY_SYMBOL_RE = _task_recovery.RECOVERY_SYMBOL_RE
+_RECOVERY_TIMEFRAME_RE = _task_recovery.RECOVERY_TIMEFRAME_RE
+_RECOVERY_EXECUTABLE_KEYS = _task_recovery.RECOVERY_EXECUTABLE_KEYS
+_is_executable_recovery_key = _task_recovery.is_executable_recovery_key
+_contains_executable_command = _task_recovery.contains_executable_command
+_strip_executable_command_fields = _task_recovery.strip_executable_command_fields
+_BacktestRecoveryParameters = _task_recovery.BacktestRecoveryParameters
+_BacktestRecoverySpec = _task_recovery.BacktestRecoverySpec
+_DataRecoverySpec = _task_recovery.DataRecoverySpec
+_parse_recovery_spec = _task_recovery.parse_recovery_spec
+_recovery_spec = _task_recovery.recovery_spec
+_recovery_backtest_spec = _task_recovery.recovery_backtest_spec
+_recovery_list = _task_recovery.recovery_list
+_recovery_symbols = _task_recovery.recovery_symbols
+_recovery_timeframes = _task_recovery.recovery_timeframes
+_recovery_date = _task_recovery.recovery_date
+_recovery_bool = _task_recovery.recovery_bool
+_recovery_int = _task_recovery.recovery_int
+_backtest_request_from_recovery_spec = _task_recovery.backtest_request_from_recovery_spec
+_download_request_from_recovery_spec = _task_recovery.download_request_from_recovery_spec
+_mark_task_manual_required = _task_recovery.mark_task_manual_required
+_queue_unrecoverable_task = _task_recovery.queue_unrecoverable_task
+_dispatch_typed_data_recovery = _task_recovery.dispatch_typed_data_recovery
+_resume_interrupted_tasks = _task_recovery.resume_interrupted_tasks
+_resume_interrupted_backtest_task = _task_recovery.resume_interrupted_backtest_task
+_resume_interrupted_data_task = _task_recovery.resume_interrupted_data_task
+_resume_interrupted_downloader_task = _task_recovery.resume_interrupted_downloader_task
+_download_task_spec = _task_recovery.download_task_spec
 
 
 @asynccontextmanager
@@ -1691,17 +1196,25 @@ def _contained_client_data_file(
     parquet under ``DATA_DIR / "ohlcv"``) and must carry the expected suffix,
     so requests can neither read arbitrary files nor point a subprocess at
     code outside the data directory. ``base_dir`` narrows the tree for
-    callers that manage a single subtree.
+    callers that manage a single subtree. Containment is
+    :func:`shared.paths.safe_join`'s decision; absolute paths are accepted
+    here because the client sends one, and are still checked against ``base``.
     """
     normalized = str(raw_path or "").strip()
     if not normalized:
         return None
-    base = (base_dir or DATA_DIR).resolve()
+    base = base_dir or DATA_DIR
     try:
-        candidate = Path(normalized).expanduser().resolve()
-    except (OSError, ValueError):
+        # Resolved first so the value keeps its old meaning: a relative path is
+        # relative to the viewer's cwd (never inside DATA_DIR), and an absolute
+        # one with a ``..`` that lands inside the tree is accepted. Containment
+        # is safe_join's decision.
+        resolved = Path(normalized).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
         return None
-    if not candidate.is_relative_to(base):
+    try:
+        candidate = safe_join(base, resolved, allow_absolute=True)
+    except PathContainmentError:
         return None
     if candidate.suffix.lower() != allowed_suffix.lower():
         return None
@@ -1780,8 +1293,8 @@ async def _sync_live_market_data_stream_background() -> None:
             account_lookup = {account.id: account for account in accounts}
             # C1: quotes resolve credentials from the same file-first source
             # as execution, never bare process env.
-            from live_runner.credential_env import load_accounts_env_values
-            from live_runner.service_discovery import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import load as load_accounts_env_values
 
             env_values = await asyncio.to_thread(
                 load_accounts_env_values, DEFAULT_ACCOUNTS_ENV
@@ -1800,6 +1313,19 @@ def _is_static_asset_request(path: str) -> bool:
     return Path(path).suffix.lower() in _STATIC_ASSET_SUFFIXES
 
 
+def _static_asset_path(rel_path: str) -> Path | None:
+    """The static file ``rel_path`` names, or None when it is missing or escapes.
+
+    Containment is :func:`shared.paths.safe_join`'s decision; ``None`` keeps the
+    middleware's two answers (serve the file, or fall through) in one branch.
+    """
+    try:
+        candidate = safe_join(STATIC_DIR, rel_path)
+    except PathContainmentError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
 @app.middleware("http")
 async def static_spa_middleware(request: Request, call_next):
     path = request.url.path
@@ -1812,8 +1338,8 @@ async def static_spa_middleware(request: Request, call_next):
     ):
         rel_path = path.strip("/")
         if rel_path:
-            candidate = (STATIC_DIR / rel_path).resolve()
-            if candidate.is_file() and candidate.is_relative_to(STATIC_DIR.resolve()):
+            candidate = _static_asset_path(rel_path)
+            if candidate is not None:
                 return FileResponse(candidate)
             if _is_static_asset_request(rel_path):
                 # Missing static asset must not fall back to index.html,
@@ -1950,16 +1476,12 @@ def _validated_task_id(task_id: str) -> str:
 
 def _validated_task_log_path(task_id: str) -> Path:
     normalized = _validated_task_id(task_id)
-    if TASK_LOGS_DIR.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    root = TASK_LOGS_DIR.resolve()
-    raw_candidate = root / f"task_{normalized}.log"
-    if raw_candidate.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    candidate = raw_candidate.resolve()
-    if candidate.parent != root or candidate.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    return candidate
+    try:
+        # Symlinks are refused outright: this path is read and appended to, and
+        # a swap between check and use must not redirect either.
+        return safe_join(TASK_LOGS_DIR, f"task_{normalized}.log", refuse_symlinks=True)
+    except PathContainmentError:
+        raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL) from None
 
 
 def _task_for_log_access(task_id: str) -> tuple[str, dict[str, Any], Path]:
@@ -1977,13 +1499,13 @@ def _task_for_log_access(task_id: str) -> tuple[str, dict[str, Any], Path]:
             configured_raw = Path(str(configured_log))
             configured_path = configured_raw.resolve()
         except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid task log path") from exc
+            raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL) from exc
         if (
             configured_raw.is_symlink()
             or configured_path != log_file
             or configured_path.is_symlink()
         ):
-            raise HTTPException(status_code=400, detail="Invalid task log path")
+            raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL)
     return normalized, task, log_file
 
 
@@ -2296,23 +1818,6 @@ _DATA_SEGMENT_METADATA_KEYS = {
 }
 
 
-# Residual position size below this threshold is treated as flat. Broker
-# fills and aggregated quantities are floats; exact-zero equality (S1244)
-# leaves dust positions open and pollutes the average price of the next fill.
-# 1e-6 also absorbs the float error of closing fills that overshoot by dust.
-LIVE_POSITION_FLAT_THRESHOLD = 1e-6
-
-
-def _safe_float(value: object, default: float = 0.0) -> float:
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(numeric):
-        return default
-    return numeric
-
-
 def _optional_float(value: object) -> float | None:
     """Coerce to float, but let an absent value stay absent.
 
@@ -2514,14 +2019,48 @@ def _normalize_backtest_sort(value: str) -> str:
     return "created_at"
 
 
+#: Backtest-list sort fields whose payload value is a measurement: ``None``
+#: (or a non-finite leftover) means "not measured" and must sort last in BOTH
+#: directions, never as a fabricated 0.0.
+_BACKTEST_MEASURED_SORT_FIELDS = {
+    "trade_count",
+    "win_rate",
+    "total_return",
+    "sharpe_ratio",
+    "cagr",
+    "psr",
+    "p_value",
+    "max_drawdown",
+}
+
+
 def _backtest_sort_key(item: dict[str, Any], sort_field: str) -> Any:
-    if sort_field in {"trade_count"}:
-        return int(item.get(sort_field, 0) or 0)
-    if sort_field == "win_rate":
-        return _normalize_win_rate(item.get("win_rate")) or 0.0
-    if sort_field in {"total_return", "sharpe_ratio", "cagr", "psr", "p_value", "max_drawdown"}:
-        return float(item.get(sort_field, 0.0) or 0.0)
+    # The measured branch derives from _BACKTEST_MEASURED_SORT_FIELDS so a new
+    # numeric field cannot be added to the set yet still sort as a string.
+    if sort_field in _BACKTEST_MEASURED_SORT_FIELDS:
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        if sort_field == "trade_count":
+            return int(_safe_float(value, 0.0) or 0)
+        if sort_field == "win_rate":
+            return _normalize_win_rate(value)
+        numeric = _safe_float(value, float("nan"))
+        return numeric if math.isfinite(numeric) else None
     return str(item.get(sort_field, "") or "")
+
+
+def _measured_last_sort_key(value: Any, *, descending: bool) -> tuple[int, float]:
+    """Ascending key that keeps unmeasured values last in both directions.
+
+    ``(0, oriented)`` for a measurement — negated when descending so the
+    ascending sort still yields largest-first — and ``(1, 0.0)`` for unknown,
+    which sorts after every measured value either way.
+    """
+    numeric = _safe_float(value, float("nan")) if value is not None else float("nan")
+    if not math.isfinite(numeric):
+        return (1, 0.0)
+    return (0, -numeric if descending else numeric)
 
 
 def _normalize_portfolio_sort(value: str) -> str:
@@ -2547,13 +2086,32 @@ def _normalize_portfolio_sort(value: str) -> str:
     return "created_at"
 
 
+_PORTFOLIO_MEASURED_SORT_FIELDS = {
+    "trade_count",
+    "total_return",
+    "sharpe_ratio",
+    "psr",
+    "p_value",
+    "cagr",
+    "max_drawdown",
+    "win_rate",
+}
+
+
 def _portfolio_sort_key(item: dict[str, Any], sort_field: str) -> Any:
     if sort_field in {"trade_count"}:
-        return int(_safe_float(item.get("trade_count"), 0))
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        return int(_safe_float(value, 0.0) or 0)
     if sort_field == "created_at":
         return str(item.get("created_at") or "")
-    if sort_field in {"total_return", "sharpe_ratio", "psr", "p_value", "cagr", "max_drawdown", "win_rate"}:
-        return float(_safe_float(item.get(sort_field), 0.0))
+    if sort_field in _PORTFOLIO_MEASURED_SORT_FIELDS:
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        numeric = _safe_float(value, float("nan"))
+        return numeric if math.isfinite(numeric) else None
     return str(item.get(sort_field) or "")
 
 
@@ -2686,11 +2244,15 @@ def _portfolio_summary_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 account_capital=account_capital,
             ),
         }
-    cagr = _safe_float(stats.get("cagr"), 0.0)
-    max_drawdown = abs(_safe_float(stats.get("max_drawdown"), 0.0))
-    net_profit = _safe_float(stats.get("net_profit"), 0.0)
-    total_return = _safe_float(stats.get("total_return"), 0.0)
-    win_rate = _normalize_win_rate(stats.get("win_rate")) or 0.0
+    # None stays None: combined_stats carries null for a metric the producer
+    # named in undefined_metrics, and coercing it to 0.0 here would publish a
+    # fabricated measurement that sorts as measured zero.
+    cagr = _optional_float(stats.get("cagr"))
+    max_drawdown_raw = _optional_float(stats.get("max_drawdown"))
+    max_drawdown = abs(max_drawdown_raw) if max_drawdown_raw is not None else None
+    net_profit = _optional_float(stats.get("net_profit"))
+    total_return = _optional_float(stats.get("total_return"))
+    win_rate = _normalize_win_rate(stats.get("win_rate"))
     p_value = _optional_float(stats.get("p_value"))
     components = payload.get("components") if isinstance(payload.get("components"), list) else []
     return {
@@ -2699,16 +2261,22 @@ def _portfolio_summary_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "account_capital": account_capital,
         "strategy_count": len(components),
         "total_return": total_return,
-        "sharpe_ratio": round(_safe_float(stats.get("sharpe"), 0.0), 6),
-        "sharpe": round(_safe_float(stats.get("sharpe"), 0.0), 3),
-        "cagr": round(cagr * 100.0, 2),
+        "sharpe_ratio": _round_optional(_optional_float(stats.get("sharpe")), 6),
+        "sharpe": _round_optional(_optional_float(stats.get("sharpe")), 3),
+        "cagr": _round_optional(cagr * 100.0 if cagr is not None else None, 2),
         "max_drawdown": max_drawdown,
-        "max_drawdown_pct": round(max_drawdown * 100.0, 2),
-        "net_profit": round(net_profit, 2),
-        "net_profit_pct": round(net_profit / account_capital * 100, 2) if account_capital else 0.0,
+        "max_drawdown_pct": _round_optional(
+            max_drawdown * 100.0 if max_drawdown is not None else None, 2
+        ),
+        "net_profit": _round_optional(net_profit, 2),
+        "net_profit_pct": _round_optional(
+            net_profit / account_capital * 100 if net_profit is not None else None, 2
+        ),
         "psr": stats.get("psr"),
         "p_value": round(p_value, 6) if p_value is not None else None,
-        "win_rate": round(win_rate * 100.0, 2),
+        "win_rate": _round_optional(
+            win_rate * 100.0 if win_rate is not None else None, 2
+        ),
         "trade_count": int(_safe_float(stats.get("trade_count"), len(normalized_trades))),
         "equity_mini": _portfolio_equity_preview(payload.get("combined_equity", []), limit=50),
         "created_at": str(payload.get("created_at", "")),
@@ -3693,7 +3261,11 @@ def _warm_backtest_equity_preview_cache(limit: int = 50) -> None:
 def _normalize_win_rate(value: Any) -> float | None:
     if value is None:
         return None
-    numeric = _safe_float(value, default=0.0)
+    # _optional_float, not _safe_float: a NaN/inf/unparseable stored value is
+    # unmeasured (None), not a measured 0% win rate.
+    numeric = _optional_float(value)
+    if numeric is None:
+        return None
     if numeric > 1.0 and numeric <= 100.0:
         numeric = numeric / 100.0
     if numeric < 0.0:
@@ -3715,13 +3287,19 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
     timeframe = normalize_timeframe(str(meta.get("timeframe") or ""))
     start = str(meta.get("start_date") or "")
     end = str(meta.get("end_date") or "")
-    total_return_decimal = _safe_float(meta.get("total_return"), 0.0)
-    total_pnl = _safe_float(meta.get("total_pnl"), 0.0)
+    total_return_decimal = _optional_float(meta.get("total_return"))
+    # _optional_float, not _safe_float: an undefined total_pnl (null in the
+    # stored stats) is unmeasured, not a measured 0.00 profit.
+    total_pnl = _optional_float(meta.get("total_pnl"))
     initial_capital = _safe_float(meta.get("initial_capital"), 0.0)
     net_profit_pct = (
         total_pnl / initial_capital * 100.0
-        if initial_capital > 0
-        else total_return_decimal * 100.0
+        if total_pnl is not None and initial_capital > 0
+        else (
+            total_return_decimal * 100.0
+            if total_return_decimal is not None
+            else None
+        )
     )
     # An undefined CAGR (ruined run, #132) stays undefined: falling back to the
     # total return would publish a measured-looking annualised figure.
@@ -3733,7 +3311,7 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
     sharpe_ratio = _optional_float(meta.get("sharpe_ratio"))
     psr = _optional_float(meta.get("psr"))
     p_value = _optional_float(meta.get("p_value"))
-    max_drawdown_decimal = abs(_safe_float(meta.get("max_drawdown"), 0.0))
+    max_drawdown_decimal = _magnitude_or_none(meta.get("max_drawdown"))
     trade_count = max(int(meta.get("trade_count", 0) or 0), 0)
     backtest_id = str(meta.get("id") or "").strip()
     win_rate = _normalize_win_rate(meta.get("win_rate"))
@@ -3757,9 +3335,13 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
         "sharpe": sharpe_ratio,
         "sharpe_ratio": sharpe_ratio,
         "cagr": round(cagr_decimal * 100.0, 2) if cagr_decimal is not None else None,
-        "max_drawdown_pct": round(max_drawdown_decimal * 100.0, 2),
-        "net_profit": round(total_pnl, 6),
-        "net_profit_pct": round(net_profit_pct, 2),
+        "max_drawdown_pct": (
+            round(max_drawdown_decimal * 100.0, 2)
+            if max_drawdown_decimal is not None
+            else None
+        ),
+        "net_profit": round(total_pnl, 6) if total_pnl is not None else None,
+        "net_profit_pct": _round_optional(net_profit_pct, 2),
         "psr": _round_optional(psr, 4),
         "p_value": _round_optional(p_value, 6),
         "win_rate": round(win_rate, 6) if win_rate is not None else None,
@@ -3832,6 +3414,19 @@ def _backtest_fingerprint(item: dict[str, Any]) -> str:
 def _backtest_meta_list_sorted(sort_field: str, order: str) -> list[dict[str, Any]]:
     items = _snapshot_backtest_meta_cache()
     reverse = order == "desc"
+    if sort_field in _BACKTEST_MEASURED_SORT_FIELDS:
+        # Unmeasured metrics sort last in BOTH directions (never as 0.0).
+        # This MUST stay a stable two-pass sort: collapsing it into one
+        # ``reverse=reverse`` sort would invert the (1, 0.0) unmeasured
+        # bucket to first place. Stable two-pass keeps the id tiebreak in
+        # the requested direction.
+        items.sort(key=lambda item: str(item.get("id") or ""), reverse=reverse)
+        items.sort(
+            key=lambda item: _measured_last_sort_key(
+                _backtest_sort_key(item, sort_field), descending=reverse
+            )
+        )
+        return items
     items.sort(
         key=lambda item: (_backtest_sort_key(item, sort_field), str(item.get("id") or "")),
         reverse=reverse,
@@ -5088,19 +4683,6 @@ def install_legacy_task_hooks() -> None:
     _LEGACY_HOOKS_INSTALLED = True
 
 
-def _serialize_live_timestamp(value: datetime | str | None) -> tuple[str, float]:
-    if isinstance(value, datetime):
-        ts = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    elif isinstance(value, str):
-        parsed = pd.to_datetime(value, utc=True, errors="coerce")
-        if pd.isna(parsed):
-            return "", 0.0
-        ts = parsed.to_pydatetime()
-    else:
-        return "", 0.0
-    return ts.isoformat(), float(ts.timestamp())
-
-
 def _stable_payload_signature(payload: Any) -> str:
     try:
         safe_payload = redact_value(payload)
@@ -5409,6 +4991,10 @@ def _serialize_service_payload(service: Service) -> dict[str, Any]:
         # one, which is exactly the ambiguity a heartbeat exists to remove.
         "last_activity_age_seconds": None if age_seconds is None else max(0.0, age_seconds),
         "is_stale": last_activity is None or age_seconds > SERVICE_STALE_AFTER_SECONDS,
+        # Discord signal ingestion was removed: stored discord_bot rows are
+        # retired - nothing runs them, so the UI marks them instead of
+        # showing a RUNNING nothing executes.
+        "retired": service.type == ServiceType.DISCORD_BOT,
         "created_at": service.created_at.isoformat(),
     }
     safe_payload = redact_value(payload)
@@ -5837,293 +5423,6 @@ def _log_live_endpoint_request(endpoint: str, **params: Any) -> None:
         "Live API request params",
         extra={"data": {"endpoint": endpoint, "params": params}},
     )
-
-
-def _iter_live_position_fills(
-    rows: list[dict[str, Any]],
-) -> Iterator[tuple[str, float, float, float, dict[str, Any]]]:
-    """Position-moving fills in execution order: ``(symbol, direction, qty, price, row)``.
-
-    The shared preamble of the realised-PnL walk and the closed-round-trip
-    commission walk (#149): buy/sell rows with a usable quantity and price,
-    sorted by the serialized execution timestamp, symbol upper-cased, and
-    direction ``+1`` for buys / ``-1`` for sells.
-    """
-    ordered_rows = sorted(
-        rows,
-        key=lambda row: _serialize_live_timestamp(row.get("execution_timestamp"))[1],
-    )
-    for row in ordered_rows:
-        symbol = str(row.get("symbol") or "UNKNOWN").upper()
-        action = str(row.get("action") or "").strip().lower()
-        if action == "buy":
-            direction = 1.0
-        elif action == "sell":
-            direction = -1.0
-        else:
-            continue
-
-        quantity = abs(_safe_float(row.get("filled_qty"), 0.0))
-        price = _safe_float(row.get("actual_price"), 0.0)
-        if quantity <= 0.0 or price <= 0.0:
-            continue
-        yield symbol, direction, quantity, price, row
-
-
-def _calculate_realized_live_pnl(
-    rows: list[dict[str, Any]],
-) -> tuple[float, int, int]:
-    positions: dict[str, dict[str, float]] = {}
-    total_pnl = 0.0
-    wins = 0
-    losses = 0
-
-    for symbol, direction, quantity, price, _row in _iter_live_position_fills(rows):
-        delta = quantity * direction
-        state = positions.setdefault(symbol, {"qty": 0.0, "avg": 0.0})
-        current_qty = state["qty"]
-        current_avg = state["avg"]
-
-        if abs(current_qty) < LIVE_POSITION_FLAT_THRESHOLD:
-            state["qty"] = delta
-            state["avg"] = price
-            continue
-
-        if current_qty * delta > 0:
-            combined_qty = abs(current_qty) + abs(delta)
-            if combined_qty > 0:
-                state["avg"] = ((abs(current_qty) * current_avg) + (abs(delta) * price)) / combined_qty
-            state["qty"] = current_qty + delta
-            continue
-
-        closed_qty = min(abs(current_qty), abs(delta))
-        if closed_qty > 0:
-            side_sign = 1.0 if current_qty > 0 else -1.0
-            realized = (price - current_avg) * closed_qty * side_sign
-            total_pnl += realized
-            if realized > 0:
-                wins += 1
-            elif realized < 0:
-                losses += 1
-
-        new_qty = current_qty + delta
-        if abs(new_qty) < LIVE_POSITION_FLAT_THRESHOLD:
-            state["qty"] = 0.0
-            state["avg"] = 0.0
-        elif current_qty * new_qty > 0:
-            state["qty"] = new_qty
-        else:
-            state["qty"] = new_qty
-            state["avg"] = price
-
-    return total_pnl, wins, losses
-
-
-def _live_commission_totals(rows: list[dict[str, Any]]) -> tuple[float | None, int]:
-    """The summed commission of ``rows`` and how many are unknown; the sum is None if any is.
-
-    An unknown (NULL) commission is "the broker has not told us yet" - Alpaca posts crypto fees end
-    of day (#124). Netting it as zero would overstate net PnL, so one unknown row makes the total
-    unknown rather than a smaller number that looks complete.
-    """
-    total = 0.0
-    unknown = 0
-    for row in rows:
-        commission = row.get("commission")
-        if commission is None:
-            unknown += 1
-            continue
-        total += _safe_float(commission, 0.0)
-    return (None if unknown else total), unknown
-
-
-def _closed_round_trip_commission(rows: list[dict[str, Any]]) -> float | None:
-    """Commission attributable to CLOSED round trips only (#149).
-
-    ``net_pnl`` is realised PnL of closed trades minus the fees of exactly
-    those trades, so commissions are attributed per round trip on the SAME
-    average-cost basis as ``_calculate_realized_live_pnl``. Per symbol a
-    pool tracks the open position's signed quantity, the total commission
-    paid to build it (``fee_pool``) and whether any pooled fee is unknown.
-    A same-direction fill adds its whole commission to the pool — that
-    exposure is still open, so its fee stays unrealised. An opposing fill
-    releases the pool's pro-rata share for the closed quantity
-    (``fee_pool * closed / |qty|``, the average fee rate of the open
-    position — the same share average-cost PnL realises on a partial
-    close) plus its own commission on the closed quantity only. A
-    reversal's opening remainder starts a new pool carrying just the
-    remainder's share of the fill's fee, so its fee is netted only if that
-    position later closes. A NULL commission inside the pool taints any
-    close of that exposure, so one unknown fee makes the result ``None``;
-    a NULL fee on exposure still open at the end is simply not netted yet.
-
-    Returns the summed commission of the closed round trips, or ``None``
-    when any fee touching a closed round trip is unknown (NULL commission —
-    the broker has not reported it yet, e.g. an unposted Alpaca ``CFEE``).
-    """
-    state: dict[str, dict[str, Any]] = {}
-    closed_fees = 0.0
-    fees_known = True
-    for symbol, direction, quantity, _price, row in _iter_live_position_fills(rows):
-        commission = row.get("commission")
-        fee = None if commission is None else _safe_float(commission, 0.0)
-        rate = None if fee is None else fee / quantity
-        delta = quantity * direction
-        st = state.setdefault(
-            symbol, {"qty": 0.0, "fee_pool": 0.0, "fee_unknown": False}
-        )
-        current = float(st["qty"])
-        if abs(current) < LIVE_POSITION_FLAT_THRESHOLD:
-            # Flat (or dust): the whole fill opens fresh exposure; any
-            # residual pool belongs to a position the PnL walk already
-            # treats as closed, so it is replaced, not released.
-            st["qty"] = delta
-            st["fee_pool"] = 0.0 if fee is None else fee
-            st["fee_unknown"] = fee is None
-            continue
-        if current * delta > 0:
-            # Same direction: the fill only adds to the open position, so
-            # its fee stays unrealised until that exposure closes.
-            st["qty"] = current + delta
-            st["fee_pool"] = float(st["fee_pool"]) + (0.0 if fee is None else fee)
-            st["fee_unknown"] = bool(st["fee_unknown"]) or fee is None
-            continue
-
-        closed_qty = min(abs(current), quantity)
-        released = float(st["fee_pool"]) * (closed_qty / abs(current))
-        if st["fee_unknown"]:
-            fees_known = False
-        else:
-            closed_fees += released
-        if rate is None:
-            fees_known = False
-        else:
-            closed_fees += rate * closed_qty
-
-        new_qty = current + delta
-        if abs(new_qty) < LIVE_POSITION_FLAT_THRESHOLD:
-            st["qty"] = 0.0
-            st["fee_pool"] = 0.0
-            st["fee_unknown"] = False
-        elif current * new_qty > 0:
-            # Partial close: the remaining exposure keeps the un-released
-            # share of the pool (and its unknown flag).
-            st["qty"] = new_qty
-            st["fee_pool"] = float(st["fee_pool"]) - released
-        else:
-            # Reversal: the remainder is a fresh position opened by this
-            # fill, so its pool carries only the remainder's share of the
-            # fill's fee and its own unknown flag.
-            st["qty"] = new_qty
-            st["fee_pool"] = 0.0 if rate is None else rate * (quantity - closed_qty)
-            st["fee_unknown"] = rate is None
-
-    return None if not fees_known else closed_fees
-
-
-def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
-    """How many buy/sell fills carry real quantity at an unusable price (#124, review of #143).
-
-    Such a fill (stored at 0.0 with `sent_bad`, `absent` or `derived_unavailable`, served as
-    `actual_price: None`) still moved the position. `_calculate_realized_live_pnl` cannot price
-    it, so every realized number after it is unknown rather than a smaller real number.
-    """
-    count = 0
-    for row in rows:
-        action = str(row.get("action") or "").strip().lower()
-        if action not in ("buy", "sell") or abs(_safe_float(row.get("filled_qty"), 0.0)) <= 0.0:
-            continue
-        if not execution_price_is_usable(row.get("actual_price"), row.get("actual_price_observed")):
-            count += 1
-    return count
-
-
-def _live_account_stats_payload(account_id: str) -> dict[str, Any]:
-    balances, execution_rows = load_live_account_stats_inputs(account_id)
-
-    total_pnl_realized, wins, losses = _calculate_realized_live_pnl(execution_rows)
-    # A fill at an unknown price makes realized PnL unknown, like an unknown fee makes net PnL
-    # unknown: never a 0.0 price.
-    price_unknown_count = _live_unpriced_fill_count(execution_rows)
-    pnl_complete = price_unknown_count == 0
-    # `total_pnl` is gross (price PnL of closed round trips). Net PnL (#149)
-    # subtracts only the commissions attributable to those SAME closed
-    # round trips — entry fees released at the open position's average fee
-    # rate plus each exit fill's fee on the closed quantity — never the
-    # fees of positions still open. US equity regulatory fees on sales (SEC fee /
-    # FINRA TAF) are deliberately NOT modelled: they are fractions of a
-    # cent to a few cents per sale (TAF capped per trade), Alpaca does not
-    # break them out per execution, and net PnL therefore slightly
-    # overstates the true net on equity round trips by those small amounts.
-    closed_commission = _closed_round_trip_commission(execution_rows)
-    # `total_commission`/`commission_unknown_count` still describe ALL
-    # executions (open legs included) for transparency; they no longer
-    # gate `net_pnl`, whose completeness is `closed_commission is not None`.
-    total_commission, commission_unknown_count = _live_commission_totals(execution_rows)
-    net_pnl = (
-        round(total_pnl_realized - closed_commission, 2)
-        if closed_commission is not None and pnl_complete
-        else None
-    )
-    # Win rate denominators are closed round trips (a win or a loss), never raw
-    # execution rows: partial fills would otherwise deflate the ratio.
-    total_trades = wins + losses
-    win_rate = (wins / total_trades * 100.0) if total_trades else 0.0
-    # The counts come from the same walk as `total_pnl`, so they are just as incomplete when a
-    # fill's price is unknown: report them as unknown, never as a measured win or loss.
-    win_loss_fields: dict[str, Any] = (
-        {
-            "total_trades": total_trades,
-            "winning_trades": wins,
-            "losing_trades": losses,
-            "win_rate": round(win_rate, 2),
-        }
-        if pnl_complete
-        else {
-            "total_trades": None,
-            "winning_trades": None,
-            "losing_trades": None,
-            "win_rate": None,
-        }
-    )
-
-    max_drawdown = 0.0
-    max_drawdown_pct = 0.0
-    peak_balance = 0.0
-    current_balance = 0.0
-    current_equity = 0.0
-    for record in balances:
-        balance_value = float(record.balance)
-        equity_value = float(record.equity)
-        current_balance = balance_value
-        current_equity = equity_value
-        peak_balance = max(peak_balance, balance_value)
-        if peak_balance > 0:
-            max_drawdown = max(max_drawdown, peak_balance - balance_value)
-            drawdown = ((peak_balance - balance_value) / peak_balance) * 100.0
-            max_drawdown_pct = max(max_drawdown_pct, drawdown)
-
-    return {
-        "account_id": account_id,
-        **win_loss_fields,
-        "total_pnl": round(total_pnl_realized, 2) if pnl_complete else None,
-        "pnl_complete": pnl_complete,
-        "price_unknown_count": price_unknown_count,
-        "total_commission": (
-            round(total_commission, 2) if total_commission is not None else None
-        ),
-        "commission_unknown_count": commission_unknown_count,
-        "net_pnl": net_pnl,
-        # Complete means the closed-round-trip basis is fully known: every
-        # fee touching a CLOSED trade is priced. An unknown fee on a
-        # still-open position does not block it (it is not netted anyway);
-        # `commission_unknown_count` still reports it.
-        "net_pnl_complete": net_pnl is not None,
-        "max_drawdown": round(max_drawdown, 2),
-        "max_drawdown_pct": round(max_drawdown_pct, 2),
-        "current_balance": round(current_balance, 2),
-        "current_equity": round(current_equity, 2),
-    }
 
 
 def _ensure_live_account_for_deployment(account_id: str) -> dict[str, Any]:
@@ -7019,47 +6318,63 @@ def _compute_portfolio_contributions(
     return contributions
 
 
-def _empty_contribution_metrics() -> dict[str, float]:
+def _empty_contribution_metrics() -> dict[str, float | None]:
+    # None, not 0/1: a component with no linked stats has *unmeasured* metrics,
+    # and the fold must skip them rather than average a fabricated zero in.
     return {
-        "sharpe_ratio": 0.0,
-        "psr": 0.0,
-        "p_value": 1.0,
-        "max_drawdown": 0.0,
-        "win_rate": 0.0,
-        "cagr": 0.0,
-        "total_return": 0.0,
+        "sharpe_ratio": None,
+        "psr": None,
+        "p_value": None,
+        "max_drawdown": None,
+        "win_rate": None,
+        "cagr": None,
+        "total_return": None,
     }
 
 
 def _collect_component_contribution_metrics(
     components: list[dict[str, Any]],
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, float | None]]:
     """Load per-component stats from the linked backtest results."""
-    component_metrics: dict[str, dict[str, float]] = {}
+    component_metrics: dict[str, dict[str, float | None]] = {}
     for component in components:
         component_id = str(component.get("component_id") or "").strip()
         if not component_id:
             continue
         raw_win_rate = _normalize_win_rate(component.get("win_rate"))
         metrics = _empty_contribution_metrics()
-        metrics["win_rate"] = raw_win_rate if raw_win_rate is not None else 0.0
+        metrics["win_rate"] = raw_win_rate
         backtest_id = str(component.get("backtest_id") or "").strip()
         if backtest_id:
             result = _load_result(backtest_id)
             if result is not None:
                 try:
                     raw = legacy_viewer._canonical_stats_from_result(result)
-                    max_drawdown = abs(
-                        _safe_float(raw.get("max_drawdown_pct"), _safe_float(raw.get("max_drawdown"), 0.0))
-                    )
+                    if "max_drawdown_pct" in raw:
+                        drawdown_value = _optional_float(
+                            resolve_defined_stat(raw, "max_drawdown_pct", None)
+                        )
+                    else:
+                        drawdown_value = _optional_float(raw.get("max_drawdown"))
                     metrics = {
-                        "sharpe_ratio": _safe_float(raw.get("sharpe_ratio"), 0.0),
-                        "psr": _safe_float(raw.get("psr"), 0.0),
-                        "p_value": _safe_float(raw.get("p_value"), 1.0),
-                        "max_drawdown": max_drawdown,
-                        "win_rate": _normalize_win_rate(raw.get("win_rate")) or 0.0,
-                        "cagr": _safe_float(raw.get("cagr"), 0.0),
-                        "total_return": _safe_float(raw.get("total_return"), 0.0),
+                        # resolve_defined_stat honours undefined_metrics: a QS
+                        # failure publishes sharpe_ratio as null and named, so
+                        # the contribution fold skips it instead of averaging 0.
+                        "sharpe_ratio": _optional_float(
+                            resolve_defined_stat(raw, "sharpe_ratio", None)
+                        ),
+                        "psr": _optional_float(resolve_defined_stat(raw, "psr", None)),
+                        "p_value": _optional_float(resolve_defined_stat(raw, "p_value", None)),
+                        "max_drawdown": (
+                            abs(drawdown_value) if drawdown_value is not None else None
+                        ),
+                        "win_rate": _normalize_win_rate(
+                            resolve_defined_stat(raw, "win_rate", None)
+                        ),
+                        "cagr": _optional_float(resolve_defined_stat(raw, "cagr", None)),
+                        "total_return": _optional_float(
+                            resolve_defined_stat(raw, "total_return", None)
+                        ),
                     }
                 except Exception as exc:
                     logger.warning(
@@ -7100,7 +6415,6 @@ def _new_contribution_bucket(
         "pnl_total": 0.0,
         "pnl_contribution": 0.0,
         "pnl_contribution_pct": 0.0,
-        "metric_weight": 0.0,
         "sharpe_sum": 0.0,
         "psr_sum": 0.0,
         "p_value_sum": 0.0,
@@ -7108,6 +6422,13 @@ def _new_contribution_bucket(
         "win_rate_sum": 0.0,
         "cagr_sum": 0.0,
         "total_return_sum": 0.0,
+        "sharpe_weight": 0.0,
+        "psr_weight": 0.0,
+        "p_value_weight": 0.0,
+        "max_drawdown_weight": 0.0,
+        "win_rate_weight": 0.0,
+        "cagr_weight": 0.0,
+        "total_return_weight": 0.0,
     }
 
 
@@ -7168,7 +6489,10 @@ def _derived_contribution(
 
 
 def _fold_contribution_values(
-    bucket: dict[str, Any], component: dict[str, Any], metrics: dict[str, float], weight: float
+    bucket: dict[str, Any],
+    component: dict[str, Any],
+    metrics: dict[str, float | None],
+    weight: float,
 ) -> None:
     return_contribution = _derived_contribution(
         component.get("return_contribution"),
@@ -7185,31 +6509,48 @@ def _fold_contribution_values(
     )
 
 
+#: Metrics folded per-component into a weighted group average. ``None`` means
+#: unmeasured: it is skipped for THAT metric only, so an unknown Sharpe does
+#: not drag the group's Sharpe to 0 while its measured siblings still count.
+_FOLDABLE_CONTRIBUTION_METRICS = (
+    "sharpe_ratio",
+    "psr",
+    "p_value",
+    "max_drawdown",
+    "win_rate",
+    "cagr",
+    "total_return",
+)
+
+
 def _fold_metric_sums(
-    bucket: dict[str, Any], metrics: dict[str, float], weight: float
+    bucket: dict[str, Any], metrics: dict[str, float | None], weight: float
 ) -> None:
     """Accumulate weighted metric sums into the group bucket."""
     metric_weight = max(weight, 0.000001)
-    bucket["metric_weight"] = _safe_float(bucket.get("metric_weight"), 0.0) + metric_weight
-    bucket["sharpe_sum"] = _safe_float(bucket.get("sharpe_sum"), 0.0) + _safe_float(
-        metrics.get("sharpe_ratio"), 0.0
-    ) * metric_weight
-    bucket["psr_sum"] = _safe_float(bucket.get("psr_sum"), 0.0) + _safe_float(
-        metrics.get("psr"), 0.0
-    ) * metric_weight
-    bucket["p_value_sum"] = _safe_float(bucket.get("p_value_sum"), 0.0) + _safe_float(
-        metrics.get("p_value"), 1.0
-    ) * metric_weight
-    bucket["max_drawdown_sum"] = _safe_float(bucket.get("max_drawdown_sum"), 0.0) + abs(
-        _safe_float(metrics.get("max_drawdown"), 0.0)
-    ) * metric_weight
-    bucket["win_rate_sum"] = _safe_float(bucket.get("win_rate_sum"), 0.0) + (
-        _normalize_win_rate(metrics.get("win_rate")) or 0.0
-    ) * metric_weight
-    bucket["cagr_sum"] = _safe_float(bucket.get("cagr_sum"), 0.0) + _safe_float(metrics.get("cagr"), 0.0) * metric_weight
-    bucket["total_return_sum"] = _safe_float(bucket.get("total_return_sum"), 0.0) + _safe_float(
-        metrics.get("total_return"), 0.0
-    ) * metric_weight
+    for key in _FOLDABLE_CONTRIBUTION_METRICS:
+        numeric = _optional_float(metrics.get(key))
+        if numeric is None:
+            continue
+        if key == "max_drawdown":
+            numeric = abs(numeric)
+        bucket[f"{key}_sum"] = _safe_float(bucket.get(f"{key}_sum"), 0.0) + numeric * metric_weight
+        bucket[f"{key}_weight"] = (
+            _safe_float(bucket.get(f"{key}_weight"), 0.0) + metric_weight
+        )
+
+
+def _folded_metric(bucket: dict[str, Any], key: str) -> float | None:
+    """Weighted mean of one folded metric, or None when nothing was measured.
+
+    The denominator MUST be the per-metric ``{key}_weight`` accumulated only
+    over components that measured ``key`` — never a bucket-wide weight, or an
+    unmeasured metric would be averaged in as 0.
+    """
+    weight = _safe_float(bucket.get(f"{key}_weight"), 0.0)
+    if weight <= 0:
+        return None
+    return _safe_float(bucket.get(f"{key}_sum"), 0.0) / weight
 
 
 def _accumulate_trade_pnls(
@@ -7270,13 +6611,13 @@ def _portfolio_contribution_payload(
     drawdown_pct = 0.0 if total_drawdown == 0 else (drawdown_value / total_drawdown) * 100.0
     pnl_value = _safe_float(bucket.get("pnl_total"), 0.0)
     pnl_pct = 0.0 if total_pnl == 0 else (pnl_value / total_pnl) * 100.0
-    metric_weight = _safe_float(bucket.get("metric_weight"), 0.0) or 1.0
-    sharpe_ratio = _safe_float(bucket.get("sharpe_sum"), 0.0) / metric_weight
-    psr = _safe_float(bucket.get("psr_sum"), 0.0) / metric_weight
-    p_value = _safe_float(bucket.get("p_value_sum"), 1.0) / metric_weight
-    max_drawdown = _safe_float(bucket.get("max_drawdown_sum"), 0.0) / metric_weight
-    metric_win_rate = _safe_float(bucket.get("win_rate_sum"), 0.0) / metric_weight
-    cagr = _safe_float(bucket.get("cagr_sum"), 0.0) / metric_weight
+    sharpe_ratio = _folded_metric(bucket, "sharpe_ratio")
+    psr = _folded_metric(bucket, "psr")
+    p_value = _folded_metric(bucket, "p_value")
+    max_drawdown = _folded_metric(bucket, "max_drawdown")
+    metric_win_rate = _folded_metric(bucket, "win_rate")
+    cagr = _folded_metric(bucket, "cagr")
+    total_return = _folded_metric(bucket, "total_return")
     display_value = _portfolio_contribution_display_value(
         bucket, group, str(bucket.get("group_value") or "")
     )
@@ -7294,13 +6635,16 @@ def _portfolio_contribution_payload(
         "drawdown_contribution": round(drawdown_value, 8),
         "drawdown_contribution_pct": round(drawdown_pct, 3),
         "trade_count": trade_count,
-        "win_rate": round(metric_win_rate * 100.0, 2),
+        "win_rate": (
+            round(metric_win_rate * 100.0, 2) if metric_win_rate is not None else None
+        ),
         "wins": wins,
         "sharpe_ratio": _round_optional(sharpe_ratio, 6),
         "psr": _round_optional(psr, 6),
         "p_value": _round_optional(p_value, 6),
-        "max_drawdown": round(max_drawdown, 6),
-        "cagr": round(cagr, 6),
+        "max_drawdown": _round_optional(max_drawdown, 6),
+        "cagr": _round_optional(cagr, 6),
+        "total_return": _round_optional(total_return, 6),
         "pnl_total": round(pnl_value, 6),
         "pnl_contribution": round(pnl_value, 6),
         "pnl_contribution_pct": round(pnl_pct, 3),
@@ -7912,66 +7256,6 @@ def _infer_symbol_category(path_value: str, fallback_asset_class: str) -> str:
     return (fallback_asset_class or "other").lower()
 
 
-_TIMEFRAME_REGEX = r"(?:tick|mn1|(?:\d+)?(?:s|sec|m|min|h|d|w|mo)|[smhdw]\d+)"
-_TIMEFRAME_PATTERN = re.compile(rf"^{_TIMEFRAME_REGEX}$", re.IGNORECASE)
-_SEGMENTED_TIMEFRAME_PATTERN = re.compile(
-    rf"^(?P<timeframe>{_TIMEFRAME_REGEX})(?:[_-].+)$",
-    re.IGNORECASE,
-)
-_SYMBOL_PREFIXED_TIMEFRAME_PATTERN = re.compile(
-    rf"^(?P<symbol>.+?)[_-](?P<timeframe>{_TIMEFRAME_REGEX})(?:[_-](?P<segment>.+))?$",
-    re.IGNORECASE,
-)
-
-
-def _looks_like_timeframe(value: str) -> bool:
-    normalized = str(value or "").strip().lower()
-    return bool(normalized) and bool(_TIMEFRAME_PATTERN.match(normalized))
-
-
-def _extract_timeframe_and_segment(stem: str) -> tuple[str | None, str | None]:
-    normalized = str(stem or "").strip()
-    if not normalized:
-        return None, None
-    if _looks_like_timeframe(normalized):
-        return normalize_timeframe(normalized), None
-
-    segmented_match = _SEGMENTED_TIMEFRAME_PATTERN.match(normalized)
-    if segmented_match is None:
-        return None, None
-
-    timeframe = normalize_timeframe(str(segmented_match.group("timeframe") or ""))
-    separator_index = len(timeframe)
-    segment = (
-        normalized[separator_index + 1 :].strip()
-        if len(normalized) > separator_index + 1
-        else ""
-    )
-    return timeframe, (segment or None)
-
-
-def _extract_symbol_timeframe_and_segment(
-    stem: str,
-) -> tuple[str | None, str | None, str | None]:
-    normalized = str(stem or "").strip()
-    if not normalized:
-        return None, None, None
-
-    timeframe, segment = _extract_timeframe_and_segment(normalized)
-    if timeframe is not None:
-        return None, timeframe, segment
-
-    prefixed_match = _SYMBOL_PREFIXED_TIMEFRAME_PATTERN.match(normalized)
-    if prefixed_match is None:
-        return None, None, None
-
-    symbol = str(prefixed_match.group("symbol") or "").strip()
-    timeframe_value = normalize_timeframe(str(prefixed_match.group("timeframe") or "").strip())
-    segment_value = str(prefixed_match.group("segment") or "").strip()
-    if not symbol or not timeframe_value:
-        return None, None, None
-    return symbol, timeframe_value, (segment_value or None)
-
 
 def _format_catalog_date(value: object) -> str | None:
     if value is None:
@@ -8090,63 +7374,6 @@ def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     return summary
 
 
-def _parse_ohlcv_path(parquet_path: Path, ohlcv_root: Path) -> dict[str, Any] | None:
-    try:
-        rel = parquet_path.relative_to(ohlcv_root)
-    except ValueError:
-        return None
-
-    parts = rel.parts
-    if len(parts) < 3:
-        return None
-
-    source = parts[0]
-    asset_class = parts[1]
-    stem = parquet_path.stem
-    stem_symbol, timeframe, segment = _extract_symbol_timeframe_and_segment(stem)
-    region: str | None = None
-
-    if len(parts) >= 5:
-        region = parts[-3]
-        symbol = parts[-2]
-        timeframe_value = timeframe or "1d"
-    elif len(parts) == 4:
-        parent = parts[-2]
-        if timeframe:
-            timeframe_value = timeframe
-            if stem_symbol and stem_symbol.lower() != parent.lower():
-                region = parent
-                symbol = stem_symbol
-            else:
-                symbol = parent
-        else:
-            region = parent
-            symbol = stem
-            timeframe_value = "1d"
-    else:
-        if timeframe and stem_symbol:
-            symbol = stem_symbol
-            timeframe_value = timeframe
-        elif timeframe:
-            return None
-        else:
-            symbol = stem
-            timeframe_value = "1d"
-
-    entry: dict[str, Any] = {
-        "source": source,
-        "asset_class": asset_class,
-        "symbol": symbol,
-        "timeframe": normalize_timeframe(timeframe_value),
-        "path": str(parquet_path),
-    }
-    if region:
-        entry["region"] = region
-    if segment:
-        entry["segment"] = segment
-    return entry
-
-
 def _scan_single_file_ohlcv_entries(
     metadata_by_path: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -8158,46 +7385,65 @@ def _scan_single_file_ohlcv_entries(
         catalog_entries, _ = _load_catalog_ohlcv_entries()
         metadata_by_path = _catalog_metadata_by_path(catalog_entries)
 
+    try:
+        datasets = ohlcv_store.list_datasets(DATA_DIR)
+    except Exception as exc:
+        logger.warning("Could not list OHLCV datasets: %s", exc)
+        return []
+
     entries: list[dict[str, Any]] = []
-    for parquet_path in sorted(ohlcv_root.rglob("*.parquet")):
-        parsed = _parse_ohlcv_path(parquet_path, ohlcv_root)
-        if parsed is None:
-            continue
+    for dataset in datasets:
+        for parquet_path in sorted(dataset.segments):
+            if not parquet_path.is_file() or parquet_path.is_symlink():
+                continue
+            segment = ohlcv_store.segment_for_path(DATA_DIR, parquet_path)
+            parsed: dict[str, Any] = {
+                "source": dataset.source,
+                "asset_class": dataset.asset_class,
+                "symbol": dataset.symbol,
+                "timeframe": dataset.timeframe,
+                "path": str(parquet_path),
+            }
+            if dataset.region:
+                parsed["region"] = dataset.region
+            if segment:
+                parsed["segment"] = segment
 
-        path_key = str(parquet_path)
-        cached_entry = metadata_by_path.get(path_key)
+            path_key = str(parquet_path)
+            cached_entry = metadata_by_path.get(path_key)
 
-        try:
-            file_mtime = os.path.getmtime(parquet_path)
-        except OSError:
-            file_mtime = None
-
-        used_cached_summary = False
-        if (
-            file_mtime is not None
-            and _should_reuse_cached_parquet_entry(cached_entry, file_mtime)
-            and isinstance(cached_entry, dict)
-        ):
-            for key in ("rows", "size_bytes", "columns", "start", "end", "last_updated"):
-                if cached_entry.get(key) is not None:
-                    parsed[key] = cached_entry.get(key)
-            used_cached_summary = True
-
-        if not used_cached_summary:
             try:
-                parsed.update(_read_parquet_summary(parquet_path))
-            except (OSError, ValueError, KeyError) as exc:
-                logger.warning("Could not read date range from %s: %s", parquet_path, exc)
-
-        if parsed.get("size_bytes") is None:
-            try:
-                parsed["size_bytes"] = os.path.getsize(parquet_path)
+                file_mtime = os.path.getmtime(parquet_path)
             except OSError:
-                parsed["size_bytes"] = 0
+                file_mtime = None
 
-        entries.append(parsed)
+            used_cached_summary = False
+            if (
+                file_mtime is not None
+                and _should_reuse_cached_parquet_entry(cached_entry, file_mtime)
+                and isinstance(cached_entry, dict)
+            ):
+                for key in ("rows", "size_bytes", "columns", "start", "end", "last_updated"):
+                    if cached_entry.get(key) is not None:
+                        parsed[key] = cached_entry.get(key)
+                used_cached_summary = True
+
+            if not used_cached_summary:
+                try:
+                    parsed.update(_read_parquet_summary(parquet_path))
+                except (OSError, ValueError, KeyError) as exc:
+                    logger.warning("Could not read date range from %s: %s", parquet_path, exc)
+
+            if parsed.get("size_bytes") is None:
+                try:
+                    parsed["size_bytes"] = os.path.getsize(parquet_path)
+                except OSError:
+                    parsed["size_bytes"] = 0
+
+            entries.append(parsed)
 
     return entries
+
 
 
 def _cached_catalog_ohlcv_entries() -> list[dict[str, Any]]:
@@ -8532,7 +7778,7 @@ def _is_forex_symbol(symbol: str) -> bool:
         return True
 
     try:
-        from data_tools.downloaders.dukascopy_native import SYMBOL_CONFIG
+        from data_tools.dukascopy.native import SYMBOL_CONFIG
 
         known_forex_symbols = {
             key.upper()
@@ -8548,7 +7794,7 @@ def _is_forex_symbol(symbol: str) -> bool:
 def _is_dukascopy_symbol(symbol: str) -> bool:
     normalized_symbol = str(symbol or "").strip().upper()
     try:
-        from data_tools.downloaders.dukascopy_native import SYMBOL_CONFIG
+        from data_tools.dukascopy.native import SYMBOL_CONFIG
 
         return normalized_symbol in {key.upper() for key in SYMBOL_CONFIG}
     except Exception:
@@ -8687,9 +7933,9 @@ def _download_missing_ohlcv_data(
         return
 
     if selected_source in {"dukascopy", "jforex"}:
-        from data_tools.downloaders.dukascopy_native import DukascopyNativeDownloader
+        from data_tools.dukascopy.native import DukascopyDownloader
 
-        downloader = DukascopyNativeDownloader()
+        downloader = DukascopyDownloader()
         downloader.download(
             symbol=normalized_symbol,
             timeframe=normalized_timeframe,
@@ -8982,6 +8228,29 @@ def _normalize_ohlcv_validation(
     return normalized_validation
 
 
+#: Manifest ``asset_class`` → overview category name. Store paths carry no
+#: asset-class segment, so ``_categorize_path`` alone cannot classify them.
+_ASSET_CLASS_CATEGORIES = {
+    "equity": "Equities",
+    "equities": "Equities",
+    "stock": "Equities",
+    "stocks": "Equities",
+    "etf": "ETFs",
+    "etfs": "ETFs",
+    "forex": "Forex",
+    "metals": "Metals",
+    "metal": "Metals",
+    "indices": "Indices",
+    "index": "Indices",
+    "idx": "Indices",
+    "energy": "Energy",
+    "crypto": "Crypto",
+    "rates": "Rates",
+    "earnings": "Earnings",
+    "options": "Options",
+}
+
+
 def _aggregate_ohlcv_entry_payload(
     entry: dict[str, Any],
     *,
@@ -8989,7 +8258,10 @@ def _aggregate_ohlcv_entry_payload(
     include_size_bytes: bool = False,
 ) -> dict[str, Any]:
     path_value = str(entry.get("path") or "")
-    category = _categorize_path(path_value) if include_category else ""
+    asset_class = str(entry.get("asset_class") or "").strip().lower()
+    category = (
+        _ASSET_CLASS_CATEGORIES.get(asset_class) or _categorize_path(path_value)
+    ) if include_category else ""
     start_value = entry.get("start") or entry.get("start_date")
     end_value = entry.get("end") or entry.get("end_date")
     size_bytes = _entry_size_bytes(entry)
@@ -9117,14 +8389,10 @@ async def list_signal_processors() -> list[dict[str, str]]:
 def _codegen_gate_strategy_path(relative_file: str) -> Path:
     """Resolve a strategy relative file inside the strategies dir (traversal-safe)."""
     normalized = str(relative_file or "").strip()
-    if not normalized or ".." in normalized or normalized.startswith("/"):
-        raise _invalid_strategy_file_path_error()
-    candidate = (STRATEGIES_DIR / normalized).resolve()
     try:
-        candidate.relative_to(STRATEGIES_DIR.resolve())
-    except ValueError:
+        return safe_join(STRATEGIES_DIR, normalized)
+    except PathContainmentError:
         raise _invalid_strategy_file_path_error() from None
-    return candidate
 
 
 def _invalid_strategy_file_path_error() -> HTTPException:
@@ -9236,30 +8504,28 @@ def _contained_in_results_dir(path: Path) -> bool:
     The directory itself is refused: it is contained, and handing it out would
     send a caller (or a response) at a directory instead of a file.
     """
-    base = MATRIX_RESULTS_DIR.resolve()
-    return path != base and path.is_relative_to(base)
+    try:
+        safe_join(MATRIX_RESULTS_DIR, path, allow_absolute=True)
+    except PathContainmentError:
+        return False
+    return True
 
 
 def _matrix_result_path(filename: str) -> Path:
     """Return the resolved path of a matrix result file inside MATRIX_RESULTS_DIR.
 
     Separator and drive forms are refused up front so the same input is rejected
-    on Linux, Windows and macOS alike. The candidate is then resolved (following
-    symlinks) and must stay inside the resolved results directory (#155).
+    on Linux, Windows and macOS alike; containment itself is
+    :func:`shared.paths.safe_join`'s decision, which resolves symlinks and keeps
+    the candidate inside the resolved results directory (#155).
     """
     normalized = str(filename or "").strip()
-    if (
-        not normalized
-        or ".." in normalized
-        or normalized.startswith("/")
-        or "\\" in normalized
-        or ":" in normalized
-    ):
+    if not normalized or "\\" in normalized or ":" in normalized:
         raise HTTPException(status_code=400, detail="Invalid matrix filename")
-    resolved = (MATRIX_RESULTS_DIR / normalized).resolve()
-    if not _contained_in_results_dir(resolved):
-        raise HTTPException(status_code=400, detail="Invalid matrix filename")
-    return resolved
+    try:
+        return safe_join(MATRIX_RESULTS_DIR, normalized)
+    except PathContainmentError:
+        raise HTTPException(status_code=400, detail="Invalid matrix filename") from None
 
 
 class _CheckedMatrixResult(NamedTuple):
@@ -11186,7 +10452,12 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
 
     engine = str(payload.engine or "native").strip() or "native"
     if engine.casefold() == "native":
-        parameter_errors = native_strategy_parameter_errors(strategy_path, params)
+        try:
+            parameter_errors = native_strategy_parameter_errors(strategy_path, params)
+        except ValueError as exc:
+            # Unreadable/non-literal STRATEGY_META is a client-fixable refusal,
+            # not a server fault.
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if parameter_errors:
             raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
     timeframe = normalize_timeframe(str(payload.timeframe or "1d"))
@@ -12025,7 +11296,8 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                     "default_sl_atr_multiplier": 2.0,
                 }
                 if max_notional_per_trade is not None:
-                    # #240: unset keeps the RiskConfig default (0.20).
+                    # #240/N01: unset stays None on the RiskConfig — replay
+                    # resolves it to the declared-leverage bound.
                     risk_config_kwargs["max_notional_per_trade"] = max_notional_per_trade
                 adapter = SignalReplayAdapter(
                     risk_config=RiskConfig(**risk_config_kwargs),
@@ -12472,9 +11744,19 @@ async def list_portfolios(
     normalized_order = _normalize_order(order, default="desc")
     summaries = _snapshot_portfolio_meta_cache()
     summaries = _filter_portfolios_by_name(summaries, name)
+    descending = normalized_order == "desc"
+    if normalized_sort in _PORTFOLIO_MEASURED_SORT_FIELDS:
+        # Unmeasured metrics sort last in BOTH directions (never as 0.0).
+        summaries.sort(key=lambda item: str(item.get("id") or ""), reverse=descending)
+        summaries.sort(
+            key=lambda item: _measured_last_sort_key(
+                _portfolio_sort_key(item, normalized_sort), descending=descending
+            )
+        )
+        return summaries
     summaries.sort(
         key=lambda item: (_portfolio_sort_key(item, normalized_sort), str(item.get("id") or "")),
-        reverse=normalized_order == "desc",
+        reverse=descending,
     )
     return summaries
 
@@ -13479,6 +12761,14 @@ async def get_services_endpoint(
 
 @app.post("/api/services", status_code=201)
 async def create_service_endpoint(payload: ServiceCreateRequest) -> dict[str, Any]:
+    if str(payload.type or "").strip().lower() == ServiceType.DISCORD_BOT.value:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "service type 'discord_bot' is retired: Discord signal ingestion "
+                "was removed and nothing can run one"
+            ),
+        )
     try:
         service = Service(
             name=str(payload.name or "").strip(),
@@ -13702,62 +12992,24 @@ async def create_verification_evidence(
         raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
 
 
-async def _resolve_live_deployment_signal_source(
+def _resolve_live_deployment_signal_source(
     *,
-    signal_source_type: str,
     strategy_name: str,
     symbols: list[str],
-    symbol_filter: list[str],
-    signal_source_id: str,
     signal_config_payload: dict[str, Any],
 ) -> tuple[str, list[str], str, list[str], dict[str, Any]]:
-    """Validate/normalize the signal-source inputs for a live deployment."""
-    if signal_source_type == "internal":
-        if not strategy_name:
-            raise HTTPException(status_code=400, detail="strategy_name is required for internal signal source")
-        if not symbols:
-            raise HTTPException(status_code=400, detail="At least one symbol is required")
-        return "", [], strategy_name, symbols, signal_config_payload
+    """Validate/normalize the signal-source inputs for a live deployment.
 
-    matched_service: Service | None = None
-    if signal_source_id:
-        discord_services = await asyncio.to_thread(
-            list_services,
-            service_type=ServiceType.DISCORD_BOT,
-        )
-        matched_service = next(
-            (
-                service
-                for service in discord_services
-                if str(service.name or "").strip().lower() == signal_source_id.lower()
-            ),
-            None,
-        )
-        if matched_service is None:
-            raise HTTPException(status_code=404, detail="Discord signal source service not found")
-        signal_source_id = matched_service.name
-    elif not str(signal_config_payload.get("channel_id") or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="signal_source_id is required for discord signal source",
-        )
+    Only ``internal`` remains: Discord signal ingestion was removed
+    (maintainer decision 2026-11-26) and the endpoint refuses ``discord``
+    before this runs. ``signal_source_id`` and ``symbol_filter`` come back
+    empty: they belonged to the retired Discord routing inputs.
+    """
     if not strategy_name:
-        strategy_name = (
-            f"discord::{signal_source_id.lower()}"
-            if signal_source_id
-            else "discord::legacy"
-        )
-    if not symbols and symbol_filter:
-        symbols = list(symbol_filter)
+        raise HTTPException(status_code=400, detail="strategy_name is required for internal signal source")
     if not symbols:
-        symbols = ["*"]
-    if signal_source_id:
-        signal_config_payload.setdefault("service_name", signal_source_id)
-    if matched_service and isinstance(matched_service.config, dict):
-        channel_id = str(matched_service.config.get("channel_id") or "").strip()
-        if channel_id and not str(signal_config_payload.get("channel_id") or "").strip():
-            signal_config_payload["channel_id"] = channel_id
-    return signal_source_id, symbol_filter, strategy_name, symbols, signal_config_payload
+        raise HTTPException(status_code=400, detail="At least one symbol is required")
+    return "", [], strategy_name, symbols, signal_config_payload
 
 
 @app.get(LIVE_DEPLOYMENTS_PATH)
@@ -13810,7 +13062,7 @@ async def get_live_dashboard() -> dict[str, Any]:
     # serially awaiting a full stats+trades scan per account.
     stats_list = await asyncio.gather(
         *(
-            asyncio.to_thread(_live_account_stats_payload, account.id)
+            asyncio.to_thread(live_stats.live_account_stats_payload, account.id)
             for account in accounts
         )
     )
@@ -14080,8 +13332,8 @@ def _validate_live_deployment_route(
     identifier spaces, and comparing the local id would reject every correctly
     routed deployment.
     """
-    from live_runner.credential_env import load_accounts_env_values
-    from live_runner.service_discovery import DEFAULT_ACCOUNTS_ENV
+    from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+    from live_runner.accounts_env import load as load_accounts_env_values
 
     try:
         accounts_env_values = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
@@ -14109,7 +13361,12 @@ def _validate_live_deployment_route(
 @app.post(
     LIVE_DEPLOYMENTS_PATH,
     status_code=201,
-    responses={409: {"description": "The deployment is refused by the promotion gate (#165)"}},
+    responses={
+        400: {
+            "description": "The payload is refused (retired source, bad fields or config)"
+        },
+        409: {"description": "The deployment is refused by the promotion gate (#165)"},
+    },
 )
 async def create_live_deployment_endpoint(
     payload: LiveDeploymentCreateRequest,
@@ -14127,8 +13384,13 @@ async def create_live_deployment_endpoint(
         signal_source_id=payload.signal_source_id,
         symbol_filter=payload.symbol_filter,
     )
-    if signal_source_type not in {"internal", "discord"}:
-        raise HTTPException(status_code=400, detail="signal_source_type must be 'discord' or 'internal'")
+    if signal_source_type == "discord":
+        raise HTTPException(
+            status_code=400,
+            detail="signal_source 'discord' is retired: Discord signal ingestion was removed",
+        )
+    if signal_source_type != "internal":
+        raise HTTPException(status_code=400, detail="signal_source_type must be 'internal'")
 
     account_payload = await asyncio.to_thread(_ensure_live_account_for_deployment, payload.account_id)
     inferred_broker = str(account_payload.get("broker", "")).strip().lower()
@@ -14162,12 +13424,9 @@ async def create_live_deployment_endpoint(
         strategy_name,
         symbols,
         signal_config_payload,
-    ) = await _resolve_live_deployment_signal_source(
-        signal_source_type=signal_source_type,
+    ) = _resolve_live_deployment_signal_source(
         strategy_name=strategy_name,
         symbols=symbols,
-        symbol_filter=symbol_filter,
-        signal_source_id=signal_source_id,
         signal_config_payload=signal_config_payload,
     )
 
@@ -14434,9 +13693,9 @@ async def update_live_deployment_status_endpoint(
             )
 
         # Check what can actually trade before spending a broker round-trip on
-        # it. An internal-source deployment has no live evaluator, so no account
-        # verification can make it capable of trading, and a 409 naming that
-        # reason is far more actionable than a broker error.
+        # it. An internal-source deployment has no viewer arm path, so no
+        # account verification can make it capable of trading, and a 409 naming
+        # that reason is far more actionable than a broker error.
         source_type = str(deployment.signal_source_type or "").strip().lower()
         if source_type == "internal":
             await _audit_live_control(
@@ -14455,9 +13714,45 @@ async def update_live_deployment_status_endpoint(
                 status_code=409,
                 detail=(
                     "This deployment uses the 'internal' signal source, which has "
-                    "no live evaluator, so it can never produce a signal. Arming "
-                    "it would report it as trading while it never can. Use a "
-                    "Discord signal source, or build the evaluator first."
+                    "no live evaluator on this path, so it can never produce a "
+                    "signal. Arming it would report it as trading while it never "
+                    "can."
+                ),
+            )
+
+        # A retired source (discord) can never produce a signal either; refuse
+        # it with the policy's own reason instead of spending broker
+        # round-trips on a deployment that is recognised but inert.
+        from live_runner.deployment_policy import (
+            RETIRED_DISCORD_SIGNAL_SOURCE,
+            normalize_signal_source,
+            untradeable_signal_source_reason,
+        )
+
+        untradeable_reason = untradeable_signal_source_reason(deployment.signal_source)
+        if (
+            untradeable_reason is not None
+            and normalize_signal_source(deployment.signal_source)
+            == RETIRED_DISCORD_SIGNAL_SOURCE
+        ):
+            await _audit_live_control(
+                action="deployment.status",
+                target_type="live_deployment",
+                target_id=deployment_id,
+                request=request,
+                succeeded=False,
+                detail={
+                    "requested_status": requested_status,
+                    "reason": untradeable_reason,
+                    "account_id": str(deployment.account_id or ""),
+                },
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This deployment cannot trade: "
+                    f"{untradeable_reason} Arming it would report it as trading "
+                    "while it never can."
                 ),
             )
 
@@ -15494,7 +14789,7 @@ async def get_live_stats(account_id: str) -> dict[str, Any]:
         "/api/live/stats/{account_id}",
         account_id=account_id,
     )
-    return await asyncio.to_thread(_live_account_stats_payload, account_id)
+    return await asyncio.to_thread(live_stats.live_account_stats_payload, account_id)
 
 
 def _fallback_live_quote_payload(symbol: str, *, limit: int = 500) -> dict[str, Any] | None:
@@ -15741,27 +15036,6 @@ def _prepare_download_request(payload: DataDownloadRequest) -> _PreparedDownload
     _validate_download_limits(request)
     _validate_download_genesis(request)
     return request
-
-
-def _download_task_spec(
-    request: _PreparedDownloadRequest, *, source: str | None = None
-) -> dict[str, Any]:
-    return {
-        "version": _RECOVERY_SPEC_VERSION,
-        "kind": "data",
-        "operation": "download",
-        "source": str(source or request.source).strip().lower(),
-        "symbols": list(request.symbol_list),
-        "timeframes": list(request.timeframe_list),
-        "start": request.start or None,
-        "end": request.end or None,
-        "offer_side": request.offer_side,
-        "merge_tick": request.merge_tick,
-        "merge_s1": request.merge_s1,
-        "batch_size": request.batch_size,
-        "pause_ms": request.pause_ms,
-        "query_timeout_seconds": request.query_timeout_seconds,
-    }
 
 
 def _jforex_download_command(request: _PreparedDownloadRequest) -> list[str]:
@@ -16405,7 +15679,41 @@ async def delete_symbol_data(path: str = Query(default="")) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
-        file_path.unlink()
+        # Keep the source manifest consistent: a deleted parquet must not
+        # stay declared or every store reader would keep resolving it. The
+        # manifest is rewritten BEFORE the unlink, inside the source lock,
+        # and rolled back if the unlink fails: an error then leaves the
+        # file on disk still declared (recoverable) instead of a manifest
+        # entry pointing at a missing parquet. A hard crash between the
+        # manifest write and the unlink still leaves an undeclared orphan —
+        # the unavoidable residue of a two-file commit.
+        entry = ohlcv_store.entry_for_path(DATA_DIR, file_path)
+        if entry is not None:
+            with ohlcv_store.manifest_update_lock(DATA_DIR, entry.source):
+                manifest = ohlcv_store.read_manifest(DATA_DIR, entry.source)
+                # Snapshot for rollback: if the unlink below fails, the
+                # parquet is still on disk and must stay declared or the
+                # dataset silently disappears from every store reader.
+                manifest_snapshot = copy.deepcopy(manifest)
+                meta = manifest.get(entry.symbol)
+                files = meta.get("files") if isinstance(meta, dict) else None
+                if isinstance(files, dict):
+                    files.pop(file_path.name, None)
+                    if files:
+                        ohlcv_store.write_manifest(DATA_DIR, entry.source, manifest)
+                    else:
+                        manifest.pop(entry.symbol, None)
+                        ohlcv_store.write_manifest(DATA_DIR, entry.source, manifest)
+                try:
+                    file_path.unlink()
+                except OSError:
+                    with suppress(OSError):
+                        ohlcv_store.write_manifest(
+                            DATA_DIR, entry.source, manifest_snapshot
+                        )
+                    raise
+        else:
+            file_path.unlink()
         cache_manager.invalidate_cache(DATA_DIR, reason="manual")
         _invalidate_data_views_cache()
         _refresh_catalog()
@@ -16448,12 +15756,17 @@ async def get_log(
     if log_name == ALL_LOGS_NAME:
         paths = legacy_viewer._available_log_files()
     else:
+        # A NUL byte is an unparseable name rather than an escape: keep the
+        # 400 this endpoint has always answered for it, and the 403 for a
+        # name that resolves outside the log directory. safe_join refuses both
+        # with PathContainmentError, which the branch below maps to 403, so
+        # this guard is what preserves the historical 400 for the NUL case.
+        if "\x00" in log_name:
+            raise HTTPException(status_code=400, detail="Invalid log path")
         try:
-            path = (LOG_DIR / log_name).resolve()
-            if not path.is_relative_to(LOG_DIR.resolve()):
-                raise HTTPException(status_code=403, detail="Access denied")
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid log path") from exc
+            path = safe_join(LOG_DIR, log_name)
+        except PathContainmentError:
+            raise HTTPException(status_code=403, detail="Access denied") from None
         paths = [path] if path.exists() else []
 
     if log_name != ALL_LOGS_NAME and not paths:

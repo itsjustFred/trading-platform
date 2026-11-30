@@ -1,5 +1,6 @@
 """Tests for runner.stats — performance metrics calculation."""
 
+import ast
 import math
 from datetime import datetime, timedelta, timezone
 
@@ -227,42 +228,6 @@ class TestComputeStats:
         expected = (121000.0 / 100000.0) ** (365.25 / 731) - 1
         assert math.isclose(stats["cagr"], expected, rel_tol=1e-9, abs_tol=CAGR_PAYLOAD_TOLERANCE)
 
-    def test_cagr_prefers_equity_period_over_trade_bounds(self):
-        """Same contract as `test_cagr_annualizes_with_trade_period_bounds`.
-
-        Merge resolution: the two sides of the merge added this scenario under
-        different names. Both keep the shared 731-day equity window, so both are
-        retained as separate tests rather than one shadowing the other.
-        """
-        equity = [
-            EquityPoint(time="2020-01-01T00:00:00+00:00", equity=100000.0),
-            EquityPoint(time="2022-01-01T00:00:00+00:00", equity=121000.0),
-        ]
-        trades = [
-            Trade(
-                id=1,
-                symbol="X",
-                direction="LONG",
-                entry_time="2021-01-01T00:00:00+00:00",
-                entry_price=100.0,
-                quantity=1,
-                exits=[
-                    TradeExit(
-                        time="2023-01-01T00:00:00+00:00",
-                        price=121.0,
-                        quantity=1,
-                        pnl=21000.0,
-                    )
-                ],
-                pnl=21000.0,
-            )
-        ]
-
-        stats = compute_stats(trades, equity_curve=equity)
-
-        expected = (121000.0 / 100000.0) ** (365.25 / 731) - 1
-        assert math.isclose(stats["cagr"], expected, rel_tol=1e-9, abs_tol=CAGR_PAYLOAD_TOLERANCE)
-
     def test_cagr_handles_mixed_fractional_curve_timestamps(self):
         # Daily equity curves mix second-resolution inception points with
         # microsecond-resolution closes; without format="mixed" every close
@@ -277,39 +242,6 @@ class TestComputeStats:
 
         expected = (101_000.0 / 100_000.0) ** (365.25 / 3.0) - 1.0
         assert stats["cagr"] == pytest.approx(expected, rel=0, abs=1e-6)
-
-    def test_cagr_uses_fractional_days_from_trade_bounds(self):
-        # #84: calendar window — 2024 is a leap year (366 days), not the
-        # 365.75-day trade span.
-        equity = [
-            EquityPoint(time="2024-01-01T00:00:00+00:00", equity=100000.0),
-            EquityPoint(time="2025-01-01T00:00:00+00:00", equity=110000.0),
-        ]
-        trades = [
-            Trade(
-                id=1,
-                symbol="X",
-                direction="LONG",
-                entry_time="2024-01-01T12:00:00+00:00",
-                entry_price=100.0,
-                quantity=1,
-                exits=[
-                    TradeExit(
-                        time="2025-01-01T06:00:00+00:00",
-                        price=110.0,
-                        quantity=1,
-                        pnl=10000.0,
-                    )
-                ],
-                pnl=10000.0,
-            )
-        ]
-
-        stats = compute_stats(trades, equity_curve=equity)
-
-        # 2024-01-01T00:00Z -> 2025-01-01T00:00Z is 366 calendar days.
-        expected = (110000.0 / 100000.0) ** (365.25 / 366) - 1
-        assert math.isclose(stats["cagr"], expected, rel_tol=1e-9, abs_tol=CAGR_PAYLOAD_TOLERANCE)
 
     def test_cagr_uses_equity_period_when_available(self):
         """The equity window, not the 365.75-day trade span, drives CAGR.
@@ -1314,7 +1246,7 @@ def test_daily_returns_moments_agree_with_the_reported_psr():
         n=1,
         var_sr=0.0,
     )
-    psr = _probabilistic_sharpe(_daily_returns_series_from_equity_curve(curve), 0.0)
+    psr = _probabilistic_sharpe(_daily_returns_series_from_equity_curve(curve))
     assert psr is not None
     assert dsr == pytest.approx(psr)
 
@@ -1346,3 +1278,310 @@ def test_daily_returns_moments_need_four_observations_for_kurtosis():
     assert daily_returns_moments(curve([100.0, 101.0, 100.5, 102.0])) is None  # 3
     four = daily_returns_moments(curve([100.0, 101.0, 100.5, 102.0, 101.0]))
     assert four is not None and four["count"] == 4
+
+
+def test_one_sided_p_value_failure_is_logged_with_traceback(caplog):
+    """A p-value failure degrades to the conservative 1.0 but must not be silent."""
+    import logging
+
+    import runner.stats as stats_module
+
+    with caplog.at_level(logging.DEBUG, logger="runner.stats"):
+        result = stats_module._one_sided_p_value([object()])  # float(object()) raises
+    assert result == 1.0
+    record = next(r for r in caplog.records if "p-value" in r.getMessage())
+    assert record.exc_info is not None
+
+
+def test_safe_qs_failure_is_logged_with_traceback(caplog):
+    """A QuantStats failure is unknown (None), not a measured 0.0."""
+    import logging
+
+    import pandas as pd
+
+    import runner.stats as stats_module
+
+    def boom(returns, **kwargs):
+        raise RuntimeError("qs exploded")
+
+    undefined: set[str] = set()
+    with caplog.at_level(logging.DEBUG, logger="runner.stats"):
+        assert (
+            stats_module._safe_qs(
+                boom,
+                pd.Series([0.01, -0.02]),
+                undefined_metrics=undefined,
+                metric_name="sharpe_ratio",
+            )
+            is None
+        )
+    assert "sharpe_ratio" in undefined
+    record = next(r for r in caplog.records if "QuantStats" in r.getMessage())
+    assert record.exc_info is not None
+
+
+def test_safe_qs_non_finite_result_is_unknown_not_zero():
+    """A NaN/inf QuantStats return is unknown (None + named), never 0.0."""
+    import pandas as pd
+
+    import runner.stats as stats_module
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        undefined: set[str] = set()
+        result = stats_module._safe_qs(
+            lambda returns, _bad=bad, **kwargs: _bad,
+            pd.Series([0.01, -0.02]),
+            undefined_metrics=undefined,
+            metric_name="sharpe_ratio",
+        )
+        assert result is None
+        assert "sharpe_ratio" in undefined
+
+
+def test_quantstats_metric_failure_publishes_undefined_not_zero(monkeypatch):
+    """A failed QS metric must be named undefined so consumers render n/a."""
+    import runner.stats as stats_module
+
+    def boom(returns, **kwargs):
+        raise RuntimeError("qs exploded")
+
+    monkeypatch.setattr(stats_module.qs.stats, "sharpe", boom)
+    curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
+
+    stats = compute_stats([], equity_curve=curve)
+
+    assert stats["sharpe_ratio"] is None
+    assert "sharpe_ratio" in stats["undefined_metrics"]
+    assert stats["sortino_ratio"] is not None
+    assert "sortino_ratio" not in stats["undefined_metrics"]
+
+
+def test_non_finite_manual_ratio_is_named_undefined(monkeypatch):
+    """A NaN from the manual fallback is undefined, not a published NaN."""
+    import runner.stats as stats_module
+
+    monkeypatch.setattr(stats_module, "HAS_QUANTSTATS", False)
+    monkeypatch.setattr(
+        stats_module, "_sharpe_manual", lambda *a, **k: float("nan")
+    )
+    curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
+
+    stats = compute_stats([], equity_curve=curve)
+
+    assert stats["sharpe_ratio"] is None
+    assert "sharpe_ratio" in stats["undefined_metrics"]
+
+
+def test_calmar_ratio_non_finite_cagr_is_undefined_not_zero(monkeypatch):
+    """A non-finite CAGR must not let the tiny-drawdown shortcut publish 0.0.
+
+    ``_safe_calmar_ratio`` returns 0.0 for drawdown below
+    ``MIN_CALMAR_DRAWDOWN`` before looking at the numerator; without a
+    finiteness guard a NaN/inf CAGR would surface as a *measured* 0.0 Calmar
+    while ``cagr`` itself is named undefined.
+    """
+    import runner.stats as stats_module
+
+    monkeypatch.setattr(
+        stats_module, "_cagr_from_backtest_period", lambda **kwargs: float("nan")
+    )
+    # Drawdown stays under MIN_CALMAR_DRAWDOWN so the shortcut is reached.
+    curve = _equity_curve_from_returns([0.0001, -0.00005, 0.0001, 0.00005])
+
+    stats = compute_stats([], equity_curve=curve)
+
+    assert stats["cagr"] is None
+    assert "cagr" in stats["undefined_metrics"]
+    assert stats["calmar_ratio"] is None
+    assert "calmar_ratio" in stats["undefined_metrics"]
+
+
+def _safe_qs_calls(tree: ast.Module) -> list[ast.Call]:
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == "_safe_qs")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "_safe_qs")
+        )
+    ]
+
+
+def _undefined_metric_names(tree: ast.Module) -> set[str]:
+    """Every literal metric name ``compute_stats`` can place in
+    ``undefined_metrics`` — ``add("x")``, ``update({...})`` and
+    ``"x" in undefined_metrics`` all count as naming the metric."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "undefined_metrics"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            names.add(node.args[0].value)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "update"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "undefined_metrics"
+        ):
+            for arg in node.args:
+                if isinstance(arg, (ast.Set, ast.List, ast.Tuple)):
+                    names.update(
+                        element.value
+                        for element in arg.elts
+                        if isinstance(element, ast.Constant)
+                        and isinstance(element.value, str)
+                    )
+        if (
+            isinstance(node, ast.Compare)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.In)
+            and isinstance(node.comparators[0], ast.Name)
+            and node.comparators[0].id == "undefined_metrics"
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+        ):
+            names.add(node.left.value)
+    return names
+
+
+def test_safe_qs_call_sites_pass_metric_naming_kwargs():
+    """Every ``_safe_qs`` call must pass ``undefined_metrics``/``metric_name``.
+
+    Both are keyword-only without defaults: a call site that omits them
+    raises ``TypeError`` mid-backtest instead of naming the metric
+    undefined. This pins the contract at every call site in stats.py —
+    bare name or module attribute — and requires ``metric_name`` to be a
+    string literal that ``compute_stats`` can actually place in
+    ``undefined_metrics``, so a typo cannot publish an unnamed null that
+    ``resolve_defined_stat`` reads as a measured default.
+    """
+    from pathlib import Path
+
+    stats_path = Path(__file__).resolve().parents[1] / "runner" / "stats.py"
+    tree = ast.parse(stats_path.read_text(encoding="utf-8"))
+    calls = _safe_qs_calls(tree)
+    assert calls, "expected at least one _safe_qs call site"
+    nameable = _undefined_metric_names(tree)
+    for call in calls:
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+        assert {"undefined_metrics", "metric_name"} <= set(keywords), (
+            f"_safe_qs call at runner/stats.py:{call.lineno} must pass "
+            "undefined_metrics and metric_name"
+        )
+        metric_name = keywords["metric_name"]
+        assert isinstance(metric_name, ast.Constant) and isinstance(
+            metric_name.value, str
+        ), f"_safe_qs call at runner/stats.py:{call.lineno} must pass a literal metric_name"
+        assert metric_name.value in nameable, (
+            f"_safe_qs metric_name {metric_name.value!r} at "
+            f"runner/stats.py:{call.lineno} is never named in undefined_metrics"
+        )
+
+
+def test_every_float_stat_has_a_finiteness_disposition():
+    """Every float ``BacktestStats`` field must be finiteness-guarded or
+    deliberately exempt — a new ``float | None`` metric that joins neither
+    list would publish a NaN/inf as a measured number.
+
+    Guarded: the ``compute_stats`` finiteness tuple, the explicit
+    ``p_value`` check, and the ``_finite_or_undefined`` pair. Exempt: fields
+    bounded or derived from finite trade aggregates by construction.
+    """
+    import dataclasses
+
+    from shared.models import BacktestStats
+
+    guarded = {
+        "sharpe_ratio",
+        "sortino_ratio",
+        "psr",
+        "cagr",
+        "calmar_ratio",
+        "max_drawdown_pct",
+        "p_value",
+        "total_pnl",
+        "total_return",
+    }
+    exempt = {
+        "win_rate",
+        "profit_factor",
+        "avg_winner",
+        "avg_loser",
+        "avg_holding_bars",
+    }
+    float_fields = {
+        field.name
+        for field in dataclasses.fields(BacktestStats)
+        if field.name != "extras" and "float" in str(field.type)
+    }
+    unaccounted = float_fields - guarded - exempt
+    assert not unaccounted, (
+        f"new float stats {sorted(unaccounted)} need a finiteness guard in "
+        "compute_stats or a deliberate exemption here"
+    )
+
+
+def test_psr_formula_rejects_non_finite_inputs():
+    """NaN skew/kurtosis must yield None, not a published NaN PSR."""
+    import math
+
+    from runner.stats import _psr_formula
+
+    assert _psr_formula(0.5, 0.0, 100, math.nan, 3.0) is None
+    assert _psr_formula(0.5, 0.0, 100, 0.0, math.inf) is None
+    assert _psr_formula(math.nan, 0.0, 100, 0.0, 3.0) is None
+    assert _psr_formula(0.5, 0.0, 100, 0.0, 3.0) is not None
+
+
+def test_psr_formula_rejects_non_finite_inputs_at_entry():
+    """inf skew AND kurt must yield None at the entry guard.
+
+    Every non-finite input also propagates into ``denom_inner``/``z``, so the
+    downstream checks happen to reject the same cases today — the entry check
+    is the contract that keeps that true if the formula is ever rearranged.
+    """
+    import math
+
+    from runner.stats import _psr_formula
+
+    assert _psr_formula(0.0, 0.0, 100, math.inf, math.inf) is None
+    assert _psr_formula(math.inf, 0.0, 100, 0.0, 3.0) is None
+
+
+def test_one_sided_p_value_empty_input_is_conservative_one():
+    """The pinned 1.0 fallback: empty input is 'no evidence', never 0."""
+    from runner.stats import _one_sided_p_value
+
+    assert _one_sided_p_value([]) == 1.0
+
+
+def test_psr_helper_none_result_is_named_undefined(monkeypatch):
+    """A PSR helper returning None must name 'psr' in undefined_metrics.
+
+    An unnamed null resolves to the consumer's default via
+    ``resolve_defined_stat``, which reads as a measured value — the same
+    failure the ``_safe_qs`` naming exists to prevent.
+    """
+    import runner.stats as stats_module
+
+    monkeypatch.setattr(stats_module, "_probabilistic_sharpe", lambda *a, **k: None)
+    monkeypatch.setattr(
+        stats_module, "_probabilistic_sharpe_manual", lambda *a, **k: None
+    )
+    curve = _equity_curve_from_returns([0.01, -0.02, 0.03, -0.01, 0.02])
+
+    stats = compute_stats([], equity_curve=curve)
+
+    # to_dict omits a null psr unless the run was ruined; the undefined name
+    # is what consumers key on, and .get() reads the absent key as null.
+    assert stats.get("psr") is None
+    assert "psr" in stats["undefined_metrics"]

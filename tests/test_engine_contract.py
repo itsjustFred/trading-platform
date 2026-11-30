@@ -67,6 +67,7 @@ from runner.engines.signal_replay_adapter import (
 from runner.engines.vectorbt_adapter import VectorbtAdapter
 from runner.stats import compute_stats
 from shared.models import VALID_TIMEFRAMES, Trade, TradeExit
+from tests.conftest import sandboxed_env
 from tests.helpers import with_zero_fees
 
 # ─── Shared fixture builders ─────────────────────────────────────────────────
@@ -115,11 +116,11 @@ def _deterministic_ohlcv(
 
 
 def _write_ohlcv(data_dir: Path, symbol: str, timeframe: str, frame: pd.DataFrame) -> Path:
-    symbol_dir = data_dir / "ohlcv" / "test_source" / "equities" / symbol
-    symbol_dir.mkdir(parents=True, exist_ok=True)
-    path = symbol_dir / f"{timeframe}.parquet"
-    frame.to_parquet(path, index=False)
-    return path
+    from shared import ohlcv_store
+
+    return ohlcv_store.write_frame(
+        data_dir, "test_source", symbol, timeframe, frame, asset_class="equities"
+    )
 
 
 def _config(data_dir: Path, **overrides) -> BacktestConfig:
@@ -1274,7 +1275,12 @@ def main(
         workdir.mkdir(exist_ok=True)
         trade_csv = tmp_path / "trades.csv"
         stats_csv = tmp_path / "stats.csv"
-        pyne_bin = shutil.which("pyne") or str(Path(sys.executable).parent / "pyne")
+        # The interpreter's own console script first, PATH second: the child runs with the
+        # sandboxed environment, whose HOME is the session directory, so a user-site install
+        # cannot resolve its packages - and the venv is the dependency set under test.
+        pyne_bin = str(Path(sys.executable).parent / "pyne")
+        if not Path(pyne_bin).exists():
+            pyne_bin = shutil.which("pyne") or pyne_bin
         cmd = [
             pyne_bin,
             "--workdir",
@@ -1291,7 +1297,9 @@ def main(
             "--strat",
             str(stats_csv),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=300, env=sandboxed_env()
+        )
         if result.returncode != 0:
             pytest.fail(f"pyne CLI failed: {result.stderr[-500:]}")
         return trade_csv
@@ -1448,8 +1456,11 @@ def main(
 
 
 def _read_parquet(data_dir: Path, symbol: str, timeframe: str) -> pd.DataFrame:
-    path = data_dir / "ohlcv" / "test_source" / "equities" / symbol / f"{timeframe}.parquet"
-    return pd.read_parquet(path)
+    from shared import ohlcv_store
+
+    entry = ohlcv_store.find_dataset(data_dir, symbol, timeframe)
+    assert entry is not None, f"no OHLCV dataset for {symbol}/{timeframe}"
+    return ohlcv_store.read_frame(entry)
 
 
 # ─── Fills (F1/F2) ───────────────────────────────────────────────────────────
@@ -1695,10 +1706,9 @@ def test_intrabar_resolution_equal_to_base_resolves_to_none():
 class TestProtectiveExitGapHelpers:
     """``level_gapped_at_open`` / ``level_fill_price`` / ``resolve_protective_exit``.
 
-    The replay flip workflow (#364) routes its stop/TP1 checks through these;
-    #208 ports the same helpers to the native engine, so they are pinned here
-    directly — including the SHORT mirror the flip tests cannot reach
-    (``test_flip_workflow_is_long_only``).
+    Both replay engines route their stop/TP checks through these; #208 ports
+    the same helpers to the native engine, so they are pinned here directly —
+    including the SHORT mirror the signal-replay tests cannot reach.
     """
 
     def test_long_stop_gap_and_tp_gap_at_the_open(self):
@@ -1784,3 +1794,53 @@ class TestProtectiveExitGapHelpers:
             take_profit_price=110.0,
         )
         assert (kind, gapped) == ("stop", False)
+
+
+def test_resolve_strategy_parameters_raises_when_meta_cannot_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A strategy-meta load failure must name the strategy and the cause."""
+    from runner.engines import base as engine_base
+
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text("STRATEGY_META = {}\n")
+
+    def _boom(*args: object, **kwargs: object) -> dict:
+        raise RuntimeError("meta exploded")
+
+    monkeypatch.setattr(engine_base, "load_strategy_meta_strict", _boom)
+    with pytest.raises(ValueError, match="meta exploded") as excinfo:
+        engine_base.resolve_strategy_parameters(strategy_path, {"x": 1})
+    assert str(strategy_path) in str(excinfo.value)
+
+
+def test_resolve_strategy_parameters_rejects_non_literal_meta(tmp_path: Path) -> None:
+    """A present-but-dynamic STRATEGY_META is a load failure, not 'no defaults'."""
+    from runner.engines import base as engine_base
+
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text("STRATEGY_META = object()\n")
+
+    with pytest.raises(ValueError, match="STRATEGY_META") as excinfo:
+        engine_base.resolve_strategy_parameters(strategy_path, {"x": 1})
+    assert str(strategy_path) in str(excinfo.value)
+
+
+def test_resolve_strategy_parameters_allows_missing_meta(tmp_path: Path) -> None:
+    """A strategy with no STRATEGY_META legitimately has no parameter defaults."""
+    from runner.engines import base as engine_base
+
+    strategy_path = tmp_path / "strategy.py"
+    strategy_path.write_text("def generate_signals(df, params):\n    return None\n")
+
+    assert engine_base.resolve_strategy_parameters(strategy_path, {"x": 1}) == {"x": 1}
+
+
+def test_resolve_strategy_parameters_allows_nonexistent_path(tmp_path: Path) -> None:
+    """A missing file has no STRATEGY_META to drop; the engine's own import
+    fails loudly on it, so parameter resolution stays on overrides only."""
+    from runner.engines import base as engine_base
+
+    missing = tmp_path / "does_not_exist.py"
+
+    assert engine_base.resolve_strategy_parameters(missing, {"x": 1}) == {"x": 1}

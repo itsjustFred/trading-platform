@@ -44,7 +44,7 @@ environment for development and CI:
 
 ```bash
 uv lock --check
-uv sync --frozen --extra dev
+uv sync --frozen --all-extras
 python scripts/check_requirements_drift.py
 ```
 
@@ -69,7 +69,8 @@ All runtime data (OHLCV, backtests, catalogs) lives in `DATA_DIR` (default: `./d
 
 ```
 $DATA_DIR/
-  ohlcv/{source}/{asset_class}/{region}/{symbol}/{timeframe}.parquet
+  ohlcv/{source}/manifest.json
+  ohlcv/{source}/{SYMBOL}/{SYMBOL}_{TF}[_{segment}].parquet
   backtests.db
   backtests/*.trades.json
   universes/

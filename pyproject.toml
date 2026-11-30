@@ -100,6 +100,9 @@ packages = [
     "validation",
     "viewer",
 ]
+# Third-party sources and frozen references are repo material, not package code
+# (an EA marked `restricted` in its SOURCE.md must not ship in the wheel).
+exclude = ["strategies/**/mt5", "strategies/**/reference", "strategies/**/_template"]
 
 [tool.ruff]
 line-length = 100
@@ -110,12 +113,14 @@ target-version = "py312"
 #   tests/fixtures/invalid_strategies/syntax_error.py is an explicit negative
 #     control -- "deliberately unparseable" -- for the invalid-strategy path, so
 #     repairing it would destroy the thing it exists to test.
-#   strategy-comparisons/ holds QuantConnect algorithms, which the QC platform
-#     requires to use `from AlgorithmImports import *`; rewriting that import
-#     would break them on the platform.
+#   strategies/**/reference/ holds frozen external references, including
+#     QuantConnect algorithms whose `from AlgorithmImports import *` import is
+#     required by the QC platform and cannot be rewritten safely here.
 extend-exclude = [
     "tests/fixtures",
-    "strategy-comparisons",
+    "strategies/**/mt5",
+    "strategies/**/reference",
+    "strategies/**/_template",
 ]
 
 [tool.ruff.lint]
@@ -176,6 +181,11 @@ select = [
     # every other preview rule off. tests/** is exempt via per-file-ignores:
     # test doubles legitimately reach into private helpers.
     "PLC2701",
+    # S110 only, not the rest of `S`: try-except-pass on a broad except is a
+    # swallowed failure, and every hit is either fixed or carries a justified
+    # `# noqa: S110`. The remaining bandit rules stay off for the same reason
+    # as the other families below (S101 alone fires ~9k times, all in tests).
+    "S110",    # try-except-pass
 ]
 
 # `explicit-preview-rules`: with `preview = true`, only preview rules selected
@@ -195,7 +205,8 @@ explicit-preview-rules = true
 #        3,400+ times on code that is correct, which would turn the advisory
 #        `ruff check .` step into noise nobody reads.
 #   S    S101 alone fires 9,091 times, every one of it in tests, where the
-#        assert IS the check.
+#        assert IS the check. S110 is enabled above; the rest of the family
+#        stays off for the same reason.
 #   RUF001-003 (ambiguous unicode), RUF022 (unsorted `__all__`), RUF100
 #        (unused noqa) are set-dependent or cosmetic; RUF100 in particular
 #        counts directives for rules that are not enabled, so its number would
@@ -232,9 +243,10 @@ explicit-preview-rules = true
 # definition time, so B008 is a false positive there.
 "strategies/pynecore_*/*" = ["B008"]
 # Test doubles: class-level mutable attributes are per-test fixtures that are
-# never shared across instances in a way that matters, and test subprocesses
-# are asserted on via returncode/output rather than check=True.
-"tests/*" = ["RUF012", "PLW1510"]
+# never shared across instances in a way that matters, test subprocesses
+# are asserted on via returncode/output rather than check=True, and tests
+# legitimately use try-except-pass for teardown and assertion guards.
+"tests/*" = ["RUF012", "PLW1510", "S110"]
 # PLC2701 stays off in tests: doubles and fixtures legitimately import and
 # monkeypatch private helpers (the production-code ban is what the rule
 # enforces).
@@ -242,9 +254,12 @@ explicit-preview-rules = true
 
 [tool.mypy]
 python_version = "3.12"
+# Frozen third-party reference material under strategies/**/reference is not
+# platform code; keep it out of the checked surface like the ruff excludes.
+exclude = "^strategies/(?:[^/]+/)*(?:mt5|reference|_template)/"
 # Scope is deliberately narrow: the packages whose type errors can become a
 # wrong order. Widen by adding paths here, not by loosening the flags.
-files = ["risk", "live_runner", "shared/models.py", "shared/market_calendar.py", "signal_bots", "strategies"]
+files = ["risk", "live_runner", "shared/models.py", "shared/market_calendar.py", "shared/paths.py", "signal_bots", "strategies"]
 check_untyped_defs = true
 warn_unused_ignores = true
 no_implicit_optional = true

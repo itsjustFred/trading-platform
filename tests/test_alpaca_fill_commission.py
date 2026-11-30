@@ -43,6 +43,7 @@ from shared.models import (
     LiveExecution,
     LiveSignal,
 )
+from tests.builders import make_live_signal
 
 ACCOUNT = "alpaca-acc-124"
 DEPLOYMENT = "dep-alpaca-124"
@@ -91,7 +92,7 @@ def _order_id(label: str) -> str:
 
 
 def _signal(database, *, symbol: str = "AAPL", action: str = "buy", deployment: str = DEPLOYMENT):
-    signal = LiveSignal(
+    signal = make_live_signal(
         deployment_id=deployment,
         symbol=symbol,
         action=action,
@@ -775,12 +776,12 @@ def _stats_row(action: str, price: float, qty: float, minute: int, commission: f
 
 
 def test_viewer_stats_net_pnl_is_incomplete_when_any_commission_is_unknown(monkeypatch):
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [_stats_row("buy", 100.0, 1.0, 0, 0.5), _stats_row("sell", 110.0, 1.0, 5, None)]
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["total_pnl"] == pytest.approx(10.0)
     assert payload["net_pnl_complete"] is False
@@ -790,12 +791,12 @@ def test_viewer_stats_net_pnl_is_incomplete_when_any_commission_is_unknown(monke
 
 
 def test_viewer_stats_net_pnl_subtracts_known_commissions(monkeypatch):
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [_stats_row("buy", 100.0, 1.0, 0, 0.5), _stats_row("sell", 110.0, 1.0, 5, 0.25)]
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["net_pnl_complete"] is True
     assert payload["commission_unknown_count"] == 0
@@ -2666,16 +2667,16 @@ def test_execution_listings_do_not_present_an_unusable_price_as_zero(db):
 
 
 def test_viewer_stats_pnl_is_incomplete_when_any_fill_price_is_unusable(monkeypatch):
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [
         _stats_row("buy", 100.0, 1.0, 0, 0.0),
         {**_stats_row("sell", 0.0, 1.0, 5, 0.0), "actual_price": None},
     ]
     rows[1]["actual_price_observed"] = PRICE_DERIVED_UNAVAILABLE
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["pnl_complete"] is False
     assert payload["price_unknown_count"] == 1
@@ -2685,13 +2686,13 @@ def test_viewer_stats_pnl_is_incomplete_when_any_fill_price_is_unusable(monkeypa
 
 
 def test_viewer_stats_pnl_is_complete_for_derived_prices(monkeypatch):
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [_stats_row("buy", 100.0, 1.0, 0, 0.0), _stats_row("sell", 110.0, 1.0, 5, 0.0)]
     rows[1]["actual_price_observed"] = PRICE_DERIVED
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["pnl_complete"] is True
     assert payload["price_unknown_count"] == 0
@@ -2869,7 +2870,7 @@ def test_backfill_ignores_unknown_commissions_outside_the_lookback_explicit(db):
 
 def test_viewer_stats_net_pnl_requires_both_pnl_complete_and_known_commission(monkeypatch):
     """net_pnl is None when pnl_complete=False even if all commissions are known."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     # One fill with unusable price (pnl_complete=False) but known commission
     rows = [
@@ -2877,9 +2878,9 @@ def test_viewer_stats_net_pnl_requires_both_pnl_complete_and_known_commission(mo
         {**_stats_row("sell", 0.0, 1.0, 5, 0.5), "actual_price": None},
     ]
     rows[1]["actual_price_observed"] = PRICE_DERIVED_UNAVAILABLE
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["pnl_complete"] is False
     assert payload["commission_unknown_count"] == 0
@@ -2890,16 +2891,16 @@ def test_viewer_stats_net_pnl_requires_both_pnl_complete_and_known_commission(mo
 
 def test_viewer_stats_net_pnl_is_none_when_commission_unknown_even_if_pnl_complete(monkeypatch):
     """net_pnl is None when commission_unknown > 0 even if pnl_complete=True."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     # All prices known (pnl_complete=True) but one commission unknown
     rows = [
         _stats_row("buy", 100.0, 1.0, 0, None),  # unknown commission
         _stats_row("sell", 110.0, 1.0, 5, 0.5),
     ]
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["pnl_complete"] is True
     assert payload["commission_unknown_count"] == 1
@@ -2915,16 +2916,16 @@ def test_viewer_stats_net_pnl_is_none_when_commission_unknown_even_if_pnl_comple
 
 def test_viewer_stats_net_pnl_unknown_commission_treated_as_unknown_not_zero(monkeypatch):
     """An unknown (NULL) commission must make total_commission None, not a smaller number."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     # One known commission, one unknown
     rows = [
         _stats_row("buy", 100.0, 1.0, 0, 0.5),
         _stats_row("sell", 110.0, 1.0, 5, None),  # unknown commission
     ]
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["commission_unknown_count"] == 1
     assert payload["total_commission"] is None, "Unknown commission must make total None, not 0.5"
@@ -2934,7 +2935,7 @@ def test_viewer_stats_net_pnl_unknown_commission_treated_as_unknown_not_zero(mon
 
 def test_viewer_stats_unpriced_fill_counted_even_when_actual_price_nonzero(monkeypatch):
     """A fill with actual_price=0.0 but observed=sent_bad/absent/derived_unavailable is unpriced."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     # Fill has price 0.0 but it's because the price was bad/absent, not a real $0 fill
     rows = [
@@ -2942,9 +2943,9 @@ def test_viewer_stats_unpriced_fill_counted_even_when_actual_price_nonzero(monke
         {**_stats_row("sell", 0.0, 1.0, 5, 0.0), "actual_price": 0.0},
     ]
     rows[1]["actual_price_observed"] = PRICE_SENT_BAD  # Price was sent but unusable
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["pnl_complete"] is False
     assert payload["price_unknown_count"] == 1
@@ -3001,13 +3002,13 @@ def test_execution_price_is_usable_rejects_non_finite_price(verdict, price) -> N
 
 
 def test_viewer_stats_pnl_is_incomplete_for_a_non_finite_price(monkeypatch):
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [_stats_row("buy", 100.0, 1.0, 0, 0.0), _stats_row("sell", float("inf"), 1.0, 5, 0.0)]
     rows[1]["actual_price_observed"] = "observed"
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["pnl_complete"] is False
     assert payload["total_pnl"] is None
@@ -3015,7 +3016,7 @@ def test_viewer_stats_pnl_is_incomplete_for_a_non_finite_price(monkeypatch):
 
 def test_viewer_stats_win_loss_counts_are_unknown_when_a_fill_price_is_unusable(monkeypatch):
     """Counts computed over the priced subset describe a fictitious round trip (review of #143)."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [
         _stats_row("buy", 100.0, 1.0, 0, 0.0),
@@ -3024,9 +3025,9 @@ def test_viewer_stats_win_loss_counts_are_unknown_when_a_fill_price_is_unusable(
         _stats_row("sell", 110.0, 1.0, 15, 0.0),
     ]
     rows[1]["actual_price_observed"] = PRICE_DERIVED_UNAVAILABLE
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["pnl_complete"] is False
     for key in ("winning_trades", "losing_trades", "total_trades", "win_rate"):
@@ -3034,12 +3035,12 @@ def test_viewer_stats_win_loss_counts_are_unknown_when_a_fill_price_is_unusable(
 
 
 def test_viewer_stats_win_loss_counts_are_numbers_when_complete(monkeypatch):
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [_stats_row("buy", 100.0, 1.0, 0, 0.0), _stats_row("sell", 110.0, 1.0, 5, 0.0)]
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["winning_trades"] == 1
     assert payload["losing_trades"] == 0
@@ -3504,9 +3505,9 @@ def test_crypto_pair_key_is_one_key_for_every_spelling(symbol):
 
 def test_closed_round_trip_commission_walk_unit():
     """Direct walk checks: average-cost attribution, open exposure excluded, unknowns."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
-    fn = viewer_main._closed_round_trip_commission
+    fn = live_stats.closed_round_trip_commission
 
     # Flat book -> no closed round trips -> zero fees, known.
     assert fn([]) == 0.0
@@ -3542,9 +3543,9 @@ def test_closed_round_trip_commission_walk_unit():
 def test_closed_round_trip_commission_partial_close_uses_average_fee_rate():
     """#149: entry fees release at the open position's AVERAGE fee rate, the
     same basis the realised-PnL walk uses — not oldest-lot-first FIFO."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
-    fn = viewer_main._closed_round_trip_commission
+    fn = live_stats.closed_round_trip_commission
 
     # Two entries at different rates: pool fee 10.0 + 0.0 over qty 2.
     # Closing 1 releases the average 5.0, where FIFO would release 10.0.
@@ -3562,9 +3563,9 @@ def test_closed_round_trip_commission_partial_close_uses_average_fee_rate():
 def test_closed_round_trip_commission_reversal_lot_fee_is_netted_on_close():
     """#149: a reversal's remainder keeps its share of the reversing fill's
     fee; closing that reversed position nets it."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
-    fn = viewer_main._closed_round_trip_commission
+    fn = live_stats.closed_round_trip_commission
 
     # Buy 1 (fee 0.2), sell 3 (fee 0.6, rate 0.2): closes the long for
     # 0.2 + 0.2 = 0.4 and opens a 2-short whose pool carries 0.2 * 2 = 0.4
@@ -3593,9 +3594,9 @@ def test_closed_round_trip_commission_large_and_fractional_quantities(quantities
     absolute 1e-12 lot tolerance and made net_pnl permanently None. The
     pool walk shares the PnL walk's quantity state, so a full close of
     exactly their float sum must return a number, never None."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
-    fn = viewer_main._closed_round_trip_commission
+    fn = live_stats.closed_round_trip_commission
 
     total = 0.0
     rows = []
@@ -3616,16 +3617,16 @@ def test_viewer_stats_net_pnl_excludes_fees_of_open_positions(monkeypatch):
     A still-open position's commission must not be netted against the
     realised PnL of the closed round trip.
     """
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [
         _stats_row("buy", 100.0, 1.0, 0, 0.5),
         _stats_row("sell", 110.0, 1.0, 5, 0.25),
         _stats_row("buy", 50.0, 1.0, 10, 9.99),  # still open at period end
     ]
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["total_pnl"] == pytest.approx(10.0)
     assert payload["total_commission"] == pytest.approx(10.74)
@@ -3639,16 +3640,16 @@ def test_viewer_stats_net_pnl_excludes_fees_of_open_positions(monkeypatch):
 def test_viewer_stats_net_pnl_open_position_unknown_fee_does_not_block(monkeypatch):
     """#149: an unknown fee on a still-open position is not netted, so it
     cannot make the closed round trips' net PnL unknown either."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [
         _stats_row("buy", 100.0, 1.0, 0, 0.5),
         _stats_row("sell", 110.0, 1.0, 5, 0.25),
         _stats_row("buy", 50.0, 1.0, 10, None),  # open, fee not yet posted
     ]
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     assert payload["commission_unknown_count"] == 1
     assert payload["total_commission"] is None
@@ -3660,15 +3661,15 @@ def test_viewer_stats_net_pnl_partial_close_uses_average_fees(monkeypatch):
     """#149: a partial close nets the open position's average entry fee
     pro-rata plus the exit fill's fee on the closed quantity only — the
     same basis the realised-PnL walk uses."""
-    import viewer.main as viewer_main
+    import viewer.live_stats as live_stats
 
     rows = [
         _stats_row("buy", 100.0, 2.0, 0, 1.0),   # rate 0.5/unit
         _stats_row("sell", 110.0, 1.0, 5, 0.5),  # closes 1 of 2, rate 0.5
     ]
-    monkeypatch.setattr(viewer_main, "load_live_account_stats_inputs", lambda _a: ([], rows))
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", lambda _a: ([], rows))
 
-    payload = viewer_main._live_account_stats_payload(ACCOUNT)
+    payload = live_stats.live_account_stats_payload(ACCOUNT)
 
     # realised = (110-100)*1 = 10; closed fees = 0.5 (entry) + 0.5 (exit) = 1.0
     assert payload["net_pnl"] == pytest.approx(9.0)

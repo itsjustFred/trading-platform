@@ -17,6 +17,7 @@ import pytest
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
 from runner.engines.vectorbt_adapter import VectorbtAdapter
+from tests.builders import make_backtest_config
 
 STRATEGY_PATH = str(
     Path(__file__).resolve().parents[1] / "strategies" / "example_sma" / "example_sma.py"
@@ -65,14 +66,17 @@ def _deterministic_ohlcv() -> pd.DataFrame:
 def parity_data_dir(tmp_path_factory) -> Path:
     """Bundled fixture written into a tmp ohlcv tree (no env dependence)."""
     data_dir = tmp_path_factory.mktemp("parity-data")
-    symbol_dir = data_dir / "ohlcv" / "PARITY"
-    symbol_dir.mkdir(parents=True)
-    _deterministic_ohlcv().to_parquet(symbol_dir / "1h.parquet", index=False)
+    from shared import ohlcv_store
+
+    ohlcv_store.write_frame(
+        data_dir, "PARITY", "PARITY", "1h", _deterministic_ohlcv(),
+        asset_class="equities",
+    )
     return data_dir
 
 
 def _parity_config(data_dir: Path) -> BacktestConfig:
-    return BacktestConfig(risk_per_trade_pct=0.01,
+    return make_backtest_config(risk_per_trade_pct=0.01,
         strategy_name="example_sma",
         symbols=["PARITY"],
         timeframe="1h",

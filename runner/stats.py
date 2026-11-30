@@ -250,16 +250,27 @@ def compute_stats(
                 sharpe_ratio = _safe_qs(
                     qs.stats.sharpe,
                     returns_series,
+                    undefined_metrics=undefined_metrics,
+                    metric_name="sharpe_ratio",
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
                 sortino_ratio = _safe_qs(
                     qs.stats.sortino,
                     returns_series,
+                    undefined_metrics=undefined_metrics,
+                    metric_name="sortino_ratio",
                     rf=risk_free_rate,
                     periods=annualization_periods,
                 )
-                psr = _probabilistic_sharpe(returns_series, sharpe_ratio)
+                # A failed QS call is unknown, not a measured 0: _safe_qs
+                # names the metric in undefined_metrics so consumers render
+                # n/a and rankers treat it as unrankable. The PSR helpers
+                # return None rather than raising, so the None result is
+                # named here — resolve_defined_stat only honours the name.
+                psr = _probabilistic_sharpe(returns_series)
+                if psr is None:
+                    undefined_metrics.add("psr")
         else:
             if return_frequency == "daily" and len(daily_returns) > 1:
                 sharpe_ratio = _sharpe_manual(
@@ -268,7 +279,9 @@ def compute_stats(
                 sortino_ratio = _sortino_manual(
                     daily_returns, risk_free_rate, periods_per_year=annualization_periods
                 )
-                psr = _probabilistic_sharpe_manual(daily_returns, sharpe_ratio)
+                psr = _probabilistic_sharpe_manual(daily_returns)
+                if psr is None:
+                    undefined_metrics.add("psr")
             elif return_frequency == UNKNOWN_RETURN_FREQUENCY:
                 pass  # ratios already declared undefined above; p_value is period-free
             else:
@@ -327,6 +340,29 @@ def compute_stats(
     # ratio (≈ -1.0): there the final equity is known.
     total_pnl = _finite_or_undefined(total_pnl, "total_pnl", undefined_metrics)
     total_return = _finite_or_undefined(total_return, "total_return", undefined_metrics)
+
+    # A non-finite value is not a measurement: an unreadable/NaN/inf equity
+    # point can leak NaN through the manual fallbacks or a degenerate QS
+    # result, and a published NaN either 500s the JSON response or reads as
+    # a number. Name them so the nulling below publishes undefined, not NaN.
+    # This list is explicit on purpose: a NEW published metric must be added
+    # here (or routed through `_finite_or_undefined` like total_pnl/
+    # total_return above) or its NaN would ship as a number.
+    for _metric_name, _metric_value in (
+        ("sharpe_ratio", sharpe_ratio),
+        ("sortino_ratio", sortino_ratio),
+        ("psr", psr),
+        ("cagr", cagr),
+        ("calmar_ratio", calmar_ratio),
+        ("max_drawdown_pct", max_drawdown_pct),
+    ):
+        if _metric_value is not None and not math.isfinite(float(_metric_value)):
+            undefined_metrics.add(_metric_name)
+    if p_value is not None and not math.isfinite(float(p_value)):
+        # p_value keeps its pinned default on the undefined paths that name
+        # it, so it is handled here rather than through the nulling chain.
+        undefined_metrics.add("p_value")
+        p_value = None
 
     # A metric named in `undefined_metrics` must publish null, not the 0.0
     # its local variable initialised to: ranking and the cross-platform
@@ -409,7 +445,7 @@ def book_asset_class(
     """Best-effort book-level asset class for the Sharpe convention (#229).
 
     Explicit ``asset_class`` metadata wins. Otherwise the class is recovered
-    from the documented ``ohlcv/{source}/{asset_class}/...`` layout via
+    from the manifest OHLCV store's dataset entry via
     ``runner.engines.contract`` — the same classification the data path
     itself carries. A book only gets a class when EVERY symbol resolves to
     the same one; a mixed or partially unresolvable book returns ``None``
@@ -444,26 +480,27 @@ def book_asset_class(
 def _ohlcv_asset_class_for(
     data_dir: str, symbol: str, timeframe: str, data_source: str
 ) -> str | None:
-    """Asset class carried by the selected OHLCV parquet path.
+    """Asset class carried by the selected OHLCV dataset's manifest entry.
 
-    ``None`` means no candidate path resolved (try the next timeframe);
-    ``""`` means a path resolved but carries no class; any other value is
-    the ``ohlcv/{source}/{asset_class}/...`` layout's class segment. The
-    lookup walks the data tree, so it is cached — optimizer loops call this
-    once per trial per symbol. The cache is process-local: OHLCV downloaded
-    while a long-lived viewer/daemon process runs is not seen until restart.
+    ``None`` means no dataset resolved (try the next timeframe); ``""``
+    means a dataset resolved but carries no class; any other value is the
+    manifest's ``asset_class``. The lookup reads the source manifests, so
+    it is cached — optimizer loops call this once per trial per symbol.
+    The cache is process-local: OHLCV downloaded while a long-lived
+    viewer/daemon process runs is not seen until restart.
     """
-    from runner.engines.contract import ohlcv_path_metadata, select_ohlcv_path
+    from shared import ohlcv_store
 
     try:
-        path, _candidates = select_ohlcv_path(
+        entry = ohlcv_store.find_dataset(
             data_dir, symbol, timeframe, data_source=data_source
         )
-    except Exception:
+    except Exception:  # except-kind: best-effort - failure degrades to None ("try next timeframe")
+        logger.debug("OHLCV asset-class lookup failed for %s", symbol, exc_info=True)
         return None
-    if path is None:
+    if entry is None:
         return None
-    return ohlcv_path_metadata(path).get("asset_class", "")
+    return entry.asset_class
 
 
 def _result_venue_context(result: BacktestResult) -> dict[str, Any]:
@@ -652,7 +689,7 @@ def _equity_to_returns_series(equity_curve: list[EquityPoint]) -> pd.Series | No
             returns = eq_series.pct_change(fill_method=None)
             returns.loc[previous <= 0] = pd.NA
             return returns.replace([math.inf, -math.inf], pd.NA).dropna()
-        except Exception:
+        except Exception:  # except-kind: best-effort - falls back to the plain returns series below
             logger.debug("Could not build datetime-indexed returns series", exc_info=True)
 
     eq_series = pd.Series(equities, dtype=float)
@@ -729,7 +766,7 @@ def _daily_returns_series_from_equity_curve(
         returns.loc[previous <= 0] = pd.NA
         returns = returns.replace([math.inf, -math.inf], pd.NA).dropna()
         return returns if not returns.empty else None
-    except Exception:
+    except Exception:  # except-kind: best-effort - falls back to the raw equity returns below
         logger.debug("Could not build daily returns series from equity curve", exc_info=True)
 
     raw_returns = _equity_to_returns_series(equity_curve)
@@ -836,7 +873,7 @@ def _resolve_return_convention(
                     data_dir=str(data_dir) if data_dir else "",
                 )
             )
-        except Exception:
+        except Exception:  # except-kind: best-effort - counts as non-crypto daily
             logger.debug(
                 "Venue calendar resolution failed for %s", symbol, exc_info=True
             )
@@ -861,7 +898,8 @@ def _resolve_return_convention(
         last_ts = pd.Timestamp(stamps.max())
         start = first_ts.normalize()
         end = last_ts.normalize()
-    except Exception:
+    except Exception:  # except-kind: best-effort - unparseable stamps yield no annualisation window
+        logger.debug("Equity-curve timestamp parse failed", exc_info=True)
         return periods, None
     if pd.isna(first_ts) or pd.isna(last_ts):
         return periods, None
@@ -981,7 +1019,8 @@ def _resolve_backtest_period_bounds(
             )
             if not pd.isna(ts)
         ]
-    except Exception:
+    except Exception:  # except-kind: best-effort - falls back to the configured dates below
+        logger.debug("Equity-curve timestamp parse failed", exc_info=True)
         equity_times = []
 
     if not pd.isna(configured_start) and pd.isna(configured_end):
@@ -1023,23 +1062,49 @@ def _resolve_backtest_period_bounds(
 def _safe_calmar_ratio(annualized_return: float, max_drawdown_pct: float) -> float:
     """Avoid exploding Calmar ratios when drawdown is effectively zero."""
     drawdown = abs(float(max_drawdown_pct))
+    if not math.isfinite(float(annualized_return)) or not math.isfinite(drawdown):
+        # A non-finite input is not a measurement: hand back NaN so the
+        # finiteness loop in compute_stats names calmar_ratio undefined.
+        # Returning 0.0 here would publish a fabricated ratio off the
+        # tiny-drawdown shortcut below.
+        return float("nan")
     if drawdown < MIN_CALMAR_DRAWDOWN:
         return 0.0
     return float(annualized_return) / drawdown
 
 
-def _safe_qs(func, returns: pd.Series, **kwargs) -> float:
-    """Safely call a quantstats function, returning 0.0 on failure."""
+def _safe_qs(
+    func,
+    returns: pd.Series,
+    *,
+    undefined_metrics: set[str],
+    metric_name: str,
+    **kwargs,
+) -> float | None:
+    """Safely call a quantstats function; ``None`` means "unknown", not 0.
+
+    ``undefined_metrics`` and ``metric_name`` are keyword-only without
+    defaults on purpose: a call site that omits them fails loudly with a
+    ``TypeError`` instead of silently skipping the undefined-metric naming.
+    ``test_safe_qs_call_sites_pass_metric_naming_kwargs`` pins every call
+    site in this module.
+
+    Every ``None`` result — exception, null return, or non-finite number —
+    names ``metric_name`` in ``undefined_metrics`` so a consumer can never
+    read the missing value as a measured 0.
+    """
     try:
-        result = func(returns, **kwargs)
-        if result is None or (
-            isinstance(result, float) and (math.isnan(result) or math.isinf(result))
-        ):
-            return 0.0
-        return float(result)
-    except Exception as e:
-        logger.debug("QuantStats %s failed: %s", func.__name__, e)
-        return 0.0
+        # Coerce before the finiteness check: quantstats returns numpy
+        # scalars, and isinstance(result, float) misses np.float32 and kin.
+        value = float(func(returns, **kwargs))
+    except Exception as e:  # except-kind: best-effort - QuantStats failure is unknown, not 0.0
+        logger.debug("QuantStats %s failed: %s", func.__name__, e, exc_info=True)
+        undefined_metrics.add(metric_name)
+        return None
+    if not math.isfinite(value):
+        undefined_metrics.add(metric_name)
+        return None
+    return value
 
 
 # ─── Manual fallback helpers ─────────────────────────────────────────────────
@@ -1207,7 +1272,11 @@ def _daily_returns_from_equity_curve(
 
 
 def _one_sided_p_value(returns: list[float]) -> float:
-    """Compute the one-sided p-value for mean returns > 0; return 1.0 on failure."""
+    """One-sided p-value for mean returns > 0.
+
+    1.0 on failure/empty input is intentional: it is the conservative
+    "no evidence against the null" publication, never a fabricated significance.
+    """
     try:
         clean_returns = [float(value) for value in returns if pd.notna(value)]
         if not clean_returns:
@@ -1217,7 +1286,8 @@ def _one_sided_p_value(returns: list[float]) -> float:
         if math.isnan(p_value_float) or math.isinf(p_value_float):
             return 1.0
         return max(0.0, min(1.0, p_value_float))
-    except Exception:
+    except Exception:  # except-kind: best-effort - failure degrades to the conservative p=1.0
+        logger.debug("One-sided p-value computation failed", exc_info=True)
         return 1.0
 
 
@@ -1301,7 +1371,7 @@ def _sortino_manual(
 
 
 def _probabilistic_sharpe(
-    returns_series: pd.Series, _sharpe_unused: float, sr_benchmark: float = 0.0
+    returns_series: pd.Series, sr_benchmark: float = 0.0
 ) -> float | None:
     """Probabilistic Sharpe Ratio using returns series (QuantStats path).
     PSR = Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))
@@ -1319,12 +1389,13 @@ def _probabilistic_sharpe(
         skew = float(returns_series.skew())
         kurt = float(returns_series.kurtosis()) + 3  # pandas excess → raw kurtosis
         return _psr_formula(sr_obs, sr_benchmark, n, skew, kurt)
-    except Exception:
+    except Exception:  # except-kind: best-effort - PSR failure degrades to undefined (None)
+        logger.debug("Probabilistic Sharpe computation failed", exc_info=True)
         return None
 
 
 def _probabilistic_sharpe_manual(
-    returns: list[float], _sharpe_unused: float, sr_benchmark: float = 0.0
+    returns: list[float], sr_benchmark: float = 0.0
 ) -> float | None:
     """PSR from raw returns list (manual fallback). Uses per-observation SR."""
     n = len(returns)
@@ -1345,11 +1416,18 @@ def _probabilistic_sharpe_manual(
 
 def _psr_formula(sr: float, sr_bench: float, n: int, skew: float, kurt: float) -> float | None:
     """Core PSR formula: Φ((SR - SR*) × √(n-1) / √(1 - skew×SR + ((kurt-1)/4)×SR²))"""
+    if not all(math.isfinite(v) for v in (sr, sr_bench, skew, kurt)):
+        return None
     denom_inner = 1 - skew * sr + ((kurt - 1) / 4) * sr**2
-    if denom_inner <= 0:
+    # NaN fails `<= 0`, so finiteness must be checked explicitly: a NaN
+    # denominator would publish cdf(NaN) = NaN as a measured PSR.
+    if not math.isfinite(denom_inner) or denom_inner <= 0:
         return None
     z = (sr - sr_bench) * math.sqrt(n - 1) / math.sqrt(denom_inner)
-    return float(_norm_dist.cdf(z))
+    if not math.isfinite(z):
+        return None
+    result = float(_norm_dist.cdf(z))
+    return result if math.isfinite(result) else None
 
 
 def daily_returns_moments(

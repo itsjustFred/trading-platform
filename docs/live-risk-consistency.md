@@ -50,7 +50,7 @@ Where:
 - `risk_amount = balance * risk_percent`
 - `risk_percent = min(max_risk_per_trade, max_total_exposure - current_exposure)`
 - `position_size = min(position_size, max_notional_per_trade * balance / (entry_price * pip_value))`
-  (notional ceiling, `max_notional_per_trade` as a fraction of the balance, default 0.20;
+  (notional ceiling, `max_notional_per_trade` as a fraction of the balance, default 1.0;
   values above 1 are leverage and are bounded by the broker maximum for the account and
   asset — `min(configured, broker_max_leverage)`, 1x when unknown, #240).
   The notional of one position in account currency is `position_size * entry_price * pip_value`
@@ -120,18 +120,18 @@ against the deployment's own ledger, not against the count.
 
 Fail closed (entry refused, reason in the log `Pip value unavailable`): adapter without
 `get_pip_value`, error or timeout (`PIP_VALUE_FETCH_TIMEOUT_SECONDS` = 60 s,
-`live_runner/daemon.py:1223`), a value that is not finite and positive,
+`live_runner/daemon.py`), a value that is not finite and positive,
 `value != units_per_qty * conversion_rate`, a rate other than 1 without quotes, or a
 conversion quote that violates the entry gate's freshness rule (missing/invalid time,
 future, older than `max_entry_quote_age_seconds`). Exit-only orders need no pip value.
 
 Worst-case wait before an entry is submitted: the daemon bounds both broker fetches it
-makes on the entry path — 60 s for the pip value (`PIP_VALUE_FETCH_TIMEOUT_SECONDS`,
-`live_runner/daemon.py:1223`) and 20 s for the entry-gate quote
-(`ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS` = 20.0, `live_runner/daemon.py:1086`). Pip value and
+makes on the entry path — 60 s for the pip value (`PIP_VALUE_FETCH_TIMEOUT_SECONDS`
+in `live_runner/daemon.py`) and 20 s for the entry-gate quote
+(`ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS` = 20.0, `live_runner/daemon.py`). Pip value and
 sizing run before the entry-deviation gate, so an entry that times out on both waits about
 80 s before it is refused. The cTrader quote timeout of 5 s
-(`quote_timeout_seconds = 5.0`, `live_runner/ctrader_adapter.py:849`) is an
+(`quote_timeout_seconds = 5.0`, `live_runner/ctrader_adapter.py`) is an
 adapter-internal bound inside that 20 s.
 
 Persisted on the signal: `pip_value`, `pip_value_source`, `pip_value_units_per_qty`,
@@ -144,10 +144,11 @@ Consequence of the corrected notional cap: `RiskConfig` accepts
 `max_notional_per_trade` above 1 — that is leverage, bounded by the broker
 maximum for the account and asset (#240; `risk/config.py` validates only
 `> 0`, the effective ceiling is `min(configured, broker_max_leverage)` with an
-undeterminable maximum failing closed to 1x). On a 100-USD account
-0.01 lot EURUSD (~1,100 USD notional) is already above the default 0.20 cap,
-so such entries are refused (below `minVolume`) unless the deployment raises
-`max_notional_per_trade` and the broker maximum allows it.
+undeterminable maximum failing closed to 1x). On a 100-USD account the
+default 1.0 cap is 100 USD of order notional, so 0.01 lot EURUSD
+(~1,100 USD notional) is already above it — such entries are refused
+(below `minVolume`) unless the deployment raises
+`max_notional_per_trade` above 1 and the broker maximum allows it.
 
 ## Single Level Resolver (#125)
 
@@ -260,10 +261,15 @@ Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
 Submission-Claim, unmittelbar vor `adapter.submit_order()`. Sie wird an beiden
 Submit-Chokepoints aufgerufen (`submit_order_with_risk()` und der Discord-
 Dispatch in `_prepare_claim_and_submit_signal()`). Innerhalb von
-`scripts/live_smoke.py` laufen nur die direkten `adapter.submit_order`-Aufrufe
-(:596 Einstieg, :1481 Close) an den Caps vorbei; die Aufrufe über
-`submit_order_with_risk` (:702, :1130, :1570) unterliegen ihnen wie jeder
-Daemon-Pfad. `live_runner/test_signal_trigger.py:86` ist ein weiterer direkter
+`scripts/live_smoke.py` laufen nur die direkten Order-Calls an den Caps
+vorbei: die `submit_order`-Aufrufe in
+`scripts/live_smoke.py::_ctrader_order_worker` (Einstieg),
+`scripts/live_smoke.py::_alpaca_roundtrip_check` (Einstieg) und
+`scripts/live_smoke.py::_close_filled_alpaca_position` (Close) sowie die
+cTrader-Close-Requests per `ProtoOAClosePositionReq`. Der Aufruf über
+`submit_order_with_risk` in `scripts/live_smoke.py::_ctrader_strategy_e2e_worker`
+unterliegt ihnen wie jeder Daemon-Pfad.
+`live_runner/test_signal_trigger.py::_run` ist ein weiterer direkter
 Submit. Alles Operator-Werkzeuge für manuelle Tests, kein Daemon-Pfad; ein
 Fehler dort hat damit kein Cap-Backstop.
 **Unabhängig vom Sizing-Code** sind die Broker-Fakten: Quote, Pip-Value,
@@ -332,7 +338,7 @@ bewusst zwei Audit-Zeilen — Klemme und Verweigerung); lässt die
 freie Marge nicht einmal einen Lot-Step zu, wird abgelehnt
 (`broker_leverage_cap`). Die Klemme ist damit ein Backstop gegen eine
 kaputte Größe, keine Platform-Notional-Policy: das Sizing deckelt den
-Notional pro Order bei `max_notional_per_trade` (Default 0.20; `RiskConfig`
+Notional pro Order bei `max_notional_per_trade` (Default 1.0; `RiskConfig`
 erlaubt seit #240 Werte > 1) — die effektive Obergrenze ist
 `min(konfiguriert, broker_max_leverage)`, bei unbestimmtem Broker-Maximum
 fail-closed 1× (`risk.config.effective_max_notional_per_trade`).
@@ -464,11 +470,11 @@ extended-hours brackets and crypto symbols (Alpaca has no bracket/OTO orders for
 
 Crypto consequence on main: every Alpaca crypto entry is refused before submission —
 `AlpacaLiveAdapter._normalize_bracket_entry` classifies the symbol and raises for
-`classify_alpaca_symbol(symbol) == "crypto"`
-(`live_runner/alpaca_adapter.py:1268-1273`). Even a plain (non-bracket) crypto entry as
+`classify_alpaca_symbol(symbol) == "crypto"` (`live_runner/alpaca_adapter.py`). Even a plain
+(non-bracket) crypto entry as
 proposed in #241 would be refused today by the entry-deviation gate, because that gate
 needs a quote and `AlpacaLiveAdapter.get_quote` requests only
-`StockLatestQuoteRequest(feed="iex")` (`live_runner/alpaca_adapter.py:1751`) — there is no
+`StockLatestQuoteRequest(feed="iex")` (`live_runner/alpaca_adapter.py`) — there is no
 crypto quote path. Crypto bars themselves are available (`get_market_data` uses
 `CryptoBarsRequest`), so the blockers are order submission and the gate quote, not market
 data. **Pending #241** (BTC on Alpaca as a plain order plus a separately managed stop) has
@@ -524,13 +530,13 @@ The three cases this file used to list as a wish list are pinned on main as foll
 | Case (former wish list) | Pinned by |
 |---|---|
 | Identical inputs → identical output between `RiskEngine.calculate_position_size` and the live path `size_live_signal_for_submission` | `tests/test_risk_consistency.py::test_risk_engine_and_live_size_match_for_valid_signals` (parametrized buy/sell) |
-| Both paths use the same `RiskConfig` defaults | `tests/test_risk_consistency.py::test_risk_engine_and_live_use_same_defaults` |
+| Both paths use the same `RiskConfig` dataclass defaults | `tests/test_risk_consistency.py::test_risk_engine_and_live_share_riskconfig_dataclass_defaults` |
 | Strict stop-direction check enforced in the live path | `tests/test_risk_consistency.py::test_live_size_rejects_wrong_stop_direction`; the backtest side of the same divergence: `tests/test_risk_consistency.py::test_backtest_engine_allows_wrong_stop_direction` |
 | Fallback stop used for sizing (percent fallback, no ATR in metadata) | `tests/test_live_sizing_single_resolver.py::test_daemon_fallback_stop_is_submitted_and_used_for_sizing` and `tests/test_live_sizing_single_resolver.py::test_gate_measures_against_the_fallback_stop_sizing_used` |
 
 Not pinned as a backtest-vs-live parity case: an ATR-based fallback stop computed in both
 paths. The fallback itself is one shared `RiskEngine` function
-(`risk/engine.py::_fallback_stop_loss`: ATR × `default_sl_atr_multiplier`, otherwise
+(`risk/engine.py::RiskEngine::_fallback_stop_loss`: ATR × `default_sl_atr_multiplier`, otherwise
 `entry_price * fallback_stop_pct`) and is covered on the engine side by
 `tests/test_live_execution_safety.py::test_fallback_stop_is_below_entry_for_buys_and_above_for_sells`
 (ATR 1.5) and

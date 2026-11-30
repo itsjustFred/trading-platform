@@ -36,7 +36,6 @@ from runner.auto_agent import (  # noqa: F401 - re-exported for viewer/main.py a
     SUPPORTED_MODEL_NAMES,
     run_auto_agent,
 )
-from runner.engines import contract
 from runner.llm_providers import (  # noqa: F401 - re-exported for viewer/main.py and the API surface
     DEFAULT_LLM_PROVIDER_NAME,
     SUPPORTED_LLM_PROVIDER_NAMES,
@@ -48,6 +47,7 @@ from runner.optimizer import (
     run_optimization as execute_optimization,  # noqa: F401 - re-exported for viewer/main.py and the API surface
 )
 from runner.stats import compute_stats, compute_stats_for_result
+from shared import ohlcv_store
 from shared.constants import (
     DATA_DIR,
     LOG_DIR,
@@ -65,6 +65,7 @@ from shared.models import (  # noqa: F401 - re-exported for viewer/main.py and t
     Trade,
     resolve_defined_stat,
 )
+from shared.paths import PathContainmentError, safe_join
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
@@ -226,13 +227,6 @@ _OHLCV_TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
 _OHLCV_MAX_MATCHES = 32
 _OHLCV_MAX_BYTES = 256 * 1024 * 1024
 _OHLCV_MAX_ROWS = 2_000_000
-_OHLCV_SOURCE_PRIORITY = {
-    "dukascopy": 0,
-    "yfinance": 1,
-    "huggingface": 2,
-    "alpaca": 3,
-    "dolthub": 4,
-}
 _OHLCV_DF_CACHE_LOCK = threading.RLock()
 _OHLCV_SOURCE_SIGNATURE = tuple[tuple[str, int, int], ...]
 _OHLCV_DF_CACHE: dict[
@@ -273,23 +267,22 @@ def _safe_asset_id(raw_id: object) -> str:
 def _contained_asset_path(base_dir: Path, asset_id: object, suffix: str) -> Path | None:
     """Join ``asset_id`` onto ``base_dir`` if the result stays inside it.
 
-    The resolved candidate must be contained in the resolved base directory,
-    otherwise ``None`` is returned so the caller never builds a path from
-    raw input. This is the single implementation of the id→path containment
+    The id must pass :func:`_safe_asset_id` (one path segment, no separators),
+    and :func:`shared.paths.safe_join` owns the containment decision: the
+    resolved candidate must stay inside the resolved base directory, and the
+    id-derived file must not be a symlink because callers rename and delete
+    what this returns. ``None`` means the caller never builds a path from raw
+    input. This is the single implementation of the id→path containment
     contract (#222/#155, #230); ``viewer.main`` aliases it for the FastAPI
     routes.
     """
     normalized = _safe_asset_id(asset_id)
     if not normalized:
         return None
-    base = base_dir.resolve()
-    raw_candidate = base_dir / f"{normalized}{suffix}"
-    if raw_candidate.is_symlink():
+    try:
+        return safe_join(base_dir, f"{normalized}{suffix}", refuse_symlinks=True)
+    except PathContainmentError:
         return None
-    candidate = raw_candidate.resolve()
-    if candidate.parent != base:
-        return None
-    return candidate
 
 
 def _contained_backtest_result_path(backtest_id: object) -> Path | None:
@@ -426,17 +419,18 @@ def _strategy_path(identifier: str) -> Path | None:
     normalized = str(identifier or "").strip()
     if not normalized:
         return None
-    # Reject anything with path separators or ".." segments before joining:
-    # the registry matcher normalizes identifiers aggressively (punctuation
-    # is stripped, so "../demo.py" can alias "demo.py"), and pathlib also
-    # drops the base when joining an absolute path. Only a bare relative
-    # file name inside STRATEGIES_DIR may pass this branch.
-    if "/" in normalized or "\\" in normalized or normalized in {".", ".."}:
+    # Only a bare file name is accepted here. The registry matcher normalizes
+    # identifiers aggressively (punctuation is stripped, so "../demo.py" can
+    # alias "demo.py"), and a value with a separator could select a file in a
+    # subdirectory the registry does not know about. Containment itself is
+    # safe_join's decision.
+    if "/" in normalized or "\\" in normalized:
         return None
-    candidate = (STRATEGIES_DIR / normalized).resolve()
+    try:
+        candidate = safe_join(STRATEGIES_DIR, normalized)
+    except PathContainmentError:
+        return None
     if not candidate.is_file():
-        return None
-    if not candidate.is_relative_to(STRATEGIES_DIR.resolve()):
         return None
     return candidate
 
@@ -666,32 +660,41 @@ def _trade_to_viewer(trade) -> dict:
 
 
 def _ohlcv_candidates(root: Path, symbol: str, timeframe: str) -> list[Path]:
-    normalized_symbol = symbol.casefold()
-    normalized_timeframe = normalize_timeframe(timeframe).casefold()
-    candidates: list[tuple[int, str, Path]] = []
-    for path in root.rglob("*.parquet"):
-        try:
-            relative = path.relative_to(root)
-            parts = relative.parts
-            if len(parts) < 2 or path.is_symlink() or not path.is_file():
-                continue
-            if parts[-2].casefold() != normalized_symbol:
-                continue
-            file_timeframe = path.stem
-            if normalize_timeframe(file_timeframe).casefold() != normalized_timeframe:
-                continue
-            source = parts[0].casefold()
-            priority = _OHLCV_SOURCE_PRIORITY.get(source, len(_OHLCV_SOURCE_PRIORITY))
-            candidates.append((priority, source, path))
-            if len(candidates) > _OHLCV_MAX_MATCHES:
-                return []
-        except (OSError, ValueError):
-            continue
-    if not candidates:
+    """Manifest-declared parquet segments for ``symbol``/``timeframe``.
+
+    Only the dataset ``find_dataset`` would select contributes files —
+    the same ``ohlcv_store.selection_rank`` the engines use — so the chart
+    can never disagree with a backtest about which source a symbol reads
+    (#471).
+    """
+    normalized_timeframe = normalize_timeframe(timeframe)
+    try:
+        entries = ohlcv_store.list_datasets(
+            root.parent, symbol=symbol, timeframe=normalized_timeframe
+        )
+    except Exception as exc:
+        logger.warning("Could not list OHLCV datasets for %s %s: %s", symbol, timeframe, exc)
         return []
-    candidates.sort(key=lambda item: (item[0], item[1], str(item[2])))
-    selected_source = candidates[0][1]
-    return [item[2] for item in candidates if item[1] == selected_source]
+    rank_symbol = str(symbol or "").strip().upper()
+    by_entry: dict[ohlcv_store.DatasetEntry, list[Path]] = {}
+    for entry in entries:
+        paths = [
+            path
+            for path in entry.segments
+            if path.is_file() and not path.is_symlink()
+        ]
+        if paths:
+            by_entry[entry] = paths
+    if not by_entry:
+        return []
+    best_entry = min(
+        by_entry,
+        key=lambda entry: ohlcv_store.selection_rank(entry, rank_symbol),
+    )
+    paths = sorted(set(by_entry[best_entry]))
+    if len(paths) > _OHLCV_MAX_MATCHES:
+        return []
+    return paths
 
 
 def _parquet_row_count(path: Path) -> int:
@@ -759,7 +762,7 @@ def _load_ohlcv_df(symbol: str, timeframe: str) -> pd.DataFrame | None:
         _invalidate_ohlcv_cache(cache_key)
         return None
 
-    ohlcv_root = (DATA_DIR / "ohlcv").resolve()
+    ohlcv_root = ohlcv_store.store_root(DATA_DIR).resolve()
     matches = _ohlcv_candidates(ohlcv_root, normalized_symbol, normalized_timeframe)
     if not matches or len(matches) > _OHLCV_MAX_MATCHES:
         _invalidate_ohlcv_cache(cache_key)
@@ -881,15 +884,17 @@ def ohlcv_asset_class(symbol: str, timeframe: str) -> str:
         or _OHLCV_TIMEFRAME_RE.fullmatch(normalized_timeframe) is None
     ):
         return ""
-    ohlcv_root = (DATA_DIR / "ohlcv").resolve()
+    ohlcv_root = ohlcv_store.store_root(DATA_DIR).resolve()
     matches = _ohlcv_candidates(ohlcv_root, normalized_symbol, normalized_timeframe)
     if not matches or len(matches) > _OHLCV_MAX_MATCHES:
         return ""
     # ``_load_ohlcv_df`` merges every selected match, so the class is only
-    # well-defined when all of them agree on one asset class.
-    asset_classes = {
-        contract.ohlcv_path_metadata(path)["asset_class"] for path in matches
-    }
+    # well-defined when all of them agree on one asset class. Each stored
+    # path resolves back to its manifest dataset entry (#471).
+    asset_classes = set()
+    for path in matches:
+        entry = ohlcv_store.entry_for_path(DATA_DIR, path)
+        asset_classes.add(entry.asset_class if entry is not None else "")
     if len(asset_classes) != 1:
         return ""
     return asset_classes.pop()
@@ -1423,7 +1428,16 @@ def _quick_stats_and_equity(
     net_profit_pct = round(total_return_fraction * 100, 2)
 
     if "max_drawdown_pct" in derived_stats:
-        max_drawdown_pct = round(abs(_safe_float(derived_stats.get("max_drawdown_pct"))) * 100, 2)
+        # A present-but-null drawdown is *unmeasured* (named in
+        # undefined_metrics upstream), not a measured 0%: _safe_float would
+        # publish the fabricated flat curve the null convention exists to
+        # prevent. resolve via _defined_stat_value like cagr/sharpe below.
+        drawdown_value = _defined_stat_value(derived_stats, "max_drawdown_pct")
+        max_drawdown_pct = (
+            round(abs(drawdown_value) * 100, 2)
+            if drawdown_value is not None
+            else None
+        )
     else:
         peak = equity[0]
         max_dd = 0.0
@@ -3305,7 +3319,7 @@ def _start_dukascopy_task(
     name: str,
     description: str,
 ) -> dict[str, Any]:
-    from data_tools.downloaders.dukascopy_native import DownloadCancelled, DukascopyNativeDownloader
+    from data_tools.dukascopy.native import DownloadCancelled, DukascopyDownloader
 
     TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_file = _task_log_path(task_id)
@@ -3331,7 +3345,7 @@ def _start_dukascopy_task(
         command_display = redact_text(" ".join(str(part) for part in cmd))
         pause_event = record["pause_event"]
         stop_event = record["stop_event"]
-        downloader = DukascopyNativeDownloader()
+        downloader = DukascopyDownloader()
         refresh_needed = False
 
         try:
@@ -3535,9 +3549,9 @@ def _ensure_fallback_downloader(
 ) -> Any:
     """Create the native fallback downloader lazily."""
     if fallback_downloader is None:
-        from data_tools.downloaders.dukascopy_native import DukascopyNativeDownloader
+        from data_tools.dukascopy.native import DukascopyDownloader
 
-        return DukascopyNativeDownloader()
+        return DukascopyDownloader()
     return fallback_downloader
 
 
@@ -3583,7 +3597,7 @@ def _attempt_jforex_download(
     fallback_enabled: bool,
 ) -> _JForexAttempt:
     """Run one JForex download with optional native fallback; never raises."""
-    from data_tools.downloaders.dukascopy_native import DownloadCancelled
+    from data_tools.dukascopy.native import DownloadCancelled
 
     try:
         download = jforex_downloader.download(
@@ -3620,7 +3634,7 @@ def _attempt_native_fallback(
     fallback_reason: str,
 ) -> _JForexAttempt:
     """Run the Dukascopy-native fallback download for a failed JForex request."""
-    from data_tools.downloaders.dukascopy_native import DownloadCancelled
+    from data_tools.dukascopy.native import DownloadCancelled
 
     symbol = request.symbol
     timeframe = request.timeframe
@@ -3716,8 +3730,8 @@ def _start_jforex_task(
     name: str,
     description: str,
 ) -> dict[str, Any]:
-    from data_tools.downloaders.dukascopy_native import DukascopyNativeDownloader
     from data_tools.downloaders.jforex_dl import JForexDownloader
+    from data_tools.dukascopy.native import DukascopyDownloader
 
     TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_file = _task_log_path(task_id)
@@ -3744,7 +3758,7 @@ def _start_jforex_task(
         pause_event = record["pause_event"]
         stop_event = record["stop_event"]
         jforex_downloader = JForexDownloader()
-        fallback_downloader: DukascopyNativeDownloader | None = None
+        fallback_downloader: DukascopyDownloader | None = None
         fallback_enabled = (
             bool(allow_native_fallback)
             if allow_native_fallback is not None
@@ -3752,10 +3766,10 @@ def _start_jforex_task(
         )
         refresh_needed = False
 
-        def _get_fallback_downloader() -> DukascopyNativeDownloader:
+        def _get_fallback_downloader() -> DukascopyDownloader:
             nonlocal fallback_downloader
             if fallback_downloader is None:
-                fallback_downloader = DukascopyNativeDownloader()
+                fallback_downloader = DukascopyDownloader()
             return fallback_downloader
 
         try:

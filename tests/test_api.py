@@ -7,8 +7,6 @@ test instead of silently skipping the assertions (Cleanup 17-B, tests-a C1).
 
 from __future__ import annotations
 
-import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -22,9 +20,6 @@ from shared.models import (
     TradeExit,
 )
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, load_strategy_meta
-
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
 
 SEED_BACKTEST_ID = "seed-example-sma-20240101"
 
@@ -40,10 +35,9 @@ def _seed_benchmark_ohlcv(data_dir: Path) -> None:
     """
     import pandas as pd
 
+    from shared import ohlcv_store
     import viewer.core as viewer_core
 
-    symbol_dir = data_dir / "ohlcv" / "AAPL"
-    symbol_dir.mkdir(parents=True, exist_ok=True)
     frame = pd.DataFrame(
         {
             "timestamp": pd.date_range("2024-01-01", periods=30, freq="1D", tz="UTC"),
@@ -54,7 +48,9 @@ def _seed_benchmark_ohlcv(data_dir: Path) -> None:
             "volume": 1000.0,
         }
     )
-    frame.to_parquet(symbol_dir / "1d.parquet", index=False)
+    ohlcv_store.write_frame(
+        data_dir, "test_source", "AAPL", "1d", frame, asset_class="equity"
+    )
     with viewer_core._OHLCV_DF_CACHE_LOCK:
         viewer_core._OHLCV_DF_CACHE.pop(("AAPL", "1d"), None)
 

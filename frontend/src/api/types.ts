@@ -49,6 +49,7 @@ export interface RunBacktestRequest {
   end: string;
   capital: number;
   risk_per_trade_pct?: number;
+  max_position_pct?: number;
   max_leverage?: number;
   modeling_resolution?: string;
   parameters?: Record<string, number | string>;
@@ -601,6 +602,8 @@ export interface Service {
    * "is it still trying?". Mirrors `shared.models.Service`.
    */
   last_attempt_at?: string | null;
+  /** discord_bot rows are retired: Discord signal ingestion was removed. */
+  retired?: boolean;
   created_at: string;
 }
 
@@ -1535,16 +1538,16 @@ export interface PortfolioSummary {
   name: string;
   account_capital: number;
   strategy_count: number;
-  sharpe: number;
-  sharpe_ratio?: number;
-  total_return?: number;
-  cagr: number;
-  max_drawdown?: number;
-  max_drawdown_pct?: number;
-  win_rate?: number;
+  sharpe: number | null;
+  sharpe_ratio?: number | null;
+  total_return?: number | null;
+  cagr: number | null;
+  max_drawdown?: number | null;
+  max_drawdown_pct?: number | null;
+  win_rate?: number | null;
   trade_count?: number;
-  net_profit: number;
-  net_profit_pct?: number;
+  net_profit: number | null;
+  net_profit_pct?: number | null;
   psr?: number | null;
   p_value?: number | null;
   equity_mini?: number[];
@@ -1658,13 +1661,14 @@ export interface PortfolioContribution {
   drawdown_contribution: number;
   drawdown_contribution_pct: number;
   trade_count: number;
-  win_rate: number;
+  win_rate: number | null;
   wins: number;
-  sharpe_ratio?: number;
-  psr?: number;
-  p_value?: number;
-  max_drawdown?: number;
-  cagr?: number;
+  sharpe_ratio?: number | null;
+  psr?: number | null;
+  p_value?: number | null;
+  max_drawdown?: number | null;
+  cagr?: number | null;
+  total_return?: number | null;
   pnl_total: number;
   pnl_contribution: number;
   pnl_contribution_pct: number;

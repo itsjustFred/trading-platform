@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from risk.config import RiskConfig
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.models import RiskDecision, SizedOrder, TradeSignal
 from shared.trailing import (
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
@@ -24,10 +24,34 @@ class RiskEngine:
     def __init__(self, config: RiskConfig | None = None):
         self.config = config or RiskConfig()
 
-    def _fallback_stop_loss(self, signal: TradeSignal) -> float:
+    @staticmethod
+    def _place_stop(*, action: str, entry_price: float, distance: float) -> float:
+        """``distance`` away from ``entry_price``: below a long, above a short."""
+        entry = float(entry_price)
+        if str(action).strip().lower() in {"buy", "long"}:
+            return entry - distance
+        return entry + distance
+
+    def _fallback_stop_distance(
+        self,
+        *,
+        entry_price: float,
+        atr: Any = None,
+        stop_distance: float | None = None,
+    ) -> float:
+        """The distance a fallback stop is placed at.
+
+        A caller-supplied positive ``stop_distance`` (the strategy's own
+        ATR/point distance) wins; otherwise an ``atr`` metadata value scales by
+        ``default_sl_atr_multiplier``; otherwise ``fallback_stop_pct`` of the
+        entry price. An absolute (pip-based) percent substitute would
+        under-scale on high-priced assets and produce drastically oversized
+        positions.
+        """
+        if stop_distance is not None and float(stop_distance) > 0:
+            return float(stop_distance)
         # C1: finite-guard ATR — NaN/negative/garbage values are rejected,
         # never silently healed (abs() + 0.02 fallback hid bad inputs).
-        atr = signal.metadata.get("atr")
         if atr is not None:
             try:
                 atr_value = float(atr)
@@ -41,19 +65,54 @@ class RiskEngine:
                     f"ATR value {atr!r} is not finite and positive; refusing "
                     "to size on an uninterpretable stop distance."
                 )
-            distance = atr_value * self.config.default_sl_atr_multiplier
-        else:
-            # Percent-of-price fallback. An absolute (pip-based) distance under-scales
-            # on high-priced assets and produces drastically oversized positions.
-            distance = signal.entry_price * self.config.fallback_stop_pct
+            return atr_value * self.config.default_sl_atr_multiplier
+        return float(entry_price) * self.config.fallback_stop_pct
+
+    def fallback_stop(
+        self,
+        *,
+        action: str,
+        entry_price: float,
+        atr: Any = None,
+        stop_distance: float | None = None,
+    ) -> float:
+        """The protective stop used when a signal carries none.
+
+        The one protective fallback-stop computation (improvement-run G03):
+        the sizing engine, the native backtest's creation-time and fill-time
+        entries and the live internal-strategy entry call this. The stop sits
+        ``fallback_stop_pct`` of the price below the entry for a long and above
+        it for a short; a positive ``stop_distance`` (the strategy's own
+        distance) or an ``atr`` value replaces the percent distance. This
+        helper does not validate the resulting price — the sizing path
+        validates the signal's entry price and stop.
+
+        Deliberately NOT used by the native engine's pending-order exposure
+        estimate: that is an estimate from the order's own trigger level, not
+        a protective stop (see ``TradeEngine._current_risk_exposure``).
+        """
+        normalized_action = str(action).strip().lower()
+        if normalized_action not in {"buy", "long", "sell", "short"}:
+            raise ValueError(f"Unsupported action {action!r} for fallback stop")
+        distance = self._fallback_stop_distance(
+            entry_price=entry_price, atr=atr, stop_distance=stop_distance
+        )
+        return self._place_stop(
+            action=action, entry_price=entry_price, distance=distance
+        )
+
+    def _fallback_stop_loss(self, signal: TradeSignal) -> float:
+        distance = self._fallback_stop_distance(
+            entry_price=signal.entry_price, atr=signal.metadata.get("atr")
+        )
         if distance <= 0 or not math.isfinite(distance):
             raise ValueError(
                 "Fallback stop distance is not finite and positive "
                 f"(got {distance!r}); refusing to size on it."
             )
-        if signal.action in {"buy", "long"}:
-            return signal.entry_price - distance
-        return signal.entry_price + distance
+        return self._place_stop(
+            action=signal.action, entry_price=signal.entry_price, distance=distance
+        )
 
     @staticmethod
     def _risk_reward_ratio(signal: TradeSignal, stop_loss: float) -> float | None:
@@ -73,23 +132,24 @@ class RiskEngine:
 
     @staticmethod
     def _signal_id(signal: TradeSignal) -> str:
+        """The decision's signal id: explicit metadata, or a stable legacy id.
+
+        Pure over the signal: the engine used to cache the id in the signal
+        metadata because it also wrote the resolved stop back onto the signal
+        (G03). Neither side effect exists anymore.
+        """
         explicit = signal.metadata.get("signal_id") or signal.metadata.get("source_signal_id")
         if explicit:
             return str(explicit)
-        cached = signal.metadata.get("_risk_legacy_signal_id")
-        if cached:
-            return str(cached)
         stop = "none" if signal.stop_loss is None else f"{float(signal.stop_loss):.12g}"
         take_profit = (
             "none" if signal.take_profit is None else f"{float(signal.take_profit):.12g}"
         )
-        signal_id = (
+        return (
             "legacy:"
             f"{signal.symbol}:{signal.timeframe}:{signal.action}:"
             f"{signal.entry_price:.12g}:{stop}:{take_profit}:{signal.identity}"
         )
-        signal.metadata["_risk_legacy_signal_id"] = signal_id
-        return signal_id
 
     def _decision(
         self,
@@ -140,6 +200,10 @@ class RiskEngine:
             risk_percent=risk_percent,
             risk_reward_ratio=risk_reward_ratio,
             decision=decision,
+            # The stop the decision used is the resolved stop (signal stop or
+            # the fallback), so callers read it off the result instead of the
+            # engine writing it back onto the input signal (G03).
+            resolved_stop_loss=decision.stop_price_used,
         )
 
     @staticmethod
@@ -238,7 +302,13 @@ class RiskEngine:
         - ``max_notional_per_trade``: optional caller-specific ceiling, used by
           engines whose leverage policy is independent of the risk config.
           ``math.inf`` means explicitly uncapped (recorded as ``"uncapped"``
-          in the decision metadata).
+          in the decision metadata). **Callers that want the leverage bound
+          must pass it explicitly** (``math.inf`` or the resolved leverage):
+          an unset ``config.max_notional_per_trade`` falls back to the
+          shared ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0), not to leverage —
+          the per-path unset rules live in the callers (live resolves via
+          ``effective_max_notional_per_trade``, backtest engines pass
+          ``exposure_limit``/``math.inf``).
         - ``risk_amount_override``: optional absolute per-trade risk in
           account currency (e.g. the native engine's ``fixed_risk_amount``
           MT5-alignment protocol, #279). It replaces the
@@ -278,6 +348,15 @@ class RiskEngine:
             if max_notional_per_trade is None
             else self._caller_notional_limit(max_notional_per_trade)
         )
+        if notional_limit is None:
+            # Fallback for direct RiskEngine callers that pass no caller
+            # ceiling and whose config left the cap unset: resolve to the
+            # shared 1.0 default — fail closed. Paths that want the
+            # leverage bound pass an explicit caller ceiling (``math.inf``
+            # or the resolved leverage) instead: the live daemon resolves
+            # via ``effective_max_notional_per_trade`` and the backtest
+            # engines pass ``exposure_limit``/``math.inf``.
+            notional_limit = DEFAULT_MAX_NOTIONAL_PER_TRADE
         # Caller-specific cap overrides (#279): ``None`` keeps the config
         # limit; ``math.inf`` is the documented uncapped value so a protocol
         # whose reference applies no such cap (MT5-parity fixed-risk) can
@@ -448,8 +527,6 @@ class RiskEngine:
                 extra={"data": {"symbol": signal.symbol, "stop_source": stop_source}},
             )
             stop_loss = self._fallback_stop_loss(signal)
-            signal.stop_loss = stop_loss
-            signal.metadata["resolved_stop_loss"] = stop_loss
         enforce_stop_direction = bool(signal.metadata.get("enforce_stop_direction", False))
         if enforce_stop_direction and not self._stop_matches_direction(signal, stop_loss):
             distance = abs(signal.entry_price - stop_loss)
@@ -567,9 +644,8 @@ class RiskEngine:
         if price <= 0:
             raise ValueError("market_price must be > 0")
 
-        # #150 fail closed: an unknown mode, a malformed config, or a mode the
-        # engine cannot execute (e.g. supertrend_flip, which the replay adapter
-        # runs itself as a position workflow, #168) raises — the
+        # #150 fail closed: an unknown or removed mode, a malformed config, or
+        # a mode the engine cannot execute raises — the
         # old warned no-op traded signals without the trailing they requested.
         # Executing paths must gate their own supported set BEFORE calling this
         # (replay: shared.trailing.REPLAY_SUPPORTED_TRAILING_MODES) so the

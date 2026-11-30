@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import logging
 import math
+import warnings
 from typing import Any, Callable
 
 import pandas as pd
 
-from risk.config import RiskConfig
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from risk.models import SizedOrder, TradeSignal
 from runner.engine_pkg._time import to_iso_utc
@@ -29,7 +30,14 @@ from runner.engine_pkg.execution_model import ExecutionModelSettings
 from runner.engine_pkg.orders import Order, OrderType, Position
 from runner.engine_pkg.result import build_indicator_series, build_result
 from runner.engines import contract
-from runner.engines._shared import resolve_ask_high_low, resolve_bar_spread
+from runner.engines._shared import (
+    bar_spread_units,
+    frame_has_ask_side,
+    has_ask_side,
+    resolve_ask_high_low,
+    resolve_ask_price,
+    resolve_bar_spread,
+)
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import (
     EXIT_LEVEL_GAPPED,
@@ -45,7 +53,7 @@ from runner.engines.contract import (
     usable_exit_price,
 )
 from runner.fees import resolve_fee_model
-from runner.slippage import resolve_slippage_model
+from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
 from shared.lot_grid import floor_qty_to_step
 from shared.models import (
     BacktestResult,
@@ -55,6 +63,7 @@ from shared.models import (
     TradeExit,
     normalize_direction_value,
 )
+from shared.money import is_bool_value
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +71,20 @@ logger = logging.getLogger(__name__)
 #: (Cleanup 16-D1, F22). Deliberately a module constant, not a strategy
 #: parameter: strategy ``parameters`` must not rewrite engine risk policy.
 TRADE_ENGINE_MAX_POSITIONS = 5
+
+#: The native backtest engine's ``RiskConfig`` notional fallback, as a
+#: fraction of balance — shared with the live default via
+#: ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` so the two cannot drift again
+#: (improvement-run G03 / #431 / #318 resolved by N01). It is dormant for
+#: the engine's own sizing calls — they always pass an explicit caller
+#: ceiling, the ``max_position_exposure_pct`` value or ``math.inf`` when
+#: unset, because an unset cap means "bounded by ``max_leverage``" on this
+#: engine (maintainer decision 2026-11-29, N01 follow-up), with the leverage
+#: / margin policy applied afterwards on free margin (#347). It stays live
+#: as the engine ``RiskConfig``'s default so the constant remains shared —
+#: only a direct ``RiskEngine`` caller omitting the caller ceiling would
+#: see it bind.
+BACKTEST_MAX_NOTIONAL_PER_TRADE = DEFAULT_MAX_NOTIONAL_PER_TRADE
 
 
 def _floor_to_lot_grid(size: float, lot_step: float) -> float:
@@ -142,7 +165,7 @@ def _sizing_value(name: str, raw: Any, default: float, *, positive: bool = False
     """
     if raw is None:
         return default
-    if isinstance(raw, bool):
+    if is_bool_value(raw):
         raise ValueError(f"{name} must be a number, got {raw!r}")
     try:
         value = float(raw)
@@ -177,11 +200,21 @@ def _armable_take_profit(value: Any) -> float | None:
     (non-numeric, non-finite or ``<= 0``) instead of trading it, so the backtest
     must never arm one either: a LONG take-profit of ``0`` is reached by every
     bar (``bar_high >= 0``) and would close the whole position at price ``0``,
-    while a non-finite level can never be reached at all. Returning ``None``
-    leaves the level unarmed — for the alias pair it lets the fallback
-    spelling (#237) supply the price — which is the conservative reading of a
-    row no committed strategy emits.
+    while a non-finite level can never be reached at all. An unusable *numeric*
+    reading returns ``None`` — for the alias pair it lets the fallback
+    spelling (#237) supply the price, the conservative reading of a row no
+    committed strategy emits. A *boolean* is different and raises: ``None``
+    would read the malformed level as "no level" and, on the live internal
+    path, mint an unbounded-take-profit order.
     """
+    # A boolean is never a price (maintainer decision 2026-11-29): ``float(True)``
+    # is ``1.0``, which would arm a take profit the row never asked for. Refuse
+    # loudly like an unparseable stop does — returning None here would read the
+    # malformed level as "no level" and, on the live internal path, mint an
+    # unbounded-take-profit order. The bool check runs BEFORE ``pd.isna``,
+    # which cannot take the truth value of an array-valued cell.
+    if is_bool_value(value):
+        raise ValueError(f"take-profit level must be a price, got boolean {value!r}")
     if pd.isna(value):
         return None
     try:
@@ -216,6 +249,16 @@ class TradeEngine:
         self.slippage_model = resolve_slippage_model(
             config.parameters, asset_class=self._slippage_asset_class
         )
+        if (config.parameters or {}).get("ask_ohlc"):
+            warnings.warn(
+                "The 'ask_ohlc' strategy parameter is deprecated on the "
+                "native engine: ask-side fills and triggers are the default "
+                "on two-sided data (#472), so the parameter changes nothing "
+                "here. It remains meaningful only for the frozen vectorbt "
+                "adapter.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.equity = config.initial_capital
         self.positions: list[Position] = []
         self.pending_orders: list[Order] = []
@@ -273,9 +316,12 @@ class TradeEngine:
         self._risk_enabled = configured_risk_pct > 0
         # B4 (16-E remainder): BacktestConfig folds the deprecated alias
         # into max_position_exposure_pct at construction (with warning), so
-        # only the canonical field is read here. The silent `or 0.05`
-        # fallback is gone — unset means the RiskConfig default, named
-        # explicitly.
+        # only the canonical field is read here. Unset stays None — the
+        # per-position notional ceiling is then bounded by ``max_leverage``
+        # on free margin (#347), the maintainer-decided backtest semantics
+        # (improvement-run N01 follow-up): every strategy may take as much
+        # as it needs, even above 100% with leverage. An explicit value
+        # always wins.
         _position_cap = self.config.max_position_exposure_pct
         self._max_position_exposure_pct = (
             float(_position_cap) if _position_cap is not None else None
@@ -297,7 +343,7 @@ class TradeEngine:
                 max_total_exposure=total_exposure,
                 max_positions=max_positions,
                 default_sl_atr_multiplier=2.0,
-                max_notional_per_trade=1.0,
+                max_notional_per_trade=BACKTEST_MAX_NOTIONAL_PER_TRADE,
                 allow_fallback_stop=bool(self.config.allow_fallback_stop),
                 reject_missing_stop=bool(self.config.reject_missing_stop),
             )
@@ -397,8 +443,17 @@ class TradeEngine:
 
     def _extract_levels(self, row: pd.Series) -> tuple[float | None, list[dict[str, Any]]]:
         stop_loss = row.get("stop_loss")
+        # A boolean is never a price (maintainer decision 2026-11-29):
+        # ``float(True)`` is ``1.0``, which the live internal path would submit
+        # as a real stop. Refuse like any other unreadable level — and check
+        # BEFORE ``pd.isna``, which cannot take the truth value of an
+        # array-valued cell.
+        if is_bool_value(stop_loss):
+            raise ValueError(f"stop_loss must be a price, got boolean {stop_loss!r}")
         if pd.isna(stop_loss):
             stop_loss = row.get("sl_price")
+            if is_bool_value(stop_loss):
+                raise ValueError(f"stop_loss must be a price, got boolean {stop_loss!r}")
         stop_loss = float(stop_loss) if pd.notna(stop_loss) else None
 
         tp_levels: list[dict[str, Any]] = []
@@ -406,7 +461,7 @@ class TradeEngine:
         # "take_profit" and "tp_price" are two spellings of the SAME plain
         # take-profit level (#237), so a row carrying both must produce a
         # single "tp" candidate. The canonical spelling wins — the alias order
-        # every other level resolver uses (``risk.live._LIVE_TP_KEYS``, the
+        # every other level resolver uses (``risk.signal_levels.TP_METADATA_KEYS``,
         # comparison/extraction helpers) — and the winner must not depend on
         # the signal frame's column order. Appending one candidate per column
         # made two levels named "tp" for the one intended level, so the row's
@@ -444,7 +499,18 @@ class TradeEngine:
             for name, price in tp_candidates:
                 fraction_key = f"{name}_pct"
                 fraction = row.get(fraction_key)
-                fraction_val = float(fraction) if pd.notna(fraction) else default_fraction
+                # A boolean is never a share (N03): ``float(True)`` is ``1.0``,
+                # which would size that leg to the whole position. It reads as
+                # absent, like the sizing hints above — deliberately NOT a
+                # refusal: a missing bracket level is unsafe, but an optional
+                # share hint degrading to the equal split is the conservative
+                # reading (pinned by
+                # test_native_engine_boolean_take_profit_fraction_reads_as_absent).
+                fraction_val = (
+                    float(fraction)
+                    if not is_bool_value(fraction) and pd.notna(fraction)
+                    else default_fraction
+                )
                 tp_levels.append(
                     {
                         "name": name,
@@ -601,6 +667,11 @@ class TradeEngine:
                     else order.stop_price
                 )
                 if trigger_price is not None:
+                    # Deliberately not ``RiskEngine.fallback_stop``: this is an
+                    # exposure ESTIMATE from the order's own trigger level, not
+                    # a protective stop. The percent rule only applies when the
+                    # trigger sits at the reference price (kept as its own
+                    # behaviour; see improvement-run G03).
                     direction_sign = 1.0 if order.direction == "LONG" else -1.0
                     risk_distance = abs(float(reference_price) - float(trigger_price))
                     if risk_distance <= 0:
@@ -1074,6 +1145,9 @@ class TradeEngine:
                 # afterwards on free margin. With no exposure cap there is
                 # no engine-level ceiling — math.inf is the documented
                 # "uncapped" value (the post-cap is the real leverage bound).
+                # N01 follow-up: unset means bounded by ``max_leverage``,
+                # restored deliberately — the maintainer wants every
+                # strategy to size up to its declared leverage.
                 max_notional_per_trade=(
                     exposure_limit if exposure_limit is not None else math.inf
                 ),
@@ -1107,18 +1181,22 @@ class TradeEngine:
         return to_iso_utc(value)
 
     def _bar_spread(self, row: pd.Series) -> float:
-        """Per-bar spread surcharge in price units (ask = open + spread).
+        """Legacy ``spread_price_col`` spread in price units, for one-sided frames.
 
-        Opt-in via the ``spread_price_col`` strategy parameter naming a data
-        column with the spread in PRICE units (e.g. converted from MT5
-        spread points at ingest). Default off (0.0): all existing behavior
-        is unchanged. Only LONG market fills pay the spread (buys lift the
-        ask); SHORT fills stay on the bid-side data, and gap-through STOP and
-        marketable-at-open STOP_LIMIT fills pay it too — matching the
-        cross-engine contract §1 and MT5 order semantics tick-for-tick
-        (verified: platform long entries equaled MT5 entries exactly after
-        adding open-side spread).
+        #472: a row that carries usable ``ask_*`` values states the ask
+        exactly, so the configured spread column is not consulted for it
+        (and cannot be charged on top of the ask — ``run`` also
+        re-resolves the slippage model without it on frames with usable
+        ask columns). On a row/frame WITHOUT usable ask values the rule is:
+        ``ask = bid + spread_price_col`` when the column is configured,
+        else ``ask = bid`` — and the same fill/trigger table applies on
+        that derived ask (buys on it, sells on the bid, SHORT SL/TP trigger
+        on it). This is a deliberate semantics change on
+        ``spread_price_col`` frames: previously a SHORT stop triggered on
+        the bid and filled at level + spread.
         """
+        if has_ask_side(row):
+            return 0.0
         return resolve_bar_spread(row, self.config.parameters.get("spread_price_col"))
 
     def _equity_proportional_for_stop(self, stop_loss_price: float | None) -> bool:
@@ -1157,25 +1235,45 @@ class TradeEngine:
                 raw_sizing = row.get(sizing_key)
             except (AttributeError, KeyError):
                 raw_sizing = None
-            if raw_sizing is not None and pd.notna(raw_sizing):
+            if raw_sizing is None:
+                continue
+            # A boolean is never a price (maintainer decision 2026-11-29):
+            # refuse like a bool ``stop_loss`` does. Skipping to the next
+            # alias would let a malformed first spelling silently size on a
+            # lower-precedence one — the same rule ``_parse_present_level``
+            # applies to SL/TP aliases. The bool check runs BEFORE
+            # ``pd.notna``, which cannot take the truth value of an
+            # array-valued cell.
+            if is_bool_value(raw_sizing):
+                raise ValueError(
+                    f"{sizing_key} must be a price, got boolean {raw_sizing!r}"
+                )
+            if pd.notna(raw_sizing):
                 try:
                     sizing_only_stop = float(raw_sizing)
                 except (TypeError, ValueError):
                     sizing_only_stop = None
                 break
         stop_distance_raw = row.get("stop_distance")
-        stop_distance = float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
+        # Same refusal for the sizing distance: ``float(True)`` is ``1.0``,
+        # which would size the order against a stop 1.0 away from the entry.
+        if is_bool_value(stop_distance_raw):
+            raise ValueError(
+                f"stop_distance must be a number, got boolean {stop_distance_raw!r}"
+            )
+        stop_distance = (
+            float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
+        )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         size_from_stop = stop_loss if stop_loss is not None else sizing_only_stop
         exposure_stop = size_from_stop
         if exposure_stop is None and self._risk_enabled and self.config.allow_fallback_stop:
-            direction_sign = 1.0 if direction == "LONG" else -1.0
-            fallback_distance = (
-                float(stop_distance)
-                if stop_distance is not None and stop_distance > 0
-                else entry_price * self._risk_engine.config.fallback_stop_pct
+            # One fallback-stop computation for the whole engine path (G03).
+            exposure_stop = self._risk_engine.fallback_stop(
+                action=direction,
+                entry_price=entry_price,
+                stop_distance=stop_distance,
             )
-            exposure_stop = entry_price - direction_sign * fallback_distance
         qty = self._calculate_position_size(
             entry_price=entry_price,
             stop_loss_price=size_from_stop,
@@ -1304,11 +1402,18 @@ class TradeEngine:
         the recorded fill price, the PnL and the equity path all carry the
         same cost. Limit-price clamping is NOT modeled (a slipped limit
         buy could fill above its limit); the engine only submits market
-        orders today, so no live path reaches it. ``fill_side="ask"``
-        marks an ask-triggered SHORT exit whose level is already
-        ask-denominated (``ask_ohlc``), so the bar-spread model does not
-        charge the spread a second time.
+        orders today, so no live path reaches it.
+
+        #472: every BUY fill the engine produces is already ask-denominated
+        (the ask open, the ask level, or the ask of a two-sided bar), so the
+        bar-spread model must not charge the quoted spread a second time on
+        it — ``fill_side="ask"`` says exactly that. Sells stay on the bid,
+        where the bar-spread model has nothing to add either. The fixed-bps
+        models still apply in full, which is the documented cost for frames
+        that carry no spread information.
         """
+        if fill_side is None and side == "buy":
+            fill_side = "ask"
         return float(
             self.slippage_model.slip_price(
                 float(price), side, bar, fill_side=fill_side
@@ -1319,9 +1424,7 @@ class TradeEngine:
     def _pending_stop_fill_price(
         direction: str,
         stop_price: float,
-        bar_open: float,
-        *,
-        bar_spread: float = 0.0,
+        trigger_open: float,
     ) -> float:
         """Fill price for a pending stop-market order on one bar.
 
@@ -1329,29 +1432,24 @@ class TradeEngine:
         fills at the open above the stop; a SHORT sell-stop that gaps down
         fills at the open below it. An intrabar touch keeps the stop price.
 
-        A gap-through fill is a marketable order at the open, so it pays the
-        same spread a MARKET order at that open would (maintainer default
-        2026-11-23): a LONG lifts the ask (``open + spread``), a SHORT hits
-        the bid open — symmetric with ``OrderType.MARKET`` above. The
-        intrabar level fill keeps the stop price (pre-existing convention).
-        ``max``/``min`` are kept so a NaN open still propagates NaN into the
-        fail-closed unpriced-fill check instead of filling at the stop.
+        #472: ``trigger_open`` is the open on the side the order trades on —
+        the ASK open for a buy stop, the bid open for a sell stop — so a gap
+        fill is the price actually available on that side, and the intrabar
+        level fill is the level itself (ask-denominated for a buy), never the
+        level plus the spread again. ``max``/``min`` are kept so a NaN open
+        still propagates NaN into the fail-closed unpriced-fill check instead
+        of filling at the stop.
         """
         if direction == "LONG":
-            fill = max(float(bar_open), float(stop_price))
-            if fill == float(bar_open):
-                fill += bar_spread
-            return fill
-        return min(float(bar_open), float(stop_price))
+            return max(float(trigger_open), float(stop_price))
+        return min(float(trigger_open), float(stop_price))
 
     @staticmethod
     def _pending_stop_limit_fill_price(
         direction: str,
         stop_price: float,
         limit_price: float,
-        bar_open: float,
-        *,
-        bar_spread: float = 0.0,
+        trigger_open: float,
     ) -> float:
         """Fill price for a pending stop-limit order on one bar.
 
@@ -1359,27 +1457,21 @@ class TradeEngine:
         if that makes the limit marketable at the open, the fill is the open.
         Otherwise the resting limit keeps its limit price.
 
-        The open fill is marketable, so a LONG pays the ask like a MARKET buy
-        at that open (``open + spread``); a SHORT hits the bid like a MARKET
-        sell — the same convention as ``_pending_stop_fill_price``. A fill at
-        the resting limit price carries no spread.
-
-        LONG marketability is judged on that ask, not the bid open: a buy
-        limit must never fill above its limit, so when ``open + spread``
-        exceeds the limit the order rests at the limit price instead of
-        filling through it. SHORT is symmetric on the bid and unchanged: its
-        open fill can never print below the limit.
+        #472: ``trigger_open`` is the open on the order's own side (ask for a
+        buy, bid for a sell), so the open fill is the price that side actually
+        traded at — no extra spread on top. LONG marketability is judged on
+        that ask: a buy limit must never fill above its limit, so when the ask
+        open exceeds the limit the order rests at the limit price instead of
+        filling through it. SHORT is symmetric on the bid.
         """
         if direction == "LONG":
-            gapped_through_stop = bar_open >= stop_price
-            ask_open = float(bar_open) + bar_spread
-            limit_marketable_at_open = ask_open <= limit_price
+            gapped_through_stop = trigger_open >= stop_price
+            limit_marketable_at_open = trigger_open <= limit_price
         else:
-            gapped_through_stop = bar_open <= stop_price
-            limit_marketable_at_open = bar_open >= limit_price
+            gapped_through_stop = trigger_open <= stop_price
+            limit_marketable_at_open = trigger_open >= limit_price
         if gapped_through_stop and limit_marketable_at_open:
-            spread = bar_spread if direction == "LONG" else 0.0
-            return float(bar_open) + spread
+            return float(trigger_open)
         return float(limit_price)
 
     def _fill_pending_orders(self, row: pd.Series, i: int) -> None:
@@ -1390,6 +1482,13 @@ class TradeEngine:
         bar_open = float(row["open"])
         bar_high = float(row["high"])
         bar_low = float(row["low"])
+        # #472: the side each order trades on. A buy trades on the ask book,
+        # a sell on the bid book; on a one-sided frame both are the canonical
+        # series (ask == bid), so the values are identical there.
+        ask_high, ask_low = self._ask_bar(row)
+        buy_high = ask_high if ask_high is not None else bar_high
+        buy_low = ask_low if ask_low is not None else bar_low
+        buy_open = self._buy_open(row)
         fill_time = self._to_iso(row["timestamp"])
 
         for order in self.pending_orders:
@@ -1398,11 +1497,12 @@ class TradeEngine:
 
             if order.order_type == OrderType.MARKET:
                 filled = i > order.created_index
-                # Spread-aware market fill: LONGs lift the ask (open + spread),
-                # SHORTs hit the bid (open). Matches MT5 fills tick-for-tick
-                # when the spread column carries per-bar ask-bid in price units.
+                # Spread-aware market fill: LONGs lift the ask, SHORTs hit the
+                # bid. On a two-sided frame the fill is the bar's own ask open
+                # (#472); on a one-sided frame the ask is the bid open plus the
+                # configured spread_price_col (or the bid open itself).
                 if order.direction == "LONG":
-                    fill_price = bar_open + self._bar_spread(row)
+                    fill_price = buy_open
                 else:
                     fill_price = bar_open
             elif order.order_type == OrderType.LIMIT:
@@ -1410,20 +1510,19 @@ class TradeEngine:
                 # creation bar — the signal is computed from that bar's
                 # close, so spending its range would be lookahead.
                 if order.direction == "LONG" and order.limit_price is not None:
-                    filled = i > order.created_index and bar_low <= order.limit_price
+                    filled = i > order.created_index and buy_low <= order.limit_price
                     fill_price = order.limit_price
                 elif order.direction == "SHORT" and order.limit_price is not None:
                     filled = i > order.created_index and bar_high >= order.limit_price
                     fill_price = order.limit_price
             elif order.order_type == OrderType.STOP:
                 if order.direction == "LONG" and order.stop_price is not None:
-                    filled = i > order.created_index and bar_high >= order.stop_price
+                    filled = i > order.created_index and buy_high >= order.stop_price
                     if filled:
                         fill_price = self._pending_stop_fill_price(
                             order.direction,
                             order.stop_price,
-                            bar_open,
-                            bar_spread=self._bar_spread(row),
+                            buy_open,
                         )
                 elif order.direction == "SHORT" and order.stop_price is not None:
                     filled = i > order.created_index and bar_low <= order.stop_price
@@ -1432,7 +1531,6 @@ class TradeEngine:
                             order.direction,
                             order.stop_price,
                             bar_open,
-                            bar_spread=self._bar_spread(row),
                         )
             elif order.order_type == OrderType.STOP_LIMIT:
                 # The trigger is evaluated per bar, not latched: trigger and
@@ -1440,19 +1538,18 @@ class TradeEngine:
                 # needs a latched trigger is #339's contract decision.
                 trigger = i > order.created_index
                 if order.direction == "LONG" and order.stop_price is not None:
-                    trigger = trigger and bar_high >= order.stop_price
+                    trigger = trigger and buy_high >= order.stop_price
                     filled = (
                         trigger
                         and order.limit_price is not None
-                        and bar_low <= order.limit_price
+                        and buy_low <= order.limit_price
                     )
                     if filled and order.limit_price is not None:
                         fill_price = self._pending_stop_limit_fill_price(
                             order.direction,
                             order.stop_price,
                             order.limit_price,
-                            bar_open,
-                            bar_spread=self._bar_spread(row),
+                            buy_open,
                         )
                 elif order.direction == "SHORT" and order.stop_price is not None:
                     trigger = trigger and bar_low <= order.stop_price
@@ -1467,7 +1564,6 @@ class TradeEngine:
                             order.stop_price,
                             order.limit_price,
                             bar_open,
-                            bar_spread=self._bar_spread(row),
                         )
 
             if filled:
@@ -1498,14 +1594,12 @@ class TradeEngine:
                 # bar's close, so re-derive it here from the actual fill
                 # (contract §4: "2% of entry").
                 if order.stop_loss is None and not getattr(order, "_sizing_only_stop", False):
-                    direction_sign = 1.0 if order.direction == "LONG" else -1.0
-                    fallback_distance = (
-                        float(order.stop_distance)
-                        if order.stop_distance is not None and order.stop_distance > 0
-                        else float(fill_price) * self._risk_engine.config.fallback_stop_pct
-                    )
-                    order._sizing_stop_loss = (
-                        float(fill_price) - direction_sign * fallback_distance
+                    # Same fallback arithmetic as the creation-time estimate
+                    # and the sizing engine (G03), re-derived from the fill.
+                    order._sizing_stop_loss = self._risk_engine.fallback_stop(
+                        action=order.direction,
+                        entry_price=float(fill_price),
+                        stop_distance=order.stop_distance,
                     )
                 if (
                     order.order_type == OrderType.MARKET
@@ -1900,7 +1994,11 @@ class TradeEngine:
         # signal bar's own open) was removed (issue #153):
         # ``contract.normalize_signal_exit_fill`` rejects it, and MT5 clock
         # exits are served by raising the signal one bar early instead.
+        # #472: a market BUY fills at the ask, a market SELL at the bid — so a
+        # SHORT's close exit is the ask close on a two-sided frame, a LONG's is
+        # the bid close (unchanged).
         base_exit = float(row["close"])
+        base_exit_short = self._buy_close(row)
         time_iso = self._to_iso(row["timestamp"])
         next_positions: list[Position] = []
         ask_high, ask_low = self._ask_bar(row)
@@ -1959,21 +2057,20 @@ class TradeEngine:
                 # the stop/TP legs.
                 fill_price = position_level
             elif level_gapped:
-                # Gap-through-level: marketable at the open. A SHORT buy
-                # lifts the ask (open + spread); a LONG sell hits the bid.
-                open_value = row.get("open")
-                gap_base = (
-                    float(open_value)
-                    if open_value is not None and pd.notna(open_value)
+                # Gap-through-level: marketable at the open, on the side the
+                # exit trades on (ask for a SHORT buy, bid for a LONG sell).
+                # A missing/non-finite open degrades to the close, never to a
+                # NaN fill.
+                trigger_open = self._trigger_open(position, row)
+                fill_price = (
+                    trigger_open
+                    if math.isfinite(trigger_open)
                     else float(row["close"])
                 )
-                fill_price = gap_base + (
-                    self._bar_spread(row)
-                    if position.direction != "LONG"
-                    else 0.0
-                )
             else:
-                fill_price = base_exit
+                fill_price = (
+                    base_exit_short if position.direction != "LONG" else base_exit
+                )
             if level_missing_price:
                 position.meta["exit_level_missing_price"] = True
             if level_unreachable:
@@ -2078,19 +2175,52 @@ class TradeEngine:
         return None
 
     def _ask_bar(self, row: pd.Series) -> tuple[float | None, float | None]:
-        """Per-bar ask-side high/low in price units (opt-in).
+        """Per-bar ask-side high/low in price units.
 
-        MT5 triggers SHORT stops/TPs on the ASK, not the bid: a short stop
-        fills when ask-high >= stop. Enable via the ``ask_ohlc`` strategy
-        parameter (default False — legacy bid-only behavior unchanged).
-        Reads explicit ``ask_high``/``ask_low`` data columns when present
-        (exact, e.g. Dukascopy bid/ask M1); otherwise falls back to
-        bid high/low + ``spread_price_col`` spread when configured.
-        Returns (None, None) when neither is available.
+        #472: MT5 (and a real book) triggers SHORT stops/TPs on the ASK, so
+        the ask side is used whenever the frame can state it — explicit
+        ``ask_high``/``ask_low`` columns on a two-sided feed. On a frame
+        without ask columns the ask is DERIVED, not absent: ``ask = bid +
+        spread_price_col`` when that column is configured, else ask == bid
+        (``(None, None)`` — the callers keep the canonical bid series).
+        Either way the same table applies: the derived ask is the side
+        buys and SHORT exits trade on.
         """
-        if not bool(self.config.parameters.get("ask_ohlc", False)):
+        spread = self._bar_spread(row)
+        if not has_ask_side(row) and spread <= 0.0:
             return None, None
-        return resolve_ask_high_low(row, self._bar_spread(row))
+        if spread <= 0.0:
+            # Two-sided row with a partial ask side (e.g. only ask_open):
+            # price the missing high/low off the spread the row itself
+            # quotes, not off the bid.
+            spread = bar_spread_units(row) or 0.0
+        return resolve_ask_high_low(row, spread)
+
+    def _ask_open(self, row: pd.Series) -> float | None:
+        """Ask-side open of the bar, or ``None`` when ask == bid.
+
+        Explicit ``ask_open`` wins; on a two-sided feed without it the row's
+        own quoted spread is used; on a one-sided frame the configured
+        ``spread_price_col`` is. ``None`` means the bid open IS the ask open.
+        """
+        return resolve_ask_price(row, "open", self._bar_spread(row))
+
+    def _ask_close(self, row: pd.Series) -> float | None:
+        """Ask-side close of the bar, or ``None`` when ask == bid."""
+        return resolve_ask_price(row, "close", self._bar_spread(row))
+
+    def _buy_open(self, row: pd.Series) -> float:
+        """Open price a market BUY fills at: the ask open (#472).
+
+        Falls back to the bid open on a one-sided frame, where ask == bid.
+        """
+        ask = self._ask_open(row)
+        return float(row["open"]) if ask is None else ask
+
+    def _buy_close(self, row: pd.Series) -> float:
+        """Close price a market BUY fills at: the ask close (#472)."""
+        ask = self._ask_close(row)
+        return float(row["close"]) if ask is None else ask
 
     def _record_bar_excursion(
         self,
@@ -2166,16 +2296,16 @@ class TradeEngine:
     def _trigger_open(self, position: Position, row: pd.Series) -> float:
         """The bar open on the side the position's exits trigger on.
 
-        LONG exits trigger on the bid (the bar's own open). SHORT exits trigger
-        on the ask, which is the bid open plus the spread when ``ask_ohlc`` is
-        enabled and the bid open otherwise (same convention as ``_ask_bar``).
+        #472: LONG exits trigger and fill on the bid (the bar's own open);
+        SHORT exits trigger and fill on the ask, which is the explicit ask
+        open on a two-sided feed, else the bid open plus ``spread_price_col``,
+        else the bid open itself.
         """
-        bar_open = float(row["open"])
-        if position.direction != "LONG" and bool(
-            self.config.parameters.get("ask_ohlc", False)
-        ):
-            return bar_open + self._bar_spread(row)
-        return bar_open
+        if position.direction != "LONG":
+            ask = self._ask_open(row)
+            if ask is not None:
+                return ask
+        return float(row["open"])
 
     def _level_fill_price(
         self,
@@ -2186,32 +2316,40 @@ class TradeEngine:
         level: float,
         allow_gap: bool,
     ) -> float:
-        """Fill price (spread included) of a protective level on this bar.
+        """Fill price of a protective level on this bar.
 
         Owner decision 2026-11-13 (supersedes the old "stop/TP always fill at
         the level" rule): a bar that OPENS beyond the level fills at its open
         - the price actually available - instead of the level the market
         skipped. Intrabar touches (the bar opens on the safe side) keep filling
-        at the level. SHORT exits buy the ask, so they carry the spread either
-        way (A-H7). ``allow_gap`` is False on the entry bar: the position was
+        at the level. ``allow_gap`` is False on the entry bar: the position was
         opened at that very open, so it cannot have been gapped through.
+
+        #472: the level is already denominated on the side the position exits
+        on — a LONG sells the bid at the level, a SHORT buys the ask at the
+        level — so no spread is added on top; the gap fill is the open on that
+        same side (``_trigger_open``). The spread is therefore paid exactly
+        once per side, through the fill price itself.
         """
-        spread = self._bar_spread(row) if position.direction != "LONG" else 0.0
+        trigger_open = self._trigger_open(position, row)
         if allow_gap and level_gapped_at_open(
             direction=position.direction,
             kind=kind,
             level=float(level),
-            bar_open=self._trigger_open(position, row),
+            bar_open=trigger_open,
         ):
-            return float(row["open"]) + spread
-        return float(level) + spread
+            return trigger_open
+        return float(level)
 
     def _close_at_open_for_signal(
         self, position: Position, row: pd.Series, time_iso: str, i: int
     ) -> None:
-        """Execute a parked signal exit at this bar's open (next-open fill)."""
-        spread = self._bar_spread(row) if position.direction != "LONG" else 0.0
-        fill = float(row["open"]) + spread
+        """Execute a parked signal exit at this bar's open (next-open fill).
+
+        #472: a SHORT exit buys, so it fills at the ask open; a LONG exit
+        sells at the bid open.
+        """
+        fill = self._buy_open(row) if position.direction != "LONG" else float(row["open"])
         # The position is out at the open: nothing later in the bar belongs to it.
         self._record_bar_excursion(position, row, favorable_cap=fill, adverse_cap=fill)
         self._close_partial(
@@ -2379,7 +2517,7 @@ class TradeEngine:
                     if (
                         bar_high >= float(level["price"])
                         if position.direction == "LONG"
-                        else bar_low <= float(level["price"])
+                        else short_low <= float(level["price"])
                     )
                 ]
                 if reached:
@@ -2408,10 +2546,10 @@ class TradeEngine:
                 adverse_cap=excursion_adverse_cap,
             )
 
-            # A-L5/A-H7: with ``ask_ohlc`` a SHORT's protective levels are
-            # ask-denominated — the trigger compared the ask side, so the
-            # exit fill must not pay the quoted spread a second time via
-            # the slippage model (#130).
+            # A-L5/A-H7/#472: a SHORT's protective levels are ask-denominated —
+            # the trigger compared the ask side, so the exit fill is that same
+            # ask-side price and the slippage model must not pay the quoted
+            # spread a second time.
             exit_fill_side = (
                 "ask"
                 if position.direction != "LONG"
@@ -2449,7 +2587,10 @@ class TradeEngine:
                     if position.direction == "LONG":
                         reached = bar_high >= trigger_price
                     else:
-                        reached = bar_low <= trigger_price
+                        # #472: the SHORT target is on the ask side — the same
+                        # series the trigger above was evaluated on. Checking
+                        # the bid low here left an ask-only touch unfilled.
+                        reached = short_low <= trigger_price
                     if not reached:
                         continue
 
@@ -2524,9 +2665,10 @@ class TradeEngine:
                 high_pnl = (float(row["high"]) - position.entry_price) * position.remaining_qty
                 low_pnl = (float(row["low"]) - position.entry_price) * position.remaining_qty
             else:
-                # A-L5: SHORT exits trigger on the ASK when ask_ohlc is
-                # enabled — MAE/MFE must be measured on the same side the
-                # position would actually trade, not on bid high/low.
+                # A-L5/#472: SHORT exits trigger on the ASK whenever the
+                # frame carries ask data — MAE/MFE must be measured on the
+                # same side the position would actually trade, not on bid
+                # high/low.
                 ask_high, ask_low = self._ask_bar(row)
                 ref_high = ask_high if ask_high is not None else float(row["high"])
                 ref_low = ask_low if ask_low is not None else float(row["low"])
@@ -2609,12 +2751,45 @@ class TradeEngine:
             drawings=self.drawings,
         )
 
+    def _resolve_two_sided_slippage(self, frame: pd.DataFrame) -> None:
+        """#472: ``spread_price_col`` is ignored on a two-sided frame.
+
+        The usable ``ask_*`` values state the ask exactly, so the legacy
+        spread column must not ALSO degrade the slippage model to fixed
+        bps — that would charge the spread on top of the ask-denominated
+        fills. (A frame whose ask columns are entirely NaN carries no
+        two-sided information and keeps the one-sided resolution — the
+        same ``frame_has_ask_side`` predicate ``price_basis`` reports.)
+        The model is resolved in ``__init__`` before the data is known, so
+        on a frame that carries usable ``ask_*`` values it is re-resolved
+        here with the external-spread params stripped. An explicit
+        ``slippage_model`` object is the caller's own and is left
+        untouched, and stripping can never introduce a resolution error
+        the ``__init__`` pass did not already raise.
+        """
+        params = self.config.parameters or {}
+        if params.get("slippage_model") is not None:
+            return
+        if not frame_has_ask_side(frame):
+            return
+        if not any(params.get(key) for key in EXTERNAL_SPREAD_PARAMS):
+            return
+        stripped = {
+            key: value
+            for key, value in params.items()
+            if key not in EXTERNAL_SPREAD_PARAMS
+        }
+        self.slippage_model = resolve_slippage_model(
+            stripped, asset_class=self._slippage_asset_class
+        )
+
     def run(self, data: pd.DataFrame, strategy_fn: Callable[..., Any]) -> BacktestResult:
         if data is None or data.empty:
             return self._build_result()
 
         frame = data.copy()
         frame.columns = [str(col).lower() for col in frame.columns]
+        self._resolve_two_sided_slippage(frame)
         if "timestamp" not in frame.columns:
             if isinstance(frame.index, pd.DatetimeIndex):
                 frame = frame.reset_index().rename(columns={"index": "timestamp"})

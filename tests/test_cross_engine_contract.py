@@ -20,10 +20,10 @@ import pandas as pd
 import pytest
 
 from runner.engine import TradeEngine
-from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
 from runner.engines.vectorbt_adapter import VectorbtAdapter
 from shared.models import Trade, TradeExit
+from tests.builders import make_backtest_config
 from tests.helpers import with_zero_fees
 from tests.helpers import write_ohlcv as _write_ohlcv
 
@@ -80,7 +80,7 @@ def _native_result(frame: pd.DataFrame, strategy_fn, **config_kwargs):
         "risk_per_trade_pct": 0.01,
     }
     payload.update(config_kwargs)
-    config = BacktestConfig(**with_zero_fees(payload))
+    config = make_backtest_config(**with_zero_fees(payload))
     engine = TradeEngine(config, symbol="CEC")
     return engine.run(frame, strategy_fn)
 
@@ -104,7 +104,7 @@ def _vectorbt_result(tmp_path: Path, frame: pd.DataFrame, strategy_text: str, **
         "signal_exit_fill": "close",
     }
     payload.update(config_kwargs)
-    return VectorbtAdapter().run(BacktestConfig(**with_zero_fees(payload)), strategy_path)
+    return VectorbtAdapter().run(make_backtest_config(**with_zero_fees(payload)), strategy_path)
 
 
 def _load_strategy_fn(strategy_text: str, tmp_path: Path, name: str):
@@ -213,7 +213,8 @@ def generate_signals(df, params):
         """D4: the fill-convention switch is load-bearing — a typo must fail
         loudly instead of silently falling through to close-fill."""
         with pytest.raises(ValueError, match="signal_exit_fill"):
-            BacktestConfig(risk_per_trade_pct=0.01, parameters={"fees": "zero", "slippage": "none"},
+            make_backtest_config(
+                risk_per_trade_pct=0.01, parameters={"fees": "zero", "slippage": "none"},
                 strategy_name="contract",
                 symbols=["CEC"],
                 timeframe="1h",
@@ -224,7 +225,8 @@ def generate_signals(df, params):
             )
 
     def test_signal_exit_fill_normalizes_case(self, tmp_path: Path):
-        config = BacktestConfig(risk_per_trade_pct=0.01, parameters={"fees": "zero", "slippage": "none"},
+        config = make_backtest_config(
+            risk_per_trade_pct=0.01, parameters={"fees": "zero", "slippage": "none"},
             strategy_name="contract",
             symbols=["CEC"],
             timeframe="1h",
@@ -566,7 +568,7 @@ def generate_signals(df, params):
             "signal_exit_fill": "close",
         }
         result = VectorbtAdapter().run(
-            BacktestConfig(**with_zero_fees(payload)), strategy_path
+            make_backtest_config(**with_zero_fees(payload)), strategy_path
         )
 
         assert len(result.trades) == 1
@@ -734,7 +736,7 @@ class TestExitLevelGapped:
         _write_ohlcv(tmp_path, "CEC", frame)
         text = _exit_order_type_strategy_text(order_type="level", exit_price=106.0)
         strategy_path = _write_strategy(tmp_path, "exit_lvl_gapped_ad", text)
-        config = BacktestConfig(risk_per_trade_pct=0.01,
+        config = make_backtest_config(risk_per_trade_pct=0.01,
             strategy_name="contract",
             symbols=["CEC"],
             timeframe="1h",
@@ -753,9 +755,15 @@ class TestExitLevelGapped:
         assert trade.meta.get("exit_level_gapped") is True
 
     def test_short_level_reachability_uses_ask_range(self, tmp_path: Path):
-        # With ask_ohlc enabled a SHORT exit is judged on the ASK range:
-        # level 106.9 sits inside the BID range (106.75..107.25) but below
-        # the ask low (107.0), so the buy limit could never have filled.
+        # #472: the native engine judges a SHORT exit on the ASK range
+        # whenever the frame carries ask columns — no parameter needed.
+        # Level 106.9 sits inside the BID range (106.75..107.25) but below
+        # the ask low (107.0), so the buy limit could never have filled and
+        # the market fallback buys the ask close (107 + derived 0.375
+        # spread). The frozen vectorbt adapter keeps the opt-in
+        # ``ask_ohlc`` gate: with it the same ask-range judgement applies
+        # (market fallback at the bid close, 107.0); without it the level
+        # is inside the bid range and fills at 106.9.
         frame = _frame()
         frame["ask_high"] = frame["high"] + 0.5
         frame["ask_low"] = frame["low"] + 0.25
@@ -765,20 +773,23 @@ class TestExitLevelGapped:
         )
         strategy_fn = _load_strategy_fn(text, tmp_path, "exit_lvl_ask")
 
-        native = _native_result(frame, strategy_fn, parameters=params)
-        vectorbt = _vectorbt_result(tmp_path, frame, text, parameters=params)
-
-        for result in (native, vectorbt):
-            trade = result.trades[0]
-            assert trade.exits[0].price == pytest.approx(107.0)
+        for native_params in (params, {}):
+            native = _native_result(frame, strategy_fn, parameters=native_params)
+            trade = native.trades[0]
+            assert trade.exits[0].price == pytest.approx(107.375)
             assert trade.meta.get("exit_level_unreachable") is True
 
-        # Without ask_ohlc the same level is inside the bid range and fills.
-        native_bid = _native_result(frame, strategy_fn)
+        vectorbt = _vectorbt_result(tmp_path, frame, text, parameters=params)
+        trade = vectorbt.trades[0]
+        assert trade.exits[0].price == pytest.approx(107.0)
+        assert trade.meta.get("exit_level_unreachable") is True
+
+        # Vectorbt without ask_ohlc still judges the bid range: the level
+        # is inside it and fills.
         vectorbt_bid = _vectorbt_result(tmp_path, frame, text)
-        for result in (native_bid, vectorbt_bid):
-            assert result.trades[0].exits[0].price == pytest.approx(106.9)
-            assert "exit_level_unreachable" not in result.trades[0].meta
+        trade = vectorbt_bid.trades[0]
+        assert trade.exits[0].price == pytest.approx(106.9)
+        assert "exit_level_unreachable" not in trade.meta
 
     def test_unreachable_level_warns_once_per_run(self, tmp_path: Path, caplog):
         # Two trades with the same unreachable level: warn-once must fire
@@ -844,7 +855,8 @@ class TestNativeWarmupLoad:
     def test_warmup_start_extends_loaded_window(self, tmp_path: Path):
         _write_ohlcv(tmp_path, "CEC", _frame())
         strategy_path = _write_strategy(tmp_path, "contract_warmup_load", _strategy_text())
-        config = BacktestConfig(risk_per_trade_pct=0.01, parameters={"fees": "zero", "slippage": "none"},
+        config = make_backtest_config(
+            risk_per_trade_pct=0.01, parameters={"fees": "zero", "slippage": "none"},
             strategy_name="contract",
             symbols=["CEC"],
             timeframe="1h",
@@ -903,7 +915,7 @@ class TestSharedEquity:
 
     def test_vectorbt_multi_symbol_replays_shared_equity(self, tmp_path: Path):
         strategy_path = self._two_symbol_env(tmp_path)
-        config = BacktestConfig(risk_per_trade_pct=0.01,
+        config = make_backtest_config(risk_per_trade_pct=0.01,
             strategy_name="contract",
             symbols=["SH1", "SH2"],
             timeframe="1h",
@@ -939,7 +951,7 @@ class TestSharedEquity:
 
     def test_native_multi_symbol_replays_shared_equity(self, tmp_path: Path):
         strategy_path = self._two_symbol_env(tmp_path)
-        config = BacktestConfig(risk_per_trade_pct=0.01,
+        config = make_backtest_config(risk_per_trade_pct=0.01,
             strategy_name="contract",
             symbols=["SH1", "SH2"],
             timeframe="1h",
