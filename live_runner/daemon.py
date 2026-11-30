@@ -272,22 +272,23 @@ def initialize_runtime() -> None:
     log record, alert install or broker connect, exactly as the old
     import-time call guaranteed.
 
-    The order-path entry points (``prepare_order_with_risk``,
-    ``submit_order_with_risk``, ``_prepare_claim_and_submit_signal``) also
-    call this so embedders that skip ``main``/``run_daemon`` still get Sentry.
-    Any NEW order or runtime entry point added to this module MUST call
-    ``initialize_runtime()`` first - the AST pin in
-    ``tests/test_live_no_import_side_effects.py`` only covers the names listed
-    above, so the obligation lives here until the guard learns to enumerate.
-    It is therefore reachable from daemon entry points AND per-order paths:
-    keep it cheap and idempotent - do
-    NOT add non-idempotent startup work (alert sink installs, DB connects,
-    thread spawns) here; that belongs in ``run_daemon``/``main``.
+    It is deliberately NOT called from the order path: a logging or Sentry
+    problem must never refuse an order (an exit that should flatten a
+    position is sent even when ``LOG_DIR`` is broken). A process that drives
+    ``prepare_order_with_risk``/``submit_order_with_risk`` without
+    ``main``/``run_daemon`` - ``scripts/live_smoke.py`` is the in-repo
+    example - must call ``initialize_runtime()`` itself first. Any NEW
+    entry point added to this module MUST do the same - the AST pin in
+    ``tests/test_live_no_import_side_effects.py`` only covers the names
+    listed above, so the obligation lives here until the guard learns to
+    enumerate. Keep it cheap and idempotent - do NOT add non-idempotent
+    startup work (alert sink installs, DB connects, thread spawns) here;
+    that belongs in ``run_daemon``/``main``.
     """
     # ``ensure_log_dir`` restores the fail-fast the old import-time
     # ``get_logger`` mkdir gave: a bad LOG_DIR raises here at startup rather
-    # than silently dropping records at first emit. Idempotent
-    # (``exist_ok=True``), so the per-order calls stay cheap.
+    # than silently dropping records at first emit.
+    # (``exist_ok=True`` makes repeat calls cheap.)
     ensure_log_dir()
     initialize_sentry("live-runner")
 
@@ -1940,15 +1941,10 @@ async def prepare_order_with_risk(
     broker data, and an entry whose pip value cannot be determined is refused.
     A ``pip_value`` in signal metadata is never read.
 
-    ``initialize_runtime`` runs here too (idempotent), matching
-    :func:`submit_order_with_risk`: a caller that only sizes/validates still
-    gets the Sentry coverage import used to guarantee.
-
     Raises :class:`UnreadableBrokerPositionQtyError` (after an operator alert)
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
     """
-    initialize_runtime()
     metadata = dict(signal.metadata or {})
     if is_exit_order(signal.action, metadata):
         # Every exit closes only this deployment's own ledger quantity (#121),
@@ -2311,12 +2307,7 @@ async def submit_order_with_risk(
     Refused with ``SubmissionRefusedError`` once a shutdown was requested: the
     alternative is sending an order through connections that are being torn down,
     outside the drain that would have waited for it.
-
-    ``initialize_runtime`` runs here too (idempotent) so a process that reaches
-    the order path without ``main``/``run_daemon`` - a helper script, an embedder
-    - still has Sentry coverage, which import used to guarantee.
     """
-    initialize_runtime()
     async with _broker_mutation() as admitted:
         if not admitted:
             raise SubmissionRefusedError(
@@ -2794,7 +2785,6 @@ async def _prepare_claim_and_submit_signal(
     refuses with ``account_order_lock_timeout`` - the order is never sized or
     submitted on a read that may be stale.
     """
-    initialize_runtime()
     # Refusal logs name the actual metadata source rather than a hardcoded
     # label: "internal" is the internal strategy runner's stamp.
     _metadata = getattr(live_signal, "metadata", None) or {}

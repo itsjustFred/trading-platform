@@ -852,7 +852,8 @@ class TestRealEntryPoint:
 
         assert result.returncode == 0, result.stderr
         # Importing must not initialize the database *or* perform any I/O: the log directory is
-        # created lazily on the first emitted record, so a clean import writes nothing at all.
+        # created lazily (first emitted record, or ``ensure_log_dir`` at runtime init), so a clean
+        # import writes nothing at all.
         written = sorted(p.name for p in data_dir.iterdir()) if data_dir.exists() else []
         assert written == [], (
             f"importing the daemon wrote into the data directory: {written}"
@@ -887,7 +888,8 @@ class TestRealEntryPoint:
         # would let an edit to it move this assertion with it - the test would pass either way.
         assert result.returncode == 3, f"stdout={result.stdout}\nstderr={result.stderr}"
         # Only the lock file and the log directory (the child's LOG_DIR points inside the data dir,
-        # and the first emitted record in the refusal path creates it lazily): no database file, no
+        # and ``ensure_log_dir`` in ``initialize_runtime`` creates it during startup, before the
+        # single-instance refusal): no database file, no
         # WAL/SHM sidecars, no migration. Importing the daemon must not initialize the database
         # either, so the refusal is the first thing that touches it.
         written = sorted(p.name for p in data_dir.iterdir())

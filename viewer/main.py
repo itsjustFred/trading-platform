@@ -170,7 +170,7 @@ from shared.database import (
 from shared.database import (
     save_portfolio as save_portfolio_record,
 )
-from shared.logging import get_logger, redact_text, redact_value
+from shared.logging import ensure_log_dir, get_logger, redact_text, redact_value
 from shared.models import (
     BacktestResult,
     EquityPoint,
@@ -234,6 +234,9 @@ initialize_sentry(
         FastApiIntegration(),
     ],
 )
+# ``get_logger`` creates the file lazily now (G28), so the fail-fast on a bad
+# LOG_DIR moves here: uvicorn imports this module to start the service.
+ensure_log_dir()
 logger = get_logger("viewer")
 AGENT_CONVERT_PROVIDER_NAMES: tuple[str, ...] = ("nim", "copilot_sdk")
 

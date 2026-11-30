@@ -319,7 +319,10 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             raise
         if self._had_open_failure:
             # Recovery after an outage: report how many records the cool-down
-            # windows dropped so the gap in the audit trail is visible.
+            # windows dropped so the gap in the audit trail is visible. Reset
+            # ``_warned`` afterwards: the recovery message consumed the
+            # once-flag, and without the reset the NEXT outage's first window
+            # would drop records silently for a whole cool-down.
             self._had_open_failure = False
             dropped = self._dropped
             self._dropped = 0
@@ -328,6 +331,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                     f"log file {self.baseFilename} recovered; "
                     f"{dropped} records were dropped during the outage\n"
                 )
+            self._warned = False
         return stream
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -377,8 +381,7 @@ def get_logger(service: str) -> logging.Logger:
 
     # File handler with rotation; the file itself is created on the first
     # emitted record (see _LazyRotatingFileHandler), not at import time.
-    # ``delay=True`` is load-bearing: without it RotatingFileHandler opens the
-    # file in __init__, restoring the import-time disk I/O this class removes.
+    # ``delay=True`` is enforced again inside the handler's __init__.
     file_handler = _LazyRotatingFileHandler(
         LOG_DIR / f"{service}.log",
         maxBytes=MAX_BYTES,

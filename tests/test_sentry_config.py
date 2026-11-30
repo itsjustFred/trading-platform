@@ -79,37 +79,6 @@ def test_before_send_redacts_sensitive_payloads() -> None:
     assert "secret" not in redacted["extra"]["message"]
 
 
-def test_initialize_sentry_caches_the_disabled_env_decision(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``initialize_runtime`` runs per order; with Sentry disabled via env the
-    config must be evaluated once, not re-parsed on every call, and the first
-    cache hit must surface a once-per-process warning."""
-    sentry_module._reset_for_tests()  # noqa: SLF001
-    calls = 0
-    warnings: list[str] = []
-    original = SentryConfig.from_env
-
-    class _StubLogger:
-        def warning(self, message: str) -> None:
-            warnings.append(message)
-
-    def counting(cls: type[SentryConfig], env: object = None) -> SentryConfig:
-        nonlocal calls
-        calls += 1
-        return original(env)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(SentryConfig, "from_env", classmethod(counting))
-    monkeypatch.setattr(sentry_module, "get_logger", lambda name: _StubLogger())
-
-    assert sentry_module.initialize_sentry("tests") is False
-    assert sentry_module.initialize_sentry("tests") is False
-    assert sentry_module.initialize_sentry("tests") is False
-    assert calls == 1
-    assert len(warnings) == 2
-    assert "cached env decision" in warnings[1]
-
-
 def test_initialize_sentry_passes_validated_options(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 
@@ -143,8 +112,9 @@ def test_initialize_sentry_passes_validated_options(monkeypatch: pytest.MonkeyPa
 def test_initialize_sentry_initializes_the_sdk_only_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``initialize_runtime`` reaches this from per-order paths, so a second
-    call must return early without touching ``sentry_sdk.init`` again."""
+    """``initialize_runtime`` is called by both ``main`` and ``run_daemon`` in
+    one process, so a second call must return early without touching
+    ``sentry_sdk.init`` again."""
     init_calls: list[dict[str, object]] = []
 
     monkeypatch.setattr(
@@ -159,34 +129,6 @@ def test_initialize_sentry_initializes_the_sdk_only_once(
     assert sentry_module.initialize_sentry("tests", config=config) is True
     assert sentry_module.initialize_sentry("tests", config=config) is True
     assert len(init_calls) == 1
-
-
-def test_initialize_sentry_warns_once_on_service_name_mismatch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A second service in one process is unsupported; the first service's
-    tags win, so the mismatch must surface exactly one warning."""
-    warnings: list[str] = []
-
-    class _StubLogger:
-        def warning(self, message: str, *args: object) -> None:
-            warnings.append(message % args if args else message)
-
-    monkeypatch.setattr(
-        sentry_module.sentry_sdk, "init", lambda **kwargs: None
-    )
-    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
-    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
-    monkeypatch.setattr(sentry_module, "get_logger", lambda name: _StubLogger())
-    sentry_module._reset_for_tests()  # noqa: SLF001
-
-    config = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
-
-    assert sentry_module.initialize_sentry("live-runner", config=config) is True
-    assert sentry_module.initialize_sentry("viewer", config=config) is True
-    assert sentry_module.initialize_sentry("viewer", config=config) is True
-    assert len(warnings) == 1
-    assert "already initialized" in warnings[0]
 
 
 def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) -> None:

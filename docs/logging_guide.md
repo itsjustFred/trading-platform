@@ -55,7 +55,8 @@ Mit `extra={"data": {...}}` wird ein `data`-Feld hinzugefügt:
 - Jeder Service schreibt in `./logs/<service>.log` (oder in den per `LOG_DIR` gesetzten Pfad)
 - Rotation bei **10 MB**
 - Maximal **5 Backup-Dateien** (`service.log.1` bis `service.log.5`)
-- Das Verzeichnis wird automatisch angelegt
+- Die Log-Datei wird erst beim ersten ausgegebenen Record angelegt (lazy), nicht beim `get_logger()`-Aufruf oder Modul-Import — ein Import hat dadurch keine Disk-Seiteneffekte
+- Der Verzeichnis-Fehlerfall ist absichtlich tolerant: zeigt `LOG_DIR` auf eine Datei oder ist nicht beschreibbar, warnt der Handler einmal pro Minute auf stderr, verwirft File-Records für maximal 60 s und versucht dann erneut; Console- und Alert-Handler sind davon nicht betroffen. Der Fail-fast für eine Fehlkonfiguration bleibt bei den Entry-Points: `initialize_runtime()` (Daemon) bzw. `ensure_log_dir()` (Viewer, Runner, Scheduler) legt `LOG_DIR` beim Start an und wirft dort
 
 ## Einbindung in stockkit_ai_bot
 

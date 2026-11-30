@@ -50,12 +50,15 @@ from runner.walkforward import run_walkforward
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.database import save_result_to_sqlite
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.models import StrategyType
 from shared.sentry import initialize_sentry
 from shared.strategy_registry import detect_strategy_type
 
 initialize_sentry("runner")
+# ``get_logger`` creates the file lazily now (G28); this restores the
+# fail-fast on a bad LOG_DIR the eager handler used to give at import.
+ensure_log_dir()
 logger = get_logger("runner")
 
 BACKTESTS_DIR = DATA_DIR / "backtests"
