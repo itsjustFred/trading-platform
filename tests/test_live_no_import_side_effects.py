@@ -491,6 +491,19 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
 
     tree = ast.parse(Path(daemon.__file__).read_text(encoding="utf-8"))
 
+    def is_init_call(node: ast.AST, names: set[str]) -> bool:
+        # Match both ``ensure_log_dir()`` and attribute forms like
+        # ``logging.ensure_log_dir()``/``self.initialize_runtime()`` so an
+        # init call cannot escape the pin by qualifying or aliasing the
+        # receiver. (A ``from x import y as z`` alias remains invisible to a
+        # name scan - documented limitation.)
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        if isinstance(func, ast.Name):
+            return func.id in names
+        return isinstance(func, ast.Attribute) and func.attr in names
+
     def calls_any(fn_name: str, names: set[str]) -> bool:
         fn = next(
             node
@@ -498,12 +511,7 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and node.name == fn_name
         )
-        return any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in names
-            for node in ast.walk(fn)
-        )
+        return any(is_init_call(node, names) for node in ast.walk(fn))
 
     for entry_point in ("main", "run_daemon"):
         assert calls_any(entry_point, {"initialize_runtime"}), entry_point
@@ -527,16 +535,14 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
     # init under a different name fails here instead of slipping blocking
     # I/O onto the order path.
     init_helpers = {"initialize_runtime", "initialize_sentry", "ensure_log_dir"}
+    # ``ast.walk`` over each top-level function body also descends into
+    # nested defs, so a helper nested inside any function is attributed to
+    # that function's name and still lands in ``callers``.
     callers = {
         node.name
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and any(
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Name)
-            and sub.func.id in init_helpers
-            for sub in ast.walk(node)
-        )
+        and any(is_init_call(sub, init_helpers) for sub in ast.walk(node))
     }
     assert callers == {"initialize_runtime", "main", "run_daemon"}
 

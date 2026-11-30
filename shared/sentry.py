@@ -24,7 +24,7 @@ _INITIALIZED_SERVICE: str | None = None
 # ``_reset_for_tests`` are reachable from worker threads in embedders, so the
 # ``_INITIALIZED`` check-and-set must be atomic: two callers racing past the
 # check would init the SDK twice.
-_INIT_LOCK = threading.Lock()
+_INIT_LOCK = threading.RLock()
 _REDACTED = "[Filtered]"
 
 
