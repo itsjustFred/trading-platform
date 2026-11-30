@@ -77,14 +77,18 @@ def test_viewer_main_does_not_shadow_state_names_in_its_dict():
     module-level binding would silently bypass ``viewer.state``."""
     import viewer.main as viewer_main
 
-    for name in (
-        "_STRATEGIES_CACHE",
-        "_TASK_CACHE_HYDRATED",
-        "_LEGACY_HOOKS_INSTALLED",
-        "_LIVE_STREAM_BROKER",
-        "_COALESCED_CLEANUP_MAX_ENTRIES",
-    ):
+    for name in viewer_main._STATE_DELEGATED_NAMES:
         assert name not in vars(viewer_main), name
+
+
+def test_state_internal_helpers_are_not_delegated():
+    """``viewer.state`` helpers like ``_main`` stay internal to state."""
+    import viewer.main as viewer_main
+    import viewer.state as viewer_state
+
+    assert "_main" not in viewer_main._STATE_DELEGATED_NAMES
+    assert not hasattr(viewer_main, "_main")
+    assert viewer_state._main() is viewer_main
 
 
 def test_unknown_attribute_still_raises_attribute_error():
