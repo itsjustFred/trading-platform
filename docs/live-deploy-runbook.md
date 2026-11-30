@@ -512,15 +512,25 @@ order through the same builder the exit re-protection uses - a lone stop
 would silently drop the take-profit. Two different resting take-profit
 prices in the group is ambiguous: alert, touch nothing. A recorded stop
 already through the market closes the position at market instead of
-re-placing a stop that would fill instantly; that close decision is the
-only quote-gated step - an unusable or stale quote still places the
+re-placing a stop that would fill instantly; that close decision is
+quote-gated, and so is the proactive replacement of a still-working stop -
+with five days of lead there is no urgency, so an unusable or stale quote,
+a through-market level or a closed session defers the replace to a later
+pass rather than canceling working protection on a guess. For a LOST stop
+the place-anyway rule still holds: an unusable quote places the
 protective stop at its recorded price (a through-market placement is
-rejected or triggers like the resting order would have), and the quote
-feed being stock-only means a lost crypto stop always lands on that
+rejected or triggers like the resting order would have - and on crypto,
+where Alpaca takes `stop_limit` rather than plain `stop`, a triggered
+stop-limit becomes a resting limit order that may stay unfilled after a
+gap, so the guarantee is a working limit, not a closed position), and the
+quote feed being stock-only means a lost crypto stop always lands on that
 place-anyway path with a warning, never a naked position. A close submit
-whose response was lost is resolved by `client_order_id` lookup before
-anything else, and no failure path ever re-places a stop at a
-through-market price. Every heal event alerts once and writes a
+whose response was lost is resolved by a unique-per-attempt
+`client_order_id` lookup before anything else - the answer is adopted only
+when it is the market close that was submitted, and the success alert and
+audit row list every order the cancel-all canceled - and no failure path
+ever re-places a stop at a through-market price. Every heal event alerts
+once per lost leg and writes a
 `alpaca_expired_entry_stop_heal` audit row; heals only run when the ledger
 proves the position is a single deployment's open lot matching the broker
 quantity, no exit is in flight, and no `exit_reprotection` marker is

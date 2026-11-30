@@ -10,7 +10,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, NamedTuple
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pandas as pd
 from alpaca.trading.enums import OrderClass
@@ -6898,23 +6898,31 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         return None
 
     async def _heal_ledger_context(
-        self, symbol: str, qty: float
+        self,
+        symbol: str,
+        qty: float,
+        *,
+        leg_order_ids: Sequence[str] = (),
     ) -> tuple[str, dict[str, Any] | None]:
         """Prove the broker position is one deployment's open ledger lot.
 
         SF4: heal only when exactly one deployment holds a non-zero ledger
         for the symbol, it is the deployment the entry belongs to, the open
         lots name the entry, and the ledger net matches the broker quantity.
-        Every failure alerts and returns ``blocked``.
+        Every failure alerts and returns ``blocked``. ``leg_order_ids`` names
+        the lost leg the check ran for so the alert dedupes per incident.
         """
         tolerance = self.position_qty_tolerance(symbol)
+        leg_ids = list(leg_order_ids)
         try:
             lots = await asyncio.to_thread(
                 list_live_account_open_position_lots, self.account_id
             )
         except Exception as exc:  # except-kind: money-decision
             await self._expired_stop_heal_alert(
-                symbol, "open_lots_unreadable", {"error": repr(exc)}
+                symbol,
+                "open_lots_unreadable",
+                {"error": repr(exc), "leg_order_ids": leg_ids},
             )
             return "blocked", None
         symbol_lots = [
@@ -6932,7 +6940,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         except Exception as exc:  # except-kind: money-decision
             await self._expired_stop_heal_alert(
-                symbol, "ledger_unreadable", {"error": repr(exc)}
+                symbol,
+                "ledger_unreadable",
+                {"error": repr(exc), "leg_order_ids": leg_ids},
             )
             return "blocked", None
         nonzero = {
@@ -6946,6 +6956,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "ledger_multi_deployment",
                 {
                     "broker_qty": qty,
+                    "leg_order_ids": leg_ids,
                     "ledger_by_deployment": {
                         str(deployment): float(net)
                         for deployment, net in ledgers.items()
@@ -6959,14 +6970,22 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             await self._expired_stop_heal_alert(
                 symbol,
                 "ledger_mismatch",
-                {"broker_qty": qty, "ledger_qty": ledger_net},
+                {
+                    "broker_qty": qty,
+                    "ledger_qty": ledger_net,
+                    "leg_order_ids": leg_ids,
+                },
             )
             return "blocked", None
         if deployment_id not in deployments:
             await self._expired_stop_heal_alert(
                 symbol,
                 "ledger_deployment_unmatched",
-                {"deployment_id": deployment_id, "broker_qty": qty},
+                {
+                    "deployment_id": deployment_id,
+                    "broker_qty": qty,
+                    "leg_order_ids": leg_ids,
+                },
             )
             return "blocked", None
         entry_candidates = {
@@ -6979,7 +6998,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             await self._expired_stop_heal_alert(
                 symbol,
                 "entry_not_open_lot",
-                {"deployment_id": deployment_id, "broker_qty": qty},
+                {
+                    "deployment_id": deployment_id,
+                    "broker_qty": qty,
+                    "leg_order_ids": leg_ids,
+                },
             )
             return "blocked", None
         return "ok", {
@@ -6988,11 +7011,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             "ledger_net": ledger_net,
         }
 
-    async def _pending_exit_reprotection(self, symbol: str) -> bool | None:
+    async def _pending_exit_reprotection(
+        self, symbol: str, *, leg_order_ids: Sequence[str] = ()
+    ) -> bool | None:
         """Whether an exit re-protection marker is pending for ``symbol``.
 
         ``None`` when the marker store could not be read - the caller fails
         closed either way, but an unreadable store is not proof of a marker.
+        ``leg_order_ids`` names the lost leg so the alert dedupes per
+        incident rather than per symbol for the process lifetime.
         """
         try:
             pending = await asyncio.to_thread(
@@ -7002,7 +7029,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             await self._expired_stop_heal_alert(
                 symbol,
                 "exit_markers_unreadable",
-                {"error": repr(exc)},
+                {"error": repr(exc), "leg_order_ids": list(leg_order_ids)},
             )
             return None
         return any(
@@ -7122,7 +7149,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return "blocked", None
-        pending_marker = await self._pending_exit_reprotection(symbol)
+        pending_marker = await self._pending_exit_reprotection(
+            symbol, leg_order_ids=leg_ids
+        )
         if pending_marker is not False:
             if pending_marker is None:
                 return "blocked", None
@@ -7132,7 +7161,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 {"leg_order_ids": leg_ids},
             )
             return "blocked", None
-        status, ctx = await self._heal_ledger_context(symbol, qty)
+        status, ctx = await self._heal_ledger_context(
+            symbol, qty, leg_order_ids=leg_ids
+        )
         if status != "ok" or ctx is None:
             # ``_heal_ledger_context`` already alerted the specific reason.
             return "blocked", None
@@ -7347,8 +7378,40 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return "unknown"
         return calendar.session_state(pd.Timestamp.now(tz="UTC"))
 
+    async def _heal_usable_quote(
+        self, symbol: str
+    ) -> tuple[float, float, str | None]:
+        """``(bid, ask, unusable_reason)`` for the heal's quote checks.
+
+        The reason is ``None`` when the quote is fresh and valid; otherwise
+        it names why it cannot be trusted (the exception text or the failing
+        time rule) so each caller logs it at the severity its decision
+        deserves. ``get_quote`` is stock-only (IEX): a crypto symbol raises
+        inside it, so a crypto heal always lands on the unusable-quote path.
+        """
+        try:
+            quote = await self.get_quote(symbol)
+            bid, ask = validate_live_quote_prices(
+                quote, symbol=symbol, label="Protective-stop heal quote"
+            )
+        except Exception as exc:  # except-kind: money-decision
+            return 0.0, 0.0, repr(exc)
+        rule, _age = live_quote_time_rule(
+            getattr(quote, "timestamp", None),
+            now=datetime.now(timezone.utc),
+            max_age_seconds=_HEAL_QUOTE_MAX_AGE_SECONDS,
+        )
+        if rule is not None:
+            return bid, ask, f"quote_time_rule:{rule}"
+        return bid, ask, None
+
     async def _heal_price_decision(
-        self, symbol: str, side: str, stop_price: float
+        self,
+        symbol: str,
+        side: str,
+        stop_price: float,
+        *,
+        leg_order_ids: Sequence[str] = (),
     ) -> str | None:
         """``place`` a stop, ``close`` at market, or ``None`` after alerting.
 
@@ -7357,7 +7420,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         market through the same attributed ``-reprotect`` order id. The
         through-market CLOSE decision needs a fresh, valid quote and an open
         venue session; any unreadable input there fails closed to an alert
-        and no close.
+        and no close. ``leg_order_ids`` names the lost leg so the alert
+        dedupes per incident.
 
         An unusable quote does NOT block the protective placement itself
         (maintainer decision): the (re-)placed stop goes in at its recorded
@@ -7366,28 +7430,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         next pass) or triggers like the resting order would have. Only the
         close decision is quote-gated, so a naked position is never left
         unprotected because a quote feed is down.
-
-        ``get_quote`` is stock-only (IEX): a crypto symbol raises inside it,
-        so a lost crypto stop always lands on the unusable-quote path -
-        placed at its recorded level, never guessed into a price.
         """
-        quote_unusable: str | None = None
-        try:
-            quote = await self.get_quote(symbol)
-            bid, ask = validate_live_quote_prices(
-                quote, symbol=symbol, label="Protective-stop heal quote"
-            )
-        except Exception as exc:  # except-kind: money-decision
-            quote_unusable = repr(exc)
-            bid = ask = 0.0
-        else:
-            rule, _age = live_quote_time_rule(
-                getattr(quote, "timestamp", None),
-                now=datetime.now(timezone.utc),
-                max_age_seconds=_HEAL_QUOTE_MAX_AGE_SECONDS,
-            )
-            if rule is not None:
-                quote_unusable = f"quote_time_rule:{rule}"
+        bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
         if quote_unusable is not None:
             logger.warning(
                 "Alpaca protective-stop heal for %s has no usable quote "
@@ -7415,7 +7459,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             await self._expired_stop_heal_alert(
                 symbol,
                 "heal_market_closed",
-                {"session_state": state, "stop_price": stop_price},
+                {
+                    "session_state": state,
+                    "stop_price": stop_price,
+                    "leg_order_ids": list(leg_order_ids),
+                },
             )
             return None
         return "close"
@@ -7428,13 +7476,18 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         entry_signal_id: str,
         stop_price: float | None,
         tag: str,
+        *,
+        leg_order_ids: Sequence[str] = (),
     ) -> None:
         """Close the position at market, attributed to the entry signal.
 
         Every working order on the symbol is canceled first - they reserve
         the quantity the close needs - then a DAY market order on the
-        reducing side carries ``{entry}-reprotect-{tag}`` so its fill books
-        against the entry exactly like a re-placed stop's would.
+        reducing side carries ``{entry}-reprotect-close-{nonce}-{tag}`` so
+        its fill books against the entry exactly like a re-placed stop's
+        would. The nonce makes every attempt's client order id unique: a
+        reused id can answer the post-failure lookup with an earlier,
+        already-dead order instead of this close.
 
         This is deliberately NOT ``_flatten_symbol``/``close_position``:
         that path accepts no client order id, so its fill can only book as
@@ -7452,17 +7505,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         re-decides (a working close reads as ``exit_in_flight``, a naked
         position re-enters this same decision). A close submit whose
         response was lost is resolved by ``client_order_id`` lookup before
-        anything else - the order may be working at the broker.
+        anything else - the order may be working at the broker - and the
+        answer is adopted only when it IS this close (live market order,
+        reducing side, the position's quantity); anything else is
+        ``heal_close_outcome_unknown``.
         """
         qty, side = position
+        leg_ids = list(leg_order_ids)
         try:
             working = await self._working_book_on_symbol(client, symbol)
         except Exception as exc:  # except-kind: money-decision
             await self._expired_stop_heal_alert(
-                symbol, "heal_close_book_unreadable", {"error": repr(exc)}
+                symbol,
+                "heal_close_book_unreadable",
+                {"error": repr(exc), "leg_order_ids": leg_ids},
             )
             return
         seen: set[str] = set()
+        cancelled_orders: list[dict[str, Any]] = []
         for order in working:
             order_id = _control_order_id(_order_attr(order, "id"))
             if order_id is None or order_id in seen:
@@ -7476,14 +7536,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 await self._expired_stop_heal_alert(
                     symbol,
                     "heal_close_cancel_failed",
-                    {"order_id": order_id, "error": repr(exc)},
+                    {
+                        "order_id": order_id,
+                        "error": repr(exc),
+                        "leg_order_ids": leg_ids,
+                        "cancelled_orders": cancelled_orders,
+                    },
                 )
                 return
+            cancelled_orders.append(
+                {"order_id": order_id, "side": _order_side(order)}
+            )
         try:
             remaining = await self._working_book_on_symbol(client, symbol)
         except Exception as exc:  # except-kind: money-decision
             await self._expired_stop_heal_alert(
-                symbol, "heal_close_book_unreadable", {"error": repr(exc)}
+                symbol,
+                "heal_close_book_unreadable",
+                {"error": repr(exc), "leg_order_ids": leg_ids},
             )
             return
         if remaining:
@@ -7496,7 +7566,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             str(_control_order_id(_order_attr(order, "id")) or "?")
                             for order in remaining
                         }
-                    )
+                    ),
+                    "leg_order_ids": leg_ids,
+                    "cancelled_orders": cancelled_orders,
                 },
             )
             return
@@ -7504,7 +7576,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             self._load_alpaca_order_types()
         )
         client_order_id = (
-            f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}-{tag}"[:128]
+            f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}"
+            f"-close-{uuid4().hex[:12]}-{tag}"[:128]
         )
         request = market_request_cls(
             symbol=symbol,
@@ -7536,9 +7609,36 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     break
                 if attempt + 1 < _HEAL_CLOSE_LOOKUP_ATTEMPTS:
                     await asyncio.sleep(_HEAL_CLOSE_LOOKUP_RETRY_SECONDS)
-            if lookup_state == "found" and found is not None:
+            if (
+                lookup_state == "found"
+                and found is not None
+                and self._heal_close_order_matches(
+                    found, symbol=symbol, side=side, qty=qty
+                )
+            ):
                 order = found
                 recovered_submit = True
+            elif lookup_state == "found":
+                # The id answered, but with an order that is NOT this
+                # close - a dead earlier attempt the broker canceled, or
+                # a foreign order under a reused id. That is no proof the
+                # close landed: outcome unknown, and the next pass retries
+                # under a fresh client order id.
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "heal_close_outcome_unknown",
+                    {
+                        "leg_order_ids": leg_ids,
+                        "entry_signal_id": entry_signal_id,
+                        "client_order_id": client_order_id,
+                        "submit_error": repr(submit_error),
+                        "lookup_state": lookup_state,
+                        "looked_up_order_id": _control_order_id(
+                            _order_attr(found, "id")
+                        ),
+                    },
+                )
+                return
             else:
                 await self._expired_stop_heal_alert(
                     symbol,
@@ -7546,6 +7646,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     if lookup_state == "absent"
                     else "heal_close_outcome_unknown",
                     {
+                        "leg_order_ids": leg_ids,
                         "entry_signal_id": entry_signal_id,
                         "client_order_id": client_order_id,
                         "submit_error": repr(submit_error),
@@ -7571,11 +7672,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "symbol": symbol,
                 "outcome": "closed_at_market",
                 "entry_signal_id": entry_signal_id,
+                "leg_order_ids": leg_ids,
                 "broker_order_id": _control_order_id(_order_attr(order, "id")),
                 "qty": abs(qty),
                 "side": side,
                 "stop_price": stop_price,
                 "submit_recovered": recovered_submit,
+                "cancelled_orders": cancelled_orders,
             },
         )
         logger.error(
@@ -7589,12 +7692,53 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "account_id": self.account_id,
                     "symbol": symbol,
                     "entry_signal_id": entry_signal_id,
+                    "leg_order_ids": leg_ids,
                     "broker_order_id": _control_order_id(_order_attr(order, "id")),
                     "qty": abs(qty),
                     "side": side,
                     "stop_price": stop_price,
+                    "cancelled_orders": cancelled_orders,
                 }
             },
+        )
+
+    def _heal_close_order_matches(
+        self,
+        order: Any,
+        *,
+        symbol: str,
+        side: str,
+        qty: float,
+    ) -> bool:
+        """Whether a ``client_order_id`` lookup answer IS this market close.
+
+        A broker that reuses or mis-keys a client order id can answer the
+        post-failure lookup with an order that is not the close at all -
+        the earlier attempt it already canceled, a re-placed stop that used
+        to share the id. Only a live market order on the reducing side for
+        the position's quantity counts as the close; ``canceled``,
+        ``expired`` and ``rejected`` answers never do, and anything else
+        ambiguous is ``heal_close_outcome_unknown``, never an adoption.
+        """
+        if _order_status(order) in {"canceled", "expired", "rejected"}:
+            return False
+        if "market" not in _order_type(order):
+            return False
+        if _order_symbol(order) not in {"", symbol}:
+            return False
+        wanted = "sell" if side == "sell" else "buy"
+        if _order_side(order) != wanted:
+            return False
+        try:
+            order_qty = parse_optional(_order_attr(order, "qty", None))
+        except MoneyParseError:
+            return False
+        if order_qty is None:
+            return False
+        return math.isclose(
+            abs(order_qty),
+            abs(qty),
+            abs_tol=self.position_qty_tolerance(symbol),
         )
 
     async def _find_order_by_client_id(
@@ -7628,6 +7772,122 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return None, "absent"
         return found, "found"
 
+    @staticmethod
+    def _heal_candidate_order_id(item: Any) -> str:
+        """The broker id a lost candidate is known by, for supersede checks."""
+        return str(
+            _control_order_id(_order_attr(item, "id"))
+            or _control_order_id(_order_attr(item, "client_order_id"))
+            or ""
+        )
+
+    @staticmethod
+    def _heal_candidate_coid(parent: Any, item: Any) -> str:
+        """The client order id of the order that carried ``item``.
+
+        A heal re-place is always a top-level submit, so a leg's carrier is
+        its parent order; a top-level candidate carries its own id.
+        """
+        carrier = parent if parent is not None else item
+        return str(_order_attr(carrier, "client_order_id", "") or "")
+
+    @staticmethod
+    def _heal_reprotect_leg_tag(client_order_id: str) -> str | None:
+        """The ``{leg}`` a ``{entry}-reprotect-{leg}`` id was placed to replace.
+
+        ``None`` for ids without the marker or without a parseable entry
+        UUID - the same proof ``_reprotect_entry_candidate`` demands, so a
+        foreign coid that merely contains ``-reprotect`` cannot supersede.
+        """
+        if _reprotect_entry_candidate(client_order_id) is None:
+            return None
+        _head, _sep, tail = client_order_id.partition(
+            _REPROTECT_CLIENT_ORDER_MARKER
+        )
+        tag = tail.lstrip("-").strip()
+        return tag or None
+
+    def _collapse_superseded_heal_candidates(
+        self, found: list[tuple[Any, Any]]
+    ) -> list[tuple[Any, Any]]:
+        """Drop lost candidates a newer re-protect order already replaced.
+
+        Every heal re-place carries ``{entry}-reprotect-{leg}`` naming the
+        order it replaced. When THAT order is itself lost later - an aged
+        cancel, a failed replace - the history listing still holds the
+        whole chain: the original leg, the first re-place, and so on. The
+        newest link is the only one worth healing; keeping the stale ones
+        would either re-place a stop the chain already moved past or
+        refuse the heal as ``ambiguous`` forever on a chain this pass
+        itself created.
+        """
+        if len(found) < 2:
+            return found
+        carried: dict[str, set[int]] = {}
+        for index, (parent, item) in enumerate(found):
+            tag = self._heal_reprotect_leg_tag(
+                self._heal_candidate_coid(parent, item)
+            )
+            if tag is not None:
+                carried.setdefault(tag, set()).add(index)
+        if not carried:
+            return found
+        kept = [
+            candidate
+            for index, candidate in enumerate(found)
+            if not any(
+                other != index
+                for other in carried.get(
+                    self._heal_candidate_order_id(candidate[1]), ()
+                )
+            )
+        ]
+        # A supersede cycle cannot arise from real client order ids (each
+        # re-place names an older order), but if one ever did, refusing as
+        # ambiguous is the fail-closed answer - never collapse to nothing.
+        return kept or found
+
+    async def _heal_working_stop_covers(
+        self,
+        client: Any,
+        symbol: str,
+        position: tuple[float, str],
+    ) -> bool:
+        """Whether a working stop already protects ``position``.
+
+        The read-only half of ``_verify_heal_context``'s protected check,
+        for callers that must answer it BEFORE picking a single candidate:
+        our own re-protect client order id, an entry-attributed leg id, or
+        a stop covering the whole position all count.
+        """
+        qty, side = position
+        try:
+            working = await self._working_book_on_symbol(client, symbol)
+        except Exception:  # except-kind: money-decision
+            return False
+        working_stop = self._find_working_stop_order(working, symbol, side)
+        if working_stop is None:
+            return False
+        coid = str(_order_attr(working_stop, "client_order_id", "") or "")
+        if (
+            _REPROTECT_CLIENT_ORDER_MARKER in coid
+            and _reprotect_entry_candidate(coid) is not None
+        ):
+            return True
+        stop_id = _control_order_id(_order_attr(working_stop, "id"))
+        leg_key = _bracket_leg_key(stop_id)
+        if leg_key is not None and leg_key in self._bracket_leg_order_id_to_signal_id:
+            return True
+        try:
+            stop_qty = parse_optional(_order_attr(working_stop, "qty", None))
+        except MoneyParseError:
+            stop_qty = None
+        return (
+            stop_qty is not None
+            and stop_qty > 0
+            and stop_qty >= abs(qty) - self.position_qty_tolerance(symbol)
+        )
+
     async def _heal_lost_stop(
         self,
         client: Any,
@@ -7637,15 +7897,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     ) -> None:
         """Re-place one symbol's lost protective stop, or close at market.
 
-        Every ambiguity fails closed to an alert: more than one candidate,
-        a working stop that is not ours, an exit already in flight, a
-        pending re-protection marker, or a ledger that does not prove a
-        single open deployment lot. Only a single, provably ours,
-        unprotected, ledger-matching lost stop gets a GTC replacement at its
-        recorded level - or a market close when that level is already
-        through the market.
+        Every ambiguity fails closed to an alert: more than one candidate
+        that no newer re-protect order supersedes, a working stop that is
+        not ours, an exit already in flight, a pending re-protection
+        marker, or a ledger that does not prove a single open deployment
+        lot. Only a single, provably ours, unprotected, ledger-matching
+        lost stop gets a GTC replacement at its recorded level - or a
+        market close when that level is already through the market.
         """
         qty, side = position
+        found = self._collapse_superseded_heal_candidates(found)
         leg_ids = sorted(
             {
                 str(
@@ -7657,6 +7918,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             }
         )
         if len(found) != 1:
+            if await self._heal_working_stop_covers(client, symbol, position):
+                logger.info(
+                    "Alpaca protective-stop maintenance: %s is already "
+                    "protected; %d lost candidates need no heal",
+                    symbol,
+                    len(found),
+                    extra={
+                        "data": {
+                            "account_id": self.account_id,
+                            "symbol": symbol,
+                            "leg_order_ids": leg_ids,
+                        }
+                    },
+                )
+                return
             await self._expired_stop_heal_alert(
                 symbol,
                 "ambiguous_lost_stop_orders",
@@ -7677,7 +7953,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         )
         stop_price = _usable_stop_price(leg)
         if stop_price is not None:
-            decision = await self._heal_price_decision(symbol, side, stop_price)
+            decision = await self._heal_price_decision(
+                symbol, side, stop_price, leg_order_ids=leg_ids
+            )
             if decision == "close":
                 await self._heal_close_at_market(
                     client,
@@ -7686,6 +7964,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     entry_signal_id,
                     stop_price,
                     leg_key,
+                    leg_order_ids=leg_ids,
                 )
                 return
             if decision is None:
@@ -7777,7 +8056,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         second becomes an orphan the moment the first fills. The canceled id
         is remembered so a failed replacement is itself heal-eligible on the
         next pass rather than reading as an operator cancel. Any failure
-        alerts and leaves the old stop working - never a naked position.
+        alerts; once the cancel has landed, a failed replacement restores a
+        stop at the recorded level - and if THAT restore fails too, the
+        position really is naked, which is why every step alerts.
         """
         leg_ids = sorted(
             {
@@ -7855,21 +8136,44 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return
         take_profit_price = tp_candidates[0] if tp_candidates else None
-        # B2: never cancel a working stop into a through-market print or a
-        # closed session. The replacement at the same level would be
-        # rejected - or fill at once - where the resting order would simply
-        # have triggered at the open. There are days of lead left, so
-        # deferring to a later pass costs nothing; the lost-stop path owns
-        # the position if the order expires first.
+        # B2: never cancel a working stop into a through-market print, a
+        # closed session, or on a quote we cannot trust. The replacement at
+        # the same level would be rejected - or fill at once - where the
+        # resting order would simply have triggered at the open. Unlike the
+        # lost-stop path there is no naked position to protect here, so an
+        # unusable quote defers silently too: the place-anyway rule in
+        # ``_heal_price_decision`` is for naked positions only, and there are
+        # days of lead left before the aged cancel - a later pass re-decides.
         stop_price = _usable_stop_price(order)
         if stop_price is None:
             return
-        decision = await self._heal_price_decision(
-            symbol, position[1], stop_price
-        )
-        if decision != "place":
-            return
-        if self._heal_market_state(symbol) != "open":
+        defer_reason: str | None = None
+        bid, ask, quote_unusable = await self._heal_usable_quote(symbol)
+        if quote_unusable is not None:
+            defer_reason = f"no usable quote ({quote_unusable})"
+        elif (position[1] == "sell" and stop_price >= bid) or (
+            position[1] == "buy" and stop_price <= ask
+        ):
+            defer_reason = "recorded stop is through the market"
+        elif self._heal_market_state(symbol) != "open":
+            defer_reason = "venue session is not open"
+        if defer_reason is not None:
+            logger.info(
+                "Alpaca protective-stop maintenance: deferring replacement "
+                "of working stop %s on %s (%s); the aged-cancel lead leaves "
+                "days",
+                order_id,
+                symbol,
+                defer_reason,
+                extra={
+                    "data": {
+                        "account_id": self.account_id,
+                        "symbol": symbol,
+                        "order_id": order_id,
+                        "defer_reason": defer_reason,
+                    }
+                },
+            )
             return
         # Durable intent BEFORE the cancel: ``_heal_replaced_order_ids`` is
         # in-memory, so a crash while the cancel call is in flight (cancel
@@ -7938,7 +8242,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
             return
         # The position may have moved while the cancel settled; re-read it.
-        qty = await self._symbol_position_qty(symbol)
+        # The old stop is already gone, so an unreadable quantity is a
+        # possibly-naked position - alert, never return silently.
+        try:
+            qty = await self._symbol_position_qty(symbol)
+        except Exception as exc:  # except-kind: money-decision
+            await self._expired_stop_heal_alert(
+                symbol,
+                "replace_position_unreadable",
+                {"leg_order_ids": leg_ids, "error": repr(exc)},
+            )
+            return
         if qty is None or _is_flat(qty):
             return
         position = (qty, "sell" if qty > 0 else "buy")
@@ -7994,11 +8308,23 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             take_profit_price=take_profit_price,
             nested_lookup=nested_lookup,
         )
-        if not placed and stop_price is not None:
-            # The old order is already canceled; put *some* stop back at the
-            # recorded level rather than leaving the position naked. A lost
-            # take-profit stays lost - the place_failed alert already fired.
-            await self._restore_stop(client, symbol, stop_price)
+        if not placed:
+            if take_profit_price is not None:
+                # ``_restore_stop`` puts only the stop back: the bracket's
+                # exit target is gone for good and gets its own reason.
+                await self._expired_stop_heal_alert(
+                    symbol,
+                    "take_profit_dropped",
+                    {
+                        "leg_order_ids": leg_ids,
+                        "entry_signal_id": ctx["entry_signal_id"],
+                        "take_profit_price": take_profit_price,
+                    },
+                )
+            if stop_price is not None:
+                # The old order is already canceled; put *some* stop back at
+                # the recorded level rather than leaving the position naked.
+                await self._restore_stop(client, symbol, stop_price)
 
     async def _alert_unproven_canceled_stop(
         self,
@@ -8035,10 +8361,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return
         if self._find_exit_in_flight_order(working, symbol, side) is not None:
             return
-        pending_marker = await self._pending_exit_reprotection(symbol)
+        pending_marker = await self._pending_exit_reprotection(
+            symbol, leg_order_ids=leg_ids
+        )
         if pending_marker is not False:
             return
-        status, ctx = await self._heal_ledger_context(symbol, position[0])
+        status, ctx = await self._heal_ledger_context(
+            symbol, position[0], leg_order_ids=leg_ids
+        )
         if status != "ok" or ctx is None:
             return
         raw_coid = ""
