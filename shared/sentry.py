@@ -198,6 +198,10 @@ def initialize_sentry(
         )
         _INITIALIZED = True
         _INITIALIZED_SERVICE = service_name
+        # A later successful init supersedes an earlier disabled warning:
+        # without the reset an embedder that retries with a fixed config
+        # would keep a stale "error reporting is off" on stderr.
+        _DISABLED_WARNED = False
         return True
 
 

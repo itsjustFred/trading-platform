@@ -264,6 +264,25 @@ def test_initialize_runtime_raises_on_a_bad_log_dir(
         daemon.initialize_runtime()
 
 
+def test_ensure_log_dir_raises_on_an_unwritable_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``mkdir(exist_ok=True)`` passes on an existing-but-unwritable
+    directory; the writability probe must propagate its ``OSError`` so the
+    fail-fast contract covers read-only mounts and wrong owners too."""
+    import shared.logging as shared_logging
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    log_dir.chmod(0o555)
+    monkeypatch.setattr(shared_logging, "LOG_DIR", log_dir)
+    try:
+        with pytest.raises(OSError):
+            shared_logging.ensure_log_dir()
+    finally:
+        log_dir.chmod(0o755)
+
+
 def test_an_exit_survives_a_broken_log_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
