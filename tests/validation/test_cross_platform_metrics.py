@@ -696,3 +696,12 @@ def test_metric_delta_zero_reference_leaves_relative_undefined():
     assert delta.absolute_delta == pytest.approx(0.5)
     assert delta.relative_delta is None
     assert "zero reference" in delta.note
+
+    def test_unparseable_period_values_warn(self, caplog):
+        import logging
+
+        from validation.statistics.cross_platform import _meta_report_period
+
+        with caplog.at_level(logging.WARNING):
+            assert _meta_report_period({"report_period": {"start": "junk"}}) is None
+        assert "not parseable" in caplog.text

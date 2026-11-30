@@ -545,6 +545,11 @@ def _meta_report_period(meta: Any) -> tuple[datetime, datetime] | None:
         start = _iso_to_utc(period["start"])
         end = _iso_to_utc(period["end"])
     except (KeyError, TypeError, ValueError):
+        logger.warning(
+            "parsed_meta.report_period %r is not parseable as "
+            "{start,end} ISO dates; CAGR skipped",
+            period,
+        )
         return None
     return start, end
 
