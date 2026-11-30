@@ -705,3 +705,35 @@ def test_metric_delta_zero_reference_leaves_relative_undefined():
         with caplog.at_level(logging.WARNING):
             assert _meta_report_period({"report_period": {"start": "junk"}}) is None
         assert "not parseable" in caplog.text
+
+
+def test_metric_delta_relative_uses_reference_magnitude() -> None:
+    """relative_delta divides by abs(reference): a negative reference must
+    not invert the drift sign (mutation survivor on the abs() guard)."""
+    from validation.statistics.cross_platform import _metric_delta
+
+    delta = _metric_delta("net_profit", -100.0, -50.0)
+    assert delta.absolute_delta == pytest.approx(50.0)
+    assert delta.relative_delta == pytest.approx(0.5)
+
+
+def test_mt5_cagr_uses_365_25_day_count() -> None:
+    """CAGR annualisation pins the 365.25 divisor: a drift to 365.0 would
+    compound silently (mutation survivor)."""
+    from validation.statistics.cross_platform import _normalize_mt5_stats
+
+    normalized = _normalize_mt5_stats(
+        {"net_profit": 10000.0, "total_pnl": 10000.0},
+        {
+            "parsed_meta": {
+                "initial_capital": 100000.0,
+                "report_period": {
+                    "start": "2020-01-01",
+                    "end": "2021-01-01",
+                },
+            }
+        },
+    )
+    days = 366.0  # 2020 is a leap year
+    expected = (110000.0 / 100000.0) ** (365.25 / days) - 1.0
+    assert normalized["cagr"] == pytest.approx(expected, rel=1e-9)
