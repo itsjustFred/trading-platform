@@ -195,6 +195,33 @@ def test_viewer_main_keeps_live_stats_as_module_attribute_and_loader_binding():
     )
 
 
+def test_position_fills_with_zero_qty_or_price_are_skipped():
+    rows = [
+        _row("AAPL", "buy", 100.0, 0.0, 0),
+        _row("AAPL", "buy", 0.0, 1.0, 1),
+        _row("AAPL", "buy", -5.0, 1.0, 2),
+        _row("AAPL", "buy", 100.0, 1.0, 3),
+        _row("AAPL", "sell", 200.0, 1.0, 5),
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    closed_commission = live_stats.closed_round_trip_commission(rows)
+
+    assert total_pnl == pytest.approx(100.0)
+    assert (wins, losses) == (1, 0)
+    assert closed_commission == pytest.approx(0.0)
+
+
+def test_closed_commission_none_when_same_direction_fill_fee_unknown():
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=None),
+        _row("AAPL", "buy", 100.0, 1.0, 1, commission=1.0),
+        _row("AAPL", "sell", 110.0, 2.0, 5, commission=0.0),
+    ]
+
+    assert live_stats.closed_round_trip_commission(rows) is None
+
+
 def test_safe_float_and_live_timestamp_helpers_sanitize_edge_inputs():
     from viewer import utils
 
@@ -204,3 +231,16 @@ def test_safe_float_and_live_timestamp_helpers_sanitize_edge_inputs():
     assert utils.safe_float("not-a-number", default=-1.0) == -1.0
     assert utils.serialize_live_timestamp("not-a-date") == ("", 0.0)
     assert utils.serialize_live_timestamp(None) == ("", 0.0)
+
+
+def test_serialize_live_timestamp_reads_naive_inputs_as_utc():
+    from viewer import utils
+
+    expected_epoch = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc).timestamp()
+
+    naive = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc).replace(tzinfo=None)
+    assert utils.serialize_live_timestamp(naive) == (
+        "2026-01-01T10:00:00+00:00",
+        expected_epoch,
+    )
+    assert utils.serialize_live_timestamp("2026-01-01T10:00:00")[1] == expected_epoch
