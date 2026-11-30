@@ -5037,7 +5037,6 @@ async def sync_deployments_loop(
     first_sync_complete: asyncio.Event | None = None,
 ) -> None:
     accounts_env = _accounts_env_file(accounts_env)
-    runtime = current_runtime()
     known_deployment_statuses: dict[str, str] = {}
     # #242: what this process has already alerted about, keyed by deployment id, so
     # an untradeable ACTIVE row is reported on the first tick of every start and
@@ -5074,6 +5073,10 @@ async def sync_deployments_loop(
     # outlive a tick, or a flat account would be re-flattened every 10 s.
     halt_state = read_kill_switch_state()
     while True:
+        # Re-resolved every tick: the runtime is process-lifetime state, but a
+        # mid-run ``install_runtime`` (tests) must not leave this loop reading
+        # a stale coordinator or auth-block set (G28 pre-mortem).
+        runtime = current_runtime()
         try:
             # Once the stop flag is set for this loop the shutdown drain owns
             # every broker mutation and the cleanup phases own every adapter
@@ -5770,20 +5773,24 @@ async def _run_daemon_locked(
             runtime.shutdown.request("run_daemon_exit")
         if stop_waiter is not None and not stop_waiter.done():
             stop_waiter.cancel()
-        cleanup_ok = await _shutdown_cleanup(
-            loop_tasks=loop_tasks,
-            active_listener_tasks=active_listener_tasks,
-            active_adapters=active_adapters,
-            scheduler=scheduler,
-            shutdown=shutdown,
-            drain_timeout=drain_timeout_seconds,
-            cleanup_timeout=cleanup_timeout_seconds,
-        )
-        shutdown.restore_signal_handlers()
-        # Only after the cleanup has awaited every in-flight submission's
-        # ``_end_submission``: the last submission of this run must still be
-        # accounted on the coordinator this run used, not on the process one.
-        runtime.active_shutdown = runtime.shutdown
+        try:
+            cleanup_ok = await _shutdown_cleanup(
+                loop_tasks=loop_tasks,
+                active_listener_tasks=active_listener_tasks,
+                active_adapters=active_adapters,
+                scheduler=scheduler,
+                shutdown=shutdown,
+                drain_timeout=drain_timeout_seconds,
+                cleanup_timeout=cleanup_timeout_seconds,
+            )
+            shutdown.restore_signal_handlers()
+        finally:
+            # Only after the cleanup has awaited every in-flight submission's
+            # ``_end_submission``: the last submission of this run must still be
+            # accounted on the coordinator this run used, not on the process
+            # one. In a ``finally`` so a cleanup failure cannot leave the gate
+            # on a stale injected coordinator (G28 pre-mortem).
+            runtime.active_shutdown = runtime.shutdown
         logger.info(
             "Stopping live daemon",
             extra={

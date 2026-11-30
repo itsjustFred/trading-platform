@@ -560,6 +560,28 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
         ), order_path
 
 
+def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
+    """Pins the G28 seam: ``live_runner.daemon`` must reach the process runtime
+    only via ``current_runtime()``/``ensure_runtime()`` - never by importing or
+    rebinding ``live_runner.runtime._RUNTIME`` itself, which is ``None`` at
+    import time and would stay stale (the module must remain import-side-effect
+    free, #499)."""
+    import ast
+
+    import live_runner.daemon as daemon
+
+    tree = ast.parse(Path(daemon.__file__).read_text(encoding="utf-8"))
+    offenders = [
+        node.lineno
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Name) and node.id == "_RUNTIME")
+        or (isinstance(node, ast.Attribute) and node.attr == "_RUNTIME")
+    ]
+    assert offenders == []
+    assert _has_named_call(tree, "current_runtime")
+    assert _has_named_call(tree, "ensure_runtime")
+
+
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
     return [
         node.lineno

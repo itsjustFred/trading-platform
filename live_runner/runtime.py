@@ -36,11 +36,15 @@ The containers are mutated in place, never rebound, so a reader that fetches
 from __future__ import annotations
 
 import asyncio
+import threading
 import weakref
 
 from live_runner.shutdown import ShutdownCoordinator
 
 _RUNTIME: DaemonRuntime | None = None
+# Guards the check-then-set in ``ensure_runtime``/``install_runtime`` so two
+# concurrent installers can never orphan a runtime (G28 pre-mortem).
+_RUNTIME_LOCK = threading.Lock()
 
 
 class DaemonRuntime:
@@ -122,6 +126,8 @@ class DaemonRuntime:
         dict is weak on the loop, so a finished loop's locks are collected).
         """
         locks = self.exit_locks.setdefault(asyncio.get_running_loop(), {})
+        # Account ids are canonical and used verbatim - only the symbol is
+        # normalised, matching the pre-G28 ``_EXIT_LOCKS`` key contract.
         return locks.setdefault(
             (str(account_id), str(symbol).upper()), asyncio.Lock()
         )
@@ -140,7 +146,8 @@ class DaemonRuntime:
 def install_runtime(runtime: DaemonRuntime) -> None:
     """Install ``runtime`` as the process runtime (replaces any previous one)."""
     global _RUNTIME
-    _RUNTIME = runtime
+    with _RUNTIME_LOCK:
+        _RUNTIME = runtime
 
 
 def ensure_runtime() -> DaemonRuntime:
@@ -152,9 +159,10 @@ def ensure_runtime() -> DaemonRuntime:
     creates nothing.
     """
     global _RUNTIME
-    if _RUNTIME is None:
-        _RUNTIME = DaemonRuntime()
-    return _RUNTIME
+    with _RUNTIME_LOCK:
+        if _RUNTIME is None:
+            _RUNTIME = DaemonRuntime()
+        return _RUNTIME
 
 
 def current_runtime() -> DaemonRuntime:
