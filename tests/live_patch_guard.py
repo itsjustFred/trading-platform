@@ -17,6 +17,9 @@ provably observable through the module, checked statically -
   (``daemon._foo(...)``), imports it inside a function
   (``from live_runner.daemon import _foo`` resolves the attribute at call
   time), or reads it through ``getattr``/``hasattr``/``__dict__[...]``.
+  Not resolved: ``vars(module)["name"]`` and ``module.__dict__.get("name")``
+  subscripts/calls - none exist against ``live_runner.*`` today; if one is
+  added the patch may be misjudged, so extend the scanner first.
 
 Test files are deliberately *not* readers: after the #283 split a test that
 calls ``daemon.foo()`` directly would keep a patch on ``daemon.foo`` "live"
@@ -114,7 +117,6 @@ def _top_level_source_dirs() -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-_SCAN_DIRS = _top_level_source_dirs()
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 # Pin the pytest contract the patch recorder's arg parsing depends on: the
@@ -144,9 +146,11 @@ if (
 def _iter_source_files() -> list[Path]:
     files: list[Path] = []
     # Top-level ``*.py`` files count as readers too: none exist today, but a
-    # future repo-root script must not be invisible to the read scan.
+    # future repo-root script must not be invisible to the read scan. The
+    # directory set is derived on every call so ``TP_LIVE_PATCH_GUARD_RESCAN``
+    # refreshes discovery as well as contents.
     files.extend(_REPO_ROOT.glob("*.py"))
-    for dirname in _SCAN_DIRS:
+    for dirname in _top_level_source_dirs():
         root = _REPO_ROOT / dirname
         if root.is_dir():
             files.extend(root.rglob("*.py"))
@@ -545,6 +549,7 @@ class LiveRunnerPatchGuard:
         # fixtures) and folds into the next test's records.
         self._current: list[tuple[str, str]] | None = None
         self._pending: list[tuple[str, str]] = []
+        self._begun = False
         self._original_setattr: Any = None
         self._original_delattr: Any = None
         self._original_setitem: Any = None
@@ -559,11 +564,20 @@ class LiveRunnerPatchGuard:
         """Start collecting for a test; folds in records made outside tests."""
         self._current = self._pending
         self._pending = []
+        self._begun = True
 
     def end_test(self) -> list[tuple[str, str]]:
         """Stop collecting and return the test's records for ``report()``."""
+        if not self._begun:
+            # Without the begin/end pairing every record lands in ``_pending``
+            # and ``report()`` silently checks nothing - fail loudly instead.
+            raise RuntimeError(
+                "live_patch_guard.end_test() without a matching begin_test(): "
+                "the conftest hook pairing broke and the guard would no-op"
+            )
         records = self._current if self._current is not None else []
         self._current = None
+        self._begun = False
         return records
 
     def install(self) -> None:

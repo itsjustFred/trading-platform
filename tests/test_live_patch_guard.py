@@ -184,10 +184,10 @@ def test_scan_file_marks_module_opaque_on_computed_dict_key(tmp_path: Path) -> N
 
 
 def test_scan_dirs_cover_every_non_test_python_dir() -> None:
-    """``_SCAN_DIRS`` must list every top-level directory that contains Python
-    sources *except* ``tests`` (test files are recording scope, not readers -
-    see the module docstring), or reads of ``live_runner.*`` names there would
-    be invisible."""
+    """``_top_level_source_dirs`` must return every top-level directory that
+    contains Python sources *except* ``tests`` (test files are recording
+    scope, not readers - see the module docstring), or reads of
+    ``live_runner.*`` names there would be invisible."""
     import tests.live_patch_guard as guard
 
     root = Path(guard.__file__).resolve().parents[1]
@@ -208,8 +208,8 @@ def test_scan_dirs_cover_every_non_test_python_dir() -> None:
         for entry in root.iterdir()
         if entry.is_dir() and not entry.name.startswith(".") and contains_py(entry)
     } - {"tests"}
-    assert set(guard._SCAN_DIRS) == expected
-    assert "tests" not in guard._SCAN_DIRS
+    assert set(guard._top_level_source_dirs()) == expected
+    assert "tests" not in guard._top_level_source_dirs()
 
 
 def test_facade_reexport_patch_is_dead_without_production_reader(
@@ -349,6 +349,18 @@ def test_autouse_fixture_patches_are_recorded(
     assert ("live_runner.daemon", "_SHUTDOWN") in recorded
     assert ("live_runner.daemon", "_ACTIVE_SHUTDOWN") in recorded
     assert ("live_runner.loss_breaker", "_ACCOUNTS_ENV_OVERRIDE") in recorded
+
+
+def test_end_test_requires_a_matching_begin_test() -> None:
+    """If the conftest begin/end pairing ever breaks, ``end_test`` must fail
+    loudly - a silent ``[]`` would let every dead patch slip through."""
+    guard = LiveRunnerPatchGuard()
+    with pytest.raises(RuntimeError, match="without a matching begin_test"):
+        guard.end_test()
+    guard.begin_test()
+    guard.end_test()
+    with pytest.raises(RuntimeError, match="without a matching begin_test"):
+        guard.end_test()
 
 
 def test_no_scanned_source_file_is_unparseable() -> None:
