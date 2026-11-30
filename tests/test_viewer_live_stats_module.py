@@ -167,6 +167,21 @@ def test_dust_close_resets_both_walks_consistently():
     assert closed_commission == pytest.approx(6.5)
 
 
+def test_equal_timestamps_order_fills_by_execution_id():
+    rows = [
+        {**_row("AAPL", "buy", 100.0, 1.0, 0), "execution_id": "z"},
+        {**_row("AAPL", "buy", 300.0, 1.0, 0), "execution_id": "y"},
+        {**_row("AAPL", "sell", 200.0, 1.0, 0), "execution_id": "a"},
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+
+    # execution_id order (a, y, z) opens a short at 200, closes it at 300 for
+    # a 100 loss, then opens a long at 100 — input order would net 0 instead.
+    assert total_pnl == pytest.approx(-100.0)
+    assert (wins, losses) == (0, 1)
+
+
 def test_viewer_main_keeps_live_stats_as_module_attribute_and_loader_binding():
     """Pin the two patch seams the module split relies on."""
     import shared.database
