@@ -15740,11 +15740,9 @@ async def delete_symbol_data(path: str = Query(default="")) -> dict[str, Any]:
         entry = ohlcv_store.entry_for_path(DATA_DIR, file_path)
         if entry is not None:
             with ohlcv_store.manifest_update_lock(DATA_DIR, entry.source):
-                # read_manifest may return the shared cached payload — copy
-                # before mutating so uncommitted entries never leak.
-                manifest = copy.deepcopy(
-                    ohlcv_store.read_manifest(DATA_DIR, entry.source)
-                )
+                # read_manifest returns a private copy of the cached
+                # payload, safe to mutate below.
+                manifest = ohlcv_store.read_manifest(DATA_DIR, entry.source)
                 # Snapshot for rollback: if the unlink below fails, the
                 # parquet is still on disk and must stay declared or the
                 # dataset silently disappears from every store reader.

@@ -657,9 +657,10 @@ def _build_validation_payload(aggregate: dict) -> dict[str, Any]:
 
 
 def merge_ohlcv_entries(entries: list[dict]) -> list[dict]:
-    # _group_ohlcv_entries copies each entry before normalizing it, so the
-    # inputs are never mutated — no pre-copy needed here.
-    normalized_entries = [entry for entry in entries if isinstance(entry, dict)]
+    # Copy up front: callers must be able to rely on their entries (and
+    # their nested segments/sources) never being mutated by the merge,
+    # regardless of what _group_ohlcv_entries does internally.
+    normalized_entries = [dict(entry) for entry in entries if isinstance(entry, dict)]
     if not normalized_entries:
         return []
     return _group_ohlcv_entries(normalized_entries)

@@ -947,13 +947,13 @@ def test_data_overview_reads_each_manifest_once_without_parquet_opens(
     ohlcv_store.write_manifest(tmp_path, source, manifest)
 
     manifest_calls: list[str] = []
-    real_read_manifest = ohlcv_store.read_manifest
+    real_manifest_payload = ohlcv_store._manifest_payload
 
-    def counting_read_manifest(data_root, src):
+    def counting_manifest_payload(data_root, src):
         manifest_calls.append(str(src))
-        return real_read_manifest(data_root, src)
+        return real_manifest_payload(data_root, src)
 
-    monkeypatch.setattr(ohlcv_store, "read_manifest", counting_read_manifest)
+    monkeypatch.setattr(ohlcv_store, "_manifest_payload", counting_manifest_payload)
 
     parquet_opens: list[object] = []
     real_parquet_file = pq.ParquetFile
@@ -970,7 +970,7 @@ def test_data_overview_reads_each_manifest_once_without_parquet_opens(
 
     assert payload["overview_categories"]
     assert len(manifest_calls) <= 10, (
-        f"overview build called read_manifest {len(manifest_calls)} times "
+        f"overview build loaded the manifest payload {len(manifest_calls)} times "
         f"for {dataset_count + 1} datasets in one source"
     )
     assert not parquet_opens, (

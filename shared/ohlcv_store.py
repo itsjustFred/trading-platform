@@ -296,17 +296,14 @@ def _manifest_stamp(path: Path) -> tuple[int, int, int] | None:
     return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
 
 
-def read_manifest(data_root: str | Path, source: str) -> dict[str, Any]:
-    """The source's ``manifest.json`` as a dict; ``{}`` only when absent.
+def _manifest_payload(data_root: str | Path, source: str) -> dict[str, Any]:
+    """The shared cached manifest payload — READ-ONLY for callers.
 
-    A present-but-corrupt manifest raises: reading it as empty would
-    silently drop every declared dataset and produce wrong backtests.
-
-    Parsed manifests are cached per path and re-validated by stat stamp, so
-    repeated reads of a multi-MB manifest (dataset listings, per-file path
-    resolution) do not re-parse JSON. The returned dict is shared: callers
-    that modify it must ``copy.deepcopy`` first (``write_frame`` /
-    ``register_file`` do).
+    In-module hot paths (dataset listing, per-file path resolution) read
+    through this so a multi-MB manifest is parsed once per process, not
+    once per lookup. The returned dict is shared process-wide: mutating it
+    corrupts every other reader. ``read_manifest`` exists for callers that
+    need to mutate — it hands out a private deep copy.
     """
     path = manifest_path(data_root, source)
     stamp = _manifest_stamp(path)
@@ -331,6 +328,20 @@ def read_manifest(data_root: str | Path, source: str) -> dict[str, Any]:
                 _MANIFEST_CACHE.clear()
             _MANIFEST_CACHE[path] = (stamp, payload)
     return payload
+
+
+def read_manifest(data_root: str | Path, source: str) -> dict[str, Any]:
+    """The source's ``manifest.json`` as a dict; ``{}`` only when absent.
+
+    A present-but-corrupt manifest raises: reading it as empty would
+    silently drop every declared dataset and produce wrong backtests.
+
+    Returns a private deep copy of the cached payload, so callers may
+    mutate the result freely without corrupting other readers. Callers
+    that only inspect the manifest should use ``list_datasets`` /
+    ``find_dataset`` / ``entry_for_path`` instead of paying for the copy.
+    """
+    return copy.deepcopy(_manifest_payload(data_root, source))
 
 
 def write_manifest(
@@ -562,7 +573,7 @@ def _dataset_entries_for_source(
 ) -> list[DatasetEntry]:
     """All manifest-declared datasets of one source (manifest-driven)."""
     src = _source_name(source)
-    manifest = read_manifest(data_root, src)
+    manifest = _manifest_payload(data_root, src)
     src_dir = str(source_dir(data_root, src))
     entries: list[DatasetEntry] = []
     for manifest_symbol, meta in manifest.items():
@@ -581,7 +592,7 @@ def _unmanifested_file_count(data_root: str | Path, source: str) -> int:
     src_dir = source_dir(data_root, source)
     if not src_dir.is_dir():
         return 0
-    manifest = read_manifest(data_root, source)
+    manifest = _manifest_payload(data_root, source)
     declared: set[str] = set()
     for meta in manifest.values():
         if isinstance(meta, Mapping) and isinstance(meta.get("files"), Mapping):
@@ -811,7 +822,7 @@ def entry_for_path(data_root: str | Path, path: str | Path) -> DatasetEntry | No
         src = _source_name(source)
     except ValueError:
         return None
-    manifest = read_manifest(data_root, src)
+    manifest = _manifest_payload(data_root, src)
     key = _manifest_symbol_key(manifest, symbol)
     if key is None:
         return None
@@ -1281,9 +1292,9 @@ def write_frame(
         raise
 
     with manifest_update_lock(data_root, src):
-        # read_manifest may return the shared cached payload — copy before
+        # _manifest_payload is the shared cached dict — copy before
         # mutating so uncommitted entries never leak to other readers.
-        manifest = copy.deepcopy(read_manifest(data_root, src))
+        manifest = copy.deepcopy(_manifest_payload(data_root, src))
         meta = manifest.get(sym)
         if not isinstance(meta, dict):
             meta = {}
@@ -1344,7 +1355,7 @@ def register_file(
     bounds = timestamp_bounds(target)
     with manifest_update_lock(data_root, src):
         # See write_frame: the cached manifest payload must not be mutated.
-        manifest = copy.deepcopy(read_manifest(data_root, src))
+        manifest = copy.deepcopy(_manifest_payload(data_root, src))
         meta = manifest.get(sym)
         if not isinstance(meta, dict):
             meta = {}
