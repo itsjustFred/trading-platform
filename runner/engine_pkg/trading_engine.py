@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 import pandas as pd
 
-from risk.config import RiskConfig
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from risk.models import SizedOrder, TradeSignal
 from runner.engine_pkg._time import to_iso_utc
@@ -72,14 +72,19 @@ logger = logging.getLogger(__name__)
 #: parameter: strategy ``parameters`` must not rewrite engine risk policy.
 TRADE_ENGINE_MAX_POSITIONS = 5
 
-#: The native backtest engine's per-trade notional ceiling, as a fraction of
-#: balance. It deliberately differs from the live default
-#: (``RiskConfig.max_notional_per_trade`` = 0.20): the backtest engine's
-#: leverage/margin policy is applied afterwards on free margin (#347), so this
-#: config value is a documented fallback rather than an active cap. Whether the
-#: backtest should use the live 0.20 instead is an OPEN maintainer decision
-#: (improvement-run G03, #431, #318) — the value is unchanged on purpose.
-BACKTEST_MAX_NOTIONAL_PER_TRADE = 1.0
+#: The native backtest engine's ``RiskConfig`` notional fallback, as a
+#: fraction of balance — shared with the live default via
+#: ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` so the two cannot drift again
+#: (improvement-run G03 / #431 / #318 resolved by N01). It is dormant for
+#: the engine's own sizing calls — they always pass an explicit caller
+#: ceiling, the ``max_position_exposure_pct`` value or ``math.inf`` when
+#: unset, because an unset cap means "bounded by ``max_leverage``" on this
+#: engine (maintainer decision 2026-11-29, N01 follow-up), with the leverage
+#: / margin policy applied afterwards on free margin (#347). It stays live
+#: as the engine ``RiskConfig``'s default so the constant remains shared —
+#: only a direct ``RiskEngine`` caller omitting the caller ceiling would
+#: see it bind.
+BACKTEST_MAX_NOTIONAL_PER_TRADE = DEFAULT_MAX_NOTIONAL_PER_TRADE
 
 
 def _floor_to_lot_grid(size: float, lot_step: float) -> float:
@@ -311,9 +316,12 @@ class TradeEngine:
         self._risk_enabled = configured_risk_pct > 0
         # B4 (16-E remainder): BacktestConfig folds the deprecated alias
         # into max_position_exposure_pct at construction (with warning), so
-        # only the canonical field is read here. The silent `or 0.05`
-        # fallback is gone — unset means the RiskConfig default, named
-        # explicitly.
+        # only the canonical field is read here. Unset stays None — the
+        # per-position notional ceiling is then bounded by ``max_leverage``
+        # on free margin (#347), the maintainer-decided backtest semantics
+        # (improvement-run N01 follow-up): every strategy may take as much
+        # as it needs, even above 100% with leverage. An explicit value
+        # always wins.
         _position_cap = self.config.max_position_exposure_pct
         self._max_position_exposure_pct = (
             float(_position_cap) if _position_cap is not None else None
@@ -1137,6 +1145,9 @@ class TradeEngine:
                 # afterwards on free margin. With no exposure cap there is
                 # no engine-level ceiling — math.inf is the documented
                 # "uncapped" value (the post-cap is the real leverage bound).
+                # N01 follow-up: unset means bounded by ``max_leverage``,
+                # restored deliberately — the maintainer wants every
+                # strategy to size up to its declared leverage.
                 max_notional_per_trade=(
                     exposure_limit if exposure_limit is not None else math.inf
                 ),

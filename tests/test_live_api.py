@@ -96,7 +96,7 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: accounts)
     monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: deployments)
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer_main_module.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (
             [balance] if _account_id == account_id else [],
@@ -120,7 +120,7 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
         lambda _account_id, _deployments: [_account_id, deployment_id],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer_main_module.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (
             [balance],
@@ -431,8 +431,8 @@ def test_live_dashboard_endpoint_returns_telemetry(monkeypatch):
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
     monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
     monkeypatch.setattr(
-        viewer_main_module,
-        "_live_account_stats_payload",
+        viewer_main_module.live_stats,
+        "live_account_stats_payload",
         lambda _account_id: {
             "account_id": _account_id,
             "current_equity": 10000.0,
@@ -457,6 +457,48 @@ def test_live_dashboard_endpoint_returns_telemetry(monkeypatch):
     assert payload["active_strategies"][0]["capital_allocation"] == 1.0
 
 
+def test_live_dashboard_passes_account_id_to_stats(monkeypatch):
+    import viewer.main as viewer_main_module
+
+    account = LiveAccountConfig(id="acct-1", broker="alpaca", name="Account One")
+    deployment = LiveDeploymentConfig(
+        id="55555555-5555-5555-5555-555555555555",
+        strategy_name="live_strategy",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="ACTIVE",
+    )
+    seen_account_ids: list[object] = []
+
+    def _stats(account_id):
+        seen_account_ids.append(account_id)
+        return {
+            "account_id": account_id,
+            "current_equity": 10000.0,
+            "current_balance": 9900.0,
+            "total_trades": 0,
+            "total_pnl": 0.0,
+        }
+
+    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
+    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
+    monkeypatch.setattr(
+        viewer_main_module.live_stats, "live_account_stats_payload", _stats
+    )
+
+    async def _fake_trades(_account_id):
+        return {"account_id": _account_id, "deployment_ids": [], "trades": []}
+
+    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _fake_trades)
+
+    response = TestClient(viewer_main_module.app).get("/api/live/dashboard")
+
+    assert response.status_code == 200
+    assert seen_account_ids == ["acct-1"]
+
+
 def _dashboard_fixture(monkeypatch, viewer_main_module, deployment) -> None:
     """The stubs `get_live_dashboard` needs, so a conflict read is the only variable."""
     account = LiveAccountConfig(id=str(deployment.account_id), broker="alpaca", name="acct")
@@ -464,8 +506,8 @@ def _dashboard_fixture(monkeypatch, viewer_main_module, deployment) -> None:
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
     monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
     monkeypatch.setattr(
-        viewer_main_module,
-        "_live_account_stats_payload",
+        viewer_main_module.live_stats,
+        "live_account_stats_payload",
         lambda _account_id: {
             "account_id": _account_id,
             "current_equity": 10000.0,
@@ -1309,7 +1351,7 @@ def test_live_stats_endpoint_returns_defaults_for_missing_data(monkeypatch):
     import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer_main_module.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: ([], []),
     )
@@ -1404,7 +1446,7 @@ def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch)
         },
     ]
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer_main_module.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (balances, execution_rows),
     )
@@ -3555,8 +3597,8 @@ def test_live_dashboard_passes_unknown_totals_through_as_null(monkeypatch):
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
     monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [])
     monkeypatch.setattr(
-        viewer_main_module,
-        "_live_account_stats_payload",
+        viewer_main_module.live_stats,
+        "live_account_stats_payload",
         lambda _account_id: {
             "account_id": _account_id,
             "current_equity": 10000.0,

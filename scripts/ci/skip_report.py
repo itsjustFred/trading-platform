@@ -176,6 +176,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_replay_supertrend",
         r"^tests\.test_signal_replay_adapter",
         r"^tests\.test_stockkit",
+        # The N01 notional-cap default across live sizing, the backtest
+        # engines, signal replay and the optimizer.
+        r"^tests\.test_notional_cap_default",
         # Backtest runners/reporting and portfolio-level money metrics.
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
