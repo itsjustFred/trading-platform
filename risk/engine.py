@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from risk.config import RiskConfig
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.models import RiskDecision, SizedOrder, TradeSignal
 from shared.trailing import (
     RISK_ENGINE_SUPPORTED_TRAILING_MODES,
@@ -302,7 +302,13 @@ class RiskEngine:
         - ``max_notional_per_trade``: optional caller-specific ceiling, used by
           engines whose leverage policy is independent of the risk config.
           ``math.inf`` means explicitly uncapped (recorded as ``"uncapped"``
-          in the decision metadata).
+          in the decision metadata). **Callers that want the leverage bound
+          must pass it explicitly** (``math.inf`` or the resolved leverage):
+          an unset ``config.max_notional_per_trade`` falls back to the
+          shared ``DEFAULT_MAX_NOTIONAL_PER_TRADE`` (1.0), not to leverage —
+          the per-path unset rules live in the callers (live resolves via
+          ``effective_max_notional_per_trade``, backtest engines pass
+          ``exposure_limit``/``math.inf``).
         - ``risk_amount_override``: optional absolute per-trade risk in
           account currency (e.g. the native engine's ``fixed_risk_amount``
           MT5-alignment protocol, #279). It replaces the
@@ -342,6 +348,15 @@ class RiskEngine:
             if max_notional_per_trade is None
             else self._caller_notional_limit(max_notional_per_trade)
         )
+        if notional_limit is None:
+            # Fallback for direct RiskEngine callers that pass no caller
+            # ceiling and whose config left the cap unset: resolve to the
+            # shared 1.0 default — fail closed. Paths that want the
+            # leverage bound pass an explicit caller ceiling (``math.inf``
+            # or the resolved leverage) instead: the live daemon resolves
+            # via ``effective_max_notional_per_trade`` and the backtest
+            # engines pass ``exposure_limit``/``math.inf``.
+            notional_limit = DEFAULT_MAX_NOTIONAL_PER_TRADE
         # Caller-specific cap overrides (#279): ``None`` keeps the config
         # limit; ``math.inf`` is the documented uncapped value so a protocol
         # whose reference applies no such cap (MT5-parity fixed-risk) can

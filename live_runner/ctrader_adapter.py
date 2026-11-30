@@ -47,7 +47,6 @@ from live_runner.exit_signals import ExitBelowStepError
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
-    LevelParsing,
     resolve_signal_level,
 )
 from shared import venue_calendar
@@ -4424,16 +4423,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         )
         request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
         request.clientOrderId = str(signal.id)
-        # One allowlist and one resolver for both levels (G19). ANY_FLOAT keeps
-        # this adapter's own leniency: it refuses non-finite and non-positive
-        # levels itself, in _resolve_relative_sl_tp, after the missing-level
-        # guard below.
-        stop_loss = resolve_signal_level(
-            metadata, SL_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-        ).price
-        take_profit = resolve_signal_level(
-            metadata, TP_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-        ).price
+        # One allowlist and one resolver for both levels (G19). Money parsing
+        # is the only mode (maintainer decision 2026-11-29): a boolean level
+        # refuses here instead of reaching the broker as the price 1.0, and a
+        # non-finite or non-positive level is still refused in
+        # _resolve_relative_sl_tp, after the missing-level guard below.
+        stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+        take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
         unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
         if stop_loss is None or (take_profit is None and not unbounded_tp):
             missing = [

@@ -105,13 +105,13 @@ def test_sizing_sets_qty_and_risk_figures_for_valid_risk():
 
     sized = _size(signal, deployment)
 
-    # 1 % of 10k = 100 risk / distance 2 = 50, capped by the 20 % notional
-    # bound (2000 / 100 = 20).
-    assert sized.metadata["qty"] == pytest.approx(20.0)
-    assert sized.metadata["explicit_qty"] == pytest.approx(20.0)
+    # 1 % of 10k = 100 risk / distance 2 = 50; the default 100 % notional
+    # bound (10_000 / 100 = 100) does not bind.
+    assert sized.metadata["qty"] == pytest.approx(50.0)
+    assert sized.metadata["explicit_qty"] == pytest.approx(50.0)
     # #84: realised risk at the stop, not the policy budget.
-    assert sized.metadata["risk_amount"] == pytest.approx(40.0)
-    assert sized.metadata["risk_percent"] == pytest.approx(0.004)
+    assert sized.metadata["risk_amount"] == pytest.approx(100.0)
+    assert sized.metadata["risk_percent"] == pytest.approx(0.01)
     assert sized.metadata["risk_reward_ratio"] == pytest.approx(2.0)
     assert sized.metadata["risk_timeframe"] == "1h"
     assert sized.metadata["resolved_stop_loss"] == pytest.approx(98.0)

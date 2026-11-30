@@ -340,7 +340,9 @@ def test_demo_repro_reports_the_risk_the_broker_volume_actually_carries():
     deployment = make_live_deployment(
         id=str(uuid4()), strategy_name="repro", account_id="acc-1", symbols=["EURUSD"],
         timeframe="1h", status="ACTIVE", signal_source="internal", signal_config={},
-        settings={},
+        # Pinned to the pre-N01 20% cap so the worked example below keeps its
+        # numbers; the deployment default is now 100%.
+        settings={"max_notional_per_trade": 0.2},
     )
     signal = _signal(deployment, "EURUSD", entry=1.10504, stop=1.10304, take=1.10904)
 
