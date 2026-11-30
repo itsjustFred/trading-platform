@@ -16,6 +16,7 @@ Configuration via environment variables:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -328,23 +329,36 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             suffix = f" ({dropped} records dropped)" if dropped else ""
             # ``_open`` retries at most once per cool-down window, so resetting
             # the shared once-flag here cannot spam - and it keeps an emit-side
-            # (write) warning from masking this distinct open failure.
+            # (write) warning from masking this distinct open failure. This is
+            # the mirror of the reset in ``handleError``: each failure mode
+            # clears the flag at its own window boundary so neither masks the
+            # other's first warning.
             self._warned = False
             self._warn_once(f"cannot open log file {self.baseFilename}: {exc}{suffix}\n")
             raise
         if self._had_open_failure:
             # Recovery after an outage: report how many records the cool-down
-            # windows dropped so the gap in the audit trail is visible. Reset
-            # ``_warned`` afterwards: the recovery message consumed the
-            # once-flag, and without the reset the NEXT outage's first window
-            # would drop records silently for a whole cool-down.
+            # windows dropped so the gap in the audit trail is visible - both
+            # the open-failure drops and any write-failure drops counted by
+            # ``handleError``. Reset ``_warned`` afterwards: the recovery
+            # message consumed the once-flag, and without the reset the NEXT
+            # outage's first window would drop records silently for a whole
+            # cool-down.
             self._had_open_failure = False
-            dropped = self._dropped
+            dropped_open = self._dropped
+            dropped_write = self._dropped_emit
             self._dropped = 0
-            if dropped:
+            self._dropped_emit = 0
+            total = dropped_open + dropped_write
+            if total:
+                breakdown = []
+                if dropped_open:
+                    breakdown.append(f"{dropped_open} while the file could not be opened")
+                if dropped_write:
+                    breakdown.append(f"{dropped_write} to write failures")
                 self._warn_once(
-                    f"log file {self.baseFilename} recovered; "
-                    f"{dropped} records were dropped during the outage\n"
+                    f"log file {self.baseFilename} recovered; {total} records "
+                    f"were dropped during the outage ({'; '.join(breakdown)})\n"
                 )
             self._warned = False
         return stream
@@ -383,8 +397,9 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         # ``_open`` failures get. Apply the same once-per-window stderr
         # warning and drop accounting instead. Open failures never reach this
         # path (``emit`` returns before ``super().emit``); ``_warned`` is
-        # shared but each mode resets it at its own window boundary, and the
-        # drop counters are per-mode so each warning reports only its own gap.
+        # shared but each mode resets it at its own window boundary - mirror
+        # of the reset in ``_open`` - and the drop counters are per-mode so
+        # each warning reports only its own gap.
         now = _monotonic_clock()
         window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
         if now - self._emit_failed_at < window:
@@ -394,6 +409,11 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         self._warned = False
         dropped = self._dropped_emit
         self._dropped_emit = 1
+        # Drop the dead stream so the next ``emit`` re-opens through ``_open``
+        # once the cool-down window elapses - without this a transient write
+        # failure (disk full, then recovered) would leave the file handler
+        # dead for the rest of the process.
+        self.stream = None
         exc = sys.exc_info()[1]
         suffix = f" ({dropped} records dropped)" if dropped else ""
         self._warn_once(
@@ -421,42 +441,56 @@ def get_logger(service: str) -> logging.Logger:
 
         level = getattr(logging, LOG_LEVEL, logging.INFO)
         formatter = JsonFormatter()
+        added: list[logging.Handler] = []
+        try:
+            # File handler with rotation; the file itself is created on the
+            # first emitted record (see _LazyRotatingFileHandler), not at
+            # import time. ``delay`` is forced inside the handler's ``__init__``.
+            file_handler = _LazyRotatingFileHandler(
+                LOG_DIR / f"{service}.log",
+                maxBytes=MAX_BYTES,
+                backupCount=BACKUP_COUNT,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            file_handler.setLevel(level)
+            logger.addHandler(file_handler)
+            added.append(file_handler)
 
-        # File handler with rotation; the file itself is created on the first
-        # emitted record (see _LazyRotatingFileHandler), not at import time.
-        # ``delay`` is forced inside the handler's ``__init__``.
-        file_handler = _LazyRotatingFileHandler(
-            LOG_DIR / f"{service}.log",
-            maxBytes=MAX_BYTES,
-            backupCount=BACKUP_COUNT,
-            encoding="utf-8",
-        )
-        file_handler.setFormatter(formatter)
-        file_handler.setLevel(level)
-        logger.addHandler(file_handler)
+            # Console handler (stdout, or stderr after route_console_logs_to_stderr())
+            stream_handler = logging.StreamHandler(stream=getattr(sys, _console_stream_name))
+            stream_handler.setFormatter(formatter)
+            stream_handler.setLevel(level)
+            stream_handler._trading_console = True  # type: ignore[attr-defined]
+            logger.addHandler(stream_handler)
+            added.append(stream_handler)
 
-        # Console handler (stdout, or stderr after route_console_logs_to_stderr())
-        stream_handler = logging.StreamHandler(stream=getattr(sys, _console_stream_name))
-        stream_handler.setFormatter(formatter)
-        stream_handler.setLevel(level)
-        stream_handler._trading_console = True  # type: ignore[attr-defined]
-        logger.addHandler(stream_handler)
+            # Ops alert sink (shared/alerts.py): installed per-process by the
+            # entry point that wants alerting (today only the live daemon).
+            # Lazy import keeps this module free of an alerts -> logging ->
+            # alerts cycle.
+            from shared.alerts import get_alert_handler
 
-        # Ops alert sink (shared/alerts.py): installed per-process by the entry
-        # point that wants alerting (today only the live daemon). Lazy import keeps
-        # this module free of an alerts -> logging -> alerts cycle.
-        from shared.alerts import get_alert_handler
-
-        alert_handler = get_alert_handler()
-        if alert_handler is not None:
-            if alert_handler not in logger.handlers:
-                logger.addHandler(alert_handler)
-            # LOG_LEVEL now lives on the output handlers above, so `data.alert`
-            # markers below it still reach the sink; file and console output is
-            # unchanged.
-            logger.setLevel(logging.DEBUG)
-        else:
-            logger.setLevel(level)
+            alert_handler = get_alert_handler()
+            if alert_handler is not None:
+                if alert_handler not in logger.handlers:
+                    logger.addHandler(alert_handler)
+                    added.append(alert_handler)
+                # LOG_LEVEL now lives on the output handlers above, so
+                # `data.alert` markers below it still reach the sink; file and
+                # console output is unchanged.
+                logger.setLevel(logging.DEBUG)
+            else:
+                logger.setLevel(level)
+        except Exception:
+            # A failure mid-construction (e.g. the lazy alerts import) must
+            # not leave handlers attached to the shared ``logging.Logger``:
+            # ``_loggers`` was never populated, so a retry would otherwise
+            # stack duplicate file/console/alert handlers on it.
+            for handler in added:
+                with contextlib.suppress(Exception):
+                    logger.removeHandler(handler)
+            raise
 
         _loggers[service] = logger
         return logger

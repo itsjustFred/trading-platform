@@ -757,16 +757,29 @@ def test_lazy_handler_rates_write_failures_instead_of_tracebacks(
     handler.stream = _FailingStream()  # type: ignore[assignment]
 
     logger.info("record one")
+    # The warn path drops the dead stream so the next emit re-opens; sabotage
+    # again to keep the write failure alive for the rate-limit assertions.
+    assert handler.stream is None
+    handler.stream = _FailingStream()  # type: ignore[assignment]
     logger.info("record two")
     err = capsys.readouterr().err
     assert err.count("cannot write log file") == 1
     assert "Traceback" not in err
 
     now[0] += 61
+    handler.stream = _FailingStream()  # type: ignore[assignment]
     logger.info("record three")
     err = capsys.readouterr().err
     assert err.count("cannot write log file") == 1
     assert "Traceback" not in err
+
+    # Self-heal: the second warning dropped the dead stream again, so the
+    # next emit re-opened the real file and wrote - no third warning.
+    logger.info("record four")
+    err = capsys.readouterr().err
+    assert "cannot write log file" not in err
+    assert handler.stream is not None
+    assert not isinstance(handler.stream, _FailingStream)
 
 
 def test_lazy_handler_forces_delayed_open(tmp_path: Path) -> None:

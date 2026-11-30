@@ -56,7 +56,7 @@ Mit `extra={"data": {...}}` wird ein `data`-Feld hinzugefügt:
 - Rotation bei **10 MB**
 - Maximal **5 Backup-Dateien** (`service.log.1` bis `service.log.5`)
 - Die Log-Datei wird erst beim ersten ausgegebenen Record angelegt (lazy), nicht beim `get_logger()`-Aufruf oder Modul-Import — ein Import hat dadurch keine Disk-Seiteneffekte
-- Der Verzeichnis-Fehlerfall ist absichtlich tolerant: zeigt `LOG_DIR` auf eine Datei oder ist nicht beschreibbar, warnt der Handler einmal pro Minute auf stderr, verwirft File-Records für maximal 60 s und versucht dann erneut; Console- und Alert-Handler sind davon nicht betroffen. Der Fail-fast für eine Fehlkonfiguration bleibt bei den Entry-Points: `initialize_runtime()` (Daemon) bzw. `ensure_log_dir()` (Viewer, Runner, Scheduler) legt `LOG_DIR` beim Start an und wirft dort
+- Der Verzeichnis-Fehlerfall ist absichtlich tolerant: zeigt `LOG_DIR` auf eine Datei oder ist nicht beschreibbar, warnt der Handler einmal pro Minute auf stderr, verwirft File-Records für maximal 60 s und versucht dann erneut; Console- und Alert-Handler sind davon nicht betroffen. Der Fail-fast für eine Fehlkonfiguration bleibt bei den Entry-Points: `initialize_runtime()` — die explizite Runtime-Grenze, die `main()`/`run_daemon()` des Daemons aufrufen und die `ensure_log_dir()` bündelt — bzw. `ensure_log_dir()` (Viewer, Runner, Scheduler, Skripte) legt `LOG_DIR` beim Start an und wirft dort
 
 ## Einbindung in stockkit_ai_bot
 
