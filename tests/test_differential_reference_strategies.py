@@ -1,7 +1,7 @@
 """Differential tests: backtest engines vs tiny independent reference simulators.
 
-Three textbook strategies are run on the native engine (``NativeAdapter``) and
-the vectorbt engine (``VectorbtAdapter``) and compared, trade by trade, with a
+Three textbook strategies are run on the native engine (``NativeAdapter``)
+and compared, trade by trade, with a
 reference implementation written in plain Python in THIS module. Nothing from
 ``runner/`` is imported for the reference (only the engines under test are
 imported to *run* them). Data access is ``pandas.read_parquet`` for the synthetic
@@ -46,13 +46,9 @@ Conventions (``docs/cross-engine-backtest-contract.md``, ``docs/sizing-semantics
 * Costs: ``fee = (entry + exit) * qty * fee_rate + fee_flat`` per round trip.
   The engines have no separate slippage knob; slippage is expressed through
   ``fee_rate``.
-* vectorbt does not enforce protective levels without intrabar data (contract
-  section 1): the reference is run with ``protective=False`` for it, which makes
-  the levels sizing-only and exits happen on the scheduled signal exit. Where
-  both reference variants coincide (no level was touched) native and vectorbt
-  must also equal each other and the test asserts that.
-* vectorbt rounds prices to 6dp, quantity to 4dp and pnl/fees to 2dp in its
-  output; its tolerances reflect that rounding and nothing else.
+* protective levels are honoured per the contract (section 1).
+* the engine keeps full float precision; the tolerances reflect only
+  operation-order noise.
 """
 
 from __future__ import annotations
@@ -77,7 +73,6 @@ from data_tools.differential_slice import (
 )
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
-from runner.engines.vectorbt_adapter import VectorbtAdapter
 from tests.builders import make_backtest_config
 from tests.helpers.differential_slice import violations, write_slice_like
 
@@ -94,13 +89,10 @@ NATIVE_RISK_CEILING = 0.05
 FALLBACK_STOP_PCT = 0.02
 NAN = float("nan")
 
-
 # ───────────────────────────── reference: signals ──────────────────────────────
-
 
 def _finite(*values: float) -> bool:
     return all(math.isfinite(v) for v in values)
-
 
 def _window(series: list[float], end: int, length: int) -> list[float] | None:
     """series[end-length+1 .. end] or None when it is out of range / has a NaN."""
@@ -110,10 +102,8 @@ def _window(series: list[float], end: int, length: int) -> list[float] | None:
     window = series[start : end + 1]
     return window if all(_finite(v) for v in window) else None
 
-
 def _mean(window: list[float] | None) -> float:
     return NAN if window is None else math.fsum(window) / len(window)
-
 
 def ref_sma_signals(
     close: list[float], fast: int, slow: int, scale: float = 100_000
@@ -139,7 +129,6 @@ def ref_sma_signals(
         exits[i] = diff[i] < 0 and diff[i - 1] >= 0
     return entries, exits
 
-
 @dataclass
 class Signals:
     entries: list[bool]
@@ -149,7 +138,6 @@ class Signals:
     take_profit: list[float | None]
     #: sizing-only stop published on the entry-signal bar (None = none)
     sizing_stop: list[float | None]
-
 
 def ref_donchian_signals(
     high: list[float],
@@ -186,7 +174,6 @@ def ref_donchian_signals(
             in_position = True
     return sig
 
-
 def _wilder_step(avg: float, value: float, alpha: float, gap: int) -> float:
     """One smoothing step over ``gap`` bars. ``gap == 1`` is the plain recursion; a longer
     gap (an unpriced close in between) decays the old average by ``(1-alpha)**gap``
@@ -196,7 +183,6 @@ def _wilder_step(avg: float, value: float, alpha: float, gap: int) -> float:
         return (1 - alpha) * avg + alpha * value
     decay = (1 - alpha) ** gap
     return (decay * avg + alpha * value) / (decay + alpha)
-
 
 def ref_rsi_time_signals(
     close: list[float],
@@ -246,9 +232,7 @@ def ref_rsi_time_signals(
                 sig.sizing_stop[i] = close[i] * (1.0 - stop_pct)
     return sig
 
-
 # ───────────────────────────── reference: execution ────────────────────────────
-
 
 @dataclass(frozen=True)
 class RefConfig:
@@ -258,21 +242,19 @@ class RefConfig:
     notional_cap: float = 1.0
     fee_rate: float = 0.0
     fee_flat: float = 0.0
-    #: apply the native 5% risk ceiling (the vectorbt engine has none)
+    #: apply the 5% risk ceiling
     native_risk_ceiling: bool = True
-    #: honour protective stop / target levels as exits (False = vectorbt, no intrabar)
+    #: honour protective stop / target levels as exits
     protective: bool = True
-    #: fill a signal exit at the signal bar's CLOSE (the frozen vectorbt
-    #: convention) instead of parking it for the next bar's open (native's
-    #: ``signal_exit_fill="next_open"`` default, owner decision 2026-11-13)
+    #: fill a signal exit at the signal bar's CLOSE instead of parking it
+    #: for the next bar's open (the engine's ``signal_exit_fill="next_open"``
+    #: default, owner decision 2026-11-13)
     signal_exit_close: bool = False
     #: skip a trade whose sizing stop is on the wrong side of the fill (LONG: stop >= fill);
-    #: False reproduces the documented vectorbt sizing-only defect
     skip_wrong_side_stop: bool = True
     #: size an explicit-stop-less trade on the fill price (contract section 4)
     #: instead of the signal-bar close
     fallback_on_fill: bool = True
-
 
 @dataclass
 class RefTrade:
@@ -287,7 +269,6 @@ class RefTrade:
     reason: str
     side: str = "LONG"
 
-
 @dataclass
 class _Open:
     entry_i: int
@@ -295,7 +276,6 @@ class _Open:
     qty: float
     stop: float | None
     take_profit: float | None
-
 
 def ref_execute(frame: pd.DataFrame, sig: Signals, cfg: RefConfig) -> list[RefTrade]:
     ts = list(pd.to_datetime(frame["timestamp"], utc=True))
@@ -391,7 +371,7 @@ def ref_execute(frame: pd.DataFrame, sig: Signals, cfg: RefConfig) -> list[RefTr
             pending = i
         if sig.exits[i]:
             if cfg.signal_exit_close:
-                # Frozen vectorbt convention: the exit fills at this bar's
+                # signal_exit_close convention: the exit fills at this bar's
                 # close, after the bar's other events.
                 if position is not None:
                     close_position(i, c[i], "signal")
@@ -405,9 +385,7 @@ def ref_execute(frame: pd.DataFrame, sig: Signals, cfg: RefConfig) -> list[RefTr
         close_position(n - 1, c[n - 1], "end_of_data")
     return trades
 
-
 # ──────────────────────────── engine plumbing & compare ────────────────────────
-
 
 def _write(
     data_dir: Path, frame: pd.DataFrame, *, symbol="SYN", timeframe="1d", cls="equities"
@@ -417,7 +395,6 @@ def _write(
     ohlcv_store.write_frame(
         data_dir, "test_source", symbol, timeframe, frame, asset_class=cls
     )
-
 
 def _config(
     data_dir: Path,
@@ -458,7 +435,6 @@ def _config(
         **({"signal_exit_fill": signal_exit_fill} if signal_exit_fill else {}),
     )
 
-
 def _engine_trades(result) -> list[RefTrade]:
     out = []
     for t in sorted(result.trades, key=lambda t: pd.Timestamp(t.entry_time)):
@@ -479,7 +455,6 @@ def _engine_trades(result) -> list[RefTrade]:
         )
     return out
 
-
 @dataclass(frozen=True)
 class Tol:
     price: float
@@ -488,16 +463,11 @@ class Tol:
     money: float
     money_rel: float
 
-
 #: Native keeps full float precision: only operation-order noise is tolerated.
 NATIVE_TOL = Tol(price=1e-9, qty_rel=1e-12, qty_abs=1e-12, money=1e-9, money_rel=1e-12)
-#: vectorbt output rounding: price 6dp, quantity 4dp, pnl/fees 2dp.
-VBT_TOL = Tol(price=5.1e-7, qty_rel=0.0, qty_abs=5.1e-5, money=5.1e-3, money_rel=0.0)
-
 
 def _close(a: float, b: float, *, abs_tol: float, rel_tol: float = 0.0) -> bool:
     return math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol)
-
 
 def assert_trades_match(
     engine: list[RefTrade], ref: list[RefTrade], tol: Tol, *, check_reason: bool, label: str
@@ -526,17 +496,14 @@ def assert_trades_match(
         if check_reason:
             assert e.reason == r.reason or ({e.reason, r.reason} <= {"take_profit", "tp"}), ctx
 
-
 def assert_final_equity(result, ref: list[RefTrade], cfg: RefConfig, tol: Tol, label: str) -> None:
     expected = cfg.capital + sum(t.net for t in ref)
     final = result.equity_curve[-1].equity
-    # the adapters publish the curve rounded to 2dp (vectorbt: each trade's pnl is also 2dp)
+    # the engine publishes the curve rounded to 2dp
     slack = 0.005 + (0.0 if tol is NATIVE_TOL else 0.0051 * len(ref))
     assert abs(final - expected) <= slack, f"{label}: final equity {final} != reference {expected}"
 
-
 # ─────────────────────────────── synthetic data ────────────────────────────────
-
 
 def make_frame(closes: list[float], *, start="2024-01-01", freq="B", wick=0.25) -> pd.DataFrame:
     """OHLC from closes: open = previous close, wicks beyond body. Quarter ticks keep
@@ -554,7 +521,6 @@ def make_frame(closes: list[float], *, start="2024-01-01", freq="B", wick=0.25) 
     )
     return frame
 
-
 def walk(seed: int, n: int, start: float = 100.0, step: float = 1.5) -> list[float]:
     rng = random.Random(seed)
     price, out = start, []
@@ -563,20 +529,16 @@ def walk(seed: int, n: int, start: float = 100.0, step: float = 1.5) -> list[flo
         out.append(price)
     return out
 
-
 def set_bar(frame: pd.DataFrame, i: int, **values: float) -> pd.DataFrame:
     frame = frame.copy()
     for key, value in values.items():
         frame.loc[i, key] = value
     return frame
 
-
 def lists(frame: pd.DataFrame):
     return tuple(frame[k].astype(float).tolist() for k in ("open", "high", "low", "close"))
 
-
 # ───────────────────────────── run + compare drivers ───────────────────────────
-
 
 def run_native(tmp_path: Path, frame, strategy: str, params: dict, **cfg_kwargs):
     data_dir = tmp_path / "native"
@@ -587,21 +549,6 @@ def run_native(tmp_path: Path, frame, strategy: str, params: dict, **cfg_kwargs)
         cls=cfg_kwargs.pop("cls", "equities"),
     )
     return NativeAdapter().run(_config(data_dir, params=params, **cfg_kwargs), strategy)
-
-
-def run_vbt(tmp_path: Path, frame, strategy: str, params: dict, **cfg_kwargs):
-    data_dir = tmp_path / "vbt"
-    _write(
-        data_dir,
-        frame,
-        timeframe=cfg_kwargs.get("timeframe", "1d"),
-        cls=cfg_kwargs.pop("cls", "equities"),
-    )
-    # The frozen vectorbt adapter refuses next_open; the comparison reference
-    # models its legacy signal-bar-close fill (``signal_exit_close=True``).
-    cfg_kwargs.setdefault("signal_exit_fill", "close")
-    return VectorbtAdapter().run(_config(data_dir, params=params, **cfg_kwargs), strategy)
-
 
 @dataclass
 class Case:
@@ -626,18 +573,8 @@ class Case:
         )
         return replace(base, **overrides)
 
-    def reference(self, *, vectorbt: bool = False, **overrides) -> list[RefTrade]:
-        cfg = self.ref_cfg(
-            protective=not vectorbt,
-            native_risk_ceiling=not vectorbt,
-            signal_exit_close=vectorbt,
-            **overrides,
-        )
-        return ref_execute(self.frame, self.sig, cfg)
-
-    def has_protective_exit(self) -> bool:
-        return any(t.reason in {"stop_loss", "take_profit"} for t in self.reference())
-
+    def reference(self, **overrides) -> list[RefTrade]:
+        return ref_execute(self.frame, self.sig, self.ref_cfg(**overrides))
 
 def _guard_scenario(case: Case) -> None:
     ref = case.reference()
@@ -648,7 +585,6 @@ def _guard_scenario(case: Case) -> None:
             f"{case.name}: reference never exits via {wanted!r} ({sorted(reasons)})"
         )
 
-
 def check_native(tmp_path: Path, case: Case) -> None:
     _guard_scenario(case)
     ref = case.reference()
@@ -658,66 +594,16 @@ def check_native(tmp_path: Path, case: Case) -> None:
     )
     assert_final_equity(result, ref, case.ref_cfg(), NATIVE_TOL, f"native/{case.name}")
 
-
-def check_vectorbt(tmp_path: Path, case: Case) -> None:
-    _guard_scenario(case)
-    ref = case.reference(vectorbt=True)
-    result = run_vbt(tmp_path, case.frame, case.strategy, case.params, **dict(case.cfg_kwargs))
-    assert_trades_match(
-        _engine_trades(result), ref, VBT_TOL, check_reason=False, label=f"vectorbt/{case.name}"
-    )
-    assert_final_equity(result, ref, case.ref_cfg(), VBT_TOL, f"vectorbt/{case.name}")
-
-
-def check_engines_agree(tmp_path: Path, case: Case) -> None:
-    """Native == vectorbt where the contract says they must (fills + sizing, no protective exit).
-
-    The frozen vectorbt adapter keeps the signal-bar-close exit fill, so the
-    native side is pinned to ``signal_exit_fill="close"`` for this comparison;
-    native's ``next_open`` default is covered by tests/test_realistic_fills.py.
-    """
-    if case.has_protective_exit():
-        # vectorbt does not enforce protective levels without intrabar data, so a scenario
-        # whose reference takes a stop/target exit has no vectorbt comparison to agree
-        # with. Decided here, and before ``_guard_scenario``, because it used to be
-        # decided at collection time - which cannot work for a scenario whose frame comes
-        # from a download that need not be present (see ``_make_params``).
-        pytest.skip("documented: vectorbt has no protective exits without intrabar data")
-    native = run_native(
-        tmp_path,
-        case.frame,
-        case.strategy,
-        case.params,
-        signal_exit_fill="close",
-        **dict(case.cfg_kwargs),
-    )
-    vbt = run_vbt(tmp_path, case.frame, case.strategy, case.params, **dict(case.cfg_kwargs))
-    assert_trades_match(
-        _engine_trades(native),
-        _engine_trades(vbt),
-        VBT_TOL,
-        check_reason=False,
-        label=f"native-vs-vectorbt/{case.name}",
-    )
-
-
-# Native and vectorbt both size a no-explicit-stop order (2% fallback stop) on
-# the FILL price (contract section 4); the gap scenarios below pin that. The
-# vectorbt wrong-side sizing-stop defect stays an xfail: that adapter is frozen
-# (#356) and only receives bug fixes, so its guard is unchanged here.
-
+# The engine sizes a no-explicit-stop order (2% fallback stop) on
+# the FILL price (contract section 4); the gap scenarios below pin that.
 
 def _make_params(
     scenarios: dict,
     xfail: dict[str, pytest.MarkDecorator] | None = None,
 ) -> list:
     """Parametrisation; ``xfail`` maps scenario -> strict-xfail mark for a known,
-    documented engine defect.
-
-    The agreement check's protective-exit filter lives in :func:`check_engines_agree`,
-    not here: calling each builder at import time to ask ``has_protective_exit()`` would
-    download the real slice during collection, where a skip is refused by pytest. The
-    parameter list is therefore a pure function of the scenario names.
+    documented engine defect. The parameter list is a pure function of the
+    scenario names so collection never touches the downloaded real slice.
     """
     xfail = xfail or {}
     return [
@@ -725,12 +611,9 @@ def _make_params(
         for name in sorted(scenarios)
     ]
 
-
 # ─────────────────────────── scenario builders: strategy (a) ───────────────────
 
-
 SMA_PARAMS = {"fast_length": 5, "slow_length": 20}
-
 
 def sma_case(name: str, frame: pd.DataFrame, **cfg_kwargs) -> Case:
     c = lists(frame)[3]
@@ -738,14 +621,11 @@ def sma_case(name: str, frame: pd.DataFrame, **cfg_kwargs) -> Case:
     sig = Signals(entries, exits, [None] * len(c), [None] * len(c), [None] * len(c))
     return Case(name, frame, SMA_PATH, SMA_PARAMS, sig, cfg_kwargs)
 
-
 def _first(flags: list[bool], start: int = 0) -> int:
     return flags.index(True, start)
 
-
 def _nan_bar(frame: pd.DataFrame, i: int) -> pd.DataFrame:
     return set_bar(frame, i, open=NAN, high=NAN, low=NAN, close=NAN)
-
 
 def _retime_to_friday(frame: pd.DataFrame, signal_bar: int) -> pd.DataFrame:
     """Same prices, timestamps shifted so that ``signal_bar`` is a Friday."""
@@ -756,12 +636,10 @@ def _retime_to_friday(frame: pd.DataFrame, signal_bar: int) -> pd.DataFrame:
     assert out.loc[signal_bar + 1, "timestamp"].weekday() == 0
     return out
 
-
 SMA_BASE = make_frame(walk(seed=3, n=160))
 _sma_entries, _sma_exits = ref_sma_signals(lists(SMA_BASE)[3], 5, 20)
 SMA_S = _first(_sma_entries, 25)  # first entry-signal bar after warm-up
 SMA_X = _first(_sma_exits, SMA_S)
-
 
 def _sma_gap_up():
     close_s = SMA_BASE.loc[SMA_S, "close"]
@@ -769,7 +647,6 @@ def _sma_gap_up():
         "sma/gap_up_at_fill",
         set_bar(SMA_BASE, SMA_S + 1, open=close_s + 4.0, high=close_s + 4.5, close=close_s + 4.0),
     )
-
 
 def _sma_weekend_gap():
     frame = _retime_to_friday(SMA_BASE, SMA_S)
@@ -779,26 +656,21 @@ def _sma_weekend_gap():
         set_bar(frame, SMA_S + 1, open=close_s - 3.0, low=close_s - 3.25, close=close_s - 3.0),
     )
 
-
 def _sma_zero_volume():
     frame = SMA_BASE.copy()
     frame.loc[[SMA_S + 1, SMA_X], "volume"] = 0.0
     return sma_case("sma/zero_volume_fill_and_exit_bars", frame)
 
-
 def _sma_nan_flat():
     return sma_case("sma/nan_bar_while_flat", _nan_bar(SMA_BASE, SMA_S - 3))
 
-
 def _sma_nan_in_position():
     return sma_case("sma/nan_bar_while_long", _nan_bar(SMA_BASE, SMA_S + 2))
-
 
 def _sma_last_bar():
     c = sma_case("sma/entry_signal_on_last_bar", SMA_BASE.iloc[: SMA_S + 1].reset_index(drop=True))
     c.min_trades = 0
     return c
-
 
 SMA_SCENARIOS = {
     "base": lambda: sma_case("sma/base", SMA_BASE),
@@ -817,28 +689,15 @@ SMA_SCENARIOS = {
 def test_sma_native_matches_reference(tmp_path, scenario):
     check_native(tmp_path, SMA_SCENARIOS[scenario]())
 
-
-@pytest.mark.parametrize("scenario", _make_params(SMA_SCENARIOS))
-def test_sma_vectorbt_matches_reference(tmp_path, scenario):
-    check_vectorbt(tmp_path, SMA_SCENARIOS[scenario]())
-
-
-@pytest.mark.parametrize("scenario", _make_params(SMA_SCENARIOS))
-def test_sma_native_and_vectorbt_agree(tmp_path, scenario):
-    check_engines_agree(tmp_path, SMA_SCENARIOS[scenario]())
-
-
 # ─────────────────────────── scenario builders: strategy (b) ───────────────────
 
 DON_PARAMS = {"entry_len": 10, "exit_len": 5, "atr_len": 10, "stop_atr": 2.0, "tp_atr": 4.0}
 #: 5% risk at ~2 ATR stops, position cap 50% of equity: both risk-limited and cap-limited trades
 DON_CFG = {"risk": 0.01, "position_pct": 0.5, "leverage": 1.0}
 
-
 def don_signals(frame: pd.DataFrame) -> Signals:
     _o, h, lo, c = lists(frame)
     return ref_donchian_signals(h, lo, c)
-
 
 def don_case(name: str, frame: pd.DataFrame, expect=(), min_trades=1, **cfg) -> Case:
     return Case(
@@ -852,11 +711,9 @@ def don_case(name: str, frame: pd.DataFrame, expect=(), min_trades=1, **cfg) -> 
         min_trades,
     )
 
-
 DON_BASE = make_frame(walk(seed=11, n=220, step=2.0))
 _don_sig = don_signals(DON_BASE)
 _don_entries = [i for i, e in enumerate(_don_sig.entries) if e]
-
 
 def _quiet_fill(frame: pd.DataFrame, s: int) -> pd.DataFrame:
     """Make the fill bar (s+1) and the bar after it benign: no stop/target touch."""
@@ -866,7 +723,6 @@ def _quiet_fill(frame: pd.DataFrame, s: int) -> pd.DataFrame:
             frame, j, open=close_s, high=close_s + 0.5, low=close_s - 0.25, close=close_s + 0.25
         )
     return frame
-
 
 def _don_edge(name, mutate, *, expect, s_index=0, min_trades=1, **cfg):
     """Pick the s_index-th entry signal of the base walk, calm its next bars, then mutate."""
@@ -878,10 +734,8 @@ def _don_edge(name, mutate, *, expect, s_index=0, min_trades=1, **cfg):
     frame = mutate(frame, s, stop, tp)
     return don_case(name, frame, expect=expect, min_trades=min_trades, **cfg)
 
-
 def _bar(frame, i, o, h, lo, c):
     return set_bar(frame, i, open=o, high=h, low=lo, close=c)
-
 
 DON_SCENARIOS = {
     "base": lambda: don_case("don/base", DON_BASE, min_trades=3),
@@ -935,7 +789,6 @@ DON_SCENARIOS = {
     ),
 }
 
-
 def _don_weekend():
     s = _don_entries[0]
     frame = _retime_to_friday(_quiet_fill(DON_BASE, s), s)
@@ -944,13 +797,11 @@ def _don_weekend():
     frame = _bar(frame, s + 1, close_s + 1.5, close_s + 2.0, close_s + 1.25, close_s + 1.75)
     return don_case("don/weekend_gap_up_fill", frame, min_trades=2)
 
-
 def _don_zero_volume():
     s = _don_entries[0]
     frame = _quiet_fill(DON_BASE, s)
     frame.loc[[s + 1, s + 2], "volume"] = 0.0
     return don_case("don/zero_volume", frame, min_trades=2)
-
 
 # NaN edge cases: a bar whose OHLC is entirely NaN is untradable. The reference
 # skips it (no fill, no protective check) and rolling windows that contain it are
@@ -959,35 +810,25 @@ def _don_zero_volume():
 def test_donchian_native_matches_reference(tmp_path, scenario):
     check_native(tmp_path, DON_SCENARIOS[scenario]())
 
-
-@pytest.mark.parametrize("scenario", _make_params(DON_SCENARIOS))
-def test_donchian_vectorbt_matches_reference(tmp_path, scenario):
-    check_vectorbt(tmp_path, DON_SCENARIOS[scenario]())
-
-
 # ─────────────────────────── scenario builders: strategy (c) ───────────────────
 
 RSI_PARAMS = {"rsi_len": 5, "oversold": 30.0, "hold_bars": 4, "stop_pct": 0.03}
 RSI_CFG = {"risk": 0.01, "position_pct": 0.5, "leverage": 1.0}
-
 
 def rsi_case(name, frame, *, stop_pct=0.03, min_trades=1, expect=(), **cfg) -> Case:
     params = {**RSI_PARAMS, "stop_pct": stop_pct}
     sig = ref_rsi_time_signals(lists(frame)[3], stop_pct=stop_pct)
     return Case(name, frame, RSI_PATH, params, sig, {**RSI_CFG, **cfg}, tuple(expect), min_trades)
 
-
 RSI_BASE = make_frame(walk(seed=5, n=140, step=2.5))
 _rsi_sig = ref_rsi_time_signals(lists(RSI_BASE)[3])
 _rsi_entries = [i for i, e in enumerate(_rsi_sig.entries) if e]
 _rsi_exits = [i for i, e in enumerate(_rsi_sig.exits) if e]
 
-
 def _rsi_edge(name, mutate, *, stop_pct=0.03, s_index=0, **kw):
     s = _rsi_entries[s_index]
     frame = mutate(RSI_BASE, s)
     return rsi_case(name, frame, stop_pct=stop_pct, **kw)
-
 
 def _rsi_gap_fill(stop_pct):
     def mutate(f, s):
@@ -995,7 +836,6 @@ def _rsi_gap_fill(stop_pct):
         return _bar(f, s + 1, close_s + 4.0, close_s + 4.25, close_s + 3.75, close_s + 4.0)
 
     return mutate
-
 
 RSI_SCENARIOS = {
     "base": lambda: rsi_case("rsi/base", RSI_BASE, min_trades=3, expect=("signal",)),
@@ -1034,18 +874,15 @@ RSI_SCENARIOS = {
     "zero_volume": lambda: _rsi_edge("rsi/zero_volume", lambda f, s: _zero_vol(f, [s + 1, s + 4])),
 }
 
-
 def _zero_vol(frame, rows):
     frame = frame.copy()
     frame.loc[rows, "volume"] = 0.0
     return frame
 
-
 def _rsi_truncated(name, length, expect, min_trades=1):
     return rsi_case(
         name, RSI_BASE.iloc[:length].reset_index(drop=True), expect=expect, min_trades=min_trades
     )
-
 
 def _rsi_weekend():
     s = _rsi_entries[0]
@@ -1053,7 +890,6 @@ def _rsi_weekend():
     close_s = frame.loc[s, "close"]
     frame = _bar(frame, s + 1, close_s - 1.0, close_s - 0.75, close_s - 1.25, close_s - 1.0)
     return rsi_case("rsi/weekend_gap_down_fill", frame)
-
 
 RSI_FALLBACK_SCENARIOS = {
     # no stop published => both engines fall back to a 2% stop
@@ -1068,17 +904,6 @@ RSI_FALLBACK_SCENARIOS = {
 def test_rsi_time_exit_native_matches_reference(tmp_path, scenario):
     check_native(tmp_path, RSI_SCENARIOS[scenario]())
 
-
-@pytest.mark.parametrize("scenario", _make_params(RSI_SCENARIOS))
-def test_rsi_time_exit_vectorbt_matches_reference(tmp_path, scenario):
-    check_vectorbt(tmp_path, RSI_SCENARIOS[scenario]())
-
-
-@pytest.mark.parametrize("scenario", _make_params(RSI_SCENARIOS))
-def test_rsi_time_exit_native_and_vectorbt_agree(tmp_path, scenario):
-    check_engines_agree(tmp_path, RSI_SCENARIOS[scenario]())
-
-
 @pytest.mark.parametrize(
     "scenario",
     _make_params(RSI_FALLBACK_SCENARIOS),
@@ -1086,25 +911,17 @@ def test_rsi_time_exit_native_and_vectorbt_agree(tmp_path, scenario):
 def test_rsi_fallback_stop_native_matches_reference(tmp_path, scenario):
     check_native(tmp_path, RSI_FALLBACK_SCENARIOS[scenario]())
 
-
-@pytest.mark.parametrize("scenario", _make_params(RSI_FALLBACK_SCENARIOS))
-def test_rsi_fallback_stop_vectorbt_matches_reference(tmp_path, scenario):
-    check_vectorbt(tmp_path, RSI_FALLBACK_SCENARIOS[scenario]())
-
-
 # ───────────────── Donchian with levels that are never touched ─────────────────
 # Wide stop/target keep every exit a scheduled channel exit, so the contract's
-# "fills + sizing agree" clause applies and native == vectorbt is asserted too.
+# "fills + sizing agree" clause applies.
 
 WIDE_PARAMS = {**DON_PARAMS, "stop_atr": 15.0, "tp_atr": 60.0}
-
 
 def _wide_case(name, **cfg) -> Case:
     frame = make_frame(walk(seed=21, n=200, step=1.0))
     _o, h, lo, c = lists(frame)
     sig = ref_donchian_signals(h, lo, c, stop_atr=15.0, tp_atr=60.0)
     return Case(name, frame, DONCHIAN_PATH, WIDE_PARAMS, sig, cfg, (), 2)
-
 
 WIDE_SCENARIOS = {
     "risk_limited": lambda: _wide_case(
@@ -1118,27 +935,14 @@ WIDE_SCENARIOS = {
     ),
 }
 
-
 @pytest.mark.parametrize("scenario", _make_params(WIDE_SCENARIOS))
 def test_donchian_wide_levels_native_matches_reference(tmp_path, scenario):
     check_native(tmp_path, WIDE_SCENARIOS[scenario]())
-
-
-@pytest.mark.parametrize("scenario", _make_params(WIDE_SCENARIOS))
-def test_donchian_wide_levels_vectorbt_matches_reference(tmp_path, scenario):
-    check_vectorbt(tmp_path, WIDE_SCENARIOS[scenario]())
-
-
-@pytest.mark.parametrize("scenario", _make_params(WIDE_SCENARIOS))
-def test_donchian_wide_levels_native_and_vectorbt_agree(tmp_path, scenario):
-    check_engines_agree(tmp_path, WIDE_SCENARIOS[scenario]())
-
 
 # ───────────────────────────── NaN on the fill bar ─────────────────────────────
 # The contract is silent on an unpriced (all-NaN) bar that an order would fill
 # on, so no particular behaviour is pinned: failing loudly is fine, silently
 # producing NaN trades/equity is not (a NaN equity curve poisons every metric).
-
 
 def _assert_finite_or_loud(run) -> None:
     try:
@@ -1146,8 +950,7 @@ def _assert_finite_or_loud(run) -> None:
     except (ValueError, RuntimeError) as exc:
         # Failing closed is acceptable, but only with the engines' documented refusal of an
         # unpriced fill; any other failure (path drift, refactor, dependency) is re-raised
-        # as itself. native: "... fill price nan is not finite and > 0 (unpriced bar)";
-        # vectorbt: "entry_price must be finite and > 0".
+        # as itself: "... fill price nan is not finite and > 0 (unpriced bar)".
         message = str(exc)
         if "must be finite" not in message and "(unpriced bar)" not in message:
             raise
@@ -1157,17 +960,14 @@ def _assert_finite_or_loud(run) -> None:
         assert all(math.isfinite(float(v)) for v in values), f"non-finite trade: {t}"
     assert all(math.isfinite(p.equity) for p in result.equity_curve), "non-finite equity curve"
 
-
 def _nan_fill_sma():
     return sma_case("sma/nan_fill_bar", _nan_bar(SMA_BASE, SMA_S + 1))
-
 
 def _nan_fill_don():
     frame = _nan_bar(_quiet_fill(DON_BASE, _don_entries[0]), _don_entries[0] + 1)
     return don_case("don/nan_fill_bar", frame, min_trades=0)
 
-
-@pytest.mark.parametrize("engine", ["native", "vectorbt"])
+@pytest.mark.parametrize("engine", ["native"])
 @pytest.mark.parametrize(
     "frame_case",
     [
@@ -1184,14 +984,13 @@ def test_nan_fill_control_runs_to_completion(tmp_path, engine, frame_case):
     """Control for the NaN-fill test: the same scenario WITHOUT the unpriced bar must run
     to completion, so a refusal in the mutated run is attributable to the NaN bar."""
     case = frame_case()
-    runner = run_native if engine == "native" else run_vbt
+    runner = run_native
     result = runner(tmp_path, case.frame, case.strategy, case.params, **dict(case.cfg_kwargs))
     assert all(math.isfinite(p.equity) for p in result.equity_curve)
 
-
 @pytest.mark.parametrize(
     "engine",
-    ["native", pytest.param("vectorbt", id="vectorbt")],
+    ["native"],
 )
 @pytest.mark.parametrize(
     "builder",
@@ -1202,11 +1001,10 @@ def test_nan_fill_control_runs_to_completion(tmp_path, engine, frame_case):
 )
 def test_nan_fill_bar_never_yields_non_finite_results(tmp_path, engine, builder):
     case = builder()
-    runner = run_native if engine == "native" else run_vbt
+    runner = run_native
     _assert_finite_or_loud(
         lambda: runner(tmp_path, case.frame, case.strategy, case.params, **dict(case.cfg_kwargs))
     )
-
 
 # ───────────────────────────── one short real-data slice ───────────────────────
 # 600 EURUSD 15m bars: real gaps, a weekend, irregular ranges. The slice is
@@ -1231,7 +1029,6 @@ def test_nan_fill_bar_never_yields_non_finite_results(tmp_path, engine, builder)
 REQUIRE_REAL_SLICE_ENV = REQUIRE_SLICE_ENV
 REAL_CFG = {"timeframe": "15m", "cls": "forex", "position_pct": 0.5, "leverage": 1.0}
 
-
 @dataclass(frozen=True, slots=True)
 class _SliceDecision:
     """What to do about the real-data slice in this run."""
@@ -1240,7 +1037,6 @@ class _SliceDecision:
     #: "load" (present), "skip" (absent and optional) or "fail" (absent, required)
     action: str
     reason: str
-
 
 def _real_slice_decision() -> _SliceDecision:
     """Resolve the slice path and decide, so the policy is a value tests can assert on."""
@@ -1256,7 +1052,6 @@ def _real_slice_decision() -> _SliceDecision:
         reason += f" {REQUIRE_REAL_SLICE_ENV} is set, so CI must not skip it silently."
         return _SliceDecision(path, "fail", reason)
     return _SliceDecision(path, "skip", reason)
-
 
 def _load_real_slice() -> pd.DataFrame:
     """The real slice, or a skip/failure that says why.
@@ -1274,17 +1069,14 @@ def _load_real_slice() -> pd.DataFrame:
     # the rule it broke; it is left to fail the test rather than re-wrapped.
     return read_slice(decision.path)
 
-
 def _real_frame() -> pd.DataFrame:
     return _load_real_slice()
-
 
 def _real_sma(**cfg) -> Case:
     frame = _real_frame()
     case = sma_case("real/sma", frame, **{**REAL_CFG, "risk": 0.05, "position_pct": 1.0}, **cfg)
     case.min_trades = 3
     return case
-
 
 def _real_don(**cfg) -> Case:
     frame = _real_frame()
@@ -1304,7 +1096,6 @@ def _real_don(**cfg) -> Case:
         "real/donchian", frame, DONCHIAN_PATH, params, sig, {**REAL_CFG, "risk": 0.01, **cfg}, (), 3
     )
 
-
 def _real_rsi(**cfg) -> Case:
     frame = _real_frame()
     params = {**RSI_PARAMS, "rsi_len": 7, "oversold": 30.0, "hold_bars": 6, "stop_pct": 0.002}
@@ -1314,7 +1105,6 @@ def _real_rsi(**cfg) -> Case:
     return Case(
         "real/rsi_time_exit", frame, RSI_PATH, params, sig, {**REAL_CFG, "risk": 0.01, **cfg}, (), 3
     )
-
 
 REAL_SCENARIOS = {
     "sma_zero_cost": lambda: _real_sma(),
@@ -1328,19 +1118,7 @@ REAL_SCENARIOS = {
 def test_real_slice_native_matches_reference(tmp_path, scenario):
     check_native(tmp_path, REAL_SCENARIOS[scenario]())
 
-
-@pytest.mark.parametrize("scenario", _make_params(REAL_SCENARIOS))
-def test_real_slice_vectorbt_matches_reference(tmp_path, scenario):
-    check_vectorbt(tmp_path, REAL_SCENARIOS[scenario]())
-
-
-@pytest.mark.parametrize("scenario", _make_params(REAL_SCENARIOS))
-def test_real_slice_native_and_vectorbt_agree(tmp_path, scenario):
-    check_engines_agree(tmp_path, REAL_SCENARIOS[scenario]())
-
-
 # ───────────────────── reference / strategy NaN-bar handling (cubic #189) ──────────
-
 
 def _load_rsi_strategy():
     import importlib.util
@@ -1351,7 +1129,6 @@ def _load_rsi_strategy():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
 
 def test_rsi_strategy_never_signals_on_an_unpriced_close():
     module = _load_rsi_strategy()
@@ -1367,7 +1144,6 @@ def test_rsi_strategy_never_signals_on_an_unpriced_close():
     assert entries.iloc[5], "control: the decline signals on a priced bar"
     assert not entries.iloc[10], "an unpriced bar must not emit an entry"
     assert indicators["sizing_sl_price"][entries].notna().all()
-
 
 @pytest.mark.parametrize("seed", [4, 5])
 def test_rsi_reference_agrees_with_the_strategy_across_unpriced_closes(seed):
@@ -1389,7 +1165,6 @@ def test_rsi_reference_agrees_with_the_strategy_across_unpriced_closes(seed):
         "reference and strategy disagree on the entry bars"
     )
 
-
 def test_reference_refuses_to_mark_an_open_position_on_an_unpriced_last_bar():
     """The end-of-data mark is the last close; an unpriced last bar has none, and an
     invented NaN mark would make pnl and equity NaN without any failure."""
@@ -1408,7 +1183,6 @@ def test_reference_refuses_to_mark_an_open_position_on_an_unpriced_last_bar():
 
     with pytest.raises(ValueError, match="unpriced last bar"):
         ref_execute(frame, sig, RefConfig())
-
 
 def test_reference_expires_an_order_whose_fill_bar_is_unpriced():
     n = 6
@@ -1430,7 +1204,6 @@ def test_reference_expires_an_order_whose_fill_bar_is_unpriced():
 
     assert trades == [], "an order must not slip to the bar after an unpriced fill bar"
 
-
 # ───────────────────────────── real-slice loading policy ──────────────────────
 # The slice is a download, so its *absence* is a normal state on a fresh clone and
 # its *malformation* is not. These four pin that distinction: a missing file skips
@@ -1439,10 +1212,8 @@ def test_reference_expires_an_order_whose_fill_bar_is_unpriced():
 # Nothing here touches the network - the frames
 # come from tests/helpers.
 
-
 def _slice_path_in(tmp_path: Path) -> Path:
     return tmp_path / "cached" / "eurusd_15m_slice.csv"
-
 
 def test_real_slice_absent_skips_and_names_the_fetch_script(tmp_path, monkeypatch):
     """The skip must be an instruction, not a shrug: it names the script and the path."""
@@ -1455,7 +1226,6 @@ def test_real_slice_absent_skips_and_names_the_fetch_script(tmp_path, monkeypatc
     assert "fetch_differential_slice" in decision.reason
     assert str(_slice_path_in(tmp_path)) in decision.reason
 
-
 def test_real_slice_absent_fails_when_the_environment_requires_it(tmp_path, monkeypatch):
     """CI sets REQUIRE_REAL_DATA_SLICE, so a silent skip cannot pass a green build."""
     monkeypatch.setenv(REQUIRE_REAL_SLICE_ENV, "1")
@@ -1467,7 +1237,6 @@ def test_real_slice_absent_fails_when_the_environment_requires_it(tmp_path, monk
     assert REQUIRE_REAL_SLICE_ENV in decision.reason
     with pytest.raises(pytest.fail.Exception):  # noqa: B017 - fail() raises Failed
         _load_real_slice()
-
 
 def test_real_slice_present_is_loaded_and_validated(tmp_path, monkeypatch):
     """A present and contract-satisfying file is returned as a frame, UTC-stamped."""
@@ -1482,7 +1251,6 @@ def test_real_slice_present_is_loaded_and_validated(tmp_path, monkeypatch):
     assert len(frame) == EXPECTED_SLICE_ROWS
     assert str(frame["timestamp"].dt.tz) == "UTC"
     assert frame["timestamp"].is_monotonic_increasing
-
 
 @pytest.mark.parametrize("violation", sorted(violations()))
 def test_real_slice_malformed_file_fails_loudly(tmp_path, monkeypatch, violation):

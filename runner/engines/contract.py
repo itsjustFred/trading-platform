@@ -342,7 +342,7 @@ REMOVED_SIGNAL_EXIT_FILL_OPEN = "open"
 def normalize_signal_exit_fill(value: Any) -> str:
     """Return the canonical ``signal_exit_fill`` or raise ``ValueError`` loudly.
 
-    The single gate for every engine (native, vectorbt, pynecore) and for
+    The single gate for every engine (native, pynecore) and for
     ``BacktestConfig``: unknown spellings and the removed ``open`` mode fail the
     run instead of silently falling through to another fill convention.
     """
@@ -370,7 +370,7 @@ def normalize_signal_exit_fill(value: Any) -> str:
 #: its fills come from LEAN itself, and the imported result records
 #: ``signal_exit_fill`` as unset ("not modelled by this platform") — see
 #: ``runner.converters.lean_converter``.
-FROZEN_SIGNAL_EXIT_ENGINES = frozenset({"vectorbt", "pynecore", "lean"})
+FROZEN_SIGNAL_EXIT_ENGINES = frozenset({"pynecore", "lean"})
 
 
 def default_signal_exit_fill_for_engine(engine_name: str) -> str:

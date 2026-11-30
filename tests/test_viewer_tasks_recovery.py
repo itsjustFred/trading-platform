@@ -66,7 +66,7 @@ def test_backtest_request_from_recovery_spec_builds_typed_request():
                 "operation": "run",
                 "parameters": {
                     "strategy": "demo",
-                    "engine": "vectorbt",
+                    "engine": "native",
                     "symbols": ["aapl"],
                     "timeframe": "1D",
                     "capital": 50000,
@@ -81,7 +81,7 @@ def test_backtest_request_from_recovery_spec_builds_typed_request():
 
     assert isinstance(request, viewer_main_module.BacktestRunRequest)
     assert request.strategy == "demo"
-    assert request.engine == "vectorbt"
+    assert request.engine == "native"
     assert request.symbols == ["AAPL"]
     assert request.timeframe == "1d"
     assert request.capital == 50000

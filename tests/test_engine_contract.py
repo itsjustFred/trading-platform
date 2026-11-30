@@ -64,9 +64,8 @@ from runner.engines.signal_replay_adapter import (
     SignalReplayAdapter,
     SignalReplayEngine,
 )
-from runner.engines.vectorbt_adapter import VectorbtAdapter
 from runner.stats import compute_stats
-from shared.models import VALID_TIMEFRAMES, Trade, TradeExit
+from shared.models import Trade, TradeExit
 from tests.conftest import sandboxed_env
 from tests.helpers import with_zero_fees
 
@@ -143,7 +142,7 @@ def _config(data_dir: Path, **overrides) -> BacktestConfig:
 
 
 def _frozen(cfg: BacktestConfig) -> BacktestConfig:
-    """Frozen engines (vectorbt/pynecore) refuse ``next_open``; pin the legacy
+    """Frozen engines (pynecore) refuse ``next_open``; pin the legacy
     ``close`` signal-bar fill they actually simulate so the persisted meta
     stays truthful."""
     return cfg.model_copy(update={"signal_exit_fill": "close"})
@@ -231,10 +230,9 @@ class TestDateFilterConvention:
         cfg = _config(data_dir, end_date="2024-01-09", parameters={})
 
         native = NativeAdapter().run(cfg, STRATEGY_PATH)
-        vectorbt = VectorbtAdapter().run(_frozen(cfg), STRATEGY_PATH)
 
         # Bars from 2024-01-01 00:00 through 2024-01-09 23:00 inclusive.
-        for result in (native, vectorbt):
+        for result in (native,):
             assert result.meta.total_bars == 216, (
                 f"{result.meta.engine}: end-date boundary kept "
                 f"{result.meta.total_bars} bars, expected the full-day-inclusive window (216)"
@@ -464,41 +462,6 @@ def test_native_engine_stops_first_without_intrabar_data(tmp_path: Path):
     assert trade.exits[-1].price == pytest.approx(100.0)
 
 
-def test_vectorbt_engine_stops_first_without_intrabar_data(tmp_path: Path):
-    """Conformance (F8): vectorbt's intrabar path is off -> stop-first too.
-
-    vectorbt resolves protective levels on the entry bar and only consults them
-    through the intrabar walk; with no intrabar data the trade exits on the
-    scheduled signal exit and the levels are recorded as meta. Conformance
-    here means: the recorded stop level is the strategy's stop (the
-    stop-first-fallback contract's input), and NO exit leg may claim a
-    take-profit fill that the stop-first fallback denies.
-    """
-    data = _deterministic_ohlcv(periods=10, freq="h")
-    data.loc[5, "high"] = 114.0
-    data.loc[5, "low"] = 96.0
-    _write_ohlcv(tmp_path, "PARITY", "1h", data)
-
-    strategy = tmp_path / "sl_tp_strategy.py"
-    _sl_tp_strategy(strategy, stop=100.0, take_profit=110.0)
-
-    cfg = _config(
-        tmp_path,
-        strategy_name="sl_tp_strategy",
-        start_date="2024-01-01",
-        end_date="2024-01-01",
-        parameters={},
-    )
-    result = VectorbtAdapter().run(_frozen(cfg), str(strategy))
-
-    assert len(result.trades) == 1
-    trade = result.trades[0]
-    assert trade.meta.get("sl_price") == pytest.approx(100.0)
-    assert trade.meta.get("tp_price") == pytest.approx(110.0)
-    assert trade.exits[-1].reason != "take_profit", (
-        "Without intrabar data no exit may claim the take-profit the "
-        "stop-first fallback denies"
-    )
 
 
 INTRABAR_SUBBARS = {
@@ -531,36 +494,6 @@ def _write_intrabar_fixture(tmp_path: Path) -> pd.DataFrame:
     return data
 
 
-def test_vectorbt_engine_uses_chronological_intrabar_event_when_available(tmp_path: Path):
-    """Conformance (F8): intrabar enabled+available -> the actual event wins.
-
-    Within the ambiguous hour the price rallies through the take-profit
-    (per the 5m sub-bars) before dipping through the stop. Stop-first would
-    report stop_loss; the chronological intrabar walk must report
-    take_profit.
-    """
-    _write_intrabar_fixture(tmp_path)
-
-    strategy = tmp_path / "sl_tp_strategy.py"
-    _sl_tp_strategy(strategy, stop=100.0, take_profit=110.0)
-
-    cfg = _config(
-        tmp_path,
-        strategy_name="sl_tp_strategy",
-        start_date="2024-01-01",
-        end_date="2024-01-01",
-        modeling_resolution="5m",
-        parameters={},
-    )
-    result = VectorbtAdapter().run(_frozen(cfg), str(strategy))
-
-    assert len(result.trades) == 1
-    trade = result.trades[0]
-    assert trade.exits[-1].reason == "take_profit", (
-        "With intrabar data available the chronological event must win"
-    )
-    assert trade.exits[-1].price == pytest.approx(110.0)
-    assert trade.meta.get("modeling_resolution") == "5m"
 
 
 def test_native_engine_uses_chronological_intrabar_event_when_available(tmp_path: Path):
@@ -582,7 +515,7 @@ def test_native_engine_uses_chronological_intrabar_event_when_available(tmp_path
 
     assert len(result.trades) == 1
     trade = result.trades[0]
-    # The native engine names TP exits after the TP level ("tp"); vectorbt
+    # The native engine names TP exits after the TP level ("tp"); the removed
     # uses "take_profit". Either way the CHRONOLOGICAL event must win over
     # the stop-first tie-break.
     assert trade.exits[-1].reason in {"tp", "take_profit"}, (
@@ -621,19 +554,16 @@ def test_native_engine_flags_the_stop_first_fallback_when_intrabar_is_missing(tm
     assert flag["intrabar_available"] is False
 
 
-def test_native_engine_resolves_one_lower_like_vectorbt(tmp_path: Path):
-    """Conformance (F8 parity): ``modeling_resolution="1-lower"`` means the same
-    thing in every engine.
 
-    vectorbt resolves ``1-lower`` on a 1h main timeframe to the 30m intrabar
-    frame (:func:`_resolve_intrabar_timeframe`); the native engine must resolve
-    it to the same granularity. Otherwise the same configuration produces a
-    stop-first fallback on one engine and a chronological exit on the other —
-    a parity divergence for identical input.
+def test_native_engine_resolves_one_lower_intrabar_timeframe(tmp_path: Path):
+    """``modeling_resolution="1-lower"`` resolves to the next-finer timeframe.
+
+    On a 1h main frame ``1-lower`` means the 30m intrabar frame
+    (:func:`contract.resolve_intrabar_timeframe`). If resolution regresses
+    to ``None`` the engine never loads the sub-bar data and silently falls
+    back to the stop-first tie-break — a stop_loss exit here proves the
+    intrabar frame was ignored.
     """
-    # The 1h main frame trades through BOTH levels on bar 4; the 30m sub-bars
-    # order the events (take-profit first) exactly like the 5m fixture above,
-    # scaled to 30-minute steps.
     data = _deterministic_ohlcv(periods=10, freq="h")
     data.loc[4, "high"] = 114.0
     data.loc[4, "low"] = 96.0
@@ -669,18 +599,13 @@ def test_native_engine_resolves_one_lower_like_vectorbt(tmp_path: Path):
     assert len(native.trades) == 1
     native_trade = native.trades[0]
     assert native_trade.exits[-1].reason in {"tp", "take_profit"}, (
-        "native must resolve '1-lower' to the 30m intrabar frame like vectorbt "
-        "does; a stop-first exit means the intrabar frame was never loaded"
+        "native must resolve '1-lower' to the 30m intrabar frame; a "
+        "stop-first exit means the intrabar frame was never loaded"
     )
     assert native_trade.exits[-1].price == pytest.approx(110.0)
     flag = native_trade.meta.get("same_bar_priority")
     assert flag is None, "with the intrabar frame available no fallback flag may be recorded"
 
-    vectorbt = VectorbtAdapter().run(_frozen(cfg), str(strategy))
-    assert len(vectorbt.trades) == 1
-    assert vectorbt.trades[0].exits[-1].reason == "take_profit", (
-        "vectorbt already resolves '1-lower' chronologically; native must agree"
-    )
 
 
 def test_engines_agree_on_unresolvable_intrabar_spellings(tmp_path: Path):
@@ -715,58 +640,17 @@ def test_engines_agree_on_unresolvable_intrabar_spellings(tmp_path: Path):
         )
 
 
-def test_native_and_vectorbt_resolve_the_same_intrabar_spellings(tmp_path: Path):
-    """Conformance: native and vectorbt resolve every spelling identically.
-
-    Both adapters must agree for EVERY ``modeling_resolution`` spelling the
-    config validator accepts — including ``m1`` (an alias for ``1m`` that only
-    vectorbt normalized; native fell through to no-intrabar, diverging from
-    the documented "same spellings, same way"). The two engines must resolve
-    each spelling to the same intrabar timeframe (or both to none).
-    """
-    from runner.engines.vectorbt_adapter import _resolve_intrabar_timeframe
-
-    resolutions = [
-        "main_timeframe", "open_close", "1-lower", "m1",
-        *VALID_TIMEFRAMES,
-    ]
-    for resolution in resolutions:
-        for base in ("1h", "1d"):
-            cfg = BacktestConfig(risk_per_trade_pct=0.01, parameters={"fees": "zero", "slippage": "none"},
-                strategy_name="parity",
-                symbols=["X"],
-                timeframe=base,
-                start_date="2024-01-01",
-                end_date="2024-01-02",
-                modeling_resolution=resolution,
-            )
-            # The config validator canonicalizes aliases; both engines then
-            # resolve the SAME canonical spelling through the SAME shared
-            # resolver, so parity is asserted at the resolver level.
-            native_tf = resolve_intrabar_timeframe(base, cfg.modeling_resolution)
-            vectorbt_tf = _resolve_intrabar_timeframe(base, cfg.modeling_resolution)
-            assert (native_tf or None) == (vectorbt_tf or None), (
-                f"modeling_resolution={resolution!r} on {base}: native resolves "
-                f"{native_tf!r} but vectorbt resolves {vectorbt_tf!r} — "
-                "the spellings must resolve identically in every engine"
-            )
-
-    # The m1 alias must actually resolve to the 1m frame (the divergence the
-    # reviewer probed: native None, vectorbt 1m).
-    assert resolve_intrabar_timeframe("1h", "m1") == "1m"
-    assert resolve_intrabar_timeframe("1h", "M1") == "1m"
 
 
 def test_spellings_pinned_against_one_shared_table():
     """The resolution convention lives in exactly one place.
 
-    Both engines must go through the SAME spelling table
-    (``contract.normalize_intrabar_resolution``); a private per-adapter copy
-    would let the two conventions drift apart again (exactly the ``m1``
+    The engine must go through the SAME spelling table
+    (``contract.normalize_intrabar_resolution``); a private copy
+    would let the convention drift (exactly the ``m1``
     divergence this test family pins).
     """
     import runner.engines.native_adapter as native_module
-    import runner.engines.vectorbt_adapter as vbt_module
     from runner.engines import contract
 
     # The shared table exists and behaves per the documented convention.
@@ -775,18 +659,11 @@ def test_spellings_pinned_against_one_shared_table():
     assert contract.normalize_intrabar_resolution("main_timeframe") == "open_close"
     assert contract.normalize_intrabar_resolution("open_close") == "open_close"
     assert contract.normalize_intrabar_resolution("unknown-spelling") == "open_close"
-    # Both adapters expose the SAME table object (no private copies).
+    # The adapter exposes the SAME table object (no private copy).
     assert native_module.ONE_LOWER_SPELLINGS is contract.ONE_LOWER_SPELLINGS
     assert native_module.TIMEFRAME_ORDER is contract.TIMEFRAME_ORDER
-    # The vectorbt adapter is the one that used to keep a private literal copy of
-    # TIMEFRAME_ORDER, and this test imported it without ever asserting on it, so
-    # the divergence was invisible. Identity, not equality: a private copy with
-    # the same values would pass an == check and still drift later.
-    assert vbt_module.TIMEFRAME_ORDER is contract.TIMEFRAME_ORDER
-    assert vbt_module._normalize_intrabar_resolution("m1") == contract.normalize_intrabar_resolution("m1")
-    assert vbt_module._resolve_intrabar_timeframe("1h", "m1") == contract.resolve_intrabar_timeframe("1h", "m1")
-    # The config validator canonicalizes alias spellings before any adapter
-    # sees them, so per-adapter divergence is structurally impossible.
+    # The config validator canonicalizes alias spellings before the adapter
+    # sees them.
     cfg = BacktestConfig(risk_per_trade_pct=0.01, parameters={"fees": "zero", "slippage": "none"},
         strategy_name="pin",
         symbols=["X"],
@@ -829,58 +706,7 @@ class TestSizingContract:
         # 1% of 100k = 1000 USD at risk over a 5-point stop => 200 units.
         assert quantity == pytest.approx(200.0)
 
-    def test_vectorbt_engine_sizes_from_actual_stop(self, tmp_path: Path):
-        data = _deterministic_ohlcv(periods=10, freq="h")
-        _write_ohlcv(tmp_path, "PARITY", "1h", data)
 
-        strategy = tmp_path / "sl_tp_strategy.py"
-        _sl_tp_strategy(strategy, stop=95.0, take_profit=200.0)
-
-        cfg = _config(
-            tmp_path,
-            strategy_name="sl_tp_strategy",
-            start_date="2024-01-01",
-            end_date="2024-01-01",
-            initial_capital=100_000,
-            risk_per_trade_pct=0.01,
-            parameters={},
-        )
-        result = VectorbtAdapter().run(_frozen(cfg), str(strategy))
-
-        assert len(result.trades) == 1
-        trade = result.trades[0]
-        entry_price = trade.entry_price
-        stop_distance = entry_price - 95.0
-        expected_qty = (100_000 * 0.01) / stop_distance
-        assert trade.quantity == pytest.approx(expected_qty, rel=1e-3)
-
-    def test_vectorbt_engine_caps_notional_at_max_leverage(self, tmp_path: Path):
-        data = _deterministic_ohlcv(periods=10, freq="h")
-        _write_ohlcv(tmp_path, "PARITY", "1h", data)
-
-        strategy = tmp_path / "sl_tp_strategy.py"
-        # P3a: stop must sit on the valid side of the ~102.0 entry — a
-        # wrong-side stop (e.g. the previous 103.9) is correctly dropped by
-        # the inverted-stop guard, which would void this leverage-cap test.
-        _sl_tp_strategy(strategy, stop=100.0, take_profit=200.0)
-
-        cfg = _config(
-            tmp_path,
-            strategy_name="sl_tp_strategy",
-            start_date="2024-01-01",
-            end_date="2024-01-01",
-            initial_capital=100_000,
-            risk_per_trade_pct=0.5,  # absurd risk -> must hit the leverage cap
-            max_leverage=1.0,
-            max_position_pct=1.0,
-            parameters={},
-        )
-        result = VectorbtAdapter().run(_frozen(cfg), str(strategy))
-
-        assert len(result.trades) == 1
-        trade = result.trades[0]
-        assert trade.meta["risk_math"]["capped_by_max_leverage"] is True
-        assert trade.meta["risk_math"]["final_notional"] == pytest.approx(100_000, rel=1e-6)
 
 
 # ─── Stats keys (F5) ─────────────────────────────────────────────────────────
@@ -981,21 +807,6 @@ class TestStatsKeysContract:
         missing = EngineStatsKeys.missing_from(stats)
         assert not missing, f"native stats are missing canonical keys: {sorted(missing)}"
 
-    def test_vectorbt_engine_result_can_expose_the_canonical_stats_keys(
-        self, contract_data_dir: Path
-    ):
-        result = VectorbtAdapter().run(
-            _frozen(_config(tmp_contract_dir(contract_data_dir))), STRATEGY_PATH
-        )
-        assert len(result.trades) > 0
-
-        stats = compute_stats(
-            trades=result.trades,
-            initial_capital=result.meta.initial_capital,
-            equity_curve=result.equity_curve or None,
-        )
-        missing = EngineStatsKeys.missing_from(stats)
-        assert not missing, f"vectorbt stats are missing canonical keys: {sorted(missing)}"
 
     def test_pynecore_result_can_expose_the_canonical_stats_keys(self, contract_data_dir: Path):
         """Conformance: pynecore's stats dict must carry the canonical keys.
@@ -1064,7 +875,7 @@ class TestStatsKeysContract:
 class TestTotalBarsContract:
     """Conformance: ``meta.total_bars`` = loaded main-timeframe bar count.
 
-    F6: the vectorbt adapter historically persisted the trade count here.
+    F6: the removed vectorbt adapter historically persisted the trade count here.
     Every engine must report the number of bars of market data actually loaded
     for the backtest, summed across symbols.
     """
@@ -1075,14 +886,6 @@ class TestTotalBarsContract:
         result = NativeAdapter().run(_config(data_dir), STRATEGY_PATH)
         assert result.meta.total_bars == len(frame)
 
-    def test_vectorbt_engine_reports_loaded_bar_count(self, contract_data_dir: Path):
-        data_dir = tmp_contract_dir(contract_data_dir)
-        frame = _read_parquet(data_dir, "PARITY", "1h")
-        result = VectorbtAdapter().run(_frozen(_config(data_dir)), STRATEGY_PATH)
-        assert len(result.trades) > 0, "Fixture must trade for the assertion to bite"
-        assert result.meta.total_bars == len(frame), (
-            "total_bars must be the loaded bar count, not the trade count (F6)"
-        )
 
     def test_pynecore_engine_reports_loaded_bar_count(self, contract_data_dir: Path):
         """Conformance: pynecore sums ``len(df)`` over the loaded symbols."""
@@ -1101,10 +904,8 @@ class TestTotalBarsContract:
 
     def test_total_bars_is_not_the_trade_count(self, contract_data_dir: Path):
         data_dir = tmp_contract_dir(contract_data_dir)
-        for adapter in (NativeAdapter(), VectorbtAdapter()):
+        for adapter in (NativeAdapter(),):
             run_cfg = _config(data_dir)
-            if adapter.name == "vectorbt":
-                run_cfg = _frozen(run_cfg)
             result = adapter.run(run_cfg, STRATEGY_PATH)
             assert result.meta.total_bars > len(result.trades), (
                 f"{result.meta.engine}: total_bars ({result.meta.total_bars}) must not "
@@ -1173,7 +974,7 @@ class TestPyneCoreCliEndOfDayBoundary:
     midnight-truncation the F9 Decision Record removed everywhere else. The
     adapter must therefore translate a date-only end date into the CLI's
     inclusive end-of-day equivalent, so pyne replays the same window as
-    native/vectorbt.
+    native.
     """
 
     # One round trip that CLOSES inside the end day: entry on the SMA(5/20)
@@ -1344,7 +1145,7 @@ def main(
 
         The adapter's own parquet filter keeps the full end day (F9); if the
         CLI then cuts at midnight, the pyne backtest window is a strict subset
-        of the native/vectorbt window for the same configuration.
+        of the native window for the same configuration.
         """
         _strategy_path, captured = self._run_pyne_dispatch(tmp_path)
 
@@ -1469,7 +1270,7 @@ def _read_parquet(data_dir: Path, symbol: str, timeframe: str) -> pd.DataFrame:
 class TestFillContract:
     """Conformance: market entries fill at the next bar's open.
 
-    Native and vectorbt share this convention for market entries; the
+    The engine follows this convention for market entries; the
     signal-replay engine fills same-bar at the signal bar's close (documented
     exception — see the contract document's execution-timing section).
     """
@@ -1503,36 +1304,7 @@ class TestFillContract:
         assert trade.entry_price == pytest.approx(float(data.iloc[3]["open"]))
         assert trade.entry_time == pd.Timestamp(data.iloc[3]["timestamp"]).isoformat()
 
-    def test_vectorbt_engine_fills_market_entry_at_next_bar_open(self, tmp_path: Path):
-        data = _deterministic_ohlcv()  # 260 bars: enough for two round trips
-        _write_ohlcv(tmp_path, "PARITY", "1h", data)
 
-        cfg = _config(tmp_path, parameters={"fast_length": 5, "slow_length": 20})
-        result = VectorbtAdapter().run(_frozen(cfg), STRATEGY_PATH)
-
-        assert len(result.trades) >= 1
-        for trade in result.trades:
-            entry_ts = pd.Timestamp(trade.entry_time)
-            bar = data.loc[data["timestamp"] == entry_ts].iloc[0]
-            assert trade.entry_price == pytest.approx(float(bar["open"])), (
-                "vectorbt market entries must fill at the (shifted) bar's open"
-            )
-
-    def test_native_and_vectorbt_agree_on_entry_fills_for_the_bundled_fixture(
-        self, contract_data_dir: Path
-    ):
-        data_dir = tmp_contract_dir(contract_data_dir)
-        cfg = _config(data_dir)
-
-        native = NativeAdapter().run(cfg, STRATEGY_PATH)
-        vectorbt = VectorbtAdapter().run(_frozen(cfg), STRATEGY_PATH)
-
-        assert len(native.trades) == len(vectorbt.trades)
-        # `len(...) == len(...)` is asserted on the line above, so the strict zip
-        # is the loop's own restatement of that same invariant.
-        for native_trade, vectorbt_trade in zip(native.trades, vectorbt.trades, strict=True):
-            assert pd.Timestamp(native_trade.entry_time) == pd.Timestamp(vectorbt_trade.entry_time)
-            assert native_trade.entry_price == pytest.approx(vectorbt_trade.entry_price, rel=1e-9)
 
     def test_signal_replay_engine_fills_at_signal_bar_close(self):
         """Documented exception (F10): signal-replay fills same-bar at close."""

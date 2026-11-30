@@ -14,7 +14,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from runner.engines.vectorbt_adapter import VectorbtAdapter
+from runner.engines.native_adapter import NativeAdapter
 from tests.builders import make_backtest_config
 
 STRATEGY_PATH = str(Path(__file__).parent.parent.parent / "strategies" / "channel_breakout" / "channel_breakout.py")
@@ -37,7 +37,7 @@ EXPECTED_NET_PROFIT = -688.18
 
 @pytest.fixture(scope="module")
 def backtest_result():
-    engine = VectorbtAdapter()
+    engine = NativeAdapter()
     config = make_backtest_config(signal_exit_fill="close", parameters={"fees": "zero"},
         strategy_name="channel_breakout",
         symbols=[TEST_SYMBOL],

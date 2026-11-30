@@ -89,8 +89,8 @@ class TestRiskParityCovarianceSource:
         )
         monkeypatch.setattr(
             optimizer_module,
-            "_run_vectorbt_backtest",
-            lambda config, strategy_path: _empty_vectorbt_result(config),
+            "_run_native_backtest",
+            lambda config, strategy_path: _empty_native_result(config),
         )
 
         base_result = _base_result(tmp_path)
@@ -132,10 +132,10 @@ class TestNoTradeTrialsCannotWin:
         """A trial that never trades must not beat honest negative Sharpe."""
         captured: dict[str, float] = {}
 
-        def fake_run_vectorbt(config: BacktestConfig, strategy_path) -> object:
-            return _empty_vectorbt_result(config)
+        def fake_run_native(config: BacktestConfig, strategy_path) -> object:
+            return _empty_native_result(config)
 
-        monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_vectorbt)
+        monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_native)
         monkeypatch.setattr(
             optimizer_module,
             "_load_base_backtest",
@@ -237,13 +237,13 @@ class TestNoTradeTrialsCannotWin:
 # ─── Shared fixture ──────────────────────────────────────────────────────────
 
 
-def _empty_vectorbt_result(config: BacktestConfig):
+def _empty_native_result(config: BacktestConfig):
     from shared.models import BacktestMeta, BacktestResult
 
     meta = BacktestMeta(
         id="trial",
         created_at="2024-01-01T00:00:00+00:00",
-        engine="vectorbt",
+        engine="native",
         strategies=["s"],
         backtest_start=config.start_date,
         backtest_end=config.end_date,
@@ -259,7 +259,7 @@ def _base_result(tmp_path: Path):
     meta = BacktestMeta(
         id="bt_x",
         created_at="2024-01-01T00:00:00+00:00",
-        engine="vectorbt",
+        engine="native",
         strategies=["golden_sma"],
         backtest_start="2024-01-01",
         backtest_end="2024-12-31",
@@ -306,14 +306,14 @@ def _two_point_curve(end_equity: float):
     ]
 
 
-def _vectorbt_result(config, trades, equity_curve):
-    """A vectorbt ``BacktestResult`` for one trial/period run."""
+def _native_result(config, trades, equity_curve):
+    """A ``BacktestResult`` for one trial/period run."""
     from shared.models import BacktestMeta, BacktestResult
 
     meta = BacktestMeta(
         id="trial",
         created_at="2024-01-01T00:00:00+00:00",
-        engine="vectorbt",
+        engine="native",
         strategies=["s"],
         backtest_start=config.start_date,
         backtest_end=config.end_date,
@@ -322,7 +322,7 @@ def _vectorbt_result(config, trades, equity_curve):
     return BacktestResult(meta=meta, trades=trades, equity_curve=equity_curve)
 
 
-def _install_fake_vectorbt(monkeypatch, tmp_path, run_fn, *, sampler=None) -> list:
+def _install_fake_native(monkeypatch, tmp_path, run_fn, *, sampler=None) -> list:
     """Route ``run_optimization`` through ``run_fn``; returns created studies.
 
     Patches the engine, the base-backtest loader, the strategy reference and
@@ -341,7 +341,7 @@ def _install_fake_vectorbt(monkeypatch, tmp_path, run_fn, *, sampler=None) -> li
         return study
 
     monkeypatch.setattr(optimizer_module.optuna, "create_study", spy_create_study)
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", run_fn)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", run_fn)
     monkeypatch.setattr(
         optimizer_module, "_load_base_backtest", lambda _id: _base_result(tmp_path)
     )
@@ -377,7 +377,7 @@ def _run_two_window_study(
             "_split_backtest_period",
             lambda *args, **kwargs: _fixed_three_way_split(),
         )
-    studies = _install_fake_vectorbt(
+    studies = _install_fake_native(
         monkeypatch,
         tmp_path,
         run_fn,
@@ -520,7 +520,7 @@ class TestMetricDirection:
 
         monkeypatch.setattr(optimizer_module.optuna, "create_study", spy_create_study)
         monkeypatch.setattr(
-            optimizer_module, "_run_vectorbt_backtest", lambda *a, **k: _empty_vectorbt_result(a[0])
+            optimizer_module, "_run_native_backtest", lambda *a, **k: _empty_native_result(a[0])
         )
         monkeypatch.setattr(
             optimizer_module,
@@ -632,8 +632,8 @@ class TestRiskAdjustedObjectiveWiring:
     """C3: the objective return carries the haircut, not the raw metric."""
 
     def test_sparse_trial_returns_adjusted_value(self, monkeypatch, tmp_path):
-        def fake_run_vectorbt(config, strategy_path):
-            return _vectorbt_result(
+        def fake_run_native(config, strategy_path):
+            return _native_result(
                 config,
                 [_pnl_trade(i, 100.0) for i in (1, 2, 3)],
                 # A flat curve keeps max_drawdown_pct measurable (0.0) so the
@@ -642,7 +642,7 @@ class TestRiskAdjustedObjectiveWiring:
                 _two_point_curve(100_000.0),
             )
 
-        studies = _install_fake_vectorbt(monkeypatch, tmp_path, fake_run_vectorbt)
+        studies = _install_fake_native(monkeypatch, tmp_path, fake_run_native)
 
         config = OptimizationConfig(
             base_backtest_id="bt_x",
@@ -669,25 +669,25 @@ class TestRiskAdjustedObjectiveWiring:
         path as an undefined objective (#132).
         """
 
-        def fake_run_vectorbt(config, strategy_path):
+        def fake_run_native(config, strategy_path):
             if config.parameters.get("window") == 2:
                 # Corrupt artifact: trades exist and total_pnl is positive,
                 # but there is no equity curve, so max_drawdown_pct is
                 # undefined while the target metric stays measurable.
-                return _vectorbt_result(
+                return _native_result(
                     config,
                     [_pnl_trade(i, 100.0) for i in (1, 2, 3)],
                     [],
                 )
             # Measured loser: negative pnl on a readable two-point curve.
-            return _vectorbt_result(
+            return _native_result(
                 config,
                 [_pnl_trade(i, -10.0) for i in (1, 2, 3)],
                 _two_point_curve(99_000.0),
             )
 
         payload, trials = _run_two_window_study(
-            monkeypatch, tmp_path, fake_run_vectorbt
+            monkeypatch, tmp_path, fake_run_native
         )
         corrupt = trials[2]
         loser = trials[3]
@@ -720,7 +720,7 @@ class TestRiskAdjustedObjectiveWiring:
         ``risk_adjust_objective=False`` leaves the same run selectable.
         """
 
-        def fake_run_vectorbt(config, strategy_path):
+        def fake_run_native(config, strategy_path):
             # _fixed_three_way_split windows: train 2024-01..05, validation
             # 2024-06..09, test 2024-10..12.
             on_validation = str(config.start_date).startswith("2024-06")
@@ -730,25 +730,25 @@ class TestRiskAdjustedObjectiveWiring:
                     # a positive total_pnl, but no equity curve, so
                     # max_drawdown_pct is undefined while the target metric
                     # stays measurable.
-                    return _vectorbt_result(
+                    return _native_result(
                         config,
                         [_pnl_trade(i, 100.0) for i in (1, 2, 3)],
                         [],
                     )
-                return _vectorbt_result(
+                return _native_result(
                     config,
                     [_pnl_trade(i, 100.0) for i in (1, 2, 3)],
                     _two_point_curve(100_000.0),
                 )
             # window == 3: the measured loser on every segment.
-            return _vectorbt_result(
+            return _native_result(
                 config,
                 [_pnl_trade(i, -10.0) for i in (1, 2, 3)],
                 _two_point_curve(99_000.0),
             )
 
         payload, trials = _run_two_window_study(
-            monkeypatch, tmp_path, fake_run_vectorbt, fixed_three_way=True
+            monkeypatch, tmp_path, fake_run_native, fixed_three_way=True
         )
         corrupt = trials[2]
         loser = trials[3]
@@ -771,7 +771,7 @@ class TestRiskAdjustedObjectiveWiring:
         payload_off, trials_off = _run_two_window_study(
             monkeypatch,
             tmp_path,
-            fake_run_vectorbt,
+            fake_run_native,
             risk_adjust_objective=False,
             fixed_three_way=True,
         )
