@@ -444,18 +444,18 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
         if isinstance(node, ast.FunctionDef) and node.name == "initialize_runtime"
     )
     # The body must be exactly the docstring plus bare call statements to the
-    # whitelisted helpers: a ``try/except`` around a call would keep a naive
-    # call count unchanged while swallowing init failures process-wide.
-    allowed = {"initialize_sentry", "ensure_log_dir"}
+    # whitelisted helpers, in order: a ``try/except`` around a call would keep
+    # a naive call count unchanged while swallowing init failures
+    # process-wide, and a set comparison would miss a duplicated call.
     stmts = fn.body[1:]
     assert stmts
-    called = set()
+    called = []
     for stmt in stmts:
         assert isinstance(stmt, ast.Expr)
         assert isinstance(stmt.value, ast.Call)
         assert isinstance(stmt.value.func, ast.Name)
-        called.add(stmt.value.func.id)
-    assert called == allowed
+        called.append(stmt.value.func.id)
+    assert called == ["ensure_log_dir", "initialize_sentry"]
 
 
 def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
@@ -501,6 +501,25 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
             {"initialize_runtime", "initialize_sentry", "ensure_log_dir"},
         ), order_path
 
+    # Exact-set pin: ``initialize_runtime`` is the ONLY function allowed to
+    # call the bare helpers, and only ``main``/``run_daemon`` may call
+    # ``initialize_runtime``. A new entry point or a refactor that inlines
+    # init under a different name fails here instead of slipping blocking
+    # I/O onto the order path.
+    init_helpers = {"initialize_runtime", "initialize_sentry", "ensure_log_dir"}
+    callers = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and sub.func.id in init_helpers
+            for sub in ast.walk(node)
+        )
+    }
+    assert callers == {"initialize_runtime", "main", "run_daemon"}
+
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
     return [
@@ -540,6 +559,29 @@ def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
         ]
         assert sentry_lines and ensure_lines, rel
         assert min(ensure_lines) > max(sentry_lines), rel
+
+    # Standalone scripts that call ``get_logger`` at module level get the same
+    # fail-fast (no ``initialize_sentry`` ordering to pin - they never init
+    # Sentry).
+    for rel in (
+        "scripts/live_kill_switch.py",
+        "scripts/live_loss_breaker.py",
+        "scripts/overnight_strategy_discovery.py",
+        "scripts/signal_archive_market_features.py",
+        "scripts/repair_ctrader_close_attribution.py",
+        "scripts/run_risk_parity_backtest.py",
+        "scripts/dedupe_executions.py",
+    ):
+        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
+        ensure_lines = [
+            stmt.value.lineno
+            for stmt in tree.body
+            if isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "ensure_log_dir"
+        ]
+        assert ensure_lines, rel
 
 
 def test_scheduler_start_fails_fast_on_bad_log_dir_before_starting() -> None:
@@ -636,6 +678,18 @@ def test_lazy_handler_rates_write_failures_instead_of_tracebacks(
     err = capsys.readouterr().err
     assert err.count("cannot write log file") == 1
     assert "Traceback" not in err
+
+
+def test_lazy_handler_forces_delayed_open(tmp_path: Path) -> None:
+    """``delay`` is forced inside ``__init__`` so no caller can restore the
+    import-time file open this class removes; pin the attribute itself, not
+    just the call site."""
+    import shared.logging as shared_logging
+
+    handler = shared_logging._LazyRotatingFileHandler(  # noqa: SLF001
+        tmp_path / "probe.log"
+    )
+    assert handler.delay is True
 
 
 def test_lazy_handler_open_retry_cooldown_is_bounded() -> None:

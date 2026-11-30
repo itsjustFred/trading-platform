@@ -57,8 +57,11 @@ from shared.database import (
     record_live_control_audit,
     set_live_kill_switch,
 )
-from shared.logging import get_logger, route_console_logs_to_stderr
+from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
+# ``get_logger`` creates the file lazily now (G28); fail fast on a
+# bad ``LOG_DIR`` here instead of at the first emitted record.
+ensure_log_dir()
 logger = get_logger("live-runner")
 
 #: What to attribute a halt to when ``--actor`` is not given. There is no

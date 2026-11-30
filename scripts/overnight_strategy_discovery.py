@@ -44,13 +44,16 @@ _guard.ensure_own_checkout("overnight_strategy_discovery")
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
 from runner.engines.base import BacktestConfig
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 
 try:
     from shared.constants import DATA_DIR
 except ImportError:
     DATA_DIR = PROJECT_ROOT / "data"
 
+# ``get_logger`` creates the file lazily now (G28); fail fast on a
+# bad ``LOG_DIR`` here instead of at the first emitted record.
+ensure_log_dir()
 logger = get_logger("scripts.discovery")
 
 DISCOVERED_DIR = DATA_DIR / "discovered_strategies"

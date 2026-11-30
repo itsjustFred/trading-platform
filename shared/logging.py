@@ -319,6 +319,10 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             dropped = self._dropped
             self._dropped = 0
             suffix = f" ({dropped} records dropped)" if dropped else ""
+            # ``_open`` retries at most once per cool-down window, so resetting
+            # the shared once-flag here cannot spam - and it keeps an emit-side
+            # (write) warning from masking this distinct open failure.
+            self._warned = False
             self._warn_once(f"cannot open log file {self.baseFilename}: {exc}{suffix}\n")
             raise
         if self._had_open_failure:

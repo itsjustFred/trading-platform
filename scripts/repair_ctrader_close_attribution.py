@@ -86,8 +86,11 @@ from shared.database import (
     init_db,
     is_exit_only_signal_metadata,
 )
-from shared.logging import get_logger, route_console_logs_to_stderr
+from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
+# ``get_logger`` creates the file lazily now (G28); fail fast on a
+# bad ``LOG_DIR`` here instead of at the first emitted record.
+ensure_log_dir()
 logger = get_logger("scripts.repair-ctrader-close-attribution")
 
 REPAIR_AUDIT_ACTION = "broker_close_attribution_repair"
