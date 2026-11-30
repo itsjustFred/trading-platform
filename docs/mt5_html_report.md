@@ -6,7 +6,8 @@ becomes `x.xlsx.htm`); XLSX export is GUI-only, so HTML is the single format
 for both the GUI and CI-produced reports.
 
 **Encoding:** UTF-16LE with BOM (what MT5 writes) or UTF-8; both are decoded
-BOM-aware by `validation/importers/mt5_html.py`.
+BOM-aware by `validation/importers/mt5_html.py`. The committed derived
+reference `.htm` files are UTF-8 — real MT5 exports are UTF-16LE.
 
 **Language:** German or English — every label the importer needs exists in
 both locales (see tables below).
@@ -76,9 +77,16 @@ A report is one or more HTML `<table>` elements:
   `None` only when the report has no fee columns at all; present columns
   that net to zero yield `0.0` (the retired XLSX importer collapsed exact
   zero to `None`).
-- **Numbers:** German reports use `1.234,56` formatting; the report locale is
-  detected table-wide (`detect_decimal_comma_evidence`) before parsing
-  SL/TP cells.
+- **Numbers:** the report locale is detected once per document from grouped
+  numeric cells only (`detect_decimal_comma_evidence`): `1.234,56` selects
+  decimal-comma, `12,345.67` selects ASCII, conflicting evidence fails the
+  import, and no evidence defaults to ASCII. UI labels never select a
+  convention — real MT5 exports write dot decimals with space grouping
+  (`7 284.04 (6.06%)`, as seen in the archived XLSX text cells), so a
+  German-labelled report can still contain ASCII numbers. A bare
+  dot-grouped value (`\d{1,3}(\.\d{3})+`, e.g. a 3-decimal price `151.085`)
+  is ambiguous under decimal-comma and is rejected rather than guessed;
+  callers fall back to the opposite convention with a warning.
 - **Timestamps:** naive report times are resolved via `--source-timezone`
   (IANA) or `--broker-clock` (named broker server clock, e.g.
   `dukascopy_mt5_forex`). With neither given the importer warns and reads
@@ -89,6 +97,14 @@ A report is one or more HTML `<table>` elements:
   `MT5HTMLImporter.load` itself assumes HTML input and fails on anything
   else.
 
+## Producing a report
+
+Save the Strategy Tester report as HTML (`.htm`/`.html`) — that is the only
+format the importer reads. Headless runs can only produce HTML: the N06
+experiment (CI run 46284525972) showed `terminal64.exe /config` with
+`Report=x.xlsx` writes `x.xlsx.htm` (UTF-16LE), because MetaQuotes defines
+only `.htm`/`.xml` report output; XLSX export is GUI-only.
+
 ## Fixtures
 
 - `tests/fixtures/validation/mt5_html/sample_report.html` — German report.
@@ -96,5 +112,10 @@ A report is one or more HTML `<table>` elements:
   UTF-16.
 - `tests/fixtures/validation/mt5_html/ci_report_build6361_utf16.htm` — real
   headless-CI artifact (custom symbol, no account data).
-- `tests/fixtures/validation/mt5_html/{split_fills,german_sltp,hedged_partial_open,position_id_shared,bad_typ,missing_typ}.html` — edge cases.
-- `strategies/intraday_volatility_breakout/reference/{EURUSD_H1,NAS100_M15,SP500_M1}.htm` — parity baselines.
+- `tests/fixtures/validation/mt5_html/{split_fills,german_sltp,german_dot_prices,hedged_partial_open,position_id_shared,bad_typ,missing_typ}.html` — edge cases.
+- `strategies/intraday_volatility_breakout/reference/{EURUSD_H1,NAS100_M15,SP500_M1}.htm` —
+  parity baselines. These are DERIVED files (see
+  `scripts/mt5_xlsx_report_to_html.py` and `reference/original_xlsx/`,
+  which archives the original MT5 XLSX exports as non-parsed evidence);
+  `tests/validation/test_reference_derived_reports.py` pins them to the
+  XLSX-recorded facts until they are replaced by real GUI exports.

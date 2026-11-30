@@ -16,7 +16,6 @@ from bs4 import BeautifulSoup
 from shared.broker_clock import BrokerClock, resolve_broker_clock
 from shared.models import Trade, TradeExit
 from validation.importers._numbers import (
-    GERMAN_LOCALE_MARKERS,
     detect_decimal_comma_evidence,
     parse_locale_number,
 )
@@ -54,35 +53,17 @@ def decode_report_html(raw_bytes: bytes) -> str:
     return raw_bytes.decode("utf-8-sig")
 
 
-def detect_report_locale_cells(
-    cells: list[str], *, label_cells: list[str]
-) -> bool:
-    """Return True when report cells prove German decimal-comma formatting.
+def detect_report_locale_cells(cells: list[str]) -> bool:
+    """Return True only when cells prove German decimal-comma formatting.
 
-    Grouped numeric cells are the primary evidence; when none exist (or the
-    evidence conflicts) the German UI labels decide — mirroring the fallback
-    used for the deals table (DV-B44). ``label_cells`` restricts where the
-    label heuristic may look and is required: callers must pass the
-    report-header rows so a German word inside a deal comment cannot
-    impersonate a UI label.
+    Grouped numeric cells are the sole evidence: ``"1.234,56"`` selects
+    German, ``"12,345.67"`` selects ASCII. Conflicting evidence raises
+    ``ValueError`` (fail closed); no evidence defaults to ASCII — UI
+    labels are never number-locale evidence, because a German report can
+    still contain dot-decimal prices like ``"151.085"``.
     """
-    try:
-        evidence = detect_decimal_comma_evidence(cells)
-    except ValueError:
-        # Conflicting grouped evidence (e.g. an ASCII-formatted number
-        # inside a free-text comment): the label heuristic is the safer
-        # signal for the whole document.
-        logger.warning(
-            "MT5 HTML report has conflicting number-locale evidence; "
-            "falling back to UI-label detection"
-        )
-        evidence = None
-    if evidence is not None:
-        return evidence
-    return any(
-        cell.strip().rstrip(":").strip() in GERMAN_LOCALE_MARKERS
-        for cell in label_cells
-    )
+    evidence = detect_decimal_comma_evidence(cells)
+    return evidence is True
 
 
 # Known stat labels (German and English) → canonical keys
@@ -97,6 +78,7 @@ _STAT_LABELS = [
     ("Rückgang Kontostand absolut", "max_drawdown_abs"),
     ("Rückgang Kontostand maximal", "max_drawdown_max"),
     ("Rückgang Equity relativ", "max_drawdown_equity_pct"),
+    ("Rückgang Equity absolut", "max_drawdown_equity_abs"),
     ("Rückgang Equity maximal", "max_drawdown_equity_max"),
     ("Durchschnitt Gewinntrade", "avg_winner"),
     ("Durchschnitt Verlusttrade", "avg_loser"),
@@ -135,6 +117,7 @@ _STAT_LABELS = [
     ("Balance Drawdown Absolute", "max_drawdown_abs"),
     ("Balance Drawdown Maximal", "max_drawdown_max"),
     ("Equity Drawdown Relative", "max_drawdown_equity_pct"),
+    ("Equity Drawdown Absolute", "max_drawdown_equity_abs"),
     ("Equity Drawdown Maximal", "max_drawdown_equity_max"),
     ("Average profit trade", "avg_winner"),
     ("Average loss trade", "avg_loser"),
@@ -168,12 +151,21 @@ for label, key in _STAT_LABELS:
     _STAT_LABEL_MAP[label.rstrip(" :")] = key
 
 # Drawdown stats carry "pct% (absolute)" or "absolute (pct%)"; map the label
-# key to (percentage key, absolute key).
+# key to (percentage key, absolute key). The "maximal"/"relativ" rows both
+# describe the same peak-to-trough event, so their absolute part gets its
+# own *_max_abs keys — writing it into max_drawdown_abs would clobber the
+# separate "absolut" row's value.
 _DRAWDOWN_KEYS: dict[str, tuple[str, str]] = {
-    "max_drawdown_pct": ("max_drawdown_pct", "max_drawdown_abs"),
-    "max_drawdown_max": ("max_drawdown_max_pct", "max_drawdown_abs"),
-    "max_drawdown_equity_pct": ("max_drawdown_equity_pct", "max_drawdown_equity_abs"),
-    "max_drawdown_equity_max": ("max_drawdown_equity_max_pct", "max_drawdown_equity_abs"),
+    "max_drawdown_pct": ("max_drawdown_pct", "max_drawdown_max_abs"),
+    "max_drawdown_max": ("max_drawdown_max_pct", "max_drawdown_max_abs"),
+    "max_drawdown_equity_pct": (
+        "max_drawdown_equity_pct",
+        "max_drawdown_equity_max_abs",
+    ),
+    "max_drawdown_equity_max": (
+        "max_drawdown_equity_max_pct",
+        "max_drawdown_equity_max_abs",
+    ),
 }
 
 
@@ -491,9 +483,6 @@ class MT5HTMLImporter(BaseImporter):
     def _detect_report_locale(soup: BeautifulSoup) -> bool:
         """Return True when the report uses German decimal-comma formatting."""
         cells: list[str] = []
-        # German UI labels are only trustworthy in the report header:
-        # the same words can appear inside deal comments or order notes.
-        label_cells: list[str] = []
         header_done = False
         for table in soup.find_all("table"):
             # Free-text comment columns are not number evidence: a grouped
@@ -507,8 +496,6 @@ class MT5HTMLImporter(BaseImporter):
                     section_comment_col = MT5HTMLImporter._find_col_index(
                         row, ["Kommentar", "Comment"]
                     )
-                if not header_done:
-                    label_cells.extend(row)
                 for col, cell in enumerate(row):
                     text = cell.strip()
                     if not text:
@@ -520,7 +507,7 @@ class MT5HTMLImporter(BaseImporter):
                     ):
                         continue
                     cells.append(text)
-        return detect_report_locale_cells(cells, label_cells=label_cells)
+        return detect_report_locale_cells(cells)
 
     @staticmethod
     def _locale_float(text: str, decimal_comma: bool) -> float | None:
@@ -902,41 +889,28 @@ class MT5HTMLImporter(BaseImporter):
         data_rows: list[list[str]],
         header: list[str],
         section: str,
-        german_labels: tuple[str, ...],
         exclude_col: int | None = None,
     ) -> bool:
         """Detect a table's number locale when the caller did not pass one.
 
-        Grouped-number evidence wins; German column labels are only the
-        tiebreaker when no numeric cell proves a convention. ``load()``
-        always passes the document-level detection; direct callers may
-        omit it, in which case the table itself is scanned. ``exclude_col``
-        drops one column (e.g. free-text comments) from the evidence scan
-        so prose cannot outvote the numeric cells.
+        Grouped-number evidence is the sole signal: ``"1.234,56"`` selects
+        German, ``"12,345.67"`` selects ASCII, conflicting evidence raises,
+        and no evidence defaults to ASCII — UI labels are never locale
+        evidence (a German report can still hold dot-decimal prices).
+        ``load()`` always passes the document-level detection; direct
+        callers may omit it, in which case the table itself is scanned.
+        ``exclude_col`` drops one column (e.g. free-text comments) from the
+        evidence scan so prose cannot outvote the numeric cells.
         """
-        try:
-            evidence = detect_decimal_comma_evidence(
-                [
-                    cell
-                    for row in data_rows
-                    for col, cell in enumerate(row)
-                    if col != exclude_col
-                ]
-            )
-        except ValueError:
-            logger.warning(
-                "MT5 HTML %s table has conflicting number-locale evidence; "
-                "falling back to UI-label detection",
-                section,
-            )
-            evidence = None
-        if evidence is not None:
-            return evidence
-        # Match labels case-insensitively like _find_col_index does.
-        return any(
-            MT5HTMLImporter._find_col_index(header, [label]) is not None
-            for label in german_labels
+        evidence = detect_decimal_comma_evidence(
+            [
+                cell
+                for row in data_rows
+                for col, cell in enumerate(row)
+                if col != exclude_col
+            ]
         )
+        return evidence is True
 
     @staticmethod
     def _build_sltp_map(
@@ -967,7 +941,7 @@ class MT5HTMLImporter(BaseImporter):
         # DV-B44/B43: SL/TP must use the same report locale as the deal rows.
         if decimal_comma is None:
             decimal_comma = MT5HTMLImporter._resolve_table_locale(
-                data_rows, header, "orders", ("Auftrag",)
+                data_rows, header, "orders"
             )
 
         for row in data_rows:
@@ -1038,7 +1012,6 @@ class MT5HTMLImporter(BaseImporter):
                 data_rows,
                 header,
                 "deals",
-                ("Richtung", "Gewinn"),
                 exclude_col=comment_col,
             )
 
@@ -1124,8 +1097,8 @@ class MT5HTMLImporter(BaseImporter):
                 "order_id": order_id if order_id else None,
                 "stop_loss": sl,
                 "take_profit": tp,
-                "swap": swap or None,
-                "commission": commission or None,
+                "swap": swap,
+                "commission": commission,
             },
         )
 
@@ -1202,7 +1175,7 @@ class MT5HTMLImporter(BaseImporter):
     @staticmethod
     def _position_fees(
         rows: list[Any], view: _DealsView
-    ) -> tuple[float | None, float, float, float]:
+    ) -> tuple[float | None, float | None, float | None, float]:
         # DV-B43: commission/swap accumulate over every fill of the
         # position (entry fills included), not just the last exit row.
         commission = sum(
@@ -1222,7 +1195,12 @@ class MT5HTMLImporter(BaseImporter):
         # without fee columns at all, so "no fee data" is never
         # conflated with "fees cancelled out".
         fees_field = (0.0 if not fees else fees) if has_fee_columns else None
-        return fees_field, commission, swap, fees
+        # meta.commission/meta.swap mirror fees_field: real (possibly 0.0)
+        # sums when the report has fee columns, None when it has none —
+        # never a mix of fees=0.0 with meta values of None.
+        commission_meta = commission if has_fee_columns else None
+        swap_meta = swap if has_fee_columns else None
+        return fees_field, commission_meta, swap_meta, fees
 
     @staticmethod
     def _lookup_sltp(

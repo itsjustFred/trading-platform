@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -57,6 +58,12 @@ def generate() -> None:
 
         # model_dump(mode="json") converts datetimes/dates to ISO strings
         data = ref.model_dump(mode="json")
+        # run_regression resolves a relative source_path against the golden
+        # file's directory, so store the report path relative to FIXTURE_DIR
+        # — portable across machines, unlike the importer's absolute path.
+        data["source_path"] = Path(
+            os.path.relpath(source_path, FIXTURE_DIR)
+        ).as_posix()
         json_path.write_text(
             json.dumps(data, indent=2, ensure_ascii=False),
             encoding="utf-8",

@@ -55,6 +55,14 @@ Rules:
 - HTML reports do not expose bid/ask spread, intra-bar path, or EA-calculated
   stop distance at signal time. Those must come from supplemental artifacts.
 
+Provenance of the committed parity baselines: the
+`strategies/intraday_volatility_breakout/reference/*.htm` files are DERIVED
+artifacts produced by `scripts/mt5_xlsx_report_to_html.py` from the original
+MT5 XLSX exports archived unparsed in `reference/original_xlsx/`. They are
+not real MT5 HTML exports; `tests/validation/test_reference_derived_reports.py`
+pins them to the XLSX-recorded facts until a maintainer replaces them with
+genuine GUI exports.
+
 ## MT5 Supplemental Execution Evidence
 
 Evidence requirements are claim-specific. Market-path, same-bar ordering, and

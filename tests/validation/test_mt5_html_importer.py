@@ -250,7 +250,6 @@ class TestGermanNumberParsing:
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [
-            ("2.500", 2500.0),
             ("1.234,56", 1234.56),
             ("1.234.567,89", 1234567.89),
             ("2.5", 2.5),
@@ -271,10 +270,14 @@ class TestGermanNumberParsing:
         value = parse_german_number(raw)
         assert value == pytest.approx(expected)
 
-    @pytest.mark.parametrize("raw", ["", "n/a", "1.2.3", "abc"])
+    @pytest.mark.parametrize(
+        "raw", ["", "n/a", "1.2.3", "abc", "2.500", "151.085", "1.234.567"]
+    )
     def test_parse_german_number_rejects_garbage(self, raw: str):
         from validation.importers._numbers import parse_german_number
 
+        # Bare dot-grouped values are ambiguous (German thousands vs ASCII
+        # decimal price) and must not be guessed under decimal-comma.
         assert parse_german_number(raw) is None
 
     def test_to_float_parses_german_locale_fallback(self):
@@ -286,14 +289,25 @@ class TestGermanNumberParsing:
         assert I._to_float(["-499.60"], 0) == pytest.approx(-499.60)
         assert I._to_float(["n/a"], 0) is None
 
-    def test_to_float_detected_locale_wins_over_ascii(self):
-        """A table detected as German must read "2.500" as 2500, not 2.5."""
+    def test_to_float_detected_locale_wins_over_ascii(self, caplog):
+        """A table detected as German reads "1.234,56" as 1234.56, not 1.234."""
         from validation.importers.mt5_html import MT5HTMLImporter as I
 
-        assert I._to_float(["2.500"], 0, decimal_comma=True) == pytest.approx(2500.0)
+        assert I._to_float(["1.234,56"], 0, decimal_comma=True) == pytest.approx(1234.56)
         assert I._to_float(["1.08500"], 0, decimal_comma=True) == pytest.approx(1.085)
         # The other convention remains as fallback for mixed-format cells.
-        assert I._to_float(["1.234,56"], 0, decimal_comma=False) == pytest.approx(1234.56)
+        assert I._to_float(["1,234.56"], 0, decimal_comma=True) == pytest.approx(1234.56)
+
+    def test_to_float_ambiguous_dot_group_falls_back_with_warning(self, caplog):
+        """"151.085" under German detection is ambiguous: never read as
+        151085; the ASCII fallback resolves it with a warning."""
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
+            assert I._to_float(["151.085"], 0, decimal_comma=True) == pytest.approx(
+                151.085
+            )
+        assert "fallback" in caplog.text
 
     def test_sltp_map_parses_german_formats(self):
         ref = MT5HTMLImporter().load(
@@ -310,7 +324,7 @@ class TestGermanNumberParsing:
         """Meta/summary numbers honour the report locale, not ASCII-first."""
         from validation.importers.mt5_html import MT5HTMLImporter as I
 
-        assert I._locale_float("100.000", True) == 100000.0
+        assert I._locale_float("100.000,00", True) == 100000.0
         assert I._locale_float("100.000", False) == 100.0
         assert I._locale_float("1.000,00", True) == 1000.0
         assert I._locale_float("1,000.00", False) == 1000.0
@@ -321,23 +335,29 @@ class TestGermanNumberParsing:
 
         assert I._coerce_stat("1.234,56", decimal_comma=True) == 1234.56
         assert I._coerce_stat("1,234.56", decimal_comma=False) == 1234.56
-        assert I._coerce_stat("2.500", decimal_comma=True) == 2500.0
+        assert I._coerce_stat("2.500,00", decimal_comma=True) == 2500.0
         assert I._coerce_stat("2.500", decimal_comma=False) == 2.5
 
     def test_initial_capital_german_grouping(self):
-        """"Ersteinlage: 100.000" is 100000, not 100 (silent misread)."""
+        """"Ersteinlage: 100.000,00" is 100000 under German grouping."""
         meta: dict = {"initial_capital": None}
         MT5HTMLImporter._apply_meta_label(
-            "Ersteinlage:", "100.000", meta, decimal_comma=True
+            "Ersteinlage:", "100.000,00", meta, decimal_comma=True
         )
         assert meta["initial_capital"] == 100000.0
 
-    def test_detect_report_locale_from_german_labels(self):
+    def test_detect_report_locale_needs_grouped_evidence(self):
+        """UI labels alone never select decimal-comma; grouped cells do."""
         soup = BeautifulSoup(
             "<table><tr><td>Ersteinlage:</td><td>10000</td></tr></table>",
             "lxml",
         )
-        assert MT5HTMLImporter._detect_report_locale(soup) is True
+        assert MT5HTMLImporter._detect_report_locale(soup) is False
+        soup_de = BeautifulSoup(
+            "<table><tr><td>Ersteinlage:</td><td>10.000,00</td></tr></table>",
+            "lxml",
+        )
+        assert MT5HTMLImporter._detect_report_locale(soup_de) is True
         soup_en = BeautifulSoup(
             "<table><tr><td>Initial Deposit:</td><td>10000</td></tr></table>",
             "lxml",
@@ -410,6 +430,10 @@ class TestFeeSign:
         trades, _ = MT5HTMLImporter._build_trades(self._table("0", "0"), {})
         assert trades[0].fees == pytest.approx(0.0)
         assert trades[0].net_pnl == pytest.approx(trades[0].pnl)
+        # meta mirrors fees: real 0.0 sums, not None (None means the report
+        # has no fee columns at all).
+        assert trades[0].meta["commission"] == pytest.approx(0.0)
+        assert trades[0].meta["swap"] == pytest.approx(0.0)
 
     def test_absent_fee_columns_read_as_none_fees(self):
         table = BeautifulSoup(
@@ -552,7 +576,10 @@ class TestEnglishReport:
         ref = self._load()
         assert ref.stats["max_drawdown_equity_pct"] == pytest.approx(1.73)
         assert ref.stats["max_drawdown_equity_max_pct"] == pytest.approx(1.73)
-        assert ref.stats["max_drawdown_equity_abs"] == pytest.approx(1732.15)
+        # "Equity Drawdown Absolute" is its own row (1 437.35); the maximal
+        # row's absolute part lands in max_drawdown_equity_max_abs.
+        assert ref.stats["max_drawdown_equity_abs"] == pytest.approx(1437.35)
+        assert ref.stats["max_drawdown_equity_max_abs"] == pytest.approx(1732.15)
 
 
 class TestCiReportArtifact:
@@ -776,29 +803,20 @@ class TestInitialCapitalFallback:
 
 
 class TestConflictingLocaleEvidence:
-    def test_conflict_falls_back_to_german_labels(self, caplog):
+    def test_conflict_raises_fail_closed(self):
         from validation.importers.mt5_html import detect_report_locale_cells
 
         cells = ["1.234,56", "12,345.67", "Richtung"]
-        with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
-            assert detect_report_locale_cells(cells, label_cells=cells) is True
-        assert "conflicting number-locale" in caplog.text
+        with pytest.raises(ValueError, match="conflicting"):
+            detect_report_locale_cells(cells)
 
-    def test_conflict_without_markers_reads_ascii(self, caplog):
+    def test_ascii_grouped_evidence_selects_ascii(self):
         from validation.importers.mt5_html import detect_report_locale_cells
 
-        cells = ["1.234,56", "12,345.67"]
-        with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
-            assert detect_report_locale_cells(cells, label_cells=cells) is False
-
-    def test_ascii_grouped_evidence_beats_german_labels(self):
-        from validation.importers.mt5_html import detect_report_locale_cells
-
-        # "12,345.67" is unambiguous ASCII grouping; a German label elsewhere
-        # must not flip the decision the way the old `or` fallback did.
-        assert detect_report_locale_cells(
-            ["12,345.67", "Richtung"], label_cells=["Richtung"]
-        ) is False
+        # "12,345.67" is unambiguous ASCII grouping; German labels elsewhere
+        # must not flip the decision.
+        assert detect_report_locale_cells(["12,345.67", "Richtung"]) is False
+        assert detect_report_locale_cells(["1.234,56", "Richtung"]) is True
 
 
 class TestFailClosedGuards:
@@ -1002,3 +1020,44 @@ class TestSyntheticFixtureImports:
         assert summary["open_position_count_including_partial"] == 1
         assert summary["partial_position_count"] == 1
         assert summary["orphan_exit_count"] == 0
+
+
+class TestGermanLabelsDotDecimalPrices:
+    """Regression: German UI labels must not select decimal-comma. A German
+    report with dot-decimal 3-decimal prices ("151.085") parses as 151.085,
+    never as 151085 (thousands misread)."""
+
+    def test_german_labels_dot_decimal_prices_parse_as_ascii(self):
+        ref = MT5HTMLImporter().load(
+            Path("tests/fixtures/validation/mt5_html/german_dot_prices.html")
+        )
+        trade = ref.trades[0]
+        assert trade.entry_price == pytest.approx(151.085)
+        assert trade.exits[0].price == pytest.approx(151.090)
+        assert trade.meta["stop_loss"] == pytest.approx(151.080)
+        assert trade.meta["take_profit"] == pytest.approx(151.095)
+
+
+class TestDrawdownStatKeys:
+    """The "maximal"/"relativ" drawdown rows share one peak-to-trough
+    event; their absolute part must not clobber the separate "absolut" row."""
+
+    def test_max_drawdown_abs_is_the_absolut_row(self):
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        stats: dict = {}
+        # Row order as in a real MT5 report: absolut, then maximal, relativ.
+        I._apply_stat("Rückgang Kontostand absolut:", "499.6", stats)
+        I._apply_stat("Rückgang Kontostand maximal:", "6 617.58 (5.52%)", stats)
+        I._apply_stat("Rückgang Kontostand relativ:", "5.52% (6 617.58)", stats)
+        I._apply_stat("Rückgang Equity absolut:", "923.54", stats)
+        I._apply_stat("Rückgang Equity maximal:", "7 284.04 (6.06%)", stats)
+        I._apply_stat("Rückgang Equity relativ:", "6.06% (7 284.04)", stats)
+
+        assert stats["max_drawdown_abs"] == pytest.approx(499.6)
+        assert stats["max_drawdown_max_abs"] == pytest.approx(6617.58)
+        assert stats["max_drawdown_max_pct"] == pytest.approx(5.52)
+        assert stats["max_drawdown_pct"] == pytest.approx(5.52)
+        assert stats["max_drawdown_equity_abs"] == pytest.approx(923.54)
+        assert stats["max_drawdown_equity_max_abs"] == pytest.approx(7284.04)
+        assert stats["max_drawdown_equity_max_pct"] == pytest.approx(6.06)

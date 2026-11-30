@@ -60,8 +60,8 @@
         "order_id": "2",
         "stop_loss": 1.20643,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.20643,
       "take_profit": null
@@ -104,8 +104,8 @@
         "order_id": "4",
         "stop_loss": 1.22675,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.22675,
       "take_profit": null
@@ -148,8 +148,8 @@
         "order_id": "6",
         "stop_loss": 1.24398,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.24398,
       "take_profit": null
@@ -192,8 +192,8 @@
         "order_id": "8",
         "stop_loss": 1.22492,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.22492,
       "take_profit": null
@@ -236,8 +236,8 @@
         "order_id": "10",
         "stop_loss": 1.23497,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.23497,
       "take_profit": null
@@ -280,8 +280,8 @@
         "order_id": "12",
         "stop_loss": 1.22853,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.22853,
       "take_profit": null
@@ -324,8 +324,8 @@
         "order_id": "14",
         "stop_loss": 1.21779,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21779,
       "take_profit": null
@@ -368,8 +368,8 @@
         "order_id": "16",
         "stop_loss": 1.23733,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.23733,
       "take_profit": null
@@ -412,8 +412,8 @@
         "order_id": "18",
         "stop_loss": 1.2373,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.2373,
       "take_profit": null
@@ -456,8 +456,8 @@
         "order_id": "20",
         "stop_loss": 1.22497,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.22497,
       "take_profit": null
@@ -500,8 +500,8 @@
         "order_id": "22",
         "stop_loss": 1.23826,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.23826,
       "take_profit": null
@@ -544,8 +544,8 @@
         "order_id": "24",
         "stop_loss": 1.21937,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21937,
       "take_profit": null
@@ -588,8 +588,8 @@
         "order_id": "26",
         "stop_loss": 1.20127,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.20127,
       "take_profit": null
@@ -632,8 +632,8 @@
         "order_id": "28",
         "stop_loss": 1.19281,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19281,
       "take_profit": null
@@ -676,8 +676,8 @@
         "order_id": "30",
         "stop_loss": 1.19107,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19107,
       "take_profit": null
@@ -720,8 +720,8 @@
         "order_id": "32",
         "stop_loss": 1.19892,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19892,
       "take_profit": null
@@ -764,8 +764,8 @@
         "order_id": "34",
         "stop_loss": 1.17728,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17728,
       "take_profit": null
@@ -808,8 +808,8 @@
         "order_id": "36",
         "stop_loss": 1.16765,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16765,
       "take_profit": null
@@ -852,8 +852,8 @@
         "order_id": "38",
         "stop_loss": 1.15973,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15973,
       "take_profit": null
@@ -896,8 +896,8 @@
         "order_id": "40",
         "stop_loss": 1.16534,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16534,
       "take_profit": null
@@ -940,8 +940,8 @@
         "order_id": "42",
         "stop_loss": 1.1649,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1649,
       "take_profit": null
@@ -984,8 +984,8 @@
         "order_id": "44",
         "stop_loss": 1.16052,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16052,
       "take_profit": null
@@ -1028,8 +1028,8 @@
         "order_id": "46",
         "stop_loss": 1.17009,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17009,
       "take_profit": null
@@ -1072,8 +1072,8 @@
         "order_id": "48",
         "stop_loss": 1.16768,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16768,
       "take_profit": null
@@ -1116,8 +1116,8 @@
         "order_id": "50",
         "stop_loss": 1.16949,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16949,
       "take_profit": null
@@ -1160,8 +1160,8 @@
         "order_id": "52",
         "stop_loss": 1.16252,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16252,
       "take_profit": null
@@ -1204,8 +1204,8 @@
         "order_id": "54",
         "stop_loss": 1.15874,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15874,
       "take_profit": null
@@ -1248,8 +1248,8 @@
         "order_id": "56",
         "stop_loss": 1.16065,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16065,
       "take_profit": null
@@ -1292,8 +1292,8 @@
         "order_id": "58",
         "stop_loss": 1.1677,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1677,
       "take_profit": null
@@ -1336,8 +1336,8 @@
         "order_id": "60",
         "stop_loss": 1.16306,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16306,
       "take_profit": null
@@ -1380,8 +1380,8 @@
         "order_id": "62",
         "stop_loss": 1.15971,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15971,
       "take_profit": null
@@ -1424,8 +1424,8 @@
         "order_id": "64",
         "stop_loss": 1.18047,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18047,
       "take_profit": null
@@ -1468,8 +1468,8 @@
         "order_id": "66",
         "stop_loss": 1.15286,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15286,
       "take_profit": null
@@ -1512,8 +1512,8 @@
         "order_id": "68",
         "stop_loss": 1.14641,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14641,
       "take_profit": null
@@ -1556,8 +1556,8 @@
         "order_id": "70",
         "stop_loss": 1.14586,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14586,
       "take_profit": null
@@ -1600,8 +1600,8 @@
         "order_id": "72",
         "stop_loss": 1.15998,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15998,
       "take_profit": null
@@ -1644,8 +1644,8 @@
         "order_id": "74",
         "stop_loss": 1.13615,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13615,
       "take_profit": null
@@ -1688,8 +1688,8 @@
         "order_id": "76",
         "stop_loss": 1.13219,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13219,
       "take_profit": null
@@ -1732,8 +1732,8 @@
         "order_id": "78",
         "stop_loss": 1.13114,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13114,
       "take_profit": null
@@ -1776,8 +1776,8 @@
         "order_id": "80",
         "stop_loss": 1.13157,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13157,
       "take_profit": null
@@ -1820,8 +1820,8 @@
         "order_id": "82",
         "stop_loss": 1.13541,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13541,
       "take_profit": null
@@ -1864,8 +1864,8 @@
         "order_id": "84",
         "stop_loss": 1.13925,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13925,
       "take_profit": null
@@ -1908,8 +1908,8 @@
         "order_id": "86",
         "stop_loss": 1.13911,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13911,
       "take_profit": null
@@ -1952,8 +1952,8 @@
         "order_id": "88",
         "stop_loss": 1.1393,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1393,
       "take_profit": null
@@ -1996,8 +1996,8 @@
         "order_id": "90",
         "stop_loss": 1.12783,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12783,
       "take_profit": null
@@ -2040,8 +2040,8 @@
         "order_id": "92",
         "stop_loss": 1.14162,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14162,
       "take_profit": null
@@ -2084,8 +2084,8 @@
         "order_id": "94",
         "stop_loss": 1.14113,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14113,
       "take_profit": null
@@ -2128,8 +2128,8 @@
         "order_id": "96",
         "stop_loss": 1.14851,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14851,
       "take_profit": null
@@ -2172,8 +2172,8 @@
         "order_id": "98",
         "stop_loss": 1.13897,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13897,
       "take_profit": null
@@ -2216,8 +2216,8 @@
         "order_id": "100",
         "stop_loss": 1.13484,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13484,
       "take_profit": null
@@ -2260,8 +2260,8 @@
         "order_id": "102",
         "stop_loss": 1.13769,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13769,
       "take_profit": null
@@ -2304,8 +2304,8 @@
         "order_id": "104",
         "stop_loss": 1.14246,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14246,
       "take_profit": null
@@ -2348,8 +2348,8 @@
         "order_id": "106",
         "stop_loss": 1.13438,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13438,
       "take_profit": null
@@ -2392,8 +2392,8 @@
         "order_id": "108",
         "stop_loss": 1.13391,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13391,
       "take_profit": null
@@ -2436,8 +2436,8 @@
         "order_id": "110",
         "stop_loss": 1.1285,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1285,
       "take_profit": null
@@ -2480,8 +2480,8 @@
         "order_id": "112",
         "stop_loss": 1.12807,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12807,
       "take_profit": null
@@ -2524,8 +2524,8 @@
         "order_id": "114",
         "stop_loss": 1.13171,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13171,
       "take_profit": null
@@ -2568,8 +2568,8 @@
         "order_id": "116",
         "stop_loss": 1.1359,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1359,
       "take_profit": null
@@ -2612,8 +2612,8 @@
         "order_id": "118",
         "stop_loss": 1.13609,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13609,
       "take_profit": null
@@ -2656,8 +2656,8 @@
         "order_id": "120",
         "stop_loss": 1.13934,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13934,
       "take_profit": null
@@ -2700,8 +2700,8 @@
         "order_id": "122",
         "stop_loss": 1.1243,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1243,
       "take_profit": null
@@ -2744,8 +2744,8 @@
         "order_id": "124",
         "stop_loss": 1.1276,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1276,
       "take_profit": null
@@ -2788,8 +2788,8 @@
         "order_id": "126",
         "stop_loss": 1.13468,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13468,
       "take_profit": null
@@ -2832,8 +2832,8 @@
         "order_id": "128",
         "stop_loss": 1.12313,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12313,
       "take_profit": null
@@ -2876,8 +2876,8 @@
         "order_id": "130",
         "stop_loss": 1.12012,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12012,
       "take_profit": null
@@ -2920,8 +2920,8 @@
         "order_id": "132",
         "stop_loss": 1.12393,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12393,
       "take_profit": null
@@ -2964,8 +2964,8 @@
         "order_id": "134",
         "stop_loss": 1.11525,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11525,
       "take_profit": null
@@ -3008,8 +3008,8 @@
         "order_id": "136",
         "stop_loss": 1.12296,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12296,
       "take_profit": null
@@ -3052,8 +3052,8 @@
         "order_id": "138",
         "stop_loss": 1.11683,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11683,
       "take_profit": null
@@ -3096,8 +3096,8 @@
         "order_id": "140",
         "stop_loss": 1.12233,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12233,
       "take_profit": null
@@ -3140,8 +3140,8 @@
         "order_id": "142",
         "stop_loss": 1.12548,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12548,
       "take_profit": null
@@ -3184,8 +3184,8 @@
         "order_id": "144",
         "stop_loss": 1.12036,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12036,
       "take_profit": null
@@ -3228,8 +3228,8 @@
         "order_id": "146",
         "stop_loss": 1.11869,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11869,
       "take_profit": null
@@ -3272,8 +3272,8 @@
         "order_id": "148",
         "stop_loss": 1.11706,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11706,
       "take_profit": null
@@ -3316,8 +3316,8 @@
         "order_id": "150",
         "stop_loss": 1.11238,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11238,
       "take_profit": null
@@ -3360,8 +3360,8 @@
         "order_id": "152",
         "stop_loss": 1.1185,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1185,
       "take_profit": null
@@ -3404,8 +3404,8 @@
         "order_id": "154",
         "stop_loss": 1.11581,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11581,
       "take_profit": null
@@ -3448,8 +3448,8 @@
         "order_id": "156",
         "stop_loss": 1.12753,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12753,
       "take_profit": null
@@ -3492,8 +3492,8 @@
         "order_id": "158",
         "stop_loss": 1.11991,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11991,
       "take_profit": null
@@ -3536,8 +3536,8 @@
         "order_id": "160",
         "stop_loss": 1.13413,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13413,
       "take_profit": null
@@ -3580,8 +3580,8 @@
         "order_id": "162",
         "stop_loss": 1.12936,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12936,
       "take_profit": null
@@ -3624,8 +3624,8 @@
         "order_id": "164",
         "stop_loss": 1.12242,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12242,
       "take_profit": null
@@ -3668,8 +3668,8 @@
         "order_id": "166",
         "stop_loss": 1.1249,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1249,
       "take_profit": null
@@ -3712,8 +3712,8 @@
         "order_id": "168",
         "stop_loss": 1.11616,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11616,
       "take_profit": null
@@ -3756,8 +3756,8 @@
         "order_id": "170",
         "stop_loss": 1.1168,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1168,
       "take_profit": null
@@ -3800,8 +3800,8 @@
         "order_id": "172",
         "stop_loss": 1.1145,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1145,
       "take_profit": null
@@ -3844,8 +3844,8 @@
         "order_id": "174",
         "stop_loss": 1.11828,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11828,
       "take_profit": null
@@ -3888,8 +3888,8 @@
         "order_id": "176",
         "stop_loss": 1.10852,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10852,
       "take_profit": null
@@ -3932,8 +3932,8 @@
         "order_id": "178",
         "stop_loss": 1.10261,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10261,
       "take_profit": null
@@ -3976,8 +3976,8 @@
         "order_id": "180",
         "stop_loss": 1.09619,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09619,
       "take_profit": null
@@ -4020,8 +4020,8 @@
         "order_id": "182",
         "stop_loss": 1.10155,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10155,
       "take_profit": null
@@ -4064,8 +4064,8 @@
         "order_id": "184",
         "stop_loss": 1.09823,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09823,
       "take_profit": null
@@ -4108,8 +4108,8 @@
         "order_id": "186",
         "stop_loss": 1.09325,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09325,
       "take_profit": null
@@ -4152,8 +4152,8 @@
         "order_id": "188",
         "stop_loss": 1.09737,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09737,
       "take_profit": null
@@ -4196,8 +4196,8 @@
         "order_id": "190",
         "stop_loss": 1.09701,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09701,
       "take_profit": null
@@ -4240,8 +4240,8 @@
         "order_id": "192",
         "stop_loss": 1.10118,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10118,
       "take_profit": null
@@ -4284,8 +4284,8 @@
         "order_id": "194",
         "stop_loss": 1.11284,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11284,
       "take_profit": null
@@ -4328,8 +4328,8 @@
         "order_id": "196",
         "stop_loss": 1.10911,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10911,
       "take_profit": null
@@ -4372,8 +4372,8 @@
         "order_id": "198",
         "stop_loss": 1.10618,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10618,
       "take_profit": null
@@ -4416,8 +4416,8 @@
         "order_id": "200",
         "stop_loss": 1.10162,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10162,
       "take_profit": null
@@ -4460,8 +4460,8 @@
         "order_id": "202",
         "stop_loss": 1.10702,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10702,
       "take_profit": null
@@ -4504,8 +4504,8 @@
         "order_id": "204",
         "stop_loss": 1.10725,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10725,
       "take_profit": null
@@ -4548,8 +4548,8 @@
         "order_id": "206",
         "stop_loss": 1.09916,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09916,
       "take_profit": null
@@ -4592,8 +4592,8 @@
         "order_id": "208",
         "stop_loss": 1.10986,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10986,
       "take_profit": null
@@ -4636,8 +4636,8 @@
         "order_id": "210",
         "stop_loss": 1.10692,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10692,
       "take_profit": null
@@ -4680,8 +4680,8 @@
         "order_id": "212",
         "stop_loss": 1.10799,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10799,
       "take_profit": null
@@ -4724,8 +4724,8 @@
         "order_id": "214",
         "stop_loss": 1.11585,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11585,
       "take_profit": null
@@ -4768,8 +4768,8 @@
         "order_id": "216",
         "stop_loss": 1.11887,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11887,
       "take_profit": null
@@ -4812,8 +4812,8 @@
         "order_id": "218",
         "stop_loss": 1.11521,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11521,
       "take_profit": null
@@ -4856,8 +4856,8 @@
         "order_id": "220",
         "stop_loss": 1.10995,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10995,
       "take_profit": null
@@ -4900,8 +4900,8 @@
         "order_id": "222",
         "stop_loss": 1.11236,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11236,
       "take_profit": null
@@ -4944,8 +4944,8 @@
         "order_id": "224",
         "stop_loss": 1.11551,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11551,
       "take_profit": null
@@ -4988,8 +4988,8 @@
         "order_id": "226",
         "stop_loss": 1.11126,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11126,
       "take_profit": null
@@ -5032,8 +5032,8 @@
         "order_id": "228",
         "stop_loss": 1.10836,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10836,
       "take_profit": null
@@ -5076,8 +5076,8 @@
         "order_id": "230",
         "stop_loss": 1.10625,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10625,
       "take_profit": null
@@ -5120,8 +5120,8 @@
         "order_id": "232",
         "stop_loss": 1.09977,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09977,
       "take_profit": null
@@ -5164,8 +5164,8 @@
         "order_id": "234",
         "stop_loss": 1.10238,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10238,
       "take_profit": null
@@ -5208,8 +5208,8 @@
         "order_id": "236",
         "stop_loss": 1.10724,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10724,
       "take_profit": null
@@ -5252,8 +5252,8 @@
         "order_id": "238",
         "stop_loss": 1.09577,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09577,
       "take_profit": null
@@ -5296,8 +5296,8 @@
         "order_id": "240",
         "stop_loss": 1.0905,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0905,
       "take_profit": null
@@ -5340,8 +5340,8 @@
         "order_id": "242",
         "stop_loss": 1.07978,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07978,
       "take_profit": null
@@ -5384,8 +5384,8 @@
         "order_id": "244",
         "stop_loss": 1.08133,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08133,
       "take_profit": null
@@ -5428,8 +5428,8 @@
         "order_id": "246",
         "stop_loss": 1.09792,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09792,
       "take_profit": null
@@ -5472,8 +5472,8 @@
         "order_id": "248",
         "stop_loss": 1.11483,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11483,
       "take_profit": null
@@ -5516,8 +5516,8 @@
         "order_id": "250",
         "stop_loss": 1.09739,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09739,
       "take_profit": null
@@ -5560,8 +5560,8 @@
         "order_id": "252",
         "stop_loss": 1.09123,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09123,
       "take_profit": null
@@ -5604,8 +5604,8 @@
         "order_id": "254",
         "stop_loss": 1.08462,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08462,
       "take_profit": null
@@ -5648,8 +5648,8 @@
         "order_id": "256",
         "stop_loss": 1.08595,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08595,
       "take_profit": null
@@ -5692,8 +5692,8 @@
         "order_id": "258",
         "stop_loss": 1.08627,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08627,
       "take_profit": null
@@ -5736,8 +5736,8 @@
         "order_id": "260",
         "stop_loss": 1.08737,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08737,
       "take_profit": null
@@ -5780,8 +5780,8 @@
         "order_id": "262",
         "stop_loss": 1.08629,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08629,
       "take_profit": null
@@ -5824,8 +5824,8 @@
         "order_id": "264",
         "stop_loss": 1.08327,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08327,
       "take_profit": null
@@ -5868,8 +5868,8 @@
         "order_id": "266",
         "stop_loss": 1.08364,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08364,
       "take_profit": null
@@ -5912,8 +5912,8 @@
         "order_id": "268",
         "stop_loss": 1.09698,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09698,
       "take_profit": null
@@ -5956,8 +5956,8 @@
         "order_id": "270",
         "stop_loss": 1.1207,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1207,
       "take_profit": null
@@ -6000,8 +6000,8 @@
         "order_id": "272",
         "stop_loss": 1.13096,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13096,
       "take_profit": null
@@ -6044,8 +6044,8 @@
         "order_id": "274",
         "stop_loss": 1.12728,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12728,
       "take_profit": null
@@ -6088,8 +6088,8 @@
         "order_id": "276",
         "stop_loss": 1.12207,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12207,
       "take_profit": null
@@ -6132,8 +6132,8 @@
         "order_id": "278",
         "stop_loss": 1.12271,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12271,
       "take_profit": null
@@ -6176,8 +6176,8 @@
         "order_id": "280",
         "stop_loss": 1.12721,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12721,
       "take_profit": null
@@ -6220,8 +6220,8 @@
         "order_id": "282",
         "stop_loss": 1.13293,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13293,
       "take_profit": null
@@ -6264,8 +6264,8 @@
         "order_id": "284",
         "stop_loss": 1.13091,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13091,
       "take_profit": null
@@ -6308,8 +6308,8 @@
         "order_id": "286",
         "stop_loss": 1.13455,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13455,
       "take_profit": null
@@ -6352,8 +6352,8 @@
         "order_id": "288",
         "stop_loss": 1.13696,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13696,
       "take_profit": null
@@ -6396,8 +6396,8 @@
         "order_id": "290",
         "stop_loss": 1.14186,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14186,
       "take_profit": null
@@ -6440,8 +6440,8 @@
         "order_id": "292",
         "stop_loss": 1.14244,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14244,
       "take_profit": null
@@ -6484,8 +6484,8 @@
         "order_id": "294",
         "stop_loss": 1.1442,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1442,
       "take_profit": null
@@ -6528,8 +6528,8 @@
         "order_id": "296",
         "stop_loss": 1.17373,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17373,
       "take_profit": null
@@ -6572,8 +6572,8 @@
         "order_id": "298",
         "stop_loss": 1.17305,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17305,
       "take_profit": null
@@ -6616,8 +6616,8 @@
         "order_id": "300",
         "stop_loss": 1.19453,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19453,
       "take_profit": null
@@ -6660,8 +6660,8 @@
         "order_id": "302",
         "stop_loss": 1.18016,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18016,
       "take_profit": null
@@ -6704,8 +6704,8 @@
         "order_id": "304",
         "stop_loss": 1.18348,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18348,
       "take_profit": null
@@ -6748,8 +6748,8 @@
         "order_id": "306",
         "stop_loss": 1.19768,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19768,
       "take_profit": null
@@ -6792,8 +6792,8 @@
         "order_id": "308",
         "stop_loss": 1.1863,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1863,
       "take_profit": null
@@ -6836,8 +6836,8 @@
         "order_id": "310",
         "stop_loss": 1.1831,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1831,
       "take_profit": null
@@ -6880,8 +6880,8 @@
         "order_id": "312",
         "stop_loss": 1.17686,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17686,
       "take_profit": null
@@ -6924,8 +6924,8 @@
         "order_id": "314",
         "stop_loss": 1.16642,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16642,
       "take_profit": null
@@ -6968,8 +6968,8 @@
         "order_id": "316",
         "stop_loss": 1.17068,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17068,
       "take_profit": null
@@ -7012,8 +7012,8 @@
         "order_id": "318",
         "stop_loss": 1.17698,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17698,
       "take_profit": null
@@ -7056,8 +7056,8 @@
         "order_id": "320",
         "stop_loss": 1.17581,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17581,
       "take_profit": null
@@ -7100,8 +7100,8 @@
         "order_id": "322",
         "stop_loss": 1.18335,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18335,
       "take_profit": null
@@ -7144,8 +7144,8 @@
         "order_id": "324",
         "stop_loss": 1.18483,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18483,
       "take_profit": null
@@ -7188,8 +7188,8 @@
         "order_id": "326",
         "stop_loss": 1.17355,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17355,
       "take_profit": null
@@ -7232,8 +7232,8 @@
         "order_id": "328",
         "stop_loss": 1.18903,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18903,
       "take_profit": null
@@ -7276,8 +7276,8 @@
         "order_id": "330",
         "stop_loss": 1.18276,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18276,
       "take_profit": null
@@ -7320,8 +7320,8 @@
         "order_id": "332",
         "stop_loss": 1.18815,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18815,
       "take_profit": null
@@ -7364,8 +7364,8 @@
         "order_id": "334",
         "stop_loss": 1.19095,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19095,
       "take_profit": null
@@ -7408,8 +7408,8 @@
         "order_id": "336",
         "stop_loss": 1.19952,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19952,
       "take_profit": null
@@ -7452,8 +7452,8 @@
         "order_id": "338",
         "stop_loss": 1.21388,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21388,
       "take_profit": null
@@ -7496,8 +7496,8 @@
         "order_id": "340",
         "stop_loss": 1.21083,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21083,
       "take_profit": null
@@ -7540,8 +7540,8 @@
         "order_id": "342",
         "stop_loss": 1.21545,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21545,
       "take_profit": null
@@ -7584,8 +7584,8 @@
         "order_id": "344",
         "stop_loss": 1.22785,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.22785,
       "take_profit": null
@@ -7628,8 +7628,8 @@
         "order_id": "346",
         "stop_loss": 1.2278,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.2278,
       "take_profit": null
@@ -7672,8 +7672,8 @@
         "order_id": "348",
         "stop_loss": 1.2106,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.2106,
       "take_profit": null
@@ -7716,8 +7716,8 @@
         "order_id": "350",
         "stop_loss": 1.21376,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21376,
       "take_profit": null
@@ -7760,8 +7760,8 @@
         "order_id": "352",
         "stop_loss": 1.21356,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21356,
       "take_profit": null
@@ -7804,8 +7804,8 @@
         "order_id": "354",
         "stop_loss": 1.21469,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21469,
       "take_profit": null
@@ -7848,8 +7848,8 @@
         "order_id": "356",
         "stop_loss": 1.19858,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19858,
       "take_profit": null
@@ -7892,8 +7892,8 @@
         "order_id": "358",
         "stop_loss": 1.20905,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.20905,
       "take_profit": null
@@ -7936,8 +7936,8 @@
         "order_id": "360",
         "stop_loss": 1.2108,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.2108,
       "take_profit": null
@@ -7980,8 +7980,8 @@
         "order_id": "362",
         "stop_loss": 1.21308,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21308,
       "take_profit": null
@@ -8024,8 +8024,8 @@
         "order_id": "364",
         "stop_loss": 1.19238,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19238,
       "take_profit": null
@@ -8068,8 +8068,8 @@
         "order_id": "366",
         "stop_loss": 1.19079,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19079,
       "take_profit": null
@@ -8112,8 +8112,8 @@
         "order_id": "368",
         "stop_loss": 1.18017,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18017,
       "take_profit": null
@@ -8156,8 +8156,8 @@
         "order_id": "370",
         "stop_loss": 1.17794,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17794,
       "take_profit": null
@@ -8200,8 +8200,8 @@
         "order_id": "372",
         "stop_loss": 1.1784,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1784,
       "take_profit": null
@@ -8244,8 +8244,8 @@
         "order_id": "374",
         "stop_loss": 1.20301,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.20301,
       "take_profit": null
@@ -8288,8 +8288,8 @@
         "order_id": "376",
         "stop_loss": 1.20724,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.20724,
       "take_profit": null
@@ -8332,8 +8332,8 @@
         "order_id": "378",
         "stop_loss": 1.20762,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.20762,
       "take_profit": null
@@ -8376,8 +8376,8 @@
         "order_id": "380",
         "stop_loss": 1.21541,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21541,
       "take_profit": null
@@ -8420,8 +8420,8 @@
         "order_id": "382",
         "stop_loss": 1.2094,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.2094,
       "take_profit": null
@@ -8464,8 +8464,8 @@
         "order_id": "384",
         "stop_loss": 1.21497,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21497,
       "take_profit": null
@@ -8508,8 +8508,8 @@
         "order_id": "386",
         "stop_loss": 1.22314,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.22314,
       "take_profit": null
@@ -8552,8 +8552,8 @@
         "order_id": "388",
         "stop_loss": 1.21903,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21903,
       "take_profit": null
@@ -8596,8 +8596,8 @@
         "order_id": "390",
         "stop_loss": 1.22071,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.22071,
       "take_profit": null
@@ -8640,8 +8640,8 @@
         "order_id": "392",
         "stop_loss": 1.21554,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21554,
       "take_profit": null
@@ -8684,8 +8684,8 @@
         "order_id": "394",
         "stop_loss": 1.21258,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.21258,
       "take_profit": null
@@ -8728,8 +8728,8 @@
         "order_id": "396",
         "stop_loss": 1.18917,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18917,
       "take_profit": null
@@ -8772,8 +8772,8 @@
         "order_id": "398",
         "stop_loss": 1.18049,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18049,
       "take_profit": null
@@ -8816,8 +8816,8 @@
         "order_id": "400",
         "stop_loss": 1.17641,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17641,
       "take_profit": null
@@ -8860,8 +8860,8 @@
         "order_id": "402",
         "stop_loss": 1.17696,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17696,
       "take_profit": null
@@ -8904,8 +8904,8 @@
         "order_id": "404",
         "stop_loss": 1.17949,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17949,
       "take_profit": null
@@ -8948,8 +8948,8 @@
         "order_id": "406",
         "stop_loss": 1.18731,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18731,
       "take_profit": null
@@ -8992,8 +8992,8 @@
         "order_id": "408",
         "stop_loss": 1.18738,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18738,
       "take_profit": null
@@ -9036,8 +9036,8 @@
         "order_id": "410",
         "stop_loss": 1.1872,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1872,
       "take_profit": null
@@ -9080,8 +9080,8 @@
         "order_id": "412",
         "stop_loss": 1.17821,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17821,
       "take_profit": null
@@ -9124,8 +9124,8 @@
         "order_id": "414",
         "stop_loss": 1.1772,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1772,
       "take_profit": null
@@ -9168,8 +9168,8 @@
         "order_id": "416",
         "stop_loss": 1.17294,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17294,
       "take_profit": null
@@ -9212,8 +9212,8 @@
         "order_id": "418",
         "stop_loss": 1.17534,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17534,
       "take_profit": null
@@ -9256,8 +9256,8 @@
         "order_id": "420",
         "stop_loss": 1.18146,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18146,
       "take_profit": null
@@ -9300,8 +9300,8 @@
         "order_id": "422",
         "stop_loss": 1.18932,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18932,
       "take_profit": null
@@ -9344,8 +9344,8 @@
         "order_id": "424",
         "stop_loss": 1.18258,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18258,
       "take_profit": null
@@ -9388,8 +9388,8 @@
         "order_id": "426",
         "stop_loss": 1.17281,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17281,
       "take_profit": null
@@ -9432,8 +9432,8 @@
         "order_id": "428",
         "stop_loss": 1.16376,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16376,
       "take_profit": null
@@ -9476,8 +9476,8 @@
         "order_id": "430",
         "stop_loss": 1.16094,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16094,
       "take_profit": null
@@ -9520,8 +9520,8 @@
         "order_id": "432",
         "stop_loss": 1.16457,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16457,
       "take_profit": null
@@ -9564,8 +9564,8 @@
         "order_id": "434",
         "stop_loss": 1.15495,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15495,
       "take_profit": null
@@ -9608,8 +9608,8 @@
         "order_id": "436",
         "stop_loss": 1.15727,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15727,
       "take_profit": null
@@ -9652,8 +9652,8 @@
         "order_id": "438",
         "stop_loss": 1.15935,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15935,
       "take_profit": null
@@ -9696,8 +9696,8 @@
         "order_id": "440",
         "stop_loss": 1.15578,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15578,
       "take_profit": null
@@ -9740,8 +9740,8 @@
         "order_id": "442",
         "stop_loss": 1.14358,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14358,
       "take_profit": null
@@ -9784,8 +9784,8 @@
         "order_id": "444",
         "stop_loss": 1.12925,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12925,
       "take_profit": null
@@ -9828,8 +9828,8 @@
         "order_id": "446",
         "stop_loss": 1.13397,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13397,
       "take_profit": null
@@ -9872,8 +9872,8 @@
         "order_id": "448",
         "stop_loss": 1.13392,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13392,
       "take_profit": null
@@ -9916,8 +9916,8 @@
         "order_id": "450",
         "stop_loss": 1.12986,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12986,
       "take_profit": null
@@ -9960,8 +9960,8 @@
         "order_id": "452",
         "stop_loss": 1.12918,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12918,
       "take_profit": null
@@ -10004,8 +10004,8 @@
         "order_id": "454",
         "stop_loss": 1.12879,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12879,
       "take_profit": null
@@ -10048,8 +10048,8 @@
         "order_id": "456",
         "stop_loss": 1.12903,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12903,
       "take_profit": null
@@ -10092,8 +10092,8 @@
         "order_id": "458",
         "stop_loss": 1.13078,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13078,
       "take_profit": null
@@ -10136,8 +10136,8 @@
         "order_id": "460",
         "stop_loss": 1.13343,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13343,
       "take_profit": null
@@ -10180,8 +10180,8 @@
         "order_id": "462",
         "stop_loss": 1.13306,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13306,
       "take_profit": null
@@ -10224,8 +10224,8 @@
         "order_id": "464",
         "stop_loss": 1.13599,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13599,
       "take_profit": null
@@ -10268,8 +10268,8 @@
         "order_id": "466",
         "stop_loss": 1.13064,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13064,
       "take_profit": null
@@ -10312,8 +10312,8 @@
         "order_id": "468",
         "stop_loss": 1.11928,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11928,
       "take_profit": null
@@ -10356,8 +10356,8 @@
         "order_id": "470",
         "stop_loss": 1.13172,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13172,
       "take_profit": null
@@ -10400,8 +10400,8 @@
         "order_id": "472",
         "stop_loss": 1.13855,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13855,
       "take_profit": null
@@ -10444,8 +10444,8 @@
         "order_id": "474",
         "stop_loss": 1.13876,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13876,
       "take_profit": null
@@ -10488,8 +10488,8 @@
         "order_id": "476",
         "stop_loss": 1.11494,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11494,
       "take_profit": null
@@ -10532,8 +10532,8 @@
         "order_id": "478",
         "stop_loss": 1.10453,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10453,
       "take_profit": null
@@ -10576,8 +10576,8 @@
         "order_id": "480",
         "stop_loss": 1.10228,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10228,
       "take_profit": null
@@ -10620,8 +10620,8 @@
         "order_id": "482",
         "stop_loss": 1.09834,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09834,
       "take_profit": null
@@ -10665,7 +10665,7 @@
         "stop_loss": 1.10021,
         "take_profit": null,
         "swap": 7.41,
-        "commission": null
+        "commission": 0.0
       },
       "stop_loss": 1.10021,
       "take_profit": null
@@ -10708,8 +10708,8 @@
         "order_id": "486",
         "stop_loss": 1.09568,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09568,
       "take_profit": null
@@ -10752,8 +10752,8 @@
         "order_id": "488",
         "stop_loss": 1.11186,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11186,
       "take_profit": null
@@ -10796,8 +10796,8 @@
         "order_id": "490",
         "stop_loss": 1.09263,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09263,
       "take_profit": null
@@ -10840,8 +10840,8 @@
         "order_id": "492",
         "stop_loss": 1.08548,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08548,
       "take_profit": null
@@ -10884,8 +10884,8 @@
         "order_id": "494",
         "stop_loss": 1.08402,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08402,
       "take_profit": null
@@ -10928,8 +10928,8 @@
         "order_id": "496",
         "stop_loss": 1.05615,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05615,
       "take_profit": null
@@ -10972,8 +10972,8 @@
         "order_id": "498",
         "stop_loss": 1.07234,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07234,
       "take_profit": null
@@ -11016,8 +11016,8 @@
         "order_id": "500",
         "stop_loss": 1.06664,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06664,
       "take_profit": null
@@ -11060,8 +11060,8 @@
         "order_id": "502",
         "stop_loss": 1.0562,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0562,
       "take_profit": null
@@ -11104,8 +11104,8 @@
         "order_id": "504",
         "stop_loss": 1.05362,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05362,
       "take_profit": null
@@ -11148,8 +11148,8 @@
         "order_id": "506",
         "stop_loss": 1.00541,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.00541,
       "take_profit": null
@@ -11192,8 +11192,8 @@
         "order_id": "508",
         "stop_loss": 1.01435,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.01435,
       "take_profit": null
@@ -11236,8 +11236,8 @@
         "order_id": "510",
         "stop_loss": 1.01834,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.01834,
       "take_profit": null
@@ -11280,8 +11280,8 @@
         "order_id": "512",
         "stop_loss": 1.02453,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.02453,
       "take_profit": null
@@ -11324,8 +11324,8 @@
         "order_id": "514",
         "stop_loss": 1.02226,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.02226,
       "take_profit": null
@@ -11368,8 +11368,8 @@
         "order_id": "516",
         "stop_loss": 1.01861,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.01861,
       "take_profit": null
@@ -11412,8 +11412,8 @@
         "order_id": "518",
         "stop_loss": 1.03231,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.03231,
       "take_profit": null
@@ -11456,8 +11456,8 @@
         "order_id": "520",
         "stop_loss": 1.02693,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.02693,
       "take_profit": null
@@ -11500,8 +11500,8 @@
         "order_id": "522",
         "stop_loss": 1.02216,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.02216,
       "take_profit": null
@@ -11544,8 +11544,8 @@
         "order_id": "524",
         "stop_loss": 1.01544,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.01544,
       "take_profit": null
@@ -11588,8 +11588,8 @@
         "order_id": "526",
         "stop_loss": 0.99907,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.99907,
       "take_profit": null
@@ -11632,8 +11632,8 @@
         "order_id": "528",
         "stop_loss": 0.99704,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.99704,
       "take_profit": null
@@ -11676,8 +11676,8 @@
         "order_id": "530",
         "stop_loss": 1.00602,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.00602,
       "take_profit": null
@@ -11720,8 +11720,8 @@
         "order_id": "532",
         "stop_loss": 1.00026,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.00026,
       "take_profit": null
@@ -11764,8 +11764,8 @@
         "order_id": "534",
         "stop_loss": 0.99856,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.99856,
       "take_profit": null
@@ -11808,8 +11808,8 @@
         "order_id": "536",
         "stop_loss": 0.99826,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.99826,
       "take_profit": null
@@ -11852,8 +11852,8 @@
         "order_id": "538",
         "stop_loss": 0.99695,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.99695,
       "take_profit": null
@@ -11896,8 +11896,8 @@
         "order_id": "540",
         "stop_loss": 0.97598,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.97598,
       "take_profit": null
@@ -11940,8 +11940,8 @@
         "order_id": "542",
         "stop_loss": 0.95985,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.95985,
       "take_profit": null
@@ -11984,8 +11984,8 @@
         "order_id": "544",
         "stop_loss": 0.97797,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.97797,
       "take_profit": null
@@ -12028,8 +12028,8 @@
         "order_id": "546",
         "stop_loss": 0.99214,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.99214,
       "take_profit": null
@@ -12072,8 +12072,8 @@
         "order_id": "548",
         "stop_loss": 0.97018,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.97018,
       "take_profit": null
@@ -12116,8 +12116,8 @@
         "order_id": "550",
         "stop_loss": 0.96718,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.96718,
       "take_profit": null
@@ -12160,8 +12160,8 @@
         "order_id": "552",
         "stop_loss": 0.9791,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.9791,
       "take_profit": null
@@ -12204,8 +12204,8 @@
         "order_id": "554",
         "stop_loss": 0.98057,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.98057,
       "take_profit": null
@@ -12248,8 +12248,8 @@
         "order_id": "556",
         "stop_loss": 0.97728,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.97728,
       "take_profit": null
@@ -12292,8 +12292,8 @@
         "order_id": "558",
         "stop_loss": 0.99418,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.99418,
       "take_profit": null
@@ -12336,8 +12336,8 @@
         "order_id": "560",
         "stop_loss": 0.99042,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.99042,
       "take_profit": null
@@ -12380,8 +12380,8 @@
         "order_id": "562",
         "stop_loss": 0.98978,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 0.98978,
       "take_profit": null
@@ -12424,8 +12424,8 @@
         "order_id": "564",
         "stop_loss": 1.00119,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.00119,
       "take_profit": null
@@ -12468,8 +12468,8 @@
         "order_id": "566",
         "stop_loss": 1.00226,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.00226,
       "take_profit": null
@@ -12512,8 +12512,8 @@
         "order_id": "568",
         "stop_loss": 1.01472,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.01472,
       "take_profit": null
@@ -12556,8 +12556,8 @@
         "order_id": "570",
         "stop_loss": 1.04081,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04081,
       "take_profit": null
@@ -12600,8 +12600,8 @@
         "order_id": "572",
         "stop_loss": 1.03454,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.03454,
       "take_profit": null
@@ -12644,8 +12644,8 @@
         "order_id": "574",
         "stop_loss": 1.03665,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.03665,
       "take_profit": null
@@ -12688,8 +12688,8 @@
         "order_id": "576",
         "stop_loss": 1.04336,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04336,
       "take_profit": null
@@ -12732,8 +12732,8 @@
         "order_id": "578",
         "stop_loss": 1.03607,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.03607,
       "take_profit": null
@@ -12776,8 +12776,8 @@
         "order_id": "580",
         "stop_loss": 1.05557,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05557,
       "take_profit": null
@@ -12820,8 +12820,8 @@
         "order_id": "582",
         "stop_loss": 1.05465,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05465,
       "take_profit": null
@@ -12864,8 +12864,8 @@
         "order_id": "584",
         "stop_loss": 1.06509,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06509,
       "take_profit": null
@@ -12908,8 +12908,8 @@
         "order_id": "586",
         "stop_loss": 1.06864,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06864,
       "take_profit": null
@@ -12952,8 +12952,8 @@
         "order_id": "588",
         "stop_loss": 1.06057,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06057,
       "take_profit": null
@@ -12996,8 +12996,8 @@
         "order_id": "590",
         "stop_loss": 1.06295,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06295,
       "take_profit": null
@@ -13040,8 +13040,8 @@
         "order_id": "592",
         "stop_loss": 1.06245,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06245,
       "take_profit": null
@@ -13084,8 +13084,8 @@
         "order_id": "594",
         "stop_loss": 1.05745,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05745,
       "take_profit": null
@@ -13128,8 +13128,8 @@
         "order_id": "596",
         "stop_loss": 1.08107,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08107,
       "take_profit": null
@@ -13172,8 +13172,8 @@
         "order_id": "598",
         "stop_loss": 1.0856,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0856,
       "take_profit": null
@@ -13216,8 +13216,8 @@
         "order_id": "600",
         "stop_loss": 1.08227,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08227,
       "take_profit": null
@@ -13260,8 +13260,8 @@
         "order_id": "602",
         "stop_loss": 1.08629,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08629,
       "take_profit": null
@@ -13304,8 +13304,8 @@
         "order_id": "604",
         "stop_loss": 1.08927,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08927,
       "take_profit": null
@@ -13348,8 +13348,8 @@
         "order_id": "606",
         "stop_loss": 1.07328,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07328,
       "take_profit": null
@@ -13392,8 +13392,8 @@
         "order_id": "608",
         "stop_loss": 1.06699,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06699,
       "take_profit": null
@@ -13436,8 +13436,8 @@
         "order_id": "610",
         "stop_loss": 1.06432,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06432,
       "take_profit": null
@@ -13480,8 +13480,8 @@
         "order_id": "612",
         "stop_loss": 1.05432,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05432,
       "take_profit": null
@@ -13524,8 +13524,8 @@
         "order_id": "614",
         "stop_loss": 1.0617,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0617,
       "take_profit": null
@@ -13568,8 +13568,8 @@
         "order_id": "616",
         "stop_loss": 1.06545,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06545,
       "take_profit": null
@@ -13612,8 +13612,8 @@
         "order_id": "618",
         "stop_loss": 1.05546,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05546,
       "take_profit": null
@@ -13656,8 +13656,8 @@
         "order_id": "620",
         "stop_loss": 1.09375,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09375,
       "take_profit": null
@@ -13700,8 +13700,8 @@
         "order_id": "622",
         "stop_loss": 1.08988,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08988,
       "take_profit": null
@@ -13744,8 +13744,8 @@
         "order_id": "624",
         "stop_loss": 1.0966,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0966,
       "take_profit": null
@@ -13788,8 +13788,8 @@
         "order_id": "626",
         "stop_loss": 1.09748,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09748,
       "take_profit": null
@@ -13832,8 +13832,8 @@
         "order_id": "628",
         "stop_loss": 1.10174,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10174,
       "take_profit": null
@@ -13876,8 +13876,8 @@
         "order_id": "630",
         "stop_loss": 1.10146,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10146,
       "take_profit": null
@@ -13920,8 +13920,8 @@
         "order_id": "632",
         "stop_loss": 1.10201,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10201,
       "take_profit": null
@@ -13964,8 +13964,8 @@
         "order_id": "634",
         "stop_loss": 1.09687,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09687,
       "take_profit": null
@@ -14008,8 +14008,8 @@
         "order_id": "636",
         "stop_loss": 1.10368,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10368,
       "take_profit": null
@@ -14052,8 +14052,8 @@
         "order_id": "638",
         "stop_loss": 1.07865,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07865,
       "take_profit": null
@@ -14096,8 +14096,8 @@
         "order_id": "640",
         "stop_loss": 1.07852,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07852,
       "take_profit": null
@@ -14140,8 +14140,8 @@
         "order_id": "642",
         "stop_loss": 1.07264,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07264,
       "take_profit": null
@@ -14184,8 +14184,8 @@
         "order_id": "644",
         "stop_loss": 1.06966,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06966,
       "take_profit": null
@@ -14228,8 +14228,8 @@
         "order_id": "646",
         "stop_loss": 1.07177,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07177,
       "take_profit": null
@@ -14272,8 +14272,8 @@
         "order_id": "648",
         "stop_loss": 1.07561,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07561,
       "take_profit": null
@@ -14316,8 +14316,8 @@
         "order_id": "650",
         "stop_loss": 1.07635,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07635,
       "take_profit": null
@@ -14360,8 +14360,8 @@
         "order_id": "652",
         "stop_loss": 1.07984,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07984,
       "take_profit": null
@@ -14404,8 +14404,8 @@
         "order_id": "654",
         "stop_loss": 1.09255,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09255,
       "take_profit": null
@@ -14448,8 +14448,8 @@
         "order_id": "656",
         "stop_loss": 1.0962,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0962,
       "take_profit": null
@@ -14492,8 +14492,8 @@
         "order_id": "658",
         "stop_loss": 1.0874,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0874,
       "take_profit": null
@@ -14536,8 +14536,8 @@
         "order_id": "660",
         "stop_loss": 1.08904,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08904,
       "take_profit": null
@@ -14580,8 +14580,8 @@
         "order_id": "662",
         "stop_loss": 1.08728,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08728,
       "take_profit": null
@@ -14624,8 +14624,8 @@
         "order_id": "664",
         "stop_loss": 1.10836,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10836,
       "take_profit": null
@@ -14668,8 +14668,8 @@
         "order_id": "666",
         "stop_loss": 1.12129,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12129,
       "take_profit": null
@@ -14712,8 +14712,8 @@
         "order_id": "668",
         "stop_loss": 1.10136,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10136,
       "take_profit": null
@@ -14756,8 +14756,8 @@
         "order_id": "670",
         "stop_loss": 1.09588,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09588,
       "take_profit": null
@@ -14800,8 +14800,8 @@
         "order_id": "672",
         "stop_loss": 1.1023,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1023,
       "take_profit": null
@@ -14844,8 +14844,8 @@
         "order_id": "674",
         "stop_loss": 1.09071,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09071,
       "take_profit": null
@@ -14888,8 +14888,8 @@
         "order_id": "676",
         "stop_loss": 1.08615,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08615,
       "take_profit": null
@@ -14932,8 +14932,8 @@
         "order_id": "678",
         "stop_loss": 1.08578,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08578,
       "take_profit": null
@@ -14976,8 +14976,8 @@
         "order_id": "680",
         "stop_loss": 1.07868,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07868,
       "take_profit": null
@@ -15020,8 +15020,8 @@
         "order_id": "682",
         "stop_loss": 1.07425,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07425,
       "take_profit": null
@@ -15064,8 +15064,8 @@
         "order_id": "684",
         "stop_loss": 1.07224,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07224,
       "take_profit": null
@@ -15108,8 +15108,8 @@
         "order_id": "686",
         "stop_loss": 1.07359,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07359,
       "take_profit": null
@@ -15152,8 +15152,8 @@
         "order_id": "688",
         "stop_loss": 1.07067,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07067,
       "take_profit": null
@@ -15196,8 +15196,8 @@
         "order_id": "690",
         "stop_loss": 1.06515,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06515,
       "take_profit": null
@@ -15240,8 +15240,8 @@
         "order_id": "692",
         "stop_loss": 1.06085,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06085,
       "take_profit": null
@@ -15284,8 +15284,8 @@
         "order_id": "694",
         "stop_loss": 1.0527,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0527,
       "take_profit": null
@@ -15328,8 +15328,8 @@
         "order_id": "696",
         "stop_loss": 1.05169,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05169,
       "take_profit": null
@@ -15372,8 +15372,8 @@
         "order_id": "698",
         "stop_loss": 1.05045,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05045,
       "take_profit": null
@@ -15416,8 +15416,8 @@
         "order_id": "700",
         "stop_loss": 1.05156,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05156,
       "take_profit": null
@@ -15460,8 +15460,8 @@
         "order_id": "702",
         "stop_loss": 1.05717,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05717,
       "take_profit": null
@@ -15504,8 +15504,8 @@
         "order_id": "704",
         "stop_loss": 1.05525,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05525,
       "take_profit": null
@@ -15548,8 +15548,8 @@
         "order_id": "706",
         "stop_loss": 1.06016,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06016,
       "take_profit": null
@@ -15592,8 +15592,8 @@
         "order_id": "708",
         "stop_loss": 1.06015,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06015,
       "take_profit": null
@@ -15636,8 +15636,8 @@
         "order_id": "710",
         "stop_loss": 1.06856,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06856,
       "take_profit": null
@@ -15680,8 +15680,8 @@
         "order_id": "712",
         "stop_loss": 1.07052,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07052,
       "take_profit": null
@@ -15724,8 +15724,8 @@
         "order_id": "714",
         "stop_loss": 1.0676,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0676,
       "take_profit": null
@@ -15768,8 +15768,8 @@
         "order_id": "716",
         "stop_loss": 1.08158,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08158,
       "take_profit": null
@@ -15812,8 +15812,8 @@
         "order_id": "718",
         "stop_loss": 1.08698,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08698,
       "take_profit": null
@@ -15856,8 +15856,8 @@
         "order_id": "720",
         "stop_loss": 1.08701,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08701,
       "take_profit": null
@@ -15900,8 +15900,8 @@
         "order_id": "722",
         "stop_loss": 1.09262,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09262,
       "take_profit": null
@@ -15944,8 +15944,8 @@
         "order_id": "724",
         "stop_loss": 1.07566,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07566,
       "take_profit": null
@@ -15988,8 +15988,8 @@
         "order_id": "726",
         "stop_loss": 1.10921,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10921,
       "take_profit": null
@@ -16032,8 +16032,8 @@
         "order_id": "728",
         "stop_loss": 1.09442,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09442,
       "take_profit": null
@@ -16076,8 +16076,8 @@
         "order_id": "730",
         "stop_loss": 1.09668,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09668,
       "take_profit": null
@@ -16120,8 +16120,8 @@
         "order_id": "732",
         "stop_loss": 1.09383,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09383,
       "take_profit": null
@@ -16164,8 +16164,8 @@
         "order_id": "734",
         "stop_loss": 1.09457,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09457,
       "take_profit": null
@@ -16208,8 +16208,8 @@
         "order_id": "736",
         "stop_loss": 1.09478,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09478,
       "take_profit": null
@@ -16252,8 +16252,8 @@
         "order_id": "738",
         "stop_loss": 1.08613,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08613,
       "take_profit": null
@@ -16296,8 +16296,8 @@
         "order_id": "740",
         "stop_loss": 1.08285,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08285,
       "take_profit": null
@@ -16340,8 +16340,8 @@
         "order_id": "742",
         "stop_loss": 1.08516,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08516,
       "take_profit": null
@@ -16384,8 +16384,8 @@
         "order_id": "744",
         "stop_loss": 1.08584,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08584,
       "take_profit": null
@@ -16428,8 +16428,8 @@
         "order_id": "746",
         "stop_loss": 1.08851,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08851,
       "take_profit": null
@@ -16472,8 +16472,8 @@
         "order_id": "748",
         "stop_loss": 1.07413,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07413,
       "take_profit": null
@@ -16516,8 +16516,8 @@
         "order_id": "750",
         "stop_loss": 1.08188,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08188,
       "take_profit": null
@@ -16560,8 +16560,8 @@
         "order_id": "752",
         "stop_loss": 1.0871,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0871,
       "take_profit": null
@@ -16604,8 +16604,8 @@
         "order_id": "754",
         "stop_loss": 1.07636,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07636,
       "take_profit": null
@@ -16648,8 +16648,8 @@
         "order_id": "756",
         "stop_loss": 1.06871,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06871,
       "take_profit": null
@@ -16692,8 +16692,8 @@
         "order_id": "758",
         "stop_loss": 1.06923,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06923,
       "take_profit": null
@@ -16736,8 +16736,8 @@
         "order_id": "760",
         "stop_loss": 1.07817,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07817,
       "take_profit": null
@@ -16780,8 +16780,8 @@
         "order_id": "762",
         "stop_loss": 1.07634,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07634,
       "take_profit": null
@@ -16824,8 +16824,8 @@
         "order_id": "764",
         "stop_loss": 1.08578,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08578,
       "take_profit": null
@@ -16868,8 +16868,8 @@
         "order_id": "766",
         "stop_loss": 1.08749,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08749,
       "take_profit": null
@@ -16912,8 +16912,8 @@
         "order_id": "768",
         "stop_loss": 1.08316,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08316,
       "take_profit": null
@@ -16956,8 +16956,8 @@
         "order_id": "770",
         "stop_loss": 1.0881,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0881,
       "take_profit": null
@@ -17000,8 +17000,8 @@
         "order_id": "772",
         "stop_loss": 1.08277,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08277,
       "take_profit": null
@@ -17044,8 +17044,8 @@
         "order_id": "774",
         "stop_loss": 1.07384,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07384,
       "take_profit": null
@@ -17088,8 +17088,8 @@
         "order_id": "776",
         "stop_loss": 1.07051,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07051,
       "take_profit": null
@@ -17132,8 +17132,8 @@
         "order_id": "778",
         "stop_loss": 1.07501,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07501,
       "take_profit": null
@@ -17176,8 +17176,8 @@
         "order_id": "780",
         "stop_loss": 1.08019,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08019,
       "take_profit": null
@@ -17220,8 +17220,8 @@
         "order_id": "782",
         "stop_loss": 1.08282,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08282,
       "take_profit": null
@@ -17264,8 +17264,8 @@
         "order_id": "784",
         "stop_loss": 1.08795,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08795,
       "take_profit": null
@@ -17308,8 +17308,8 @@
         "order_id": "786",
         "stop_loss": 1.08126,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08126,
       "take_profit": null
@@ -17352,8 +17352,8 @@
         "order_id": "788",
         "stop_loss": 1.08377,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08377,
       "take_profit": null
@@ -17396,8 +17396,8 @@
         "order_id": "790",
         "stop_loss": 1.10379,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10379,
       "take_profit": null
@@ -17440,8 +17440,8 @@
         "order_id": "792",
         "stop_loss": 1.10535,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10535,
       "take_profit": null
@@ -17484,8 +17484,8 @@
         "order_id": "794",
         "stop_loss": 1.10636,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10636,
       "take_profit": null
@@ -17528,8 +17528,8 @@
         "order_id": "796",
         "stop_loss": 1.10854,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10854,
       "take_profit": null
@@ -17572,8 +17572,8 @@
         "order_id": "798",
         "stop_loss": 1.1032,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1032,
       "take_profit": null
@@ -17616,8 +17616,8 @@
         "order_id": "800",
         "stop_loss": 1.11285,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11285,
       "take_profit": null
@@ -17660,8 +17660,8 @@
         "order_id": "802",
         "stop_loss": 1.12018,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.12018,
       "take_profit": null
@@ -17704,8 +17704,8 @@
         "order_id": "804",
         "stop_loss": 1.11649,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11649,
       "take_profit": null
@@ -17748,8 +17748,8 @@
         "order_id": "806",
         "stop_loss": 1.10327,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.10327,
       "take_profit": null
@@ -17792,8 +17792,8 @@
         "order_id": "808",
         "stop_loss": 1.09344,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09344,
       "take_profit": null
@@ -17836,8 +17836,8 @@
         "order_id": "810",
         "stop_loss": 1.08866,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08866,
       "take_profit": null
@@ -17880,8 +17880,8 @@
         "order_id": "812",
         "stop_loss": 1.08522,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08522,
       "take_profit": null
@@ -17924,8 +17924,8 @@
         "order_id": "814",
         "stop_loss": 1.07797,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07797,
       "take_profit": null
@@ -17968,8 +17968,8 @@
         "order_id": "816",
         "stop_loss": 1.08654,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08654,
       "take_profit": null
@@ -18012,8 +18012,8 @@
         "order_id": "818",
         "stop_loss": 1.06055,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.06055,
       "take_profit": null
@@ -18056,8 +18056,8 @@
         "order_id": "820",
         "stop_loss": 1.04898,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04898,
       "take_profit": null
@@ -18100,8 +18100,8 @@
         "order_id": "822",
         "stop_loss": 1.05028,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05028,
       "take_profit": null
@@ -18144,8 +18144,8 @@
         "order_id": "824",
         "stop_loss": 1.05255,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.05255,
       "take_profit": null
@@ -18188,8 +18188,8 @@
         "order_id": "826",
         "stop_loss": 1.0507,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0507,
       "take_profit": null
@@ -18232,8 +18232,8 @@
         "order_id": "828",
         "stop_loss": 1.04869,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04869,
       "take_profit": null
@@ -18276,8 +18276,8 @@
         "order_id": "830",
         "stop_loss": 1.04,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04,
       "take_profit": null
@@ -18320,8 +18320,8 @@
         "order_id": "832",
         "stop_loss": 1.04303,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04303,
       "take_profit": null
@@ -18364,8 +18364,8 @@
         "order_id": "834",
         "stop_loss": 1.02701,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.02701,
       "take_profit": null
@@ -18408,8 +18408,8 @@
         "order_id": "836",
         "stop_loss": 1.0333,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0333,
       "take_profit": null
@@ -18452,8 +18452,8 @@
         "order_id": "838",
         "stop_loss": 1.03043,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.03043,
       "take_profit": null
@@ -18496,8 +18496,8 @@
         "order_id": "840",
         "stop_loss": 1.04069,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04069,
       "take_profit": null
@@ -18540,8 +18540,8 @@
         "order_id": "842",
         "stop_loss": 1.0479,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.0479,
       "take_profit": null
@@ -18584,8 +18584,8 @@
         "order_id": "844",
         "stop_loss": 1.04054,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04054,
       "take_profit": null
@@ -18628,8 +18628,8 @@
         "order_id": "846",
         "stop_loss": 1.03759,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.03759,
       "take_profit": null
@@ -18672,8 +18672,8 @@
         "order_id": "848",
         "stop_loss": 1.03789,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.03789,
       "take_profit": null
@@ -18716,8 +18716,8 @@
         "order_id": "850",
         "stop_loss": 1.04581,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04581,
       "take_profit": null
@@ -18760,8 +18760,8 @@
         "order_id": "852",
         "stop_loss": 1.04298,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.04298,
       "take_profit": null
@@ -18804,8 +18804,8 @@
         "order_id": "854",
         "stop_loss": 1.08394,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08394,
       "take_profit": null
@@ -18848,8 +18848,8 @@
         "order_id": "856",
         "stop_loss": 1.08119,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08119,
       "take_profit": null
@@ -18892,8 +18892,8 @@
         "order_id": "858",
         "stop_loss": 1.07738,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.07738,
       "take_profit": null
@@ -18936,8 +18936,8 @@
         "order_id": "860",
         "stop_loss": 1.08412,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.08412,
       "take_profit": null
@@ -18980,8 +18980,8 @@
         "order_id": "862",
         "stop_loss": 1.09498,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.09498,
       "take_profit": null
@@ -19024,8 +19024,8 @@
         "order_id": "864",
         "stop_loss": 1.1079,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1079,
       "take_profit": null
@@ -19068,8 +19068,8 @@
         "order_id": "866",
         "stop_loss": 1.11365,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11365,
       "take_profit": null
@@ -19112,8 +19112,8 @@
         "order_id": "868",
         "stop_loss": 1.13409,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13409,
       "take_profit": null
@@ -19156,8 +19156,8 @@
         "order_id": "870",
         "stop_loss": 1.13687,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13687,
       "take_profit": null
@@ -19200,8 +19200,8 @@
         "order_id": "872",
         "stop_loss": 1.13481,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13481,
       "take_profit": null
@@ -19244,8 +19244,8 @@
         "order_id": "874",
         "stop_loss": 1.13005,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13005,
       "take_profit": null
@@ -19288,8 +19288,8 @@
         "order_id": "876",
         "stop_loss": 1.11856,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.11856,
       "take_profit": null
@@ -19332,8 +19332,8 @@
         "order_id": "878",
         "stop_loss": 1.13613,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.13613,
       "take_profit": null
@@ -19376,8 +19376,8 @@
         "order_id": "880",
         "stop_loss": 1.14186,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14186,
       "take_profit": null
@@ -19420,8 +19420,8 @@
         "order_id": "882",
         "stop_loss": 1.14053,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14053,
       "take_profit": null
@@ -19464,8 +19464,8 @@
         "order_id": "884",
         "stop_loss": 1.1484,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1484,
       "take_profit": null
@@ -19508,8 +19508,8 @@
         "order_id": "886",
         "stop_loss": 1.14632,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14632,
       "take_profit": null
@@ -19552,8 +19552,8 @@
         "order_id": "888",
         "stop_loss": 1.15381,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15381,
       "take_profit": null
@@ -19596,8 +19596,8 @@
         "order_id": "890",
         "stop_loss": 1.14708,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.14708,
       "take_profit": null
@@ -19640,8 +19640,8 @@
         "order_id": "892",
         "stop_loss": 1.16024,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16024,
       "take_profit": null
@@ -19684,8 +19684,8 @@
         "order_id": "894",
         "stop_loss": 1.17254,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17254,
       "take_profit": null
@@ -19728,8 +19728,8 @@
         "order_id": "896",
         "stop_loss": 1.16855,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16855,
       "take_profit": null
@@ -19772,8 +19772,8 @@
         "order_id": "898",
         "stop_loss": 1.1663,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1663,
       "take_profit": null
@@ -19816,8 +19816,8 @@
         "order_id": "900",
         "stop_loss": 1.16648,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16648,
       "take_profit": null
@@ -19860,8 +19860,8 @@
         "order_id": "902",
         "stop_loss": 1.16959,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16959,
       "take_profit": null
@@ -19904,8 +19904,8 @@
         "order_id": "904",
         "stop_loss": 1.16193,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16193,
       "take_profit": null
@@ -19948,8 +19948,8 @@
         "order_id": "906",
         "stop_loss": 1.16365,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16365,
       "take_profit": null
@@ -19992,8 +19992,8 @@
         "order_id": "908",
         "stop_loss": 1.16713,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16713,
       "take_profit": null
@@ -20036,8 +20036,8 @@
         "order_id": "910",
         "stop_loss": 1.16621,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16621,
       "take_profit": null
@@ -20080,8 +20080,8 @@
         "order_id": "912",
         "stop_loss": 1.17325,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17325,
       "take_profit": null
@@ -20124,8 +20124,8 @@
         "order_id": "914",
         "stop_loss": 1.18227,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18227,
       "take_profit": null
@@ -20168,8 +20168,8 @@
         "order_id": "916",
         "stop_loss": 1.17293,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17293,
       "take_profit": null
@@ -20212,8 +20212,8 @@
         "order_id": "918",
         "stop_loss": 1.17383,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17383,
       "take_profit": null
@@ -20256,8 +20256,8 @@
         "order_id": "920",
         "stop_loss": 1.16938,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16938,
       "take_profit": null
@@ -20300,8 +20300,8 @@
         "order_id": "922",
         "stop_loss": 1.16119,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16119,
       "take_profit": null
@@ -20344,8 +20344,8 @@
         "order_id": "924",
         "stop_loss": 1.16584,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16584,
       "take_profit": null
@@ -20388,8 +20388,8 @@
         "order_id": "926",
         "stop_loss": 1.16735,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16735,
       "take_profit": null
@@ -20432,8 +20432,8 @@
         "order_id": "928",
         "stop_loss": 1.16364,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16364,
       "take_profit": null
@@ -20476,8 +20476,8 @@
         "order_id": "930",
         "stop_loss": 1.15096,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15096,
       "take_profit": null
@@ -20520,8 +20520,8 @@
         "order_id": "932",
         "stop_loss": 1.16285,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16285,
       "take_profit": null
@@ -20564,8 +20564,8 @@
         "order_id": "934",
         "stop_loss": 1.1595,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1595,
       "take_profit": null
@@ -20608,8 +20608,8 @@
         "order_id": "936",
         "stop_loss": 1.15544,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15544,
       "take_profit": null
@@ -20652,8 +20652,8 @@
         "order_id": "938",
         "stop_loss": 1.1557,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1557,
       "take_profit": null
@@ -20696,8 +20696,8 @@
         "order_id": "940",
         "stop_loss": 1.15759,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15759,
       "take_profit": null
@@ -20740,8 +20740,8 @@
         "order_id": "942",
         "stop_loss": 1.16425,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16425,
       "take_profit": null
@@ -20784,8 +20784,8 @@
         "order_id": "944",
         "stop_loss": 1.1786,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1786,
       "take_profit": null
@@ -20828,8 +20828,8 @@
         "order_id": "946",
         "stop_loss": 1.17371,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17371,
       "take_profit": null
@@ -20872,8 +20872,8 @@
         "order_id": "948",
         "stop_loss": 1.17871,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17871,
       "take_profit": null
@@ -20916,8 +20916,8 @@
         "order_id": "950",
         "stop_loss": 1.17777,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17777,
       "take_profit": null
@@ -20960,8 +20960,8 @@
         "order_id": "952",
         "stop_loss": 1.17154,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17154,
       "take_profit": null
@@ -21004,8 +21004,8 @@
         "order_id": "954",
         "stop_loss": 1.19427,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.19427,
       "take_profit": null
@@ -21048,8 +21048,8 @@
         "order_id": "956",
         "stop_loss": 1.18072,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18072,
       "take_profit": null
@@ -21092,8 +21092,8 @@
         "order_id": "958",
         "stop_loss": 1.18664,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18664,
       "take_profit": null
@@ -21136,8 +21136,8 @@
         "order_id": "960",
         "stop_loss": 1.17833,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17833,
       "take_profit": null
@@ -21180,8 +21180,8 @@
         "order_id": "962",
         "stop_loss": 1.17987,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17987,
       "take_profit": null
@@ -21224,8 +21224,8 @@
         "order_id": "964",
         "stop_loss": 1.17057,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.17057,
       "take_profit": null
@@ -21268,8 +21268,8 @@
         "order_id": "966",
         "stop_loss": 1.15983,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15983,
       "take_profit": null
@@ -21312,8 +21312,8 @@
         "order_id": "968",
         "stop_loss": 1.15621,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15621,
       "take_profit": null
@@ -21356,8 +21356,8 @@
         "order_id": "970",
         "stop_loss": 1.15991,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.15991,
       "take_profit": null
@@ -21400,8 +21400,8 @@
         "order_id": "972",
         "stop_loss": 1.1477,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1477,
       "take_profit": null
@@ -21444,8 +21444,8 @@
         "order_id": "974",
         "stop_loss": 1.18292,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.18292,
       "take_profit": null
@@ -21488,8 +21488,8 @@
         "order_id": "976",
         "stop_loss": 1.1689,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1689,
       "take_profit": null
@@ -21532,8 +21532,8 @@
         "order_id": "978",
         "stop_loss": 1.16923,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16923,
       "take_profit": null
@@ -21576,8 +21576,8 @@
         "order_id": "980",
         "stop_loss": 1.16048,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16048,
       "take_profit": null
@@ -21620,8 +21620,8 @@
         "order_id": "982",
         "stop_loss": 1.16372,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.16372,
       "take_profit": null
@@ -21664,8 +21664,8 @@
         "order_id": "984",
         "stop_loss": 1.1636,
         "take_profit": null,
-        "swap": null,
-        "commission": null
+        "swap": 0.0,
+        "commission": 0.0
       },
       "stop_loss": 1.1636,
       "take_profit": null
@@ -21673,14 +21673,16 @@
   ],
   "stats": {
     "total_pnl": 21868.81,
-    "max_drawdown_abs": 6617.58,
+    "max_drawdown_abs": 499.6,
+    "max_drawdown_equity_abs": 923.54,
     "gross_profit": 132565.02,
     "max_drawdown_max_pct": 5.52,
     "max_drawdown_equity_max_pct": 6.06,
     "gross_loss": -110696.21,
     "max_drawdown_pct": 5.52,
+    "max_drawdown_max_abs": 6617.58,
     "max_drawdown_equity_pct": 6.06,
-    "max_drawdown_equity_abs": 7284.04,
+    "max_drawdown_equity_max_abs": 7284.04,
     "profit_factor": 1.197557,
     "expected_payoff": 44.448801,
     "recovery_factor": 3.002291,
@@ -21722,14 +21724,16 @@
     },
     "parsed_stats": {
       "total_pnl": 21868.81,
-      "max_drawdown_abs": 6617.58,
+      "max_drawdown_abs": 499.6,
+      "max_drawdown_equity_abs": 923.54,
       "gross_profit": 132565.02,
       "max_drawdown_max_pct": 5.52,
       "max_drawdown_equity_max_pct": 6.06,
       "gross_loss": -110696.21,
       "max_drawdown_pct": 5.52,
+      "max_drawdown_max_abs": 6617.58,
       "max_drawdown_equity_pct": 6.06,
-      "max_drawdown_equity_abs": 7284.04,
+      "max_drawdown_equity_max_abs": 7284.04,
       "profit_factor": 1.197557,
       "expected_payoff": 44.448801,
       "recovery_factor": 3.002291,
@@ -32628,9 +32632,9 @@
   },
   "equity_curve": [],
   "equity_evidence_status": "missing",
-  "source_path": "/home/ubuntu/.t3/worktrees/trading-platform/t3-5494ee27-cd58f5d407abe6e6/strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm",
+  "source_path": "../../../../strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm",
   "source_hash": null,
-  "imported_at": "2026-11-29T20:33:29.467628Z",
+  "imported_at": "2026-11-30T03:41:05.129346Z",
   "validation_status": "pending",
   "allow_empty": false
 }

@@ -235,3 +235,41 @@ shape is covered by unit tests instead of by this matrix.
 - The denominator guard test matches the literal `max(abs(a), abs(b))` spelling
   (single- or multi-line). A rewritten symmetric denominator, such as the
   matcher's, is a review question, not something the regex can detect.
+
+## #497 — MT5 HTML as the single report format (XLSX importer removed)
+
+- Changed behavior, protected files:
+  - `validation/importers/mt5_html.py` is now the only MT5 importer; the XLSX
+    importer is removed and the three committed reference reports plus two
+    test fixtures were converted `.xlsx` -> `.htm` (derived via
+    `scripts/mt5_xlsx_report_to_html.py`; originals archived unparsed in
+    `reference/original_xlsx/`).
+  - Importer semantics on the same reports: entry price is now the
+    volume-weighted average across entry fills (was the first fill's price);
+    `fees` is `0.0` instead of `None` when fee columns exist but net to zero,
+    and `meta.commission`/`meta.swap` now mirror that (real sums or `None`,
+    never mixed); drawdown "maximal"/"relativ" absolute parts land in
+    `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` instead of
+    clobbering `max_drawdown_abs`; `source_path` stores the path as passed.
+  - Number locale: detected once per document from grouped numeric cells
+    only; no evidence defaults to ASCII and UI labels never select a
+    convention; ambiguous bare dot-grouped values are rejected rather than
+    guessed.
+  - `validation/statistics/cross_platform.py`: `_extract_mt5_period` removed;
+    the report period comes solely from the importer's parsed
+    `report_period` metadata.
+- Why: MT5 cannot write XLSX headless (N06 experiment, CI run 46284525972),
+  so HTML is the only format both GUI and CI can produce.
+- Before/after: matrix inputs verified identical — the same three reports
+  parsed through the old XLSX importer and the new HTML importer produce
+  identical trade lists (492/597/512 trades; every timestamp, price,
+  quantity, exit, PnL, SL/TP, direction and tag matches, including the
+  broker-clock conversion) and identical
+  `cagr`/`net_profit`/`sharpe_ratio`/`trade_count`/`win_rate` matrix
+  metrics. `deltas[]` values are unchanged.
+- Remaining limitations:
+  - The committed `.htm` baselines are derived, not real MT5 exports; a
+    maintainer may re-export them from the MT5 GUI. The real German-UI
+    number format is not yet pinned by a genuine export.
+  - `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` are new stats keys;
+    no matrix row consumes them today.

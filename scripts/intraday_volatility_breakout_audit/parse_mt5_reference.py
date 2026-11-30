@@ -306,18 +306,13 @@ def parse_report_summary(report_path: pathlib.Path) -> dict:
 
 
 def _tables_decimal_comma(tables: list[list[list[str]]]) -> bool:
-    """Detect the decimal convention exactly as the importer does."""
+    """Detect the decimal convention exactly as the importer does.
+
+    Grouped numeric cells are the sole evidence; UI labels never select a
+    convention (a German report can still hold dot-decimal prices).
+    """
     cells = [cell for table in tables for row in table for cell in row]
-    # UI-label evidence is only trustworthy outside the deals table: a
-    # German marker word inside a deal comment must not flip the locale.
-    label_cells = [
-        cell
-        for table in tables
-        if not _is_trades_table(table)
-        for row in table
-        for cell in row
-    ]
-    return detect_report_locale_cells(cells, label_cells=label_cells)
+    return detect_report_locale_cells(cells)
 
 
 def _report_decimal_comma(report_path: pathlib.Path) -> bool:
