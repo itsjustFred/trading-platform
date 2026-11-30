@@ -8533,6 +8533,49 @@ def test_protective_stop_close_submit_recovered_by_client_order_id(
     )
 
 
+def test_protective_stop_close_submit_lookup_retries_before_alerting(
+    monkeypatch,
+) -> None:
+    """A just-accepted close order can read absent for a moment while the
+    broker's client-order-id index catches up: the lookup retries before
+    ``heal_close_place_failed``/``heal_close_outcome_unknown`` may fire, so
+    a live market close is adopted instead of falsely alerted."""
+    client, adapter, audits, entry_id = _through_market_close_setup(
+        monkeypatch
+    )
+    recovered = _FakeOrder(
+        "close-ord-2",
+        "NVDA",
+        "sell",
+        order_type="market",
+        qty=135.0,
+        status="new",
+    )
+
+    def _lost_submit(order_data):
+        raise RuntimeError("response lost after accept")
+
+    lookups = iter([None, recovered])
+    client.submit_order = _lost_submit
+    client.get_order_by_client_id = lambda _coid: next(lookups)
+
+    _run_heal(adapter)
+
+    rows = [
+        row
+        for row in audits
+        if row.get("detail", {}).get("outcome") == "closed_at_market"
+    ]
+    assert len(rows) == 1
+    assert rows[0]["detail"].get("submit_recovered") is True
+    assert rows[0]["detail"].get("broker_order_id") == "close-ord-2"
+    assert entry_id in adapter._bracket_leg_order_id_to_signal_id.values()
+    assert not any(
+        reason in _alert_reasons(audits)
+        for reason in ("heal_close_place_failed", "heal_close_outcome_unknown")
+    )
+
+
 def test_protective_stop_close_submit_unknown_outcome_no_restore(
     monkeypatch, caplog
 ) -> None:

@@ -599,7 +599,8 @@ def test_list_live_control_audit_created_after_bounds_window(
         created_after=datetime.now(timezone.utc) + timedelta(hours=1),
     )
 
-    assert len(inside) == 1 and inside[0]["target_id"] == "one"
+    assert len(inside) == 1
+    assert inside[0]["target_id"] == "one"
     assert outside == []
     assert (
         list_live_control_audit(

@@ -25,8 +25,9 @@ from shared.logging import get_logger
 logger = get_logger("live-runner")
 
 #: Tick of the maintenance loop. The adapter's own scan throttle
-#: (``_EXPIRED_STOP_HEAL_INTERVAL_SECONDS``) is longer, so most ticks return
-#: before any broker or database I/O.
+#: (``_EXPIRED_STOP_HEAL_INTERVAL_SECONDS``, 300 s) is longer, so most ticks
+#: return before any broker or database I/O; the faster 60 s tick keeps the
+#: loop responsive to shutdown and to work queued mid-interval.
 PROTECTIVE_STOP_MAINTENANCE_TICK_SECONDS = 60.0
 
 

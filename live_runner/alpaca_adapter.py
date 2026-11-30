@@ -178,8 +178,8 @@ _EXPIRED_STOP_REPLACE_CANCEL_INTENT_TTL = timedelta(days=7)
 #: ``expires_at`` is the broker's own schedule when it reports one.
 _PROTECTIVE_ORDER_AGED_TTL = timedelta(days=90)
 #: Re-place a working protective order this far before its aged cancel. Five
-#: calendar days always covers three trading sessions plus a weekend, the
-#: safe lead window the maintainer asked for.
+#: calendar days covers any three-session gap, holiday weekends included -
+#: the safe lead window the maintainer asked for.
 _PROTECTIVE_ORDER_REPLACE_LEAD = timedelta(days=5)
 #: A ``canceled`` protective order counts as the aged-policy cancel only when
 #: ``canceled_at`` lands this close to the scheduled expiry (the policy
@@ -190,6 +190,12 @@ _AGED_CANCEL_PROOF_AFTER = timedelta(hours=36)
 #: Quote freshness bound for the through-market close decision: the quote
 #: must be this recent or the heal refuses to guess and stays fail-closed.
 _HEAL_QUOTE_MAX_AGE_SECONDS = 60.0
+#: Attempts to resolve a lost close submit by ``client_order_id`` before
+#: alerting: a just-accepted order can read absent for a moment while the
+#: broker's index catches up, and a false ``heal_close_place_failed`` on a
+#: live market close is a misleading ERROR.
+_HEAL_CLOSE_LOOKUP_ATTEMPTS = 3
+_HEAL_CLOSE_LOOKUP_RETRY_SECONDS = 0.5
 
 #: States in which a bracket leg still rests at the broker: ``held`` is the OCO-inactive
 #: leg of a filled parent, ``pending_cancel`` one whose cancel has not settled yet and may
@@ -7520,9 +7526,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # response): resolve the outcome by client order id BEFORE any
             # other action - re-submitting or restoring beside a live close
             # would double-sell the position.
-            found, lookup_state = await self._find_order_by_client_id(
-                client, client_order_id
-            )
+            found = None
+            lookup_state = "unknown"
+            for attempt in range(_HEAL_CLOSE_LOOKUP_ATTEMPTS):
+                found, lookup_state = await self._find_order_by_client_id(
+                    client, client_order_id
+                )
+                if lookup_state == "found":
+                    break
+                if attempt + 1 < _HEAL_CLOSE_LOOKUP_ATTEMPTS:
+                    await asyncio.sleep(_HEAL_CLOSE_LOOKUP_RETRY_SECONDS)
             if lookup_state == "found" and found is not None:
                 order = found
                 recovered_submit = True
