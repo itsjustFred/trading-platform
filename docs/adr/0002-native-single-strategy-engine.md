@@ -53,6 +53,19 @@ the one validated against MT5.
 7. Per-strategy result differences between engines are allowed **only when
    each one is explained in the diff report** before defaults flip.
 
+## Status update (#484, 2026-11-29)
+
+The maintainer decided the native engine is used on **every** backtest path —
+single backtests, optimization (`grid`, `walk-forward`, `backtest_grid`),
+portfolio, the backend/API paths the frontend calls, and any other place that
+picks an engine. The vectorbt adapter, the `ask_ohlc` opt-in and the
+native/vectorbt migration gate and speed-benchmark scripts were removed; the
+optimizer's vectorbt-only base-backtest gate is gone. `pynecore` and the LEAN
+*run* path remain frozen as in phase S. Signal replay stays for recorded
+live/external signals — it does not serve strategy backtests. This executes
+phase M's default flips and the vectorbt half of phase L; the pynecore/LEAN
+removal and the signal-replay move remain open.
+
 ## Consequences
 
 ### Phase S (this change — freeze, no behaviour changes)

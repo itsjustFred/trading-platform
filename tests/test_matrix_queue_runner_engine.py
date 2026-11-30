@@ -1,8 +1,9 @@
 """Matrix queue runner engine default and vectorbt-only exclusions (#318).
 
 The queue must default to the native engine and refuse — loudly, per strategy —
-to queue strategies whose signal output only the frozen vectorbt adapter can
-execute (``entry_stop`` stop-entry fills were dropped per the #318 decision).
+to queue strategies whose signal output no remaining engine can execute
+faithfully (``entry_stop`` stop-entry fills were dropped per the #318 decision,
+and the vectorbt adapter was removed in #484).
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-
 def _load_script(name: str):
     path = REPO_ROOT / "scripts" / name
     spec = importlib.util.spec_from_file_location(
@@ -23,7 +23,6 @@ def _load_script(name: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
 
 @pytest.fixture
 def queue_runner(tmp_path: Path, monkeypatch):
@@ -35,24 +34,30 @@ def queue_runner(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(module, "LOCK_PATH", matrix_dir / "queue.lock")
     return module
 
-
 def test_matrix_queue_runner_defaults_to_native_engine(queue_runner) -> None:
     assert queue_runner.ENGINE == "native"
 
-
 def test_matrix_queue_runner_honors_engine_override(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("MATRIX_ENGINE", "pynecore")
+    module = _load_script("matrix_queue_runner.py")
+    monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
+    assert module.ENGINE == "pynecore"
+
+def test_matrix_queue_runner_normalizes_engine_override(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("MATRIX_ENGINE", " PyneCore ")
+    module = _load_script("matrix_queue_runner.py")
+    monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
+    assert module.ENGINE == "pynecore"
+
+def test_invalid_matrix_engine_fails_fast(monkeypatch, tmp_path: Path) -> None:
+    """An unknown MATRIX_ENGINE — including the removed ``vectorbt`` — is a
+    loud startup refusal, not a mid-queue crash (#484)."""
     monkeypatch.setenv("MATRIX_ENGINE", "vectorbt")
     module = _load_script("matrix_queue_runner.py")
     monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
-    assert module.ENGINE == "vectorbt"
 
-
-def test_matrix_queue_runner_normalizes_engine_override(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("MATRIX_ENGINE", " VectorBt ")
-    module = _load_script("matrix_queue_runner.py")
-    monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
-    assert module.ENGINE == "vectorbt"
-
+    with pytest.raises(SystemExit, match="not a valid engine"):
+        module._validate_engine()
 
 def test_native_engine_excludes_entry_stop_strategies(queue_runner) -> None:
     """us100_scalper emits ``entry_stop``; native cannot honour stop-entry fills."""
@@ -60,7 +65,6 @@ def test_native_engine_excludes_entry_stop_strategies(queue_runner) -> None:
 
     assert "us100_scalper" in excluded
     assert "entry_stop" in excluded["us100_scalper"]
-
 
 def test_native_engine_does_not_exclude_native_compatible_strategies(queue_runner) -> None:
     """Strategies using only shared signal keys stay queued.
@@ -74,20 +78,11 @@ def test_native_engine_does_not_exclude_native_compatible_strategies(queue_runne
     assert "intraday_volatility_breakout" not in excluded
     assert "example_sma" not in excluded
 
-
-def test_engine_exclusion_is_disabled_for_vectorbt(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("MATRIX_ENGINE", "vectorbt")
-    module = _load_script("matrix_queue_runner.py")
-    monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
-
-    assert module.engine_excluded_strategies() == {}
-
-
 @pytest.mark.parametrize("engine", ["native", "lean", "pynecore"])
-def test_engine_exclusion_fires_for_every_non_vectorbt_engine(
+def test_engine_exclusion_fires_for_every_engine(
     monkeypatch, tmp_path: Path, engine: str
 ) -> None:
-    """Only vectorbt executes ``entry_stop``; lean/pynecore must not queue it either."""
+    """No remaining engine executes ``entry_stop``; none may queue it."""
     monkeypatch.setenv("MATRIX_ENGINE", engine)
     module = _load_script("matrix_queue_runner.py")
     monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
@@ -97,13 +92,14 @@ def test_engine_exclusion_fires_for_every_non_vectorbt_engine(
     assert "us100_scalper" in excluded
     assert engine in excluded["us100_scalper"]
 
-
-def test_engine_exclusion_covers_atr_fallback_without_stop(queue_runner, tmp_path: Path) -> None:
-    """A strategy emitting ``atr*`` with no stop key sizes/stops differently per engine."""
+def test_engine_exclusion_does_not_fire_for_atr_sizing_keys(
+    queue_runner, tmp_path: Path
+) -> None:
+    """``atr*`` keys are consumed by native ATR sizing — not an exclusion."""
     strategies_dir = tmp_path / "strategies"
-    strategy_dir = strategies_dir / "atr_fallback_strat"
+    strategy_dir = strategies_dir / "atr_sizing_strat"
     strategy_dir.mkdir(parents=True)
-    (strategy_dir / "atr_fallback_strat.py").write_text(
+    (strategy_dir / "atr_sizing_strat.py").write_text(
         "def generate_signals(df, params):\n"
         "    indicators = {'atr': 1.0, 'take_profit': 2.0}\n"
         "    return None, None, indicators\n",
@@ -112,10 +108,7 @@ def test_engine_exclusion_covers_atr_fallback_without_stop(queue_runner, tmp_pat
 
     excluded = queue_runner.engine_excluded_strategies(strategies_dir)
 
-    assert "atr_fallback_strat" in excluded
-    assert "atr" in excluded["atr_fallback_strat"]
-    assert "1xATR" in excluded["atr_fallback_strat"]
-
+    assert "atr_sizing_strat" not in excluded
 
 def test_excluded_strategies_are_never_picked(queue_runner, monkeypatch) -> None:
     """An excluded slug gets status 'excluded' and is not returned as pending."""
@@ -136,7 +129,6 @@ def test_excluded_strategies_are_never_picked(queue_runner, monkeypatch) -> None
     assert "entry_stop" in by_slug["us100_scalper"]["error"]
     assert by_slug["demo"]["status"] == "pending"
     assert queue_runner.next_pending_strategy(state) == "demo"
-
 
 def test_render_state_shows_excluded_reason(queue_runner, monkeypatch) -> None:
     monkeypatch.setattr(

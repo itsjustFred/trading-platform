@@ -8383,7 +8383,7 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
                 "operation": "run",
                 "parameters": {
                     "strategy": "demo",
-                    "engine": "vectorbt",
+                    "engine": "native",
                     "symbols": ["AAPL"],
                     "timeframe": "1d",
                     "capital": 100000,
@@ -8411,7 +8411,7 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
     assert len(started) == 1
     request = started[0][1]
     assert request.strategy == "demo"
-    assert request.engine == "vectorbt"
+    assert request.engine == "native"
     assert request.symbols == ["AAPL"]
     assert persisted[0]["status"] == "completed"
 
@@ -9757,3 +9757,10 @@ def test_run_backtest_canonicalizes_alias_symbols(viewer_client, monkeypatch, tm
             break
         symbol_args.append(arg)
     assert symbol_args == ["NAS100"]
+
+
+def test_recovery_engine_set_excludes_removed_vectorbt():
+    """#484: stored engine="vectorbt" recovery specs must refuse, not run."""
+    import viewer.main as viewer_app_module
+
+    assert "vectorbt" not in viewer_app_module._RECOVERY_BACKTEST_ENGINES

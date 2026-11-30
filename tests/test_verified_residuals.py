@@ -7,76 +7,11 @@ import pytest
 
 from runner.daily_equity import build_daily_equity_curve
 from runner.engines._drawings import _normalize_drawing_time
-from runner.engines.base import BacktestConfig
 from runner.engines.pynecore_adapter import _parse_trade_csv
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayEngine
-from runner.engines.vectorbt_adapter import (
-    _normalize_signal_output,
-    _prepare_next_open_execution_data,
-    _size_trade,
-)
 from runner.stats import compute_stats
 from runner.walkforward import _build_windows
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
-from tests.builders import make_backtest_config
-
-
-def _config(tmp_path: Path, **overrides: object) -> BacktestConfig:
-    values: dict[str, object] = {
-        "strategy_name": "regression",
-        "symbols": ["X"],
-        "timeframe": "1h",
-        "start_date": "2024-01-01",
-        "end_date": "2024-01-03",
-        "initial_capital": 10_000.0,
-        "risk_per_trade_pct": 0.01,
-        "data_dir": str(tmp_path),
-    }
-    values.update(overrides)
-    return make_backtest_config(**values)
-
-
-def test_vectorbt_missing_stop_rejection_is_explicit(tmp_path: Path) -> None:
-    record = _size_trade(
-        config=_config(tmp_path, reject_missing_stop=True),
-        equity=10_000.0,
-        entry_price=100.0,
-        asset_class="equities",
-        stop_loss_series=None,
-        atr_series=None,
-        entry_idx=0,
-        symbol="X",
-        trade_counter=1,
-    )
-    assert record["rejected"] is True
-    assert record["rejection_reason"] == "missing_stop"
-    assert record["qty"] == 0.0
-
-
-def test_explicit_roles_support_noncanonical_dataframe_columns() -> None:
-    index = pd.RangeIndex(3)
-    output = pd.DataFrame(
-        {
-            "open_signal": [True, False, False],
-            "close_signal": [False, False, True],
-        },
-        index=index,
-    )
-    signals, indicators, drawings = _normalize_signal_output(
-        output,
-        index,
-        symbol="X",
-        column_roles={"open_signal": "entry", "close_signal": "exit"},
-    )
-    prepared, _ = _prepare_next_open_execution_data(
-        signals,
-        indicators,
-        {"open_signal": "entry", "close_signal": "exit"},
-        require_explicit_roles=True,
-    )
-    assert prepared["entries"].tolist() == [False, True, False]
-    assert prepared["exits"].tolist() == [False, False, True]
-    assert drawings == []
 
 
 def test_replay_uses_the_declared_finest_timeframe() -> None:
