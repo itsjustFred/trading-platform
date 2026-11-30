@@ -749,3 +749,17 @@ def test_mt5_cagr_uses_365_25_day_count() -> None:
     days = 366.0  # 2020 is a leap year
     expected = (110000.0 / 100000.0) ** (365.25 / days) - 1.0
     assert normalized["cagr"] == pytest.approx(expected, rel=1e-9)
+
+
+def test_reference_sharpe_fails_closed_on_far_future_exit():
+    """A corrupt exit timestamp >100 years out must fail closed rather
+    than loop the calendar fill unboundedly (mutation survivor on
+    ``_MAX_PARITY_CURVE_DAYS``)."""
+    reference = _mt5_like_reference(
+        [
+            _mt5_trade("2024-01-02", 100.0),
+            _mt5_trade("2125-06-15", 50.0),
+        ]
+    )
+
+    assert _reference_sharpe_ratio(reference) is None

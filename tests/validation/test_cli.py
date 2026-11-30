@@ -612,3 +612,33 @@ class TestCliNegativeToleranceRejected:
             capsys,
         )
         assert rc == 2
+
+
+class TestNegativeToleranceRejected:
+    def test_negative_price_tolerance_returns_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        """A negative tolerance is meaningless and would invert every
+        comparison; the CLI must reject it (mutation survivor)."""
+        ref = _make_reference(
+            trades=[_make_sample_trade(entry_time="2024-01-01T10:00:00Z")]
+        )
+        platform = _make_reference(
+            trades=[_make_sample_trade(entry_time="2024-01-01T10:00:00Z")]
+        )
+        ref_path = tmp_path / "ref.json"
+        platform_path = tmp_path / "platform.json"
+        ref_path.write_text(ref.model_dump_json(indent=2), encoding="utf-8")
+        platform_path.write_text(
+            platform.model_dump_json(indent=2), encoding="utf-8"
+        )
+
+        rc, _ = _invoke_cli(
+            [
+                "--reference", str(ref_path),
+                "--platform", str(platform_path),
+                "--price-tolerance=-0.001",
+            ],
+            capsys,
+        )
+        assert rc == 2
