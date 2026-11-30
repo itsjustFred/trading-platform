@@ -257,6 +257,8 @@ def _recovery_optional_finite(payload: dict[str, Any], key: str) -> float | None
     value = payload.get(key)
     if value is None:
         return None
+    if isinstance(value, bool):
+        raise ValueError(f"invalid recovery {key}")
     numeric = _main()._safe_float(value, float("nan"))
     if not math.isfinite(numeric):
         raise ValueError(f"invalid recovery {key}")
@@ -284,7 +286,10 @@ def backtest_request_from_recovery_spec(
     # safe_float maps non-finite/unparseable input to its default, so the
     # default must be NaN here: a present-but-invalid capital has to fail the
     # finite check below, while an absent key still falls back to 100000.0.
-    capital = _main()._safe_float(payload.get("capital", 100000.0), float("nan"))
+    capital_value = payload.get("capital", 100000.0)
+    if isinstance(capital_value, bool):
+        raise ValueError("invalid recovery capital")
+    capital = _main()._safe_float(capital_value, float("nan"))
     if not math.isfinite(capital) or capital <= 0:
         raise ValueError("invalid recovery capital")
     parameters = payload.get("parameters")
@@ -369,8 +374,11 @@ def mark_task_manual_required(
         task = _main().DATA_TASKS.get(task_id)
         if task is not None:
             was_failed = str(task.get("status") or "").lower() == "failed"
-            for key in RECOVERY_EXECUTABLE_KEYS:
-                task.pop(key, None)
+            # Normalized match, not exact keys: variants like "commandLine"
+            # must not survive into the persisted task state either.
+            for key in list(task.keys()):
+                if _main()._is_executable_recovery_key(key):
+                    task.pop(key, None)
             task.pop("restart_config", None)
             task["status"] = "manual_required"
             task["error"] = config["recovery_rejected"]

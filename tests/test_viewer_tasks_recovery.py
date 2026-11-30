@@ -90,7 +90,7 @@ def test_backtest_request_from_recovery_spec_builds_typed_request():
 def test_backtest_request_rejects_non_finite_capital():
     from viewer.tasks import recovery
 
-    for bad in (float("nan"), float("inf"), "not-a-number", 0.0, -1.0):
+    for bad in (float("nan"), float("inf"), "not-a-number", 0.0, -1.0, True):
         with pytest.raises(ValueError):
             recovery.backtest_request_from_recovery_spec(
                 {
@@ -202,7 +202,7 @@ def test_backtest_request_rejects_non_finite_sizing_fields():
     from viewer.tasks import recovery
 
     for field in ("risk_per_trade_pct", "max_position_pct", "max_leverage"):
-        for bad in (float("nan"), float("inf"), "not-a-number"):
+        for bad in (float("nan"), float("inf"), "not-a-number", True):
             with pytest.raises(ValueError):
                 recovery.backtest_request_from_recovery_spec(
                     {
@@ -222,6 +222,39 @@ def test_recovery_executable_keys_match_database_scrubber():
     from viewer.tasks import recovery
 
     assert recovery.RECOVERY_EXECUTABLE_KEYS == set(database._EXECUTABLE_COMMAND_KEYS)
+
+
+def test_mark_task_manual_required_strips_key_variants_from_task(monkeypatch):
+    import threading
+
+    import viewer.main as viewer_main_module
+    from viewer.tasks import recovery
+
+    persisted = []
+    upserts = []
+    task = {"status": "running", "commandLine": "echo secret", "progress": 10.0}
+    monkeypatch.setattr(viewer_main_module, "DATA_TASKS_LOCK", threading.Lock())
+    monkeypatch.setattr(viewer_main_module, "DATA_TASKS", {"t1": task})
+    monkeypatch.setattr(
+        viewer_main_module,
+        "_persist_task_snapshot",
+        lambda _task_id, snapshot: persisted.append(snapshot),
+    )
+    monkeypatch.setattr(
+        viewer_main_module, "upsert_background_task_record", lambda **kwargs: upserts.append(kwargs)
+    )
+    monkeypatch.setattr(viewer_main_module, "_now_iso", lambda: "2026-01-01T00:00:00+00:00")
+    monkeypatch.setattr(viewer_main_module, "redact_text", lambda text: text)
+    monkeypatch.setattr(viewer_main_module, "_json_safe", lambda value: value)
+
+    recovery.mark_task_manual_required(
+        {"type": "data", "id": "t1"}, "t1", {"command": "echo secret"}, "bad spec"
+    )
+
+    assert "commandLine" not in task
+    assert task["status"] == "manual_required"
+    assert persisted and "commandLine" not in persisted[0]
+    assert upserts[0]["status"] == "manual_required"
 
 
 def test_viewer_main_collaborators_resolve_at_call_time(monkeypatch):
