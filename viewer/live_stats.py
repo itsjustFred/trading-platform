@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
+# Module-level name binding on purpose: tests monkeypatch
+# ``live_stats.load_live_account_stats_inputs``; inlining the call through
+# ``shared.database`` would silently detach the seam.
 from shared.database import load_live_account_stats_inputs
 from shared.models import execution_price_is_usable
 from viewer.utils import safe_float, serialize_live_timestamp
@@ -24,7 +27,8 @@ def _iter_live_position_fills(
     The shared preamble of the realised-PnL walk and the closed-round-trip
     commission walk (#149): buy/sell rows with a usable quantity and price,
     sorted by the serialized execution timestamp, symbol upper-cased, and
-    direction ``+1`` for buys / ``-1`` for sells.
+    direction ``+1`` for buys / ``-1`` for sells. Both walks must keep closing
+    the same quantities — change them together.
     """
     ordered_rows = sorted(
         rows,

@@ -224,7 +224,7 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
 )
 from viewer import core as legacy_viewer
-from viewer import live_stats
+from viewer import live_stats  # module attribute: tests patch viewer.main.live_stats.<name>
 from viewer.tasks import recovery as _task_recovery
 from viewer.utils import safe_float as _safe_float
 from viewer.utils import serialize_live_timestamp as _serialize_live_timestamp
