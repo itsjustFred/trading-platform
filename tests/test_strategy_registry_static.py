@@ -736,3 +736,20 @@ def test_lenient_and_strict_meta_readers_agree_on_valid_sources(tmp_path: Path) 
 
     assert load_strategy_meta(path, strategy_dir) == {"b": 2}
     assert load_strategy_meta_strict(path, strategy_dir) == {"b": 2}
+
+
+def test_iter_strategy_files_skips_declared_aux_dirs(tmp_path: Path) -> None:
+    """Every ``_STRATEGY_IGNORED_DIRS`` name must be excluded from
+    discovery even when it holds a matching ``<dir>/<dir>.py`` pair
+    (mutation survivor: ``is_ignored_strategy_dir_name`` always False)."""
+    from shared.strategy_registry import (
+        _STRATEGY_IGNORED_DIRS,
+        iter_strategy_files,
+    )
+
+    for name in _STRATEGY_IGNORED_DIRS:
+        aux = tmp_path / name
+        aux.mkdir()
+        (aux / f"{name}.py").write_text("X = 1\n", encoding="utf-8")
+
+    assert iter_strategy_files(tmp_path) == []

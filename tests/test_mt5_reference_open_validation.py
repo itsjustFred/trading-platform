@@ -163,3 +163,25 @@ def test_report_trades_rejects_alternation_broken(tmp_path: pathlib.Path) -> Non
     )
     with pytest.raises(ValueError, match="alternation"):
         _PARSER.parse_report_trades(report, False)
+
+
+def test_sl_exit_reason_detected(tmp_path: pathlib.Path) -> None:
+    """An exit at the SL level must be classified 'sl', not 'time'
+    (mutation survivor: reason was hardcoded)."""
+    lines = [
+        _deal_line(ENTRY_TS, 2, "buy", "1.66", "1.20824"),
+        # Exit price sits on the SL: 1.20000 level logged by the EA.
+        _deal_line(EXIT_TS, 3, "sell", "1.66", "1.20001"),
+        _open_line(ENTRY_TS, "Long", "1.20824", "1.66"),
+    ]
+    log = _write_log(tmp_path / "t.log", lines)
+    trades = _PARSER.parse_log_trades(log, 1.0)
+    assert len(trades) == 1
+    assert trades[0]["reason"] == "sl"
+
+
+def test_non_sl_exit_reason_is_time(tmp_path: pathlib.Path) -> None:
+    lines = _valid_lines()
+    log = _write_log(tmp_path / "t.log", lines)
+    trades = _PARSER.parse_log_trades(log, 1.0)
+    assert trades[0]["reason"] == "time"
