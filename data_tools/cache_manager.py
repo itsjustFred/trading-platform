@@ -380,7 +380,7 @@ def peek_catalog_ohlcv_entries(
     cached_catalog = _fresh_cached_catalog(key, root)
     if cached_catalog is not None:
         entries = cached_catalog.get("ohlcv", [])
-        return entries if isinstance(entries, list) else None
+        return deepcopy(entries) if isinstance(entries, list) else None
 
     catalog = _load_catalog_from_disk(root, include_validation=False)
     if catalog is None:
@@ -390,7 +390,7 @@ def peek_catalog_ohlcv_entries(
         _CATALOG_CACHE.setdefault(key, catalog)
         _OVERVIEW_CACHE.setdefault(key, _build_overview_metadata(catalog))
     entries = catalog.get("ohlcv", [])
-    return entries if isinstance(entries, list) else None
+    return deepcopy(entries) if isinstance(entries, list) else None
 
 
 def get_catalog_ohlcv_entries(

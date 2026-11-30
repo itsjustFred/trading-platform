@@ -7405,16 +7405,16 @@ def _scan_single_file_ohlcv_entries(
         logger.warning("Could not list OHLCV datasets: %s", exc)
         return []
 
-    manifest_mtime_by_source: dict[str, int] = {}
+    manifest_mtime_by_source: dict[str, int | None] = {}
 
-    def _source_manifest_mtime_ns(source: str) -> int:
+    def _source_manifest_mtime_ns(source: str) -> int | None:
         if source not in manifest_mtime_by_source:
             try:
                 manifest_mtime_by_source[source] = os.stat(
                     ohlcv_store.manifest_path(DATA_DIR, source)
                 ).st_mtime_ns
             except OSError:
-                manifest_mtime_by_source[source] = 0
+                manifest_mtime_by_source[source] = None
         return manifest_mtime_by_source[source]
 
     entries: list[dict[str, Any]] = []
@@ -7466,6 +7466,7 @@ def _scan_single_file_ohlcv_entries(
                 rows = None
                 if (
                     stat_row is not None
+                    and manifest_mtime_ns is not None
                     and file_stat.st_mtime_ns <= manifest_mtime_ns
                 ):
                     rows, first, last = stat_row

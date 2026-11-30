@@ -285,7 +285,7 @@ def parse_dataset_path(
 
 
 _MANIFEST_CACHE_LOCK = threading.Lock()
-_MANIFEST_CACHE: dict[Path, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_MANIFEST_CACHE: dict[Path, tuple[tuple[int, int, int], Mapping[str, Any]]] = {}
 _MANIFEST_CACHE_LIMIT = 64
 
 
@@ -298,14 +298,15 @@ def _manifest_stamp(path: Path) -> tuple[int, int, int] | None:
     return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
 
 
-def _manifest_payload(data_root: str | Path, source: str) -> dict[str, Any]:
+def _manifest_payload(data_root: str | Path, source: str) -> Mapping[str, Any]:
     """The shared cached manifest payload — READ-ONLY for callers.
 
     In-module hot paths (dataset listing, per-file path resolution) read
     through this so a multi-MB manifest is parsed once per process, not
-    once per lookup. The returned dict is shared process-wide: mutating it
-    corrupts every other reader. ``read_manifest`` exists for callers that
-    need to mutate — it hands out a private deep copy.
+    once per lookup. The returned mapping is shared process-wide and
+    top-level-mutation-proof: in-place writes raise ``TypeError`` instead
+    of silently corrupting every other reader. ``read_manifest`` exists
+    for callers that need to mutate — it hands out a private deep copy.
     """
     path = manifest_path(data_root, source)
     stamp = _manifest_stamp(path)
@@ -324,12 +325,13 @@ def _manifest_payload(data_root: str | Path, source: str) -> dict[str, Any]:
         raise ValueError(f"Corrupt OHLCV manifest {path}: {exc}") from exc
     if not isinstance(payload, dict):
         raise ValueError(f"OHLCV manifest {path} is not a JSON object")
+    shared = MappingProxyType(payload)
     if stamp is not None:
         with _MANIFEST_CACHE_LOCK:
             if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_LIMIT:
                 _MANIFEST_CACHE.clear()
-            _MANIFEST_CACHE[path] = (stamp, payload)
-    return payload
+            _MANIFEST_CACHE[path] = (stamp, shared)
+    return shared
 
 
 def read_manifest(data_root: str | Path, source: str) -> dict[str, Any]:
@@ -343,7 +345,8 @@ def read_manifest(data_root: str | Path, source: str) -> dict[str, Any]:
     that only inspect the manifest should use ``list_datasets`` /
     ``find_dataset`` / ``entry_for_path`` instead of paying for the copy.
     """
-    return copy.deepcopy(_manifest_payload(data_root, source))
+    # dict() unwraps the MappingProxyType — deepcopy cannot pickle it.
+    return copy.deepcopy(dict(_manifest_payload(data_root, source)))
 
 
 def write_manifest(
@@ -1304,7 +1307,7 @@ def write_frame(
     with manifest_update_lock(data_root, src):
         # _manifest_payload is the shared cached dict — copy before
         # mutating so uncommitted entries never leak to other readers.
-        manifest = copy.deepcopy(_manifest_payload(data_root, src))
+        manifest = copy.deepcopy(dict(_manifest_payload(data_root, src)))
         meta = manifest.get(sym)
         if not isinstance(meta, dict):
             meta = {}
@@ -1365,7 +1368,7 @@ def register_file(
     bounds = timestamp_bounds(target)
     with manifest_update_lock(data_root, src):
         # See write_frame: the cached manifest payload must not be mutated.
-        manifest = copy.deepcopy(_manifest_payload(data_root, src))
+        manifest = copy.deepcopy(dict(_manifest_payload(data_root, src)))
         meta = manifest.get(sym)
         if not isinstance(meta, dict):
             meta = {}
