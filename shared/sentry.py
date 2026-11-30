@@ -135,12 +135,17 @@ def initialize_sentry(
             if service_name != _INITIALIZED_SERVICE:
                 if not _MISMATCH_WARNED:
                     _MISMATCH_WARNED = True
-                    get_logger("shared.sentry").warning(
-                        "initialize_sentry(%r) ignored: Sentry already initialized "
-                        "for %r; events keep the first service's tags",
-                        service_name,
-                        _INITIALIZED_SERVICE,
-                    )
+                    # stderr, not get_logger: logging under _INIT_LOCK would
+                    # invert the _INIT_LOCK -> _LOGGERS_LOCK order and could
+                    # deadlock against a thread holding _LOGGERS_LOCK.
+                    with contextlib.suppress(OSError):
+                        print(
+                            "sentry: initialize_sentry("
+                            f"{service_name!r}) ignored: already initialized "
+                            f"for {_INITIALIZED_SERVICE!r}; events keep the "
+                            "first service's tags",
+                            file=sys.stderr,
+                        )
                 return False
             return True
 

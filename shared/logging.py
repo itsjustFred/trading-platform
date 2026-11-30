@@ -416,17 +416,19 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             if self._had_emit_failure:
                 # Write-failure recovery (handleError dropped the dead stream):
                 # report the drops the cool-down windows accumulated, mirroring
-                # _open's open-failure recovery report.
+                # _open's open-failure recovery report. ``_warned_emit`` is
+                # still True from the failure warning - reset it BEFORE
+                # ``_warn_once`` or the recovery message is suppressed.
                 self._had_emit_failure = False
                 dropped = self._dropped_emit
                 self._dropped_emit = 0
+                self._warned_emit = False
                 if dropped:
                     self._warn_once(
                         f"log file {self.baseFilename} recovered; "
                         f"{dropped} records were dropped to write failures\n",
                         flag="_warned_emit",
                     )
-                self._warned_emit = False
         super().emit(record)
 
     def handleError(self, record: logging.LogRecord) -> None:
@@ -559,9 +561,11 @@ def ensure_log_dir() -> None:
     # (read-only mount, wrong owner); probe writability so the fail-fast
     # covers that case too instead of surfacing only as dropped records.
     probe = LOG_DIR / f".ensure_log_dir_probe_{os.getpid()}"
-    probe.touch()
-    with contextlib.suppress(OSError):
-        probe.unlink()
+    try:
+        probe.touch()
+    finally:
+        with contextlib.suppress(OSError):
+            probe.unlink()
 
 
 def managed_service_loggers() -> list[logging.Logger]:

@@ -2822,6 +2822,7 @@ async def _prepare_claim_and_submit_signal(
     refuses with ``account_order_lock_timeout`` - the order is never sized or
     submitted on a read that may be stale.
     """
+    _warn_if_runtime_not_initialized()
     # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     # Refusal logs name the actual metadata source rather than a hardcoded
     # label: "internal" is the internal strategy runner's stamp.
