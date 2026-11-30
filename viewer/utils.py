@@ -1,0 +1,34 @@
+"""Small shared helpers for viewer modules."""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timezone
+
+import pandas as pd
+
+
+def safe_float(value: object, default: float = 0.0) -> float:
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(numeric):
+        return default
+    return numeric
+
+
+def serialize_live_timestamp(value: datetime | str | None) -> tuple[str, float]:
+    if isinstance(value, datetime):
+        ts = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    elif isinstance(value, str):
+        parsed = pd.to_datetime(value, utc=True, errors="coerce")
+        if pd.isna(parsed):
+            return "", 0.0
+        ts = parsed.to_pydatetime()
+    else:
+        return "", 0.0
+    return ts.isoformat(), float(ts.timestamp())
+
+
+__all__ = ["safe_float", "serialize_live_timestamp"]
