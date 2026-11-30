@@ -800,20 +800,19 @@ class InternalStrategyRunner:
                 error=str(exc),
             )
             return
-        if (
-            outcome.unidentified
-            or outcome.failed
-            or outcome.pending_cancel
-        ):
+        unidentified = tuple(getattr(outcome, "unidentified", ()) or ())
+        failed = tuple(getattr(outcome, "failed", ()) or ())
+        pending_cancel = tuple(getattr(outcome, "pending_cancel", ()) or ())
+        if unidentified or failed or pending_cancel:
             logger.error(
                 "Internal strategy exit left working entry orders uncancelled",
                 extra={
                     "data": {
                         "deployment_id": deployment_id,
                         "symbol": symbol,
-                        "unidentified": list(outcome.unidentified),
-                        "failed": list(outcome.failed),
-                        "pending_cancel": list(outcome.pending_cancel),
+                        "unidentified": list(unidentified),
+                        "failed": list(failed),
+                        "pending_cancel": list(pending_cancel),
                     }
                 },
             )

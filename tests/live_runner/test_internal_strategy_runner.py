@@ -2470,6 +2470,69 @@ def test_pending_cancel_entry_orders_outcome_is_an_error(
     assert record.data["failed"] == []
 
 
+def test_entry_cancel_outcome_with_missing_buckets_still_alerts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A duck-typed or partially-populated outcome (``pending_cancel``
+    absent or ``None``) must not raise inside the cancel path - a raise
+    there would skip the exit and leave the position open."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    class _OddOutcomeAdapter(FakeAdapter):
+        def __init__(self, outcome: Any) -> None:
+            super().__init__()
+            self._outcome = outcome
+
+        async def cancel_orders(self, order_refs, *, symbol):
+            return self._outcome
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    outcomes = [
+        # No ``unidentified``/``pending_cancel`` attributes at all.
+        SimpleNamespace(completed=1, failed=("sig-open",)),
+        # ``pending_cancel`` present but ``None``.
+        ControlOutcome(completed=1, failed=("sig-open",), pending_cancel=None),
+    ]
+
+    for outcome in outcomes:
+        sent, submit = _collect()
+        runner = _runner(
+            submit, path=path, module=_module_with(_exit_only_strategy)
+        )
+        deployment = _deployment()
+        caplog.clear()
+
+        with caplog.at_level(logging.ERROR):
+            asyncio.run(
+                runner.run_once(
+                    [deployment],
+                    {"acct-1": _OddOutcomeAdapter(outcome)},
+                    now=BASE + timedelta(seconds=70),
+                )
+            )
+
+        assert len(sent) == 1
+        assert sent[0].metadata["signal_intent"] == "exit"
+        record = next(
+            r
+            for r in caplog.records
+            if "left working entry orders uncancelled" in r.getMessage()
+        )
+        assert record.levelno == logging.ERROR
+        assert record.data["failed"] == ["sig-open"]
+        assert record.data["pending_cancel"] == []
+
+
 def test_successful_entry_cancel_emits_no_uncancelled_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
