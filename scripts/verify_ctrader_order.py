@@ -58,7 +58,7 @@ def _load_adapter_class() -> type[Any]:
 
 def _load_credentials(path: Path | None = None) -> dict[str, str]:
     credentials_path = ACCOUNTS_ENV if path is None else path
-    values = _read_accounts_env_file(credentials_path)
+    values = _read_accounts_env_file(credentials_path, strict=True)
     credentials = {
         key: str(values.get(key) or "").strip()
         for key in _REQUIRED_CREDENTIALS
