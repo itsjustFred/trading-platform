@@ -748,7 +748,9 @@ class TestFreeMarginLeverageCap:
     def test_unrealized_profit_raises_equity_but_margin_still_binds(
         self, tmp_path: Path
     ):
-        engine = self._engine(tmp_path, max_leverage=2.0)
+        # max_position_exposure_pct lifts the N01 1.0 notional default so the
+        # free-margin leverage clamp is the binding cap under test.
+        engine = self._engine(tmp_path, max_leverage=2.0, max_position_exposure_pct=2.0)
         self._open_position(engine, entry_price=100.0, qty=1000.0)
         # New order priced at 120: mark-to-market equity = 100k + 20k = 120k,
         # used margin = 1000 * 120 / 2 = 60k → free margin = 60k, so the cap
@@ -1067,7 +1069,7 @@ class TestFreeMarginLeverageCap:
         assert qty == 0.0
 
     def test_short_position_margin_and_pnl_signs(self, tmp_path: Path):
-        engine = self._engine(tmp_path, max_leverage=2.0)
+        engine = self._engine(tmp_path, max_leverage=2.0, max_position_exposure_pct=2.0)
         self._open_position(
             engine, entry_price=100.0, qty=1000.0, direction="SHORT"
         )
@@ -1124,7 +1126,11 @@ class TestFreeMarginLeverageCap:
         """D2 unchanged: only the leverage check moved to free margin — the
         risk target itself must still be 1% of realized cash (100k), not of
         mark-to-market equity (101k with the open profit)."""
-        engine = self._engine(tmp_path, max_leverage=10.0)
+        # The explicit exposure cap keeps the N01 1.0 notional default out
+        # of the way; at 10x the free-margin cap does not bind either.
+        engine = self._engine(
+            tmp_path, max_leverage=10.0, max_position_exposure_pct=10.0
+        )
         self._open_position(engine, entry_price=100.0, qty=100.0)
         # The order prices at 110 while the position entered at 100, so
         # mark-to-market equity is 101k — but the risk target must still be
@@ -1366,6 +1372,9 @@ class TestFixedRiskViaRiskEngine:
             parameters=self._fixed_params(fixed_risk_amount=5000.0),
             max_leverage=100.0,
             fixed_risk_max_total_exposure=0.05,
+            # N01: keep the 1.0 per-trade notional default out of the way —
+            # this test exercises the aggregate exposure budget only.
+            max_position_exposure_pct=100.0,
         )
         # |100 - 99.5| * 2000 = 1,000 risk → 0.01 exposure; remaining = 0.04.
         self._open_position(engine, qty=2000.0, stop_loss=99.5)
@@ -1503,6 +1512,9 @@ class TestFixedRiskViaRiskEngine:
             ),
             max_leverage=100.0,
             fixed_risk_max_total_exposure=0.05,
+            # N01: 10,000 units at a 100 entry is 10x equity — lift the new
+            # 1.0 notional default so only the pip-scaling is under test.
+            max_position_exposure_pct=100.0,
         )
         # qty * |100 - 99| * 0.1 = 5000 * 1 * 0.1 = $500.
         self._open_position(engine, qty=5000.0, stop_loss=99.0)
@@ -1525,6 +1537,7 @@ class TestFixedRiskViaRiskEngine:
             parameters=self._fixed_params(fixed_risk_amount=4000.0),
             max_leverage=100.0,
             fixed_risk_max_total_exposure=0.05,
+            max_position_exposure_pct=100.0,
         )
         position = Position(
             symbol="PROBE",
@@ -1673,6 +1686,10 @@ class TestFixedRiskViaRiskEngine:
                 fixed_risk_amount=5000.0, cap_fixed_risk_by_leverage=False
             ),
             max_leverage=100.0,
+            # N01: the 1.0 notional default would clamp 5,000 units at a 100
+            # entry to 1x equity; lift it so the fixed-risk amount alone is
+            # under test (on 3k equity even 500x leaves headroom).
+            max_position_exposure_pct=500.0,
         )
         engine._sizing_equity = 3_000.0
         qty = engine._calculate_position_size(
@@ -1740,6 +1757,9 @@ class TestFixedRiskViaRiskEngine:
             tmp_path,
             parameters=self._fixed_params(fixed_risk_amount=5000.0),
             max_leverage=100.0,
+            # N01: the scenario sizes 5x equity notional — lift the new 1.0
+            # default so the fixed_risk_max_* defaults stay the subject.
+            max_position_exposure_pct=100.0,
         )
         # Each position risks |100 - 90| * 5000 = $50,000 → 6 x 50% aggregate
         # risk on a 100k account — absurdly over the old 5% ceiling, and a
@@ -1767,6 +1787,7 @@ class TestFixedRiskViaRiskEngine:
             parameters=self._fixed_params(fixed_risk_amount=5000.0),
             max_leverage=100.0,
             fixed_risk_max_total_exposure=0.05,
+            max_position_exposure_pct=100.0,
         )
         # Sized risking $2/unit (declared distance 2, sizing stop 98); the
         # stop has since trailed to breakeven at the 100 entry.
@@ -1877,6 +1898,7 @@ class TestFixedRiskViaRiskEngine:
             parameters=self._fixed_params(fixed_risk_amount=5000.0),
             max_leverage=100.0,
             fixed_risk_max_total_exposure=0.05,
+            max_position_exposure_pct=100.0,
         )
         self._open_position(engine, qty=2000.0, stop_loss=99.5)
         qty = engine._calculate_position_size(
