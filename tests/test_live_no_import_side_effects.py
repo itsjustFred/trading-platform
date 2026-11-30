@@ -264,6 +264,78 @@ def test_initialize_runtime_raises_on_a_bad_log_dir(
         daemon.initialize_runtime()
 
 
+def test_warn_if_runtime_not_initialized_warns_once_on_stderr(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An embedder driving the order path without ``initialize_runtime()``
+    gets exactly one stderr note per process."""
+    import live_runner.daemon as daemon
+
+    monkeypatch.setattr(daemon, "_runtime_initialized", False)
+    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
+
+    daemon._warn_if_runtime_not_initialized()
+    daemon._warn_if_runtime_not_initialized()
+
+    assert capsys.readouterr().err.count("initialize_runtime() was not called") == 1
+
+
+def test_warn_if_runtime_not_initialized_is_quiet_once_initialized(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import live_runner.daemon as daemon
+
+    monkeypatch.setattr(daemon, "_runtime_initialized", True)
+    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
+
+    daemon._warn_if_runtime_not_initialized()
+
+    assert "initialize_runtime() was not called" not in capsys.readouterr().err
+
+
+def test_warn_if_runtime_not_initialized_survives_a_dead_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The order path must never raise from the warning itself: a broken
+    ``sys.stderr`` (closed pipe, ``None`` under daemonization) is suppressed."""
+    import live_runner.daemon as daemon
+
+    monkeypatch.setattr(daemon, "_runtime_initialized", False)
+    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
+
+    class _DeadStderr:
+        def write(self, _text: str) -> int:
+            raise OSError("broken pipe")
+
+    monkeypatch.setattr(sys, "stderr", _DeadStderr())
+    daemon._warn_if_runtime_not_initialized()
+    assert daemon._runtime_init_warned is True
+
+    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
+    monkeypatch.setattr(sys, "stderr", None)
+    daemon._warn_if_runtime_not_initialized()  # must not raise either
+
+
+def test_initialize_runtime_marks_the_runtime_initialized(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``initialize_runtime`` must set ``_runtime_initialized`` so the
+    order-path warning stays quiet after a real init."""
+    import live_runner.daemon as daemon
+    import shared.logging as shared_logging
+
+    monkeypatch.setattr(daemon, "initialize_sentry", lambda *a, **k: None)
+    monkeypatch.setattr(shared_logging, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(daemon, "_runtime_initialized", False)
+    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
+
+    daemon.initialize_runtime()
+
+    assert daemon._runtime_initialized is True
+    daemon._warn_if_runtime_not_initialized()
+    assert "initialize_runtime() was not called" not in capsys.readouterr().err
+
+
 def test_ensure_log_dir_raises_on_an_unwritable_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -860,6 +932,35 @@ def test_lazy_handler_open_retry_cooldown_is_bounded() -> None:
 
     cooldown = shared_logging._LazyRotatingFileHandler._FAILURE_RETRY_COOLDOWN_SECONDS  # noqa: SLF001
     assert cooldown == 60.0
+
+
+def test_lazy_handler_cooldown_window_is_clamped_to_one_second(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A zero/negative cool-down must not degrade into retry-and-warn on
+    every record: the effective window is clamped to at least one second."""
+    import shared.logging as shared_logging
+
+    log_dir = tmp_path / "logs"
+    log_dir.write_text("x", encoding="utf-8")  # a file where the dir should be
+    monkeypatch.setattr(shared_logging, "LOG_DIR", log_dir)
+    monkeypatch.setattr(shared_logging, "_loggers", {})
+    monkeypatch.setattr(
+        shared_logging._LazyRotatingFileHandler,  # noqa: SLF001
+        "_FAILURE_RETRY_COOLDOWN_SECONDS",
+        0.0,
+    )
+
+    now = [0.0]
+    monkeypatch.setattr(shared_logging, "_monotonic_clock", lambda: now[0])
+
+    logger = shared_logging.get_logger("lazy-probe-clamp")
+    logger.info("first record")  # open fails: warns once
+    capsys.readouterr()
+
+    now[0] += 0.5  # inside the clamped 1s window
+    logger.info("second record")  # still dropped: no retry, no second warning
+    assert "cannot open log file" not in capsys.readouterr().err
 
 
 def test_lazy_handler_reports_recovery_and_dropped_count(

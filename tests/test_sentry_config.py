@@ -173,6 +173,54 @@ def test_initialize_sentry_warns_once_when_disabled(
     assert sentry_module.initialize_sentry("tests", config=enabled) is True
 
 
+def test_initialize_sentry_warns_once_on_service_name_mismatch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A second ``initialize_sentry`` under a different service name returns
+    False (the SDK keeps the first service's tags) and warns once on stderr;
+    a third mismatch stays quiet."""
+    monkeypatch.setattr(sentry_module.sentry_sdk, "init", lambda **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
+    sentry_module._reset_for_tests()  # noqa: SLF001
+
+    enabled = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+    assert sentry_module.initialize_sentry("svc-a", config=enabled) is True
+    assert sentry_module.initialize_sentry("svc-b", config=enabled) is False
+    assert sentry_module.initialize_sentry("svc-c", config=enabled) is False
+
+    err = capsys.readouterr().err
+    assert err.count("already initialized") == 1
+    assert "svc-a" in err
+
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    assert sentry_module.initialize_sentry("tests", config=enabled) is True
+
+
+def test_reset_for_tests_clears_the_mismatch_warned_flag(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``_reset_for_tests`` must clear ``_MISMATCH_WARNED`` too, or one
+    test's mismatch warning would silence every later test's."""
+    monkeypatch.setattr(sentry_module.sentry_sdk, "init", lambda **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
+    sentry_module._reset_for_tests()  # noqa: SLF001
+
+    enabled = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+    assert sentry_module.initialize_sentry("svc-a", config=enabled) is True
+    assert sentry_module.initialize_sentry("svc-b", config=enabled) is False
+    assert capsys.readouterr().err.count("already initialized") == 1
+
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    assert sentry_module.initialize_sentry("svc-c", config=enabled) is True
+    assert sentry_module.initialize_sentry("svc-d", config=enabled) is False
+    assert capsys.readouterr().err.count("already initialized") == 1
+
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    assert sentry_module.initialize_sentry("tests", config=enabled) is True
+
+
 def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 
@@ -234,13 +282,16 @@ def test_flush_sentry_is_a_noop_when_the_sdk_was_never_initialized(
 ) -> None:
     """Nothing to flush, and nothing to wait for, without an initialized SDK."""
 
-    def _unexpected(timeout: float) -> None:  # pragma: no cover - must not run
-        raise AssertionError(f"flush must not be called without a client ({timeout})")
-
-    monkeypatch.setattr(sentry_module.sentry_sdk, "flush", _unexpected)
+    calls: list[float] = []
+    monkeypatch.setattr(
+        sentry_module.sentry_sdk, "flush", lambda *, timeout: calls.append(timeout)
+    )
     sentry_module._reset_for_tests()  # noqa: SLF001
 
     assert sentry_module.flush_sentry(2.0) is False
+    # A removed early-return would still return False (the flush error is
+    # caught), so the call itself must be asserted absent.
+    assert calls == []
 
 
 def test_flush_sentry_reports_a_failing_flush_instead_of_raising(
