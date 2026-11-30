@@ -34,8 +34,12 @@ def test_build_requirements_canonicalizes_dukascopy_aliases():
 
 def test_unserved_forex_pair_does_not_route_to_dukascopy():
     """Forex pairs outside the pipeline's instrument set must not route to
-    Dukascopy; they fall through to the generic vendors (#488)."""
-    assert _auto_download_source("EURGBP", "1h") == "yfinance"
+    Dukascopy; they fall through to the generic vendors (#488). EURRUB is a
+    real pair the feed no longer lists, so it exercises the unserved path."""
+    assert _auto_download_source("EURRUB", "1h") == "yfinance"
+    # Served crosses route to the pipeline now that the registry covers the
+    # full instrument set (#488).
+    assert _auto_download_source("EURGBP", "1h") == "dukascopy"
 
 
 def test_us_equity_calendar_rejects_dukascopy_aliases(tmp_path):
@@ -48,7 +52,7 @@ def test_us_equity_calendar_rejects_dukascopy_aliases(tmp_path):
 def test_download_dukascopy_pipeline_missing_rejects_unsupported_timeframe(tmp_path):
     """The auto-download route must refuse timeframes the pipeline does not
     publish instead of letting them reach ``update_dataset`` (#488)."""
-    for timeframe in ("tick", "s1", "30m", "mn1"):
+    for timeframe in ("2h", "12h", "bogus"):
         with pytest.raises(ValueError, match="does not provide timeframe"):
             _download_dukascopy_pipeline_missing(
                 data_root=tmp_path,
@@ -62,10 +66,10 @@ def test_download_dukascopy_pipeline_missing_rejects_unsupported_timeframe(tmp_p
 def test_download_dukascopy_pipeline_missing_rejects_unserved_symbol(tmp_path):
     """Symbols outside the pipeline's instrument set fail before any fetch
     (#488)."""
-    with pytest.raises(ValueError, match="does not serve symbol 'EURGBP'"):
+    with pytest.raises(ValueError, match="does not serve symbol 'EURRUB'"):
         _download_dukascopy_pipeline_missing(
             data_root=tmp_path,
-            symbol="EURGBP",
+            symbol="EURRUB",
             timeframe="1h",
             start=None,
             end=None,

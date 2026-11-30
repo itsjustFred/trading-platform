@@ -1431,15 +1431,48 @@ def test_data_download_rejects_unsupported_dukascopy_timeframe(viewer_client):
         json={
             "source": "dukascopy",
             "symbols": "EURUSD",
-            "timeframes": "tick,m30",
+            "timeframes": "2h,sec",
         },
     )
 
     assert resp.status_code == 400
     message = resp.json().get("detail", "")
     assert "Dukascopy pipeline downloads support timeframes" in message
-    assert "tick" in message
-    assert "m30" in message
+    assert "2h" in message
+
+
+def test_data_download_accepts_full_dukascopy_timeframe_set(viewer_client, monkeypatch):
+    """Every timeframe the pipeline serves — including tick/s1/m30/mn1 — must
+    pass request validation and reach the pipeline command (#488 scope
+    extension)."""
+    import viewer.main as viewer_app_module
+
+    captured: dict[str, object] = {}
+
+    def fake_start(task_id: str, cmd: list[str], **kwargs) -> dict:
+        captured["cmd"] = cmd
+        return {"task_id": task_id, "status": "starting"}
+
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD,AAPLUSUSD",
+            "timeframes": "tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1",
+            "start": "2026-01-01",
+            "end": "2026-01-02",
+        },
+    )
+
+    assert resp.status_code == 200
+    cmd = captured["cmd"]
+    assert "--timeframes" in cmd
+    assert cmd[cmd.index("--timeframes") + 1] == (
+        "tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1"
+    )
+    assert cmd[cmd.index("--symbols") + 1] == "EURUSD,AAPLUSUSD"
 
 
 def test_data_download_rejects_unserved_dukascopy_symbol(viewer_client):
@@ -1448,14 +1481,14 @@ def test_data_download_rejects_unserved_dukascopy_symbol(viewer_client):
         "/api/data/download",
         json={
             "source": "dukascopy",
-            "symbols": "EURUSD,EURGBP",
+            "symbols": "EURUSD,NOTASYMBOL",
             "timeframes": "h1",
         },
     )
 
     assert resp.status_code == 400
     message = resp.json().get("detail", "")
-    assert "does not serve symbol(s): EURGBP" in message
+    assert "does not serve symbol(s): NOTASYMBOL" in message
 
 
 def test_data_download_rejects_malformed_dukascopy_dates(viewer_client):
@@ -1485,7 +1518,9 @@ def test_dukascopy_pipeline_timeframes_cover_whitelist(viewer_client):
     from data_tools.dukascopy.convert import platform_timeframe_spelling
 
     # The spellings the DownloadModal offers must all be servable.
-    for modal_spelling in ("m1", "m5", "m15", "h1", "h4", "d1", "w1"):
+    for modal_spelling in (
+        "tick", "s1", "m1", "m5", "m15", "m30", "h1", "h4", "d1", "w1", "mn1"
+    ):
         assert platform_timeframe_spelling(modal_spelling) in (
             dukascopy_pipeline.TIMEFRAME_WHITELIST
         )
@@ -1608,12 +1643,12 @@ def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registratio
     assert recovery_task_ids == [first.json()["task_id"]]
 
 
-def test_data_download_coalesces_dukascopy_scope_the_pipeline_ignores(
+def test_data_download_scopes_dukascopy_requests_the_pipeline_serves(
     viewer_client, monkeypatch
 ):
-    """The pipeline publishes its full timeframe set and both price sides, so
-    timeframe/side selection cannot change the outcome and collapses out of
-    the single-flight key (#488)."""
+    """The pipeline honours timeframe/side/merge scope now, so differently
+    scoped requests get their own single-flight keys; only pacing options
+    the pipeline ignores still coalesce (#488)."""
     import viewer.main as viewer_app_module
 
     starts = 0
@@ -1636,15 +1671,23 @@ def test_data_download_coalesces_dukascopy_scope_the_pipeline_ignores(
     }
 
     first = viewer_client.post("/api/data/download", json=payload)
-    second = viewer_client.post(
+    scoped = viewer_client.post(
         "/api/data/download",
         json={**payload, "timeframes": "h1,d1", "offer_side": "ask"},
     )
+    paced = viewer_client.post(
+        "/api/data/download",
+        json={**payload, "batch_size": 50, "pause_ms": 250},
+    )
 
-    assert first.status_code == second.status_code == 200
-    assert starts == 1
-    assert second.json()["task_id"] == first.json()["task_id"]
-    assert second.json()["coalesced"] is True
+    assert first.status_code == scoped.status_code == paced.status_code == 200
+    # Different fetch scope -> separate downloads.
+    assert scoped.json()["task_id"] != first.json()["task_id"]
+    assert "coalesced" not in scoped.json()
+    # Pacing-only differences still collapse into the running download.
+    assert paced.json()["task_id"] == first.json()["task_id"]
+    assert paced.json()["coalesced"] is True
+    assert starts == 2
 
 
 def test_data_download_coalesces_dukascopy_symbol_aliases(viewer_client, monkeypatch):
@@ -1899,20 +1942,16 @@ def test_data_download_coalesces_options_irrelevant_to_source(
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"offer_side": "ask"},
-        {"merge_tick": True},
-        {"merge_s1": True},
         {"batch_size": 23},
         {"pause_ms": 4000},
         {"query_timeout_seconds": 1200},
-        {"timeframes": ["d1"]},
     ],
 )
 def test_dukascopy_request_key_ignores_pipeline_irrelevant_options(overrides):
-    """The pipeline publishes its full timeframe set, both sides, with its own
-    pacing — offer side, merge flags, batch/pause, timeout and the
-    validation-only timeframe selection cannot change the outcome, so they
-    must not split the single-flight key (#488)."""
+    """The pipeline manages its own pacing, so batch/pause/timeout cannot
+    change the outcome and must not split the single-flight key. Fetch
+    scope (timeframes, price side, merge flags) is honoured by the pipeline
+    and stays in the key (#488)."""
     import viewer.main as viewer_app_module
 
     identity = {
@@ -2933,10 +2972,12 @@ def test_auto_download_source_prefers_yfinance_for_non_forex_symbols(viewer_clie
     assert viewer_app_module._auto_download_source("SP500", "1m") == "dukascopy"
     assert viewer_app_module._auto_download_source("NAS100", "15m") == "dukascopy"
     assert viewer_app_module._auto_download_source("US100", "15m") == "dukascopy"
-    # The pipeline serves only its instrument set; unserved forex-looking
-    # symbols fall through to the generic vendors instead of failing (#488).
-    assert viewer_app_module._auto_download_source("BTC/USD", "1h") == "yfinance"
-    assert viewer_app_module._auto_download_source("EURGBP", "1h") == "yfinance"
+    # The registry now covers the full Dukascopy instrument set, so forex
+    # crosses and crypto CFDs route to the pipeline too (#488).
+    assert viewer_app_module._auto_download_source("BTC/USD", "1h") == "dukascopy"
+    assert viewer_app_module._auto_download_source("EURGBP", "1h") == "dukascopy"
+    # Symbols outside the registry still fall through to the generic vendors.
+    assert viewer_app_module._auto_download_source("SOLUSD", "1h") == "yfinance"
     assert viewer_app_module._auto_download_source("EURUSD", "1h") == "dukascopy"
 
 

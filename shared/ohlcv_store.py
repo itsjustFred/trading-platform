@@ -88,7 +88,7 @@ _VALUE_CHECKED_COLUMNS = _OHLC_PRICE_COLUMNS | frozenset(
 
 #: File-token spellings, derived from the platform timeframe strings so the
 #: two can never disagree: ``1m``→``M1``, ``1h``→``H1``, ``1w``→``W1``,
-#: ``tick``→``TICK``, ``s1``→``S1``.
+#: ``tick``→``TICK``, ``s1``→``S1``, ``mn1``→``MN1``.
 _TOKEN_RE = re.compile(r"^(\d+)([mhdw])$")
 _TOKEN_UNIT = {"m": "m", "h": "h", "d": "d", "w": "w"}
 _FILE_TOKEN_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -198,6 +198,8 @@ def tf_token(timeframe: str) -> str:
         return "TICK"
     if normalized == "s1":
         return "S1"
+    if normalized == "mn1":
+        return "MN1"
     match = _TOKEN_RE.fullmatch(normalized)
     if match is None:  # pragma: no cover - VALID_TIMEFRAMES guards this
         raise ValueError(f"Unknown OHLCV timeframe: {timeframe!r}")
@@ -211,6 +213,8 @@ def platform_timeframe(token: str) -> str:
         return "tick"
     if text == "S1":
         return "s1"
+    if text == "MN1":
+        return "mn1"
     match = _FILE_TOKEN_RE.fullmatch(text)
     if match is None:
         raise ValueError(f"Unknown OHLCV file token: {token!r}")

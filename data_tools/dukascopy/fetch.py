@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import lzma
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 URL = "https://datafeed.dukascopy.com/datafeed/{sym}/{y}/{m0:02d}/{d:02d}/{side}_candles_min_1.bi5"
@@ -158,6 +158,78 @@ def fetch_bi5_range(
     treat a non-empty list as an incomplete fetch.
     """
     todo = list(jobs(raw_dir, start, end, symbols))
+    st = FetchStats()
+    if todo:
+        asyncio.run(_fetch_all(todo, max(1, concurrency), st))
+    return st
+
+
+# ─── Hourly tick files ──────────────────────────────────────────────────────
+#
+# Tick data is served one file per hour per instrument (both offer sides in
+# each record), so the cache layout differs from the daily candle tree::
+#
+#     <raw_dir>/<SYM>/ticks/<YYYY>/<MM>/<DD>/<HH>.bi5   (MM 1-based)
+#
+TICK_URL = (
+    "https://datafeed.dukascopy.com/datafeed/{sym}/{y}/{m0:02d}/{d:02d}"
+    "/{hh:02d}h_ticks.bi5"
+)
+
+
+def _tick_path(raw: Path, sym: str, hour) -> Path:
+    return (
+        raw
+        / sym
+        / "ticks"
+        / f"{hour.year:04d}"
+        / f"{hour.month:02d}"
+        / f"{hour.day:02d}"
+        / f"{hour.hour:02d}.bi5"
+    )
+
+
+def tick_jobs(raw: Path, start: date, end: date, syms: list[str]):
+    """Yield ``(url, out_path)`` for every ``sym/hour`` in ``[start, end)``.
+
+    ``start``/``end`` are dates; the window covers every hour of every day in
+    it. Like the candle fetch, every file in the window is refetched.
+    """
+    day = start
+    while day < end:
+        hour = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+        day_end = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1)
+        while hour < day_end:
+            for sym in syms:
+                yield (
+                    TICK_URL.format(
+                        sym=sym,
+                        y=hour.year,
+                        m0=hour.month - 1,
+                        d=hour.day,
+                        hh=hour.hour,
+                    ),
+                    _tick_path(raw, sym, hour),
+                )
+            hour += timedelta(hours=1)
+        day += timedelta(days=1)
+
+
+def fetch_tick_range(
+    raw_dir: Path,
+    symbols: list[str],
+    start: date,
+    end: date,
+    *,
+    concurrency: int = 8,
+) -> FetchStats:
+    """Fetch every hourly ``{HH}h_ticks.bi5`` for the range.
+
+    ``end`` is exclusive (dates). Same contract as :func:`fetch_bi5_range`:
+    every file in the window is (re)downloaded and ``st.failed`` lists URLs
+    that never succeeded.
+    """
+    todo = list(tick_jobs(raw_dir, start, end, symbols))
     st = FetchStats()
     if todo:
         asyncio.run(_fetch_all(todo, max(1, concurrency), st))

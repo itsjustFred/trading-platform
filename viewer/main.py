@@ -15007,12 +15007,10 @@ def _validate_dukascopy_download_scope(request: _PreparedDownloadRequest) -> Non
         platform_timeframe_spelling,
     )
 
-    # The pipeline always publishes its full timeframe set from M1; a
-    # request for tick/s1/m30/mn1 cannot be served and must fail loudly
-    # instead of silently writing the wrong layout (#488). Requests carry
-    # genesis spellings (m1, h1, ...); compare in platform-token space
-    # against the pipeline whitelist so a new TIMEFRAMES entry cannot
-    # drift out of sync with the spelling map.
+    # Requests carry genesis spellings (m1, h1, ...); compare in
+    # platform-token space against the pipeline whitelist so a new
+    # timeframe cannot drift out of sync with the spelling map. Unknown
+    # spellings still fail loudly here.
     unsupported = sorted(
         timeframe
         for timeframe in request.timeframe_list
@@ -15020,11 +15018,18 @@ def _validate_dukascopy_download_scope(request: _PreparedDownloadRequest) -> Non
         not in dukascopy_pipeline.TIMEFRAME_WHITELIST
     )
     if unsupported:
+        supported = sorted(
+            {
+                _normalize_dukascopy_genesis_timeframe(platform)
+                for platform in dukascopy_pipeline.TIMEFRAME_WHITELIST
+            }
+        )
         raise HTTPException(
             status_code=400,
             detail=(
                 "Dukascopy pipeline downloads support timeframes "
-                "1m, 5m, 15m, 1h, 4h, 1d, 1w; got unsupported: "
+                + ", ".join(supported)
+                + "; got unsupported: "
                 + ", ".join(unsupported)
             ),
         )
@@ -15174,10 +15179,10 @@ def _dukascopy_download_command(request: _PreparedDownloadRequest) -> list[str]:
 
     Runs ``python -m data_tools.dukascopy update`` against DATA_DIR *without*
     ``--upload``: only the weekly cron mirrors the dataset to R2. The pipeline
-    fetches bi5, stores two-sided bid/ask M1 and rebuilds every higher
-    timeframe from M1, so offer side, merge flags, batch/pause and the
-    per-timeframe selection do not appear here — timeframe_list was already
-    validated against the pipeline's published set.
+    fetches bi5, stores two-sided bid/ask M1 and rebuilds the requested
+    candle timeframes from M1; ``tick``/``s1`` come from the hourly tick
+    feed as monthly segment files. Offer side, merge flags, batch/pause do
+    not appear here — the published layout is always two-sided.
     """
     from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
@@ -15191,6 +15196,8 @@ def _dukascopy_download_command(request: _PreparedDownloadRequest) -> list[str]:
         str(DATA_DIR),
         "--symbols",
         ",".join(request.symbol_list),
+        "--timeframes",
+        ",".join(request.timeframe_list),
     ]
     if request.start:
         cmd.extend(["--start", request.start])
@@ -15417,6 +15424,32 @@ async def get_dukascopy_genesis(
     return {
         "source": "dukascopy",
         "coverage": coverage,
+    }
+
+
+@app.get("/api/data/dukascopy/instruments")
+async def get_dukascopy_instruments() -> dict[str, Any]:
+    """Every instrument the Dukascopy feed registry can serve.
+
+    The download modal's symbol picker is searchable over this list; the
+    registry (~1600 entries) is the same one ``update_dataset`` resolves
+    against, so anything listed here passes request validation.
+    """
+    from data_tools.dukascopy import instruments as dukascopy_instruments
+
+    return {
+        "source": "dukascopy",
+        "instruments": [
+            {
+                "symbol": inst.symbol,
+                "name": inst.name,
+                "asset_class": inst.asset_class,
+                "start_tick": (
+                    inst.start_tick.isoformat() if inst.start_tick else None
+                ),
+            }
+            for inst in dukascopy_instruments.registry()
+        ],
     }
 
 

@@ -466,7 +466,9 @@ def dispatch_typed_data_recovery(
             name = str(record.get("name") or "Recovered data task")
             description = str(record.get("description") or "")
             if request.source == "dukascopy":
-                _main()._start_dukascopy_download(task_id, request, name=name, description=description)
+                _main()._start_dukascopy_download(
+                    task_id, request, name=name, description=description
+                )
             else:
                 _main()._start_generic_download(
                     task_id, request, name=name, description=description

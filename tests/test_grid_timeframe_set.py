@@ -238,8 +238,9 @@ def test_the_cli_alias_set_is_the_documented_one() -> None:
         "d1": "1d",
         "daily": "1d",
         "day": "1d",
+        "monthly": "mn1",
     }, (
-        "the CLI alias set changed. These thirteen spellings are what both grid "
-        "entry points accept, and the module comment claims thirteen. If one is "
+        "the CLI alias set changed. These fourteen spellings are what both grid "
+        "entry points accept, and the module comment claims fourteen. If one is "
         "being removed deliberately, update the comment too."
     )

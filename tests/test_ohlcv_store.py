@@ -63,6 +63,7 @@ class TestTimeframeMapping:
             ("4h", "H4"),
             ("1d", "D1"),
             ("1w", "W1"),
+            ("mn1", "MN1"),
         ],
     )
     def test_round_trip(self, platform: str, token: str) -> None:
@@ -71,12 +72,20 @@ class TestTimeframeMapping:
 
     @pytest.mark.parametrize(
         ("alias", "expected"),
-        [("m1", "M1"), ("h1", "H1"), ("d1", "D1"), ("M1", "M1"), (" 1H ", "H1")],
+        [
+            ("m1", "M1"),
+            ("h1", "H1"),
+            ("d1", "D1"),
+            ("M1", "M1"),
+            (" 1H ", "H1"),
+            ("monthly", "MN1"),
+            ("mn1", "MN1"),
+        ],
     )
     def test_aliases_accepted(self, alias: str, expected: str) -> None:
         assert ohlcv_store.tf_token(alias) == expected
 
-    @pytest.mark.parametrize("bad", ["", "2h", "mn1", "bogus", None])
+    @pytest.mark.parametrize("bad", ["", "2h", "bogus", None])
     def test_unknown_raises(self, bad) -> None:
         with pytest.raises(ValueError):
             ohlcv_store.tf_token(bad)  # type: ignore[arg-type]

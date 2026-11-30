@@ -1832,17 +1832,17 @@ def test_publish_keeps_foreign_symbol_entries(tmp_path):
     assert pipeline.verify_manifest(data) == []
 
 
-def test_update_dataset_has_no_scoped_fetch_params():
-    """The viewer's single-flight key collapses dukascopy scope fields
-    (price side, merge flags, timeframe selection, pacing) because
-    ``update_dataset`` ignores them. Adding scoped-fetch params here
-    requires populating those fields in
-    ``viewer/main.py::_download_request_key_for_source`` in the same
-    change, so the pair cannot drift silently (#488)."""
-    assert pipeline.supports_scoped_fetch() is False
+def test_update_dataset_scoped_fetch_params_match_viewer_key():
+    """``update_dataset`` honours the scope fields in ``SCOPED_FETCH_PARAMS``
+    (``timeframes`` selects candle/tick outputs; the side/merge fields are
+    signature-compatible no-ops), so ``supports_scoped_fetch`` is True and
+    the viewer's single-flight key partitions requests by them. Removing a
+    param here silently collapses distinct scopes into one download (#488).
+    """
+    assert pipeline.supports_scoped_fetch() is True
     params = inspect.signature(pipeline.update_dataset).parameters
     for scoped in pipeline.SCOPED_FETCH_PARAMS:
-        assert scoped not in params
+        assert scoped in params
 
 
 def test_rebuild_manifest_collapses_alias_keys(tmp_path):
@@ -1954,21 +1954,25 @@ def test_update_parser_accepts_bootstrap_flag():
 # ─── symbol resolution / scoped-fetch capability ─────────────────────────────
 
 
+def _resolved(key: str):
+    inst = pipeline._resolve_symbol(key)
+    return None if inst is None else (inst.symbol, inst.code, inst.decimal_factor)
+
+
 def test_resolve_symbol_handles_aliases_and_codes():
     """``_resolve_symbol`` must map every accepted spelling — canonical name,
-    legacy alias and Dukascopy instrument code — to the same tuple (#488)."""
-    assert pipeline._resolve_symbol("NAS100") == ("NAS100", "USATECHIDXUSD", 1000)
-    assert pipeline._resolve_symbol("US100") == ("NAS100", "USATECHIDXUSD", 1000)
-    assert pipeline._resolve_symbol("USTEC") == ("NAS100", "USATECHIDXUSD", 1000)
-    assert pipeline._resolve_symbol("USATECHIDXUSD") == (
-        "NAS100",
-        "USATECHIDXUSD",
-        1000,
-    )
-    assert pipeline._resolve_symbol("USOIL") == ("CRUDE", "LIGHTCMDUSD", 1000)
-    assert pipeline._resolve_symbol("UKOIL") == ("BRENT", "BRENTCMDUSD", 1000)
-    assert pipeline._resolve_symbol("eurusd") == ("EURUSD", "EURUSD", 100000)
-    assert pipeline._resolve_symbol("EURGBP") is None
+    legacy alias, feed code and registry display name — to the same
+    ``(symbol, code, factor)`` triple (#488)."""
+    assert _resolved("NAS100") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert _resolved("US100") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert _resolved("USTEC") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert _resolved("USATECHIDXUSD") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert _resolved("USOIL") == ("CRUDE", "LIGHTCMDUSD", 1000)
+    assert _resolved("UKOIL") == ("BRENT", "BRENTCMDUSD", 1000)
+    assert _resolved("eurusd") == ("EURUSD", "EURUSD", 100000)
+    # The full feed registry resolves crosses the weekly-16 never served.
+    assert _resolved("EURGBP") is not None
+    assert _resolved("NOTASYMBOL") is None
 
 
 def test_supports_scoped_fetch_derives_from_update_dataset_signature():
@@ -1987,7 +1991,8 @@ def test_genesis_spelling_known_rejects_passthrough_spellings():
     assert convert.genesis_spelling_known("1h") is True
     assert convert.genesis_spelling_known("h1") is True
     assert convert.genesis_spelling_known("2h") is False
-    assert convert.genesis_spelling_known("mn1") is False
+    assert convert.genesis_spelling_known("mn1") is True
+    assert convert.genesis_spelling_known("tick") is True
     assert convert.genesis_spelling_known("") is False
 
 
@@ -2074,3 +2079,364 @@ def test_update_dataset_dedupes_alias_spellings_of_one_symbol(tmp_path):
     assert rep.ok
     assert len(fetcher.calls) == 1
     assert {entry.symbol for entry in rep.symbols} == {"NAS100"}
+
+
+# ─── Scoped timeframes, tick data and the full instrument registry ──────────
+
+
+def _encode_ticks(
+    records: list[tuple[int, int, int, float, float]],
+) -> bytes:
+    """Compressed hourly tick payload: ``>3i2f`` = (ms, ask, bid, ask_vol, bid_vol)."""
+    buf = b"".join(struct.pack(">3i2f", *r) for r in records)
+    return lzma.compress(buf)
+
+
+def _tick_records(n: int = 4, *, base: int = 110000) -> list[tuple[int, int, int, float, float]]:
+    """``n`` synthetic ticks 1s apart inside the hour; ask 10 ticks above bid."""
+    return [
+        (i * 1000, base + 10 + i, base + i, 1.5, 2.5) for i in range(n)
+    ]
+
+
+def _write_tick_hour(
+    raw_dir: Path, duk: str, day: date, hour: int, payload: bytes | None
+) -> None:
+    path = (
+        raw_dir
+        / duk
+        / "ticks"
+        / f"{day.year:04d}"
+        / f"{day.month:02d}"
+        / f"{day.day:02d}"
+        / f"{hour:02d}.bi5"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload if payload is not None else b"")
+
+
+class FakeTickFetcher:
+    """Writes fixture tick hours into the raw cache like ``fetch_tick_range``."""
+
+    def __init__(self, hours: dict[tuple[date, int], bytes | None]):
+        self.hours = hours
+        self.calls: list[tuple[str, date, date]] = []
+        self.fail_urls: list[str] = []
+
+    def __call__(self, raw_dir: Path, symbol: str, start: date, end: date) -> FetchStats:
+        self.calls.append((symbol, start, end))
+        st = FetchStats()
+        day = start
+        while day < end:
+            for hour in range(24):
+                payload = self.hours.get((day, hour))
+                if payload is None and (day, hour) not in self.hours:
+                    continue
+                _write_tick_hour(raw_dir, symbol, day, hour, payload)
+                if payload:
+                    st.ok += 1
+                else:
+                    st.empty += 1
+            day += timedelta(days=1)
+        st.failed = list(self.fail_urls)
+        return st
+
+
+def _tick_fixture(start: date, ndays: int, *, duk: str = "EURUSD") -> dict:
+    """Tick payloads for a few hours of each day (the rest stay absent)."""
+    hours: dict[tuple[date, int], bytes] = {}
+    for i in range(ndays):
+        day = start + timedelta(days=i)
+        for hour in (0, 12):
+            hours[(day, hour)] = _encode_ticks(_tick_records())
+    return hours
+
+
+def test_normalize_timeframes_splits_candle_and_tick_scope():
+    candle, tick = pipeline._normalize_timeframes(None)
+    assert tick == frozenset()
+    assert candle == frozenset(convert.TIMEFRAMES)
+
+    candle, tick = pipeline._normalize_timeframes(["m1", "m30", "mn1"])
+    assert candle == frozenset({"M1", "M30", "MN1"})
+    assert tick == frozenset()
+
+    candle, tick = pipeline._normalize_timeframes("tick,s1")
+    assert candle == frozenset()
+    assert tick == frozenset({"TICK", "S1"})
+
+    # Genesis and platform spellings name the same scope.
+    assert pipeline._normalize_timeframes("w1") == (
+        frozenset({"W1"}),
+        frozenset(),
+    )
+    assert pipeline._normalize_timeframes("1w") == (
+        frozenset({"W1"}),
+        frozenset(),
+    )
+
+    with pytest.raises(ValueError, match="unknown Dukascopy timeframe"):
+        pipeline._normalize_timeframes("2h")
+
+
+def test_decode_tick_hour_builds_two_sided_frames():
+    hour = datetime(2026, 11, 16, 10, tzinfo=UTC)
+    bid, ask = convert.decode_tick_hour(
+        lzma.decompress(_encode_ticks(_tick_records())), hour, FACTOR
+    )
+    assert len(bid) == len(ask) == 4
+    assert bid["timestamp"].iloc[0] == hour
+    # bid_raw/base prices land on the same instants for both sides.
+    pd.testing.assert_series_equal(
+        bid["timestamp"].reset_index(drop=True),
+        ask["timestamp"].reset_index(drop=True),
+        check_names=False,
+    )
+    assert bid["open"].iloc[0] == pytest.approx(1.1)
+    assert ask["open"].iloc[0] == pytest.approx(1.1001)
+
+
+def test_tick_frames_produce_tick_and_s1():
+    hour = datetime(2026, 11, 16, 10, tzinfo=UTC)
+    bid, ask = convert.decode_tick_hour(
+        lzma.decompress(_encode_ticks(_tick_records())), hour, FACTOR
+    )
+    frames = convert.tick_frames(bid, ask)
+    tick = frames["TICK"]
+    assert {"bid_open", "ask_open", "bid_volume", "ask_volume"} <= set(tick.columns)
+    assert len(tick) == 4
+    s1 = frames["S1"]
+    # Four ticks one second apart collapse into per-second bars.
+    assert len(s1) == 4
+    assert s1["timestamp"].is_monotonic_increasing
+
+
+def test_mn1_and_m30_resample_from_m1():
+    # Bars every 30 minutes across a month boundary exercise both new rules.
+    ts = pd.Timestamp("2026-01-30 00:00", tz="UTC")
+    rows = [
+        {
+            "timestamp": ts + pd.Timedelta(minutes=30 * i),
+            "open": 1.1,
+            "high": 1.2,
+            "low": 1.0,
+            "close": 1.15,
+            "volume": 1.0,
+        }
+        for i in range(96 * 3)
+    ]
+    side = pd.DataFrame(rows)
+    side["timestamp"] = pd.to_datetime(side["timestamp"], utc=True)
+    frames = convert.frames_for(side, side, tfs=("M30", "MN1"))
+    m30 = frames["M30"]
+    assert (pd.to_datetime(m30["timestamp"], utc=True).dt.minute % 30 == 0).all()
+    mn1 = frames["MN1"]
+    labels = pd.to_datetime(mn1["timestamp"], utc=True)
+    assert (labels == labels.dt.normalize()).all()
+    assert (labels.dt.day == 1).all()
+    assert labels.dt.month.tolist() == [1, 2]
+
+
+def test_store_mn1_token_roundtrip(tmp_path):
+    from shared.constants import VALID_TIMEFRAMES
+
+    assert "mn1" in VALID_TIMEFRAMES
+    assert ohlcv_store.tf_token("mn1") == "MN1"
+    assert ohlcv_store.platform_timeframe("MN1") == "mn1"
+    path = ohlcv_store.data_path(tmp_path, "dukascopy", "EURUSD", "mn1")
+    assert path.name == "EURUSD_MN1.parquet"
+
+
+def test_instruments_registry_resolves_full_feed():
+    from data_tools.dukascopy import instruments
+
+    registry = instruments.registry()
+    assert len(registry) > 1500
+    symbols = [inst.symbol for inst in registry]
+    assert len(symbols) == len(set(symbols))
+
+    eurusd = instruments.resolve("EURUSD")
+    assert eurusd is not None and eurusd.code == "EURUSD"
+    assert eurusd.asset_class == "forex"
+    assert eurusd.decimal_factor == 100000
+
+    # Weekly-16 canonical names and legacy aliases still resolve.
+    assert instruments.resolve("US100").symbol == "NAS100"  # noqa: SLF001
+    assert instruments.canonical_symbol("USOIL") == "CRUDE"
+    # Display-name and feed-code spellings resolve for non-weekly instruments.
+    aapl = instruments.resolve("AAPL.US/USD")
+    assert aapl is not None and aapl.symbol == "AAPLUSUSD"
+    assert aapl.asset_class == "equity"
+    assert instruments.resolve("NOSUCHSYM") is None
+
+
+def test_scoped_candle_run_publishes_only_requested_timeframes(tmp_path):
+    """``timeframes=["m1","m30"]`` writes M1+M30 and nothing else; a later
+    differently-scoped run keeps the earlier files' manifest entries."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days = _fixture_days(date(2026, 11, 16), 3)
+    fetcher = FakeFetcher(days)
+
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1", "m30"],
+    )
+    assert rep.ok
+    files = sorted(p.name for p in (root / "EURUSD").glob("*.parquet"))
+    assert files == ["EURUSD_M1.parquet", "EURUSD_M30.parquet"]
+
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert set(manifest["EURUSD"]["files"]) == {
+        "EURUSD_M1.parquet",
+        "EURUSD_M30.parquet",
+    }
+
+    # A second run scoped to m5 must not drop the M30 manifest entry.
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m5"],
+    )
+    assert rep2.ok
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert "EURUSD_M30.parquet" in manifest["EURUSD"]["files"]
+    assert "EURUSD_M5.parquet" in manifest["EURUSD"]["files"]
+    assert (root / "EURUSD" / "EURUSD_M30.parquet").exists()
+
+
+def test_tick_download_publishes_monthly_segments(tmp_path):
+    """``timeframes=["tick","s1"]`` fetches hourly tick files and writes
+    ``<SYM>_<TF>_<YYYY>_<MM>.parquet`` segments — never a candle fetch."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    start = date(2026, 11, 16)
+    tick_hours = _tick_fixture(start, 3)
+    tick_fetcher = FakeTickFetcher(tick_hours)
+    candle_fetcher = FakeFetcher({})
+
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=candle_fetcher,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick", "s1"],
+    )
+    assert rep.ok
+    # Tick scope never touches the daily candle fetcher.
+    assert candle_fetcher.calls == []
+    assert tick_fetcher.calls == [("EURUSD", start, date(2026, 11, 19))]
+
+    tick_path = root / "EURUSD" / "EURUSD_TICK_2026_11.parquet"
+    s1_path = root / "EURUSD" / "EURUSD_S1_2026_11.parquet"
+    assert tick_path.exists() and s1_path.exists()
+
+    tick = pd.read_parquet(tick_path)
+    assert {"bid_open", "ask_open", "bid_volume", "ask_volume"} <= set(tick.columns)
+    assert tick["timestamp"].is_monotonic_increasing
+    assert tick["timestamp"].iloc[0] >= pd.Timestamp("2026-11-16", tz="UTC")
+    assert tick["timestamp"].iloc[-1] < pd.Timestamp("2026-11-19", tz="UTC")
+
+    manifest = json.loads((root / "manifest.json").read_text())
+    entry = manifest["EURUSD"]
+    assert entry["asset_class"] == "forex"
+    assert entry["dukascopy_symbol"] == "EURUSD"
+    assert "EURUSD_TICK_2026_11.parquet" in entry["files"]
+    assert "EURUSD_S1_2026_11.parquet" in entry["files"]
+    assert pipeline.verify_manifest(data) == []
+
+    # Identical rerun is a no-op.
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=candle_fetcher,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick", "s1"],
+    )
+    (sym,) = rep2.symbols
+    assert sym.status == "up-to-date"
+
+
+def test_tick_scoped_run_preserves_rows_outside_fetch_window(tmp_path):
+    """Extending tick coverage refetches only the requested window; rows
+    outside ``[start, end)`` in a touched month segment survive."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    tick_hours = _tick_fixture(date(2026, 11, 16), 4)
+    tick_fetcher = FakeTickFetcher(tick_hours)
+
+    pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-20",
+        raw_dir=raw,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick"],
+    )
+    first = pd.read_parquet(root / "EURUSD" / "EURUSD_TICK_2026_11.parquet")
+    first_last = first["timestamp"].iloc[-1]
+
+    # Second run only refetches the last day; earlier ticks must remain.
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-19",
+        end="2026-11-20",
+        raw_dir=raw,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick"],
+    )
+    assert rep.ok
+    second = pd.read_parquet(root / "EURUSD" / "EURUSD_TICK_2026_11.parquet")
+    kept = second[second["timestamp"] < pd.Timestamp("2026-11-19", tz="UTC")]
+    pd.testing.assert_frame_equal(
+        kept.reset_index(drop=True),
+        first[first["timestamp"] < pd.Timestamp("2026-11-19", tz="UTC")].reset_index(
+            drop=True
+        ),
+        check_dtype=False,
+    )
+    assert second["timestamp"].iloc[-1] >= first_last
+
+
+def test_new_registry_symbol_publishes_with_derived_asset_class(tmp_path):
+    """A first download of a non-weekly-16 instrument creates its manifest
+    entry with the registry's asset class and feed code."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days = _fixture_days(date(2026, 11, 16), 3, duk="AAPLUSUSD")
+    fetcher = FakeFetcher(days)
+
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["AAPLUSUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1"],
+    )
+    assert rep.ok
+    manifest = json.loads((root / "manifest.json").read_text())
+    entry = manifest["AAPLUSUSD"]
+    assert entry["asset_class"] == "equity"
+    assert entry["dukascopy_symbol"] == "AAPLUSUSD"
+    assert "AAPLUSUSD_M1.parquet" in entry["files"]

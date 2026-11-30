@@ -2,8 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { ArrowRight, Download, Loader2, RotateCcw } from "lucide-react";
 
-import { downloadData, getDukascopyGenesis } from "../api/client";
-import type { DukascopyGenesisResponse } from "../api/types";
+import {
+  downloadData,
+  getDukascopyGenesis,
+  getDukascopyInstruments,
+} from "../api/client";
+import type {
+  DukascopyGenesisResponse,
+  DukascopyInstrument,
+} from "../api/types";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 import { LiveTerminal } from "./LiveTerminal";
 import { Modal } from "./Modal";
@@ -24,17 +31,30 @@ const TIMEFRAME_OPTIONS = [
   "mn1",
 ];
 
-// The Dukascopy pipeline fetches bi5 M1 data and rebuilds every higher
-// timeframe from it, so only its published set is selectable (#488).
-const DUKASCOPY_TIMEFRAME_OPTIONS = ["m1", "m5", "m15", "h1", "h4", "d1", "w1"];
+// The Dukascopy pipeline serves every timeframe the feed provides: tick and
+// 1-second bars come from the hourly tick feed, the rest are resampled from
+// M1 (#488 scope extension).
+const DUKASCOPY_TIMEFRAME_OPTIONS = [
+  "tick",
+  "s1",
+  "m1",
+  "m5",
+  "m15",
+  "m30",
+  "h1",
+  "h4",
+  "d1",
+  "w1",
+  "mn1",
+];
 const DUKASCOPY_TIMEFRAME_SET = new Set(DUKASCOPY_TIMEFRAME_OPTIONS);
 
 // The genesis-coverage endpoint proxies an external provider; debounced so typing
 // in the symbols field does not fire one request per keystroke.
 const COVERAGE_DEBOUNCE_MS = 400;
 
-// Canonical symbols the in-repo Dukascopy pipeline publishes, plus the
-// legacy spellings it still resolves (#488).
+// Fallback picker entries used until the full instrument registry loads;
+// the live list comes from /api/data/dukascopy/instruments (~1600 entries).
 const DUKASCOPY_INSTRUMENTS = [
   "EURUSD",
   "GBPUSD",
@@ -163,6 +183,7 @@ interface DownloadSourceFieldsProps {
   inputStyle: CSSProperties;
   isDukascopy: boolean;
   symbolsPlaceholder: string;
+  dukascopyInstruments: DukascopyInstrument[] | null;
 }
 
 function DownloadSourceFields({
@@ -173,6 +194,7 @@ function DownloadSourceFields({
   inputStyle,
   isDukascopy,
   symbolsPlaceholder,
+  dukascopyInstruments,
 }: Readonly<DownloadSourceFieldsProps>) {
   return (
     <div
@@ -214,9 +236,17 @@ function DownloadSourceFields({
         />
         {isDukascopy && (
           <datalist id="dukascopy-instruments">
-            {DUKASCOPY_INSTRUMENTS.map((inst) => (
-              <option key={inst} value={inst} />
-            ))}
+            {dukascopyInstruments
+              ? dukascopyInstruments.map((inst) => (
+                  <option
+                    key={inst.symbol}
+                    value={inst.symbol}
+                    label={`${inst.name} · ${inst.asset_class}`}
+                  />
+                ))
+              : DUKASCOPY_INSTRUMENTS.map((inst) => (
+                  <option key={inst} value={inst} />
+                ))}
           </datalist>
         )}
       </div>
@@ -527,6 +557,9 @@ export function DownloadModal({
   // changed request drops the stale map without a state write in an effect.
   const [coverageResult, setCoverageResult] =
     useState<CoverageResult | null>(null);
+  const [dukascopyInstruments, setDukascopyInstruments] = useState<
+    DukascopyInstrument[] | null
+  >(null);
 
   // "jforex" was the retired spelling of the Dukascopy dataset; the backend
   // still accepts it as an alias, but the picker only offers "dukascopy".
@@ -677,6 +710,27 @@ export function DownloadModal({
     }
   }
 
+  // The full feed registry (~1600 instruments) backs the searchable symbol
+  // field; fetched once per modal session, failures keep the fallback list.
+  useEffect(() => {
+    if (!open || !isDukascopy || dukascopyInstruments !== null) {
+      return;
+    }
+    let cancelled = false;
+    getDukascopyInstruments()
+      .then((res) => {
+        if (!cancelled) {
+          setDukascopyInstruments(res.instruments || []);
+        }
+      })
+      .catch(() => {
+        // Keep the fallback list; the backend still validates on submit.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isDukascopy, dukascopyInstruments]);
+
   useEffect(() => {
     if (coverageRequestKey === null) {
       return;
@@ -754,9 +808,9 @@ export function DownloadModal({
   const handleSourceChange = (value: string) => {
     setSource(value);
     if (value === "dukascopy") {
-      // The pipeline only publishes its own timeframe set; drop selections
-      // (e.g. tick/s1/m30/mn1 carried over from another source) that it
-      // cannot serve instead of failing the request later.
+      // Defensive: the pipeline now serves the full timeframe set, but keep
+      // selections inside its whitelist so a future option cannot slip a
+      // 400 through from another source's picker.
       setSelectedTimeframes((prev) =>
         prev.filter((tf) =>
           DUKASCOPY_TIMEFRAME_SET.has(normalizeGenesisTimeframe(tf)),
@@ -880,6 +934,7 @@ export function DownloadModal({
                 inputStyle={inputStyle}
                 isDukascopy={isDukascopy}
                 symbolsPlaceholder={symbolsPlaceholder}
+                dukascopyInstruments={dukascopyInstruments}
               />
 
               {source !== "dolthub" && (
@@ -928,10 +983,11 @@ export function DownloadModal({
                         lineHeight: 1.6,
                       }}
                     >
-                      Dukascopy downloads run the in-repo pipeline: it fetches
-                      minute data and publishes every supported timeframe with
-                      both bid and ask sides. Tick, 1-second, 30-minute and
-                      monthly data are not available from this source.
+                      Dukascopy downloads run the in-repo pipeline: minute
+                      data is fetched once and every selected timeframe is
+                      published with both bid and ask sides. Tick and
+                      1-second bars come from the hourly tick feed; 30-minute
+                      and monthly bars are resampled like the rest.
                     </div>
                   )}
 

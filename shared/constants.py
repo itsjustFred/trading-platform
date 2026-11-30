@@ -21,13 +21,14 @@ try:  # pragma: no cover - pwd is not available on Windows
 except ImportError:  # pragma: no cover - Windows
     pwd = None
 
-VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
+VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1")
 VALID_DIRECTIONS = ("LONG", "SHORT")
 VALID_ENGINES = ("native", "lean", "vectorbt", "pynecore")
 TIMEFRAME_ALIASES: dict[str, str] = {
     "m1": "1m",
     "h1": "1h",
     "d1": "1d",
+    "monthly": "mn1",
 }
 
 # The CLI spelling set, which is deliberately wider than TIMEFRAME_ALIASES above.
@@ -36,9 +37,9 @@ TIMEFRAME_ALIASES: dict[str, str] = {
 # strict: an alias that is not there fails validation, which is the right answer for a
 # stored artifact. A command line is the opposite case - a person typing `--timeframes
 # m15` should be understood, not rejected. Both grid entry points therefore accepted
-# these thirteen spellings.
+# these fourteen spellings.
 #
-# This lived as an identical thirteen-entry literal in `runner/backtest_grid.py` and
+# This lived as an identical fourteen-entry literal in `runner/backtest_grid.py` and
 # `data_tools/download_grid_market_data.py`, with no test relating the two copies. That
 # is the same shape as the drifted hand-copied timeframe *list* already found in the
 # grid downloader and fixed by deriving it: two copies agree until the moment one is
@@ -61,6 +62,7 @@ GRID_TIMEFRAME_ALIASES: dict[str, str] = {
     "d1": "1d",
     "daily": "1d",
     "day": "1d",
+    "monthly": "mn1",
 }
 
 

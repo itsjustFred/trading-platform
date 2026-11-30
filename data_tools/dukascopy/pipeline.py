@@ -48,19 +48,21 @@ if TYPE_CHECKING:
     import pyarrow.parquet as pq
 
 from data_tools.dukascopy import calendar as duk_calendar
-from data_tools.dukascopy import convert, fetch, validate
+from data_tools.dukascopy import convert, fetch, instruments, validate
 from data_tools.dukascopy.convert import (
     CANONICAL_SYMBOLS,
-    INSTRUMENTS,
+    RESAMPLED_TIMEFRAMES,
+    TICK_TIMEFRAMES,
     TIMEFRAMES,
-    canonical_symbol,
 )
 from shared import ohlcv_store
 
-#: Platform timeframe strings (``1m``…``1w``) the pipeline publishes, derived
-#: from the bi5 file tokens so the two spellings cannot drift apart.
+#: Platform timeframe strings the pipeline can serve: every M1-resampled
+#: timeframe plus the tick-native TICK/S1 pair, derived from the bi5 file
+#: tokens so the two spellings cannot drift apart.
 TIMEFRAME_WHITELIST = frozenset(
-    ohlcv_store.platform_timeframe(token) for token in TIMEFRAMES
+    ohlcv_store.platform_timeframe(token)
+    for token in (*RESAMPLED_TIMEFRAMES, *TICK_TIMEFRAMES)
 )
 
 # The viewer validates download requests by mapping genesis spellings (m1,
@@ -78,12 +80,13 @@ logger = logging.getLogger(__name__)
 #: The OHLCV store source this pipeline owns.
 SOURCE = "dukascopy"
 
-# ``update_dataset`` publishes the full dataset on every call — timeframe
-# selection, price side, merge flags and pacing options are not honoured.
-# The viewer's single-flight key (``viewer/main.py``
-# ``_download_request_key_for_source``) collapses the scope fields it
-# cannot honour; implementing scoped fetch must populate them there in
-# the same change (#488).
+# ``update_dataset`` honours the scope fields in ``SCOPED_FETCH_PARAMS``:
+# ``timeframes`` selects the candle-resample and tick-native outputs,
+# ``price_type``/``merge_tick``/``merge_s1`` are accepted for signature
+# compatibility but do not change the published two-sided layout. The
+# viewer's single-flight key (``viewer/main.py``
+# ``_download_request_key_for_source``) keys on exactly these fields via
+# ``supports_scoped_fetch`` (#488).
 
 #: First day of the published dataset (matches the R2 mirror).
 DATASET_START = date(2015, 1, 1)
@@ -142,7 +145,14 @@ class UpdateReport:
 
 
 def asset_class_for(symbol: str) -> str:
-    """Canonical asset class for ``symbol`` (the store's dukascopy table)."""
+    """Canonical asset class for ``symbol``.
+
+    Registry instruments carry their derived/declared class; anything else
+    falls back to the store's dukascopy table.
+    """
+    inst = instruments.instrument_for_symbol(symbol)
+    if inst is not None and inst.asset_class:
+        return inst.asset_class
     return ohlcv_store.default_asset_class(SOURCE, symbol)
 
 
@@ -157,17 +167,37 @@ def _file_path(data_root: Path, symbol: str, tf: str) -> Path:
     )
 
 
+#: ``{symbol}_{TF}_{YYYY}_{MM}.parquet`` — monthly segment files are only
+#: used by the tick-native timeframes (TICK/S1).
+_SEGMENT_FILE_RE = re.compile(r"^(.+)_(\d{4})_(\d{2})\.parquet$")
+_SEGMENTED_TOKENS = frozenset(TICK_TIMEFRAMES)
+
+
+def _segment_path(
+    data_root: Path, symbol: str, tf: str, segment: str
+) -> Path | None:
+    """Store path for a monthly segment file, or None for non-segment TFs."""
+    if tf not in _SEGMENTED_TOKENS:
+        return None
+    return ohlcv_store.data_path(
+        data_root,
+        SOURCE,
+        symbol,
+        ohlcv_store.platform_timeframe(tf),
+        segment=segment,
+    )
+
+
 def _manifest_file_path(data_root: Path, symbol: str, fname: str) -> Path | None:
     """Store path for a manifest ``files`` key, or None for foreign names."""
-    for tf in TIMEFRAMES:
+    for tf in RESAMPLED_TIMEFRAMES:
         if fname == f"{symbol}_{tf}.parquet":
             return _file_path(data_root, symbol, tf)
+    for tf in _SEGMENTED_TOKENS:
+        match = _SEGMENT_FILE_RE.match(fname)
+        if match and fname.startswith(f"{symbol}_{tf}_"):
+            return _segment_path(data_root, symbol, tf, f"{match.group(2)}_{match.group(3)}")
     return None
-
-
-def _pipeline_file_names(symbol: str) -> set[str]:
-    """The ``files`` keys this pipeline owns for ``symbol``."""
-    return {f"{symbol}_{tf}.parquet" for tf in TIMEFRAMES}
 
 
 def _m1_last_ts(entry: dict, symbol: str) -> pd.Timestamp | None:
@@ -342,6 +372,11 @@ def _entry_file_problems(
     """``(filename, problem)`` for every manifest file that is missing or drifted."""
     problems: list[tuple[str, str]] = []
     for fname, info in (entry.get("files") or {}).items():
+        # Tick-native monthly segments cannot be rebuilt from M1: a drifted
+        # segment is reported by ``verify_manifest`` after publish rather
+        # than silently "repaired" into wrong data here.
+        if _SEGMENT_FILE_RE.match(str(fname)):
+            continue
         path = _manifest_file_path(data_root, symbol, str(fname))
         if path is None:
             # Not a pipeline-owned file (e.g. a viewer-written M30): the
@@ -478,10 +513,27 @@ def _symbol_window(
     full: bool,
     start: date | None,
     end: date,
+    last_ts: pd.Timestamp | None = None,
+    floor: date | None = None,
+    m1_fallback: bool = True,
 ) -> tuple[date, date] | None:
-    """``(fetch_start, fetch_end)`` for one symbol, or None when up-to-date."""
+    """``(fetch_start, fetch_end)`` for one symbol, or None when up-to-date.
+
+    ``last_ts`` is the newest published timestamp for the dataset being
+    extended (M1 for candle outputs, the newest tick segment for TICK/S1);
+    ``floor`` is the earliest date the feed can serve for a symbol with no
+    published data (``start_tick`` clamped to ``DATASET_START``).
+    ``m1_fallback=False`` disables the M1-based ``last`` lookup for callers
+    whose dataset has never been published — a tick-first download must
+    start at the floor, not at the last M1 bar.
+    """
     entry = manifest.get(symbol) or {}
-    last = _m1_last_ts(entry, symbol)
+    if last_ts is not None:
+        last = last_ts
+    elif m1_fallback:
+        last = _m1_last_ts(entry, symbol)
+    else:
+        last = None
     last_day = last.date() if last is not None else None
     if not full and start is not None and last_day is not None and start > last_day:
         raise ValueError(
@@ -498,20 +550,19 @@ def _symbol_window(
         # Refetch the whole day containing the last bar: cheap, and covers
         # bars Dukascopy published late for that day.
         fetch_start = last_day
+    if floor is not None:
+        # The feed serves nothing before the instrument's ``start_tick``
+        # (clamped to ``DATASET_START``), so earlier requests clamp to it
+        # instead of fetching years of guaranteed-empty days.
+        fetch_start = max(fetch_start, floor)
     if fetch_start >= end:
         return None
     return fetch_start, end
 
 
-def _resolve_symbol(key: str) -> tuple[str, str, int] | None:
-    """Map a canonical name, alias or Dukascopy code to ``(canonical, code, factor)``."""
-    name = canonical_symbol(key)
-    if name is None:
-        return None
-    for code, (canonical, factor) in INSTRUMENTS.items():
-        if canonical == name:
-            return canonical, code, factor
-    return None
+def _resolve_symbol(key: str) -> "instruments.Instrument | None":
+    """Map a canonical name, alias, code or display spelling to its registry entry."""
+    return instruments.resolve(key)
 
 
 def _frame_days(df: pd.DataFrame) -> set[date]:
@@ -707,6 +758,7 @@ def _all_frames(
     ask_m1: pd.DataFrame,
     *,
     fetch_start: date,
+    tfs: tuple[str, ...],
     tf_rebuild: bool,
     full: bool,
     coverage_floor: int,
@@ -779,13 +831,14 @@ def _all_frames(
     # state is untrusted (tf_rebuild/full) or a higher-TF file is missing,
     # in which case resample all of M1: tail slices alone would truncate it.
     start_ts = pd.Timestamp(fetch_start.isoformat(), tz="UTC")
-    stored_tfs = {tf: read_existing(tf) for tf in TIMEFRAMES[1:]}
+    stored_tfs = {tf: read_existing(tf) for tf in tfs[1:]}
     if (
-        tf_rebuild
+        not tfs[1:]
+        or tf_rebuild
         or full
         or any(df is None or df.empty for df in stored_tfs.values())
     ):
-        for tf in TIMEFRAMES[1:]:
+        for tf in tfs[1:]:
             frames[tf] = _resample_all(bid_m1, ask_m1, tf)
             report.one_sided_rows[tf] = validate.validate_frame(
                 frames[tf], context=f"{symbol} {tf}"
@@ -794,11 +847,11 @@ def _all_frames(
     else:
         # Only the M1 tail at/after the earliest cutoff is needed for the
         # re-resample; slice once instead of passing full history around.
-        earliest = min(convert.bin_floor(tf, start_ts) for tf in TIMEFRAMES[1:])
+        earliest = min(convert.bin_floor(tf, start_ts) for tf in tfs[1:])
         tail_bid = bid_m1.loc[bid_m1["timestamp"] >= earliest]
         tail_ask = ask_m1.loc[ask_m1["timestamp"] >= earliest]
         del bid_m1, ask_m1
-        for tf in TIMEFRAMES[1:]:
+        for tf in tfs[1:]:
             cutoff = convert.bin_floor(tf, start_ts)
             frames[tf] = _higher_tf_frame(
                 stored_tfs[tf], tail_bid, tail_ask, tf, cutoff
@@ -821,6 +874,8 @@ def _process_symbol(
     *,
     full: bool,
     tf_rebuild: bool,
+    tfs: tuple[str, ...],
+    check_gaps: bool,
     coverage_floor: int,
     expected_span: tuple[pd.Timestamp | None, pd.Timestamp | None] | None,
     fetcher: FetchFn,
@@ -854,7 +909,15 @@ def _process_symbol(
     ) = _existing_m1_state(data_root, symbol, full)
     bid_days = stored_bid_days | _frame_days(bid_new)
     ask_days = stored_ask_days | _frame_days(ask_new)
-    violations = _gap_violations(symbol, bid_days, ask_days, fetch_start, fetch_end)
+    # The market-closed gap check is calibrated on symbols with published
+    # history; a first download has none, so every legitimately quiet day
+    # would read as a market gap. First publishes rely on fetch completeness
+    # and frame validation instead.
+    violations = (
+        _gap_violations(symbol, bid_days, ask_days, fetch_start, fetch_end)
+        if check_gaps
+        else []
+    )
     if violations:
         report.status = "failed"
         report.error = "; ".join(violations[:10])
@@ -870,6 +933,7 @@ def _process_symbol(
         bid_m1,
         ask_m1,
         fetch_start=fetch_start,
+        tfs=tfs,
         tf_rebuild=tf_rebuild,
         full=full,
         coverage_floor=coverage_floor,
@@ -892,11 +956,175 @@ def _process_symbol(
     return report
 
 
+def _iter_months(start: date, end: date):
+    """``(month_start, month_end_exclusive)`` pairs covering ``[start, end)``."""
+    year, month = start.year, start.month
+    last = end - timedelta(days=1)
+    while (year, month) <= (last.year, last.month):
+        m_start = date(year, month, 1)
+        if month == 12:
+            m_end = date(year + 1, 1, 1)
+        else:
+            m_end = date(year, month + 1, 1)
+        yield m_start, m_end
+        month += 1
+        if month == 13:
+            year, month = year + 1, 1
+
+
+def _tick_last_ts(entry: dict, symbol: str) -> pd.Timestamp | None:
+    """Newest ``last`` across the symbol's TICK/S1 manifest segment entries."""
+    latest: pd.Timestamp | None = None
+    for fname, info in (entry.get("files") or {}).items():
+        name = str(fname)
+        if not any(name.startswith(f"{symbol}_{tf}_") for tf in TICK_TIMEFRAMES):
+            continue
+        ts = _entry_ts((info or {}).get("last"))
+        if ts is not None and (latest is None or ts > latest):
+            latest = ts
+    return latest
+
+
+def _merge_window_frame(
+    existing: pd.DataFrame | None,
+    fresh: pd.DataFrame,
+    win_start: pd.Timestamp,
+    win_end: pd.Timestamp,
+) -> pd.DataFrame:
+    """``existing`` with rows inside ``[win_start, win_end)`` replaced by ``fresh``.
+
+    Rows outside the fetch window are preserved untouched, so a scoped manual
+    download can never shrink or overwrite data beyond its range.
+    """
+    if existing is None or existing.empty:
+        return fresh.reset_index(drop=True)
+    ts = pd.to_datetime(existing["timestamp"], utc=True)
+    keep = existing.loc[(ts < win_start) | (ts >= win_end)]
+    merged = pd.concat([keep, fresh], ignore_index=True, sort=False)
+    merged = (
+        merged.drop_duplicates(subset=["timestamp"], keep="last")
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+    merged["timestamp"] = pd.to_datetime(merged["timestamp"], utc=True)
+    return merged
+
+
+def _segment_entries_on_disk(
+    data_root: Path, symbol: str, tf: str
+) -> dict[str, Path]:
+    """``{filename: path}`` for every monthly segment file of ``symbol``/``tf``."""
+    sym_dir = _file_path(data_root, symbol, "M1").parent
+    out: dict[str, Path] = {}
+    for path in sorted(sym_dir.glob(f"{symbol}_{tf}_*.parquet")):
+        out[path.name] = path
+    return out
+
+
+def _process_symbol_ticks(
+    data_root: Path,
+    raw_dir: Path,
+    symbol: str,
+    dukascopy_symbol: str,
+    factor: int,
+    fetch_start: date,
+    fetch_end: date,
+    *,
+    tfs: tuple[str, ...],
+    tick_fetcher: Callable[..., "fetch.FetchStats"],
+    staged: list[tuple[Path, Path]],
+    old_entry: dict,
+) -> SymbolReport:
+    """Fetch hourly tick files and publish TICK/S1 monthly segments.
+
+    The tick window is day-granular like the candle fetch; each touched
+    month segment is merged so rows outside ``[fetch_start, fetch_end)`` are
+    preserved. Untouched segment files keep their manifest entries.
+    """
+    report = SymbolReport(symbol=symbol, dukascopy_symbol=dukascopy_symbol)
+    # Segment publishes stage temps next to their final paths; the symbol
+    # dir may not exist yet on a first tick download.
+    _file_path(data_root, symbol, "M1").parent.mkdir(parents=True, exist_ok=True)
+    ticks_dir = raw_dir / dukascopy_symbol / "ticks"
+    win_start = pd.Timestamp(fetch_start.isoformat(), tz="UTC")
+    win_end = pd.Timestamp(fetch_end.isoformat(), tz="UTC")
+
+    stats = tick_fetcher(raw_dir, dukascopy_symbol, fetch_start, fetch_end)
+    if getattr(stats, "failed", None):
+        report.status = "incomplete"
+        report.error = f"{len(stats.failed)} tick bi5 files failed after retries"
+        return report
+    report.fetched_files = getattr(stats, "done", 0)
+
+    prior_files = old_entry.get("files") or {}
+    file_entries: dict[str, dict] = {}
+    changed = False
+    touched_months = [
+        (m_start, m_end)
+        for m_start, m_end in _iter_months(fetch_start, fetch_end)
+    ]
+    touched_labels = {
+        f"{m_start.year:04d}_{m_start.month:02d}" for m_start, _ in touched_months
+    }
+    for tf in tfs:
+        # Untouched months keep their stored manifest entries verbatim.
+        for fname in _segment_entries_on_disk(data_root, symbol, tf):
+            label = fname[len(f"{symbol}_{tf}_") : -len(".parquet")]
+            if label not in touched_labels and fname in prior_files:
+                file_entries[fname] = dict(prior_files[fname])
+    for m_start, m_end in touched_months:
+        label = f"{m_start.year:04d}_{m_start.month:02d}"
+        load_start = max(m_start, fetch_start)
+        load_end = min(m_end, fetch_end)
+        # Decode the month's hourly tick files once; TICK and S1 are both
+        # derived from the same two-sided tick series.
+        bid_ticks, ask_ticks = convert.load_tick_sides(
+            ticks_dir, factor, start=load_start, end=load_end
+        )
+        fresh_frames = convert.tick_frames(bid_ticks, ask_ticks)
+        del bid_ticks, ask_ticks
+        for tf in tfs:
+            final = _segment_path(data_root, symbol, tf, label)
+            if final is None:  # pragma: no cover - tfs are tick-native only
+                continue
+            fname = final.name
+            fresh = fresh_frames[tf]
+            existing = _read_parquet(final)
+            merged = _merge_window_frame(existing, fresh, win_start, win_end)
+            if merged.empty:
+                continue
+            one_sided = validate.validate_frame(
+                merged, context=f"{symbol} {tf} {label}"
+            )
+            report.one_sided_rows[tf] = max(
+                report.one_sided_rows.get(tf, 0), one_sided
+            )
+            fp_existing = (
+                _fingerprint(existing)
+                if existing is not None and not existing.empty
+                else None
+            )
+            if fp_existing != _fingerprint(merged):
+                changed = True
+                tmp = _write_parquet_tmp(merged, final)
+                staged.append((tmp, final))
+            file_entries[fname] = convert.file_entry(merged)
+
+    if not changed:
+        report.status = "up-to-date"
+        return report
+    report.status = "updated"
+    report.file_entries = file_entries
+    return report
+
+
 def _repair_symbol(
     data_root: Path,
     symbol: str,
     dukascopy_symbol: str,
     staged: list[tuple[Path, Path]],
+    *,
+    tfs: tuple[str, ...] = TIMEFRAMES,
 ) -> SymbolReport:
     """Rebuild higher TFs from the stored M1 after a crashed/inconsistent publish."""
     report = SymbolReport(symbol=symbol, dukascopy_symbol=dukascopy_symbol)
@@ -910,7 +1138,7 @@ def _repair_symbol(
     frames: dict[str, pd.DataFrame] = {"M1": m1}
     existing_frames: dict[str, pd.DataFrame | None] = {"M1": m1}
     existing_fps: dict[str, int | None] = {"M1": _fingerprint(m1)}
-    for tf in TIMEFRAMES[1:]:
+    for tf in tfs[1:]:
         frames[tf] = _resample_all(bid_m1, ask_m1, tf)
         report.one_sided_rows[tf] = validate.validate_frame(
             frames[tf], context=f"{symbol} {tf}"
@@ -1215,7 +1443,7 @@ def _rebuild_manifest(
     """
     grouped: dict[str, list[tuple[str, Any]]] = {}
     for symbol, entry in manifest.items():
-        resolved = canonical_symbol(str(symbol))
+        resolved = instruments.canonical_symbol(str(symbol))
         if resolved is None:
             logger.warning(
                 "dukascopy manifest key %r is not a served symbol; "
@@ -1245,24 +1473,21 @@ def _rebuild_manifest(
             continue
         files, missing = updated_entries.get(symbol, (None, None))
         if files is not None:
-            # Keep ``files`` keys the pipeline does not own — viewer/JForex
-            # downloads register their own timeframes (e.g. M30) under the
-            # same symbol through ``ohlcv_store.write_frame``.
+            # Merge, never replace: a scoped run only rewrites the
+            # timeframes it fetched, so prior entries — pipeline candle
+            # files outside the scope, untouched tick segments, and
+            # viewer/JForex-registered files — must survive. New entries
+            # win on conflicts (#488).
             prior_files = entry.get("files")
             if isinstance(prior_files, dict):
-                foreign = {
-                    str(name): info
-                    for name, info in prior_files.items()
-                    if str(name) not in _pipeline_file_names(symbol)
-                }
-                files = {**foreign, **files}
+                files = {**prior_files, **files}
         code = entry.get("dukascopy_symbol") or entry.get("source_symbol") or symbol
         resolved = _resolve_symbol(str(code))
         new_manifest[symbol] = _normalize_entry(
             symbol,
             entry,
-            code=resolved[1] if resolved else None,
-            factor=resolved[2] if resolved else None,
+            code=resolved.code if resolved else None,
+            factor=resolved.decimal_factor if resolved else None,
             files=files,
             missing=missing,
         )
@@ -1273,8 +1498,8 @@ def _rebuild_manifest(
         new_manifest[symbol] = _normalize_entry(
             symbol,
             {},
-            code=resolved[1] if resolved else symbol,
-            factor=resolved[2] if resolved else None,
+            code=resolved.code if resolved else symbol,
+            factor=resolved.decimal_factor if resolved else None,
             files=files,
             missing=missing,
         )
@@ -1293,6 +1518,60 @@ def _stray_parquet_count(src_dir: Path) -> int:
     return sum(1 for _ in src_dir.rglob("*.parquet"))
 
 
+def _normalize_timeframes(
+    timeframes: list[str] | str | None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Split a requested timeframe scope into (candle tokens, tick tokens).
+
+    Accepts platform spellings (``m1``, ``mn1``, ``1w``) and genesis
+    spellings (``w1``). ``None`` or empty means the legacy candle set —
+    tick/s1 are opt-in so the weekly job never touches tick data.
+    """
+    if timeframes is None:
+        return frozenset(TIMEFRAMES), frozenset()
+    if isinstance(timeframes, str):
+        items = [part.strip() for part in timeframes.split(",")]
+    else:
+        items = [str(part).strip() for part in timeframes]
+    items = [item for item in items if item]
+    if not items:
+        return frozenset(TIMEFRAMES), frozenset()
+    candle: set[str] = set()
+    tick: set[str] = set()
+    for raw in items:
+        try:
+            token = ohlcv_store.tf_token(convert.platform_timeframe_spelling(raw))
+        except ValueError as exc:
+            raise ValueError(f"unknown Dukascopy timeframe: {raw!r}") from exc
+        if token in TICK_TIMEFRAMES:
+            tick.add(token)
+        elif token in RESAMPLED_TIMEFRAMES:
+            candle.add(token)
+        else:  # pragma: no cover - tf_token already validated the token
+            raise ValueError(f"unsupported Dukascopy timeframe: {raw!r}")
+    return frozenset(candle), frozenset(tick)
+
+
+_STATUS_RANK = {"pending": 0, "up-to-date": 1, "updated": 2, "incomplete": 3, "failed": 4}
+
+
+def _merge_symbol_reports(primary: SymbolReport, secondary: SymbolReport) -> None:
+    """Fold a per-path report (candle or tick) into the symbol's combined one."""
+    if _STATUS_RANK.get(secondary.status, 0) > _STATUS_RANK.get(primary.status, 0):
+        primary.status = secondary.status
+    primary.fetched_files += secondary.fetched_files
+    primary.new_m1_rows = max(primary.new_m1_rows, secondary.new_m1_rows)
+    for tf, count in secondary.one_sided_rows.items():
+        primary.one_sided_rows[tf] = max(primary.one_sided_rows.get(tf, 0), count)
+    if secondary.error:
+        primary.error = "; ".join(e for e in (primary.error, secondary.error) if e)
+    primary.file_entries.update(secondary.file_entries)
+    for side, days in secondary.missing_days.items():
+        primary.missing_days[side] = sorted(
+            set(primary.missing_days.get(side) or []) | set(days)
+        )
+
+
 def update_dataset(
     data_root: str | Path,
     *,
@@ -1303,6 +1582,15 @@ def update_dataset(
     end: str | date | None = None,
     raw_dir: str | Path | None = None,
     fetcher: FetchFn | None = None,
+    tick_fetcher: Callable[..., "fetch.FetchStats"] | None = None,
+    timeframes: list[str] | str | None = None,
+    # ``SCOPED_FETCH_PARAMS`` compatibility fields: the pipeline always
+    # publishes the two-sided bid/ask layout, so these are accepted and
+    # ignored — they exist so ``supports_scoped_fetch`` can key the
+    # viewer's single-flight register on the real signature (#488).
+    price_type: str | None = None,
+    merge_tick: bool = False,
+    merge_s1: bool = False,
     concurrency: int = 8,
     log: Callable[[str], None] = logger.info,
 ) -> UpdateReport:
@@ -1320,6 +1608,10 @@ def update_dataset(
     missing or empty — the documented cutover move has not happened, and a
     run would silently refetch the full history; ``bootstrap=True`` is the
     explicit override for a deliberate full download.
+    ``timeframes`` scopes the run: candle timeframes rebuild from M1 fetches
+    (M1 is always included as the resample base), ``tick``/``s1`` fetch
+    hourly bi5 tick files and publish monthly segment files. ``None`` keeps
+    the weekly job's candle-only behaviour.
     """
     data_root = Path(data_root)
     src_dir = _source_dir(data_root)
@@ -1330,6 +1622,21 @@ def update_dataset(
             rd, [sym], s, e, concurrency=concurrency
         )
     )
+    tick_fetch_fn = tick_fetcher or (
+        lambda rd, sym, s, e: fetch.fetch_tick_range(
+            rd, [sym], s, e, concurrency=concurrency
+        )
+    )
+    candle_req, tick_req = _normalize_timeframes(timeframes)
+    # M1 is the resample base for every candle timeframe, so it is always
+    # part of a candle-scoped run even when not explicitly requested — but
+    # a tick-only request must not trigger a daily-candle fetch.
+    candle_tfs = (
+        tuple(tf for tf in RESAMPLED_TIMEFRAMES if tf in candle_req or tf == "M1")
+        if candle_req
+        else ()
+    )
+    tick_tfs = tuple(tf for tf in TICK_TIMEFRAMES if tf in tick_req)
 
     manifest = ohlcv_store.read_manifest(data_root, SOURCE)
     if not manifest and not bootstrap:
@@ -1369,7 +1676,7 @@ def update_dataset(
     seen_canonical: set[str] = set()
     for item in raw_wanted:
         resolved = _resolve_symbol(str(item))
-        dedup_key = resolved[0] if resolved is not None else str(item)
+        dedup_key = resolved.symbol if resolved is not None else str(item)
         if dedup_key in seen_canonical:
             continue
         seen_canonical.add(dedup_key)
@@ -1392,9 +1699,20 @@ def update_dataset(
             )
             failures.append(f"{item}: unknown symbol")
             continue
-        symbol, code, factor = resolved
+        symbol, code, factor = (
+            resolved.symbol,
+            resolved.code,
+            resolved.decimal_factor,
+        )
 
         old_entry = manifest.get(symbol) or {}
+        # New instruments carry a ``start_tick`` floor from the registry;
+        # the dataset-wide DATASET_START stays the outer bound.
+        floor = (
+            max(DATASET_START, resolved.start_tick)
+            if resolved.start_tick is not None
+            else DATASET_START
+        )
         failed_check, tf_rebuild = _consistency_check(
             data_root, symbol, code, old_entry, full=full, log=log
         )
@@ -1403,44 +1721,142 @@ def update_dataset(
             failures.append(f"{symbol}: {failed_check.error}")
             continue
 
-        window = _symbol_window(
-            manifest, symbol, full=full, start=fetch_start_req, end=fetch_end
+        # A scoped request for a candle timeframe that was never published
+        # must build it from the stored M1 even when M1 itself is current —
+        # otherwise "download m5" on a symbol without M5 silently no-ops.
+        stored_files = old_entry.get("files") or {}
+        if candle_tfs[1:] and any(
+            f"{symbol}_{tf}.parquet" not in stored_files
+            and not _file_path(data_root, symbol, tf).exists()
+            for tf in candle_tfs[1:]
+        ):
+            tf_rebuild = True
+
+        candle_window = (
+            _symbol_window(
+                manifest,
+                symbol,
+                full=full,
+                start=fetch_start_req,
+                end=fetch_end,
+                floor=floor,
+            )
+            if candle_tfs
+            else None
+        )
+        tick_last = _tick_last_ts(old_entry, symbol) if tick_tfs else None
+        tick_window = (
+            _symbol_window(
+                manifest,
+                symbol,
+                full=full,
+                start=fetch_start_req,
+                end=fetch_end,
+                last_ts=tick_last,
+                floor=floor,
+                m1_fallback=False,
+            )
+            if tick_tfs
+            else None
         )
 
-        if window is None and not tf_rebuild:
+        if candle_window is None and tick_window is None and not tf_rebuild:
             report.symbols.append(
                 SymbolReport(symbol=symbol, dukascopy_symbol=code, status="up-to-date")
             )
             continue
 
-        if window is None:
+        if candle_window is None and tick_window is None:
             # Data is current but published TFs drifted: repair from M1.
-            sym_report = _repair_symbol(data_root, symbol, code, staged)
+            # Stored candle tokens join the request so drifted files the
+            # caller did not name are still rebuilt.
+            stored_tokens = {
+                tf
+                for tf in RESAMPLED_TIMEFRAMES
+                if f"{symbol}_{tf}.parquet" in (old_entry.get("files") or {})
+            }
+            repair_tfs = tuple(
+                tf
+                for tf in RESAMPLED_TIMEFRAMES
+                if tf in stored_tokens or tf in candle_req or tf == "M1"
+            )
+            sym_report = _repair_symbol(
+                data_root, symbol, code, staged, tfs=repair_tfs
+            )
         else:
-            fetch_start, _ = window
-            coverage_floor = _coverage_floor(old_entry, symbol, full=full)
-            log(f"{symbol}: fetching {code} {fetch_start} -> {fetch_end}")
-            try:
-                sym_report = _process_symbol(
-                    data_root,
-                    raw_dir,
-                    symbol,
-                    code,
-                    factor,
-                    fetch_start,
-                    fetch_end,
-                    full=full,
-                    tf_rebuild=tf_rebuild,
-                    coverage_floor=coverage_floor,
-                    expected_span=_expected_m1_span(old_entry, symbol),
-                    fetcher=fetch_fn,
-                    staged=staged,
+            sym_report = SymbolReport(symbol=symbol, dukascopy_symbol=code)
+            if candle_window is not None:
+                fetch_start, _ = candle_window
+                coverage_floor = _coverage_floor(old_entry, symbol, full=full)
+                # Gap rules are safe on a first publish only for symbols
+                # whose holiday calendar is fully hardcoded (the FX majors);
+                # for everything else a short first window would flag real
+                # market holidays as gaps. Once M1 history exists the
+                # recurrence rules calibrate themselves.
+                check_gaps = bool(
+                    (old_entry.get("files") or {}).get(f"{symbol}_M1.parquet")
+                ) or symbol in duk_calendar.FX_SYMBOLS
+                log(f"{symbol}: fetching {code} {fetch_start} -> {fetch_end}")
+                try:
+                    candle_report = _process_symbol(
+                        data_root,
+                        raw_dir,
+                        symbol,
+                        code,
+                        factor,
+                        fetch_start,
+                        fetch_end,
+                        full=full,
+                        tf_rebuild=tf_rebuild,
+                        tfs=candle_tfs,
+                        check_gaps=check_gaps,
+                        coverage_floor=coverage_floor,
+                        expected_span=_expected_m1_span(old_entry, symbol),
+                        fetcher=fetch_fn,
+                        staged=staged,
+                    )
+                except Exception as exc:  # noqa: BLE001 - collect per-symbol failures
+                    logger.exception("Dukascopy update failed for %s", symbol)
+                    candle_report = SymbolReport(
+                        symbol=symbol,
+                        dukascopy_symbol=code,
+                        status="failed",
+                        error=str(exc),
+                    )
+                _merge_symbol_reports(sym_report, candle_report)
+            if tick_window is not None:
+                fetch_start, _ = tick_window
+                log(
+                    f"{symbol}: fetching {code} ticks "
+                    f"{fetch_start} -> {fetch_end}"
                 )
-            except Exception as exc:  # noqa: BLE001 - collect per-symbol failures
-                logger.exception("Dukascopy update failed for %s", symbol)
-                sym_report = SymbolReport(
-                    symbol=symbol, dukascopy_symbol=code, status="failed", error=str(exc)
-                )
+                try:
+                    tick_report = _process_symbol_ticks(
+                        data_root,
+                        raw_dir,
+                        symbol,
+                        code,
+                        factor,
+                        fetch_start,
+                        fetch_end,
+                        tfs=tick_tfs,
+                        tick_fetcher=tick_fetch_fn,
+                        staged=staged,
+                        old_entry=old_entry,
+                    )
+                except Exception as exc:  # noqa: BLE001 - collect per-symbol failures
+                    logger.exception(
+                        "Dukascopy tick update failed for %s", symbol
+                    )
+                    tick_report = SymbolReport(
+                        symbol=symbol,
+                        dukascopy_symbol=code,
+                        status="failed",
+                        error=str(exc),
+                    )
+                _merge_symbol_reports(sym_report, tick_report)
+            if sym_report.status == "pending":
+                sym_report.status = "up-to-date"
         report.symbols.append(sym_report)
 
         if sym_report.status == "updated":

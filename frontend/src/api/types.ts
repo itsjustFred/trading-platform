@@ -1700,6 +1700,18 @@ export interface DukascopyGenesisResponse {
   >;
 }
 
+export interface DukascopyInstrument {
+  symbol: string;
+  name: string;
+  asset_class: string;
+  start_tick: string | null;
+}
+
+export interface DukascopyInstrumentsResponse {
+  source: string;
+  instruments: DukascopyInstrument[];
+}
+
 export interface DataCategorySummary {
   name: string;
   symbol_count: number;

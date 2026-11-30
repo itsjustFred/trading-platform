@@ -65,6 +65,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             start=args.start,
             end=args.end,
             raw_dir=args.raw_dir,
+            timeframes=args.timeframes,
             concurrency=args.concurrency,
         )
         problems = pipeline.verify_manifest(args.data_dir)
@@ -98,7 +99,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def _symbols_arg(value: str) -> str:
     """Reject unknown ``--symbols`` spellings before the pipeline runs."""
-    from data_tools.dukascopy.convert import CANONICAL_SYMBOLS, canonical_symbol
+    from data_tools.dukascopy.convert import canonical_symbol
 
     unknown = [
         symbol
@@ -107,9 +108,19 @@ def _symbols_arg(value: str) -> str:
     ]
     if unknown:
         raise argparse.ArgumentTypeError(
-            f"unknown Dukascopy symbol(s): {', '.join(unknown)}; "
-            f"served: {', '.join(CANONICAL_SYMBOLS)}"
+            f"unknown Dukascopy symbol(s): {', '.join(unknown)}"
         )
+    return value
+
+
+def _timeframes_arg(value: str) -> str:
+    """Reject unknown ``--timeframes`` spellings before the pipeline runs."""
+    from data_tools.dukascopy import pipeline
+
+    try:
+        pipeline._normalize_timeframes(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
     return value
 
 
@@ -139,6 +150,13 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--start", help="Fetch start date YYYY-MM-DD (default: manifest last)")
     up.add_argument(
         "--end", help="Fetch end date YYYY-MM-DD, exclusive (default: today UTC)"
+    )
+    up.add_argument(
+        "--timeframes",
+        type=_timeframes_arg,
+        help="Comma-separated timeframe scope (platform or genesis "
+        "spellings, e.g. m1,m30,mn1 or tick,s1). Default: the weekly "
+        "candle set M1..W1.",
     )
     up.add_argument("--raw-dir", help="bi5 cache dir (default: <root>/_raw)")
     up.add_argument("--concurrency", type=int, default=8)

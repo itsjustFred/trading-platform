@@ -118,9 +118,13 @@ run the in-repo pipeline described under
 [Dukascopy dataset pipeline](#dukascopy-dataset-pipeline-r2-mirror) —
 `python -m data_tools.dukascopy update` **without** `--upload`; only the
 weekly cron mirrors the dataset to R2. The pipeline is the only writer of
-`ohlcv/dukascopy`, so there is no per-timeframe or single-side download mode:
-every run fetches bi5 M1 for both offer sides and publishes the full
-timeframe set (M1, M5, M15, H1, H4, D1, W1).
+`ohlcv/dukascopy`. A manual download may be scoped with `--symbols` and
+`--timeframes` (or the equivalent request fields): the pipeline then fetches
+only the requested instruments and only the bi5 data those timeframes need —
+hourly tick files for `tick`/`s1`, daily candles for everything else — and
+publishes just the requested outputs, leaving data outside the scope
+untouched. With no scope the run is the weekly behaviour: every candle
+timeframe for the requested (or all manifest) symbols.
 
 `data_tools/dukascopy/native.py` remains only as a library for auxiliary
 tooling — `download_minute_candles`/`download_bi5_files` for
@@ -136,24 +140,32 @@ routes to the same pipeline command.
 
 ### What the pipeline serves
 
-- The 16 instruments in `data_tools/dukascopy/convert.py` `INSTRUMENTS`
-  (forex majors, `XAUUSD`/`XAGUSD`, `NAS100`/`SP500`/`US30`, `DAX`/`EURO50`/
-  `FTSE100`, `BRENT`/`CRUDE`) plus the legacy spellings in `CANONICAL_ALIASES`
-  (`US100`, `USTEC`, `US500`, `USOIL`, `UKOIL`). Other symbols that look like
-  forex pairs are not served and fall through to the generic vendors in
-  auto-download routing — this is intended: before #488 any six-letter pair
-  in the retired `SYMBOL_CONFIG` table routed to Dukascopy, but the pipeline
-  only publishes the 16 instruments above, so unserved pairs (e.g. `EURGBP`)
-  now resolve to yfinance/HuggingFace instead of failing inside the
-  downloader.
-- Timeframes `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, `1w` (platform spellings;
-  bi5 tokens M1–W1). Tick, 1-second, 30-minute and monthly data are no
-  longer downloadable from this source.
+- Every instrument in the feed registry
+  (`data_tools/config/dukascopy_instruments.json`, ~1600 entries — forex
+  majors and crosses, metals, energies, indices, equities/ETFs and crypto
+  CFDs) resolved by `data_tools/dukascopy/instruments.py`. Each entry
+  carries the canonical symbol, Dukascopy feed code, asset class, decimal
+  factor and first tick-history date; a manual download of a symbol the
+  weekly job never maintained creates its manifest entry with the right
+  `asset_class`. The legacy weekly-16 spellings in `CANONICAL_ALIASES`
+  (`US100`, `USTEC`, `US500`, `USOIL`, `UKOIL`) still resolve. Pairs the
+  feed does not list (e.g. `EURRUB`) are rejected with a 400 and fall
+  through to the generic vendors in auto-download routing.
+- Every timeframe the feed provides, in genesis spelling: `tick`, `s1`,
+  `m1`, `m5`, `m15`, `m30`, `h1`, `h4`, `d1`, `w1`, `mn1` (monthly). `tick`
+  and `s1` are built from the hourly `{HH}h_ticks.bi5` feed — tick keeps
+  the two-sided bid/ask prints with volumes, `s1` resamples them into
+  two-sided one-second bars — and publish as monthly segment files
+  (`<SYM>_TICK_YYYY_MM.parquet`, `<SYM>_S1_YYYY_MM.parquet`). `m30` and
+  `mn1` are resampled from M1 like the other higher timeframes (`MN1` is a
+  new store token in `shared/ohlcv_store.py`). A scoped run publishes only
+  the requested outputs; an unscoped run keeps the weekly candle set
+  (M1, M5, M15, H1, H4, D1, W1) and never touches tick data.
 - Dukascopy coverage is still exposed per timeframe in the API response
   (`coverage.<timeframe>.available/start`) so the UI can show explicit
-  availability rows; the genesis file also still lists the retired
-  tick/s1/m30/mn1 entries, which the download validation now rejects up
-  front.
+  availability rows; the genesis file lists historical first-availability
+  dates for the three instruments it covers and is used only to warn when
+  a requested start precedes known coverage.
 
 ## Dolthub
 
@@ -314,7 +326,8 @@ the shared OHLCV store (`shared/ohlcv_store.py`), so on disk it lives at
 
 ```
 <data_root>/ohlcv/dukascopy/manifest.json
-<data_root>/ohlcv/dukascopy/<SYM>/<SYM>_<TF>.parquet     TF in M1 M5 M15 H1 H4 D1 W1
+<data_root>/ohlcv/dukascopy/<SYM>/<SYM>_<TF>.parquet     TF in TICK S1 M1 M5 M15 M30 H1 H4 D1 W1 MN1
+<data_root>/ohlcv/dukascopy/<SYM>/<SYM>_<TF>_YYYY_MM.parquet   TICK/S1 monthly segments
 ```
 
 Each symbol entry in `manifest.json` records `asset_class`, `region`,
@@ -328,9 +341,17 @@ Each symbol entry in `manifest.json` records `asset_class`, `region`,
   (`BID`/`ASK`) into `<raw_dir>/<SYM>/<SIDE>/<YYYY>/<MM>/<DD>.bi5` over HTTPS;
   every day in the fetch window is re-requested (the raw cache is scratch,
   not final), and an empty body is only cached after a confirmation retry.
-- `data_tools/dukascopy/convert.py` — bi5 decode, flat-minute dropping,
-  M1 → higher-timeframe resampling (W1 bins run Sunday 00:00 UTC → Sunday,
-  left-labelled), and the outer bid/ask join into `bid_*`/`ask_*` columns.
+  `fetch_tick_range` does the same for the hourly tick feed into
+  `<raw_dir>/<SYM>/ticks/<Y>/<M>/<D>/<HH>.bi5`.
+- `data_tools/dukascopy/instruments.py` — the full feed registry loaded from
+  `data_tools/config/dukascopy_instruments.json`: canonical symbol, feed
+  code, asset class, decimal factor and tick-history start per instrument,
+  plus alias/code/name resolution.
+- `data_tools/dukascopy/convert.py` — bi5 decode (candles and ticks),
+  flat-minute dropping, M1 → higher-timeframe resampling (W1 bins run
+  Sunday 00:00 UTC → Sunday, left-labelled; MN1 buckets calendar months),
+  tick → TICK/S1 frame building, and the outer bid/ask join into
+  `bid_*`/`ask_*` columns.
 - `data_tools/dukascopy/validate.py` — dataset contract enforced before
   anything is published: UTC `timestamp`, strictly increasing unique bars,
   no NaN in a fully-required column, `ask >= bid`, and
@@ -364,8 +385,11 @@ Each symbol entry in `manifest.json` records `asset_class`, `region`,
 python -m data_tools.dukascopy update --data-dir /path/to/data [--upload] [--bootstrap]
 ```
 
-`--symbols`, `--full`, `--start`, `--end`, `--raw-dir`, `--concurrency` are
-also supported. The pipeline is intentionally **not** a
+`--symbols`, `--timeframes`, `--full`, `--start`, `--end`, `--raw-dir`,
+`--concurrency` are also supported. `--timeframes` takes genesis spellings
+(`tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1`); `tick`/`s1` scope the run to the
+hourly tick feed and the other candle timeframes to the daily bi5 feed, and
+either scope may be requested alone. The pipeline is intentionally **not** a
 scheduler job — it is run standalone (weekly, Sunday night UTC) so its
 multi-GB peak memory never lands in the live-trading daemon:
 
