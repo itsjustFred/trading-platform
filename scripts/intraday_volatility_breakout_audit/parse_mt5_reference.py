@@ -28,6 +28,7 @@ Checks performed (fail loudly on mismatch):
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import os
 import pathlib
@@ -50,6 +51,8 @@ from validation.importers.mt5_html import (  # noqa: E402
 )
 
 REFERENCE_ENV_VAR = "TRADING_PLATFORM_REFERENCES"
+
+logger = logging.getLogger(__name__)
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REFERENCE_DIR = (
     SCRIPT_DIR.parents[1] / "strategies" / "intraday_volatility_breakout" / "reference"
@@ -324,10 +327,21 @@ def _report_decimal_comma(report_path: pathlib.Path) -> bool:
 def _num(raw, decimal_comma: bool) -> float:
     """Parse a report number cell in the detected locale (fail loudly)."""
     text = str(raw).replace("\xa0", "").replace(" ", "").replace("%", "")
-    for dc in (decimal_comma, not decimal_comma):
-        parsed = parse_locale_number(text, decimal_comma=dc)
-        if parsed is not None:
-            return parsed
+    parsed = parse_locale_number(text, decimal_comma=decimal_comma)
+    if parsed is not None:
+        return parsed
+    fallback = parse_locale_number(text, decimal_comma=not decimal_comma)
+    if fallback is not None:
+        # Same observability as the importer: the detected convention
+        # rejected this cell but the opposite one accepted it — either a
+        # genuinely mixed cell or a wrong document-level detection.
+        logger.warning(
+            "Report cell %r did not parse under the detected number locale "
+            "(decimal_comma=%s); fell back to the opposite convention",
+            raw,
+            decimal_comma,
+        )
+        return fallback
     raise ValueError(f"unparseable report number: {raw!r}")
 
 

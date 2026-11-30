@@ -781,7 +781,7 @@ class TestConflictingLocaleEvidence:
 
         cells = ["1.234,56", "12,345.67", "Richtung"]
         with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
-            assert detect_report_locale_cells(cells) is True
+            assert detect_report_locale_cells(cells, label_cells=cells) is True
         assert "conflicting number-locale" in caplog.text
 
     def test_conflict_without_markers_reads_ascii(self, caplog):
@@ -789,14 +789,16 @@ class TestConflictingLocaleEvidence:
 
         cells = ["1.234,56", "12,345.67"]
         with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
-            assert detect_report_locale_cells(cells) is False
+            assert detect_report_locale_cells(cells, label_cells=cells) is False
 
     def test_ascii_grouped_evidence_beats_german_labels(self):
         from validation.importers.mt5_html import detect_report_locale_cells
 
         # "12,345.67" is unambiguous ASCII grouping; a German label elsewhere
         # must not flip the decision the way the old `or` fallback did.
-        assert detect_report_locale_cells(["12,345.67", "Richtung"]) is False
+        assert detect_report_locale_cells(
+            ["12,345.67", "Richtung"], label_cells=["Richtung"]
+        ) is False
 
 
 class TestFailClosedGuards:

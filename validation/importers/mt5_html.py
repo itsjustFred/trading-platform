@@ -55,16 +55,16 @@ def decode_report_html(raw_bytes: bytes) -> str:
 
 
 def detect_report_locale_cells(
-    cells: list[str], *, label_cells: list[str] | None = None
+    cells: list[str], *, label_cells: list[str]
 ) -> bool:
     """Return True when report cells prove German decimal-comma formatting.
 
     Grouped numeric cells are the primary evidence; when none exist (or the
     evidence conflicts) the German UI labels decide — mirroring the fallback
     used for the deals table (DV-B44). ``label_cells`` restricts where the
-    label heuristic may look (callers pass the report-header rows so a
-    German word inside a deal comment cannot impersonate a UI label);
-    it defaults to ``cells``.
+    label heuristic may look and is required: callers must pass the
+    report-header rows so a German word inside a deal comment cannot
+    impersonate a UI label.
     """
     try:
         evidence = detect_decimal_comma_evidence(cells)
@@ -79,10 +79,9 @@ def detect_report_locale_cells(
         evidence = None
     if evidence is not None:
         return evidence
-    markers = cells if label_cells is None else label_cells
     return any(
         cell.strip().rstrip(":").strip() in GERMAN_LOCALE_MARKERS
-        for cell in markers
+        for cell in label_cells
     )
 
 
