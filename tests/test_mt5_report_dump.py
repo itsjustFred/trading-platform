@@ -92,7 +92,7 @@ def test_main_accepts_broker_clock(tmp_path: Path) -> None:
     assert summary["source_timezone"] is None
 
 
-def test_main_rejects_non_html_report(tmp_path: Path) -> None:
+def test_main_rejects_non_html_report(tmp_path: Path, capsys) -> None:
     report = tmp_path / "report.txt"
     report.write_text("<html></html>", encoding="utf-8")
 
@@ -103,3 +103,4 @@ def test_main_rejects_non_html_report(tmp_path: Path) -> None:
     ])
 
     assert rc == 2
+    assert ".html/.htm" in capsys.readouterr().err

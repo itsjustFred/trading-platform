@@ -13,7 +13,13 @@ FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "validation"
 
 
 def test_importer_package_exports_supported_importers() -> None:
+    import validation.importers as pkg
+
     assert issubclass(MT5HTMLImporter, BaseImporter)
+    # ``from validation.importers import *`` must expose the importer;
+    # a name dropped from ``__all__`` would silently break star imports.
+    assert "MT5HTMLImporter" in pkg.__all__
+    assert pkg.MT5HTMLImporter is MT5HTMLImporter
 
 
 def test_base_importer_cannot_be_instantiated() -> None:

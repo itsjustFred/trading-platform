@@ -43,6 +43,25 @@ class TestGoldenTradeCounts:
             assert len(ref.trades) > 0, f"{path.name} contains no trades"
 
 
+class TestGoldenSourcePathPortability:
+    """``run_regression`` resolves a relative ``source_path`` against the
+    golden file's directory; an absolute path would pin the golden to one
+    machine (mutation-testing survivor)."""
+
+    def test_source_path_is_relative_and_resolves(self):
+        files = _list_golden_files()
+        assert files, "No golden files found"
+        for path in files:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            source_path = Path(data["source_path"])
+            assert not source_path.is_absolute(), (
+                f"{path.name} has absolute source_path {source_path}"
+            )
+            assert (path.parent / source_path).exists(), (
+                f"{path.name} source_path {source_path} does not resolve"
+            )
+
+
 class TestGoldenStats:
     def test_each_file_contains_known_statistics(self):
         files = _list_golden_files()

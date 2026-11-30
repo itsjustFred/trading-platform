@@ -148,3 +148,18 @@ def test_report_trades_rejects_volume_mismatch(tmp_path: pathlib.Path) -> None:
     report = _write_report(tmp_path, exit_vol="0.5")
     with pytest.raises(ValueError, match="volume mismatch"):
         _PARSER.parse_report_trades(report, False)
+
+
+def test_report_trades_rejects_alternation_broken(tmp_path: pathlib.Path) -> None:
+    """Two consecutive 'in' rows break the entry/exit alternation the
+    audit pairing relies on; the parser must refuse, not mispair."""
+    report = tmp_path / "report.htm"
+    report.write_text(
+        "<html><body><table><tr>" + _REPORT_HEADER + "</tr>"
+        + _report_row("2024.01.02 08:00:00", "1", "buy", "in", "1.0", "1.08", "0")
+        + _report_row("2024.01.02 09:00:00", "2", "sell", "in", "1.0", "1.09", "0")
+        + "</table></body></html>",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="alternation"):
+        _PARSER.parse_report_trades(report, False)

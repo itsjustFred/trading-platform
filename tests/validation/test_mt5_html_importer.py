@@ -1040,6 +1040,17 @@ class TestSyntheticFixtureImports:
         assert summary["partial_position_count"] == 1
         assert summary["orphan_exit_count"] == 0
 
+    def test_open_positions_emit_warning(self, caplog):
+        import logging
+
+        with caplog.at_level(
+            logging.WARNING, logger="validation.importers.mt5_html"
+        ):
+            MT5HTMLImporter().load(
+                Path("tests/fixtures/validation/mt5_html/hedged_partial_open.htm")
+            )
+        assert "open or partial position" in caplog.text
+
 
 class TestGermanLabelsDotDecimalPrices:
     """Regression: German UI labels must not select decimal-comma. A German
