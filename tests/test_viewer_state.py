@@ -6,7 +6,6 @@ via module ``__getattr__``; writes must target ``viewer.state`` so rebound
 scalars are not shadowed. These tests pin that contract.
 """
 
-
 def test_state_owns_the_moved_globals():
     import viewer.main as viewer_main
     import viewer.state as viewer_state
@@ -61,9 +60,4 @@ def test_viewer_main_does_not_shadow_state_names_in_its_dict():
 def test_unknown_attribute_still_raises_attribute_error():
     import viewer.main as viewer_main
 
-    try:
-        viewer_main._definitely_not_a_viewer_global
-    except AttributeError:
-        pass
-    else:  # pragma: no cover - assertion failure path
-        raise AssertionError("expected AttributeError")
+    assert not hasattr(viewer_main, "_definitely_not_a_viewer_global")
