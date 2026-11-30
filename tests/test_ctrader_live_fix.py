@@ -1551,8 +1551,10 @@ def test_normal_execution_events_still_count_as_success() -> None:
     cancel_outcome = _run(adapter.cancel_open_orders())
     flatten_outcome = _run(adapter.close_all_positions())
 
-    assert cancel_outcome.completed == 1 and cancel_outcome.complete is True
-    assert flatten_outcome.completed == 1 and flatten_outcome.complete is True
+    assert cancel_outcome.completed == 1
+    assert cancel_outcome.complete is True
+    assert flatten_outcome.completed == 1
+    assert flatten_outcome.complete is True
 
 
 def test_an_unclassifiable_execution_event_is_unknown_and_the_cancel_sweep_continues() -> None:
@@ -1674,8 +1676,9 @@ def test_a_generic_runtime_error_still_aborts_the_cancel_sweep() -> None:
 
     adapter._cancel_order_id = _unknown
 
+    sweep = adapter.cancel_open_orders()
     with pytest.raises(RuntimeError, match="unknown"):
-        _run(adapter.cancel_open_orders())
+        _run(sweep)
     # The second order was never attempted.
     assert adapter.sent == []
 
@@ -1689,8 +1692,9 @@ def test_a_generic_runtime_error_still_aborts_the_flatten() -> None:
 
     adapter._send_request_with_refresh_retry = _send_unknown
 
+    flatten = adapter.close_all_positions()
     with pytest.raises(RuntimeError, match="unknown"):
-        _run(adapter.close_all_positions())
+        _run(flatten)
 
 
 def test_a_generic_runtime_error_still_aborts_the_orphaned_protection_sweep() -> None:
@@ -1707,8 +1711,9 @@ def test_a_generic_runtime_error_still_aborts_the_orphaned_protection_sweep() ->
 
     adapter._cancel_order_id = _unknown
 
+    sweep = adapter.cancel_orphaned_protections()
     with pytest.raises(RuntimeError, match="unknown"):
-        _run(adapter.cancel_orphaned_protections())
+        _run(sweep)
 
 
 def test_an_execution_event_with_a_zero_type_is_unclassifiable_not_an_error() -> None:

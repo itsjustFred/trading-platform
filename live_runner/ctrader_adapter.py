@@ -4811,7 +4811,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # {ORDER_FILLED, SOME_FUTURE_TYPE} fails closed instead of passing.
         rejections = matched & _REJECTION_EXECUTION_TYPES
         if rejections:
-            return sorted(rejections)[0], False
+            return min(rejections), False
         if matched <= _NON_REJECTION_EXECUTION_TYPES:
             return None, False
         return None, True
@@ -5773,29 +5773,9 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         answer must not strand the positions after it. Only a
         ``CTraderAuthTerminalError`` or any other RuntimeError still aborts.
         """
-        event_type = getattr(self, "_ProtoOAOrderErrorEvent", None)
-        if event_type is not None:
-            if isinstance(response, event_type):
-                raise CTraderApiError(
-                    error_code=str(getattr(response, "errorCode", "")),
-                    description=str(getattr(response, "description", ""))
-                    or "no description",
-                )
-        else:
-            if (
-                getattr(response, "errorCode", None) is not None
-                and getattr(response, "executionType", None) is None
-            ):
-                # The error-event class is not loaded, so isinstance cannot
-                # prove this is NOT a ProtoOAOrderErrorEvent - and a real one
-                # carries errorCode and no executionType (its description may be
-                # unset, so it cannot be required here). Fail closed: a refusal
-                # must never pass as done.
-                raise CTraderApiError(
-                    error_code=str(getattr(response, "errorCode", "")),
-                    description=str(getattr(response, "description", ""))
-                    or "no description",
-                )
+        refusal = self._order_error_event_refusal(response)
+        if refusal is not None:
+            raise refusal
         # Only ProtoOAExecutionEvent carries ``executionType`` in the proto
         # schema, so this attribute sniff is a fallback for an unloaded class,
         # not a general detector: ``executionType`` alone decides (requiring
@@ -5827,6 +5807,33 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     + (f": {detail}" if detail else "")
                 ),
             )
+
+    def _order_error_event_refusal(self, response: Any) -> CTraderApiError | None:
+        """The `CTraderApiError` for a `ProtoOAOrderErrorEvent` refusal, or ``None``."""
+        event_type = getattr(self, "_ProtoOAOrderErrorEvent", None)
+        if event_type is not None:
+            if isinstance(response, event_type):
+                return CTraderApiError(
+                    error_code=str(getattr(response, "errorCode", "")),
+                    description=str(getattr(response, "description", ""))
+                    or "no description",
+                )
+            return None
+        if (
+            getattr(response, "errorCode", None) is not None
+            and getattr(response, "executionType", None) is None
+        ):
+            # The error-event class is not loaded, so isinstance cannot
+            # prove this is NOT a ProtoOAOrderErrorEvent - and a real one
+            # carries errorCode and no executionType (its description may be
+            # unset, so it cannot be required here). Fail closed: a refusal
+            # must never pass as done.
+            return CTraderApiError(
+                error_code=str(getattr(response, "errorCode", "")),
+                description=str(getattr(response, "description", ""))
+                or "no description",
+            )
+        return None
 
     async def _cancel_order_id(self, order_id: int) -> None:
         """Send one cancel for a validated positive order id.
