@@ -462,19 +462,25 @@ def _file_stat(meta: Any) -> tuple[int, str, str]:
 
 
 def _manifest_timestamp(raw: object):
-    """Parse a manifest ``first``/``last`` stat; ``None`` when unparseable."""
+    """Parse a manifest ``first``/``last`` stat; ``None`` when unparseable.
+
+    Always returns a UTC-aware stamp so ``min``/``max`` across a dataset's
+    files can never mix naive and aware values (which raises ``TypeError``).
+    """
     text = str(raw or "").strip()
     if not text:
         return None
     try:
         # Fast path: writers emit ISO-8601 strings.
-        return datetime.fromisoformat(text)
+        stamp = datetime.fromisoformat(text)
     except ValueError:
-        pass
-    try:
-        return pd.Timestamp(raw)
-    except (TypeError, ValueError):
-        return None
+        try:
+            stamp = pd.Timestamp(raw)
+        except (TypeError, ValueError):
+            return None
+    if stamp.tzinfo is None:
+        return stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(timezone.utc)
 
 
 def _dataset_entries_for_symbol(
@@ -607,7 +613,8 @@ def _unmanifested_file_count(data_root: str | Path, source: str) -> int:
     try:
         with os.scandir(src_dir) as top:
             symbol_dirs = [entry.path for entry in top if entry.is_dir()]
-    except OSError:
+    except OSError as exc:
+        logger.debug("Could not scan OHLCV source %s for unmanifested files: %s", source, exc)
         return 0
     for symbol_dir in symbol_dirs:
         try:
@@ -618,7 +625,8 @@ def _unmanifested_file_count(data_root: str | Path, source: str) -> int:
                         and parquet.name not in declared
                     ):
                         count += 1
-        except OSError:
+        except OSError as exc:
+            logger.debug("Could not scan %s for unmanifested files: %s", symbol_dir, exc)
             continue
     return count
 
