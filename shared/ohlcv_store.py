@@ -203,8 +203,11 @@ def source_dir(data_root: str | Path, source: str) -> Path:
     return store_root(data_root) / _source_name(source)
 
 
+_MANIFEST_FILENAME = "manifest.json"
+
+
 def manifest_path(data_root: str | Path, source: str) -> Path:
-    return source_dir(data_root, source) / "manifest.json"
+    return source_dir(data_root, source) / _MANIFEST_FILENAME
 
 
 def tf_token(timeframe: str) -> str:
@@ -668,7 +671,7 @@ def store_signature(data_root: str | Path) -> tuple[tuple[str, tuple[int, int, i
         # child is already a directory on disk — read its manifest directly
         # rather than re-validating the name through manifest_path (a stray
         # non-source directory must not break the signature).
-        signature.append((child.name, _manifest_stamp(child / "manifest.json")))
+        signature.append((child.name, _manifest_stamp(child / _MANIFEST_FILENAME)))
     return tuple(signature)
 
 
@@ -715,7 +718,7 @@ def list_datasets(
 
     ohlcv_root = store_root(data_root)
     signature = tuple(
-        (src, _manifest_stamp(ohlcv_root / src / "manifest.json")) for src in sources
+        (src, _manifest_stamp(ohlcv_root / src / _MANIFEST_FILENAME)) for src in sources
     )
     cache_key = (
         str(root),
