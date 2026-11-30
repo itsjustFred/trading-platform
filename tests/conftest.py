@@ -829,7 +829,6 @@ _ACCOUNTS_ENV_DEFINERS: tuple[tuple[str, str], ...] = (
     ("live_runner.ctrader_adapter", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.daemon", "DEFAULT_ACCOUNTS_ENV"),
     ("scripts.live_smoke", "DEFAULT_ACCOUNTS_ENV"),
-    ("scripts.verify_ctrader_order", "ACCOUNTS_ENV"),
     ("live_runner.test_signal_trigger", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.loss_breaker", "_ACCOUNTS_ENV"),
 )

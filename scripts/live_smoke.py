@@ -20,7 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from live_runner import accounts_env
+from live_runner import accounts_env as accounts_env_module
 from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
 
 DEFAULT_REPORTS_DIR = PROJECT_ROOT / "reports"
@@ -54,7 +54,7 @@ def _utc_now() -> str:
 def _env_values(path: Path) -> dict[str, str]:
     # The daemons warn-and-continue on an unreadable accounts file; this
     # operator-facing smoke fails fast like the dotenv_values call it replaced.
-    return accounts_env.read_file(path, strict=True)
+    return accounts_env_module.read_file(path, strict=True)
 
 
 _WORKER_NO_JSON_ERROR = "worker returned no JSON payload"

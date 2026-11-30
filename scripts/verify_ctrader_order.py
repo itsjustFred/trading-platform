@@ -15,15 +15,6 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from live_runner.accounts_env import (  # noqa: E402
-    DEFAULT_ACCOUNTS_ENV as ACCOUNTS_ENV,
-)
-from live_runner.accounts_env import (
-    read_file as _read_accounts_env_file,
-)
 
 REPORTS_DIR = ROOT / "reports"
 MAX_ATTEMPTS = 4
@@ -57,8 +48,10 @@ def _load_adapter_class() -> type[Any]:
 
 
 def _load_credentials(path: Path | None = None) -> dict[str, str]:
-    credentials_path = ACCOUNTS_ENV if path is None else path
-    values = _read_accounts_env_file(credentials_path, strict=True)
+    from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV, read_file
+
+    credentials_path = DEFAULT_ACCOUNTS_ENV if path is None else path
+    values = read_file(credentials_path, strict=True)
     credentials = {
         key: str(values.get(key) or "").strip()
         for key in _REQUIRED_CREDENTIALS
@@ -210,6 +203,8 @@ def _write_report_for_run(
 
 
 def cli_main(argv: list[str] | None = None) -> int:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
     parser = argparse.ArgumentParser(description="Verify a cTrader order against broker truth.")
     parser.add_argument("--order-id", type=int, default=0)
     parser.add_argument("--account-id", type=int, default=0)
