@@ -72,10 +72,14 @@ def _derive_quantities(
             _row_quantity(row, quantity_of) for row in position.exits
         )
         return
-    if position.entry_quantity or position.exit_quantity:
-        return
-    position.entry_quantity = sum(_row_quantity(row, None) for row in position.entries)
-    position.exit_quantity = sum(_row_quantity(row, None) for row in position.exits)
+    if not position.entry_quantity:
+        position.entry_quantity = sum(
+            _row_quantity(row, None) for row in position.entries
+        )
+    if not position.exit_quantity:
+        position.exit_quantity = sum(
+            _row_quantity(row, None) for row in position.exits
+        )
     if (
         not (position.entry_quantity or position.exit_quantity)
         and (position.entries or position.exits)

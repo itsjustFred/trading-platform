@@ -297,3 +297,21 @@ class TestPairingClassificationBoundary:
         )
         with pytest.raises(ValueError, match="Cannot derive fill quantities"):
             classify_position_fills([position])
+
+    def test_preset_side_does_not_block_deriving_the_other(self) -> None:
+        """A pre-populated entry_quantity must not skip exit derivation —
+        each side derives independently when it is zero."""
+        from validation.importers._pairing import (
+            PositionFills,
+            classify_position_fills,
+        )
+
+        position = PositionFills(
+            position_id="p4",
+            entries=[{"quantity": 2.0}],
+            exits=[{"quantity": 1.0}, {"quantity": 0.5}],
+            entry_quantity=2.0,
+        )
+        result = classify_position_fills([position])
+        assert result[0].exit_quantity == pytest.approx(1.5)
+        assert result[0].status == "partial"
