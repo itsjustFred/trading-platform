@@ -385,6 +385,8 @@ def mark_task_manual_required(
     config.pop("restart_config", None)
     config["recovery_rejected"] = _main().redact_text(str(reason))
     config["recovery_mode"] = "manual"
+    # The top-level pops above are not sufficient: executable-key variants can
+    # be nested, so the config still needs the recursive normalized strip.
     config = _main()._strip_executable_command_fields(config)
     task = None
     with _main().DATA_TASKS_LOCK:

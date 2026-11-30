@@ -298,6 +298,23 @@ def test_viewer_main_collaborators_resolve_at_call_time(monkeypatch):
     assert recovery.parse_recovery_spec({"task_spec": _data_spec()}, "data") is None
 
 
+def test_executable_key_gate_reads_module_local_set(monkeypatch):
+    """Patching ``viewer.main._RECOVERY_EXECUTABLE_KEYS`` must not widen the gate.
+
+    ``is_executable_recovery_key`` deliberately reads the module-local set so
+    the safety gate cannot be desynced through the ``viewer.main`` alias.
+    """
+    import viewer.main as viewer_main_module
+    from viewer.tasks import recovery
+
+    monkeypatch.setattr(
+        viewer_main_module, "_RECOVERY_EXECUTABLE_KEYS", {"totallynewkey"}
+    )
+
+    assert recovery.is_executable_recovery_key("command") is True
+    assert recovery.is_executable_recovery_key("totally_new_key") is False
+
+
 def test_every_main_lookup_has_a_viewer_main_attribute():
     """Every ``_main().<name>`` recovery uses must exist on ``viewer.main``.
 
