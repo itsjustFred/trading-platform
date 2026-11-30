@@ -333,6 +333,24 @@ class TestGermanNumberParsing:
         assert I._locale_float("151.085", True) is None
         assert I._locale_float("151.085", False) == pytest.approx(151.085)
 
+    def test_resolve_table_locale_defaults_to_ascii_without_grouped_evidence(
+        self, caplog
+    ):
+        """A table of plain ASCII numbers carries no grouped evidence and
+        must resolve to ASCII — defaulting to German would read "1.08" as
+        108 (mutation survivor)."""
+        import logging
+
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        rows = [
+            ["1.08000", "0.50", "10000.00"],
+            ["1.09000", "0.50", "-250.25"],
+        ]
+        with caplog.at_level(logging.WARNING):
+            assert I._resolve_table_locale(rows, [], "orders") is False
+        assert "assuming ASCII" in caplog.text
+
     def test_coerce_stat_uses_report_locale(self):
         from validation.importers.mt5_html import MT5HTMLImporter as I
 

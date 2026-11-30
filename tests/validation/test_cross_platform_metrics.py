@@ -671,6 +671,18 @@ class TestMetaReportPeriod:
         ) is None
         assert _meta_report_period("junk") is None
 
+    def test_meta_report_period_warns_on_missing_period(self, caplog):
+        """A missing report_period must be observable even when called
+        directly, not only through _normalize_mt5_stats (mutation
+        survivor: the warning removal went unnoticed)."""
+        import logging
+
+        from validation.statistics.cross_platform import _meta_report_period
+
+        with caplog.at_level(logging.WARNING):
+            assert _meta_report_period({}) is None
+        assert "report_period" in caplog.text
+
     def test_missing_period_warns_when_cagr_inputs_present(self, caplog):
         import logging
 
