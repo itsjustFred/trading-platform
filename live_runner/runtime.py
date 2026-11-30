@@ -69,6 +69,9 @@ class DaemonRuntime:
         self.exit_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]
         ] = weakref.WeakKeyDictionary()
+        # ``run_daemon`` increments this for the duration of a run so
+        # ``install_runtime`` can refuse a mid-run replacement (G28).
+        self.active_run_count = 0
 
     # -- cTrader auth block ----------------------------------------------------
 
@@ -148,13 +151,24 @@ def install_runtime(runtime: DaemonRuntime) -> None:
 
     Contract: call this (or let ``ensure_runtime`` create it) BEFORE any
     daemon run starts. Replacing the runtime while ``run_daemon`` is live is
-    unsupported - the run keeps the runtime it resolved at start for its
-    ``active_shutdown`` swap/restore while every other reader resolves
-    ``current_runtime()`` at use, so a mid-run swap would split the
+    refused with ``RuntimeError`` - the run keeps the runtime it resolved at
+    start for its ``active_shutdown`` swap/restore while every other reader
+    resolves ``current_runtime()`` at use, so a mid-run swap would split the
     submission gate across two coordinators.
     """
     global _RUNTIME
     with _RUNTIME_LOCK:
+        existing = _RUNTIME
+        if (
+            existing is not None
+            and existing is not runtime
+            and existing.active_run_count
+        ):
+            raise RuntimeError(
+                "live_runner.runtime.install_runtime() refused: a daemon run "
+                "is active on the installed runtime; install before "
+                "run_daemon starts"
+            )
         _RUNTIME = runtime
 
 

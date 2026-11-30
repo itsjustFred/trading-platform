@@ -122,6 +122,27 @@ def test_ensure_runtime_installs_once_and_keeps_existing(
     assert ensure_runtime() is custom
 
 
+def test_install_runtime_refuses_a_mid_run_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G28 pre-mortem guard: swapping the process runtime while a run is live
+    would split the submission gate across two coordinators, so
+    ``install_runtime`` refuses until the run's count drops."""
+    monkeypatch.setattr(runtime_module, "_RUNTIME", None)
+    active = DaemonRuntime()
+    install_runtime(active)
+    active.active_run_count = 1
+    with pytest.raises(RuntimeError, match="install_runtime"):
+        install_runtime(DaemonRuntime())
+    # Re-installing the same object changes nothing and is allowed.
+    install_runtime(active)
+    assert current_runtime() is active
+    active.active_run_count = 0
+    replacement = DaemonRuntime()
+    install_runtime(replacement)
+    assert current_runtime() is replacement
+
+
 def test_two_runtimes_are_independent() -> None:
     first = DaemonRuntime()
     second = DaemonRuntime()

@@ -5649,6 +5649,9 @@ async def _run_daemon_locked(
 
     deployment_snapshot: list[LiveDeploymentConfig] = []
     try:
+        # Marks the run live so ``install_runtime`` refuses a mid-run swap of
+        # the process runtime (G28); decremented in the ``finally`` below.
+        runtime.active_run_count += 1
         # The shutdown waiter is created first so a signal that lands during
         # startup is acted on immediately: the startup work runs as its own task
         # and is cancelled, instead of the daemon finishing an unbounded start
@@ -5793,8 +5796,10 @@ async def _run_daemon_locked(
             # ``_end_submission``: the last submission of this run must still be
             # accounted on the coordinator this run used, not on the process
             # one. In a ``finally`` so a cleanup failure cannot leave the gate
-            # on a stale injected coordinator (G28 pre-mortem).
+            # on a stale injected coordinator (G28 pre-mortem). The run count
+            # drops here too, re-allowing ``install_runtime`` for the next run.
             runtime.active_shutdown = runtime.shutdown
+            runtime.active_run_count -= 1
         logger.info(
             "Stopping live daemon",
             extra={
