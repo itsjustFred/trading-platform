@@ -1025,8 +1025,11 @@ class MT5HTMLImporter(BaseImporter):
         # Unparseable values stay None instead of raising (aborting the
         # whole import) or being silently corrupted.  A non-empty cell
         # that yields None is logged so the skip stays observable.
-        parsed_sl = parse_locale_number(sl, decimal_comma)
-        parsed_tp = parse_locale_number(tp, decimal_comma)
+        # Use the same detected-locale-then-fallback parse as deal prices:
+        # a bare dot-grouped SL/TP ("151.085") under German detection must
+        # resolve via ASCII fallback, not drop the stop silently.
+        parsed_sl = MT5HTMLImporter._locale_float(sl, decimal_comma)
+        parsed_tp = MT5HTMLImporter._locale_float(tp, decimal_comma)
         if sl and parsed_sl is None:
             logger.warning("Order %s: unparseable S/L value %r", oid, sl)
         if tp and parsed_tp is None:
