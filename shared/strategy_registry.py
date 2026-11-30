@@ -75,7 +75,10 @@ def _meta_value_node_ids(tree: ast.Module) -> set[int]:
     ``STRATEGY_META`` is configuration, not signal publication: its
     ``parameters`` dict names tuning knobs (``atr_period``,
     ``entry_stop_timeout``, …) that the naive key scan would misread as
-    published signal series.
+    published signal series. ``STRATEGY_META`` is the only supported
+    metadata name — ``load_strategy_meta`` reads nothing else — so a
+    strategy keeping config under another name gets no skip and its knob
+    names are scanned like any other literal (fail-loud, never silent).
     """
     ids: set[int] = set()
     for node in ast.walk(tree):

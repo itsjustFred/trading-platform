@@ -1228,8 +1228,12 @@ class TradeEngine:
         the first published ``atr*``-prefixed signal supplies the risk
         distance verbatim — ``stop_distance = ATR``, multiplier 1.0 (a
         strategy's own ``atr_stop_mult`` only shaped the protective level it
-        emitted, never this sizing distance). A NaN value on the first
-        ``atr*`` column means no distance, exactly like vectorbt; an
+        emitted, never this sizing distance). "First" means the first
+        ``atr*`` column in ``_signals_frame`` column order — for tuple
+        output that is indicator publication order, the same selection the
+        adapter's ``_find_indicator_series`` made; pinned by
+        ``test_native_atr_first_published_column_wins``. A NaN value on the
+        first ``atr*`` column means no distance, exactly like vectorbt; an
         uninterpretable or non-positive value is a loud error there too.
         """
         frame = self._signals_frame
