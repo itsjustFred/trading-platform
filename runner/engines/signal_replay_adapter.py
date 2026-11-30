@@ -1131,11 +1131,23 @@ class SignalReplayEngine:
         signals: list[ReplaySignal],
         fallback: str,
     ) -> str:
-        declared = [
-            normalized
+        declared_raw = [
+            normalize_timeframe(signal.timeframe)
             for signal in signals
-            if (normalized := normalize_timeframe(signal.timeframe)) in VALID_TIMEFRAMES
+            if str(getattr(signal, "timeframe", "") or "").strip()
         ]
+        declared = [tf for tf in declared_raw if tf in VALID_TIMEFRAMES]
+        if not declared and declared_raw:
+            # Every declared timeframe fell outside the execution vocabulary
+            # (e.g. ``mn1`` monthly signals - the engine contract validates
+            # against the same set, so monthly replay is unsupported). Say so
+            # instead of silently picking a 1m/1d grid the signals were never
+            # generated on (#488).
+            logger.warning(
+                "signal_replay: no declared signal timeframe is replayable "
+                "(%s); falling back to timestamp-shape inference",
+                sorted(set(declared_raw)),
+            )
         if declared:
             # Rank by position in the execution vocabulary itself: the store
             # set is declared finest-to-coarsest, so a timeframe added there
