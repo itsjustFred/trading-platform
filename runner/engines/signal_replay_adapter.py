@@ -1137,18 +1137,11 @@ class SignalReplayEngine:
             if (normalized := normalize_timeframe(signal.timeframe)) in VALID_TIMEFRAMES
         ]
         if declared:
-            order = {
-                "tick": 0,
-                "s1": 1,
-                "1m": 2,
-                "5m": 3,
-                "15m": 4,
-                "30m": 5,
-                "1h": 6,
-                "4h": 7,
-                "1d": 8,
-                "1w": 9,
-            }
+            # Rank by position in the execution vocabulary itself: the store
+            # set is declared finest-to-coarsest, so a timeframe added there
+            # gets a sensible rank automatically instead of silently sorting
+            # last via the ``len(order)`` fallback (#488).
+            order = {tf: i for i, tf in enumerate(VALID_TIMEFRAMES)}
             return min(declared, key=lambda value: order.get(value, len(order)))
         has_intraday = any(
             any((signal.timestamp.hour, signal.timestamp.minute, signal.timestamp.second))

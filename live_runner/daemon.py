@@ -155,7 +155,10 @@ from live_runner.signal_archive import (
     SignalDecisionRecorder,
     get_signal_archive,
 )
-from live_runner.signal_sources.execution_timing import timeframe_seconds
+from live_runner.signal_sources.execution_timing import (
+    _require_recognised_timeframe,
+    timeframe_seconds,
+)
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
@@ -536,14 +539,27 @@ def _timeframe_age_budget_seconds(timeframe: str) -> float:
     # `execution_timing.timeframe_seconds` routes through it - so the two halves of the same signal
     # path disagreed on what `M1` means. Two spellings of one timeframe must not buy two policies.
     normalized = normalize_timeframe(timeframe)
-    # Derived from `timeframe_seconds`, not a hand-maintained dict: a fixed
-    # timeframe added to the store set gets its real bar length here
-    # automatically, where a parallel table silently fell through to the
-    # 300s default and judged long bars against a 5-minute budget (#488).
-    # `None` covers `tick`/empty and unrecognised labels - both keep the
-    # historical 300s floor via the caller's `max(300.0, 2 * budget)`.
     seconds = timeframe_seconds(normalized)
-    return float(seconds) if seconds is not None else 300.0
+    if seconds is not None:
+        # Any ``<n><unit>`` label the grammar sizes gets its real bar length -
+        # the same answer `wait_for_candle_close` gives it.
+        return float(seconds)
+    if normalized in {"", "tick"}:
+        # Recognised labels with genuinely no bar length keep the historical
+        # 300s floor the caller wraps in ``max(300.0, 2 * budget)``.
+        return 300.0
+    # `timeframe_seconds` returned None for a label that is not tick/empty:
+    # refuse unrecognised spellings (`M15`) exactly as `wait_for_candle_close`
+    # and `signal_is_fresh` do - "no budget" must not silently become the
+    # 300s fallback while the sibling gates raise (#488).
+    _require_recognised_timeframe(timeframe, "_timeframe_age_budget_seconds")
+    # Recognised but unbudgeted can only be a variable-duration timeframe
+    # that bypassed the ``shared.models`` classification; fail closed rather
+    # than invent a staleness budget.
+    raise ValueError(
+        f"_timeframe_age_budget_seconds: timeframe {timeframe!r} has no "
+        "fixed bar length, so no staleness budget can be computed"
+    )
 
 
 def _validate_signal_age_before_wait(
