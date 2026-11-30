@@ -4732,9 +4732,9 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                         (name, int(member.number))
                         for name, member in values.items()
                     ]
-                except Exception:  # except-kind: money-decision
-                    pass  # fall through to the dir-based extraction
-        except Exception:  # except-kind: money-decision
+                except Exception:  # except-kind: money-decision  # noqa: S110 - fall through to the dir-based extraction
+                    pass
+        except Exception:  # except-kind: money-decision  # noqa: S110 - fall through to dir()
             pass
         members: list[tuple[str, int]] = []
         for name in dir(enum):
