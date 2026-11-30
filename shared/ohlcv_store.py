@@ -30,6 +30,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping
 
 import pandas as pd
@@ -146,8 +147,9 @@ class DatasetEntry:
     segments: tuple[Path, ...] = ()
     #: ``filename -> (rows, first, last)`` as declared in the manifest —
     #: per-file stats so listings never have to open the parquet files.
-    #: Derived manifest payload, excluded from equality/hash (unhashable).
-    file_stats: dict[str, tuple[int, str, str]] = field(
+    #: Read-only mapping (entries are cached process-wide); excluded from
+    #: equality/hash.
+    file_stats: Mapping[str, tuple[int, str, str]] = field(
         default_factory=dict, compare=False
     )
 
@@ -564,7 +566,7 @@ def _dataset_entry_for_timeframe(
         first=first,
         last=last,
         segments=tuple(paths),
-        file_stats=file_stats,
+        file_stats=MappingProxyType(file_stats),
     )
 
 
@@ -648,11 +650,10 @@ def store_signature(data_root: str | Path) -> tuple[tuple[str, tuple[int, int, i
     for child in sorted(root.iterdir(), key=lambda item: item.name):
         if not child.is_dir():
             continue
-        try:
-            stamp = _manifest_stamp(manifest_path(data_root, child.name))
-        except ValueError:
-            stamp = None
-        signature.append((child.name, stamp))
+        # child is already a directory on disk — read its manifest directly
+        # rather than re-validating the name through manifest_path (a stray
+        # non-source directory must not break the signature).
+        signature.append((child.name, _manifest_stamp(child / "manifest.json")))
     return tuple(signature)
 
 
@@ -697,8 +698,9 @@ def list_datasets(
         # Unknown spellings simply match nothing (filter semantics).
         wanted_timeframe = normalize_timeframe(str(timeframe).strip())
 
+    ohlcv_root = store_root(data_root)
     signature = tuple(
-        (src, _manifest_stamp(manifest_path(data_root, src))) for src in sources
+        (src, _manifest_stamp(ohlcv_root / src / "manifest.json")) for src in sources
     )
     cache_key = (str(source or "").strip().lower(), wanted_symbol, wanted_timeframe, signature)
     with _LIST_CACHE_LOCK:
