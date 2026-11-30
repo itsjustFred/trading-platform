@@ -234,6 +234,10 @@ class TestPairingClassificationBoundary:
             ("in", "sell", "sell"),
             ("out", "sell", "buy"),
             ("out", "buy", "sell"),
+            # Unknown deal type on an exit row yields no entry side —
+            # never a guessed "buy" (mutation survivor).
+            ("out", "balance", ""),
+            ("in", "balance", ""),
         ],
     )
     def test_entry_side_scope_derives_position_side(

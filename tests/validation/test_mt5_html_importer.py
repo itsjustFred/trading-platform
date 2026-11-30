@@ -807,7 +807,9 @@ class TestInitialCapitalFallback:
         ref = make_reference([])
         with caplog.at_level("WARNING", logger="validation.reference"):
             assert resolve_initial_capital(ref) == pytest.approx(100_000.0)
-        assert "initial_capital" in caplog.text
+        # Pin the fallback warning itself: a silent 100k default would let
+        # CAGR run on an invented capital base (mutation survivor).
+        assert "falling back to the 100000.0 default" in caplog.text
 
 
 class TestConflictingLocaleEvidence:
@@ -834,6 +836,19 @@ class TestConflictingLocaleEvidence:
 
         assert detect_report_locale_cells(["151.085", "Richtung", ""]) is False
         assert detect_report_locale_cells([]) is False
+
+    def test_no_grouped_evidence_warns_ascii_assumption(self, caplog):
+        """Absent evidence must be observable: the ASCII default is logged,
+        not silent (mutation survivor on the None-vs-False distinction)."""
+        import logging
+
+        from validation.importers.mt5_html import detect_report_locale_cells
+
+        with caplog.at_level(
+            logging.WARNING, logger="validation.importers.mt5_html"
+        ):
+            assert detect_report_locale_cells(["1.5", "plain text"]) is False
+        assert "assuming ASCII" in caplog.text
 
 
 class TestFailClosedGuards:
