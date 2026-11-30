@@ -17,6 +17,7 @@ from alpaca.trading.enums import OrderClass
 from alpaca.trading.requests import ReplaceOrderRequest, StopLossRequest, TakeProfitRequest
 
 from live_runner.account_order_lock import AccountOrderLockTimeoutError
+from live_runner.accounts_env import parse_bool_env, resolve_env_value
 from live_runner.alpaca_fees import (
     ACTIVITY_WINDOW_OVERLAP,
     CFEE_LOOKBACK_MARGIN,
@@ -46,7 +47,6 @@ from live_runner.base_adapter import (
     is_unbounded_tp,
     order_not_submitted,
 )
-from live_runner.credential_env import parse_bool_env, resolve_env_value
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.symbol_class import (
     UnclassifiableSymbolError,
@@ -1442,7 +1442,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         env_values: Mapping[str, str] | None = None,
     ):
         # C1: file-first credential precedence — explicit args win, then
-        # .accounts.env via credential_env, then os.environ for ABSENT keys.
+        # .accounts.env via accounts_env, then os.environ for ABSENT keys.
         # A present-but-empty file value stays empty (never shadowed).
         self.api_key = api_key or resolve_env_value(env_values, "ALPACA_API_KEY")
         self.secret_key = secret_key or resolve_env_value(env_values, "ALPACA_SECRET_KEY")

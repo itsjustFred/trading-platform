@@ -119,6 +119,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_promotion",
         r"^tests\.test_deployment_policy",
         r"^tests\.test_credential",
+        # The .accounts.env resolution/loading/redaction module every live
+        # reader shares; a silent skip would hide credential-path breakage.
+        r"^tests\.test_accounts_env",
         r"^tests\.test_market_data_stream",
         r"^tests\.test_shutdown_budget",
         # Live signal-level resolution shared by the broker adapters
@@ -141,13 +144,10 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_risk",
         r"^tests\.validation\.test_.*risk",
         r"^tests\.test_risk_parity",
-        # Backtest engines (native, vectorbt, pynecore, lean) and their
+        # Backtest engines (native, pynecore, lean, signal replay) and their
         # contract/parity/sizing semantics.
         r"^tests\.test_engine",
         r"^tests\.test_native_",
-        # vectorbt engine coverage goes with #318; until then these tests must
-        # keep running (their documented-limitation skips are allowed below).
-        r"^tests\.test_vectorbt",
         r"^tests\.test_pynecore",
         r"^tests\.test_lean_adapter",
         r"^tests\.test_trade_engine",
@@ -216,13 +216,6 @@ ALLOWED_SKIPS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
             r"differential real-data slice|DIFFERENTIAL_REAL_SLICE_CSV",
             re.IGNORECASE,
         ),
-    ),
-    # ... and vectorbt cannot enforce protective exits without intrabar data —
-    # a documented engine limitation, not an environment gap. This allowance
-    # and the ``^tests\.test_vectorbt`` pattern go with #318.
-    (
-        re.compile(r"^tests\.test_differential_reference_strategies"),
-        re.compile(r"vectorbt has no protective exits", re.IGNORECASE),
     ),
 )
 

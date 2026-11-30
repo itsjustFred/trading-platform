@@ -298,3 +298,15 @@ def test_unavailable_volume_remains_missing_in_downloaders() -> None:
 
     assert pd.isna(alpaca.loc[0, "volume"])
     assert pd.isna(huggingface.loc[0, "volume"])
+
+
+def test_alpaca_trading_base_url_honours_the_paper_flag(monkeypatch) -> None:
+    from data_tools.downloaders.alpaca_dl import _alpaca_trading_base_url
+
+    monkeypatch.delenv("ALPACA_TRADING_BASE_URL", raising=False)
+    monkeypatch.delenv("APCA_API_BASE_URL", raising=False)
+    monkeypatch.setenv("ALPACA_PAPER", "true")
+    assert _alpaca_trading_base_url() == "https://paper-api.alpaca.markets"
+
+    monkeypatch.setenv("ALPACA_PAPER", "false")
+    assert _alpaca_trading_base_url() == "https://api.alpaca.markets"

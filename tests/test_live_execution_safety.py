@@ -6388,7 +6388,7 @@ def test_create_live_deployment_validates_against_the_broker_identity(
     """
     database = isolated_db
     monkeypatch.setattr(
-        "live_runner.credential_env.load_accounts_env_values",
+        "live_runner.accounts_env.load",
         lambda *_args, **_kwargs: {
             "ALPACA_ACCOUNT_NAME_ACC1": "RamJet",
             "ALPACA_ACCOUNT_NUMBER_ACC1": "PA-LABELLED-RAMJET",
@@ -6603,7 +6603,7 @@ def test_ctrader_close_all_sends_full_unfloored_position_volume() -> None:
     adapter._ProtoOAClosePositionReq = _Req
     adapter.ctid_trader_account_id = 1
     adapter._send_request_with_refresh_retry = _send
-    adapter._raise_if_order_error_event = lambda _r: None
+    adapter._raise_for_refused_control_response = lambda _r: None
 
     asyncio.run(adapter.close_all_positions())
 

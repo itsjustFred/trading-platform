@@ -471,6 +471,25 @@ def test_vectorbt_only_signal_keys_ignores_mentions_and_other_keys(tmp_path: Pat
     assert vectorbt_only_signal_keys(strategy_dir / "mention_strategy.py") == frozenset()
 
 
+def test_vectorbt_only_signal_keys_ignores_strategy_meta_parameters(tmp_path: Path) -> None:
+    """Tuning knobs under ``STRATEGY_META`` are config, not published signals."""
+    from shared.strategy_registry import vectorbt_only_signal_keys
+
+    strategy_dir = tmp_path / "meta_params"
+    strategy_dir.mkdir()
+    (strategy_dir / "meta_params.py").write_text(
+        "STRATEGY_META = {\n"
+        "    'name': 'Meta Params',\n"
+        "    'parameters': {'atr_period': 14, 'entry_stop': 1.5},\n"
+        "}\n"
+        "def generate_signals(df, params):\n"
+        "    return None, None, {'stop_distance': 2.0}\n",
+        encoding="utf-8",
+    )
+
+    assert vectorbt_only_signal_keys(strategy_dir / "meta_params.py") == frozenset()
+
+
 def test_vectorbt_only_signal_keys_real_registry() -> None:
     """The shipped registry: only us100_scalper emits a vectorbt-only key."""
     from shared.strategy_registry import (
@@ -494,9 +513,9 @@ def test_vectorbt_only_signal_keys_real_registry() -> None:
     assert hits == {"us100_scalper"}
 
 
-def test_atr_sizing_keys_without_stop_flags_atr_only(tmp_path: Path) -> None:
-    """``atr*`` keys with no stop_loss/sl_price are the vectorbt ATR fallback."""
-    from shared.strategy_registry import atr_sizing_keys_without_stop
+def test_engine_dead_signal_keys_ignores_atr_keys(tmp_path: Path) -> None:
+    """``atr*`` keys are consumed by native ATR sizing — never dead (#484)."""
+    from shared.strategy_registry import engine_dead_signal_keys_for_path
 
     strategy_dir = tmp_path / "atr_only"
     strategy_dir.mkdir()
@@ -508,105 +527,71 @@ def test_atr_sizing_keys_without_stop_flags_atr_only(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    assert atr_sizing_keys_without_stop(strategy_dir / "atr_only.py") == frozenset(
-        {"atr", "atr_value"}
-    )
+    assert engine_dead_signal_keys_for_path(strategy_dir / "atr_only.py") == frozenset()
 
 
-def test_atr_sizing_keys_without_stop_respects_stop_keys(tmp_path: Path) -> None:
-    """A stop_loss/sl_price key keeps vectorbt off the ATR fallback."""
-    from shared.strategy_registry import atr_sizing_keys_without_stop
-
-    strategy_dir = tmp_path / "atr_with_stop"
-    strategy_dir.mkdir()
-    for name, stop_key in (
-        ("with_stop_loss", "stop_loss"),
-        ("with_sl_price", "sl_price"),
-        ("with_sizing_sl_price", "sizing_sl_price"),
-        ("with_sizing_sl", "sizing_sl"),
-    ):
-        (strategy_dir / f"{name}.py").write_text(
-            "def generate_signals(df, params):\n"
-            f"    indicators = {{'atr': 1.0, '{stop_key}': 2.0}}\n"
-            "    return None, None, indicators\n",
-            encoding="utf-8",
-        )
-        assert atr_sizing_keys_without_stop(strategy_dir / f"{name}.py") == frozenset()
-
-
-def test_atr_sizing_keys_without_stop_real_registry() -> None:
-    """No shipped strategy relies on the vectorbt ATR fallback today."""
+def test_engine_dead_signal_keys_real_registry() -> None:
+    """The shipped registry: only us100_scalper emits a dead signal key."""
     from shared.strategy_registry import (
-        atr_sizing_keys_without_stop,
+        engine_dead_signal_keys_for_path,
         iter_strategy_files,
+        strategy_slug_for_path,
     )
 
     strategies_dir = Path(__file__).resolve().parents[1] / "strategies"
     hits = {
-        path.name
+        strategy_slug_for_path(path, strategies_dir)
         for path in iter_strategy_files(strategies_dir)
-        if atr_sizing_keys_without_stop(path)
+        if engine_dead_signal_keys_for_path(path)
     }
 
-    assert hits == set()
+    assert hits == {"us100_scalper"}
 
 
-def test_stop_level_keys_match_vectorbt_level_aliases() -> None:
-    """``_STOP_LEVEL_SIGNAL_KEYS`` must cover every stop spelling vectorbt honours.
+def test_published_signal_keys_ignores_param_reads(tmp_path: Path) -> None:
+    """``params['atr_period']`` reads and STRATEGY_META parameters are not
+    signal publications — the scan must not count tuning knob names."""
+    from shared.strategy_registry import engine_dead_signal_keys_for_path
 
-    The adapter resolves sizing distance from ``sizing_stop``/``stop_loss``
-    (``_LEVEL_ALIASES``) before falling back to ``atr*`` — a missing sizing
-    spelling here would wrongly exclude a strategy that has a real stop.
-    """
-    from runner.engines.vectorbt_adapter import _LEVEL_ALIASES
-    from shared.strategy_registry import _STOP_LEVEL_SIGNAL_KEYS
-
-    expected = frozenset(
-        alias
-        for kind in ("stop_loss", "sizing_stop")
-        for alias in _LEVEL_ALIASES[kind]
+    strategy_dir = tmp_path / "param_reads"
+    strategy_dir.mkdir()
+    (strategy_dir / "param_reads.py").write_text(
+        "STRATEGY_META = {'parameters': {'atr_period': 14, 'entry_stop_timeout': 5}}\n"
+        "import pandas as pd\n"
+        "def generate_signals(df, params):\n"
+        "    period = params['atr_period']\n"
+        "    signals = {'stop_loss': pd.Series([1.0])}\n"
+        "    signals['stop_loss'] = signals['stop_loss'] * period\n"
+        "    return None, None, signals\n",
+        encoding="utf-8",
     )
-    assert _STOP_LEVEL_SIGNAL_KEYS == expected
+
+    assert engine_dead_signal_keys_for_path(strategy_dir / "param_reads.py") == frozenset()
 
 
-def test_vectorbt_only_keys_cover_execution_key_diff() -> None:
-    """Every vectorbt execution key native ignores must be registered or excused.
+def test_published_signal_keys_still_catches_subscript_writes(tmp_path: Path) -> None:
+    """Store-context subscripts publish keys; Load-context reads do not."""
+    from shared.strategy_registry import engine_dead_signal_keys_for_path
 
-    ``_EXECUTION_SIGNAL_KEYS`` (the adapter's ``require_explicit_roles``
-    allowlist) minus the keys the native engine reads must equal
-    ``VECTORBT_ONLY_SIGNAL_KEYS`` — adding a new vectorbt-only execution key
-    without registering it fails here. ``atr`` and ``exit_reason`` are the two
-    documented exceptions: ``atr*`` is handled conditionally by
-    ``atr_sizing_keys_without_stop`` (it only matters with no stop key), and
-    ``exit_reason`` is a label native replaces with its own reasons.
-    """
-    from runner.engines.vectorbt_adapter import _EXECUTION_SIGNAL_KEYS
-    from shared.strategy_registry import VECTORBT_ONLY_SIGNAL_KEYS
-
-    # Signal keys the native engine reads (pinned literal — the native-read
-    # set is not mechanically derivable): entries/exits frame columns,
-    # _extract_levels stop/tp spellings, _resolve_direction, row.get
-    # stop_distance, row.get exit_price/exit_order_type in trading_engine.py.
-    native_read_keys = frozenset(
-        {
-            "entries",
-            "exits",
-            "stop_loss",
-            "sl_price",
-            "take_profit",
-            "tp_price",
-            "direction",
-            "stop_distance",
-            "exit_price",
-            "exit_order_type",
-        }
+    strategy_dir = tmp_path / "subscript_writes"
+    strategy_dir.mkdir()
+    (strategy_dir / "subscript_writes.py").write_text(
+        "import pandas as pd\n"
+        "def generate_signals(df, params):\n"
+        "    indicators = {}\n"
+        "    indicators['entry_stop'] = pd.Series([1.0])\n"
+        "    lookback = params.get('window', indicators.get('window', 3))\n"
+        "    return None, None, indicators\n",
+        encoding="utf-8",
     )
-    conditional_or_label_keys = frozenset({"atr", "exit_reason"})
 
-    unhandled = (
-        _EXECUTION_SIGNAL_KEYS - native_read_keys - conditional_or_label_keys
-    )
-    assert unhandled == VECTORBT_ONLY_SIGNAL_KEYS
+    assert engine_dead_signal_keys_for_path(
+        strategy_dir / "subscript_writes.py"
+    ) == frozenset({"entry_stop"})
+
+
+
+
 
 
 def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
@@ -622,6 +607,19 @@ def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
 
     module = load_strategy_module(strategy_dir / "explicit_strategy.py", strategy_dir)
     assert module.MARKER == "loaded"
+
+
+def test_engine_dead_signal_keys_runtime_scan() -> None:
+    """The runtime variant catches keys the static scan cannot see (#484).
+    ``atr*`` keys are consumed by native ATR sizing and are never dead."""
+    from shared.strategy_registry import engine_dead_signal_keys
+
+    assert engine_dead_signal_keys(
+        {"entries", "exits", "Entry_Stop", "atr_value", "stop_loss", "sma"}
+    ) == frozenset({"entry_stop"})
+    assert engine_dead_signal_keys({"atr_stop", "ATR_value", "take_profit"}) == frozenset()
+    assert engine_dead_signal_keys(set()) == frozenset()
+    assert engine_dead_signal_keys({"entries", "exits", "stop_loss"}) == frozenset()
 
 
 def test_load_strategy_meta_strict_raises_for_source_outside_dir(tmp_path: Path) -> None:

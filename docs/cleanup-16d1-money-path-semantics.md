@@ -98,7 +98,8 @@ position is open:
   `scripts/regenerate_mt5_parity_artifacts.py::_build_trades`). The
   script pairs one entry with one exit (`entry_indices` / `exit_cursor`), so
   it never sizes while a position is open either.
-- **vectorbt (credited only at the close):** `runner/engines/vectorbt_adapter.py::_process_symbol`
+- **vectorbt (credited only at the close; adapter removed in #484):**
+  `runner/engines/vectorbt_adapter.py`'s `_process_symbol`
   seeds `equity = config.initial_capital` and credits `pnl - fees`
   at each close, so `_size_trade`'s sizing basis is realized cash;
   its `trade.meta["risk_math"]["equity_at_entry"]` records that same figure.
@@ -366,7 +367,9 @@ The binding notional is `min(position cap, leverage limit)`; the
 `risk_underfilled` warning fires only when the risk target actually had to be
 underfilled.
 
-**Pinned by:** `tests/test_vectorbt_sizing_semantics.py::TestLeverageSemantics`.
+**Pinned by:** `tests/test_vectorbt_sizing_semantics.py` `TestLeverageSemantics`
+(file removed with the vectorbt engine in #484; the native sizing pin lives in
+`tests/test_engine_contract.py`).
 
 ## D11 — vectorbt total_bars and equity-curve semantics (F6, F5)
 
@@ -391,8 +394,9 @@ Pynecore's curve is aligned to exit time for cross-engine comparability.
 > balance drawdown stays available as `max_drawdown_realized_pct`. Pinned by
 > `tests/test_mtm_equity.py`. See `docs/cross-engine-backtest-contract.md` §4b.
 
-**Pinned by:** `tests/test_vectorbt_sizing_semantics.py::TestTotalBarsIsBarCount`,
-`::TestPortfolioEquityCurveSemantics`.
+**Pinned by:** `tests/test_vectorbt_sizing_semantics.py` `TestTotalBarsIsBarCount`
+and `TestPortfolioEquityCurveSemantics` (file removed with the vectorbt engine
+in #484).
 
 ## D12 — `--max-position-pct` semantics (F7) — defused, not renamed
 

@@ -12,6 +12,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from live_runner.accounts_env import (
+    DEFAULT_ACCOUNTS_ENV,
+)
+from live_runner.accounts_env import (
+    load as load_accounts_env_values,
+)
+from live_runner.accounts_env import (
+    resolve_path as resolve_accounts_env_path,
+)
 from live_runner.alpaca_adapter import (
     alpaca_acc_indexes,
     alpaca_credential_block,
@@ -19,15 +28,11 @@ from live_runner.alpaca_adapter import (
     default_alpaca_credentials,
 )
 from live_runner.base_adapter import money_digits_from_trader, money_scale
-from live_runner.credential_env import load_accounts_env_values, resolve_accounts_env_path
 from shared.logging import get_logger
 from shared.models import LiveAccount
 from shared.money import parse_money, parse_optional
 
 logger = get_logger("live-account-discovery")
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ACCOUNTS_ENV = PROJECT_ROOT / ".accounts.env"
 
 _ALPACA_ACC_RE = re.compile(r"^ALPACA_API_KEY_ACC(?P<index>\d+)$")
 

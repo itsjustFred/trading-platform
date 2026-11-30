@@ -642,7 +642,7 @@ class GridRecord(SQLModel, table=True):
         default_factory=dict,
         sa_column=Column("results", JSON, nullable=False),
     )
-    engine: str = Field(default="vectorbt", index=True)
+    engine: str = Field(default="native", index=True)
 
 
 def _utcnow_naive() -> datetime:
@@ -6609,8 +6609,8 @@ def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentCo
         # accounts-env is supplied so route resolution follows the configured
         # account labels rather than a hardcoded table.
         try:
-            from live_runner.credential_env import load_accounts_env_values
-            from live_runner.credential_env import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import load as load_accounts_env_values
 
             route_env = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
         except Exception as exc:
@@ -10607,7 +10607,7 @@ def save_grid_result_to_sqlite(grid_result: dict[str, Any]) -> None:
             symbols_json=grid_result.get("symbols", []),
             timeframes_json=grid_result.get("timeframes", []),
             results_json=grid_result.get("results", {}),
-            engine=grid_result.get("engine", "vectorbt"),
+            engine=grid_result.get("engine", "native"),
         )
         session.merge(record)
         session.commit()
@@ -10660,7 +10660,7 @@ def save_grid_result(
     symbols: list[str],
     timeframes: list[str],
     results: dict[str, Any],
-    engine: str = "vectorbt",
+    engine: str = "native",
 ) -> None:
     """Save grid test results to SQLite."""
     init_db()

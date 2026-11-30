@@ -8,7 +8,7 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
 - `runner/` — backtesting. `runner/engine.py` + `runner/engine_pkg/` is the
   native event-based engine (`TradeEngine`); `runner/engines/` holds the
   engine adapters (`native_adapter.py` is the single strategy engine going
-  forward per the native-single-strategy-engine ADR / #318; `vectorbt`, `pynecore`, `lean` and
+  per the native-single-strategy-engine ADR / #318 and #484; `pynecore`, `lean` and
   `signal_replay` adapters are frozen). Also the CLI (`cli.py`), grid/matrix
   runners, optimizer, walk-forward and `stats.py`. Contracts:
   `docs/cross-engine-backtest-contract.md`, `docs/sizing-semantics.md`,
@@ -26,7 +26,8 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   reconciliation/kill-switch/loss-breaker, `signal_sources/`, preflight.
   Semantics: `docs/live-risk-consistency.md`; ops:
   `docs/live-deploy-runbook.md`, `docs/live-go-live-checklist.md`.
-- `viewer/` — FastAPI backend (`main.py` + `core.py`) serving the API,
+- `viewer/` — FastAPI backend (`main.py` + `core.py`, with focused modules
+  such as `live_stats.py`, `utils.py` and `tasks/`) serving the API,
   WebSocket task/live streams, and the built frontend.
 - `frontend/` — React + TypeScript + Vite SPA (`src/`).
 - `validation/` — imports external backtest reports (MT5 HTML,

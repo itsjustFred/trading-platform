@@ -961,7 +961,7 @@ def test_a_parent_env_var_outside_the_allowlist_never_reaches_a_test(tmp_path: P
 
 @pytest.mark.parametrize(
     "module_name",
-    ["live_runner.credential_env", "scripts.live_smoke"],
+    ["live_runner.accounts_env", "live_runner.credential_env", "scripts.live_smoke"],
     ids=lambda case: str(case),
 )
 def test_a_subprocess_resolves_the_accounts_env_into_the_session_sandbox(module_name: str) -> None:
