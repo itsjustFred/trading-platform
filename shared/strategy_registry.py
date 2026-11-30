@@ -272,6 +272,32 @@ def load_strategy_module(path: Path, strategies_dir: Path = DEFAULT_STRATEGIES_D
     return module
 
 
+def _strategy_meta_statements(tree: ast.Module) -> list[ast.stmt]:
+    """Top-level statements that bind ``STRATEGY_META``, in source order.
+
+    The single walker both metadata readers share: ``Assign``,
+    ``AnnAssign`` and ``AugAssign`` all count as bindings, so a parser
+    improvement lands in listing-time and run-time reads at once instead of
+    drifting apart. Callers decide what an unreadable binding means — the
+    lenient reader skips it, the strict reader raises.
+    """
+    statements: list[ast.stmt] = []
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
+        if any(
+            isinstance(target, ast.Name) and target.id == "STRATEGY_META"
+            for target in targets
+        ):
+            statements.append(node)
+    return statements
+
+
 def _strategy_meta_literal(source: str) -> dict[str, Any] | None:
     """Return the STRATEGY_META literal parsed from source, or None.
 
@@ -283,22 +309,22 @@ def _strategy_meta_literal(source: str) -> dict[str, Any] | None:
         tree = ast.parse(source)
     except SyntaxError:
         return None
-    for node in tree.body:
-        targets: list[ast.expr] = []
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign):
-            targets = [node.target]
-        if not any(
-            isinstance(target, ast.Name) and target.id == "STRATEGY_META" for target in targets
-        ):
-            continue
+    meta: dict[str, Any] | None = None
+    for node in _strategy_meta_statements(tree):
+        if isinstance(node, ast.AugAssign):
+            # `STRATEGY_META += ...` mutates a binding the literal reader
+            # cannot resolve; skipping it would look like "no metadata".
+            return None
         try:
             value = ast.literal_eval(node.value)
         except (ValueError, TypeError):
             return None
-        return dict(value) if isinstance(value, dict) else None
-    return None
+        if not isinstance(value, dict):
+            return None
+        # Last assignment wins, matching module semantics: an earlier literal
+        # is not the metadata the module would actually expose.
+        meta = dict(value)
+    return meta
 
 
 def _read_source(path: Path) -> str | None:
@@ -348,6 +374,69 @@ def load_strategy_meta(
         return {}
     meta = _strategy_meta_literal(source)
     return dict(meta) if isinstance(meta, dict) else {}
+
+
+def load_strategy_meta_strict(
+    path: Path, strategies_dir: Path | None = None
+) -> dict[str, Any]:
+    """Like :func:`load_strategy_meta`, but raises when metadata cannot load.
+
+    Listing-time lookups stay lenient (``{}`` for anything unreadable or
+    dynamic); engine runs need the opposite: a strategy whose ``STRATEGY_META``
+    cannot be read must not silently run on caller-supplied overrides alone.
+    A module with no ``STRATEGY_META`` assignment is legitimate and returns
+    ``{}`` — only unreadable source, invalid syntax, or a present-but-not-a-
+    literal-dict assignment is an error. A path that does not exist at all
+    also returns ``{}``: there is no metadata to silently drop, and the
+    engine's own module import fails loudly on the missing file.
+    """
+    strategies_dir = strategies_dir or DEFAULT_STRATEGIES_DIR
+    try:
+        contained = safe_join(
+            strategies_dir, path.resolve(), allow_absolute=True, allow_base=True
+        )
+    except (PathContainmentError, OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: {exc}"
+        ) from exc
+    if not contained.exists():
+        return {}
+    source = _contained_strategy_source(path, strategies_dir)
+    if source is None:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: strategy source is "
+            "unreadable or outside its allowed directory"
+        )
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: invalid Python syntax ({exc})"
+        ) from exc
+    meta: dict[str, Any] | None = None
+    for node in _strategy_meta_statements(tree):
+        if isinstance(node, ast.AugAssign):
+            # An augmented assignment cannot be resolved to a literal dict
+            # statically; treating it as "no metadata" would let the run
+            # proceed on overrides alone.
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META "
+                "uses an augmented assignment, not a literal dict"
+            )
+        try:
+            value = ast.literal_eval(node.value)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META is not a "
+                "literal dict"
+            ) from exc
+        if not isinstance(value, dict):
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META is not a dict"
+            )
+        # Last assignment wins, matching module semantics.
+        meta = dict(value)
+    return meta if meta is not None else {}
 
 
 def read_strategy_source(path: Path, strategies_dir: Path | None = None) -> str | None:

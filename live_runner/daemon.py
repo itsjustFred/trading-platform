@@ -39,6 +39,19 @@ from live_runner.account_routing import (
     ctrader_account_identifier,
     validate_live_account_routes,
 )
+from live_runner.accounts_env import (
+    DEFAULT_ACCOUNTS_ENV,
+    parse_bool_env,
+)
+from live_runner.accounts_env import (
+    load as load_accounts_env_values,
+)
+from live_runner.accounts_env import (
+    mtime as accounts_env_mtime,
+)
+from live_runner.accounts_env import (
+    resolve_path as resolve_accounts_env_path,
+)
 from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
@@ -61,12 +74,6 @@ from live_runner.base_adapter import (
 )
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
-from live_runner.credential_env import (
-    accounts_env_mtime,
-    load_accounts_env_values,
-    parse_bool_env,
-    resolve_accounts_env_path,
-)
 from live_runner.ctrader_adapter import CTraderAuthTerminalError, CTraderLiveAdapter
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
@@ -229,10 +236,6 @@ from shared.trailing import (
 logger = get_logger("live-runner")
 
 _ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ACCOUNTS_ENV = PROJECT_ROOT / ".accounts.env"
-
 
 def daemon_lock_path() -> Path:
     """The single-instance lock file: a sibling of the SQLite file this daemon trades (#310).
@@ -5159,10 +5162,15 @@ async def sync_deployments_loop(
             ) - _CTRADER_AUTH_BLOCKED_ACCOUNTS
             # A halt in a mode that has to touch the broker needs an adapter for
             # the same reason (#300). Retention only: the runnable set below is
-            # what may trade.
-            halt_enforcement_account_ids = _accounts_needing_halt_enforcement(
+            # what may trade. The reporting set keeps the pre-block accounts:
+            # an auth-blocked account cannot be retained, but its halt must
+            # still be named unenforceable rather than vanish with the adapter.
+            halt_reporting_account_ids = _accounts_needing_halt_enforcement(
                 halt_state, deployments, (account.id for account in accounts)
-            ) - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+            )
+            halt_enforcement_account_ids = (
+                halt_reporting_account_ids - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+            )
             retained_account_ids = (
                 runnable_account_ids | enforcement_account_ids | halt_enforcement_account_ids
             )
@@ -5199,14 +5207,28 @@ async def sync_deployments_loop(
             # actually touch it - a halt written while the daemon was down is
             # enforced by the first tick after it starts. Same account set the
             # STOPPED sweep above just used, plus every connected adapter.
+            unavailable_account_reasons = {
+                account_id: "cTrader auth-blocked: "
+                + (
+                    (_CTRADER_AUTH_BLOCKED_REASONS.get(account_id) or "").strip()
+                    or "authorization failed"
+                )
+                for account_id in (
+                    _CTRADER_AUTH_BLOCKED_ACCOUNTS & halt_reporting_account_ids
+                )
+            }
             kill_switch_report = await enforce_live_kill_switch(
                 active_adapters,
-                halt_enforcement_account_ids | retained_account_ids | set(active_adapters),
+                # Reporting, not enforcement: auth-blocked accounts stay
+                # candidates so their halt is named unenforceable. The reasons
+                # map only annotates; it does not add candidates.
+                halt_reporting_account_ids | retained_account_ids | set(active_adapters),
                 state=halt_state,
                 # A sweep is broker work like the STOPPED enforcement above:
                 # the drain waits for one already running and none may start
                 # once the stop flag is set.
                 mutation_gate=_broker_mutation,
+                unavailable_account_reasons=unavailable_account_reasons,
             )
             if kill_switch_report.modes:
                 logger.warning(

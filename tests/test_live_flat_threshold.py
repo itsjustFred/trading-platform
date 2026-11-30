@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import math
 
-import pytest
-
-from viewer.main import LIVE_POSITION_FLAT_THRESHOLD, _calculate_realized_live_pnl
+from viewer.live_stats import (
+    LIVE_POSITION_FLAT_THRESHOLD,
+    calculate_realized_live_pnl,
+)
 
 
 def _row(symbol: str, action: str, price: float, qty: float, minute: int):
@@ -36,7 +37,7 @@ def test_flat_threshold_is_exported_and_strictly_positive():
 
 def test_exact_zero_opening_is_treated_as_flat():
     # First fill for a symbol: flat -> open. No realized PnL, no win/loss.
-    total_pnl, wins, losses = _calculate_realized_live_pnl(
+    total_pnl, wins, losses = calculate_realized_live_pnl(
         [_row("AAPL", "buy", 100.0, 2.0, 1)]
     )
     assert total_pnl == 0.0
@@ -51,7 +52,7 @@ def test_dust_below_threshold_is_treated_as_flat_on_close():
         _row("AAPL", "sell", 110.0, 1.0 + 1e-9, 2),
         _row("AAPL", "buy", 120.0, 1.0, 3),
     ]
-    total_pnl, wins, losses = _calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = calculate_realized_live_pnl(rows)
 
     # Realized PnL from the first close: (110 - 100) * 1.0
     assert math.isclose(total_pnl, 10.0, rel_tol=0, abs_tol=1e-9)
@@ -67,7 +68,7 @@ def test_dust_below_threshold_does_not_pollute_average_price():
         _row("AAPL", "buy", 50.0, 1.0, 3),
         _row("AAPL", "sell", 60.0, 1.0, 4),
     ]
-    total_pnl, wins, losses = _calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = calculate_realized_live_pnl(rows)
 
     # Second round trip must realize (60 - 50) * 1.0 with the position reset.
     assert math.isclose(total_pnl, -10.0 + 10.0, rel_tol=0, abs_tol=1e-9)
@@ -82,7 +83,7 @@ def test_quantity_above_threshold_still_treated_as_open_position():
         _row("AAPL", "sell", 110.0, 1.5, 2),
         _row("AAPL", "buy", 120.0, 0.5, 3),
     ]
-    total_pnl, wins, losses = _calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = calculate_realized_live_pnl(rows)
 
     # First close realizes (110 - 100) * 1.0 = 10; the remaining short 0.5
     # is closed by the buy at 120 realizing (120 - 110) * 0.5 = -5 loss.
@@ -98,7 +99,7 @@ def test_sub_threshold_residual_flip_via_opposite_fill():
         _row("AAPL", "sell", 105.0, 1e-10, 3),
         _row("AAPL", "buy", 120.0, 1.0, 4),
     ]
-    total_pnl, wins, losses = _calculate_realized_live_pnl(rows)
+    total_pnl, wins, losses = calculate_realized_live_pnl(rows)
 
     # The dust sell must be ignored (no open position to reduce), and the
     # final buy opens a fresh long that is never closed: realized stays 10.
@@ -113,6 +114,7 @@ def test_stats_endpoint_payload_uses_flat_threshold_math(monkeypatch):
 
     from fastapi.testclient import TestClient
 
+    import viewer.live_stats as live_stats_module
     import viewer.main as viewer_main_module
     from shared.models import LiveBalanceRecord
 
@@ -131,7 +133,7 @@ def test_stats_endpoint_payload_uses_flat_threshold_math(monkeypatch):
         _row("AAPL", "sell", 110.0, 1.0 + 1e-9, 2),
     ]
     monkeypatch.setattr(
-        viewer_main_module,
+        live_stats_module,
         "load_live_account_stats_inputs",
         lambda _account_id: (balances, execution_rows),
     )

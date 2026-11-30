@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -68,7 +69,7 @@ def test_position_size_scales_inversely_with_pip_value():
         take_profit=None,
         timeframe="1h",
     )
-    sized_pip_1 = _engine().calculate_position_size(
+    sized_pip_1 = _engine(max_notional_per_trade=0.2).calculate_position_size(
         signal=TradeSignal(**signal_kwargs, metadata={}),
         account_balance=10_000.0,
         pip_value=1.0,
@@ -76,7 +77,7 @@ def test_position_size_scales_inversely_with_pip_value():
     )
     # A cap of 100 % of balance does not bind for either pip value, so the
     # comparison sees the raw sizing formula (#146: the cap now counts
-    # notional as size * entry * pip, so the default 20 % would bind both).
+    # notional as size * entry * pip, so the explicit 20 % would bind both).
     uncapped = _engine(max_notional_per_trade=1.0)
     uncapped_pip_1 = uncapped.calculate_position_size(
         signal=TradeSignal(**signal_kwargs, metadata={}),
@@ -91,7 +92,7 @@ def test_position_size_scales_inversely_with_pip_value():
         current_exposure=0.0,
     )
 
-    # Notional cap binds: 0.2 * 10k = 2000 / entry 100 = 20 shares.
+    # Notional cap binds: explicit 0.2 * 10k = 2000 / entry 100 = 20 shares.
     assert sized_pip_1.position_size == pytest.approx(20.0)
     # Uncapped: 1 % of 10k = 100 / (2 * pip). pip 1 -> 50 (notional 5,000);
     # pip 10 -> 5 (notional 5 * 100 * 10 = 5,000). Dropping `* pip` gives 50,
@@ -138,15 +139,16 @@ def test_fallback_stop_without_atr_is_percent_of_price():
         action="buy", symbol="BTCUSD", entry_price=100_000.0, stop_loss=None,
         take_profit=None, timeframe="1h", metadata={},
     )
-    sized = _engine().calculate_position_size(
+    sized = _engine(max_notional_per_trade=0.2).calculate_position_size(
         signal=signal, account_balance=10_000.0, pip_value=1.0, current_exposure=0.0
     )
 
     expected_distance = 100_000.0 * 0.02
     assert sized.resolved_stop_loss == pytest.approx(100_000.0 - expected_distance)
     assert signal.stop_loss is None
-    # risk_amount (1% of 10k) = 100; the 20% notional cap (2000 / 100k entry)
-    # binds at 0.02 units — far below the uncapped 0.05, not hundreds of BTC.
+    # risk_amount (1% of 10k) = 100; the explicit 20% notional cap
+    # (2000 / 100k entry) binds at 0.02 units — far below the uncapped 0.05,
+    # not hundreds of BTC.
     assert sized.position_size == pytest.approx(0.02)
     assert sized.decision.metadata["capped_by_notional"] is True
 
@@ -386,12 +388,12 @@ def test_submit_order_with_risk_resolves_stop_for_stopless_signals():
 
     assert adapter.submitted_signal is not None
     metadata = adapter.submitted_signal.metadata
-    # Sizing: risk budget 1000 (1% of 100k) / distance 2 = 500; the 20%
-    # notional cap (20000 / entry 100) binds and reduces the position to 200.
-    assert metadata["qty"] == pytest.approx(200.0)
+    # Sizing: risk budget 1000 (1% of 100k) / distance 2 = 500; the default
+    # 100% notional cap (100000 / entry 100 = 1000) does not bind.
+    assert metadata["qty"] == pytest.approx(500.0)
     assert metadata["stop_loss"] == pytest.approx(98.0)
     assert metadata["take_profit"] == pytest.approx(110.0)
-    assert adapter.submitted_qty == pytest.approx(200.0)
+    assert adapter.submitted_qty == pytest.approx(500.0)
 
 
 def test_submit_order_with_risk_fails_closed_without_take_profit():
@@ -4210,7 +4212,7 @@ def test_ctrader_rejects_malformed_stop_alias(alias: str) -> None:
     )
 
     volume = _submit_resolved_volume(adapter, signal)
-    with pytest.raises(ValueError, match=f"Invalid {alias}"):
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
         adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
 
 
@@ -4247,7 +4249,7 @@ def test_ctrader_relative_sl_tp_direction_and_rejections():
     with pytest.raises(ValueError, match="wrong side of the reference price"):
         wrong_side(wrong_side_signal, symbol_id=7, volume=1000)
     nan_signal = _signal("buy", float("nan"), 1.2)
-    with pytest.raises(ValueError, match="Invalid SL price"):
+    with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
         wrong_side(nan_signal, symbol_id=7, volume=1000)
     zero_distance_signal = _signal("buy", 1.1, 1.2)
     with pytest.raises(ValueError, match="wrong side of the reference price"):
@@ -4378,7 +4380,7 @@ def test_alpaca_rejects_non_finite_sl_tp_prices():
             timestamp=datetime.now(timezone.utc),
             metadata={"stop_loss": bad, "take_profit": 110.0},
         )
-        with pytest.raises(ValueError, match="Invalid stop_loss price"):
+        with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
             adapter._resolve_broker_sl_tp(signal)
 
 
@@ -4423,8 +4425,42 @@ def test_alpaca_rejects_malformed_stop_alias(alias: str) -> None:
         metadata={alias: "not-a-price", "take_profit": 110.0},
     )
 
-    with pytest.raises(ValueError, match=f"Invalid {alias}"):
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
         adapter._resolve_broker_sl_tp(signal)
+
+
+def test_alpaca_exit_only_order_skips_level_parsing() -> None:
+    """An exit-only close carries no bracket legs, so a stray level must not
+    refuse the exit (N03 follow-up, defense in depth).
+
+    ``_build_order_request`` submits exit-only orders as SIMPLE with
+    ``stop_loss=None``/``take_profit=None`` — the resolved prices are never
+    used. Today the daemon strips every SL/TP alias before an exit reaches
+    the adapter, but nothing at the adapter pins that: a boolean or
+    malformed level that survived into the payload would raise inside
+    ``resolve_signal_level`` and block the close. The resolver now returns
+    the no-level pair for exit-only orders before parsing anything.
+    """
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "risk_sizing_mode": "exit_only",
+            "stop_loss": True,
+            "take_profit": "not-a-price",
+        },
+    )
+
+    stop_loss, take_profit = adapter._resolve_broker_sl_tp(signal)
+
+    assert math.isnan(stop_loss)
+    assert math.isnan(take_profit)
 
 
 def test_alpaca_build_order_request_carries_bracket_legs():
@@ -4712,9 +4748,16 @@ def test_alpaca_unbounded_tp_rejects_invalid_stop() -> None:
 
     stop, _ = adapter._resolve_broker_sl_tp(_signal(95.0))
     assert stop == pytest.approx(95.0)
-    for bad in (float("nan"), float("inf"), -5.0, 0.0):
+    # Non-finite levels are refused by the money parser at resolve time; the
+    # finite-but-illegal ones still reach the adapter's own price guard.
+    for bad in (float("nan"), float("inf")):
+        signal = _signal(bad)
+        with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
+            adapter._resolve_broker_sl_tp(signal)
+    for bad in (-5.0, 0.0):
+        signal = _signal(bad)
         with pytest.raises(ValueError, match="Invalid stop_loss"):
-            adapter._resolve_broker_sl_tp(_signal(bad))
+            adapter._resolve_broker_sl_tp(signal)
 
 
 def test_ctrader_exit_only_uses_position_addressed_close():
@@ -5302,10 +5345,9 @@ def test_ctrader_relative_distances_floor_toward_entry(
 def test_ctrader_relative_distance_error_names_the_leg() -> None:
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
-    with pytest.raises(ValueError, match="TP price"):
-        adapter._build_new_order_request(
-            _ethusd_signal(1925.50 - 5.0, float("nan")), symbol_id=9, volume=1
-        )
+    signal = _ethusd_signal(1925.50 - 5.0, float("nan"))
+    with pytest.raises(ValueError, match="take_profit: non-finite money value"):
+        adapter._build_new_order_request(signal, symbol_id=9, volume=1)
 
 
 @pytest.mark.parametrize(("scale", "exp"), [(100_000, 5), (10, 1), (1, 0)])
@@ -6346,7 +6388,7 @@ def test_create_live_deployment_validates_against_the_broker_identity(
     """
     database = isolated_db
     monkeypatch.setattr(
-        "live_runner.credential_env.load_accounts_env_values",
+        "live_runner.accounts_env.load",
         lambda *_args, **_kwargs: {
             "ALPACA_ACCOUNT_NAME_ACC1": "RamJet",
             "ALPACA_ACCOUNT_NUMBER_ACC1": "PA-LABELLED-RAMJET",

@@ -253,9 +253,27 @@ def test_secret_scan_covers_only_the_change_range() -> None:
     on = _on_block(workflow)
     assert "pull_request" in on, "the scan must gate every PR"
     assert on["push"]["branches"] == ["main"], "pushes are gated on main only"
+    # This job is meant to be a required check: a paths filter on either
+    # trigger would leave it pending on docs-only changes.
+    for trigger in (on.get("pull_request") or {}, on.get("push") or {}):
+        assert "paths" not in trigger
+        assert "paths-ignore" not in trigger
+
+    # Like ci.yml, non-PR runs must group on the run id: keying them on the
+    # ref would let one queued main push silently drop another's pending
+    # scan, leaving a merged commit with no verdict.
+    concurrency = workflow.get("concurrency") or {}
+    group = str(concurrency.get("group", ""))
+    assert "pull_request.number" in group
+    assert "github.run_id" in group
+    assert "github.ref" not in group
+    assert "pull_request" in str(concurrency.get("cancel-in-progress"))
 
     commands = _run_commands(workflow)
-    scans = [c for c in commands if "gitleaks git" in c]
+    # "gitleaks git --config" and not "gitleaks git": the verify step's
+    # `tar ... gitleaks` + `./.cache/gitleaks/gitleaks` adjacency would
+    # otherwise match the looser substring.
+    scans = [c for c in commands if "gitleaks git --config" in c]
     # One scan step derives the range from the event: a trigger added later
     # without a range hits the `*)` branch and fails instead of scanning
     # nothing while reporting green.
@@ -284,9 +302,55 @@ def test_secret_scan_covers_only_the_change_range() -> None:
     assert checkouts and checkouts[0]["with"]["fetch-depth"] == 0
 
     # The binary is pinned by version AND checksum, like the other pinned
-    # tooling in this repo.
-    install = [c for c in commands if "gitleaks" in c and "curl" in c]
-    assert install and "sha256sum -c" in install[0]
+    # tooling in this repo: a cache-miss install downloads the release
+    # archive, an unconditional verify step re-checks the sha256 and
+    # re-extracts the binary on every run (cache hits included), and the
+    # cache key embeds the same pinned checksum so a replaced upstream asset
+    # misses the cache instead of serving a stale archive.
+    steps = {
+        step.get("name"): step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+    }
+    install_step = steps["Install gitleaks"]
+    assert "cache-hit" in str(install_step.get("if")), (
+        "the download must be skipped on a cache hit"
+    )
+    install = " ".join(install_step["run"].split())
+    assert "curl" in install
+    assert "gitleaks" in install
+    # The download retries a transient release-CDN failure instead of failing
+    # the required check on the first error, and the curl timeouts keep a
+    # stalled connection from hanging until the job timeout with no retry.
+    assert "for attempt in 1 2 3" in install
+    assert "--connect-timeout" in install
+    assert "--max-time" in install
+    version = re.search(r"/v([0-9][0-9.]*)/gitleaks_", install)
+    assert version, install
+
+    verify_step = steps["Verify gitleaks"]
+    assert "if" not in verify_step, (
+        "Verify must run on cache hits too: gating it on the install step "
+        "would let an unverified cached binary be the scan gate"
+    )
+    verify = " ".join(verify_step["run"].split())
+    assert "sha256sum -c" in verify
+    assert "tar -xzf" in verify
+    sha = re.search(r"[0-9a-f]{64}", verify)
+    assert sha, verify
+
+    # The scan must run the binary extracted from the verified archive.
+    assert "./.cache/gitleaks/gitleaks git" in scan
+
+    # Restore and save share one key embedding the pinned version and the
+    # full checksum, and the save runs only on a cache miss after a
+    # successful verify, so a bad archive is never cached.
+    restore, save = steps["Restore gitleaks"], steps["Save gitleaks cache"]
+    key = restore["with"]["key"]
+    assert save["with"]["key"] == key
+    assert version.group(1) in key
+    assert sha.group(0) in key
+    assert "cache-hit" in str(save.get("if"))
 
 
 def test_gitleaks_allowlist_stays_path_and_value_scoped() -> None:

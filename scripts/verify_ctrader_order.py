@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-ACCOUNTS_ENV = ROOT / ".accounts.env"
+
 REPORTS_DIR = ROOT / "reports"
 MAX_ATTEMPTS = 4
 ATTEMPT_GAP_S = 30
@@ -48,10 +48,10 @@ def _load_adapter_class() -> type[Any]:
 
 
 def _load_credentials(path: Path | None = None) -> dict[str, str]:
-    from dotenv import dotenv_values
+    from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV, read_file
 
-    credentials_path = ACCOUNTS_ENV if path is None else path
-    values = dotenv_values(credentials_path)
+    credentials_path = DEFAULT_ACCOUNTS_ENV if path is None else path
+    values = read_file(credentials_path, strict=True)
     credentials = {
         key: str(values.get(key) or "").strip()
         for key in _REQUIRED_CREDENTIALS
@@ -203,12 +203,12 @@ def _write_report_for_run(
 
 
 def cli_main(argv: list[str] | None = None) -> int:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
     parser = argparse.ArgumentParser(description="Verify a cTrader order against broker truth.")
     parser.add_argument("--order-id", type=int, default=0)
     parser.add_argument("--account-id", type=int, default=0)
     args = parser.parse_args(argv)
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
     order_id, account_id = _resolve_ids(args)
     adapter_class = _load_adapter_class()
     result = asyncio.run(main(order_id, account_id, adapter_class))

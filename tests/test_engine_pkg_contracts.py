@@ -92,7 +92,7 @@ def test_size_trade_returns_typed_record():
     )
     assert set(record) == set(_SizeRecord.__annotations__)
     # C1: the full-equity mode is removed — the record is pinned on the
-    # risk_pct path (budget 100 on a 2.0 fallback stop → 50, capped by the
-    # 0.2 position cap to 2000/100 = 20).
+    # risk_pct path (budget 100 on a 2.0 fallback stop → 50; the N01
+    # 100% position cap — 10_000/100 = 100 — does not bind).
     assert record["sizing_mode"] == "risk_pct"
-    assert record["qty"] == 20.0
+    assert record["qty"] == 50.0

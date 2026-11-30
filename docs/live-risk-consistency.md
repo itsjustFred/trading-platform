@@ -50,7 +50,7 @@ Where:
 - `risk_amount = balance * risk_percent`
 - `risk_percent = min(max_risk_per_trade, max_total_exposure - current_exposure)`
 - `position_size = min(position_size, max_notional_per_trade * balance / (entry_price * pip_value))`
-  (notional ceiling, `max_notional_per_trade` as a fraction of the balance, default 0.20;
+  (notional ceiling, `max_notional_per_trade` as a fraction of the balance, default 1.0;
   values above 1 are leverage and are bounded by the broker maximum for the account and
   asset — `min(configured, broker_max_leverage)`, 1x when unknown, #240).
   The notional of one position in account currency is `position_size * entry_price * pip_value`
@@ -144,10 +144,11 @@ Consequence of the corrected notional cap: `RiskConfig` accepts
 `max_notional_per_trade` above 1 — that is leverage, bounded by the broker
 maximum for the account and asset (#240; `risk/config.py` validates only
 `> 0`, the effective ceiling is `min(configured, broker_max_leverage)` with an
-undeterminable maximum failing closed to 1x). On a 100-USD account
-0.01 lot EURUSD (~1,100 USD notional) is already above the default 0.20 cap,
-so such entries are refused (below `minVolume`) unless the deployment raises
-`max_notional_per_trade` and the broker maximum allows it.
+undeterminable maximum failing closed to 1x). On a 100-USD account the
+default 1.0 cap is 100 USD of order notional, so 0.01 lot EURUSD
+(~1,100 USD notional) is already above it — such entries are refused
+(below `minVolume`) unless the deployment raises
+`max_notional_per_trade` above 1 and the broker maximum allows it.
 
 ## Single Level Resolver (#125)
 
@@ -260,10 +261,15 @@ Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
 Submission-Claim, unmittelbar vor `adapter.submit_order()`. Sie wird an beiden
 Submit-Chokepoints aufgerufen (`submit_order_with_risk()` und der Discord-
 Dispatch in `_prepare_claim_and_submit_signal()`). Innerhalb von
-`scripts/live_smoke.py` laufen nur die direkten `adapter.submit_order`-Aufrufe
-(:596 Einstieg, :1481 Close) an den Caps vorbei; die Aufrufe über
-`submit_order_with_risk` (:702, :1130, :1570) unterliegen ihnen wie jeder
-Daemon-Pfad. `live_runner/test_signal_trigger.py:86` ist ein weiterer direkter
+`scripts/live_smoke.py` laufen nur die direkten Order-Calls an den Caps
+vorbei: die `submit_order`-Aufrufe in
+`scripts/live_smoke.py::_ctrader_order_worker` (Einstieg),
+`scripts/live_smoke.py::_alpaca_roundtrip_check` (Einstieg) und
+`scripts/live_smoke.py::_close_filled_alpaca_position` (Close) sowie die
+cTrader-Close-Requests per `ProtoOAClosePositionReq`. Der Aufruf über
+`submit_order_with_risk` in `scripts/live_smoke.py::_ctrader_strategy_e2e_worker`
+unterliegt ihnen wie jeder Daemon-Pfad.
+`live_runner/test_signal_trigger.py::_run` ist ein weiterer direkter
 Submit. Alles Operator-Werkzeuge für manuelle Tests, kein Daemon-Pfad; ein
 Fehler dort hat damit kein Cap-Backstop.
 **Unabhängig vom Sizing-Code** sind die Broker-Fakten: Quote, Pip-Value,
@@ -332,7 +338,7 @@ bewusst zwei Audit-Zeilen — Klemme und Verweigerung); lässt die
 freie Marge nicht einmal einen Lot-Step zu, wird abgelehnt
 (`broker_leverage_cap`). Die Klemme ist damit ein Backstop gegen eine
 kaputte Größe, keine Platform-Notional-Policy: das Sizing deckelt den
-Notional pro Order bei `max_notional_per_trade` (Default 0.20; `RiskConfig`
+Notional pro Order bei `max_notional_per_trade` (Default 1.0; `RiskConfig`
 erlaubt seit #240 Werte > 1) — die effektive Obergrenze ist
 `min(konfiguriert, broker_max_leverage)`, bei unbestimmtem Broker-Maximum
 fail-closed 1× (`risk.config.effective_max_notional_per_trade`).
@@ -524,13 +530,13 @@ The three cases this file used to list as a wish list are pinned on main as foll
 | Case (former wish list) | Pinned by |
 |---|---|
 | Identical inputs → identical output between `RiskEngine.calculate_position_size` and the live path `size_live_signal_for_submission` | `tests/test_risk_consistency.py::test_risk_engine_and_live_size_match_for_valid_signals` (parametrized buy/sell) |
-| Both paths use the same `RiskConfig` defaults | `tests/test_risk_consistency.py::test_risk_engine_and_live_use_same_defaults` |
+| Both paths use the same `RiskConfig` dataclass defaults | `tests/test_risk_consistency.py::test_risk_engine_and_live_share_riskconfig_dataclass_defaults` |
 | Strict stop-direction check enforced in the live path | `tests/test_risk_consistency.py::test_live_size_rejects_wrong_stop_direction`; the backtest side of the same divergence: `tests/test_risk_consistency.py::test_backtest_engine_allows_wrong_stop_direction` |
 | Fallback stop used for sizing (percent fallback, no ATR in metadata) | `tests/test_live_sizing_single_resolver.py::test_daemon_fallback_stop_is_submitted_and_used_for_sizing` and `tests/test_live_sizing_single_resolver.py::test_gate_measures_against_the_fallback_stop_sizing_used` |
 
 Not pinned as a backtest-vs-live parity case: an ATR-based fallback stop computed in both
 paths. The fallback itself is one shared `RiskEngine` function
-(`risk/engine.py::_fallback_stop_loss`: ATR × `default_sl_atr_multiplier`, otherwise
+(`risk/engine.py::RiskEngine::_fallback_stop_loss`: ATR × `default_sl_atr_multiplier`, otherwise
 `entry_price * fallback_stop_pct`) and is covered on the engine side by
 `tests/test_live_execution_safety.py::test_fallback_stop_is_below_entry_for_buys_and_above_for_sells`
 (ATR 1.5) and

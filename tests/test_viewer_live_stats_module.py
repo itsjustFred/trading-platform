@@ -1,0 +1,246 @@
+"""Characterization tests for the viewer live-account stats public interface."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+import pytest
+
+import viewer.live_stats as live_stats
+
+
+def _row(
+    symbol: str,
+    action: str,
+    price: float,
+    qty: float,
+    minute: int,
+    *,
+    commission: float | None = 0.0,
+    observed: str | None = "observed",
+) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "action": action,
+        "actual_price": price,
+        "actual_price_observed": observed,
+        "filled_qty": qty,
+        "commission": commission,
+        "execution_timestamp": datetime(2026, 1, 1, 10, minute, tzinfo=timezone.utc),
+    }
+
+
+def test_partial_fills_realize_weighted_average_pnl_as_one_trade(monkeypatch):
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0),
+        _row("AAPL", "buy", 105.0, 0.5, 5),
+        _row("AAPL", "sell", 110.0, 1.5, 10),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    payload = live_stats.live_account_stats_payload("acc-partial")
+
+    assert total_pnl == pytest.approx(12.5)
+    assert (wins, losses) == (1, 0)
+    assert payload["total_trades"] == 1
+    assert payload["winning_trades"] == 1
+    assert payload["win_rate"] == 100.0
+    assert payload["total_pnl"] == pytest.approx(12.5)
+
+
+def test_closed_round_trip_commission_releases_average_entry_fee_rate():
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=10.0),
+        _row("AAPL", "buy", 100.0, 1.0, 1, commission=0.0),
+        _row("AAPL", "sell", 110.0, 1.0, 5, commission=0.0),
+    ]
+
+    assert live_stats.closed_round_trip_commission(rows) == pytest.approx(5.0)
+
+
+def test_live_account_stats_payload_uses_each_accounts_inputs(monkeypatch):
+    def _load(account_id: str):
+        if account_id == "acc-win":
+            return [], [
+                _row("AAPL", "buy", 100.0, 1.0, 0),
+                _row("AAPL", "sell", 110.0, 1.0, 5),
+            ]
+        if account_id == "acc-loss":
+            return [], [
+                _row("MSFT", "buy", 200.0, 1.0, 0),
+                _row("MSFT", "sell", 190.0, 1.0, 5),
+            ]
+        return [], []
+
+    monkeypatch.setattr(live_stats, "load_live_account_stats_inputs", _load)
+
+    win_payload = live_stats.live_account_stats_payload("acc-win")
+    loss_payload = live_stats.live_account_stats_payload("acc-loss")
+    empty_payload = live_stats.live_account_stats_payload("acc-empty")
+
+    assert win_payload["account_id"] == "acc-win"
+    assert win_payload["total_pnl"] == pytest.approx(10.0)
+    assert win_payload["winning_trades"] == 1
+    assert loss_payload["account_id"] == "acc-loss"
+    assert loss_payload["total_pnl"] == pytest.approx(-10.0)
+    assert loss_payload["losing_trades"] == 1
+    assert empty_payload["account_id"] == "acc-empty"
+    assert empty_payload["total_trades"] == 0
+
+
+def test_unpriced_fill_marks_realized_stats_incomplete(monkeypatch):
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0),
+        _row("AAPL", "sell", 0.0, 1.0, 5, observed="derived_unavailable"),
+    ]
+    monkeypatch.setattr(
+        live_stats, "load_live_account_stats_inputs", lambda _account_id: ([], rows)
+    )
+
+    payload = live_stats.live_account_stats_payload("acc-unpriced")
+
+    assert payload["pnl_complete"] is False
+    assert payload["price_unknown_count"] == 1
+    assert payload["total_pnl"] is None
+    assert payload["total_trades"] is None
+    assert payload["win_rate"] is None
+    assert payload["net_pnl"] is None
+    assert payload["net_pnl_complete"] is False
+
+
+def test_closed_round_trip_commission_is_none_when_pool_fee_unknown():
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=None),
+        _row("AAPL", "sell", 110.0, 1.0, 5, commission=0.0),
+    ]
+
+    assert live_stats.closed_round_trip_commission(rows) is None
+
+
+def test_position_at_flat_threshold_still_realizes_pnl():
+    qty = live_stats.LIVE_POSITION_FLAT_THRESHOLD
+    rows = [
+        _row("AAPL", "buy", 100.0, qty, 0),
+        _row("AAPL", "sell", 200.0, qty, 5),
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+
+    assert total_pnl == pytest.approx((200.0 - 100.0) * qty)
+    assert (wins, losses) == (1, 0)
+
+
+def test_pnl_and_commission_walks_agree_on_shared_fixture():
+    rows = [
+        _row("AAPL", "buy", 100.0, 2.0, 0, commission=4.0),
+        _row("AAPL", "buy", 200.0, 2.0, 1, commission=4.0),
+        _row("AAPL", "sell", 300.0, 1.0, 5, commission=1.0),
+        _row("AAPL", "sell", 400.0, 5.0, 10, commission=5.0),
+        _row("AAPL", "buy", 500.0, 2.0, 15, commission=2.0),
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    closed_commission = live_stats.closed_round_trip_commission(rows)
+
+    assert total_pnl == pytest.approx(700.0)
+    assert (wins, losses) == (2, 1)
+    assert closed_commission == pytest.approx(16.0)
+
+
+def test_dust_close_resets_both_walks_consistently():
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=1.0),
+        _row("AAPL", "sell", 150.0, 0.9999995, 5, commission=0.5),
+        _row("AAPL", "buy", 200.0, 1.0, 10, commission=2.0),
+        _row("AAPL", "sell", 300.0, 1.0, 15, commission=3.0),
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    closed_commission = live_stats.closed_round_trip_commission(rows)
+
+    assert total_pnl == pytest.approx(150.0)
+    assert (wins, losses) == (2, 0)
+    assert closed_commission == pytest.approx(6.5)
+
+
+def test_equal_timestamps_order_fills_by_execution_id():
+    rows = [
+        {**_row("AAPL", "buy", 100.0, 1.0, 0), "execution_id": "z"},
+        {**_row("AAPL", "buy", 300.0, 1.0, 0), "execution_id": "y"},
+        {**_row("AAPL", "sell", 200.0, 1.0, 0), "execution_id": "a"},
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+
+    # execution_id order (a, y, z) opens a short at 200, closes it at 300 for
+    # a 100 loss, then opens a long at 100 — input order would net 0 instead.
+    assert total_pnl == pytest.approx(-100.0)
+    assert (wins, losses) == (0, 1)
+
+
+def test_viewer_main_keeps_live_stats_as_module_attribute_and_loader_binding():
+    """Pin the two patch seams the module split relies on."""
+    import shared.database
+    import viewer.live_stats
+    import viewer.main as viewer_main_module
+
+    assert viewer_main_module.live_stats is viewer.live_stats
+    assert (
+        viewer.live_stats.load_live_account_stats_inputs
+        is shared.database.load_live_account_stats_inputs
+    )
+
+
+def test_position_fills_with_zero_qty_or_price_are_skipped():
+    rows = [
+        _row("AAPL", "buy", 100.0, 0.0, 0),
+        _row("AAPL", "buy", 0.0, 1.0, 1),
+        _row("AAPL", "buy", -5.0, 1.0, 2),
+        _row("AAPL", "buy", 100.0, 1.0, 3),
+        _row("AAPL", "sell", 200.0, 1.0, 5),
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    closed_commission = live_stats.closed_round_trip_commission(rows)
+
+    assert total_pnl == pytest.approx(100.0)
+    assert (wins, losses) == (1, 0)
+    assert closed_commission == pytest.approx(0.0)
+
+
+def test_closed_commission_none_when_same_direction_fill_fee_unknown():
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=None),
+        _row("AAPL", "buy", 100.0, 1.0, 1, commission=1.0),
+        _row("AAPL", "sell", 110.0, 2.0, 5, commission=0.0),
+    ]
+
+    assert live_stats.closed_round_trip_commission(rows) is None
+
+
+def test_safe_float_and_live_timestamp_helpers_sanitize_edge_inputs():
+    from viewer import utils
+
+    assert utils.safe_float(float("nan")) == 0.0
+    assert utils.safe_float(float("inf")) == 0.0
+    assert utils.safe_float(None) == 0.0
+    assert utils.safe_float("not-a-number", default=-1.0) == -1.0
+    assert utils.serialize_live_timestamp("not-a-date") == ("", 0.0)
+    assert utils.serialize_live_timestamp(None) == ("", 0.0)
+
+
+def test_serialize_live_timestamp_reads_naive_inputs_as_utc():
+    from viewer import utils
+
+    expected_epoch = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc).timestamp()
+
+    naive = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc).replace(tzinfo=None)
+    assert utils.serialize_live_timestamp(naive) == (
+        "2026-01-01T10:00:00+00:00",
+        expected_epoch,
+    )
+    assert utils.serialize_live_timestamp("2026-01-01T10:00:00")[1] == expected_epoch

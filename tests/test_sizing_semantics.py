@@ -93,7 +93,7 @@ class TestBacktestConfigField:
 
 class TestResolveHelperRename:
     def test_new_helper_name_is_canonical(self):
-        assert resolve_max_position_exposure_pct(None, "unknown") == 0.20
+        assert resolve_max_position_exposure_pct(None, "unknown") == 1.0
         assert resolve_max_position_exposure_pct(None, "equities") == 1.0
         assert resolve_max_position_exposure_pct(0.3, "equities") == 0.3
 
@@ -342,7 +342,10 @@ class TestNativeEngineExposureWiring:
         assert sized.position_size == pytest.approx(200.0)
 
     def test_native_leverage_above_one_is_independent_of_risk_model_cap(self):
-        engine = self._engine(max_leverage=2.0)
+        # Improvement-run N01: notional above 100% of equity requires an
+        # explicit max_position_exposure_pct — the unset default is now the
+        # shared 1.0 cap, so leverage > 1x is opt-in on the backtest path too.
+        engine = self._engine(max_position_exposure_pct=2.0, max_leverage=2.0)
         shares = engine._calculate_position_size(
             entry_price=100.0,
             stop_loss_price=99.9,

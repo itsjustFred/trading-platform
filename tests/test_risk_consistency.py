@@ -23,8 +23,14 @@ def _live_deployment(**settings: object) -> LiveDeploymentConfig:
     )
 
 
-def test_risk_engine_and_live_use_same_defaults() -> None:
-    """Test that both engines use same RiskConfig defaults."""
+def test_risk_engine_and_live_share_riskconfig_dataclass_defaults() -> None:
+    """Test that both engines share the same RiskConfig dataclass defaults.
+
+    Note: the *effective* notional cap differs by path — live resolves unset
+    to 1.0, the native engine and signal replay to the ``max_leverage``
+    bound (improvement-run N01 follow-up); only the raw dataclass fields
+    are compared here.
+    """
     engine = RiskEngine()
     live_config = RiskConfig()
 
