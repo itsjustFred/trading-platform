@@ -21,6 +21,9 @@ import re
 _GERMAN_GROUPED = re.compile(r"^\d{1,3}(\.\d{3})+,\d{1,4}$")
 # ASCII grouping: "12,345.67".
 _ASCII_GROUPED = re.compile(r"^\d{1,3}(,\d{3})+\.\d{1,4}$")
+# Bare comma-grouped integer ("1,234"): thousands under the ASCII
+# convention — the dot is the only decimal mark there.
+_COMMA_GROUPED = re.compile(r"^\d{1,3}(,\d{3})+$")
 # Bare dot-grouped integer ("2.500"): ambiguous — thousands under the
 # German convention but a decimal price under ASCII. Never auto-resolved.
 _GROUPED_DOT = re.compile(r"^\d{1,3}(\.\d{3})+$")
@@ -93,10 +96,15 @@ def _split_ascii(text: str, last_dot: int) -> tuple[str, str] | None:
         digits = text[:last_dot].replace(",", "")
         decimal = text[last_dot + 1 :]
         return digits, decimal
-    if text.count(",") != 1:
-        return None
-    digits, _, decimal = text.partition(",")
-    return digits, decimal
+    if last_dot == -1:
+        # No dot: a comma-grouped integer ("1,234", "12,345,678") is
+        # thousands under this convention, not a decimal mark.
+        if _COMMA_GROUPED.match(text):
+            return text.replace(",", ""), ""
+        if text.count(",") != 1:
+            return None
+        digits, _, decimal = text.partition(",")
+        return digits, decimal
 
 
 def _split_sign(text: str | None) -> tuple[str | None, bool]:

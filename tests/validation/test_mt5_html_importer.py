@@ -1346,3 +1346,15 @@ class TestMutationSurvivorGuards:
         view = _DealsView(header, False)
         with pytest.raises(ValueError, match="non-positive total volume"):
             MT5HTMLImporter._entry_price_volume([], view)
+
+    def test_ascii_comma_grouped_integer_is_thousands(self):
+        """``1,234`` under ASCII detection is 1234 (comma = thousands),
+        not 1.234 — the dot is the only decimal mark in this convention."""
+        from validation.importers._numbers import parse_locale_number
+
+        assert parse_locale_number("1,234", decimal_comma=False) == 1234.0
+        assert parse_locale_number("12,345,678", decimal_comma=False) == 12345678.0
+        # Non-grouped single comma keeps the lenient decimal reading.
+        assert parse_locale_number("1,5", decimal_comma=False) == 1.5
+        # German mode is unaffected: comma stays the decimal mark.
+        assert parse_locale_number("1,234", decimal_comma=True) == 1.234
