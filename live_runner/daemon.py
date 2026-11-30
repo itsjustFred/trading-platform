@@ -316,7 +316,7 @@ def _warn_if_runtime_not_initialized() -> None:
     if _runtime_initialized or _runtime_init_warned:
         return
     _runtime_init_warned = True
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(Exception):
         sys.stderr.write(
             "live_runner: initialize_runtime() was not called before the order "
             "path; Sentry is off and LOG_DIR was not validated\n"
