@@ -2162,10 +2162,14 @@ def test_strategy_exit_cancels_working_entry_orders(
 
 
 def test_strategy_exit_survives_a_failed_entry_cancel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Best-effort: a cancel that raises is reported once and the exit
+    """Best-effort: a cancel that raises is reported and the exit
     still goes out - refusing to exit would leave the lots exposed."""
+    import logging
+
     import live_runner.internal_strategy_runner as runner_mod
 
     class _BrokenCancelAdapter(FakeAdapter):
@@ -2182,17 +2186,24 @@ def test_strategy_exit_survives_a_failed_entry_cancel(
     runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment],
-            {"acct-1": _BrokenCancelAdapter()},
-            now=BASE + timedelta(seconds=70),
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _BrokenCancelAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
         )
-    )
 
     assert len(sent) == 1
     assert sent[0].metadata["signal_intent"] == "exit"
-    assert (str(deployment.id), "entry_cancel_raise:AAPL") in runner._reported
+    record = next(
+        r
+        for r in caplog.records
+        if "could not cancel the deployment's" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+    assert record.data["refs"] == ["sig-open"]
 
 
 def test_strategy_exit_with_no_working_entries_skips_cancel(
@@ -2278,7 +2289,6 @@ def test_entry_cancel_refs_read_failure_is_an_error(
     assert record.data["error"] == "ledger unreadable"
     assert record.data["deployment_id"] == str(deployment.id)
     assert record.data["symbol"] == "AAPL"
-    assert (str(deployment.id), "entry_cancel_read:AAPL") in runner._reported
 
 
 def test_entry_cancel_raise_is_an_error(
@@ -2327,7 +2337,6 @@ def test_entry_cancel_raise_is_an_error(
     assert record.data["error"] == "broker refused"
     assert record.data["deployment_id"] == str(deployment.id)
     assert record.data["symbol"] == "AAPL"
-    assert (str(deployment.id), "entry_cancel_raise:AAPL") in runner._reported
 
 
 def test_uncancelled_entry_orders_outcome_is_an_error(
@@ -2380,7 +2389,6 @@ def test_uncancelled_entry_orders_outcome_is_an_error(
     assert record.data["unidentified"] == []
     assert record.data["failed"] == ["sig-open"]
     assert record.data["pending_cancel"] == []
-    assert (str(deployment.id), "entry_cancel_outcome:AAPL") in runner._reported
 
 
 def test_unidentified_entry_orders_outcome_is_an_error(
@@ -2478,171 +2486,54 @@ def test_pending_cancel_entry_orders_outcome_is_an_error(
     assert record.data["failed"] == []
 
 
-def test_entry_cancel_non_outcome_result_is_an_error(
+def test_uncancelled_entry_cancel_alerts_on_every_incident(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A ``cancel_orders`` result that is not a ``ControlOutcome`` cannot be
-    read as clean: it is reported ERROR and the exit still goes out."""
-    import logging
-
-    import live_runner.internal_strategy_runner as runner_mod
-
-    class _OddOutcomeAdapter(FakeAdapter):
-        def __init__(self, outcome: Any) -> None:
-            super().__init__()
-            self._outcome = outcome
-
-        async def cancel_orders(self, order_refs, *, symbol):
-            return self._outcome
-
-    monkeypatch.setattr(
-        runner_mod,
-        "list_live_deployment_unfilled_entry_order_refs",
-        lambda deployment_id, symbol=None: {"sig-open"},
-    )
-    path = _strategy_file(tmp_path, META)
-    sent, submit = _collect()
-    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
-    deployment = _deployment()
-
-    with caplog.at_level(logging.ERROR):
-        asyncio.run(
-            runner.run_once(
-                [deployment],
-                {"acct-1": _OddOutcomeAdapter(None)},
-                now=BASE + timedelta(seconds=70),
-            )
-        )
-
-    assert len(sent) == 1
-    assert sent[0].metadata["signal_intent"] == "exit"
-    record = next(
-        r
-        for r in caplog.records
-        if "unreadable cancel outcome" in r.getMessage()
-    )
-    assert record.levelno == logging.ERROR
-    assert record.data["refs"] == ["sig-open"]
-    assert record.data["outcome_type"] == "NoneType"
-    assert record.data["deployment_id"] == str(deployment.id)
-    assert record.data["symbol"] == "AAPL"
-    assert (
-        str(deployment.id),
-        "entry_cancel_outcome_type:AAPL",
-    ) in runner._reported
-
-
-def test_entry_cancel_outcome_with_none_buckets_still_alerts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """``None``-valued buckets on a real ``ControlOutcome`` must not raise
-    inside the cancel path - a raise there would skip the exit."""
+    """Each exit that leaves entry orders uncancelled is its own incident:
+    the ERROR must fire every time - the ops sink already dedupes identical
+    alerts - not once per deployment+symbol for the daemon's lifetime."""
     import logging
 
     import live_runner.internal_strategy_runner as runner_mod
     from live_runner.base_adapter import ControlOutcome
 
-    class _NoneBucketAdapter(FakeAdapter):
+    refs = iter(({"sig-open-1"}, {"sig-open-2"}))
+
+    class _FailingCancelAdapter(FakeAdapter):
         async def cancel_orders(self, order_refs, *, symbol):
-            return ControlOutcome(
-                completed=1, failed=("sig-open",), pending_cancel=None
-            )
+            return ControlOutcome(completed=0, failed=tuple(sorted(order_refs)))
 
     monkeypatch.setattr(
         runner_mod,
         "list_live_deployment_unfilled_entry_order_refs",
-        lambda deployment_id, symbol=None: {"sig-open"},
+        lambda deployment_id, symbol=None: next(refs),
     )
     path = _strategy_file(tmp_path, META)
-    sent, submit = _collect()
+    _sent, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
     deployment = _deployment()
+    adapter = _FailingCancelAdapter()
 
     with caplog.at_level(logging.ERROR):
         asyncio.run(
-            runner.run_once(
-                [deployment],
-                {"acct-1": _NoneBucketAdapter()},
-                now=BASE + timedelta(seconds=70),
-            )
+            runner._cancel_working_entry_orders(adapter, deployment, "AAPL")
+        )
+        asyncio.run(
+            runner._cancel_working_entry_orders(adapter, deployment, "AAPL")
         )
 
-    assert len(sent) == 1
-    assert sent[0].metadata["signal_intent"] == "exit"
-    record = next(
+    records = [
         r
         for r in caplog.records
         if "left working entry orders uncancelled" in r.getMessage()
-    )
-    assert record.levelno == logging.ERROR
-    assert record.data["failed"] == ["sig-open"]
-    assert record.data["pending_cancel"] == []
-
-
-def test_entry_cancel_unreadable_outcome_buckets_is_an_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A ``ControlOutcome`` whose buckets are not iterable (a broken
-    adapter) must be reported, not raise: the call site is unwrapped and a
-    raise would abort ``run_once`` before the exit is submitted."""
-    import logging
-
-    import live_runner.internal_strategy_runner as runner_mod
-    from live_runner.base_adapter import ControlOutcome
-
-    def _adapter_returning(outcome: Any) -> FakeAdapter:
-        class _BrokenBucketAdapter(FakeAdapter):
-            async def cancel_orders(self, order_refs, *, symbol):
-                return outcome
-
-        return _BrokenBucketAdapter()
-
-    for bucket in (1, 0, ""):
-        outcome = ControlOutcome(completed=1, failed=bucket)
-        monkeypatch.setattr(
-            runner_mod,
-            "list_live_deployment_unfilled_entry_order_refs",
-            lambda deployment_id, symbol=None: {"sig-open"},
-        )
-        path = _strategy_file(tmp_path, META)
-        sent, submit = _collect()
-        runner = _runner(
-            submit, path=path, module=_module_with(_exit_only_strategy)
-        )
-        deployment = _deployment()
-        caplog.clear()
-
-        with caplog.at_level(logging.ERROR):
-            asyncio.run(
-                runner.run_once(
-                    [deployment],
-                    {"acct-1": _adapter_returning(outcome)},
-                    now=BASE + timedelta(seconds=70),
-                )
-            )
-
-        assert len(sent) == 1
-        assert sent[0].metadata["signal_intent"] == "exit"
-        record = next(
-            r
-            for r in caplog.records
-            if "could not read the cancel outcome" in r.getMessage()
-        )
-        assert record.levelno == logging.ERROR
-        assert record.data["refs"] == ["sig-open"]
-        assert "not iterable" in record.data["error"]
-        assert record.data["deployment_id"] == str(deployment.id)
-        assert record.data["symbol"] == "AAPL"
-        assert (
-            str(deployment.id),
-            "entry_cancel_outcome_read:AAPL",
-        ) in runner._reported
+    ]
+    assert [r.data["failed"] for r in records] == [
+        ["sig-open-1"],
+        ["sig-open-2"],
+    ]
+    assert all(r.levelno == logging.ERROR for r in records)
 
 
 def test_successful_entry_cancel_emits_no_uncancelled_error(

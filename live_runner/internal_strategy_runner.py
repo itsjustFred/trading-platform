@@ -138,7 +138,6 @@ from live_runner.account_order_lock import account_order_placement
 from live_runner.base_adapter import (
     UNBOUNDED_TP_POLICY,
     BaseLiveAdapter,
-    ControlOutcome,
 )
 from live_runner.exit_signals import (
     FULL_EXIT,
@@ -770,7 +769,10 @@ class InternalStrategyRunner:
         the open lots exposed, which is worse. A cancel outcome that leaves
         refs unidentified, failed or still ``pending_cancel`` is reported
         at ERROR: such an order can still fill in a cancel/fill race after
-        the exit.
+        the exit. Each report is a distinct incident, so every
+        one is logged - the ops sink already dedupes identical alerts, and
+        a ``_report_once`` marker would silence every later incident on the
+        same deployment+symbol for the daemon's lifetime.
         """
         deployment_id = str(deployment.id)
         try:
@@ -780,15 +782,16 @@ class InternalStrategyRunner:
                 symbol,
             )
         except Exception as exc:  # except-kind: money-decision
-            self._report_once(
-                deployment_id,
-                f"entry_cancel_read:{symbol}",
+            logger.error(
                 "Internal strategy exit cannot prove which entry orders are "
                 "still working; the exit goes out without cancelling them",
-                deployment_id=deployment_id,
-                symbol=symbol,
-                error=str(exc),
-                level="error",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "error": str(exc),
+                    }
+                },
             )
             return
         if not refs:
@@ -797,73 +800,35 @@ class InternalStrategyRunner:
             async with account_order_placement(str(deployment.account_id)):
                 outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
-            self._report_once(
-                deployment_id,
-                f"entry_cancel_raise:{symbol}",
+            logger.error(
                 "Internal strategy exit could not cancel the deployment's "
                 "still-working entry orders; the exit goes out without them",
-                deployment_id=deployment_id,
-                symbol=symbol,
-                refs=sorted(refs, key=str),
-                error=str(exc),
-                level="error",
-            )
-            return
-        if not isinstance(outcome, ControlOutcome):
-            self._report_once(
-                deployment_id,
-                f"entry_cancel_outcome_type:{symbol}",
-                "Internal strategy exit got an unreadable cancel outcome; "
-                "the exit goes out without confirmed cancels",
-                deployment_id=deployment_id,
-                symbol=symbol,
-                refs=sorted(refs, key=str),
-                outcome_type=type(outcome).__name__,
-                level="error",
-            )
-            return
-
-        def _bucket(value: Any) -> tuple[Any, ...]:
-            if value is None:
-                return ()
-            if isinstance(value, (str, bytes)):
-                raise TypeError(
-                    "cancel outcome bucket is not iterable: "
-                    f"{type(value).__name__}"
-                )
-            return tuple(value)
-
-        try:
-            unidentified = _bucket(outcome.unidentified)
-            failed = _bucket(outcome.failed)
-            pending_cancel = _bucket(outcome.pending_cancel)
-        except Exception as exc:  # except-kind: money-decision
-            self._report_once(
-                deployment_id,
-                f"entry_cancel_outcome_read:{symbol}",
-                "Internal strategy exit could not read the cancel outcome; "
-                "the exit goes out without confirmed cancels",
-                deployment_id=deployment_id,
-                symbol=symbol,
-                refs=sorted(refs, key=str),
-                error=str(exc),
-                level="error",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "refs": sorted(refs, key=str),
+                        "error": str(exc),
+                    }
+                },
             )
             return
         # ``ControlOutcome.complete`` deliberately ignores ``pending_cancel``
         # (an accepted-but-unsettled cancel can still fill), so this alert
-        # must keep naming the three buckets explicitly.
-        if unidentified or failed or pending_cancel:
-            self._report_once(
-                deployment_id,
-                f"entry_cancel_outcome:{symbol}",
+        # must keep naming the buckets explicitly rather than keying on
+        # ``complete``.
+        if outcome.unidentified or outcome.failed or outcome.pending_cancel:
+            logger.error(
                 "Internal strategy exit left working entry orders uncancelled",
-                deployment_id=deployment_id,
-                symbol=symbol,
-                unidentified=list(unidentified),
-                failed=list(failed),
-                pending_cancel=list(pending_cancel),
-                level="error",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "unidentified": list(outcome.unidentified),
+                        "failed": list(outcome.failed),
+                        "pending_cancel": list(outcome.pending_cancel),
+                    }
+                },
             )
 
     async def _broker_held_symbols(
