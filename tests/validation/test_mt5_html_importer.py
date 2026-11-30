@@ -1187,3 +1187,51 @@ class TestInferExitReasonContract:
     )
     def test_non_marker_comments_return_none(self, comment):
         assert MT5HTMLImporter._infer_exit_reason(comment) is None
+
+
+class TestLookupSltpMultiFill:
+    """Pre-mortem: the SL/TP ticket may sit on any entry fill's order."""
+
+    def test_later_fill_order_resolves(self):
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        sltp_map = {"777": {"sl": 1.5, "tp": 2.5}}
+        assert I._lookup_sltp(sltp_map, ["111", "777"]) == (1.5, 2.5)
+
+    def test_first_mapped_value_wins_per_side(self):
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        sltp_map = {
+            "111": {"sl": 1.4, "tp": None},
+            "222": {"sl": 1.5, "tp": 2.5},
+        }
+        assert I._lookup_sltp(sltp_map, ["111", "222"]) == (1.4, 2.5)
+
+    def test_unmatched_ids_warn(self, caplog):
+        import logging
+
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        with caplog.at_level(
+            logging.WARNING, logger="validation.importers.mt5_html"
+        ):
+            assert I._lookup_sltp({"9": {"sl": 1.0, "tp": None}}, ["1", "2"]) == (
+                None,
+                None,
+            )
+        assert "matched no SL/TP order" in caplog.text
+
+    def test_empty_map_and_order_without_stops_stay_silent(self, caplog):
+        import logging
+
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        with caplog.at_level(
+            logging.WARNING, logger="validation.importers.mt5_html"
+        ):
+            assert I._lookup_sltp({}, ["1"]) == (None, None)
+            assert I._lookup_sltp({"1": {"sl": None, "tp": None}}, ["1"]) == (
+                None,
+                None,
+            )
+        assert "matched no SL/TP order" not in caplog.text

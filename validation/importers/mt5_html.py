@@ -1123,8 +1123,11 @@ class MT5HTMLImporter(BaseImporter):
 
         entry_comment = view._text(entry_row, view.col_comment, "")
         tags = [entry_comment] if entry_comment else []
-        order_id = view._text(entry_row, view.col_order_id, "")
-        sl, tp = MT5HTMLImporter._lookup_sltp(sltp_map, order_id)
+        order_ids = [
+            view._text(row, view.col_order_id, "") for row in fills.entries
+        ]
+        order_id = next((oid for oid in order_ids if oid), "")
+        sl, tp = MT5HTMLImporter._lookup_sltp(sltp_map, order_ids)
 
         return Trade(
             id=trade_id,
@@ -1261,13 +1264,37 @@ class MT5HTMLImporter(BaseImporter):
 
     @staticmethod
     def _lookup_sltp(
-        sltp_map: dict[str, dict[str, float | None]], order_id: str
+        sltp_map: dict[str, dict[str, float | None]], order_ids: list[str]
     ) -> tuple[float | None, float | None]:
-        """Resolve stop-loss/take-profit for an order id."""
-        if not order_id:
-            return None, None
-        mapped = sltp_map.get(order_id, {})
-        return mapped.get("sl"), mapped.get("tp")
+        """Resolve stop-loss/take-profit across a position's entry fills.
+
+        The SL/TP ticket may sit on any entry fill's order (multi-fill
+        entries), so consult every order id and keep the first mapped
+        value for each side. Warns when an orders section exists but none
+        of the entry order ids appear in it, so unresolved stops stay
+        observable; an order present with empty S/L or T/P cells is a
+        genuine "no stop" and stays silent.
+        """
+        sl = tp = None
+        matched = False
+        for order_id in order_ids:
+            if not order_id:
+                continue
+            mapped = sltp_map.get(order_id)
+            if mapped is None:
+                continue
+            matched = True
+            if sl is None:
+                sl = mapped.get("sl")
+            if tp is None:
+                tp = mapped.get("tp")
+        if sltp_map and any(order_ids) and not matched:
+            logger.warning(
+                "MT5 HTML: entry order id(s) %r matched no SL/TP order; "
+                "stop_loss/take_profit unresolved",
+                order_ids,
+            )
+        return sl, tp
 
     @staticmethod
     def _find_col_index(header: list[str], candidates: list[str]) -> int | None:
