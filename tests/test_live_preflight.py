@@ -142,6 +142,23 @@ def test_live_preflight_reports_missing_credentials(tmp_path: Path) -> None:
     assert "Missing Alpaca credentials" in result.accounts[0].errors[0]
 
 
+def test_live_preflight_uses_default_accounts_env_when_none_provided(
+    tmp_path: Path,
+) -> None:
+    """With no ``accounts_env_path`` the preflight resolves the module default,
+    not some other file."""
+    import live_runner.preflight as preflight
+
+    config_path = _write_config(
+        tmp_path / "live_deployments.yaml",
+        "accounts: []\ndeployments: []\n",
+    )
+
+    result = run_live_preflight(config_path, env={})
+
+    assert result.accounts_env_path == str(preflight.DEFAULT_ACCOUNTS_ENV)
+
+
 def test_live_preflight_rejects_non_numeric_ctrader_account_id(tmp_path: Path) -> None:
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",

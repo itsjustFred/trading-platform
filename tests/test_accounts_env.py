@@ -103,6 +103,22 @@ def test_load_strips_values(tmp_path: Path) -> None:
     assert load(env_file, environ={})["A"] == "spaced"
 
 
+def test_read_file_strips_quoted_file_values(tmp_path: Path) -> None:
+    """A quoted value keeps its inner whitespace through the dotenv parse;
+    ``read_file`` strips it like every other reader expects."""
+    env_file = _write_env(tmp_path / ".accounts.env", 'A=" spaced "\n')
+
+    assert read_file(env_file)["A"] == "spaced"
+
+
+def test_overlay_strips_environ_values() -> None:
+    assert overlay({"A": "file"}, environ={"B": " env-value "})["B"] == "env-value"
+
+
+def test_resolve_env_value_strips_result() -> None:
+    assert resolve_env_value({"KEY": "  value  "}, "KEY") == "value"
+
+
 def test_load_expands_dollar_brace_references(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

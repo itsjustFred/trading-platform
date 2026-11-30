@@ -281,3 +281,28 @@ class TestAdapterEnvValues:
                 account_id="test",
                 env_values={"ALPACA_API_KEY": "", "ALPACA_SECRET_KEY": "s"},
             )
+
+    def test_alpaca_adapter_defaults_to_paper_when_unset(self, monkeypatch) -> None:
+        """``ALPACA_PAPER`` absent everywhere must resolve to paper, never live."""
+        from live_runner import alpaca_adapter as module
+
+        monkeypatch.delenv("ALPACA_PAPER", raising=False)
+        adapter = module.AlpacaLiveAdapter(
+            account_id="test",
+            env_values={"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"},
+        )
+        assert adapter.paper is True
+
+    def test_ctrader_adapter_defaults_to_demo_when_unset(self, monkeypatch) -> None:
+        """``CTRADER_DEMO`` absent everywhere must resolve to demo, never live."""
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        monkeypatch.delenv("CTRADER_DEMO", raising=False)
+        adapter = CTraderLiveAdapter(
+            app_id="app",
+            app_secret="secret",
+            access_token="token",
+            account_id="10105152",
+            env_values={},
+        )
+        assert adapter.demo is True
