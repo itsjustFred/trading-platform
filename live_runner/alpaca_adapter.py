@@ -829,6 +829,10 @@ _WORKING_STOP_PROTECTION_LABELS = {
 }
 
 
+#: Alpaca's documented ``client_order_id`` length cap.
+_ALPACA_CLIENT_ORDER_ID_MAX = 128
+
+
 def _reprotect_entry_candidate(client_order_id: str) -> str | None:
     """The UUID a ``-reprotect`` client order id leads with, or ``None``.
 
@@ -842,6 +846,29 @@ def _reprotect_entry_candidate(client_order_id: str) -> str | None:
     except (AttributeError, TypeError, ValueError):
         return None
     return candidate
+
+
+def _heal_close_client_order_id(entry_signal_id: str, tag: str) -> str:
+    """``{entry}-reprotect-close-{nonce}-{tag}`` within Alpaca's id cap.
+
+    Only the trailing ``tag`` is ever truncated: the entry prefix, the
+    ``-reprotect`` marker and the per-attempt nonce always survive intact,
+    so two close attempts can never share a client order id and a
+    ``[:128]`` slice can never cut the nonce the way truncating the whole
+    string could for an over-long entry id. An entry id so long the prefix
+    alone cannot fit is refused outright - silently re-keying a money-path
+    order id is never the right failure mode.
+    """
+    prefix = (
+        f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}"
+        f"-close-{uuid4().hex[:12]}-"
+    )
+    if len(prefix) >= _ALPACA_CLIENT_ORDER_ID_MAX:
+        raise ValueError(
+            "heal close client order id prefix exceeds "
+            f"{_ALPACA_CLIENT_ORDER_ID_MAX} characters"
+        )
+    return prefix + tag[: _ALPACA_CLIENT_ORDER_ID_MAX - len(prefix)]
 
 
 
@@ -7571,10 +7598,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         order_side, time_in_force, market_request_cls = (
             self._load_alpaca_order_types()
         )
-        client_order_id = (
-            f"{entry_signal_id}{_REPROTECT_CLIENT_ORDER_MARKER}"
-            f"-close-{uuid4().hex[:12]}-{tag}"[:128]
-        )
+        client_order_id = _heal_close_client_order_id(entry_signal_id, tag)
         request = market_request_cls(
             symbol=symbol,
             qty=abs(qty),

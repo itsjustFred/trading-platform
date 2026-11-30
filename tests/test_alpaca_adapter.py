@@ -9942,3 +9942,27 @@ def test_expiring_stop_replace_warns_once_on_structural_quote_gap(
         and "deferring replacement" in record.message
     ]
     assert len(warnings) == 1
+
+
+def test_heal_close_client_order_id_never_truncates_the_nonce() -> None:
+    """Pre-mortem severe: the 128-char cap must cut only the trailing tag,
+    never the entry prefix, marker or per-attempt nonce - otherwise two
+    attempts could share a client order id."""
+    entry_id = str(uuid4())
+    coid = alpaca_module._heal_close_client_order_id(entry_id, "x" * 500)
+
+    assert len(coid) <= 128
+    assert coid.startswith(f"{entry_id}-reprotect-close-")
+    assert alpaca_module._reprotect_entry_candidate(coid) == entry_id
+    # The nonce (12 hex chars between ``-close-`` and the tag) survived.
+    nonce = coid.split("-close-", 1)[1][:12]
+    assert len(nonce) == 12 and all(c in "0123456789abcdef" for c in nonce)
+    # A second attempt gets a different id.
+    assert alpaca_module._heal_close_client_order_id(entry_id, "x" * 500) != coid
+
+
+def test_heal_close_client_order_id_refuses_an_overlong_prefix() -> None:
+    """An entry id so long the prefix alone cannot fit is refused rather
+    than silently re-keyed."""
+    with pytest.raises(ValueError, match="client order id prefix"):
+        alpaca_module._heal_close_client_order_id("e" * 200, "tag")
