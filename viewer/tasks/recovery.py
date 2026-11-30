@@ -55,7 +55,9 @@ RECOVERY_EXECUTABLE_KEYS = {
 
 def is_executable_recovery_key(key: object) -> bool:
     normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
-    return normalized in _main()._RECOVERY_EXECUTABLE_KEYS
+    # Local constant, not `_main()._RECOVERY_EXECUTABLE_KEYS`: the safety gate
+    # must read this module's own set so it cannot desync from the alias.
+    return normalized in RECOVERY_EXECUTABLE_KEYS
 
 
 def contains_executable_command(value: Any) -> bool:
@@ -356,7 +358,7 @@ def mark_task_manual_required(
     record: dict[str, Any], task_id: str, raw_config: dict[str, Any], reason: str
 ) -> None:
     config = dict(raw_config)
-    for key in _main()._RECOVERY_EXECUTABLE_KEYS:
+    for key in RECOVERY_EXECUTABLE_KEYS:
         config.pop(key, None)
     config.pop("restart_config", None)
     config["recovery_rejected"] = _main().redact_text(str(reason))
@@ -367,7 +369,7 @@ def mark_task_manual_required(
         task = _main().DATA_TASKS.get(task_id)
         if task is not None:
             was_failed = str(task.get("status") or "").lower() == "failed"
-            for key in _main()._RECOVERY_EXECUTABLE_KEYS:
+            for key in RECOVERY_EXECUTABLE_KEYS:
                 task.pop(key, None)
             task.pop("restart_config", None)
             task["status"] = "manual_required"
