@@ -17,8 +17,15 @@ from tests.live_patch_guard import (
     _recorded_patch,
     _scan_file,
     patch_target_is_live,
+    session_guard,
     unparseable_scanned_files,
 )
+
+
+@pytest.fixture
+def live_runner_patch_guard() -> LiveRunnerPatchGuard:
+    """The session-level guard installed by ``pytest_configure``."""
+    return session_guard()
 
 
 def _probe_module(tmp_path: Path, body: str) -> types.ModuleType:
@@ -49,14 +56,22 @@ def test_unparseable_module_is_treated_as_live(tmp_path: Path) -> None:
     assert patch_target_is_live(module, "ANYTHING")
 
 
-def test_real_daemon_dead_reexport_is_flagged() -> None:
-    """``ENTRY_QUOTE_FUTURE_SKEW_SECONDS`` is a write-only alias: defined in
-    ``live_runner.daemon`` but read nowhere - a patch on it is dead."""
-    import live_runner.daemon as daemon
-
-    assert not patch_target_is_live(daemon, "ENTRY_QUOTE_FUTURE_SKEW_SECONDS")
-    assert patch_target_is_live(daemon, "run_daemon")
-    assert patch_target_is_live(daemon, "_SHUTDOWN")
+def test_module_level_names_on_synthetic_module(tmp_path: Path) -> None:
+    """A name the module's own source never loads is dead unless a *scanned*
+    (non-test) repo file reads ``<module>.<name>``; a repo read alone keeps it
+    live. Synthetic module so the test does not depend on which names happen
+    to be dead in ``live_runner.daemon`` today."""
+    module = _probe_module(tmp_path, "DEAD_NAME = 1\nIMPL_NAME = 2\n")
+    empty = (frozenset(), frozenset(), frozenset())
+    assert not patch_target_is_live(module, "DEAD_NAME", empty)
+    assert not patch_target_is_live(module, "IMPL_NAME", empty)
+    reads = (
+        frozenset({"live_runner._guard_probe.IMPL_NAME"}),
+        frozenset(),
+        frozenset(),
+    )
+    assert patch_target_is_live(module, "IMPL_NAME", reads)
+    assert not patch_target_is_live(module, "DEAD_NAME", reads)
 
 
 def test_non_live_runner_module_is_not_guarded(tmp_path: Path) -> None:
@@ -168,9 +183,11 @@ def test_scan_file_marks_module_opaque_on_computed_dict_key(tmp_path: Path) -> N
     assert "live_runner.daemon" in opaque
 
 
-def test_scan_dirs_cover_every_top_level_python_dir() -> None:
+def test_scan_dirs_cover_every_non_test_python_dir() -> None:
     """``_SCAN_DIRS`` must list every top-level directory that contains Python
-    sources, or reads of ``live_runner.*`` names there would be invisible."""
+    sources *except* ``tests`` (test files are recording scope, not readers -
+    see the module docstring), or reads of ``live_runner.*`` names there would
+    be invisible."""
     import tests.live_patch_guard as guard
 
     root = Path(guard.__file__).resolve().parents[1]
@@ -190,40 +207,39 @@ def test_scan_dirs_cover_every_top_level_python_dir() -> None:
         entry.name
         for entry in root.iterdir()
         if entry.is_dir() and not entry.name.startswith(".") and contains_py(entry)
-    }
+    } - {"tests"}
     assert set(guard._SCAN_DIRS) == expected
+    assert "tests" not in guard._SCAN_DIRS
 
 
-def test_guard_fixture_is_declared_before_other_autouse_fixtures() -> None:
-    """The guard must be installed before any other autouse fixture makes
-    ``MonkeyPatch`` calls, or those patches go unrecorded. Fixture order
-    follows declaration order, so this pins the conftest layout."""
-    import ast
-
-    conftest = Path(__file__).parent / "conftest.py"
-    tree = ast.parse(conftest.read_text(encoding="utf-8"))
-    autouse: list[str] = []
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for decorator in node.decorator_list:
-            if not (
-                isinstance(decorator, ast.Call)
-                and isinstance(decorator.func, ast.Attribute)
-                and decorator.func.attr == "fixture"
-            ):
-                continue
-            if any(
-                kw.arg == "autouse"
-                and isinstance(kw.value, ast.Constant)
-                and kw.value.value is True
-                for kw in decorator.keywords
-            ):
-                autouse.append(node.name)
-    assert autouse, "no autouse fixtures found in conftest.py"
-    assert autouse[0] == "live_runner_patch_guard", (
-        f"live_runner_patch_guard must be the first autouse fixture, found order: {autouse}"
+def test_facade_reexport_patch_is_dead_without_production_reader(
+    tmp_path: Path,
+) -> None:
+    """The #283 split scenario: ``live_runner._probe_pkg/__init__.py`` does
+    ``from ._impl import foo`` while ``_impl`` calls its own global ``foo``.
+    A patch on ``facade.foo`` is dead unless a *scanned* file reads
+    ``live_runner._probe_pkg.foo`` - reads inside ``tests/`` no longer count,
+    which is what keeps the guard honest after the split."""
+    pkg = tmp_path / "_probe_pkg"
+    pkg.mkdir()
+    init = pkg / "__init__.py"
+    init.write_text("from ._impl import foo\n", encoding="utf-8")
+    (pkg / "_impl.py").write_text(
+        "def foo():\n    return 1\n\ndef caller():\n    return foo()\n",
+        encoding="utf-8",
     )
+    facade = types.ModuleType("live_runner._probe_pkg")
+    facade.__file__ = str(init)
+    facade.__package__ = "live_runner._probe_pkg"
+
+    empty = (frozenset(), frozenset(), frozenset())
+    assert not patch_target_is_live(facade, "foo", empty)
+    production_reads = (
+        frozenset({"live_runner._probe_pkg.foo"}),
+        frozenset(),
+        frozenset(),
+    )
+    assert patch_target_is_live(facade, "foo", production_reads)
 
 
 def test_string_target_setattr_is_recorded_and_checked(
@@ -309,6 +325,20 @@ def test_guard_report_passes_on_live_patch(
     finally:
         live_runner_patch_guard.records.clear()
         sys.modules.pop("live_runner._guard_probe", None)
+
+
+def test_autouse_fixture_patches_are_recorded(
+    live_runner_patch_guard: LiveRunnerPatchGuard,
+) -> None:
+    """Runtime proof the session-level install sees OTHER autouse fixtures'
+    ``MonkeyPatch`` calls: ``_isolate_daemon_shutdown_gate`` and
+    ``_isolate_loss_breaker_accounts_env`` patch ``live_runner`` names for
+    every test, and a test requesting nothing must still find those records
+    in its collection (the fixture-order bug this rework fixes)."""
+    recorded = set(live_runner_patch_guard.records)
+    assert ("live_runner.daemon", "_SHUTDOWN") in recorded
+    assert ("live_runner.daemon", "_ACTIVE_SHUTDOWN") in recorded
+    assert ("live_runner.loss_breaker", "_ACCOUNTS_ENV_OVERRIDE") in recorded
 
 
 def test_no_scanned_source_file_is_unparseable() -> None:
