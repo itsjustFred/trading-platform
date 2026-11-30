@@ -27,7 +27,7 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   Semantics: `docs/live-risk-consistency.md`; ops:
   `docs/live-deploy-runbook.md`, `docs/live-go-live-checklist.md`.
 - `viewer/` — FastAPI backend (`main.py` + `core.py`, with focused modules
-  such as `live_stats.py` and `utils.py`) serving the API,
+  such as `live_stats.py`, `utils.py` and `tasks/`) serving the API,
   WebSocket task/live streams, and the built frontend.
 - `frontend/` — React + TypeScript + Vite SPA (`src/`).
 - `validation/` — imports external backtest reports (MT5 XLSX/HTML,
