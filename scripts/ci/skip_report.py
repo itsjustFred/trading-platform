@@ -119,6 +119,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"^tests\.test_promotion",
         r"^tests\.test_deployment_policy",
         r"^tests\.test_credential",
+        # The .accounts.env resolution/loading/redaction module every live
+        # reader shares; a silent skip would hide credential-path breakage.
+        r"^tests\.test_accounts_env",
         r"^tests\.test_market_data_stream",
         r"^tests\.test_shutdown_budget",
         # Live signal-level resolution shared by the broker adapters

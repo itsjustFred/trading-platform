@@ -16,14 +16,13 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from dotenv import dotenv_values
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from live_runner import accounts_env as accounts_env_module
+from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
 
-DEFAULT_ACCOUNTS_ENV = PROJECT_ROOT / ".accounts.env"
 DEFAULT_REPORTS_DIR = PROJECT_ROOT / "reports"
 _SMOKE_MODE_ALIASES = {
     "alpaca": "alpaca-crypto-roundtrip",
@@ -53,12 +52,9 @@ def _utc_now() -> str:
 
 
 def _env_values(path: Path) -> dict[str, str]:
-    values = dotenv_values(path)
-    return {
-        str(key): str(value).strip()
-        for key, value in values.items()
-        if key and isinstance(value, str)
-    }
+    # The daemons warn-and-continue on an unreadable accounts file; this
+    # operator-facing smoke fails fast like the dotenv_values call it replaced.
+    return accounts_env_module.read_file(path, strict=True)
 
 
 _WORKER_NO_JSON_ERROR = "worker returned no JSON payload"

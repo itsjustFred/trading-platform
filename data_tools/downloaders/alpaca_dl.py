@@ -47,7 +47,7 @@ def _alpaca_trading_base_url() -> str:
     standard = os.environ.get("APCA_API_BASE_URL", "").strip()
     if standard:
         return standard.rstrip("/")
-    from live_runner.credential_env import parse_bool_env
+    from live_runner.accounts_env import parse_bool_env
 
     paper = parse_bool_env("ALPACA_PAPER", os.environ.get("ALPACA_PAPER"), default=True)
     return ALPACA_TRADING_BASE_URLS[paper]
