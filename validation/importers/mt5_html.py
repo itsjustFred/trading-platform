@@ -469,6 +469,8 @@ class MT5HTMLImporter(BaseImporter):
             decimal_comma=decimal_comma,
         )
         raw_metadata["position_fills"] = fill_summary
+        # ``open_positions`` is a backward-compatible alias for the same
+        # summary dict (the retired XLSX importer exposed that key name).
         raw_metadata["open_positions"] = fill_summary
         if fill_summary.get("open_position_count_including_partial"):
             logger.warning(

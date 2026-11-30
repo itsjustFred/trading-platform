@@ -82,13 +82,13 @@ A report is one or more HTML `<table>` elements:
   decimal-comma, `12,345.67` selects ASCII, conflicting evidence fails the
   import, and no evidence defaults to ASCII. UI labels never select a
   convention — real MT5 exports write dot decimals with space grouping
-  (`7 284.04 (6.06%)`, as seen in the archived XLSX text cells), so a
-  German-labelled report can still contain ASCII numbers. A bare
-  dot-grouped value (`\d{1,3}(\.\d{3})+`, e.g. a 3-decimal price `151.085`)
-  is ambiguous under decimal-comma and is refused outright — no fallback,
-  because the opposite convention would silently guess thousands vs
-  decimal. Other cells the detected convention cannot parse still fall
-  back to the opposite convention with a warning.
+  (`7 284.04 (6.06%)`, as seen in the derived `.htm` reference reports),
+  so a German-labelled report can still contain ASCII numbers. Number
+  formats the detected convention cannot express — including
+  dot-grouped thousands without a comma decimal (`2.500`) — are refused
+  rather than guessed; this should only fire on hand-edited or non-MT5
+  HTML. Other unparseable cells still fall back to the opposite
+  convention with a warning.
 - **Timestamps:** naive report times are resolved via `--source-timezone`
   (IANA) or `--broker-clock` (named broker server clock, e.g.
   `dukascopy_mt5_forex`). With neither given the importer warns and reads
