@@ -9956,7 +9956,8 @@ def test_heal_close_client_order_id_never_truncates_the_nonce() -> None:
     assert alpaca_module._reprotect_entry_candidate(coid) == entry_id
     # The nonce (12 hex chars between ``-close-`` and the tag) survived.
     nonce = coid.split("-close-", 1)[1][:12]
-    assert len(nonce) == 12 and all(c in "0123456789abcdef" for c in nonce)
+    assert len(nonce) == 12
+    assert all(c in "0123456789abcdef" for c in nonce)
     # A second attempt gets a different id.
     assert alpaca_module._heal_close_client_order_id(entry_id, "x" * 500) != coid
 
