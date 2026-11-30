@@ -3334,7 +3334,7 @@ def test_an_acknowledged_expired_lease_allows_the_repoint_and_is_audited(
 
 def test_create_rejects_unsupported_trailing_override_with_400(monkeypatch):
     """#150 nit: the write-path trailing check must surface as a 400, not a 500."""
-    import live_runner.credential_env as credential_env
+    import live_runner.accounts_env as accounts_env_module
     import viewer.main as viewer_main_module
 
     monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
@@ -3384,8 +3384,8 @@ def test_create_rejects_unsupported_trailing_override_with_400(monkeypatch):
     }
 
     monkeypatch.setattr(
-        credential_env,
-        "load_accounts_env_values",
+        accounts_env_module,
+        "load",
         lambda *_args, **_kwargs: {
             "ALPACA_ACCOUNT_NAME_ACC1": "RamJet",
             "ALPACA_ACCOUNT_NUMBER_ACC1": "PA-LABELLED-RAMJET",

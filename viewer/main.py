@@ -1792,8 +1792,8 @@ async def _sync_live_market_data_stream_background() -> None:
             account_lookup = {account.id: account for account in accounts}
             # C1: quotes resolve credentials from the same file-first source
             # as execution, never bare process env.
-            from live_runner.credential_env import load_accounts_env_values
-            from live_runner.credential_env import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import load as load_accounts_env_values
 
             env_values = await asyncio.to_thread(
                 load_accounts_env_values, DEFAULT_ACCOUNTS_ENV
@@ -14147,8 +14147,8 @@ def _validate_live_deployment_route(
     identifier spaces, and comparing the local id would reject every correctly
     routed deployment.
     """
-    from live_runner.credential_env import load_accounts_env_values
-    from live_runner.credential_env import DEFAULT_ACCOUNTS_ENV
+    from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+    from live_runner.accounts_env import load as load_accounts_env_values
 
     try:
         accounts_env_values = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)

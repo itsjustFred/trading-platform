@@ -6387,7 +6387,7 @@ def test_create_live_deployment_validates_against_the_broker_identity(
     """
     database = isolated_db
     monkeypatch.setattr(
-        "live_runner.credential_env.load_accounts_env_values",
+        "live_runner.accounts_env.load",
         lambda *_args, **_kwargs: {
             "ALPACA_ACCOUNT_NAME_ACC1": "RamJet",
             "ALPACA_ACCOUNT_NUMBER_ACC1": "PA-LABELLED-RAMJET",

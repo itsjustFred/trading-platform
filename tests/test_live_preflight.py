@@ -806,7 +806,7 @@ def test_live_preflight_unreadable_accounts_env_reports_failure_not_crash(
     environment; preflight must not raise an unhandled OSError traceback just
     because the YAML parse now reads the same file.
     """
-    import live_runner.credential_env as credential_env
+    import live_runner.accounts_env as credential_env
 
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",
@@ -840,7 +840,7 @@ def test_live_preflight_unreadable_accounts_env_warns_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The accounts env file is read once per preflight, so its read warning is logged once."""
-    import live_runner.credential_env as credential_env
+    import live_runner.accounts_env as credential_env
 
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",

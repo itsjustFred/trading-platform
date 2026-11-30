@@ -122,7 +122,7 @@ def test_load_accounts_env_values_unreadable_file_warns_and_uses_environ(
     """A file that exists but cannot be read is a config error: discovery decides
     which accounts exist from this result, so it must not silently look like
     "no accounts configured"."""
-    import live_runner.credential_env as credential_env_module
+    import live_runner.accounts_env as accounts_env_module
 
     unreadable = tmp_path / ".accounts.env"
     unreadable.write_text("ALPACA_API_KEY=file-key\n", encoding="utf-8")
@@ -130,13 +130,13 @@ def test_load_accounts_env_values_unreadable_file_warns_and_uses_environ(
     def _raise_oserror(_path: object) -> dict[str, str]:
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(credential_env_module, "dotenv_values", _raise_oserror)
+    monkeypatch.setattr(accounts_env_module, "dotenv_values", _raise_oserror)
     warnings: list[str] = []
 
     def _capture_warning(message: str, extra: dict | None = None) -> None:
         warnings.append(message)
 
-    monkeypatch.setattr(credential_env_module.logger, "warning", _capture_warning)
+    monkeypatch.setattr(accounts_env_module.logger, "warning", _capture_warning)
 
     values = load_accounts_env_values(unreadable, environ={"ALPACA_API_KEY": "os-key"})
 

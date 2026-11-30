@@ -15,7 +15,16 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-ACCOUNTS_ENV = ROOT / ".accounts.env"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from live_runner.accounts_env import (  # noqa: E402
+    DEFAULT_ACCOUNTS_ENV as ACCOUNTS_ENV,
+)
+from live_runner.accounts_env import (
+    read_file as _read_accounts_env_file,
+)
+
 REPORTS_DIR = ROOT / "reports"
 MAX_ATTEMPTS = 4
 ATTEMPT_GAP_S = 30
@@ -48,10 +57,8 @@ def _load_adapter_class() -> type[Any]:
 
 
 def _load_credentials(path: Path | None = None) -> dict[str, str]:
-    from dotenv import dotenv_values
-
     credentials_path = ACCOUNTS_ENV if path is None else path
-    values = dotenv_values(credentials_path)
+    values = _read_accounts_env_file(credentials_path)
     credentials = {
         key: str(values.get(key) or "").strip()
         for key in _REQUIRED_CREDENTIALS
@@ -207,8 +214,6 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--order-id", type=int, default=0)
     parser.add_argument("--account-id", type=int, default=0)
     args = parser.parse_args(argv)
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
     order_id, account_id = _resolve_ids(args)
     adapter_class = _load_adapter_class()
     result = asyncio.run(main(order_id, account_id, adapter_class))

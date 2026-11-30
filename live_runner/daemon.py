@@ -39,6 +39,19 @@ from live_runner.account_routing import (
     ctrader_account_identifier,
     validate_live_account_routes,
 )
+from live_runner.accounts_env import (
+    DEFAULT_ACCOUNTS_ENV,
+    parse_bool_env,
+)
+from live_runner.accounts_env import (
+    load as load_accounts_env_values,
+)
+from live_runner.accounts_env import (
+    mtime as accounts_env_mtime,
+)
+from live_runner.accounts_env import (
+    resolve_path as resolve_accounts_env_path,
+)
 from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
@@ -61,12 +74,6 @@ from live_runner.base_adapter import (
 )
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
-from live_runner.credential_env import (
-    accounts_env_mtime,
-    load_accounts_env_values,
-    parse_bool_env,
-    resolve_accounts_env_path,
-)
 from live_runner.ctrader_adapter import CTraderAuthTerminalError, CTraderLiveAdapter
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
@@ -225,10 +232,6 @@ initialize_sentry("live-runner")
 logger = get_logger("live-runner")
 
 _ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ACCOUNTS_ENV = PROJECT_ROOT / ".accounts.env"
-
 
 def daemon_lock_path() -> Path:
     """The single-instance lock file: a sibling of the SQLite file this daemon trades (#310).

@@ -4,9 +4,8 @@ import argparse
 import asyncio
 import contextlib
 import json
-import re
 import traceback
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,16 +13,25 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
+from live_runner import accounts_env
 from live_runner.account_routing import ctrader_account_identifier
+from live_runner.accounts_env import (
+    DEFAULT_ACCOUNTS_ENV,
+    parse_bool_env,
+    resolve_path,
+)
+from live_runner.accounts_env import (
+    LookupRecorder as _LookupRecorder,
+)
+from live_runner.accounts_env import (
+    redact as _redact_values,
+)
+from live_runner.accounts_env import (
+    redaction_values as _redaction_values,
+)
 from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
 from live_runner.config_parser import parse_live_deployments_config
-from live_runner.credential_env import (
-    overlay_process_env,
-    parse_bool_env,
-    read_accounts_env_file,
-    resolve_accounts_env_path,
-)
-from live_runner.ctrader_adapter import DEFAULT_ACCOUNTS_ENV, CTraderLiveAdapter
+from live_runner.ctrader_adapter import CTraderLiveAdapter
 from live_runner.deployment_policy import (
     normalize_deployment_status,
     untradeable_signal_source_reason,
@@ -64,7 +72,7 @@ class LivePreflightResult:
     db_deployments: dict[str, Any] | None = None
 
 
-def _accounts_env_views(accounts_env: Path) -> tuple[dict[str, str], dict[str, str]]:
+def _accounts_env_views(path: Path) -> tuple[dict[str, str], dict[str, str]]:
     """The accounts env file read once, as two views of the same values.
 
     The first is the credentials view: file values only, so a key the file does
@@ -74,39 +82,10 @@ def _accounts_env_views(accounts_env: Path) -> tuple[dict[str, str], dict[str, s
     shadowed by a stale process-env value. The second is the ``${VAR}``
     expansion view: the same file, with the process environment filling only
     the keys the file does not define. Both use the shared resolver's rules
-    (``live_runner.credential_env``), and an unreadable file warns and continues.
+    (``live_runner.accounts_env``), and an unreadable file warns and continues.
     """
-    file_values = read_accounts_env_file(accounts_env)
-    return file_values, overlay_process_env(file_values)
-
-
-class _LookupRecorder(Mapping[str, str]):
-    """Expansion view that remembers every key the config looked up.
-
-    Expansion looks up exactly the keys the parsed config references, so the
-    recorded set is the redaction set. Recording lookups instead of re-scanning
-    the raw text is exact: a hex-escaped reference in a quoted YAML scalar
-    expands to a reference the raw text never spells, and a comment can name a
-    key that never expands.
-    """
-
-    def __init__(self, values: Mapping[str, str]) -> None:
-        self._values = values
-        self.looked_up: set[str] = set()
-
-    def __getitem__(self, key: str) -> str:
-        self.looked_up.add(key)
-        return self._values[key]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        self.looked_up.add(key)
-        return self._values.get(key, default)
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._values)
-
-    def __len__(self) -> int:
-        return len(self._values)
+    file_values = accounts_env.read_file(path)
+    return file_values, accounts_env.overlay(file_values)
 
 
 def _resolve_ctrader_credentials(
@@ -193,7 +172,7 @@ def _run_broker_connectivity_check(
     except Exception as exc:  # except-kind: money-decision
         # Broker error text can quote credential values; redact like every other path.
         errors.append(
-            _redact_values(
+            accounts_env.redact(
                 f"{broker_label} connectivity check failed: {type(exc).__name__}: {exc}",
                 env_values,
             )
@@ -256,7 +235,7 @@ def _ctrader_preflight_credentials(
         # The boolean error quotes the CTRADER_DEMO value it rejected, which may be a
         # mistyped secret. ``env_values`` is the credentials view, so it is the
         # redaction set for every file/explicit-env value.
-        errors.append(_redact_values(str(exc), env_values))
+        errors.append(accounts_env.redact(str(exc), env_values))
         return None
 
 
@@ -471,59 +450,6 @@ def _promotion_gate_errors(
     return errors
 
 
-
-# A resolved value this short is treated as a non-secret: redacting it would mangle
-# unrelated words in the message far more often than it would protect anything.
-_MIN_REDACTABLE_VALUE_LENGTH = 3
-
-
-def _redaction_values(
-    *,
-    env_values: Mapping[str, str],
-    expansion_env: Mapping[str, str],
-    referenced: Iterable[str] | None,
-) -> dict[str, str]:
-    """Values a config error message must never print, keyed by their name.
-
-    That is every accounts-file value plus the expansion value of each key the
-    config referenced (``referenced``, recorded during expansion). Process-env
-    keys the config never names are left out: they cannot reach the message
-    through the config, and redacting the whole environment would mangle
-    unrelated text. ``referenced=None`` means the config text is unknown (it
-    could not be read), so every expansion value counts as referenced.
-    """
-    values = dict(env_values)
-    if referenced is None:
-        values.update(expansion_env)
-        return values
-    for key in referenced:
-        if key in expansion_env:
-            values[key] = expansion_env[key]
-    return values
-
-
-def _redact_values(message: str, values: Mapping[str, str]) -> str:
-    """Rewrite each redactable value in *message* back to its ``${KEY}`` reference.
-
-    A value is matched both raw and in its ``repr`` form (the text between the
-    quotes), because exception text often quotes a value with ``!r``, which
-    escapes backslashes and quotes. One pass over a longest-first alternation: a
-    value that prefixes a longer redacted value cannot cut it short, and inserted
-    references are never rescanned.
-    """
-    by_value: dict[str, str] = {}
-    for key, value in values.items():
-        for form in (value, repr(value)[1:-1]):
-            if len(form) >= _MIN_REDACTABLE_VALUE_LENGTH:
-                by_value.setdefault(form, key)
-    if not by_value:
-        return message
-    pattern = re.compile(
-        "|".join(re.escape(value) for value in sorted(by_value, key=len, reverse=True))
-    )
-    return pattern.sub(lambda match: f"${{{by_value[match.group(0)]}}}", message)
-
-
 def _yaml_error_summary(exc: yaml.YAMLError) -> str:
     """The problem and position of a YAML syntax error, never its source snippet.
 
@@ -575,7 +501,7 @@ def _config_error_message(exc: Exception, *, redact: Mapping[str, str]) -> str:
         message = str(exc)
     else:
         message = f"{type(exc).__name__}: {exc}"
-    return _redact_values(message, redact)
+    return accounts_env.redact(message, redact)
 
 
 def run_live_preflight(
@@ -588,7 +514,7 @@ def run_live_preflight(
     db_path: str | Path | None = None,
 ) -> LivePreflightResult:
     config = Path(config_path)
-    accounts_env = resolve_accounts_env_path(accounts_env_path, default=DEFAULT_ACCOUNTS_ENV)
+    accounts_env = resolve_path(accounts_env_path, default=DEFAULT_ACCOUNTS_ENV)
     # ${VAR} references in the YAML resolve exactly like credentials: the accounts
     # env file first, the process environment only for keys the file does not
     # define. An explicit ``env`` mapping is used as-is (hermetic callers). The
@@ -721,7 +647,7 @@ def _crash_message(exc: Exception, *, redact: Mapping[str, str] | None) -> str:
     """
     if redact is None:
         return type(exc).__name__
-    return _redact_values(f"{type(exc).__name__}: {exc}", redact)
+    return accounts_env.redact(f"{type(exc).__name__}: {exc}", redact)
 
 
 def _crash_traceback(exc: Exception, *, redact: Mapping[str, str] | None) -> str | None:
@@ -733,7 +659,7 @@ def _crash_traceback(exc: Exception, *, redact: Mapping[str, str] | None) -> str
     """
     if redact is None:
         return None
-    return _redact_values("".join(traceback.format_exception(exc)), redact)
+    return accounts_env.redact("".join(traceback.format_exception(exc)), redact)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -779,7 +705,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.check_db = True
     # Resolve once here so the preflight, the crash redaction and the result document all name the
     # same file: --accounts-env applies only when given, else the module default.
-    accounts_env = resolve_accounts_env_path(args.accounts_env, default=DEFAULT_ACCOUNTS_ENV)
+    accounts_env = resolve_path(args.accounts_env, default=DEFAULT_ACCOUNTS_ENV)
 
     # stdout carries exactly one JSON result document; log lines go to stderr.
     route_console_logs_to_stderr()
