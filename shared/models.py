@@ -616,16 +616,22 @@ class Portfolio(BaseModel):
 
 # ─── Timeframe constants ────────────────────────────────────────────────────
 
+# Store timeframes whose bars have no fixed duration. Every execution-path
+# consumer reasons in fixed seconds — candle-close waits epoch-align bars,
+# staleness budgets, bar durations and embargoes are all constant-based —
+# so these are refused here until calendar-aware handling exists (#488).
+# Declared as a set so a future variable-duration timeframe (e.g. quarterly)
+# joins the exclusion by name, not by another hard-coded comparison.
+_VARIABLE_DURATION_TIMEFRAMES = frozenset({"mn1"})
+
 # Execution vocabulary, deliberately narrower than the store's
-# ``shared.constants.VALID_TIMEFRAMES``: ``mn1`` (monthly) bars have no fixed
-# duration, and every execution-path consumer reasons in fixed seconds —
-# candle-close waits epoch-align bars, staleness budgets, bar durations and
-# embargoes are all constant-based. Monthly data is downloadable and
-# analysable but refused here until calendar-aware handling exists (#488).
-# Derived from the store set so the two cannot silently drift; a test pins
-# the exclusion.
+# ``shared.constants.VALID_TIMEFRAMES``: monthly data is downloadable and
+# analysable but refused on the execution paths. Derived from the store set
+# so the two cannot silently drift; a test pins the exclusion.
 VALID_TIMEFRAMES = tuple(
-    tf for tf in _STORE_VALID_TIMEFRAMES if tf != "mn1"
+    tf
+    for tf in _STORE_VALID_TIMEFRAMES
+    if tf not in _VARIABLE_DURATION_TIMEFRAMES
 )
 
 VALID_DIRECTIONS = ("LONG", "SHORT")

@@ -1931,10 +1931,12 @@ def update_dataset(
     return report
 
 
-#: ``update_dataset`` kwargs that carry request scope. ``supports_scoped_fetch``
-#: derives capability from exactly this list, and the viewer's
-#: single-flight key honours exactly these fields — one definition shared
-#: by both sides so they cannot drift (#488).
+#: ``update_dataset`` kwargs that carry request scope. Any new kwarg that
+#: changes what is fetched or published must be added here, or the viewer's
+#: single-flight key will coalesce requests that should not coalesce (#488).
+#: ``supports_scoped_fetch`` derives capability from exactly this list, and
+#: the viewer's single-flight key honours exactly these fields — one
+#: definition shared by both sides so they cannot drift (#488).
 SCOPED_FETCH_PARAMS = ("timeframes", "price_type", "merge_tick", "merge_s1")
 
 

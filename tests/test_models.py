@@ -408,5 +408,8 @@ def test_execution_timeframes_are_store_set_minus_mn1() -> None:
     from shared import constants, models
 
     assert "mn1" in constants.VALID_TIMEFRAMES
+    assert "mn1" in models._VARIABLE_DURATION_TIMEFRAMES  # noqa: SLF001
     assert "mn1" not in models.VALID_TIMEFRAMES
-    assert set(models.VALID_TIMEFRAMES) == set(constants.VALID_TIMEFRAMES) - {"mn1"}
+    assert set(models.VALID_TIMEFRAMES) == (
+        set(constants.VALID_TIMEFRAMES) - set(models._VARIABLE_DURATION_TIMEFRAMES)  # noqa: SLF001
+    )
