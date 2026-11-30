@@ -2571,6 +2571,56 @@ def test_entry_cancel_outcome_with_none_buckets_still_alerts(
     assert record.data["pending_cancel"] == []
 
 
+def test_entry_cancel_unreadable_outcome_buckets_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A ``ControlOutcome`` whose buckets are not iterable (a broken
+    adapter) must be reported, not raise: the call site is unwrapped and a
+    raise would abort ``run_once`` before the exit is submitted."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    class _BrokenBucketAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            return ControlOutcome(completed=1, failed=1)
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _BrokenBucketAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    record = next(
+        r
+        for r in caplog.records
+        if "could not read the cancel outcome" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+    assert (
+        str(deployment.id),
+        "entry_cancel_outcome:AAPL",
+    ) in runner._reported
+
+
 def test_successful_entry_cancel_emits_no_uncancelled_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

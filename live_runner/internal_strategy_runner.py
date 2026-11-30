@@ -816,9 +816,22 @@ class InternalStrategyRunner:
                 outcome_type=type(outcome).__name__,
             )
             return
-        unidentified = tuple(outcome.unidentified or ())
-        failed = tuple(outcome.failed or ())
-        pending_cancel = tuple(outcome.pending_cancel or ())
+        try:
+            unidentified = tuple(outcome.unidentified or ())
+            failed = tuple(outcome.failed or ())
+            pending_cancel = tuple(outcome.pending_cancel or ())
+        except Exception as exc:  # except-kind: money-decision
+            self._report_once(
+                deployment_id,
+                f"entry_cancel_outcome:{symbol}",
+                "Internal strategy exit could not read the cancel outcome; "
+                "the exit goes out without confirmed cancels",
+                deployment_id=deployment_id,
+                symbol=symbol,
+                refs=sorted(refs),
+                error=str(exc),
+            )
+            return
         if unidentified or failed or pending_cancel:
             logger.error(
                 "Internal strategy exit left working entry orders uncancelled",
