@@ -13,10 +13,17 @@ provably observable through the module, checked statically -
 * the module's own source loads the name as a global (``ast.Name`` in ``Load``
   context: every function reads module globals this way), or reads it through
   ``globals()``/``vars()`` (``globals()["x"]``, ``globals().get("x")``);
-* any file in the repo reads ``<module>.<name>`` as an attribute
+* any non-test file in the repo reads ``<module>.<name>`` as an attribute
   (``daemon._foo(...)``), imports it inside a function
   (``from live_runner.daemon import _foo`` resolves the attribute at call
   time), or reads it through ``getattr``/``hasattr``/``__dict__[...]``.
+
+Test files are deliberately *not* readers: after the #283 split a test that
+calls ``daemon.foo()`` directly would keep a patch on ``daemon.foo`` "live"
+even though the production path reads the moved global instead - exactly the
+silent dead patch this guard exists to catch. ``tests/`` stays in the
+*recording* scope (patches made there are still checked), just not in the
+reader scan.
 
 A top-level ``from live_runner.daemon import _foo`` does *not* count: it binds
 the object at import time, so patching ``daemon._foo`` afterwards cannot reach
@@ -34,8 +41,10 @@ Covered mutators: ``MonkeyPatch.setattr``, ``delattr``, ``setitem`` and
 ``delitem`` (the dict mutators are recorded when the target mapping is a
 ``live_runner.*`` module's ``__dict__``).
 
-The repo-wide read set is cached on the sources' mtimes, so a file rewritten
-mid-session invalidates the scan rather than serving stale reads.
+The repo-wide read set is computed once per process: mid-session source edits
+are not a realistic CI case, and re-scanning ~700 files per test would cost
+minutes per run. ``TP_LIVE_PATCH_GUARD_RESCAN=1`` forces a re-scan for
+interactive use.
 """
 
 from __future__ import annotations
@@ -44,6 +53,7 @@ import ast
 import functools
 import importlib
 import inspect
+import os
 import sys
 import warnings
 from pathlib import Path
@@ -55,10 +65,10 @@ from _pytest.compat import NOTSET as _OMITTED
 
 _LIVE_RUNNER_PREFIX = "live_runner."
 _OPAQUE_ALL: Any = object()  # sentinel: an unparseable reader could read anything
-# Test-data directories that are never readers of live_runner names (Pine
-# scripts, intentional syntax errors). Helper code must not live under these.
-_FIXTURE_DIRS = (("tests", "fixtures"), ("tests", "parity", "fixtures"))
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+# Reader scan only: every top-level dir with Python sources EXCEPT ``tests`` -
+# test files calling ``daemon.foo()`` must not keep a dead patch alive (see
+# module docstring). ``tests/`` is still where patches are *recorded*.
 _SCAN_DIRS = (
     "data_tools",
     "live_runner",
@@ -69,7 +79,6 @@ _SCAN_DIRS = (
     "shared",
     "signal_bots",
     "strategies",
-    "tests",
     "validation",
     "viewer",
 )
@@ -96,14 +105,7 @@ def _iter_source_files() -> list[Path]:
     for dirname in _SCAN_DIRS:
         root = _REPO_ROOT / dirname
         if root.is_dir():
-            files.extend(
-                path
-                for path in root.rglob("*.py")
-                if not any(
-                    path.relative_to(_REPO_ROOT).parts[: len(prefix)] == prefix
-                    for prefix in _FIXTURE_DIRS
-                )
-            )
+            files.extend(root.rglob("*.py"))
     return files
 
 
@@ -275,52 +277,40 @@ def _scan_file(path: Path) -> tuple[set[str], set[str], set[str]]:
     return attribute_reads, nested_from_reads, opaque
 
 
-def _source_fingerprint() -> tuple[tuple[str, int, int], ...]:
-    """(path, mtime, size) for every scanned source - the cache key for ``_repo_reads``."""
-    fingerprint: list[tuple[str, int, int]] = []
-    for path in _iter_source_files():
-        try:
-            stat = path.stat()
-            fingerprint.append((str(path), stat.st_mtime_ns, stat.st_size))
-        except OSError:
-            fingerprint.append((str(path), -1, -1))
-    return tuple(fingerprint)
-
-
 _REPO_READS: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
-_REPO_READS_FP: tuple[tuple[str, int, int], ...] | None = None
 _UNPARSEABLE: frozenset[str] = frozenset()
+_RESCAN_ENV = "TP_LIVE_PATCH_GUARD_RESCAN"
 
 
 def _repo_reads() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
-    """Every attribute read of a ``live_runner.*`` name anywhere in the repo.
+    """Every attribute read of a ``live_runner.*`` name in non-test repo code.
 
-    Cached on the sources' mtimes and sizes: a file added or rewritten
-    mid-session invalidates the scan instead of serving stale reads. Files
-    that fail to parse are recorded in ``_UNPARSEABLE`` (they make every
-    patch count as live via the ``_OPAQUE_ALL`` sentinel).
+    Computed once per process: re-scanning ~700 files per test would cost
+    minutes per run, and mid-session source edits are not a realistic CI
+    case. ``TP_LIVE_PATCH_GUARD_RESCAN`` forces a fresh scan (interactive
+    use). Files that fail to parse are recorded in ``_UNPARSEABLE`` (they
+    make every patch count as live via the ``_OPAQUE_ALL`` sentinel).
     """
-    global _REPO_READS, _REPO_READS_FP, _UNPARSEABLE
-    fingerprint = _source_fingerprint()
-    if _REPO_READS is None or fingerprint != _REPO_READS_FP:
-        attribute_reads: set[str] = set()
-        nested_from_reads: set[str] = set()
-        opaque: set[str] = set()
-        unparseable: set[str] = set()
-        for path in _iter_source_files():
-            reads, from_reads, op = _scan_file(path)
-            attribute_reads |= reads
-            nested_from_reads |= from_reads
-            opaque |= op
-            if _OPAQUE_ALL in op:
-                unparseable.add(str(path))
-        _UNPARSEABLE = frozenset(unparseable)
-        _REPO_READS = (
-            frozenset(attribute_reads),
-            frozenset(nested_from_reads),
-            frozenset(opaque),
-        )
-        _REPO_READS_FP = fingerprint
+    global _REPO_READS, _UNPARSEABLE
+    if _REPO_READS is not None and not os.environ.get(_RESCAN_ENV):
+        return _REPO_READS
+    attribute_reads: set[str] = set()
+    nested_from_reads: set[str] = set()
+    opaque: set[str] = set()
+    unparseable: set[str] = set()
+    for path in _iter_source_files():
+        reads, from_reads, op = _scan_file(path)
+        attribute_reads |= reads
+        nested_from_reads |= from_reads
+        opaque |= op
+        if _OPAQUE_ALL in op:
+            unparseable.add(str(path))
+    _UNPARSEABLE = frozenset(unparseable)
+    _REPO_READS = (
+        frozenset(attribute_reads),
+        frozenset(nested_from_reads),
+        frozenset(opaque),
+    )
     return _REPO_READS
 
 
@@ -494,23 +484,51 @@ def _recorded_dict_mutation(dic: Any, name: Any) -> tuple[str, str] | None:
 class LiveRunnerPatchGuard:
     """Records ``MonkeyPatch.setattr``/``delattr`` calls on ``live_runner.*`` modules.
 
-    Installed for the duration of one test; ``report()`` fails the test when a
-    recorded patch names an attribute nothing can read (see module docstring).
+    Installed once per session (see :func:`session_guard`): autouse fixtures
+    run in *name* order, so a function-scoped fixture cannot guarantee it
+    wraps the other autouse fixtures' ``MonkeyPatch`` calls - the wrapper
+    must already be in place before the session's first fixture runs.
+    ``begin_test``/``end_test`` bracket each test's record collection, driven
+    by the ``pytest_runtest_setup``/``pytest_runtest_teardown`` hooks in
+    ``tests/conftest.py``; ``report()`` fails the test when a recorded patch
+    names an attribute nothing can read (see module docstring).
     """
 
     def __init__(self) -> None:
-        self.records: list[tuple[str, str]] = []
+        # ``_current`` collects the in-flight test's records; ``_pending``
+        # collects anything patched outside a test (collection time, session
+        # fixtures) and folds into the next test's records.
+        self._current: list[tuple[str, str]] | None = None
+        self._pending: list[tuple[str, str]] = []
         self._original_setattr: Any = None
         self._original_delattr: Any = None
         self._original_setitem: Any = None
         self._original_delitem: Any = None
+
+    @property
+    def records(self) -> list[tuple[str, str]]:
+        """The live record list: the in-flight test's, or the pending one."""
+        return self._current if self._current is not None else self._pending
+
+    def begin_test(self) -> None:
+        """Start collecting for a test; folds in records made outside tests."""
+        self._current = self._pending
+        self._pending = []
+
+    def end_test(self) -> list[tuple[str, str]]:
+        """Stop collecting and return the test's records for ``report()``."""
+        records = self._current if self._current is not None else []
+        self._current = None
+        return records
 
     def install(self) -> None:
         self._original_setattr = pytest.MonkeyPatch.setattr
         self._original_delattr = pytest.MonkeyPatch.delattr
         self._original_setitem = pytest.MonkeyPatch.setitem
         self._original_delitem = pytest.MonkeyPatch.delitem
-        records = self.records
+        # Record through ``self.records`` at call time, not a captured list:
+        # ``begin_test``/``end_test`` swap the active list per test.
+        guard_self = self
         original_setattr = self._original_setattr
         original_delattr = self._original_delattr
         original_setitem = self._original_setitem
@@ -522,7 +540,7 @@ class LiveRunnerPatchGuard:
             value = args[2] if len(args) > 2 else kwargs.get("value", _OMITTED)
             recorded = _recorded_patch(target, name, value)
             if recorded is not None and _is_live_runner_module(recorded[0]):
-                records.append(recorded)
+                guard_self.records.append(recorded)
             return original_setattr(mp_self, *args, **kwargs)
 
         def _guarded_delattr(mp_self: pytest.MonkeyPatch, *args: Any, **kwargs: Any) -> None:
@@ -530,7 +548,7 @@ class LiveRunnerPatchGuard:
             name = args[1] if len(args) > 1 else kwargs.get("name", _OMITTED)
             recorded = _recorded_delattr(target, name)
             if recorded is not None and _is_live_runner_module(recorded[0]):
-                records.append(recorded)
+                guard_self.records.append(recorded)
             return original_delattr(mp_self, *args, **kwargs)
 
         def _guarded_dict_mutation(
@@ -540,7 +558,7 @@ class LiveRunnerPatchGuard:
             name = args[1] if len(args) > 1 else kwargs.get("name")
             recorded = _recorded_dict_mutation(dic, name)
             if recorded is not None:
-                records.append(recorded)
+                guard_self.records.append(recorded)
             return original(mp_self, *args, **kwargs)
 
         def _guarded_setitem(mp_self: pytest.MonkeyPatch, *args: Any, **kwargs: Any) -> None:
@@ -568,15 +586,27 @@ class LiveRunnerPatchGuard:
             pytest.MonkeyPatch.delitem = self._original_delitem  # type: ignore[method-assign]
             self._original_delitem = None
 
-    def report(self) -> None:
-        """Fail listing every recorded patch that nothing reads."""
+    def report(self, records: list[tuple[str, str]] | None = None) -> None:
+        """Fail listing every recorded patch that nothing reads.
+
+        ``records`` defaults to the live record list; the teardown hook passes
+        the detached list ``end_test`` returned.
+        """
+        if records is None:
+            records = self.records
         dead: list[str] = []
         uninspectable: list[str] = []
         seen: set[tuple[str, str]] = set()
-        # One repo scan per test, and only when something was recorded: the
-        # fingerprint alone stats every source file.
-        reads = _repo_reads() if self.records else None
-        for module_path, name in self.records:
+        # The repo scan runs once per process and only when something was
+        # recorded.
+        reads = _repo_reads() if records else None
+        for module_path, name in records:
+            if name.startswith("__") and name.endswith("__"):
+                # Dunders (``__path__``, ``__file__``, ...) are read by the
+                # import machinery and runtime, never as AST ``Name`` loads -
+                # a static read scan can never see them, so they cannot be
+                # proven dead.
+                continue
             if (module_path, name) in seen:
                 continue
             seen.add((module_path, name))
@@ -606,3 +636,22 @@ class LiveRunnerPatchGuard:
             )
         if problems:
             pytest.fail("\n".join(problems))
+
+
+_SESSION_GUARD: LiveRunnerPatchGuard | None = None
+
+
+def session_guard() -> LiveRunnerPatchGuard:
+    """The process-wide guard, installed on first use.
+
+    Called from ``pytest_configure`` in ``tests/conftest.py`` so the
+    ``MonkeyPatch`` wrapper is in place before any fixture - autouse or not -
+    makes its first patch call. Autouse fixtures run in *name* order, so a
+    function-scoped fixture cannot guarantee that ordering; installing at
+    configure time can.
+    """
+    global _SESSION_GUARD
+    if _SESSION_GUARD is None:
+        _SESSION_GUARD = LiveRunnerPatchGuard()
+        _SESSION_GUARD.install()
+    return _SESSION_GUARD

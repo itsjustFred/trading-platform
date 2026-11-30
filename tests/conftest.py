@@ -990,6 +990,13 @@ _REPO_TREES_BEFORE: dict[str, dict[str, tuple[int, int]]] = {}
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    # G28 patch guard: install the session-level MonkeyPatch recorder before
+    # any fixture runs - autouse fixtures execute in name order, so a
+    # function-scoped fixture cannot guarantee it wraps theirs. Runs on xdist
+    # workers too (each is its own process).
+    from tests.live_patch_guard import session_guard
+
+    session_guard()
     # Controller only: xdist workers would each snapshot a tree the others are racing against.
     if hasattr(config, "workerinput"):
         return
@@ -1246,24 +1253,6 @@ def _make_sandbox_db(monkeypatch, tmp_path: Path, *, create_schema: bool):
         yield database, engine, data_dir
     finally:
         engine.dispose()
-
-
-@pytest.fixture(autouse=True)
-def live_runner_patch_guard():
-    """G28: fail a test whose ``monkeypatch.setattr`` on a ``live_runner.*``
-    module names an attribute nothing reads - a dead patch that the #283
-    daemon split would turn into a silent no-op. Defined before the other
-    autouse fixtures so their ``MonkeyPatch.context()`` patches are recorded
-    too; see ``tests/live_patch_guard.py`` for the mechanism."""
-    from tests.live_patch_guard import LiveRunnerPatchGuard
-
-    guard = LiveRunnerPatchGuard()
-    guard.install()
-    try:
-        yield guard
-    finally:
-        guard.uninstall()
-        guard.report()
 
 
 @pytest.fixture(autouse=True)
@@ -1600,6 +1589,10 @@ def viewer_client(monkeypatch, tmp_path, viewer_app):
 def pytest_runtest_setup(item: pytest.Item) -> None:
     global _CURRENT_TEST_NODEID
     _CURRENT_TEST_NODEID = item.nodeid
+    # G28: start the patch guard's per-test collection before fixtures run.
+    from tests.live_patch_guard import session_guard
+
+    session_guard().begin_test()
     if item.get_closest_marker("e2e") is None:
         return
 
@@ -1707,6 +1700,14 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> 
     """
     global _CURRENT_TEST_NODEID
     _CURRENT_TEST_NODEID = None
+    # G28: evaluate the test's recorded live_runner patches now that fixture
+    # teardown has run (trylast puts this after the runner's teardown).
+    from tests.live_patch_guard import session_guard
+
+    guard = session_guard()
+    records = guard.end_test()
+    if records:
+        guard.report(records)
 
 
 @pytest.fixture(autouse=True)
