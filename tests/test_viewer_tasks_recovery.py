@@ -185,17 +185,18 @@ def test_backtest_request_rejects_non_finite_sizing_fields():
     from viewer.tasks import recovery
 
     for field in ("risk_per_trade_pct", "max_position_pct", "max_leverage"):
-        with pytest.raises(ValueError):
-            recovery.backtest_request_from_recovery_spec(
-                {
-                    "parameters": {
-                        "strategy": "demo",
-                        "engine": "native",
-                        "symbols": ["AAPL"],
-                        field: float("nan"),
+        for bad in (float("nan"), float("inf"), "not-a-number"):
+            with pytest.raises(ValueError):
+                recovery.backtest_request_from_recovery_spec(
+                    {
+                        "parameters": {
+                            "strategy": "demo",
+                            "engine": "native",
+                            "symbols": ["AAPL"],
+                            field: bad,
+                        }
                     }
-                }
-            )
+                )
 
 
 def test_recovery_executable_keys_match_database_scrubber():

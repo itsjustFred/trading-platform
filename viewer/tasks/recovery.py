@@ -20,8 +20,6 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic import Field as PydanticField
 
-from viewer import core as legacy_viewer
-
 if TYPE_CHECKING:
     import viewer.main as _main_types
 
@@ -253,6 +251,16 @@ def recovery_int(payload: dict[str, Any], key: str, default: int, low: int, high
     return normalized
 
 
+def _recovery_optional_finite(payload: dict[str, Any], key: str) -> float | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    numeric = _main()._safe_float(value, float("nan"))
+    if not math.isfinite(numeric):
+        raise ValueError(f"invalid recovery {key}")
+    return numeric
+
+
 def backtest_request_from_recovery_spec(
     spec: BacktestRecoverySpec | dict[str, Any],
 ) -> "_main_types.BacktestRunRequest":
@@ -286,9 +294,9 @@ def backtest_request_from_recovery_spec(
         start=str(payload.get("start") or ""),
         end=str(payload.get("end") or ""),
         capital=capital,
-        risk_per_trade_pct=payload.get("risk_per_trade_pct"),
-        max_position_pct=payload.get("max_position_pct"),
-        max_leverage=payload.get("max_leverage"),
+        risk_per_trade_pct=_recovery_optional_finite(payload, "risk_per_trade_pct"),
+        max_position_pct=_recovery_optional_finite(payload, "max_position_pct"),
+        max_leverage=_recovery_optional_finite(payload, "max_leverage"),
         modeling_resolution=(
             str(payload["modeling_resolution"])
             if payload.get("modeling_resolution") is not None
@@ -332,7 +340,7 @@ def download_request_from_recovery_spec(
             "query_timeout_seconds",
             900,
             30,
-            int(legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS),
+            int(_main().legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS),
         ),
         symbol_list=symbols,
         timeframe_list=timeframes,
