@@ -14,8 +14,7 @@ exception is the #347 free-margin leverage check, which reads
 mark-to-market equity and used margin by design (MT5-style margin) — it is
 a clamp on the sized quantity, not a sizing basis (decision record
 D2 in `docs/cleanup-16d1-money-path-semantics.md`, which also records why MT5
-and the vectorbt runner are *consistent* with this basis without being able to
-decide it). `signal replay` is the documented exception: it marks open
+is *consistent* with this basis without being able to decide it). `signal replay` is the documented exception: it marks open
 positions to market for sizing (decision record D9).
 
 ## The three knobs — one documented meaning each
@@ -34,8 +33,8 @@ takes a declared `max_leverage`, the native engine uses `max_leverage`).
 `max_leverage` is a separate multiple of equity and is not a
 fraction-valued exposure field: it is the broker maximum leverage for the
 account/asset. An unset value means an unknown maximum, and the fallback is
-per engine: native clamps to 1x (#347), while the vectorbt and pynecore
-adapters resolve it through `runner.engines._shared.resolve_max_leverage`
+per engine: native clamps to 1x (#347), while the pynecore
+adapter resolves it through `runner.engines._shared.resolve_max_leverage`
 to 2.0x for the aggregate — and, since #387, both refuse a
 `max_position_exposure_pct` above 1 rather than honouring per-position
 leverage the aggregate rule cannot see.
@@ -63,7 +62,7 @@ documented here.
 
 ## Engine mapping
 
-- **vectorbt / pynecore**: `max_position_exposure_pct` caps the per-position
+- **pynecore**: `max_position_exposure_pct` caps the per-position
   notional (`equity × max_position_exposure_pct`); when unset a single 100%
   default applies on every asset class — `DEFAULT_MAX_NOTIONAL_PER_TRADE`,
   the same constant the live path resolves `RiskConfig.max_notional_per_trade`
@@ -146,6 +145,19 @@ documented here.
   therefore refuse or clamp later entries that earlier versions would
   have taken — there was no aggregate bound in replay before #387.
   This matches the native engine's unset-`max_leverage` → 1× behaviour.
+
+**ATR sizing distance (native, backtests only).** When an entry bar carries
+no finite stop level — no `stop_loss`/`sl_price`/sizing-only stop and no
+`stop_distance` — and the strategy publishes an `atr*`-prefixed signal, the
+first such column's value on that bar supplies the sizing distance verbatim
+(`stop_distance = ATR`, multiplier 1.0), the same rule the removed vectorbt
+adapter applied (#484 follow-up). The distance is sizing-only: it never
+becomes `order.stop_loss`, so no protective stop is armed from it. The same
+distance also feeds the fallback *exposure* stop when `allow_fallback_stop`
+is on, so aggregate open-risk is measured at the declared sizing distance —
+coherent with the quantity sizing produced. This applies to `TradeEngine`
+runs (backtests); the live internal runner sizes through its own path and
+is unchanged.
 
 ## Fill prices feeding sizing and PnL (owner decision 2026-11-13)
 

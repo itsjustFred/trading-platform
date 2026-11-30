@@ -87,9 +87,10 @@ class RiskEngine:
         helper does not validate the resulting price — the sizing path
         validates the signal's entry price and stop.
 
-        Deliberately NOT used by the native engine's pending-order exposure
-        estimate: that is an estimate from the order's own trigger level, not
-        a protective stop (see ``TradeEngine._current_risk_exposure``).
+        Not used for the native engine's pending-order exposure estimate
+        (that is measured from the order's own trigger level — see
+        ``TradeEngine._current_risk_exposure``); it does feed the fallback
+        exposure stop when no explicit stop exists.
         """
         normalized_action = str(action).strip().lower()
         if normalized_action not in {"buy", "long", "sell", "short"}:

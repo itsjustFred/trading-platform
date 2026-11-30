@@ -1135,6 +1135,20 @@ class TestIssueC1FallbackGuards:
                 current_exposure=0.0,
             )
 
+    @pytest.mark.parametrize("bad_distance", [float("nan"), float("inf"), 0.0, -1.0])
+    def test_fallback_stop_loss_rejects_bad_distance(
+        self, monkeypatch, bad_distance: float
+    ) -> None:
+        """Defense in depth: a non-finite/non-positive distance is refused."""
+        engine = self._engine()
+        monkeypatch.setattr(
+            RiskEngine,
+            "_fallback_stop_distance",
+            lambda self, **kwargs: bad_distance,
+        )
+        with pytest.raises(ValueError, match="not finite and positive"):
+            engine._fallback_stop_loss(self._signal())
+
     def test_removed_trailing_mode_rejected(self) -> None:
         """#150 (decided behaviour change): the old warned no-op is gone.
 

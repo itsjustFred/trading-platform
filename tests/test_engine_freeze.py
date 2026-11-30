@@ -1,8 +1,9 @@
-"""Freeze notes for the #318 engine consolidation (phase S).
+"""Freeze notes for the #318 engine consolidation (phase S) and #484 removal.
 
-Selecting a frozen engine — ``vectorbt``, ``pynecore`` or the LEAN *run*
-path — must emit a ``DeprecationWarning``; ``native`` and unknown names must
-not. No defaults flip in phase S: the registry default stays ``vectorbt``.
+Selecting a frozen engine — ``pynecore`` or the LEAN *run* path — must emit a
+``DeprecationWarning``; ``native`` and unknown names must not. The vectorbt
+adapter was removed in #484: ``get_engine("vectorbt")`` is now an unknown
+engine, and every backtest path defaults to ``native``.
 """
 
 from __future__ import annotations
@@ -28,14 +29,14 @@ def _warnings_for(func, *args, **kwargs):
 
 
 class TestEngineSelectionWarnings:
-    @pytest.mark.parametrize("name", ["vectorbt", "pynecore", "lean"])
+    @pytest.mark.parametrize("name", ["pynecore", "lean"])
     def test_frozen_engines_warn_on_selection(self, name):
         assert name in FROZEN_ENGINES
         caught = _warnings_for(get_engine, name)
         assert len(caught) == 1
         assert "frozen" in str(caught[0].message)
 
-    @pytest.mark.parametrize("name", ["vectorbt", "pynecore", "lean"])
+    @pytest.mark.parametrize("name", ["pynecore", "lean"])
     def test_grid_get_engine_warns_too(self, name):
         caught = _warnings_for(grid_get_engine, name)
         assert len(caught) == 1
@@ -48,6 +49,13 @@ class TestEngineSelectionWarnings:
     def test_unknown_engine_still_rejected(self):
         with pytest.raises(ValueError, match="Unknown engine"):
             get_engine("not-an-engine")
+
+    def test_removed_vectorbt_engine_is_rejected(self):
+        """#484: the vectorbt adapter is gone; the name no longer resolves."""
+        with pytest.raises(ValueError, match="Unknown engine"):
+            get_engine("vectorbt")
+        with pytest.raises(ValueError, match="Unknown engine"):
+            grid_get_engine("vectorbt")
 
     def test_helper_is_a_noop_for_unfrozen_names(self):
         for name in ("native", "", "bogus"):
@@ -87,8 +95,10 @@ class TestEngineSelectionWarnings:
             w for w in caught if issubclass(w.category, DeprecationWarning)
         ]
 
-    def test_optimizer_vectorbt_backtest_path_warns(self, monkeypatch):
-        """``optimizer._run_vectorbt_backtest`` is the optimizer's engine path."""
+    def test_optimizer_engine_path_uses_native_without_frozen_warning(
+        self, monkeypatch
+    ):
+        """``optimizer._run_native_backtest`` is the optimizer's engine path (#484)."""
         from pathlib import Path
         from types import SimpleNamespace
 
@@ -99,7 +109,7 @@ class TestEngineSelectionWarnings:
                 return SimpleNamespace(stats={}, trades=[])
 
         monkeypatch.setattr(optimizer, "ensure_backtest_data", lambda **kwargs: [])
-        monkeypatch.setattr(optimizer, "VectorbtAdapter", _FakeAdapter)
+        monkeypatch.setattr(optimizer, "NativeAdapter", _FakeAdapter)
         monkeypatch.setattr(
             optimizer, "compute_stats_for_result", lambda result: {}
         )
@@ -112,6 +122,6 @@ class TestEngineSelectionWarnings:
             end_date="2024-01-02",
         )
         caught = _warnings_for(
-            optimizer._run_vectorbt_backtest, config, Path("s.py")
+            optimizer._run_native_backtest, config, Path("s.py")
         )
-        assert any("frozen" in str(w.message) for w in caught)
+        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]

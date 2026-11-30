@@ -413,7 +413,7 @@ def run_walkforward(
     *,
     strategy: str = "",
     engine: EngineAdapter | None = None,
-    engine_name: str = "vectorbt",
+    engine_name: str = "native",
     symbols: list[str] | None = None,
     timeframe: str = "1d",
     start: str = "",

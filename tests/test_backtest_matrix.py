@@ -139,7 +139,7 @@ def test_matrix_rejects_declared_slippage_before_any_cell_runs(
     monkeypatch, tmp_path
 ):
     """#130 pre-flight: a matrix whose first strategy is native but a LATER
-    one resolves to vectorbt must refuse up front — ``run_backtest_grid``
+    one resolves to a slippage-incapable engine must refuse up front — ``run_backtest_grid``
     re-checks per strategy, but only after earlier strategies' cells were
     already computed and written."""
     strategies_dir = tmp_path / "strategies"
@@ -149,9 +149,9 @@ def test_matrix_rejects_declared_slippage_before_any_cell_runs(
         "{'name': 'native_alpha', 'engine': 'native'}",
     )
     _write_strategy_with_meta(
-        strategies_dir / "vec_beta",
-        "vec_beta",
-        "{'name': 'vec_beta', 'engine': 'vectorbt'}",
+        strategies_dir / "frozen_beta",
+        "frozen_beta",
+        "{'name': 'frozen_beta', 'engine': 'pynecore'}",
     )
     calls = []
 
@@ -171,7 +171,7 @@ def test_matrix_rejects_declared_slippage_before_any_cell_runs(
 
     with pytest.raises(ValueError, match="does not model slippage"):
         run_backtest_matrix(
-            strategy_identifiers=["native_alpha", "vec_beta"],
+            strategy_identifiers=["native_alpha", "frozen_beta"],
             strategies_dir=strategies_dir,
             symbols=["XAUUSD"],
             timeframes=["1h"],

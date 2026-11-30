@@ -649,7 +649,7 @@ def assert_slippage_supported(engine_name: str, params: dict[str, Any] | None) -
     """Fail closed when an engine cannot honour a declared slippage model.
 
     #130 scopes fill-price slippage to the native engine and signal replay.
-    vectorbt/pynecore (and LEAN, which is import-only per #318) have no
+    pynecore (and LEAN, which is import-only per #318) have no
     slippage code path, so a declared model there would be silently
     ignored — the run must refuse instead. ``slippage="none"`` declarations
     are allowed everywhere: they assert the gross behaviour the engine
