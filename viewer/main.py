@@ -4419,54 +4419,82 @@ def _discard_coalesced_download_registration(task_id: str) -> None:
         )
 
 
-def _download_request_key_for_source(identity: dict[str, Any]) -> str:
-    source = _normalize_download_source(identity.get("source"))
-    # Legacy spellings (US100, US500, ...) must key on the canonical pipeline
-    # name, or an alias request and a canonical request would not coalesce
-    # and could run two pipeline updates on the same dataset concurrently
-    # (#488). Non-pipeline symbols pass through unchanged.
+def _dukascopy_request_identity(identity: dict[str, Any]) -> dict[str, Any]:
+    """Single-flight identity fields for a dukascopy download request (#488).
+
+    Symbols key on their canonical pipeline name so an alias request and a
+    canonical request coalesce instead of running two pipeline updates on the
+    same dataset; timeframes key on genesis spellings; ``end`` is clamped to
+    the last complete UTC day exactly as ``_dukascopy_download_command`` does,
+    or identical commands would get distinct keys and duplicate updates.
+    """
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
     from data_tools.dukascopy.convert import canonical_symbol
 
     symbols = [
         canonical_symbol(str(symbol)) or str(symbol).strip().upper()
         for symbol in identity.get("symbols", [])
     ]
-    from data_tools.dukascopy import pipeline as dukascopy_pipeline
-
     # ``supports_scoped_fetch`` is derived from ``update_dataset``'s
     # signature, so the collapse below tracks the implemented capability —
     # there is no flag to flip ahead of the implementation (#488).
-    dukascopy_scoped = (
-        source == "dukascopy" and dukascopy_pipeline.supports_scoped_fetch()
-    )
-    if source == "dukascopy":
+    dukascopy_scoped = dukascopy_pipeline.supports_scoped_fetch()
+    if dukascopy_scoped:
         # Genesis spellings (m1, h1, ...) are the canonical key form; a
         # caller bypassing _prepare_download_request could pass platform
         # spellings (1m, 1h) that would otherwise split the single-flight
-        # key for the same dataset (#488). While the pipeline publishes the
-        # full timeframe set the selection collapses out of the key.
-        timeframes = (
-            list(
-                dict.fromkeys(
-                    _normalize_dukascopy_genesis_timeframe(str(t))
-                    for t in identity.get("timeframes", [])
-                )
+        # key for the same dataset (#488).
+        timeframes = list(
+            dict.fromkeys(
+                _normalize_dukascopy_genesis_timeframe(str(t))
+                for t in identity.get("timeframes", [])
             )
-            if dukascopy_scoped
-            else []
         )
     else:
-        timeframes = identity.get("timeframes", [])
-    # ``end`` is clamped to the last complete UTC day before the command is
-    # built (``_dukascopy_download_command``); the key must see the same
-    # bound or requests that run identical pipeline commands get distinct
-    # single-flight keys and duplicate concurrent updates (#488).
+        timeframes = []
     end = identity.get("end") or None
-    if source == "dukascopy" and end:
+    if end:
         end_day = _iso_date_or_none(end)
         last_complete = dukascopy_pipeline.last_complete_utc_day()
         if end_day is not None and end_day > last_complete:
             end = last_complete.isoformat()
+    # Only the fields in ``dukascopy_pipeline.SCOPED_FETCH_PARAMS``
+    # participate when the pipeline honours them; pacing and
+    # validation-only options always collapse because ``update_dataset``
+    # manages its own pacing (#488).
+    return {
+        "symbols": symbols,
+        "timeframes": timeframes,
+        "end": end,
+        "price_type": (
+            str(identity.get("price_type") or identity.get("offer_side") or "")
+            if dukascopy_scoped
+            else ""
+        ),
+        "merge_tick": bool(identity.get("merge_tick")) if dukascopy_scoped else False,
+        "merge_s1": bool(identity.get("merge_s1")) if dukascopy_scoped else False,
+    }
+
+
+def _download_request_key_for_source(identity: dict[str, Any]) -> str:
+    source = _normalize_download_source(identity.get("source"))
+    if source == "dukascopy":
+        dukascopy_identity = _dukascopy_request_identity(identity)
+        symbols = dukascopy_identity["symbols"]
+        timeframes = dukascopy_identity["timeframes"]
+        end = dukascopy_identity["end"]
+        price_type = dukascopy_identity["price_type"]
+        merge_tick = dukascopy_identity["merge_tick"]
+        merge_s1 = dukascopy_identity["merge_s1"]
+    else:
+        symbols = [
+            str(symbol).strip().upper() for symbol in identity.get("symbols", [])
+        ]
+        timeframes = identity.get("timeframes", [])
+        end = identity.get("end") or None
+        price_type = ""
+        merge_tick = False
+        merge_s1 = False
     request_identity = {
         "source": source,
         "symbols": symbols,
@@ -4477,13 +4505,9 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         # participate when the pipeline honours them; pacing and
         # validation-only options always collapse because
         # ``update_dataset`` manages its own pacing (#488).
-        "price_type": (
-            str(identity.get("price_type") or identity.get("offer_side") or "")
-            if dukascopy_scoped
-            else ""
-        ),
-        "merge_tick": bool(identity.get("merge_tick")) if dukascopy_scoped else False,
-        "merge_s1": bool(identity.get("merge_s1")) if dukascopy_scoped else False,
+        "price_type": price_type,
+        "merge_tick": merge_tick,
+        "merge_s1": merge_s1,
         "batch_size": 0,
         "pause_ms": 0,
         "options": {},
