@@ -24,14 +24,22 @@ class PositionFills:
 
 
 def _quantity(value: Any) -> float:
+    """Coerce a fill quantity; absent means 0.0, corrupt data raises.
+
+    ``None``/bool mean "no quantity information" (0.0) — the same default
+    ``_row_quantity`` uses for rows without a quantity key. Anything that
+    is present but unparseable, negative or non-finite is corrupt input
+    and fails closed like the importer's other guards, instead of
+    silently zeroing a fill and misgrouping the position.
+    """
     if value is None or isinstance(value, bool):
         return 0.0
     try:
         number = float(value)
-    except (TypeError, ValueError):
-        return 0.0
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"unparseable fill quantity {value!r}") from exc
     if not math.isfinite(number) or number < 0.0:
-        return 0.0
+        raise ValueError(f"invalid fill quantity {value!r}")
     return number
 
 

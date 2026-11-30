@@ -177,3 +177,27 @@ def test_split_fill_html_fixture_is_deterministic(tmp_path: Path) -> None:
         assert a.direction == b.direction
         assert a.quantity == pytest.approx(b.quantity)
         assert a.pnl == pytest.approx(b.pnl)
+
+
+class TestPairingQuantityGuard:
+    """``_quantity`` fails closed on corrupt fill quantities instead of
+    silently zeroing them (code-review should-fix)."""
+
+    @pytest.mark.parametrize("bad", ["abc", "1,5x", -1.0, float("nan"), float("inf")])
+    def test_corrupt_quantity_raises(self, bad) -> None:
+        from validation.importers._pairing import _quantity
+
+        with pytest.raises(ValueError, match="quantity"):
+            _quantity(bad)
+
+    @pytest.mark.parametrize("absent", [None, True, False])
+    def test_absent_quantity_is_zero(self, absent) -> None:
+        from validation.importers._pairing import _quantity
+
+        assert _quantity(absent) == 0.0
+
+    def test_valid_quantity_passes(self) -> None:
+        from validation.importers._pairing import _quantity
+
+        assert _quantity("1.5") == pytest.approx(1.5)
+        assert _quantity(0.0) == 0.0
