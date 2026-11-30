@@ -32,7 +32,13 @@ def _iter_live_position_fills(
     """
     ordered_rows = sorted(
         rows,
-        key=lambda row: serialize_live_timestamp(row.get("execution_timestamp"))[1],
+        key=lambda row: (
+            serialize_live_timestamp(row.get("execution_timestamp"))[1],
+            # Stable tie-break matching the loader's ``ORDER BY timestamp, id``:
+            # equal timestamps keep execution-id order instead of falling back
+            # to whatever order the caller handed us.
+            str(row.get("execution_id") or ""),
+        ),
     )
     for row in ordered_rows:
         symbol = str(row.get("symbol") or "UNKNOWN").upper()
