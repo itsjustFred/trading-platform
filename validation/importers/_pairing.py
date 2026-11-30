@@ -64,9 +64,6 @@ def _derive_quantities(
     quantity_of: Callable[[dict[str, Any]], Any] | None,
 ) -> None:
     """Fill entry/exit quantities from rows when not already set."""
-    quantities_unset = not (position.entry_quantity or position.exit_quantity)
-    if not quantities_unset:
-        return
     if quantity_of is not None:
         position.entry_quantity = sum(
             _row_quantity(row, quantity_of) for row in position.entries
@@ -74,6 +71,8 @@ def _derive_quantities(
         position.exit_quantity = sum(
             _row_quantity(row, quantity_of) for row in position.exits
         )
+        return
+    if position.entry_quantity or position.exit_quantity:
         return
     position.entry_quantity = sum(_row_quantity(row, None) for row in position.entries)
     position.exit_quantity = sum(_row_quantity(row, None) for row in position.exits)
