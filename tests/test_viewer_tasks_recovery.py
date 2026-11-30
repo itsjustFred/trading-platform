@@ -261,7 +261,12 @@ def test_mark_task_manual_required_strips_key_variants_from_task(monkeypatch):
 
     persisted = []
     upserts = []
-    task = {"status": "running", "commandLine": "echo secret", "progress": 10.0}
+    task = {
+        "status": "running",
+        "commandLine": "echo secret",
+        "progress": 10.0,
+        "details": {"inner": {"commandLine": "echo nested"}},
+    }
     monkeypatch.setattr(viewer_main_module, "DATA_TASKS_LOCK", threading.Lock())
     monkeypatch.setattr(viewer_main_module, "DATA_TASKS", {"t1": task})
     monkeypatch.setattr(
@@ -281,8 +286,10 @@ def test_mark_task_manual_required_strips_key_variants_from_task(monkeypatch):
     )
 
     assert "commandLine" not in task
+    assert task["details"]["inner"] == {}
     assert task["status"] == "manual_required"
     assert persisted and "commandLine" not in persisted[0]
+    assert persisted[0]["details"]["inner"] == {}
     assert upserts[0]["status"] == "manual_required"
 
 

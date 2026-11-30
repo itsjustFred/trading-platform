@@ -1,12 +1,15 @@
 """Task-recovery spec parsing and interrupted-task resume dispatch.
 
-Moved verbatim out of ``viewer/main.py`` (improvement-run proposal S07). The
-public names below are the module's interface; ``viewer.main`` keeps private
-aliases so existing callers and tests are unaffected.
+Moved out of ``viewer/main.py`` (improvement-run proposal S07), with a few
+fail-closed validation tightenings disclosed in the PR body. The public names
+below are the module's interface; ``viewer.main`` keeps private aliases so
+existing callers and tests are unaffected.
 
 Every collaborator that used to be a ``viewer.main`` global is still resolved
 on that module at call time (``_main().<name>``), so monkeypatching
-``viewer.main`` behaves exactly as it did before the move.
+``viewer.main`` behaves exactly as it did before the move. ``_main()`` must
+only be called inside functions — never at module level, where the lazy
+import would hit a partially initialized ``viewer.main``.
 """
 
 from __future__ import annotations
