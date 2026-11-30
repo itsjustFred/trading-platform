@@ -67,7 +67,7 @@ def _sanitize_json_numbers(obj: Any) -> Any:
 
 def _stats_from_values(
     values: dict[str, Any],
-    source_framework: str | None = None,
+    source_framework: str,
 ) -> TradeStatistics:
     """Build canonical TradeStatistics from a raw stats mapping."""
     allowed_fields = set(TradeStatistics.model_fields.keys())
@@ -78,8 +78,7 @@ def _stats_from_values(
     # is not classified in either scale set is a registration bug —
     # fail closed rather than silently pick a scale.
     if (
-        source_framework is not None
-        and source_framework not in PERCENT_SCALE_FRAMEWORKS
+        source_framework not in PERCENT_SCALE_FRAMEWORKS
         and source_framework not in FRACTION_SCALE_FRAMEWORKS
     ):
         raise ValueError(
