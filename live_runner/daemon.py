@@ -135,7 +135,7 @@ from live_runner.promotion import (
     enforce_promotion_gate,
     is_real_money,
 )
-from live_runner.runtime import current_runtime, ensure_runtime
+from live_runner.runtime import begin_run_current, current_runtime, ensure_runtime
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -5614,12 +5614,6 @@ async def _run_daemon_locked(
     crash re-raises after the bounded cleanup ran.
     """
     accounts_env = _accounts_env_file(accounts_env)
-    # The run binds the runtime resolved here for its whole lifetime: the
-    # ``active_shutdown`` swap and its restore in ``finally`` must hit the
-    # same object. Replacing the runtime mid-run is refused by
-    # ``install_runtime`` (G28; see live_runner/runtime.py).
-    runtime = current_runtime()
-    shutdown = shutdown if shutdown is not None else runtime.shutdown
     active_adapters: dict[str, BaseLiveAdapter] = {}
     active_listener_tasks: dict[str, asyncio.Task[None]] = {}
     scheduler = ServiceScheduler()
@@ -5628,11 +5622,13 @@ async def _run_daemon_locked(
     cleanup_ok = True
     startup_phase = True
     deployment_snapshot: list[LiveDeploymentConfig] = []
-    # Marks the run live so ``install_runtime`` refuses a mid-run swap of the
-    # process runtime (G28); ``end_run`` in the ``finally`` below re-allows it.
-    # It is the last statement before ``try`` and every fallible setup step
-    # sits inside it, so no exit path can skip the ``active_shutdown`` restore.
-    runtime.begin_run()
+    # Resolves the runtime and marks the run live atomically under
+    # ``_RUNTIME_LOCK`` (G28), so ``install_runtime`` cannot slip a replacement
+    # between the resolve and the mark. The run keeps this object for its
+    # whole lifetime: the ``active_shutdown`` swap and its restore in
+    # ``finally`` must hit the same object.
+    runtime = begin_run_current()
+    shutdown = shutdown if shutdown is not None else runtime.shutdown
     try:
         # The submission gate must follow the coordinator this run drains on.
         runtime.active_shutdown = shutdown

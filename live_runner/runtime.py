@@ -224,3 +224,25 @@ def current_runtime() -> DaemonRuntime:
             "live_runner.daemon.initialize_runtime() first"
         )
     return _RUNTIME
+
+
+def begin_run_current() -> DaemonRuntime:
+    """Resolve the installed runtime and mark a run live, atomically.
+
+    ``run_daemon`` uses this so the resolve and ``begin_run`` cannot be split
+    by a concurrent ``install_runtime``: both happen under ``_RUNTIME_LOCK``,
+    the same lock ``install_runtime`` holds while it checks
+    ``run_is_active``. Lock order is always ``_RUNTIME_LOCK`` then the
+    runtime's ``_run_count_lock`` - ``begin_run``/``end_run``/``run_is_active``
+    never take ``_RUNTIME_LOCK``, so no cycle exists.
+    """
+    with _RUNTIME_LOCK:
+        if _RUNTIME is None:
+            raise RuntimeError(
+                "live_runner.runtime.begin_run_current() called before a "
+                "DaemonRuntime was installed; entry points must call "
+                "live_runner.daemon.initialize_runtime() first"
+            )
+        runtime = _RUNTIME
+        runtime.begin_run()
+        return runtime

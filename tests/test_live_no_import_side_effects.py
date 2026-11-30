@@ -605,6 +605,28 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
         ]
         assert bad_refs == [], f"{source.name}:{bad_refs}"
 
+        # ``current_runtime()`` must be resolved per use, never bound at
+        # module or class scope where it would cache a stale runtime after an
+        # ``install_runtime`` replacement. Calls inside functions are fine.
+        def module_level_calls(node: ast.AST, names: set[str]) -> list[int]:
+            hits: list[int] = []
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Name)
+                    and child.func.id in names
+                ):
+                    hits.append(child.lineno)
+                hits.extend(module_level_calls(child, names))
+            return hits
+
+        cached = module_level_calls(
+            mod_tree, {"current_runtime", "begin_run_current"}
+        )
+        assert cached == [], f"{source.name}: module-level runtime resolve {cached}"
+
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
     return [
