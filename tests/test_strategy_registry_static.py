@@ -471,6 +471,25 @@ def test_vectorbt_only_signal_keys_ignores_mentions_and_other_keys(tmp_path: Pat
     assert vectorbt_only_signal_keys(strategy_dir / "mention_strategy.py") == frozenset()
 
 
+def test_vectorbt_only_signal_keys_ignores_strategy_meta_parameters(tmp_path: Path) -> None:
+    """Tuning knobs under ``STRATEGY_META`` are config, not published signals."""
+    from shared.strategy_registry import vectorbt_only_signal_keys
+
+    strategy_dir = tmp_path / "meta_params"
+    strategy_dir.mkdir()
+    (strategy_dir / "meta_params.py").write_text(
+        "STRATEGY_META = {\n"
+        "    'name': 'Meta Params',\n"
+        "    'parameters': {'atr_period': 14, 'entry_stop': 1.5},\n"
+        "}\n"
+        "def generate_signals(df, params):\n"
+        "    return None, None, {'stop_distance': 2.0}\n",
+        encoding="utf-8",
+    )
+
+    assert vectorbt_only_signal_keys(strategy_dir / "meta_params.py") == frozenset()
+
+
 def test_vectorbt_only_signal_keys_real_registry() -> None:
     """The shipped registry: only us100_scalper emits a vectorbt-only key."""
     from shared.strategy_registry import (
