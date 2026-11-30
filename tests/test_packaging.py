@@ -365,3 +365,20 @@ def test_verify_ctrader_order_loads_credentials_from_accounts_env(tmp_path: Path
 
     assert credentials["CTRADER_APP_ID"] == "app"
     assert credentials["CTRADER_ACCESS_TOKEN"] == "token"
+
+
+def test_verify_ctrader_order_fails_fast_on_an_unreadable_accounts_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import live_runner.accounts_env as accounts_env_module
+
+    env_file = tmp_path / ".accounts.env"
+    env_file.write_text("A=1\n", encoding="utf-8")
+
+    def _raise_oserror(_path: object) -> dict[str, str]:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(accounts_env_module, "dotenv_values", _raise_oserror)
+
+    with pytest.raises(PermissionError):
+        verify_ctrader_order._load_credentials(env_file)  # noqa: SLF001

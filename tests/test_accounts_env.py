@@ -352,3 +352,40 @@ def test_assert_no_unexpanded_env_names_the_reference() -> None:
 
     with pytest.raises(ValueError, match=r"\$\{MISSING_KEY\}"):
         assert_no_unexpanded_env({"channel": "${MISSING_KEY}"})
+
+
+def test_load_empty_file_value_still_wins_over_environ(tmp_path: Path) -> None:
+    """File-first precedence covers present-but-empty: an operator who blanks
+    a key in the file must not have it silently refilled from the environment."""
+    env_file = _write_env(tmp_path / ".accounts.env", "B=\n")
+
+    values = load(env_file, environ={"B": "env-value"})
+
+    assert values["B"] == ""
+
+
+def test_overlay_ignores_non_string_environ_values() -> None:
+    values = overlay({"A": "file"}, environ={"B": 123, "C": None})  # type: ignore[dict-item]
+
+    assert "B" not in values
+    assert "C" not in values
+
+
+def test_resolve_env_value_returns_default_for_non_string_file_value() -> None:
+    assert resolve_env_value({"KEY": 123}, "KEY", default="fallback") == "fallback"  # type: ignore[dict-item]
+
+
+def test_read_file_drops_empty_keys(tmp_path: Path) -> None:
+    env_file = _write_env(tmp_path / ".accounts.env", "=orphan\nA=ok\n")
+
+    values = read_file(env_file)
+
+    assert "" not in values
+    assert values["A"] == "ok"
+
+
+def test_lookup_recorder_mapping_protocol_iterates_all_keys() -> None:
+    recorder = LookupRecorder({"A": "1", "B": "2"})
+
+    assert set(recorder) == {"A", "B"}
+    assert len(recorder) == 2

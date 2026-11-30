@@ -477,3 +477,20 @@ def test_env_values_reads_the_accounts_env_file(tmp_path: Path) -> None:
     env_file.write_text("ALPACA_API_KEY=smoke-key\n", encoding="utf-8")
 
     assert live_smoke._env_values(env_file)["ALPACA_API_KEY"] == "smoke-key"  # noqa: SLF001
+
+
+def test_env_values_fails_fast_on_an_unreadable_accounts_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import live_runner.accounts_env as accounts_env_module
+
+    env_file = tmp_path / ".accounts.env"
+    env_file.write_text("A=1\n", encoding="utf-8")
+
+    def _raise_oserror(_path: object) -> dict[str, str]:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(accounts_env_module, "dotenv_values", _raise_oserror)
+
+    with pytest.raises(PermissionError):
+        live_smoke._env_values(env_file)  # noqa: SLF001
