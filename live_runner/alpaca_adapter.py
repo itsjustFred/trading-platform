@@ -820,6 +820,14 @@ _LEG_FILL_EVENT_LABEL = "leg"
 #: entry id - verified against the signal row, never trusted blindly.
 _REPROTECT_CLIENT_ORDER_MARKER = "-reprotect"
 
+#: Log labels for ``_working_stop_protection_kind``'s answers, in the words
+#: ``_verify_heal_context`` has always used for each clause.
+_WORKING_STOP_PROTECTION_LABELS = {
+    "reprotect": "already protected by re-protect order",
+    "entry_attributed": "already protected by entry-attributed stop",
+    "position_covering": "already protected by position-covering stop",
+}
+
 
 def _reprotect_entry_candidate(client_order_id: str) -> str | None:
     """The UUID a ``-reprotect`` client order id leads with, or ``None``.
@@ -1675,6 +1683,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         self._expired_stop_heal_scan_error_last_log = float("-inf")
         self._expired_stop_heal_alerted: set[str] = set()
         self._heal_replaced_order_ids: set[str] = set()
+        # Orders whose proactive-replace deferral was already logged at
+        # WARNING for a STRUCTURAL quote gap (crypto: ``get_quote`` is
+        # stock-only): the condition repeats every pass until the aged
+        # cancel, so it warns once per order and stays INFO after.
+        self._heal_replace_quote_warned: set[str] = set()
         # One maintenance pass at a time per adapter: the connect-time
         # recovery and the daemon loop can overlap, and the dedupe/replaced
         # sets are not safe to mutate from two interleaved passes. A forced
@@ -7074,60 +7087,22 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             working, symbol, side, ignore_ids=ignore_working_ids
         )
         if working_stop is not None:
-            coid = str(_order_attr(working_stop, "client_order_id", "") or "")
-            if (
-                _REPROTECT_CLIENT_ORDER_MARKER in coid
-                and _reprotect_entry_candidate(coid) is not None
-            ):
-                # Our own earlier heal already covers the position: nothing
-                # to do and nothing wrong - informational only. The UUID
-                # prefix requirement keeps a foreign order that merely
-                # contains "-reprotect" in its client id from reading as ours.
-                logger.info(
-                    "Alpaca protective-stop maintenance: %s is already "
-                    "protected by re-protect order %s",
-                    symbol,
-                    _control_order_id(_order_attr(working_stop, "id")),
-                )
-                return "protected", None
-            # A stop the trailing loop amended off a healed order keeps the
-            # position covered but loses the ``-reprotect`` client order id
-            # (a broker replace may re-key it): it is still attributed to the
-            # entry through the leg-order-id map, and a stop covering the
-            # whole position is protection whatever placed it. Both are
-            # informational - an ERROR here would re-alert on every pass for
-            # as long as the position lives.
-            working_stop_id = _control_order_id(
-                _order_attr(working_stop, "id")
+            protection = self._working_stop_protection_kind(
+                working_stop, symbol, qty
             )
-            leg_key = _bracket_leg_key(working_stop_id)
-            if leg_key is not None and (
-                leg_key in self._bracket_leg_order_id_to_signal_id
-            ):
+            if protection is not None:
+                # Our own earlier heal already covers the position, a stop
+                # the trailing loop amended off a healed order keeps it
+                # covered through the leg-order-id map, and a stop covering
+                # the whole position is protection whatever placed it:
+                # nothing to do and nothing wrong - informational only. An
+                # ERROR here would re-alert on every pass for as long as the
+                # position lives.
                 logger.info(
-                    "Alpaca protective-stop maintenance: %s is already "
-                    "protected by entry-attributed stop %s",
+                    "Alpaca protective-stop maintenance: %s is %s %s",
                     symbol,
-                    working_stop_id,
-                )
-                return "protected", None
-            try:
-                working_stop_qty = parse_optional(
-                    _order_attr(working_stop, "qty", None)
-                )
-            except MoneyParseError:
-                working_stop_qty = None
-            if (
-                working_stop_qty is not None
-                and working_stop_qty > 0
-                and working_stop_qty
-                >= abs(qty) - self.position_qty_tolerance(symbol)
-            ):
-                logger.info(
-                    "Alpaca protective-stop maintenance: %s is already "
-                    "protected by position-covering stop %s",
-                    symbol,
-                    working_stop_id,
+                    _WORKING_STOP_PROTECTION_LABELS[protection],
+                    _control_order_id(_order_attr(working_stop, "id")),
                 )
                 return "protected", None
             await self._expired_stop_heal_alert(
@@ -7405,6 +7380,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return bid, ask, f"quote_time_rule:{rule}"
         return bid, ask, None
 
+    @staticmethod
+    def _heal_quote_gap_is_structural(symbol: str) -> bool:
+        """Whether NO quote can ever feed this symbol's heal checks.
+
+        ``get_quote`` is stock-only (IEX): a crypto symbol raises inside it
+        on every call, so its unusable-quote deferral is structural - a
+        later pass cannot fix it - not a feed outage. Anything
+        unclassifiable reads as transient: the WARNING is for the known
+        permanent gap only.
+        """
+        try:
+            return classify_symbol(symbol) == "crypto"
+        except Exception:  # except-kind: money-decision
+            return False
+
     async def _heal_price_decision(
         self,
         symbol: str,
@@ -7545,7 +7535,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 return
             cancelled_orders.append(
-                {"order_id": order_id, "side": _order_side(order)}
+                {
+                    "order_id": order_id,
+                    "side": _order_side(order),
+                    "client_order_id": str(
+                        _order_attr(order, "client_order_id", "") or ""
+                    ),
+                }
             )
         try:
             remaining = await self._working_book_on_symbol(client, symbol)
@@ -7847,6 +7843,46 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # ambiguous is the fail-closed answer - never collapse to nothing.
         return kept or found
 
+    def _working_stop_protection_kind(
+        self, working_stop: Any, symbol: str, qty: float
+    ) -> str | None:
+        """Why ``working_stop`` already protects a ``qty`` position, or ``None``.
+
+        The three clauses shared by ``_verify_heal_context``'s informational
+        "protected" answers and ``_heal_working_stop_covers``' ambiguous-
+        candidate pre-check: our own ``-reprotect`` client order id (the
+        leading-UUID proof keeps a foreign order that merely contains
+        ``-reprotect`` from reading as ours), an entry-attributed leg id (a
+        stop the trailing loop amended off a healed order loses the
+        ``-reprotect`` id but stays attributed through the leg-order-id
+        map), or a stop covering the whole position - protection whatever
+        placed it. One owner for the clauses so the two callers cannot
+        drift apart.
+        """
+        coid = str(_order_attr(working_stop, "client_order_id", "") or "")
+        if (
+            _REPROTECT_CLIENT_ORDER_MARKER in coid
+            and _reprotect_entry_candidate(coid) is not None
+        ):
+            return "reprotect"
+        stop_id = _control_order_id(_order_attr(working_stop, "id"))
+        leg_key = _bracket_leg_key(stop_id)
+        if leg_key is not None and (
+            leg_key in self._bracket_leg_order_id_to_signal_id
+        ):
+            return "entry_attributed"
+        try:
+            stop_qty = parse_optional(_order_attr(working_stop, "qty", None))
+        except MoneyParseError:
+            stop_qty = None
+        if (
+            stop_qty is not None
+            and stop_qty > 0
+            and stop_qty >= abs(qty) - self.position_qty_tolerance(symbol)
+        ):
+            return "position_covering"
+        return None
+
     async def _heal_working_stop_covers(
         self,
         client: Any,
@@ -7868,24 +7904,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         working_stop = self._find_working_stop_order(working, symbol, side)
         if working_stop is None:
             return False
-        coid = str(_order_attr(working_stop, "client_order_id", "") or "")
-        if (
-            _REPROTECT_CLIENT_ORDER_MARKER in coid
-            and _reprotect_entry_candidate(coid) is not None
-        ):
-            return True
-        stop_id = _control_order_id(_order_attr(working_stop, "id"))
-        leg_key = _bracket_leg_key(stop_id)
-        if leg_key is not None and leg_key in self._bracket_leg_order_id_to_signal_id:
-            return True
-        try:
-            stop_qty = parse_optional(_order_attr(working_stop, "qty", None))
-        except MoneyParseError:
-            stop_qty = None
         return (
-            stop_qty is not None
-            and stop_qty > 0
-            and stop_qty >= abs(qty) - self.position_qty_tolerance(symbol)
+            self._working_stop_protection_kind(working_stop, symbol, qty)
+            is not None
         )
 
     async def _heal_lost_stop(
@@ -8158,22 +8179,49 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         elif self._heal_market_state(symbol) != "open":
             defer_reason = "venue session is not open"
         if defer_reason is not None:
-            logger.info(
-                "Alpaca protective-stop maintenance: deferring replacement "
-                "of working stop %s on %s (%s); the aged-cancel lead leaves "
-                "days",
-                order_id,
-                symbol,
-                defer_reason,
-                extra={
-                    "data": {
-                        "account_id": self.account_id,
-                        "symbol": symbol,
-                        "order_id": order_id,
-                        "defer_reason": defer_reason,
-                    }
-                },
+            extra_data = {
+                "account_id": self.account_id,
+                "symbol": symbol,
+                "order_id": order_id,
+                "defer_reason": defer_reason,
+            }
+            # A quote that is STRUCTURALLY unavailable - crypto, where
+            # ``get_quote`` is stock-only - can never feed this symbol's
+            # checks, so the deferral repeats every pass until Alpaca's
+            # aged cancel, after which the lost-stop heal re-places at the
+            # recorded level: up to one maintenance interval with no
+            # working stop. That gap is designed, but it must not stay
+            # silent: WARNING once per order, INFO after.
+            warn_structural = (
+                quote_unusable is not None
+                and self._heal_quote_gap_is_structural(symbol)
+                and order_id not in self._heal_replace_quote_warned
             )
+            if warn_structural:
+                self._heal_replace_quote_warned.add(order_id)
+                logger.warning(
+                    "Alpaca protective-stop maintenance: deferring "
+                    "replacement of working stop %s on %s (%s); the quote "
+                    "feed is structurally unavailable for this asset "
+                    "class, so the replace can never run - the stop is "
+                    "re-placed only after Alpaca's aged cancel through "
+                    "the lost-stop heal, a gap of up to one maintenance "
+                    "interval",
+                    order_id,
+                    symbol,
+                    defer_reason,
+                    extra={"data": extra_data},
+                )
+            else:
+                logger.info(
+                    "Alpaca protective-stop maintenance: deferring "
+                    "replacement of working stop %s on %s (%s); the "
+                    "aged-cancel lead leaves days",
+                    order_id,
+                    symbol,
+                    defer_reason,
+                    extra={"data": extra_data},
+                )
             return
         # Durable intent BEFORE the cancel: ``_heal_replaced_order_ids`` is
         # in-memory, so a crash while the cancel call is in flight (cancel

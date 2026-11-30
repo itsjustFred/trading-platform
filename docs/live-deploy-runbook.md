@@ -516,8 +516,13 @@ re-placing a stop that would fill instantly; that close decision is
 quote-gated, and so is the proactive replacement of a still-working stop -
 with five days of lead there is no urgency, so an unusable or stale quote,
 a through-market level or a closed session defers the replace to a later
-pass rather than canceling working protection on a guess. For a LOST stop
-the place-anyway rule still holds: an unusable quote places the
+pass rather than canceling working protection on a guess. On crypto that
+deferral is permanent, not transient: `get_quote` is stock-only, so the
+proactive replace never gets a usable quote - it logs WARNING once per
+order (`live_runner/alpaca_adapter.py::_replace_expiring_stop`) and the
+stop is replaced only after Alpaca's aged cancel, through the lost-stop
+heal, leaving up to one maintenance interval with no working stop. For a
+LOST stop the place-anyway rule still holds: an unusable quote places the
 protective stop at its recorded price (a through-market placement is
 rejected or triggers like the resting order would have - and on crypto,
 where Alpaca takes `stop_limit` rather than plain `stop`, a triggered

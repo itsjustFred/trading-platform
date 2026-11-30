@@ -8,6 +8,7 @@ a failed flatten must not leave a naked position.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -9051,9 +9052,9 @@ def test_heal_close_rejects_dead_looked_up_order(monkeypatch) -> None:
 
 
 def test_heal_close_rejects_non_market_looked_up_order(monkeypatch) -> None:
-    """B-new-1 duplicate-coid case: the lookup answers with the earlier
-    re-placed STOP that used to share the close's client order id - a stop
-    is not the market close that was submitted, so it is not adopted."""
+    """B-new-1 duplicate-coid case: the lookup answers with a LIVE re-placed
+    stop order (``new``, not dead) - a stop is not the market close that was
+    submitted, so the order TYPE check alone must reject it."""
     client, adapter, audits, entry_id = _through_market_close_setup(
         monkeypatch
     )
@@ -9064,7 +9065,7 @@ def test_heal_close_rejects_non_market_looked_up_order(monkeypatch) -> None:
         order_type="stop",
         qty=135.0,
         stop_price=144.89,
-        status="expired",
+        status="new",
     )
     old_stop.client_order_id = f"{entry_id}-reprotect-close-lost-leg-1"
     seen_coids: list[str] = []
@@ -9125,9 +9126,10 @@ def test_heal_close_audit_lists_cancelled_orders(monkeypatch) -> None:
     """The cancel-all on close stays, but the success audit and alert name
     every order it canceled (id and side) - a silently dropped working order
     of another deployment must be visible."""
-    client, adapter, audits, _entry_id, _bid_order = (
+    client, adapter, audits, _entry_id, bid_order = (
         _through_market_close_with_working_order(monkeypatch)
     )
+    bid_order.client_order_id = "other-deployment-entry-1"
 
     _run_heal(adapter)
 
@@ -9143,6 +9145,12 @@ def test_heal_close_audit_lists_cancelled_orders(monkeypatch) -> None:
         {"order_id": str(item.get("order_id")), "side": str(item.get("side"))}
         for item in cancelled
     ]
+    # N-2: the client order id rides along so the operator can map the
+    # canceled order to its deployment without a broker lookup.
+    bid_entry = next(
+        item for item in cancelled if item.get("order_id") == "bid-1"
+    )
+    assert bid_entry.get("client_order_id") == "other-deployment-entry-1"
 
 
 def test_heal_close_failure_alerts_again_for_a_new_leg(
@@ -9645,3 +9653,292 @@ def test_expiring_stop_failed_oco_alerts_take_profit_dropped(
     _run_heal(adapter)
 
     assert "take_profit_dropped" in _alert_reasons(audits)
+
+
+# ─── Bundle-97 review pins ──────────────────────────────────────────────────
+#
+# One killing test per surviving mutant of the #435 round-3 sweep: per-attempt
+# close client order ids, every ``_heal_close_order_matches`` clause on a LIVE
+# looked-up order, the realistic bracket->OCO->aged-cancel supersede chain,
+# the working-stop covers pre-check, the foreign-coid proof, the cycle
+# fallback, and the crypto structural-quote WARNING.
+
+
+def test_heal_close_attempts_use_distinct_client_order_ids(monkeypatch) -> None:
+    """S-1a / N1b: every close attempt submits under a FRESH client order id.
+    A constant nonce would make a second attempt's lost-submit lookup answer
+    with the first attempt's already-dead order."""
+    client, adapter, _audits, entry_id = _through_market_close_setup(
+        monkeypatch
+    )
+    seen_coids: list[str] = []
+
+    def _lost_submit(order_data):
+        seen_coids.append(str(getattr(order_data, "client_order_id", "")))
+        raise RuntimeError("response lost")
+
+    def _lookup_miss(_coid):
+        raise RuntimeError("lookup failed")
+
+    client.submit_order = _lost_submit
+    client.get_order_by_client_id = _lookup_miss
+
+    _run_heal(adapter)
+    _run_heal(adapter)
+
+    assert len(seen_coids) == 2
+    assert seen_coids[0] != seen_coids[1]
+    for coid in seen_coids:
+        assert "-reprotect-close-" in coid
+        assert alpaca_module._reprotect_entry_candidate(coid) == entry_id
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"side": "buy"},
+        {"qty": 100.0},
+        {"symbol": "AAPL"},
+    ],
+    ids=["wrong_side", "wrong_qty", "wrong_symbol"],
+)
+def test_heal_close_rejects_mismatched_live_market_order(
+    monkeypatch, overrides
+) -> None:
+    """S-1c / N5+N6+N7: a LIVE market order answering the client-order-id
+    lookup that mismatches the close on side, quantity or symbol is NOT this
+    close - ``heal_close_outcome_unknown``, nothing adopted, nothing
+    attributed."""
+    client, adapter, audits, _entry_id = _through_market_close_setup(
+        monkeypatch
+    )
+    fields = {"symbol": "NVDA", "side": "sell", "qty": 135.0, **overrides}
+    looked_up = _FakeOrder(
+        "close-foreign-1",
+        fields["symbol"],
+        fields["side"],
+        order_type="market",
+        qty=fields["qty"],
+        status="new",
+    )
+
+    def _lost_submit(order_data):
+        raise RuntimeError("response lost")
+
+    client.submit_order = _lost_submit
+    client.get_order_by_client_id = lambda _coid: looked_up
+
+    _run_heal(adapter)
+
+    assert "heal_close_outcome_unknown" in _alert_reasons(audits)
+    assert not any(
+        row.get("detail", {}).get("outcome") == "closed_at_market"
+        for row in audits
+    )
+    assert client.positions
+    assert (
+        alpaca_module._bracket_leg_key("close-foreign-1")
+        not in adapter._bracket_leg_order_id_to_signal_id
+    )
+
+
+def test_bracket_to_oco_aged_cancel_chain_collapses_and_heals(
+    monkeypatch,
+) -> None:
+    """S-2a / B2c: the realistic second-cycle chain - bracket leg L was
+    canceled by our day-85 replace, the OCO re-place R2 carries
+    ``{entry}-reprotect-L`` on its PARENT, and R2's stop leg then died to the
+    aged cancel. L and R2's leg are both ``lost``; the chain must collapse to
+    R2's leg (the carrier is the parent for legs) and place one GTC stop."""
+    entry_id = str(uuid4())
+    parent, leg = _expired_entry_parent(
+        entry_signal_id=entry_id, order_class="bracket", leg_status="canceled"
+    )
+    leg.id = "lost-leg-L"
+    created = datetime.now(timezone.utc) - timedelta(days=91)
+    expiry = created + timedelta(days=90)
+    stop_leg = _FakeOrder(
+        "oco-stop-9",
+        "",
+        "sell",
+        order_type="stop",
+        order_class="oco",
+        qty=135.0,
+        stop_price=141.0,
+        status="canceled",
+    )
+    stop_leg.created_at = created
+    stop_leg.submitted_at = created
+    stop_leg.canceled_at = expiry + timedelta(hours=1)
+    oco_parent = _FakeOrder(
+        "oco-parent-9",
+        "NVDA",
+        "sell",
+        order_type="limit",
+        order_class="oco",
+        qty=135.0,
+        limit_price=160.0,
+        status="canceled",
+        legs=[stop_leg],
+        client_order_id=f"{entry_id}-reprotect-lost-leg-L",
+    )
+    client = _naked_position_client(parents=[parent], orders=[oco_parent])
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=135.0, entry_signal_id=entry_id
+    )
+    adapter._trading_client = client
+    adapter._heal_replaced_order_ids.add("lost-leg-L")
+
+    _run_heal(adapter)
+
+    assert len(client.submitted) == 1
+    request = client.submitted[0]
+    assert _type_text(request) == "stop"
+    assert _tif_text(request) == "gtc"
+    assert str(getattr(request, "client_order_id", "")).startswith(
+        f"{entry_id}-reprotect-oco-stop-9"
+    )
+    assert any(
+        row.get("detail", {}).get("outcome") == "stop_replaced"
+        for row in audits
+    )
+    assert "ambiguous_lost_stop_orders" not in _alert_reasons(audits)
+
+
+def test_ambiguous_lost_candidates_with_covering_stop_is_informational(
+    monkeypatch, caplog
+) -> None:
+    """S-2b / B2b: two NON-chained lost candidates would refuse as ambiguous,
+    but a working stop already covers the whole position - the pre-check
+    answers informational: INFO only, no alert, no audit row, no submit."""
+    entry_id = str(uuid4())
+    parent_a, _leg_a = _expired_entry_parent(
+        entry_signal_id=entry_id, stop_price=140.0
+    )
+    parent_b, _leg_b = _expired_entry_parent(
+        entry_signal_id=entry_id, stop_price=144.89
+    )
+    covering = _working_stop("NVDA", qty=135.0)
+    client = _naked_position_client(
+        parents=[parent_a, parent_b], orders=[covering]
+    )
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=135.0, entry_signal_id=entry_id
+    )
+    adapter._trading_client = client
+
+    with caplog.at_level("INFO"):
+        _run_heal(adapter)
+
+    assert client.submitted == []
+    assert audits == []
+    assert not any(
+        record.message.startswith("ALERT:") for record in caplog.records
+    )
+    assert any(
+        "already" in record.message and "protected" in record.message
+        for record in caplog.records
+        if record.levelno == logging.INFO
+    )
+
+
+def test_foreign_reprotect_coid_does_not_supersede_lost_candidate(
+    monkeypatch,
+) -> None:
+    """S-2c / B2e: ``notauuid-reprotect-{leg}`` lacks the leading entry UUID
+    ``_reprotect_entry_candidate`` demands, so it must NOT supersede the leg
+    it names - both candidates stay and the heal refuses as ambiguous."""
+    entry_id = str(uuid4())
+    parent_a, leg_a = _expired_entry_parent(entry_signal_id=entry_id)
+    leg_a.id = "victim-leg"
+    parent_b, _leg_b = _expired_entry_parent(entry_signal_id=entry_id)
+    parent_b.client_order_id = "notauuid-reprotect-victim-leg"
+    client = _naked_position_client(parents=[parent_a, parent_b])
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch, ledger_qty=135.0, entry_signal_id=entry_id
+    )
+    adapter._trading_client = client
+
+    _run_heal(adapter)
+
+    assert client.submitted == []
+    assert "ambiguous_lost_stop_orders" in _alert_reasons(audits)
+
+
+def test_collapse_superseded_candidates_cycle_keeps_all(monkeypatch) -> None:
+    """N-3 / B2d: a supersede cycle cannot arise from real client order ids,
+    but if one ever did the collapse must refuse (``kept or found``) rather
+    than collapse to nothing."""
+    entry_id = str(uuid4())
+    order_a = _FakeOrder(
+        "a-id",
+        "NVDA",
+        "sell",
+        order_type="stop",
+        client_order_id=f"{entry_id}-reprotect-b-id",
+    )
+    order_b = _FakeOrder(
+        "b-id",
+        "NVDA",
+        "sell",
+        order_type="stop",
+        client_order_id=f"{entry_id}-reprotect-a-id",
+    )
+    found = [(None, order_a), (None, order_b)]
+    _audits, adapter = _patch_heal_ledger(monkeypatch, ledger_qty=135.0)
+
+    result = adapter._collapse_superseded_heal_candidates(found)
+
+    assert result == found
+
+
+def test_expiring_stop_replace_warns_once_on_structural_quote_gap(
+    monkeypatch, caplog
+) -> None:
+    """S-3: ``get_quote`` is stock-only, so a crypto stop's proactive replace
+    can NEVER get a usable quote - the deferral is structural, not transient.
+    It logs WARNING once per order (not every pass) and still touches
+    nothing."""
+    symbol = "BTC/USD"
+    entry_id = str(uuid4())
+    created = datetime.now(timezone.utc) - timedelta(days=86)
+    expiring = _working_stop(symbol, qty=0.5)
+    expiring.id = "crypto-expiring-stop-1"
+    expiring.stop_price = 90_000.0
+    expiring.created_at = created
+    expiring.submitted_at = created
+    parent, _leg = _expired_entry_parent(
+        symbol=symbol, entry_signal_id=entry_id, leg_status="filled"
+    )
+    client = _FakeTradingClient(
+        positions=[_FakePosition(symbol, 0.5)],
+        parents=[parent],
+        orders=[expiring],
+    )
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch,
+        ledger_qty=0.5,
+        entry_signal_id=entry_id,
+        symbol=symbol,
+    )
+    adapter._trading_client = client
+
+    async def _no_stock_quote(_symbol: str):
+        raise RuntimeError("get_quote is stock-only (IEX)")
+
+    monkeypatch.setattr(adapter, "get_quote", _no_stock_quote)
+
+    with caplog.at_level("INFO"):
+        _run_heal(adapter)
+        _run_heal(adapter)
+
+    assert "crypto-expiring-stop-1" not in client.cancelled
+    assert client.submitted == []
+    assert audits == []
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "deferring replacement" in record.message
+    ]
+    assert len(warnings) == 1
