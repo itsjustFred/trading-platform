@@ -1821,24 +1821,29 @@ def _isolate_loss_breaker_accounts_env():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_daemon_shutdown_gate():
-    """Give every test a fresh daemon shutdown coordinator.
+def _isolate_daemon_runtime():
+    """Give every test a fresh ``DaemonRuntime`` (G28).
 
-    ``run_daemon`` marks its coordinator requested on every exit path - that is
-    the submission gate doing its job - and ``_ACTIVE_SHUTDOWN`` is restored to
-    the process-wide ``_SHUTDOWN`` afterwards. Without isolation a test that ran
+    The daemon's mutable process state - the shutdown coordinators, the
+    cTrader auth-block sets, the pending-cancel pass counts, the exit locks -
+    lives on one ``DaemonRuntime`` installed process-wide. ``run_daemon``
+    marks its coordinator requested on every exit path - that is the
+    submission gate doing its job - and ``active_shutdown`` is restored to the
+    process-wide ``shutdown`` afterwards. Without isolation a test that ran
     the daemon leaves the gate closed for every later test in the same process
     (and, under xdist, the same worker), so submissions that should reach the
-    broker are refused with "daemon is shutting down".
+    broker are refused with "daemon is shutting down" - and auth-block or
+    pending-cancel state would leak between tests the same way.
 
     Uses its own ``MonkeyPatch`` rather than the ``monkeypatch`` fixture, for
     the same reason as ``_isolate_loss_breaker_accounts_env`` above.
     """
-    import live_runner.daemon as daemon
+    import live_runner.runtime as runtime_module
     from live_runner.shutdown import ShutdownCoordinator
 
-    fresh = ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
+    fresh = runtime_module.DaemonRuntime(
+        shutdown=ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
+    )
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(daemon, "_SHUTDOWN", fresh)
-        patch.setattr(daemon, "_ACTIVE_SHUTDOWN", fresh)
-        yield
+        patch.setattr(runtime_module, "_RUNTIME", fresh)
+        yield fresh

@@ -487,7 +487,8 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
     # a naive call count unchanged while swallowing init failures
     # process-wide, and a set comparison would miss a duplicated call. The
     # sequence order is intentional and must not be reordered: fail-fast
-    # ``ensure_log_dir`` first, then Sentry.
+    # ``ensure_log_dir`` first, then Sentry, then the ``DaemonRuntime`` install
+    # (G28 part 2 - cheap and idempotent, keeps an installed runtime).
     stmts = fn.body[1:]
     assert stmts
     called = []
@@ -496,7 +497,7 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
         assert isinstance(stmt.value, ast.Call)
         assert isinstance(stmt.value.func, ast.Name)
         called.append(stmt.value.func.id)
-    assert called == ["ensure_log_dir", "initialize_sentry"]
+    assert called == ["ensure_log_dir", "initialize_sentry", "ensure_runtime"]
 
 
 def test_every_runtime_entry_point_calls_initialize_runtime() -> None:

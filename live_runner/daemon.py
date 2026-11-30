@@ -10,7 +10,6 @@ import os
 import sys
 import threading
 import uuid
-import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,6 +135,7 @@ from live_runner.promotion import (
     enforce_promotion_gate,
     is_real_money,
 )
+from live_runner.runtime import current_runtime, ensure_runtime
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -257,11 +257,9 @@ DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
 # PENDING_CANCEL_ESCALATION_PASSES consecutive enforcement passes (~1 minute at the
 # poll interval) the WARNING becomes an ERROR so a stuck cancel reaches an operator.
 # The kill switch's sweep applies the same rule to its own per-account counter.
-_PENDING_CANCEL_PASSES: dict[str, int] = {}
+# The per-deployment pass counts live on the DaemonRuntime
+# (``runtime.pending_cancel_passes``), not in a module global (G28).
 SERVICE_SYNC_INTERVAL_SECONDS = 60
-_CTRADER_AUTH_BLOCKED_ACCOUNTS: set[str] = set()
-_CTRADER_AUTH_BLOCKED_REASONS: dict[str, str] = {}
-_CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES: dict[str, str] = {}
 
 
 def initialize_runtime() -> None:
@@ -294,6 +292,11 @@ def initialize_runtime() -> None:
     # (``exist_ok=True`` makes repeat calls cheap.)
     ensure_log_dir()
     initialize_sentry("live-runner")
+    # The daemon's mutable process state (G28 part 2): built here, at the one
+    # seam every entry point already runs, so ``current_runtime()`` never has
+    # to invent one. Idempotent - an already-installed runtime (a test's, an
+    # embedder's) is kept.
+    ensure_runtime()
 
 
 def _is_terminal_ctrader_runtime_error(exc: BaseException | str) -> bool:
@@ -481,30 +484,28 @@ def _refresh_ctrader_blocked_state_for_accounts(
     accounts: list[LiveAccountConfig],
     env_values: Mapping[str, str],
 ) -> set[str]:
+    runtime = current_runtime()
     changed_account_ids: set[str] = set()
     for account in accounts:
         if account.broker != "ctrader":
             continue
         account_id = account.id
         signature = _ctrader_credentials_signature_safe(env_values)
-        previous = _CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.get(account_id)
-        _CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES[account_id] = signature
+        previous = runtime.update_credential_signature(account_id, signature)
         if previous is None or previous == signature:
             continue
         changed_account_ids.add(account_id)
-        if account_id in _CTRADER_AUTH_BLOCKED_ACCOUNTS:
+        if account_id in runtime.ctrader_auth_blocked_accounts:
             logger.info(
                 "cTrader account credentials changed; clearing auth block",
                 extra={"data": {"account_id": account_id}},
             )
-        _CTRADER_AUTH_BLOCKED_ACCOUNTS.discard(account_id)
-        _CTRADER_AUTH_BLOCKED_REASONS.pop(account_id, None)
+        runtime.clear_ctrader_block(account_id)
     return changed_account_ids
 
 
 def _clear_ctrader_blocked_state(account_id: str) -> None:
-    _CTRADER_AUTH_BLOCKED_ACCOUNTS.discard(account_id)
-    _CTRADER_AUTH_BLOCKED_REASONS.pop(account_id, None)
+    current_runtime().clear_ctrader_block(account_id)
 
 
 def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
@@ -513,8 +514,7 @@ def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
     ):
         return
     reason = str(exc).strip() or "cTrader authorization failed"
-    _CTRADER_AUTH_BLOCKED_ACCOUNTS.add(account_id)
-    _CTRADER_AUTH_BLOCKED_REASONS[account_id] = reason
+    current_runtime().block_ctrader_account(account_id, reason)
 
 
 def _risk_config_for_deployment(deployment: LiveDeploymentConfig) -> RiskConfig:
@@ -1342,12 +1342,6 @@ def _list_other_deployments_unfilled_exits(
     )
 
 
-#: Exits being prepared and submitted, per running event loop, account and symbol.
-_EXIT_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]
-] = weakref.WeakKeyDictionary()
-
-
 def _exit_lock(account_id: str, symbol: str) -> asyncio.Lock:
     """The lock serialising exits of every deployment on one account and symbol.
 
@@ -1355,10 +1349,10 @@ def _exit_lock(account_id: str, symbol: str) -> asyncio.Lock:
     exit cannot size or pass :func:`_ensure_no_exit_in_flight` in the window where
     the first has read the broker position but not yet persisted its order. The
     in-flight guard covers what is already persisted; this covers dispatchers of
-    this process racing before that.
+    this process racing before that. The locks live on the ``DaemonRuntime``
+    (``runtime.exit_locks``), one map per running event loop (G28).
     """
-    locks = _EXIT_LOCKS.setdefault(asyncio.get_running_loop(), {})
-    return locks.setdefault((str(account_id), str(symbol).upper()), asyncio.Lock())
+    return current_runtime().exit_lock(account_id, symbol)
 
 
 #: The per-account order-placement lock lives in ``live_runner.account_order_lock``
@@ -2546,24 +2540,21 @@ async def _renew_submission_claim_until_cancelled(token: str) -> None:
             return
 
 
-_SHUTDOWN = ShutdownCoordinator()
-# The coordinator THIS process actually runs on. It is ``_SHUTDOWN`` in
-# production, and whatever a test injects into ``run_daemon(shutdown=...)``
-# there. The gate and the drain must sit on the same object: a drain that
-# counts a different coordinator's in-flight work sees an always-zero count,
-# waits for nothing, and then cancels an order submission that was halfway to
-# the broker - the exact failure graceful shutdown exists to prevent.
-_ACTIVE_SHUTDOWN: ShutdownCoordinator = _SHUTDOWN
-
-
+# The coordinator the submission gate consults is ``runtime.active_shutdown``:
+# the process-wide ``runtime.shutdown`` in production, and whatever a test or
+# embedder injects into ``run_daemon(shutdown=...)`` for that run. The gate and
+# the drain must sit on the same object: a drain that counts a different
+# coordinator's in-flight work sees an always-zero count, waits for nothing,
+# and then cancels an order submission that was halfway to the broker - the
+# exact failure graceful shutdown exists to prevent.
 def _begin_submission() -> bool:
     """Register in-flight broker work (order submission or mutation)."""
-    return _ACTIVE_SHUTDOWN.begin_submission()
+    return current_runtime().begin_submission()
 
 
 def _end_submission() -> None:
     """Unregister it once the broker has answered."""
-    _ACTIVE_SHUTDOWN.end_submission()
+    current_runtime().end_submission()
 
 
 @contextlib.asynccontextmanager
@@ -3992,7 +3983,7 @@ def _start_missing_tasks(
     active_account_ids: set[str],
 ) -> None:
     for account_id in sorted(active_account_ids):
-        if account_id in _CTRADER_AUTH_BLOCKED_ACCOUNTS:
+        if account_id in current_runtime().ctrader_auth_blocked_accounts:
             continue
         running_task = active_tasks.get(account_id)
         if running_task is not None and not running_task.done():
@@ -4244,9 +4235,7 @@ async def _enforce_stopped_deployments(
     # any deployment that is no longer STOPPED or was deleted - including one that
     # never got stamped, which the ledger above does not track - so the count cannot
     # grow without bound or carry over into a later STOPPED episode.
-    for deployment_id in list(_PENDING_CANCEL_PASSES):
-        if deployment_id not in stopped_ids:
-            del _PENDING_CANCEL_PASSES[deployment_id]
+    current_runtime().drop_pending_cancel_passes_except(stopped_ids)
     # The persisted stamp is authoritative, not this process's ledger: a deployment
     # that was resumed and stopped again between two ticks was never observed
     # leaving STOPPED, so the ledger still lists it while its stamp (cleared by the
@@ -4572,8 +4561,7 @@ async def _enforce_one_stopped_deployment(
     if cancelled is None:  # pragma: no cover - defensive: cancel_ok returned above
         return False
     if cancelled.pending_cancel:
-        passes = _PENDING_CANCEL_PASSES.get(deployment_id, 0) + 1
-        _PENDING_CANCEL_PASSES[deployment_id] = passes
+        passes = current_runtime().record_pending_cancel_pass(deployment_id)
         log = (
             logger.error
             if passes >= PENDING_CANCEL_ESCALATION_PASSES
@@ -4594,7 +4582,7 @@ async def _enforce_one_stopped_deployment(
             },
         )
         return False
-    _PENDING_CANCEL_PASSES.pop(deployment_id, None)
+    current_runtime().clear_pending_cancel_pass(deployment_id)
     if not orphan_sweep_unsupported and (
         orphaned is None or not orphaned.complete
     ):
@@ -4829,7 +4817,7 @@ async def _ensure_adapter_for_active_account(
     accounts_env_values: Mapping[str, str],
     accounts_env_path: Path | str | None = None,
 ) -> None:
-    if account_id in _CTRADER_AUTH_BLOCKED_ACCOUNTS:
+    if account_id in current_runtime().ctrader_auth_blocked_accounts:
         return
     account = account_lookup.get(account_id)
     if account is None:
@@ -5049,6 +5037,7 @@ async def sync_deployments_loop(
     first_sync_complete: asyncio.Event | None = None,
 ) -> None:
     accounts_env = _accounts_env_file(accounts_env)
+    runtime = current_runtime()
     known_deployment_statuses: dict[str, str] = {}
     # #242: what this process has already alerted about, keyed by deployment id, so
     # an untradeable ACTIVE row is reported on the first tick of every start and
@@ -5096,7 +5085,7 @@ async def sync_deployments_loop(
             # the next ``bind``, so a stale flag from a finished run must not
             # idle this loop forever. Sleep through the drain instead; the
             # flag cannot be cleared, so there is nothing left to reconcile.
-            if _ACTIVE_SHUTDOWN.requested_on(asyncio.get_running_loop()):
+            if runtime.active_shutdown.requested_on(asyncio.get_running_loop()):
                 await asyncio.sleep(interval_seconds)
                 continue
             # Read credential file directly without repeatedly mutating process env.
@@ -5136,7 +5125,8 @@ async def sync_deployments_loop(
 
             dispatchable_account_ids = _deployment_dispatchable_account_ids(deployments)
             await _disconnect_blocked_adapters(
-                active_adapters, dispatchable_account_ids & _CTRADER_AUTH_BLOCKED_ACCOUNTS
+                active_adapters,
+                dispatchable_account_ids & runtime.ctrader_auth_blocked_accounts,
             )
             logger.debug(
                 "Evaluating deployment activation state",
@@ -5147,7 +5137,9 @@ async def sync_deployments_loop(
                     }
                 },
             )
-            runnable_account_ids = set(dispatchable_account_ids) - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+            runnable_account_ids = (
+                set(dispatchable_account_ids) - runtime.ctrader_auth_blocked_accounts
+            )
 
             # A STOPPED deployment can only be flattened by an adapter, and a PAUSED one
             # can only close what it holds with one, so an account whose deployments are
@@ -5159,7 +5151,7 @@ async def sync_deployments_loop(
             enforcement_account_ids = _account_ids_needing_stopped_enforcement(
                 deployments,
                 enforced_stopped_deployments,
-            ) - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+            ) - runtime.ctrader_auth_blocked_accounts
             # A halt in a mode that has to touch the broker needs an adapter for
             # the same reason (#300). Retention only: the runnable set below is
             # what may trade. The reporting set keeps the pre-block accounts:
@@ -5169,7 +5161,7 @@ async def sync_deployments_loop(
                 halt_state, deployments, (account.id for account in accounts)
             )
             halt_enforcement_account_ids = (
-                halt_reporting_account_ids - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+                halt_reporting_account_ids - runtime.ctrader_auth_blocked_accounts
             )
             retained_account_ids = (
                 runnable_account_ids | enforcement_account_ids | halt_enforcement_account_ids
@@ -5210,11 +5202,11 @@ async def sync_deployments_loop(
             unavailable_account_reasons = {
                 account_id: "cTrader auth-blocked: "
                 + (
-                    (_CTRADER_AUTH_BLOCKED_REASONS.get(account_id) or "").strip()
+                    (runtime.ctrader_auth_blocked_reasons.get(account_id) or "").strip()
                     or "authorization failed"
                 )
                 for account_id in (
-                    _CTRADER_AUTH_BLOCKED_ACCOUNTS & halt_reporting_account_ids
+                    runtime.ctrader_auth_blocked_accounts & halt_reporting_account_ids
                 )
             }
             kill_switch_report = await enforce_live_kill_switch(
@@ -5619,10 +5611,10 @@ async def _run_daemon_locked(
     crash re-raises after the bounded cleanup ran.
     """
     accounts_env = _accounts_env_file(accounts_env)
-    shutdown = shutdown if shutdown is not None else _SHUTDOWN
-    global _ACTIVE_SHUTDOWN
+    runtime = current_runtime()
+    shutdown = shutdown if shutdown is not None else runtime.shutdown
     # The submission gate must follow the coordinator this run drains on.
-    _ACTIVE_SHUTDOWN = shutdown
+    runtime.active_shutdown = shutdown
     shutdown.bind(asyncio.get_running_loop())
     installed_signals: list[str] = []
     if install_signal_handlers:
@@ -5767,15 +5759,15 @@ async def _run_daemon_locked(
     finally:
         # Refuse new submissions on every exit path (crash, cancel, signal).
         shutdown.request("run_daemon_exit")
-        if shutdown is not _SHUTDOWN:
-            # An injected coordinator gates this run, but ``_ACTIVE_SHUTDOWN``
+        if shutdown is not runtime.shutdown:
+            # An injected coordinator gates this run, but ``runtime.active_shutdown``
             # is restored to the process-wide one below - and whatever reaches
             # the submission gate after that consults it. Without the same
             # verdict here a signal that was already refused by this run's
             # coordinator could slip through the process gate and reach the
             # broker while the daemon is on its way out. ``bind`` clears the
             # flag for the next run, so this cannot leak into one.
-            _SHUTDOWN.request("run_daemon_exit")
+            runtime.shutdown.request("run_daemon_exit")
         if stop_waiter is not None and not stop_waiter.done():
             stop_waiter.cancel()
         cleanup_ok = await _shutdown_cleanup(
@@ -5791,9 +5783,7 @@ async def _run_daemon_locked(
         # Only after the cleanup has awaited every in-flight submission's
         # ``_end_submission``: the last submission of this run must still be
         # accounted on the coordinator this run used, not on the process one.
-        # (``global _ACTIVE_SHUTDOWN`` is declared once at the top of
-        # ``_run_daemon_locked``; Python forbids repeating it after an assignment.)
-        _ACTIVE_SHUTDOWN = _SHUTDOWN
+        runtime.active_shutdown = runtime.shutdown
         logger.info(
             "Stopping live daemon",
             extra={
@@ -6051,7 +6041,7 @@ def main() -> None:
     # gets one line each, because this is the end of the log an operator reads -
     # and the reactor release that timed out is one of those leftovers, recorded
     # by the phase that gave up on it.
-    if _SHUTDOWN.reactor_release_abandoned:
+    if current_runtime().shutdown.reactor_release_abandoned:
         logger.error(
             "Leaving immediately: the reactor release was abandoned, so Twisted's "
             "pool workers may still be alive",
