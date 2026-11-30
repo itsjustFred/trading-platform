@@ -196,7 +196,9 @@ def current_runtime() -> DaemonRuntime:
 
     A caller that reaches daemon state without ``initialize_runtime`` having
     run has a bug in its entry point - a fresh object here would hide it behind
-    state nobody else can see.
+    state nobody else can see. Resolve it per use, never cache the result at
+    import or module level: ``install_runtime`` can replace the object, and a
+    cached reference would keep reading the stale one.
     """
     if _RUNTIME is None:
         raise RuntimeError(

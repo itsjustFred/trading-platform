@@ -5615,28 +5615,11 @@ async def _run_daemon_locked(
     """
     accounts_env = _accounts_env_file(accounts_env)
     # The run binds the runtime resolved here for its whole lifetime: the
-    # ``active_shutdown`` swap below and its restore in ``finally`` must hit
-    # the same object. Replacing the runtime mid-run is unsupported - see
-    # ``install_runtime``'s contract in live_runner/runtime.py.
+    # ``active_shutdown`` swap and its restore in ``finally`` must hit the
+    # same object. Replacing the runtime mid-run is refused by
+    # ``install_runtime`` (G28; see live_runner/runtime.py).
     runtime = current_runtime()
     shutdown = shutdown if shutdown is not None else runtime.shutdown
-    shutdown.bind(asyncio.get_running_loop())
-    installed_signals: list[str] = []
-    if install_signal_handlers:
-        installed_signals = shutdown.install_signal_handlers()
-    logger.info(
-        "Starting live daemon",
-        extra={
-            "data": {
-                "accounts_env": str(accounts_env),
-                "shutdown_signals": installed_signals,
-            }
-        },
-    )
-    # The loss breaker resolves LOSS_BREAKER_* env file-first through the same
-    # accounts file the daemon was started with; without this a per-account
-    # override in a non-default --accounts-env file would be silently ignored.
-    set_accounts_env_file(accounts_env)
     active_adapters: dict[str, BaseLiveAdapter] = {}
     active_listener_tasks: dict[str, asyncio.Task[None]] = {}
     scheduler = ServiceScheduler()
@@ -5644,16 +5627,33 @@ async def _run_daemon_locked(
     stop_waiter: asyncio.Task[None] | None = None
     cleanup_ok = True
     startup_phase = True
-
     deployment_snapshot: list[LiveDeploymentConfig] = []
+    # Marks the run live so ``install_runtime`` refuses a mid-run swap of the
+    # process runtime (G28); decremented in the ``finally`` below. It is the
+    # last statement before ``try`` and every fallible setup step sits inside
+    # it, so no exit path can skip the ``active_shutdown`` restore.
+    runtime.active_run_count += 1
     try:
-        # Marks the run live so ``install_runtime`` refuses a mid-run swap of
-        # the process runtime (G28); decremented in the ``finally`` below.
-        runtime.active_run_count += 1
         # The submission gate must follow the coordinator this run drains on.
-        # Inside the ``try`` so the ``finally`` restore covers every exit,
-        # including a startup failure in the setup window above (G28).
         runtime.active_shutdown = shutdown
+        shutdown.bind(asyncio.get_running_loop())
+        installed_signals: list[str] = []
+        if install_signal_handlers:
+            installed_signals = shutdown.install_signal_handlers()
+        logger.info(
+            "Starting live daemon",
+            extra={
+                "data": {
+                    "accounts_env": str(accounts_env),
+                    "shutdown_signals": installed_signals,
+                }
+            },
+        )
+        # The loss breaker resolves LOSS_BREAKER_* env file-first through the
+        # same accounts file the daemon was started with; without this a
+        # per-account override in a non-default --accounts-env file would be
+        # silently ignored.
+        set_accounts_env_file(accounts_env)
         # The shutdown waiter is created first so a signal that lands during
         # startup is acted on immediately: the startup work runs as its own task
         # and is cancelled, instead of the daemon finishing an unbounded start
