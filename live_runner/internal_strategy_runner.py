@@ -817,9 +817,19 @@ class InternalStrategyRunner:
             )
             return
         try:
-            unidentified = tuple(outcome.unidentified or ())
-            failed = tuple(outcome.failed or ())
-            pending_cancel = tuple(outcome.pending_cancel or ())
+            unidentified = (
+                tuple(outcome.unidentified)
+                if outcome.unidentified is not None
+                else ()
+            )
+            failed = (
+                tuple(outcome.failed) if outcome.failed is not None else ()
+            )
+            pending_cancel = (
+                tuple(outcome.pending_cancel)
+                if outcome.pending_cancel is not None
+                else ()
+            )
         except Exception as exc:  # except-kind: money-decision
             self._report_once(
                 deployment_id,
