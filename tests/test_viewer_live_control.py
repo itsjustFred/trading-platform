@@ -106,15 +106,17 @@ def test_require_live_control_confirmation_gates_and_audits(monkeypatch):
             request=None,
         )
 
+    missing_call = _run(None)
     with pytest.raises(HTTPException) as missing:
-        asyncio.run(_run(None))
+        asyncio.run(missing_call)
     assert missing.value.status_code == 428
     assert recorded[-1]["succeeded"] is False
     assert recorded[-1]["detail"]["reason"] == "no confirmation supplied"
 
     wrong = LiveControlConfirmation(confirmed_deployment_id="dep-2")
+    mismatch_call = _run(wrong)
     with pytest.raises(HTTPException) as mismatch:
-        asyncio.run(_run(wrong))
+        asyncio.run(mismatch_call)
     assert mismatch.value.status_code == 409
     assert recorded[-1]["detail"]["reason"] == "confirmation named a different deployment"
 
@@ -252,8 +254,9 @@ def test_require_promotion_gate_raises_409_on_refusal(monkeypatch):
         raise StrategyNotPromotedError("Promotion gate refused: no promotion ledger")
 
     monkeypatch.setattr(viewer_main_module, "enforce_promotion_gate", _refuse)
+    deployment = _deployment()
     with pytest.raises(HTTPException) as refusal:
-        require_promotion_gate(_deployment(), demo_flag=False)
+        require_promotion_gate(deployment, demo_flag=False)
     assert refusal.value.status_code == 409
     assert "no promotion ledger" in refusal.value.detail
 
@@ -266,8 +269,9 @@ def test_validate_live_deployment_route_maps_value_error_to_400(monkeypatch):
         raise ValueError("route is not allowed for this account")
 
     monkeypatch.setattr(viewer_main_module, "validate_stockkit_deployment_route", _reject)
+    deployment = _deployment()
     with pytest.raises(HTTPException) as refusal:
-        validate_live_deployment_route(_deployment(), {"broker_login": "123"})
+        validate_live_deployment_route(deployment, {"broker_login": "123"})
     assert refusal.value.status_code == 400
     assert "route is not allowed" in str(refusal.value.detail)
 
@@ -450,14 +454,16 @@ def test_require_kill_switch_confirmation_gates_scope(monkeypatch):
             why="re-enables trading.",
         )
 
+    missing_call = _run(None)
     with pytest.raises(HTTPException) as missing:
-        asyncio.run(_run(None))
+        asyncio.run(missing_call)
     assert missing.value.status_code == 428
     assert recorded[-1]["target_type"] == "live_kill_switch"
     assert recorded[-1]["succeeded"] is False
 
+    mismatch_call = _run("acc-2")
     with pytest.raises(HTTPException) as mismatch:
-        asyncio.run(_run("acc-2"))
+        asyncio.run(mismatch_call)
     assert mismatch.value.status_code == 409
 
     asyncio.run(_run("acc-1"))
@@ -669,3 +675,26 @@ def test_viewer_main_keeps_private_aliases_for_moved_names():
     }
     for name, expected in aliases.items():
         assert getattr(viewer_main_module, name) is expected, name
+
+
+def test_live_control_main_collaborators_all_exist():
+    """Every ``_main().<name>`` lookup must resolve on ``viewer.main``.
+
+    ``live_control`` resolves its collaborators lazily through ``viewer.main``
+    so monkeypatching keeps working; the re-exported names there are
+    load-bearing. If one is dropped, the failure only surfaces at request
+    time, so pin the resolved set here.
+    """
+    import re
+    from pathlib import Path
+
+    import viewer.live_control as live_control
+    import viewer.main as viewer_main_module
+
+    source = Path(live_control.__file__).read_text(encoding="utf-8")
+    names = set(re.findall(r"_main\(\)\.([A-Za-z_][A-Za-z0-9_]*)", source))
+    assert names, "expected _main().<name> collaborator lookups in live_control"
+    missing = sorted(
+        name for name in names if not hasattr(viewer_main_module, name)
+    )
+    assert not missing
