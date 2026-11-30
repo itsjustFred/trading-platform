@@ -280,3 +280,20 @@ class TestPairingClassificationBoundary:
         )
         result = classify_position_fills([position])
         assert result[0].status == "partial"
+
+    def test_zero_quantity_without_callback_raises(self) -> None:
+        """A PositionFills with unset quantities and rows carrying no
+        quantity keys must not silently classify closed (mutation-style
+        latent gap in the quantity_of=None fallback)."""
+        from validation.importers._pairing import (
+            PositionFills,
+            classify_position_fills,
+        )
+
+        position = PositionFills(
+            position_id="p3",
+            entries=[{"v": 1}],
+            exits=[{"v": 1}],
+        )
+        with pytest.raises(ValueError, match="Cannot derive fill quantities"):
+            classify_position_fills([position])
