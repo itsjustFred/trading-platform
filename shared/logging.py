@@ -267,7 +267,8 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     this adds the ``mkdir`` to the same moment so the directory appears exactly
     when the first record does. ``delay`` is forced to ``True`` inside
     ``__init__`` and is not caller-configurable: an eager open here would
-    reintroduce the import-time I/O this class exists to remove.
+    reintroduce the import-time I/O this class exists to remove (passing
+    ``delay`` at all raises ``TypeError`` on the duplicate keyword).
 
     If ``_open`` fails (``LOG_DIR`` is a file or unwritable) the handler warns
     once on stderr, drops records for a cool-down window, then retries the
@@ -299,7 +300,8 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                 "_LazyRotatingFileHandler failed to force delay=True "
                 f"(got delay={getattr(self, 'delay', 'missing')!r})"
             )
-        self._warned = False
+        self._warned_open = False
+        self._warned_emit = False
         self._open_failed = False
         self._open_failed_at = 0.0
         # ``-inf`` so the first failure is never mistaken for an in-window
@@ -311,12 +313,13 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         self._had_emit_failure = False
         self._consecutive_open_failures = 0
 
-    def _warn_once(self, message: str) -> None:
+    def _warn_once(self, message: str, *, flag: str) -> None:
         # stderr bypasses the logging system: a logger here could recurse back
-        # into this same handler.
-        if not self._warned:
-            self._warned = True
-            sys.stderr.write(message)
+        # into this same handler; a dead stderr must not crash the money path.
+        if not getattr(self, flag):
+            setattr(self, flag, True)
+            with contextlib.suppress(OSError):
+                sys.stderr.write(message)
 
     def _open(self):
         try:
@@ -345,16 +348,17 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             # (write) warning from masking this distinct open failure. This is
             # the mirror of the reset in ``handleError``: each failure mode
             # clears the flag at its own window boundary so neither masks the
-            # other's first warning.
-            self._warned = False
-            self._warn_once(f"cannot open log file {self.baseFilename}: {exc}{suffix}\n")
+            # other's first warning; each mode owns its flag, so a boundary
+            # in one mode can never mask or re-arm the other's warning.
+            self._warned_open = False
+            self._warn_once(f"cannot open log file {self.baseFilename}: {exc}{suffix}\n", flag="_warned_open")
             raise
         self._consecutive_open_failures = 0
         if self._had_open_failure:
             # Recovery after an outage: report how many records the cool-down
             # windows dropped so the gap in the audit trail is visible - both
             # the open-failure drops and any write-failure drops counted by
-            # ``handleError``. Reset ``_warned`` afterwards: the recovery
+            # ``handleError``. Reset ``_warned_open`` afterwards: the recovery
             # message consumed the once-flag, and without the reset the NEXT
             # outage's first window would drop records silently for a whole
             # cool-down.
@@ -372,9 +376,10 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                     breakdown.append(f"{dropped_write} to write failures")
                 self._warn_once(
                     f"log file {self.baseFilename} recovered; {total} records "
-                    f"were dropped during the outage ({'; '.join(breakdown)})\n"
+                    f"were dropped during the outage ({'; '.join(breakdown)})\n",
+                    flag="_warned_open",
                 )
-            self._warned = False
+            self._warned_open = False
         return stream
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -390,7 +395,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                 self._dropped += 1
                 return
             self._open_failed = False
-            self._warned = False
+            self._warned_open = False
         if self.stream is None:
             # Open here so a failure is reported by _open's once-per-window
             # stderr warning instead of propagating through handleError as a
@@ -411,9 +416,10 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                 if dropped:
                     self._warn_once(
                         f"log file {self.baseFilename} recovered; "
-                        f"{dropped} records were dropped to write failures\n"
+                        f"{dropped} records were dropped to write failures\n",
+                        flag="_warned_emit",
                     )
-                self._warned = False
+                self._warned_emit = False
         super().emit(record)
 
     def handleError(self, record: logging.LogRecord) -> None:
@@ -423,17 +429,17 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         # (``logging.raiseExceptions``), bypassing the cool-down policy
         # ``_open`` failures get. Apply the same once-per-window stderr
         # warning and drop accounting instead. Open failures never reach this
-        # path (``emit`` returns before ``super().emit``); ``_warned`` is
-        # shared but each mode resets it at its own window boundary - mirror
-        # of the reset in ``_open`` - and the drop counters are per-mode so
-        # each warning reports only its own gap.
+        # path (``emit`` returns before ``super().emit``). The once-flag is
+        # per-mode (``_warned_open``/``_warned_emit``) and each mode resets
+        # only its own at its window boundary, so neither mode can mask or
+        # re-arm the other's warning; the drop counters are per-mode too.
         now = _monotonic_clock()
         window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
         if now - self._emit_failed_at < window:
             self._dropped_emit += 1
             return
         self._emit_failed_at = now
-        self._warned = False
+        self._warned_emit = False
         self._had_emit_failure = True
         dropped = self._dropped_emit
         self._dropped_emit = 1
@@ -445,7 +451,8 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         exc = sys.exc_info()[1]
         suffix = f" ({dropped} records dropped)" if dropped else ""
         self._warn_once(
-            f"cannot write log file {self.baseFilename}: {exc}{suffix}\n"
+            f"cannot write log file {self.baseFilename}: {exc}{suffix}\n",
+            flag="_warned_emit",
         )
 
 

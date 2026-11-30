@@ -119,8 +119,10 @@ def initialize_sentry(
 ) -> bool:
     """Initialize Sentry once for the current process.
 
-    Returns True when the SDK is active. A missing DSN disables Sentry unless
-    SENTRY_ENABLED=true was explicitly configured.
+    Returns True when the SDK is active for ``service_name``. A missing DSN
+    disables Sentry unless SENTRY_ENABLED=true was explicitly configured, and
+    a second call under a different service name returns False: the SDK keeps
+    the first service's tags, so the second service is not actually covered.
     """
 
     global _INITIALIZED, _INITIALIZED_SERVICE, _DISABLED_WARNED, _MISMATCH_WARNED
@@ -128,15 +130,18 @@ def initialize_sentry(
         if _INITIALIZED:
             # Single-service-per-process: the SDK keeps the first service's
             # tags, so a second caller under a different name must not pass
-            # silently - its errors would be misattributed.
-            if service_name != _INITIALIZED_SERVICE and not _MISMATCH_WARNED:
-                _MISMATCH_WARNED = True
-                get_logger("shared.sentry").warning(
-                    "initialize_sentry(%r) ignored: Sentry already initialized "
-                    "for %r; events keep the first service's tags",
-                    service_name,
-                    _INITIALIZED_SERVICE,
-                )
+            # silently - its errors would be misattributed, and True would
+            # claim coverage that does not exist for it.
+            if service_name != _INITIALIZED_SERVICE:
+                if not _MISMATCH_WARNED:
+                    _MISMATCH_WARNED = True
+                    get_logger("shared.sentry").warning(
+                        "initialize_sentry(%r) ignored: Sentry already initialized "
+                        "for %r; events keep the first service's tags",
+                        service_name,
+                        _INITIALIZED_SERVICE,
+                    )
+                return False
             return True
 
         resolved = config or SentryConfig.from_env()
