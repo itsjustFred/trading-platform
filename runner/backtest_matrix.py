@@ -46,7 +46,7 @@ from runner.engines.contract import default_signal_exit_fill_for_engine
 from runner.slippage import assert_slippage_supported
 from shared.constants import DATA_DIR
 from shared.database import save_grid_result
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.strategy_registry import (
     StrategyEntry,
     find_strategy_entry,
@@ -57,6 +57,9 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
 )
 
+# ``get_logger`` creates the file lazily now (G28); fail fast on a
+# bad ``LOG_DIR`` here instead of at the first emitted record.
+ensure_log_dir()
 logger = get_logger("runner.matrix")
 
 MATRIX_OUTPUT_DIR = DATA_DIR / "backtests" / "matrix_runner"

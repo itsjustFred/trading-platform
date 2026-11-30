@@ -48,7 +48,7 @@ from runner.stats import merge_canonical_stats
 from shared import ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.database import save_result_to_sqlite
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.models import BacktestResult, StrategyType
 from shared.strategy_registry import detect_strategy_type
 
@@ -56,6 +56,9 @@ GRID_SYMBOLS = ["XAUUSD", "SP500", "NAS100", "EURUSD", "USDJPY", "OIL"]
 GRID_TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"]
 GRID_START = "2020-01-01"
 DEFAULT_OUTPUT_DIR = DATA_DIR / "backtests" / "grid_runner"
+# ``get_logger`` creates the file lazily now (G28); fail fast on a
+# bad ``LOG_DIR`` here instead of at the first emitted record.
+ensure_log_dir()
 logger = get_logger("runner.grid")
 # One definition, in shared.constants. Kept as a module-level name because the
 # grid CLI and its tests read it from here.

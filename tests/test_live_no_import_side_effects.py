@@ -280,7 +280,27 @@ def test_an_exit_survives_a_broken_log_dir(
     import shared.logging as shared_logging
 
     monkeypatch.setattr(shared_logging, "LOG_DIR", blocker)
-    monkeypatch.setattr(shared_logging, "_loggers", {})
+    # Patching ``LOG_DIR`` alone is not enough: ``daemon``'s module-level
+    # ``logger`` (and every other already-imported module logger) holds a
+    # handler whose ``baseFilename`` was baked at import. Sabotage every
+    # existing file handler so the order path's records genuinely hit the
+    # failing open - otherwise the test passes vacuously.
+    sabotaged = []
+    for existing in shared_logging._loggers.values():  # noqa: SLF001
+        for handler in existing.handlers:
+            if isinstance(handler, shared_logging._LazyRotatingFileHandler):  # noqa: SLF001
+                monkeypatch.setattr(handler, "baseFilename", str(blocker / "dead.log"))
+                monkeypatch.setattr(handler, "stream", None)
+                sabotaged.append(handler)
+    assert sabotaged, "no file handlers to sabotage - test would be vacuous"
+    # Prove the sabotage engages before the order path runs: a record through
+    # the daemon's own logger must hit the failing open. (The happy-path order
+    # flow itself emits nothing, so this probe is what makes the broken
+    # LOG_DIR real for the test.)
+    daemon.logger.info("probe")
+    assert any(
+        handler._open_failed or handler._dropped for handler in sabotaged  # noqa: SLF001
+    )
 
     deployment = LiveDeploymentConfig(
         strategy_name="demo",
@@ -571,6 +591,8 @@ def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
         "scripts/repair_ctrader_close_attribution.py",
         "scripts/run_risk_parity_backtest.py",
         "scripts/dedupe_executions.py",
+        "runner/backtest_matrix.py",
+        "runner/backtest_grid.py",
     ):
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
         ensure_lines = [
@@ -582,6 +604,29 @@ def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
             and stmt.value.func.id == "ensure_log_dir"
         ]
         assert ensure_lines, rel
+
+    # ``live_runner.preflight`` is both a library module and a ``__main__``
+    # CLI: its ``ensure_log_dir()`` must stay inside ``main()`` (after
+    # ``parse_args``) so importing the module keeps the G28 no-side-effects
+    # contract while the CLI still fails fast on a bad ``LOG_DIR``.
+    tree = ast.parse((REPO_ROOT / "live_runner/preflight.py").read_text(encoding="utf-8"))
+    main_fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "main"
+    )
+    assert _named_call_lines(main_fn, "ensure_log_dir"), "preflight.main"
+    # And it must NOT be a module-level call (that would be an import side effect).
+    top_level_ensure = [
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+        and stmt.value.func.id == "ensure_log_dir"
+    ]
+    assert not top_level_ensure, "preflight module level"
 
 
 def test_scheduler_start_fails_fast_on_bad_log_dir_before_starting() -> None:
@@ -697,7 +742,7 @@ def test_lazy_handler_open_retry_cooldown_is_bounded() -> None:
     ``LOG_DIR`` retries ``_open`` and warns, flooding stderr."""
     import shared.logging as shared_logging
 
-    cooldown = shared_logging._LazyRotatingFileHandler._OPEN_RETRY_COOLDOWN_SECONDS  # noqa: SLF001
+    cooldown = shared_logging._LazyRotatingFileHandler._FAILURE_RETRY_COOLDOWN_SECONDS  # noqa: SLF001
     assert cooldown == 60.0
 
 
@@ -768,3 +813,4 @@ def test_lazy_handler_warns_again_on_a_second_outage(
 
     err = capsys.readouterr().err
     assert err.count("cannot open log file") == 2
+    assert err.count("recovered") == 1

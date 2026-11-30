@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -116,6 +117,7 @@ _WEBHOOK_URL_RE = re.compile(
 )
 
 _loggers: dict[str, logging.Logger] = {}
+_LOGGERS_LOCK = threading.RLock()
 _console_stream_name = "stdout"
 
 
@@ -265,14 +267,16 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     If ``_open`` fails (``LOG_DIR`` is a file or unwritable) the handler warns
     once on stderr, drops records for a cool-down window, then retries the
     open - at most one retry (and one fresh warning) per
-    ``_OPEN_RETRY_COOLDOWN_SECONDS``, so a transient failure recovers on its own while
+    ``_FAILURE_RETRY_COOLDOWN_SECONDS``, so a transient failure recovers on its own while
     a permanent one cannot spam a traceback per record. The logger's console
     ``StreamHandler`` is unaffected throughout and keeps emitting.
     """
 
     # One minute balances stderr/traceback spam against audit-trail gaps; the
     # console StreamHandler keeps emitting every record during the window.
-    _OPEN_RETRY_COOLDOWN_SECONDS = 60.0
+    # Governs both the ``_open`` retry window and the ``handleError``
+    # write-failure warning window.
+    _FAILURE_RETRY_COOLDOWN_SECONDS = 60.0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # ``delay`` is forced: without it RotatingFileHandler opens the file
@@ -351,7 +355,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         if self._open_failed:
             # Clamp the window: a zero/negative cool-down would retry (and
             # re-warn) on every record.
-            window = max(float(self._OPEN_RETRY_COOLDOWN_SECONDS), 1.0)
+            window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
             if _monotonic_clock() - self._open_failed_at < window:
                 self._dropped += 1
                 return
@@ -380,7 +384,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         # shared but each mode resets it at its own window boundary, and the
         # drop counters are per-mode so each warning reports only its own gap.
         now = _monotonic_clock()
-        window = max(float(self._OPEN_RETRY_COOLDOWN_SECONDS), 1.0)
+        window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
         if now - self._emit_failed_at < window:
             self._dropped_emit += 1
             return
@@ -404,53 +408,56 @@ def get_logger(service: str) -> logging.Logger:
     - A StreamHandler writing JSON to stdout (stderr after
       route_console_logs_to_stderr())
     """
-    if service in _loggers:
-        return _loggers[service]
+    # RLock: ``get_alert_handler``/alert helpers may reenter ``get_logger``
+    # for the alerts service on the same thread.
+    with _LOGGERS_LOCK:
+        if service in _loggers:
+            return _loggers[service]
 
-    logger = logging.getLogger(f"trading.{service}")
-    logger.propagate = False
+        logger = logging.getLogger(f"trading.{service}")
+        logger.propagate = False
 
-    level = getattr(logging, LOG_LEVEL, logging.INFO)
-    formatter = JsonFormatter()
+        level = getattr(logging, LOG_LEVEL, logging.INFO)
+        formatter = JsonFormatter()
 
-    # File handler with rotation; the file itself is created on the first
-    # emitted record (see _LazyRotatingFileHandler), not at import time.
-    # ``delay`` is forced inside the handler's ``__init__``.
-    file_handler = _LazyRotatingFileHandler(
-        LOG_DIR / f"{service}.log",
-        maxBytes=MAX_BYTES,
-        backupCount=BACKUP_COUNT,
-        encoding="utf-8",
-    )
-    file_handler.setFormatter(formatter)
-    file_handler.setLevel(level)
-    logger.addHandler(file_handler)
+        # File handler with rotation; the file itself is created on the first
+        # emitted record (see _LazyRotatingFileHandler), not at import time.
+        # ``delay`` is forced inside the handler's ``__init__``.
+        file_handler = _LazyRotatingFileHandler(
+            LOG_DIR / f"{service}.log",
+            maxBytes=MAX_BYTES,
+            backupCount=BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        file_handler.setLevel(level)
+        logger.addHandler(file_handler)
 
-    # Console handler (stdout, or stderr after route_console_logs_to_stderr())
-    stream_handler = logging.StreamHandler(stream=getattr(sys, _console_stream_name))
-    stream_handler.setFormatter(formatter)
-    stream_handler.setLevel(level)
-    stream_handler._trading_console = True  # type: ignore[attr-defined]
-    logger.addHandler(stream_handler)
+        # Console handler (stdout, or stderr after route_console_logs_to_stderr())
+        stream_handler = logging.StreamHandler(stream=getattr(sys, _console_stream_name))
+        stream_handler.setFormatter(formatter)
+        stream_handler.setLevel(level)
+        stream_handler._trading_console = True  # type: ignore[attr-defined]
+        logger.addHandler(stream_handler)
 
-    # Ops alert sink (shared/alerts.py): installed per-process by the entry
-    # point that wants alerting (today only the live daemon). Lazy import keeps
-    # this module free of an alerts -> logging -> alerts cycle.
-    from shared.alerts import get_alert_handler
+        # Ops alert sink (shared/alerts.py): installed per-process by the entry
+        # point that wants alerting (today only the live daemon). Lazy import keeps
+        # this module free of an alerts -> logging -> alerts cycle.
+        from shared.alerts import get_alert_handler
 
-    alert_handler = get_alert_handler()
-    if alert_handler is not None:
-        if alert_handler not in logger.handlers:
-            logger.addHandler(alert_handler)
-        # LOG_LEVEL now lives on the output handlers above, so `data.alert`
-        # markers below it still reach the sink; file and console output is
-        # unchanged.
-        logger.setLevel(logging.DEBUG)
-    else:
-        logger.setLevel(level)
+        alert_handler = get_alert_handler()
+        if alert_handler is not None:
+            if alert_handler not in logger.handlers:
+                logger.addHandler(alert_handler)
+            # LOG_LEVEL now lives on the output handlers above, so `data.alert`
+            # markers below it still reach the sink; file and console output is
+            # unchanged.
+            logger.setLevel(logging.DEBUG)
+        else:
+            logger.setLevel(level)
 
-    _loggers[service] = logger
-    return logger
+        _loggers[service] = logger
+        return logger
 
 
 def ensure_log_dir() -> None:
