@@ -326,7 +326,7 @@ def test_discover_configured_accounts_uses_shared_ctrader_credentials(monkeypatc
     monkeypatch.setenv("CTRADER_APP_ID", "app")
     monkeypatch.setenv("CTRADER_APP_SECRET", "secret")
     monkeypatch.setenv("CTRADER_ACCESS_TOKEN", "token")
-    monkeypatch.setattr(account_discovery, "_iter_alpaca_credentials", lambda _env: [])
+    monkeypatch.setattr(account_discovery, "_iter_alpaca_credentials_safe", lambda _env: [])
     captured: list[tuple[str, str, str]] = []
 
     async def _discover(app_id, app_secret, access_token):
