@@ -304,6 +304,21 @@ class SignalReplayAdapter:
             total += float(position.quantity) * mark
         return total
 
+    def _effective_notional_cap(self) -> float:
+        """Per-trade notional ceiling for replay sizing (fraction of equity).
+
+        An explicit ``risk_config.max_notional_per_trade`` wins, bounded by
+        the declared ``max_leverage`` (``effective_max_notional_per_trade``,
+        fail-closed 1x). Unset (``None``) means "bounded by leverage" — the
+        same rule the native engine applies (improvement-run N01 follow-up):
+        the ceiling is ``effective_max_leverage`` itself, i.e. 1.0x equity
+        when ``max_leverage`` is undeclared.
+        """
+        configured = self.risk_config.max_notional_per_trade
+        if configured is None:
+            return effective_max_leverage(self._max_leverage)
+        return effective_max_notional_per_trade(configured, self._max_leverage)
+
     def _free_margin_quantity_cap(
         self,
         *,
@@ -855,10 +870,10 @@ class SignalReplayAdapter:
                 pip_value=1.0,
                 current_exposure=exposure,
                 # #240: max_notional_per_trade may exceed 1 (leverage); the
-                # declared broker maximum bounds it, 1x when unknown.
-                max_notional_per_trade=effective_max_notional_per_trade(
-                    self.risk_config.max_notional_per_trade, self._max_leverage
-                ),
+                # declared broker maximum bounds it, 1x when unknown. Unset
+                # means "bounded by leverage" — the same rule the native
+                # engine applies (N01 follow-up).
+                max_notional_per_trade=self._effective_notional_cap(),
             )
             quantity = float(sized.position_size)
             # #240: the per-trade ceiling alone does not bound the AGGREGATE —
@@ -984,7 +999,7 @@ class SignalReplayAdapter:
             },
             initial_capital=float(self.initial_capital),
             risk_per_trade_pct=float(self.risk_config.max_risk_per_trade),
-            max_position_exposure_pct=float(self.risk_config.max_notional_per_trade),
+            max_position_exposure_pct=self.risk_config.max_notional_per_trade,
             max_leverage=self._max_leverage,
             modeling_resolution=normalized_timeframe,
             signal_exit_fill="close",
@@ -995,14 +1010,13 @@ class SignalReplayAdapter:
                 "max_risk_per_trade": float(self.risk_config.max_risk_per_trade),
                 "max_total_exposure": float(self.risk_config.max_total_exposure),
                 "max_positions": int(self.risk_config.max_positions),
-                "max_notional_per_trade": float(self.risk_config.max_notional_per_trade),
+                "max_notional_per_trade": self.risk_config.max_notional_per_trade,
                 "max_leverage": self._max_leverage,
-                # #240: the ceilings that actually bound sizing — the
-                # configured cap clamped by the declared broker maximum
-                # (1x when unknown), recorded next to the raw declarations.
-                "effective_max_notional_per_trade": effective_max_notional_per_trade(
-                    self.risk_config.max_notional_per_trade, self._max_leverage
-                ),
+                # #240: the ceilings that actually bound sizing — an explicit
+                # cap clamped by the declared broker maximum (1x when
+                # unknown), or the leverage bound itself when unset (N01
+                # follow-up), recorded next to the raw declarations.
+                "effective_max_notional_per_trade": self._effective_notional_cap(),
                 "effective_max_leverage": effective_max_leverage(self._max_leverage),
                 "signal_processor": self.signal_processor_name or None,
                 **(metadata or {}),

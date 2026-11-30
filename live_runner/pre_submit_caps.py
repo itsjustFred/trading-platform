@@ -33,7 +33,7 @@ instrument's quantity step) and the remaining caps run against the clamped
 size. An undeterminable broker maximum fails closed to 1x. The clamp is a
 backstop against a broken size, not the platform's notional policy —
 sizing caps order notional at ``max_notional_per_trade`` (default
-0.20, ``RiskConfig``), which since #240 may exceed 1: the effective
+1.0, ``RiskConfig``), which since #240 may exceed 1: the effective
 ceiling is ``min(configured, broker_max_leverage)`` with an undeterminable
 broker maximum failing closed to 1x (``risk.config.effective_max_notional_per_trade``).
 

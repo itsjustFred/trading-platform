@@ -133,6 +133,7 @@ def test_calculate_position_size_normal_case():
             max_total_exposure=0.05,
             max_positions=5,
             default_sl_atr_multiplier=2.0,
+            max_notional_per_trade=0.2,
         )
     )
     signal = TradeSignal(
@@ -155,7 +156,7 @@ def test_calculate_position_size_normal_case():
     assert sized.risk_percent == 0.01
     assert sized.risk_amount == 100.0
     # Notional cap: 50 shares * 100 = 5000 > 0.2 * 10000 -> capped at 20 shares.
-    assert sized.position_size == 20.0
+    assert sized.position_size == 20.0  # explicit max_notional_per_trade=0.2
     assert sized.decision.metadata["capped_by_notional"] is True
     assert sized.risk_reward_ratio == 2.0
     assert sized.decision is not None
@@ -477,7 +478,10 @@ def test_calculate_position_size_rejects_non_finite_inputs(
 
 def test_calculate_position_size_notional_cap_respects_entry_price():
     """The cap converts notional into quantity at the signal's own entry price."""
-    engine = RiskEngine(RiskConfig(max_risk_per_trade=0.01, max_total_exposure=0.05))
+    engine = RiskEngine(
+        RiskConfig(max_risk_per_trade=0.01, max_total_exposure=0.05,
+                   max_notional_per_trade=0.2)
+    )
     sized_high = engine.calculate_position_size(
         signal=TradeSignal(
             action="buy", symbol="HIGH", entry_price=1000.0, stop_loss=980.0,
@@ -493,7 +497,7 @@ def test_calculate_position_size_notional_cap_respects_entry_price():
         account_balance=10_000.0, pip_value=1.0, current_exposure=0.0,
     )
 
-    # Same notional ceiling (0.2 * 10k = 2000) expressed in each asset's units.
+    # Same notional ceiling (explicit 0.2 * 10k = 2000) in each asset's units.
     assert sized_high.position_size == pytest.approx(2.0)
     assert sized_low.position_size == pytest.approx(20.0)
     assert sized_high.position_size * 1000.0 == pytest.approx(
@@ -526,7 +530,10 @@ def test_calculate_position_size_notional_cap_converts_at_sub_unit_entry_price()
 def test_calculate_position_size_reports_realized_risk_when_capped():
     """risk_amount/risk_percent stay the policy figures; the realized stop-loss
     amount of the capped position is reported via metadata."""
-    engine = RiskEngine(RiskConfig(max_risk_per_trade=0.01, max_total_exposure=0.05))
+    engine = RiskEngine(
+        RiskConfig(max_risk_per_trade=0.01, max_total_exposure=0.05,
+                   max_notional_per_trade=0.2)
+    )
     signal = TradeSignal(
         action="buy", symbol="CAPPED", entry_price=100.0, stop_loss=98.0,
         take_profit=None, timeframe="1h", metadata={},
