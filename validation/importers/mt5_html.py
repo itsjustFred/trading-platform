@@ -17,6 +17,7 @@ from shared.broker_clock import BrokerClock, resolve_broker_clock
 from shared.models import Trade, TradeExit
 from validation.importers._numbers import (
     detect_decimal_comma_evidence,
+    is_ambiguous_dot_grouped,
     parse_locale_number,
 )
 from validation.importers._pairing import (
@@ -567,6 +568,16 @@ class MT5HTMLImporter(BaseImporter):
     @staticmethod
     def _locale_float(text: str, decimal_comma: bool) -> float | None:
         """Parse *text" under the detected locale, then the other convention."""
+        if decimal_comma and is_ambiguous_dot_grouped(text):
+            # "2.500" under a German-detected report is ambiguous: German
+            # thousands (2500) or ASCII decimal (2.5). Neither convention
+            # resolves it — fail closed rather than guess via fallback.
+            logger.warning(
+                "Ambiguous dot-grouped value %r under German number "
+                "locale; refusing to guess",
+                text,
+            )
+            return None
         parsed = parse_locale_number(text, decimal_comma=decimal_comma)
         if parsed is not None:
             return parsed
@@ -1380,6 +1391,16 @@ class MT5HTMLImporter(BaseImporter):
         # With a detected locale that convention is tried first and the
         # other remains as fallback for mixed-format cells; with no
         # detection ASCII is tried first (the default convention).
+        if decimal_comma is True and is_ambiguous_dot_grouped(val):
+            # Same fail-closed rule as ``_locale_float``: a bare dot-grouped
+            # cell in a German-detected report cannot be resolved safely.
+            logger.warning(
+                "Ambiguous dot-grouped cell %r in column %s under German "
+                "number locale; refusing to guess",
+                val,
+                column_name or col,
+            )
+            return default
         order = (
             (decimal_comma, not decimal_comma)
             if decimal_comma is not None

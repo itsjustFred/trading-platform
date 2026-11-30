@@ -112,6 +112,16 @@ def _split_sign(text: str | None) -> tuple[str | None, bool]:
     return (text or None), negative
 
 
+def is_ambiguous_dot_grouped(raw: str | None) -> bool:
+    """True when *raw* is a bare dot-grouped value (``"2.500"``,
+    ``"151.085"``) that the German convention refuses as ambiguous but
+    ASCII would silently read as a decimal. Callers detecting German
+    must not fall back to ASCII for these — the value is a guess either
+    way, so it has to fail closed."""
+    text = _normalise_number(raw)
+    return text is not None and _GROUPED_DOT.match(text) is not None
+
+
 def parse_locale_number(raw: str | None, decimal_comma: bool) -> float | None:
     """Parse a locale-formatted number into a float.
 

@@ -298,16 +298,15 @@ class TestGermanNumberParsing:
         # The other convention remains as fallback for mixed-format cells.
         assert I._to_float(["1,234.56"], 0, decimal_comma=True) == pytest.approx(1234.56)
 
-    def test_to_float_ambiguous_dot_group_falls_back_with_warning(self, caplog):
-        """"151.085" under German detection is ambiguous: never read as
-        151085; the ASCII fallback resolves it with a warning."""
+    def test_to_float_ambiguous_dot_group_fails_closed(self, caplog):
+        """"151.085" under German detection is ambiguous (151085 vs 151.085):
+        neither convention resolves it, so the cell is refused rather than
+        guessed via the ASCII fallback."""
         from validation.importers.mt5_html import MT5HTMLImporter as I
 
         with caplog.at_level("WARNING", logger="validation.importers.mt5_html"):
-            assert I._to_float(["151.085"], 0, decimal_comma=True) == pytest.approx(
-                151.085
-            )
-        assert "fallback" in caplog.text
+            assert I._to_float(["151.085"], 0, decimal_comma=True) is None
+        assert "Ambiguous dot-grouped" in caplog.text
 
     def test_sltp_map_parses_german_formats(self):
         ref = MT5HTMLImporter().load(
