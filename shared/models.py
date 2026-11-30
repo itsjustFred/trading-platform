@@ -32,7 +32,7 @@ from pydantic import (
 )
 
 from shared.atomic_io import write_text_atomically
-from shared.constants import VALID_TIMEFRAMES as VALID_TIMEFRAMES
+from shared.constants import VALID_TIMEFRAMES as _STORE_VALID_TIMEFRAMES
 from shared.paths import PathContainmentError, safe_join
 from shared.trailing import (
     validate_live_deployment_trailing_override,
@@ -616,9 +616,17 @@ class Portfolio(BaseModel):
 
 # ─── Timeframe constants ────────────────────────────────────────────────────
 
-# ``VALID_TIMEFRAMES`` is re-exported from ``shared.constants`` (the single
-# definition — it gained ``mn1`` for the Dukascopy pipeline, #488); a second
-# literal here silently drifted and would refuse mn1 in engine/live checks.
+# Execution vocabulary, deliberately narrower than the store's
+# ``shared.constants.VALID_TIMEFRAMES``: ``mn1`` (monthly) bars have no fixed
+# duration, and every execution-path consumer reasons in fixed seconds —
+# candle-close waits epoch-align bars, staleness budgets, bar durations and
+# embargoes are all constant-based. Monthly data is downloadable and
+# analysable but refused here until calendar-aware handling exists (#488).
+# Derived from the store set so the two cannot silently drift; a test pins
+# the exclusion.
+VALID_TIMEFRAMES = tuple(
+    tf for tf in _STORE_VALID_TIMEFRAMES if tf != "mn1"
+)
 
 VALID_DIRECTIONS = ("LONG", "SHORT")
 

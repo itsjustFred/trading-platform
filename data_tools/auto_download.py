@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[float, str], None]
 LogCallback = Callable[[str], None]
 
-TIMEFRAME_ORDER = ["tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"]
+TIMEFRAME_ORDER = [
+    "tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1",
+]
 US_INTRADAY_TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h"}
 DEFAULT_HF_INTRADAY_COVERAGE_END = "2025-07-31"
 DEFAULT_ALPACA_INTRADAY_START = "2025-07-01"
@@ -75,6 +77,9 @@ TIMEFRAME_MINUTES: dict[str, float] = {
     "4h": 240.0,
     "1d": 1440.0,
     "1w": 10080.0,
+    # Monthly bars vary 28-31 days; 30 days is the nominal spacing the
+    # coverage/density math uses (#488).
+    "mn1": 43200.0,
 }
 SEGMENT_MIN_DENSITY = 0.95
 SEGMENT_MAX_GAP_MULTIPLIER = 3.0

@@ -397,3 +397,16 @@ def test_new_discord_live_deployment_is_refused() -> None:
                 timeframe="1h",
                 **fields,
             )
+
+
+def test_execution_timeframes_are_store_set_minus_mn1() -> None:
+    """``shared.models.VALID_TIMEFRAMES`` is the execution vocabulary: every
+    store timeframe except ``mn1``, whose variable-length bars have no fixed
+    duration for the fixed-seconds consumers on the live/backtest paths
+    (#488). Derived from the store set so the two cannot drift silently;
+    this test pins the single deliberate exclusion."""
+    from shared import constants, models
+
+    assert "mn1" in constants.VALID_TIMEFRAMES
+    assert "mn1" not in models.VALID_TIMEFRAMES
+    assert set(models.VALID_TIMEFRAMES) == set(constants.VALID_TIMEFRAMES) - {"mn1"}
