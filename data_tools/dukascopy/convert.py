@@ -49,12 +49,19 @@ _PLATFORM_TO_GENESIS_TIMEFRAME = {
     "1d": "d1",
     "1w": "w1",
     "mn1": "mn1",
+    # ``monthly`` is the constants-layer alias for mn1 (TIMEFRAME_ALIASES /
+    # GRID_TIMEFRAME_ALIASES). It is not a platform token, so it is excluded
+    # from the reverse map below and pinned as an explicit alias in both
+    # directions — otherwise requests spelled "monthly" would be refused
+    # even though mn1 is served (#488).
+    "monthly": "mn1",
 }
 _GENESIS_TO_PLATFORM_TIMEFRAME = {
     genesis: platform
     for platform, genesis in _PLATFORM_TO_GENESIS_TIMEFRAME.items()
-    if platform != "sec"
+    if platform not in {"sec", "monthly"}
 }
+_GENESIS_TO_PLATFORM_TIMEFRAME["monthly"] = "mn1"
 
 
 def genesis_timeframe_spelling(timeframe: str) -> str:

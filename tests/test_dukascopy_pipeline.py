@@ -2456,3 +2456,15 @@ def test_instruments_alias_inputs_resolve_start_date_and_asset_class():
     assert instruments.start_date_for("US100") == nas100.start_tick
     assert instruments.start_date_for("NOSUCHSYM") is None
     assert pipeline.asset_class_for("US100") == "indices"
+
+
+def test_monthly_alias_maps_onto_mn1_both_directions():
+    """``monthly`` is the constants-layer alias for mn1: it must resolve to
+    the canonical genesis spelling and back to the platform token so the
+    viewer, CLI and pipeline all serve the same dataset (#488)."""
+    from data_tools.dukascopy import convert
+
+    assert convert.genesis_timeframe_spelling("monthly") == "mn1"
+    assert convert.platform_timeframe_spelling("monthly") == "mn1"
+    assert convert.genesis_spelling_known("monthly")
+    assert convert.platform_timeframe_spelling("mn1") == "mn1"
