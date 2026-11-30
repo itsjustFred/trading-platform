@@ -531,6 +531,10 @@ def _meta_report_period(meta: Any) -> tuple[datetime, datetime] | None:
         return None
     period = meta.get("report_period")
     if period is None:
+        # MT5 imports always write report_period; its absence means a
+        # stored/hand-built reference predates the field — CAGR cannot be
+        # derived, so make the gap observable.
+        logger.warning("parsed_meta has no report_period; CAGR skipped")
         return None
     if not isinstance(period, dict):
         # The importer stores {"start","end"} ISO strings; anything else is
