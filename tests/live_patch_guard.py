@@ -27,7 +27,10 @@ reader scan.
 
 A top-level ``from live_runner.daemon import _foo`` does *not* count: it binds
 the object at import time, so patching ``daemon._foo`` afterwards cannot reach
-it - exactly the silent dead patch this guard exists to catch.
+it - exactly the silent dead patch this guard exists to catch. If production
+code is ever refactored to that form the guard fails loudly; the fix is to
+repoint the patch (or keep the attribute-access form), not to widen the
+reader rule.
 
 The check is deliberately conservative: anything it cannot resolve statically
 (a ``getattr`` with a computed attribute name, an ``import_module`` with a
@@ -69,22 +72,47 @@ from _pytest.compat import NOTSET as _OMITTED
 _LIVE_RUNNER_PREFIX = "live_runner."
 _OPAQUE_ALL: Any = object()  # sentinel: an unparseable reader could read anything
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-# Reader scan only: every top-level dir with Python sources EXCEPT ``tests`` -
-# test files calling ``daemon.foo()`` must not keep a dead patch alive (see
-# module docstring). ``tests/`` is still where patches are *recorded*.
-_SCAN_DIRS = (
-    "data_tools",
-    "live_runner",
-    "risk",
-    "runner",
-    "scheduler",
-    "scripts",
-    "shared",
-    "signal_bots",
-    "strategies",
-    "validation",
-    "viewer",
-)
+# Directories never descended into while probing for Python sources (mirrors
+# the coverage test's pruning so vendored/build trees cannot produce phantom
+# scan dirs or hide real ones).
+_PROBE_SKIP_DIRS = {
+    "node_modules",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+}
+
+
+def _top_level_source_dirs() -> tuple[str, ...]:
+    """Every top-level directory that contains Python sources, derived from
+    the filesystem so a new package is covered without a manual edit.
+
+    Reader scan only: ``tests`` is excluded because test files calling
+    ``daemon.foo()`` must not keep a dead patch alive (see module docstring);
+    ``tests/`` is still where patches are *recorded*. Hidden directories are
+    excluded so ``.venv``/``.git`` cannot leak in."""
+    found = []
+    for entry in _REPO_ROOT.iterdir():
+        if (
+            not entry.is_dir()
+            or entry.name.startswith(".")
+            or entry.name == "tests"
+        ):
+            continue
+        for _dirpath, dirnames, filenames in os.walk(entry):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not d.startswith(".") and d not in _PROBE_SKIP_DIRS
+            ]
+            if any(name.endswith(".py") for name in filenames):
+                found.append(entry.name)
+                break
+    return tuple(sorted(found))
+
+
+_SCAN_DIRS = _top_level_source_dirs()
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 # Pin the pytest contract the patch recorder's arg parsing depends on: the
