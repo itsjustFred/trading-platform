@@ -42,7 +42,9 @@ variable, still counts as live.
 
 Covered mutators: ``MonkeyPatch.setattr``, ``delattr``, ``setitem`` and
 ``delitem`` (the dict mutators are recorded when the target mapping is a
-``live_runner.*`` module's ``__dict__``). Dunder targets (``__path__``,
+``live_runner.*`` module's ``__dict__``). Direct assignment
+(``daemon.foo = x``) is not a ``MonkeyPatch`` mutator and is outside the
+guard's scope. Dunder targets (``__path__``,
 ``__file__``, ...) are skipped: the import machinery and runtime read them in
 ways no static scan can see, so they can never be proven dead.
 
@@ -141,6 +143,9 @@ if (
 
 def _iter_source_files() -> list[Path]:
     files: list[Path] = []
+    # Top-level ``*.py`` files count as readers too: none exist today, but a
+    # future repo-root script must not be invisible to the read scan.
+    files.extend(_REPO_ROOT.glob("*.py"))
     for dirname in _SCAN_DIRS:
         root = _REPO_ROOT / dirname
         if root.is_dir():
