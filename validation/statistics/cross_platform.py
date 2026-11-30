@@ -530,7 +530,16 @@ def _meta_report_period(meta: Any) -> tuple[datetime, datetime] | None:
     if not isinstance(meta, dict):
         return None
     period = meta.get("report_period")
+    if period is None:
+        return None
     if not isinstance(period, dict):
+        # The importer stores {"start","end"} ISO strings; anything else is
+        # a contract drift — make it observable instead of dropping CAGR
+        # silently.
+        logger.warning(
+            "parsed_meta.report_period has unexpected shape %r; CAGR skipped",
+            type(period).__name__,
+        )
         return None
     try:
         start = _iso_to_utc(period["start"])
