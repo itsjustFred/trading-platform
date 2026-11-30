@@ -328,6 +328,10 @@ class TestGermanNumberParsing:
         assert I._locale_float("1.000,00", True) == 1000.0
         assert I._locale_float("1,000.00", False) == 1000.0
         assert I._locale_float("n/a", True) is None
+        # Bare dot-grouped under German detection is ambiguous — refused,
+        # never silently read as 151.085 or 151085 (mutation/pre-mortem pin).
+        assert I._locale_float("151.085", True) is None
+        assert I._locale_float("151.085", False) == pytest.approx(151.085)
 
     def test_coerce_stat_uses_report_locale(self):
         from validation.importers.mt5_html import MT5HTMLImporter as I
