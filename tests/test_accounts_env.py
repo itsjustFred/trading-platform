@@ -58,8 +58,12 @@ def test_resolve_path_falls_back_to_the_callers_default(tmp_path: Path) -> None:
     assert resolve_path(default=default) == default
 
 
-def test_resolve_path_falls_back_to_the_module_default(tmp_path: Path) -> None:
-    assert resolve_path() == DEFAULT_ACCOUNTS_ENV
+def test_resolve_path_requires_a_default(tmp_path: Path) -> None:
+    """``default`` is a required keyword: an optional module-default fallback
+    would let a caller silently resolve the project file instead of its own
+    configured one."""
+    with pytest.raises(TypeError):
+        resolve_path()
 
 
 def test_resolve_path_has_no_environment_override(
@@ -71,7 +75,6 @@ def test_resolve_path_has_no_environment_override(
     monkeypatch.setenv("TP_ACCOUNTS_ENV", str(tmp_path / "stale.accounts.env"))
 
     assert resolve_path(default=default) == default
-    assert resolve_path() == DEFAULT_ACCOUNTS_ENV
 
 
 # ─── loading and ${VAR} expansion ────────────────────────────────────────────

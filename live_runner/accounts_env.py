@@ -40,7 +40,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ACCOUNTS_ENV = PROJECT_ROOT / ".accounts.env"
 
 
-def resolve_path(named: Path | str | None = None, *, default: Path | str | None = None) -> Path:
+def resolve_path(named: Path | str | None = None, *, default: Path | str) -> Path:
     """The accounts-env file to use for a caller whose default is ``default``.
 
     Resolved at call time, NOT frozen as a default *argument*. ``def f(path=DEFAULT_ACCOUNTS_ENV)``
@@ -49,14 +49,16 @@ def resolve_path(named: Path | str | None = None, *, default: Path | str | None 
     to read the checkout's real credential file from a signature nobody touched.
 
     A path the caller named is used verbatim (it is the caller's own configuration); with none,
-    ``default`` wins, falling back to this module's ``DEFAULT_ACCOUNTS_ENV`` looked up at call
-    time. There is deliberately no environment override: an env var honoured by only some readers
-    gave two components different views of the accounts file, and the readers that missed it (the
-    viewer, deployment-save validation, the smoke scripts) kept trading against the project file.
+    ``default`` - which every caller passes as its module constant, looked up at call time - wins.
+    ``default`` stays REQUIRED on purpose: an optional fallback to this module's constant would let
+    a new caller silently resolve the project file instead of its own configured one. There is
+    deliberately no environment override: an env var honoured by only some readers gave two
+    components different views of the accounts file, and the readers that missed it (the viewer,
+    deployment-save validation, the smoke scripts) kept trading against the project file.
     """
     if named is not None:
         return Path(named)
-    return Path(DEFAULT_ACCOUNTS_ENV if default is None else default)
+    return Path(default)
 
 
 TRUE_BOOL_TOKENS = frozenset({"1", "true", "yes", "y", "on"})
