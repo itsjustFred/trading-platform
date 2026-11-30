@@ -157,5 +157,9 @@ def test_native_atr_nonpositive_value_is_refused(tmp_path: Path):
     strategy = tmp_path / "atr_bad.py"
     _strategy(strategy, "{'ATR': pd.Series(-1.0, index=df.index)}")
 
+    adapter = NativeAdapter()
+    config = _config(tmp_path)
+    strategy_path = str(strategy)
+
     with pytest.raises(ValueError, match="ATR value must be finite and > 0"):
-        NativeAdapter().run(_config(tmp_path), str(strategy))
+        adapter.run(config, strategy_path)

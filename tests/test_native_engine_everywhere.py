@@ -436,7 +436,8 @@ def test_normalize_strategy_output_does_not_refuse_dead_signal_keys():
     norm_entries, norm_exits, _indicators, _drawings = (
         engine._normalize_strategy_output(output, frame)
     )
-    assert norm_entries is not None and norm_exits is not None
+    assert norm_entries is not None
+    assert norm_exits is not None
 
 
 def test_valid_engines_excludes_vectorbt_and_registry_refuses_it():
