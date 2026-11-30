@@ -6609,8 +6609,8 @@ def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentCo
         # accounts-env is supplied so route resolution follows the configured
         # account labels rather than a hardcoded table.
         try:
-            from live_runner.credential_env import load_accounts_env_values
-            from live_runner.credential_env import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import load as load_accounts_env_values
 
             route_env = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
         except Exception as exc:

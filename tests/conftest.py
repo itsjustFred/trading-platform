@@ -823,12 +823,12 @@ dotenv.load_dotenv = _redirected_load_dotenv
 # value the module held at import time, so every copy is pointed at the session sandbox here,
 # before collection: patching one module's attribute leaves the others reading the real file.
 _ACCOUNTS_ENV_DEFINERS: tuple[tuple[str, str], ...] = (
+    ("live_runner.accounts_env", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.credential_env", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.account_discovery", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.ctrader_adapter", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.daemon", "DEFAULT_ACCOUNTS_ENV"),
     ("scripts.live_smoke", "DEFAULT_ACCOUNTS_ENV"),
-    ("scripts.verify_ctrader_order", "ACCOUNTS_ENV"),
     ("live_runner.test_signal_trigger", "DEFAULT_ACCOUNTS_ENV"),
     ("live_runner.loss_breaker", "_ACCOUNTS_ENV"),
 )

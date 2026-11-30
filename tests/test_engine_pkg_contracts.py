@@ -61,3 +61,4 @@ def test_engine_shim_exposes_package_public_surface():
         "runner.engine shim is missing public names from the engine package "
         f"(add them to the shim's re-exports): {missing}"
     )
+

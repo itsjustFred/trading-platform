@@ -588,6 +588,81 @@ def test_a_halted_account_without_an_adapter_is_reported(
     assert "no connected adapter" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "account_ids", [[ACCOUNT], None], ids=["provided", "default"]
+)
+def test_an_unavailable_account_is_reported_with_its_reason(
+    isolated_db_sandbox, account, caplog, account_ids
+) -> None:
+    """A caller-known adapter block is still an unenforceable halt, loudly."""
+    set_live_kill_switch(account, "flatten", actor="operator")
+
+    with caplog.at_level(logging.ERROR):
+        report = asyncio.run(
+            enforce_live_kill_switch(
+                {},
+                account_ids,
+                state=read_kill_switch_state(),
+                unavailable_account_reasons={account: "cTrader auth-blocked"},
+            )
+        )
+
+    assert report.swept == ()
+    assert report.without_adapter == (account,)
+    assert report.modes[account] is KillSwitchMode.FLATTEN
+    assert "halted in 'flatten' mode" in caplog.text
+    assert "cTrader auth-blocked" in caplog.text
+
+
+def test_an_unavailable_reason_never_adds_a_candidate(
+    isolated_db_sandbox, account
+) -> None:
+    """``unavailable_account_reasons`` annotates; it does not widen the set.
+
+    A caller that names a reason for an account outside ``account_ids`` has
+    not asked for that account to be enforced, so the halt stays unreported
+    here - the daemon avoids that by building reasons from the same reporting
+    set it passes as candidates.
+    """
+    set_live_kill_switch(account, "flatten", actor="operator")
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {},
+            [],
+            state=read_kill_switch_state(),
+            unavailable_account_reasons={account: "cTrader auth-blocked"},
+        )
+    )
+
+    assert report.swept == ()
+    assert report.unmet == ()
+    assert report.without_adapter == ()
+    assert dict(report.modes) == {}
+
+
+def test_a_blank_unavailable_reason_falls_back_to_the_generic_message(
+    isolated_db_sandbox, account, caplog
+) -> None:
+    """A whitespace-only reason is no reason: report the generic unenforceable."""
+    set_live_kill_switch(account, "flatten", actor="operator")
+
+    with caplog.at_level(logging.ERROR):
+        report = asyncio.run(
+            enforce_live_kill_switch(
+                {},
+                [account],
+                state=read_kill_switch_state(),
+                unavailable_account_reasons={account: "  "},
+            )
+        )
+
+    assert report.without_adapter == (account,)
+    assert report.modes[account] is KillSwitchMode.FLATTEN
+    assert "no connected adapter" in caplog.text
+    assert "halted in 'flatten' mode" in caplog.text
+
+
 def test_an_adapter_that_cannot_flatten_is_reported_not_swallowed(
     isolated_db_sandbox, account, caplog
 ) -> None:

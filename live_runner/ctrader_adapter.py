@@ -18,6 +18,17 @@ from uuid import UUID, uuid4
 
 import pandas as pd
 
+from live_runner.accounts_env import (
+    DEFAULT_ACCOUNTS_ENV,
+    parse_bool_env,
+    resolve_env_value,
+)
+from live_runner.accounts_env import (
+    read_file as read_accounts_env_file,
+)
+from live_runner.accounts_env import (
+    resolve_path as resolve_accounts_env_path,
+)
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     ORDER_STATE_FILLED,
@@ -37,17 +48,10 @@ from live_runner.base_adapter import (
     order_not_submitted,
     validate_live_quote_prices,
 )
-from live_runner.credential_env import (
-    parse_bool_env,
-    read_accounts_env_file,
-    resolve_accounts_env_path,
-    resolve_env_value,
-)
 from live_runner.exit_signals import ExitBelowStepError
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
-    LevelParsing,
     resolve_signal_level,
 )
 from shared import venue_calendar
@@ -94,8 +98,6 @@ from shared.money import parse_money, parse_optional
 logger = get_logger("live-runner")
 
 _ASYNCIO_REACTOR_VALIDATED = False
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ACCOUNTS_ENV = PROJECT_ROOT / ".accounts.env"
 
 
 class CTraderApiError(RuntimeError):
@@ -1380,7 +1382,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         connect_timeout_seconds: float | None = None,
         env_values: Mapping[str, str] | None = None,
     ):
-        # C1: file-first credential precedence (see credential_env).
+        # C1: file-first credential precedence (see accounts_env).
         self.app_id = app_id or resolve_env_value(env_values, "CTRADER_APP_ID")
         self.app_secret = app_secret or resolve_env_value(env_values, "CTRADER_APP_SECRET")
         self.access_token = access_token or resolve_env_value(env_values, "CTRADER_ACCESS_TOKEN")
@@ -4424,16 +4426,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         )
         request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
         request.clientOrderId = str(signal.id)
-        # One allowlist and one resolver for both levels (G19). ANY_FLOAT keeps
-        # this adapter's own leniency: it refuses non-finite and non-positive
-        # levels itself, in _resolve_relative_sl_tp, after the missing-level
-        # guard below.
-        stop_loss = resolve_signal_level(
-            metadata, SL_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-        ).price
-        take_profit = resolve_signal_level(
-            metadata, TP_METADATA_KEYS, parsing=LevelParsing.ANY_FLOAT
-        ).price
+        # One allowlist and one resolver for both levels (G19). Money parsing
+        # is the only mode (maintainer decision 2026-11-29): a boolean level
+        # refuses here instead of reaching the broker as the price 1.0, and a
+        # non-finite or non-positive level is still refused in
+        # _resolve_relative_sl_tp, after the missing-level guard below.
+        stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+        take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
         unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
         if stop_loss is None or (take_profit is None and not unbounded_tp):
             missing = [

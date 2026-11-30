@@ -369,6 +369,42 @@ def test_market_data_failure_log_carries_the_exception_and_traceback(
     assert "feed down" in str(record.exc_info[1])
 
 
+def test_bad_strategy_meta_refuses_only_that_deployment(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A strategy whose STRATEGY_META cannot be loaded is refused for that
+    deployment (ERROR, no defaults) while other deployments still trade."""
+    import logging
+
+    good_path = tmp_path / "good_strategy.py"
+    good_path.write_text(META)
+    bad_path = tmp_path / "bad_strategy.py"
+    bad_path.write_text("STRATEGY_META = object()\n")
+
+    sent, submit = _collect()
+    runner = InternalStrategyRunner(
+        submit_signal=submit,
+        load_target=lambda name: _target_for(good_path if name == "good" else bad_path),
+        load_module=lambda p, strategies_dir=None: _module_with(_entry_strategy),
+    )
+    good = _deployment()
+    good.strategy_name = "good"
+    bad = _deployment()
+    bad.strategy_name = "bad"
+    now = BASE + timedelta(seconds=70)
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [bad, good], {"acct-1": FakeAdapter()}, now=now
+            )
+        )
+
+    assert len(sent) == 1
+    assert (str(bad.id), f"strategy_load:{bad_path.stat().st_mtime_ns}") in runner._reported
+    assert "failed to load" in caplog.text
+
+
 def test_inactive_and_discord_deployments_are_skipped(tmp_path: Path) -> None:
     path = _strategy_file(tmp_path, META)
     sent, submit = _collect()

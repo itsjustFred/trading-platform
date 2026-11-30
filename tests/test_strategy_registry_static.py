@@ -599,3 +599,117 @@ def test_engine_dead_signal_keys_empty_and_clean() -> None:
         frozenset(),
         frozenset(),
     )
+
+
+def test_load_strategy_meta_strict_raises_for_source_outside_dir(tmp_path: Path) -> None:
+    """A path escaping strategies_dir is an error, not a silent {}."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir()
+    outsider = tmp_path / "outsider.py"
+    outsider.write_text("STRATEGY_META = {'name': 'Out'}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="cannot load strategy metadata"):
+        load_strategy_meta_strict(outsider, strategies_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_syntax_error(tmp_path: Path) -> None:
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "bad_syntax"
+    strategy_dir.mkdir()
+    (strategy_dir / "bad_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid Python syntax"):
+        load_strategy_meta_strict(strategy_dir / "bad_syntax.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_non_dict_literal(tmp_path: Path) -> None:
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "list_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "list_meta.py").write_text(
+        "STRATEGY_META = ['not', 'a', 'dict']\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="STRATEGY_META is not a dict"):
+        load_strategy_meta_strict(strategy_dir / "list_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_returns_empty_for_missing_file(tmp_path: Path) -> None:
+    """No file means no STRATEGY_META to drop; the engine import fails loudly."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir()
+
+    assert load_strategy_meta_strict(
+        strategies_dir / "missing.py", strategies_dir
+    ) == {}
+
+
+def test_load_strategy_meta_strict_raises_on_literal_eval_failure(tmp_path: Path) -> None:
+    """``STRATEGY_META = object()`` is present but not a literal: strict must
+    raise, not return ``{}`` and let the run proceed on overrides alone."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "call_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "call_meta.py").write_text(
+        "STRATEGY_META = object()\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="not a literal dict"):
+        load_strategy_meta_strict(strategy_dir / "call_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_augmented_assignment(tmp_path: Path) -> None:
+    """``STRATEGY_META += ...`` cannot be resolved to a literal dict — even
+    after a valid literal assignment, whose keys it would silently drop."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "aug_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "aug_meta.py").write_text(
+        "STRATEGY_META = {'a': 1}\nSTRATEGY_META += {'b': 2}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="augmented assignment"):
+        load_strategy_meta_strict(strategy_dir / "aug_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_last_assignment_wins(tmp_path: Path) -> None:
+    """A rebound STRATEGY_META resolves to the last literal, like the module."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "rebind_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "rebind_meta.py").write_text(
+        "STRATEGY_META = {'a': 1}\nSTRATEGY_META = {'b': 2}\n",
+        encoding="utf-8",
+    )
+
+    assert load_strategy_meta_strict(
+        strategy_dir / "rebind_meta.py", strategy_dir
+    ) == {"b": 2}
+
+
+def test_lenient_and_strict_meta_readers_agree_on_valid_sources(tmp_path: Path) -> None:
+    """Both readers share ``_strategy_meta_statements``: on a resolvable
+    literal they must return the same metadata, or listing-time and
+    run-time parameter defaults would disagree."""
+    from shared.strategy_registry import load_strategy_meta, load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "agree_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "agree_meta.py").write_text(
+        "STRATEGY_META: dict = {'a': 1}\nSTRATEGY_META = {'b': 2}\n",
+        encoding="utf-8",
+    )
+    path = strategy_dir / "agree_meta.py"
+
+    assert load_strategy_meta(path, strategy_dir) == {"b": 2}
+    assert load_strategy_meta_strict(path, strategy_dir) == {"b": 2}

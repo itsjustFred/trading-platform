@@ -4416,7 +4416,10 @@ def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
     assert item["sharpe_ratio"] == 7.777
     assert item["cagr"] == 3.45
     assert item["max_drawdown_pct"] == 23.45
-    assert item["net_profit"] == 0.0
+    # The metadata payload never carries total_pnl, so net_profit is
+    # honestly null rather than a fabricated 0.0; net_profit_pct still comes
+    # from the measured total_return.
+    assert item["net_profit"] is None
     assert item["net_profit_pct"] == 1.23
     assert item["psr"] == pytest.approx(0.8123, abs=1e-4)
     assert item["p_value"] == pytest.approx(0.012345, abs=1e-6)
@@ -4476,6 +4479,272 @@ def test_backtests_list_filters_and_sorts_new_stat_fields(viewer_client, monkeyp
     payload = resp.json()
     assert payload["total"] == 1
     assert payload["items"][0]["id"] == "bt-a"
+
+
+def test_backtests_list_sorts_unmeasured_metrics_last_in_both_directions(
+    viewer_client, monkeypatch
+):
+    """A null sharpe_ratio is 'not measured', not a measured 0: it sorts after
+    every measured value ascending AND descending."""
+    import viewer.main as viewer_app_module
+
+    def _row(row_id: str, sharpe: float | None) -> dict:
+        return {
+            "id": row_id,
+            "engine": "vectorbt",
+            "strategy_name": row_id,
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "total_return": 0.10,
+            "cagr": 0.08,
+            "sharpe_ratio": sharpe,
+            "psr": 0.5,
+            "p_value": 0.2,
+            "max_drawdown": -0.10,
+            "trade_count": 5,
+            "created_at": "2026-03-07T15:00:00Z",
+        }
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "list_backtest_metadata_rows",
+        lambda: [
+            _row("bt-unknown", None),
+            _row("bt-neg", -0.5),
+            _row("bt-pos", 0.2),
+        ],
+    )
+    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
+        viewer_app_module._BACKTEST_META_CACHE.clear()
+
+    desc = viewer_client.get("/api/backtests?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    assert [item["id"] for item in desc.json()["items"]] == [
+        "bt-pos",
+        "bt-neg",
+        "bt-unknown",
+    ]
+
+    asc = viewer_client.get("/api/backtests?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [item["id"] for item in asc.json()["items"]] == [
+        "bt-neg",
+        "bt-pos",
+        "bt-unknown",
+    ]
+
+
+def test_measured_sort_field_sets_cover_every_numeric_sort_field():
+    """A new numeric sort field must join the measured-last sets, or it would
+    sort an unmeasured ``None`` as a fabricated 0/string."""
+    import viewer.main as viewer_app_module
+
+    assert viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS == {
+        "trade_count",
+        "win_rate",
+        "total_return",
+        "sharpe_ratio",
+        "cagr",
+        "psr",
+        "p_value",
+        "max_drawdown",
+    }
+    assert viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS == {
+        "trade_count",
+        "total_return",
+        "sharpe_ratio",
+        "psr",
+        "p_value",
+        "cagr",
+        "max_drawdown",
+        "win_rate",
+    }
+    # The sort-key branches must treat every measured field numerically: a
+    # field added to a set but missed by its key function would fall through
+    # to the string branch and mis-classify nulls.
+    for field in viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS:
+        assert not isinstance(
+            viewer_app_module._backtest_sort_key({}, field), str
+        ), field
+    for field in viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS:
+        assert not isinstance(
+            viewer_app_module._portfolio_sort_key({}, field), str
+        ), field
+
+
+def test_measured_sort_fields_match_published_payload_keys():
+    """Every measured sort field must be a key its producer actually emits.
+
+    The allow-list pins above guard drift in the sets themselves; this pins
+    parity with the payloads the sort reads — a field the producer never
+    publishes would sort every row as unmeasured, and a published metric
+    missing from the set sorts its nulls as fabricated zeroes.
+    """
+    import viewer.main as viewer_app_module
+    from shared import database as shared_database
+
+    portfolio_summary = viewer_app_module._portfolio_summary_from_payload(
+        {
+            "id": "pf-parity",
+            "name": "parity",
+            "components": [],
+            "combined_stats": {},
+            "trades": [],
+        }
+    )
+    assert (
+        viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS
+        <= set(portfolio_summary)
+    )
+
+    backtest_row = shared_database._backtest_metadata_payload(
+        SimpleNamespace(
+            id="bt-parity",
+            engine="vectorbt",
+            strategies=["Parity"],
+            notes="",
+            tags_json=[],
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+            stats={},
+            backtest_start=None,
+            backtest_end=None,
+            created_at=None,
+            equity_curve=[],
+        ),
+        3,
+    )
+    assert (
+        viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS <= set(backtest_row)
+    )
+
+
+def test_portfolio_list_preserves_unmeasured_metrics_as_null(
+    viewer_client, monkeypatch, tmp_path
+):
+    """combined_stats nulls must reach the list payload as null.
+
+    ``_safe_float(stats.get(key), 0.0)`` used to publish a fabricated 0.0, so
+    an unmeasured Sharpe/CAGR sorted as a measured zero instead of last.
+    """
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "pf-unmeasured.json").write_text(
+        json.dumps(
+            {
+                "id": "pf-unmeasured",
+                "name": "Unmeasured",
+                "created_at": "2026-03-07T15:00:00Z",
+                "account_capital": 100000.0,
+                "components": [],
+                "trades": [],
+                "combined_stats": {
+                    "sharpe": None,
+                    "sortino": None,
+                    "cagr": None,
+                    "max_drawdown": None,
+                    "net_profit": None,
+                    "win_rate": None,
+                    "total_return": None,
+                    "psr": None,
+                    "p_value": None,
+                    "undefined_metrics": [
+                        "sharpe_ratio",
+                        "cagr",
+                        "max_drawdown_pct",
+                        "total_return",
+                        "total_pnl",
+                        "win_rate",
+                        "psr",
+                        "p_value",
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (portfolios_dir / "pf-measured.json").write_text(
+        json.dumps(
+            {
+                "id": "pf-measured",
+                "name": "Measured",
+                "created_at": "2026-03-08T15:00:00Z",
+                "account_capital": 100000.0,
+                "components": [],
+                "trades": [],
+                "combined_stats": {
+                    "sharpe": 0.5,
+                    "cagr": 0.1,
+                    "max_drawdown": -0.2,
+                    "net_profit": 1000.0,
+                    "win_rate": 0.6,
+                    "total_return": 0.1,
+                    "psr": 0.9,
+                    "p_value": 0.04,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    desc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    rows = desc.json()
+    assert [row["id"] for row in rows] == ["pf-measured", "pf-unmeasured"]
+
+    asc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [row["id"] for row in asc.json()] == ["pf-measured", "pf-unmeasured"]
+
+    unmeasured = next(row for row in rows if row["id"] == "pf-unmeasured")
+    for key in (
+        "sharpe_ratio",
+        "sharpe",
+        "cagr",
+        "max_drawdown",
+        "max_drawdown_pct",
+        "total_return",
+        "win_rate",
+        "net_profit",
+        "net_profit_pct",
+        "p_value",
+    ):
+        assert unmeasured[key] is None, key
+
+
+def test_backtests_run_returns_400_for_unloadable_strategy_meta(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A strategy whose STRATEGY_META cannot be loaded is a client-fixable
+    refusal (400), not a 500 — resolve_strategy_parameters now fails loud."""
+    import viewer.main as viewer_app_module
+
+    bad_strategy = tmp_path / "bad_meta_strategy.py"
+    bad_strategy.write_text("STRATEGY_META = object()\n", encoding="utf-8")
+    monkeypatch.setattr(
+        viewer_app_module, "_strategy_path", lambda _name: bad_strategy
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "bad_meta_strategy.py",
+            "engine": "native",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "parameters": {},
+        },
+    )
+    assert response.status_code == 400
+    assert "cannot load strategy metadata" in response.json()["detail"]
 
 
 def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatch):
@@ -5413,7 +5682,199 @@ def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, mon
     assert row["return_contribution"] == pytest.approx(0.09, abs=1e-9)
     assert row["drawdown_contribution"] == pytest.approx(0.06, abs=1e-9)
     assert row["cagr"] == pytest.approx(0.24, abs=1e-9)
+    assert row["total_return"] == pytest.approx(0.18, abs=1e-9)
     assert row["trade_count"] == 1
+
+
+def test_portfolio_contributions_keep_unmeasured_metrics_null(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A component whose sharpe_ratio is undefined must not average in as 0."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "portfolio-contrib-unknown.json").write_text(
+        json.dumps(
+            {
+                "id": "portfolio-contrib-unknown",
+                "name": "Unknown Metrics",
+                "account_capital": 100000.0,
+                "components": [
+                    {
+                        "component_id": "component-unknown",
+                        "strategy_name": "Unknown Strat",
+                        "symbol": "AAPL",
+                        "timeframe": "1h",
+                        "weight": 1.0,
+                        "risk_config": {},
+                        "settings": {},
+                        "backtest_id": "unknown-backtest",
+                    }
+                ],
+                "trades": [],
+                "combined_stats": {"total_return": 0.1, "max_drawdown": 0.1},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_load_result",
+        lambda backtest_id: (
+            SimpleNamespace(stats={}, trades=[]) if backtest_id == "unknown-backtest" else None
+        ),
+    )
+    monkeypatch.setattr(
+        viewer_app_module.legacy_viewer,
+        "_canonical_stats_from_result",
+        lambda _result: {
+            "total_return": 0.1,
+            "max_drawdown_pct": 0.1,
+            "sharpe_ratio": None,
+            "undefined_metrics": ["sharpe_ratio"],
+            "psr": None,
+            "p_value": None,
+            "win_rate": 0.5,
+            "cagr": 0.2,
+        },
+    )
+
+    response = viewer_client.get(
+        "/api/portfolios/portfolio-contrib-unknown/contributions?group_by=strategy"
+    )
+    assert response.status_code == 200
+    row = response.json()[0]
+    assert row["sharpe_ratio"] is None
+    assert row["psr"] is None
+    assert row["p_value"] is None
+    assert row["cagr"] == pytest.approx(0.2, abs=1e-9)
+    assert row["win_rate"] == pytest.approx(50.0, abs=1e-9)
+
+
+def test_portfolio_contributions_without_backtest_publish_null_metrics(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A component with no linked backtest has *unmeasured* metrics: the fold
+    must publish null, not the fabricated 0.0/1.0 defaults."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "portfolio-contrib-unlinked.json").write_text(
+        json.dumps(
+            {
+                "id": "portfolio-contrib-unlinked",
+                "name": "Unlinked",
+                "account_capital": 100000.0,
+                "components": [
+                    {
+                        "component_id": "component-unlinked",
+                        "strategy_name": "Unlinked Strat",
+                        "symbol": "AAPL",
+                        "timeframe": "1h",
+                        "weight": 1.0,
+                        "risk_config": {},
+                        "settings": {},
+                    }
+                ],
+                "trades": [],
+                "combined_stats": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    response = viewer_client.get(
+        "/api/portfolios/portfolio-contrib-unlinked/contributions?group_by=strategy"
+    )
+    assert response.status_code == 200
+    row = response.json()[0]
+    for key in ("sharpe_ratio", "psr", "p_value", "max_drawdown", "cagr", "total_return"):
+        assert row[key] is None, key
+
+
+def test_contribution_payload_publishes_every_foldable_metric():
+    """``_FOLDABLE_CONTRIBUTION_METRICS`` and the payload keys must not drift.
+
+    The frontend ``NUMERIC_CONTRIBUTION_SORT_KEYS`` mirrors these published
+    fields; a metric folded but never published (or published under a new
+    name) would silently fall out of the measured-last sort contract.
+    """
+    import viewer.main as viewer_app_module
+
+    bucket = viewer_app_module._new_contribution_bucket(
+        normalized_group="strategy",
+        key="strategy",
+        component_id="component-1",
+        strategy_name="Strat",
+        symbol="",
+        timeframe="",
+    )
+    payload = viewer_app_module._portfolio_contribution_payload(
+        bucket,
+        group="strategy",
+        total_return=1.0,
+        total_drawdown=1.0,
+        total_pnl=1.0,
+    )
+    for metric in viewer_app_module._FOLDABLE_CONTRIBUTION_METRICS:
+        assert metric in payload, metric
+        # An empty bucket measured nothing: every folded metric is null.
+        assert payload[metric] is None, metric
+
+
+def test_portfolios_list_sorts_unmeasured_metrics_last_in_both_directions(
+    viewer_client, monkeypatch
+):
+    """A portfolio summary with sharpe_ratio null sorts after every measured
+    value ascending AND descending — never as a fabricated 0."""
+    import viewer.main as viewer_app_module
+
+    def _row(row_id: str, sharpe: float | None) -> dict:
+        return {
+            "id": row_id,
+            "name": row_id,
+            "created_at": "2026-03-07T15:00:00Z",
+            "sharpe_ratio": sharpe,
+        }
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_snapshot_portfolio_meta_cache",
+        lambda: [
+            _row("pf-unknown", None),
+            _row("pf-neg", -0.5),
+            _row("pf-pos", 0.2),
+        ],
+    )
+
+    desc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    assert [item["id"] for item in desc.json()] == [
+        "pf-pos",
+        "pf-neg",
+        "pf-unknown",
+    ]
+
+    asc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [item["id"] for item in asc.json()] == [
+        "pf-neg",
+        "pf-pos",
+        "pf-unknown",
+    ]
 
 
 def test_remove_empty_portfolios_endpoint_removes_only_empty(viewer_client, monkeypatch, tmp_path):

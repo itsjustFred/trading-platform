@@ -66,6 +66,7 @@ export function CreateBacktestModal({
   const [end, setEnd] = useState("");
   const [capital, setCapital] = useState("100000");
   const [riskPct, setRiskPct] = useState("");
+  const [maxPositionPct, setMaxPositionPct] = useState("");
   const [maxLeverage, setMaxLeverage] = useState("1.0");
   const [modelingResolution, setModelingResolution] = useState<string>("1d");
   const [strategyParameters, setStrategyParameters] = useState<Record<string, string>>({});
@@ -230,6 +231,16 @@ export function CreateBacktestModal({
         return;
       }
 
+      let positionPctValue: number | undefined;
+      if (maxPositionPct.trim() !== "") {
+        positionPctValue = Number.parseFloat(maxPositionPct);
+        if (!Number.isFinite(positionPctValue) || positionPctValue <= 0) {
+          setError("Max position notional must be a positive number");
+          setRunning(false);
+          return;
+        }
+      }
+
       const res = await runBacktest({
         strategy,
         engine,
@@ -239,6 +250,7 @@ export function CreateBacktestModal({
         end,
         capital: Number.parseFloat(capital),
         risk_per_trade_pct: riskPct ? Number.parseFloat(riskPct) / 100 : undefined,
+        max_position_pct: positionPctValue,
         max_leverage: leverageValue,
         modeling_resolution: modelingResolution,
         parameters: parameterPayload,
@@ -429,6 +441,30 @@ export function CreateBacktestModal({
             }}
           >
             Max loss per trade as % of equity. Empty = all-in sizing.
+          </div>
+        </div>
+
+        {/* Max Position Notional (× equity) */}
+        <div>
+          <label style={labelStyle}>Max Position Notional (× equity)</label>
+          <input
+            type="number"
+            value={maxPositionPct}
+            onChange={(e) => setMaxPositionPct(e.target.value)}
+            placeholder="e.g. 1 for 100% — leave empty for leverage bound"
+            step="0.1"
+            min="0.1"
+            style={inputStyle}
+          />
+          <div
+            style={{
+              fontSize: "0.7rem",
+              color: "var(--color-text-muted)",
+              marginTop: "2px",
+            }}
+          >
+            Per-position notional ceiling as a multiple of equity. Empty =
+            bounded by max leverage.
           </div>
         </div>
 

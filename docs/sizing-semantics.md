@@ -63,13 +63,21 @@ documented here.
 ## Engine mapping
 
 - **pynecore**: `max_position_exposure_pct` caps the per-position
-  notional (`equity × max_position_exposure_pct`); asset-class defaults apply
-  when unset (equities 100%, other 20%). `risk_per_trade_pct` sizes from the
-  stop distance; the position is filled up to the cap, never beyond.
+  notional (`equity × max_position_exposure_pct`); when unset a single 100%
+  default applies on every asset class — `DEFAULT_MAX_NOTIONAL_PER_TRADE`,
+  the same constant the live path resolves `RiskConfig.max_notional_per_trade`
+  to (improvement-run N01, maintainer decision 2026-11-29; the
+  earlier equities-100%/other-20% asset-class split is gone).
+  `risk_per_trade_pct` sizes from the stop distance; the position is filled
+  up to the cap, never beyond.
 - **native (`TradeEngine`)**: the flag caps one position's notional at
-  realized cash `× max_position_exposure_pct`; the aggregate `RiskConfig.max_total_exposure`
+  realized cash `× max_position_exposure_pct`; **unset means "bounded by
+  `max_leverage`"** — the maintainer-decided semantics (improvement-run N01
+  follow-up): 1.0x equity when leverage is unset/1, up to `max_leverage`x
+  when declared, so notional above 100% of equity needs no explicit value.
+  An explicit value always wins. The aggregate `RiskConfig.max_total_exposure`
   remains the risk engine default (`0.05`). `max_leverage` is an independent
-  ceiling, so an omitted position cap preserves the native leverage behavior.
+  ceiling.
   Since #347 the leverage check is MT5-style: the order's margin
   (notional / `max_leverage`) must fit **free margin** — mark-to-market
   equity minus the margin already used by open positions — and an order that
@@ -116,7 +124,17 @@ documented here.
   equity-proportional and re-scaled.
 - **signal replay / live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
-  `RiskConfig.max_total_exposure`.
+  `RiskConfig.max_total_exposure`. `RiskConfig.max_notional_per_trade`
+  stays `None` when unset and each path resolves it: live deployments take
+  `DEFAULT_MAX_NOTIONAL_PER_TRADE` (1.0) clamped by the broker maximum via
+  `effective_max_notional_per_trade`; signal replay takes the declared
+  `max_leverage` bound (`effective_max_leverage`, fail-closed 1x) — the
+  same "bounded by leverage" rule the native engine applies.
+  **Direct `RiskEngine` callers** (signal bots, external integrations) that
+  pass no `max_notional_per_trade` caller ceiling and leave the config unset
+  resolve to `DEFAULT_MAX_NOTIONAL_PER_TRADE` (1.0) — the fail-closed
+  fallback inside `calculate_position_size`; callers wanting the leverage
+  bound must pass `math.inf` or the resolved leverage explicitly.
   Signal replay additionally applies the same aggregate free-margin rule
   as the native engine (#240/#347): total open notional — each position
   marked at its symbol's latest close — may not exceed
