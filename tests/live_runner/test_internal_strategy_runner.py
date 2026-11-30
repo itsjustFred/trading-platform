@@ -2597,7 +2597,7 @@ def test_entry_cancel_unreadable_outcome_buckets_is_an_error(
 
         return _BrokenBucketAdapter()
 
-    for bucket in (1, 0):
+    for bucket in (1, 0, ""):
         outcome = ControlOutcome(completed=1, failed=bucket)
         monkeypatch.setattr(
             runner_mod,

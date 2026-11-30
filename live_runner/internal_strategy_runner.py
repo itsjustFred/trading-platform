@@ -822,20 +822,21 @@ class InternalStrategyRunner:
                 level="error",
             )
             return
+
+        def _bucket(value: Any) -> tuple[Any, ...]:
+            if value is None:
+                return ()
+            if isinstance(value, (str, bytes)):
+                raise TypeError(
+                    "cancel outcome bucket is not iterable: "
+                    f"{type(value).__name__}"
+                )
+            return tuple(value)
+
         try:
-            unidentified = (
-                tuple(outcome.unidentified)
-                if outcome.unidentified is not None
-                else ()
-            )
-            failed = (
-                tuple(outcome.failed) if outcome.failed is not None else ()
-            )
-            pending_cancel = (
-                tuple(outcome.pending_cancel)
-                if outcome.pending_cancel is not None
-                else ()
-            )
+            unidentified = _bucket(outcome.unidentified)
+            failed = _bucket(outcome.failed)
+            pending_cancel = _bucket(outcome.pending_cancel)
         except Exception as exc:  # except-kind: money-decision
             self._report_once(
                 deployment_id,
