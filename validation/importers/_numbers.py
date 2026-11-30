@@ -98,13 +98,12 @@ def _split_ascii(text: str, last_dot: int) -> tuple[str, str] | None:
         return digits, decimal
     if last_dot == -1:
         # No dot: a comma-grouped integer ("1,234", "12,345,678") is
-        # thousands under this convention, not a decimal mark.
+        # thousands under this convention. Any other comma is not a valid
+        # ASCII decimal mark — reject it so callers fall back to the
+        # detected convention observably instead of guessing 1,5 -> 1.5.
         if _COMMA_GROUPED.match(text):
             return text.replace(",", ""), ""
-        if text.count(",") != 1:
-            return None
-        digits, _, decimal = text.partition(",")
-        return digits, decimal
+        return None
 
 
 def _split_sign(text: str | None) -> tuple[str | None, bool]:

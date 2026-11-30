@@ -1369,7 +1369,9 @@ class TestMutationSurvivorGuards:
 
         assert parse_locale_number("1,234", decimal_comma=False) == 1234.0
         assert parse_locale_number("12,345,678", decimal_comma=False) == 12345678.0
-        # Non-grouped single comma keeps the lenient decimal reading.
-        assert parse_locale_number("1,5", decimal_comma=False) == 1.5
+        # A non-grouped comma is not a valid ASCII decimal mark — rejected
+        # so the locale fallback handles it observably.
+        assert parse_locale_number("1,5", decimal_comma=False) is None
+        assert parse_locale_number("1,2345", decimal_comma=False) is None
         # German mode is unaffected: comma stays the decimal mark.
         assert parse_locale_number("1,234", decimal_comma=True) == 1.234
