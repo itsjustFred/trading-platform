@@ -939,6 +939,174 @@ def test_data_endpoints_read_fast_date_ranges_without_catalog(viewer_client, tmp
     ]
 
 
+def test_data_overview_reads_each_manifest_once_without_parquet_opens(
+    viewer_client, monkeypatch, tmp_path
+):
+    """The overview listing must not scale manifest/parquet reads by datasets.
+
+    A few thousand manifest-declared datasets used to cost one full manifest
+    re-read (and one parquet footer open) *per file* through
+    ``segment_for_path``/``entry_for_path``. The build must read each source
+    manifest O(1) times and take rows/first/last from the manifest instead of
+    opening every parquet file.
+    """
+    import pyarrow.parquet as pq
+
+    import viewer.main as viewer_app_module
+
+    dataset_count = 1500
+    source = "bulk"
+    seed_dir = tmp_path / "ohlcv" / source / "SEED"
+    seed_dir.mkdir(parents=True)
+    seed_path = seed_dir / "SEED_H1.parquet"
+    pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=4, freq="h", tz="UTC"),
+            "open": [1.0] * 4,
+            "high": [1.0] * 4,
+            "low": [1.0] * 4,
+            "close": [1.0] * 4,
+            "volume": [1.0] * 4,
+        }
+    ).to_parquet(seed_path, index=False)
+
+    manifest: dict[str, dict] = {
+        "SEED": {
+            "asset_class": "equity",
+            "region": "",
+            "source_symbol": "SEED",
+            "files": {
+                "SEED_H1.parquet": {
+                    "rows": 4,
+                    "first": "2024-01-01 00:00:00+00:00",
+                    "last": "2024-01-01 03:00:00+00:00",
+                }
+            },
+        }
+    }
+    for index in range(dataset_count):
+        symbol = f"SYM{index:04d}"
+        symbol_dir = tmp_path / "ohlcv" / source / symbol
+        symbol_dir.mkdir(parents=True)
+        os.link(seed_path, symbol_dir / f"{symbol}_H1.parquet")
+        manifest[symbol] = {
+            "asset_class": "equity",
+            "region": "",
+            "source_symbol": symbol,
+            "files": {
+                f"{symbol}_H1.parquet": {
+                    "rows": 4,
+                    "first": "2024-01-01 00:00:00+00:00",
+                    "last": "2024-01-01 03:00:00+00:00",
+                }
+            },
+        }
+    ohlcv_store.write_manifest(tmp_path, source, manifest)
+
+    manifest_calls: list[str] = []
+    # ``_manifest_payload`` is new in this change; on main the wrapper is
+    # simply not installed and the parquet-open assertion below is what
+    # fails — a behavioural signal, not an AttributeError.
+    real_manifest_payload = getattr(ohlcv_store, "_manifest_payload", None)
+
+    if real_manifest_payload is not None:
+
+        def counting_manifest_payload(data_root, src):
+            manifest_calls.append(str(src))
+            return real_manifest_payload(data_root, src)
+
+        monkeypatch.setattr(
+            ohlcv_store, "_manifest_payload", counting_manifest_payload
+        )
+
+    parquet_opens: list[object] = []
+    real_parquet_file = pq.ParquetFile
+
+    class CountingParquetFile(real_parquet_file):
+        def __init__(self, *args, **kwargs):
+            parquet_opens.append(args[0] if args else kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", CountingParquetFile)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+
+    payload = viewer_app_module._get_data_views()
+
+    assert payload["overview_categories"]
+    assert len(manifest_calls) <= 10, (
+        f"overview build loaded the manifest payload {len(manifest_calls)} times "
+        f"for {dataset_count + 1} datasets in one source"
+    )
+    assert not parquet_opens, (
+        f"overview build opened {len(parquet_opens)} parquet files "
+        f"for {dataset_count + 1} manifest-declared datasets"
+    )
+
+
+def test_data_scan_reads_parquet_footer_when_file_is_newer_than_manifest(
+    monkeypatch, tmp_path
+):
+    """Manifest stats are trusted only while the parquet is not newer.
+
+    A parquet rewritten after its manifest was published must be
+    re-summarised from the footer — serving the manifest's rows/first/last
+    would report stale coverage for the file actually on disk.
+    """
+    import viewer.main as viewer_app_module
+
+    stale = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2024-03-01T09:30:00Z", "2024-03-02T09:30:00Z"], utc=True
+            ),
+            "open": [100.0, 101.0],
+            "high": [101.0, 102.0],
+            "low": [99.0, 100.0],
+            "close": [100.5, 101.5],
+            "volume": [10, 11],
+        }
+    )
+    parquet_path = _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1d", stale)
+
+    fresh = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2025-06-01T09:30:00Z",
+                    "2025-06-02T09:30:00Z",
+                    "2025-06-03T09:30:00Z",
+                    "2025-06-04T09:30:00Z",
+                    "2025-06-05T09:30:00Z",
+                ],
+                utc=True,
+            ),
+            "open": [200.0] * 5,
+            "high": [201.0] * 5,
+            "low": [199.0] * 5,
+            "close": [200.5] * 5,
+            "volume": [20] * 5,
+        }
+    )
+    fresh.to_parquet(parquet_path, index=False)
+
+    # Make the rewrite deterministically newer than the manifest that
+    # declared the stale stats.
+    manifest_mtime_ns = os.stat(
+        ohlcv_store.manifest_path(tmp_path, "test_source")
+    ).st_mtime_ns
+    file_stat = os.stat(parquet_path)
+    os.utime(parquet_path, ns=(file_stat.st_atime_ns, manifest_mtime_ns + 1))
+
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+
+    entries = viewer_app_module._scan_single_file_ohlcv_entries({})
+
+    assert len(entries) == 1
+    assert entries[0]["rows"] == 5
+    assert entries[0]["start"] == "2025-06-01"
+    assert entries[0]["end"] == "2025-06-05"
+
+
 def test_data_endpoints_reuse_catalog_summary_for_unchanged_files(
     viewer_client, monkeypatch, tmp_path
 ):

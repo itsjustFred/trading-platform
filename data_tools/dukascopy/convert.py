@@ -330,6 +330,10 @@ def file_entry(df: pd.DataFrame) -> dict:
         "rows": len(df),
         "first": str(df.timestamp.iloc[0]),
         "last": str(df.timestamp.iloc[-1]),
+        # Stored so manifest-driven listings can report the schema (e.g. the
+        # viewer's two-sided ``bid_*``/``ask_*`` marker) without opening the
+        # parquet (#507/#488).
+        "columns": [str(c) for c in df.columns],
     }
 
 

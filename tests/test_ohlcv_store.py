@@ -836,3 +836,82 @@ class TestAssetClassNormalization:
         assert resolve_slippage_model(
             {}, asset_class=forex.asset_class
         ).describe() == resolve_slippage_model({}, asset_class="forex").describe()
+
+
+class TestSharedManifestPayload:
+    """``_manifest_payload`` is cached process-wide; nothing may leak edits.
+
+    ``read_manifest`` hands out a private deep copy, and the manifest
+    read-modify-write in ``write_frame``/``register_file`` works on a copy —
+    a failed write must leave the shared cache exactly as it was.
+    """
+
+    def test_read_manifest_nested_edits_do_not_reach_the_cache(
+        self, tmp_path: Path
+    ) -> None:
+        _write(tmp_path)
+        manifest = ohlcv_store.read_manifest(tmp_path, "testsrc")
+        files = manifest["TEST"]["files"]
+        files["TEST_H1.parquet"]["rows"] = 999
+        files["TEST_H1_2024_01.parquet"] = {
+            "rows": 7,
+            "first": "2024-01-01",
+            "last": "2024-01-07",
+        }
+        manifest["TEST"]["asset_class"] = "crypto"
+
+        entry = ohlcv_store.find_dataset(tmp_path, "TEST", "1h")
+        assert entry is not None
+        assert entry.rows == 4
+        assert entry.asset_class == "equity"
+        assert set(entry.file_stats) == {"TEST_H1.parquet"}
+
+        fresh = ohlcv_store.read_manifest(tmp_path, "testsrc")
+        assert fresh["TEST"]["files"]["TEST_H1.parquet"]["rows"] == 4
+        assert "TEST_H1_2024_01.parquet" not in fresh["TEST"]["files"]
+        assert fresh["TEST"]["asset_class"] == "equity"
+
+    def test_failed_write_frame_does_not_corrupt_the_cached_manifest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The parquet lands before the manifest update; if ``write_manifest``
+        then fails, the on-disk manifest (and its cache stamp) is unchanged,
+        so the shared payload must not have been edited in place — every
+        reader would otherwise see a dataset the manifest never declared."""
+        _write(tmp_path)
+
+        def _fail_write(*args, **kwargs):
+            raise OSError("simulated manifest write failure")
+
+        monkeypatch.setattr(ohlcv_store, "write_manifest", _fail_write)
+
+        with pytest.raises(OSError, match="simulated"):
+            _write(tmp_path, timeframe="1d")
+
+        # The orphaned parquet is on disk but must stay undeclared.
+        assert ohlcv_store.find_dataset(tmp_path, "TEST", "1d") is None
+        assert ohlcv_store.find_dataset(tmp_path, "TEST", "1h") is not None
+        manifest = ohlcv_store.read_manifest(tmp_path, "testsrc")
+        assert set(manifest["TEST"]["files"]) == {"TEST_H1.parquet"}
+
+    def test_failed_register_file_does_not_corrupt_the_cached_manifest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write(tmp_path)
+        target = ohlcv_store.data_path(tmp_path, "testsrc", "TEST", "1d")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _frame(freq="D").to_parquet(target, index=False)
+
+        def _fail_write(*args, **kwargs):
+            raise OSError("simulated manifest write failure")
+
+        monkeypatch.setattr(ohlcv_store, "write_manifest", _fail_write)
+
+        with pytest.raises(OSError, match="simulated"):
+            ohlcv_store.register_file(
+                tmp_path, "testsrc", "TEST", "1d", target, asset_class="equity"
+            )
+
+        assert ohlcv_store.find_dataset(tmp_path, "TEST", "1d") is None
+        manifest = ohlcv_store.read_manifest(tmp_path, "testsrc")
+        assert set(manifest["TEST"]["files"]) == {"TEST_H1.parquet"}

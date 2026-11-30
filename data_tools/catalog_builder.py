@@ -25,7 +25,7 @@ import pyarrow.parquet as pq
 from data_tools.file_fingerprint import file_fingerprint, fingerprint_to_json
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.ohlcv_store import DatasetEntry, list_datasets, segment_for_path
+from shared.ohlcv_store import DatasetEntry, list_datasets
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
@@ -657,6 +657,9 @@ def _build_validation_payload(aggregate: dict) -> dict[str, Any]:
 
 
 def merge_ohlcv_entries(entries: list[dict]) -> list[dict]:
+    # Copy up front: callers must be able to rely on their entries (and
+    # their nested segments/sources) never being mutated by the merge,
+    # regardless of what _group_ohlcv_entries does internally.
     normalized_entries = [dict(entry) for entry in entries if isinstance(entry, dict)]
     if not normalized_entries:
         return []
@@ -715,8 +718,8 @@ def _dataset_segment_entry(
     catalog_cache: dict[str, dict],
     *,
     include_validation: bool,
+    segment: str = "",
 ) -> dict[str, Any]:
-    segment = segment_for_path(data_dir, parquet_path)
     entry: dict[str, Any] = {
         "path": str(parquet_path),
         "format": "parquet",
@@ -748,6 +751,7 @@ def _dataset_catalog_entry(
             data_dir,
             catalog_cache,
             include_validation=include_validation,
+            segment=dataset.segment_label(path),
         )
         for path in segment_paths
     ]
