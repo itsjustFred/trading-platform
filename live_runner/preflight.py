@@ -24,9 +24,6 @@ from live_runner.accounts_env import (
     LookupRecorder as _LookupRecorder,
 )
 from live_runner.accounts_env import (
-    redact as _redact_values,
-)
-from live_runner.accounts_env import (
     redaction_values as _redaction_values,
 )
 from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
@@ -514,7 +511,7 @@ def run_live_preflight(
     db_path: str | Path | None = None,
 ) -> LivePreflightResult:
     config = Path(config_path)
-    accounts_env = resolve_path(accounts_env_path, default=DEFAULT_ACCOUNTS_ENV)
+    accounts_env_file = resolve_path(accounts_env_path, default=DEFAULT_ACCOUNTS_ENV)
     # ${VAR} references in the YAML resolve exactly like credentials: the accounts
     # env file first, the process environment only for keys the file does not
     # define. An explicit ``env`` mapping is used as-is (hermetic callers). The
@@ -523,7 +520,7 @@ def run_live_preflight(
         env_values = dict(env)
         expansion_env: Mapping[str, str] = env_values
     else:
-        env_values, expansion_env = _accounts_env_views(accounts_env)
+        env_values, expansion_env = _accounts_env_views(accounts_env_file)
     # The lookup recorder hands the parse the same values, and afterwards holds
     # the exact set of keys the config referenced: the redaction set.
     lookups = _LookupRecorder(expansion_env)
@@ -568,7 +565,7 @@ def run_live_preflight(
         return LivePreflightResult(
             ok=False,
             config_path=str(config),
-            accounts_env_path=str(accounts_env),
+            accounts_env_path=str(accounts_env_file),
             accounts=[],
             deployment_errors=[message],
             db_deployments=db_report,
@@ -578,7 +575,7 @@ def run_live_preflight(
         extra={
             "data": {
                 "config_path": str(config),
-                "accounts_env_path": str(accounts_env),
+                "accounts_env_path": str(accounts_env_file),
                 "check_connectivity": check_connectivity,
             }
         },
@@ -590,7 +587,7 @@ def run_live_preflight(
                 account,
                 env_values=env_values,
                 check_connectivity=check_connectivity,
-                accounts_env_path=accounts_env,
+                accounts_env_path=accounts_env_file,
                 loop=loop,
             )
             for account in accounts
@@ -614,7 +611,7 @@ def run_live_preflight(
     return LivePreflightResult(
         ok=ok,
         config_path=str(config),
-        accounts_env_path=str(accounts_env),
+        accounts_env_path=str(accounts_env_file),
         accounts=account_results,
         deployment_errors=deployment_errors,
         deployment_warnings=deployment_warnings,
@@ -626,7 +623,7 @@ def _result_to_jsonable(result: LivePreflightResult) -> dict[str, Any]:
     return asdict(result)
 
 
-def _crash_redaction(accounts_env: Path) -> dict[str, str] | None:
+def _crash_redaction(accounts_env_file: Path) -> dict[str, str] | None:
     """The values an unhandled failure must not print, or ``None`` if unknowable.
 
     The config is not read again here, so its references are unknown and every
@@ -634,7 +631,7 @@ def _crash_redaction(accounts_env: Path) -> dict[str, str] | None:
     could not be resolved at all, so no redaction set exists.
     """
     try:
-        env_values, expansion_env = _accounts_env_views(accounts_env)
+        env_values, expansion_env = _accounts_env_views(accounts_env_file)
     except Exception:  # except-kind: money-decision
         return None
     return _redaction_values(env_values=env_values, expansion_env=expansion_env, referenced=None)
@@ -705,14 +702,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.check_db = True
     # Resolve once here so the preflight, the crash redaction and the result document all name the
     # same file: --accounts-env applies only when given, else the module default.
-    accounts_env = resolve_path(args.accounts_env, default=DEFAULT_ACCOUNTS_ENV)
+    accounts_env_file = resolve_path(args.accounts_env, default=DEFAULT_ACCOUNTS_ENV)
 
     # stdout carries exactly one JSON result document; log lines go to stderr.
     route_console_logs_to_stderr()
     try:
         result = run_live_preflight(
             args.config,
-            accounts_env_path=accounts_env,
+            accounts_env_path=accounts_env_file,
             check_connectivity=args.check_connectivity,
             check_db=args.check_db,
             db_path=args.db_path,
@@ -722,7 +719,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # the stdout contract: a failed result document, traceback on stderr. Both
         # the traceback and the document are redacted, so an expanded value that
         # reached the exception text is printed nowhere.
-        redact = _crash_redaction(accounts_env)
+        redact = _crash_redaction(accounts_env_file)
         crash_traceback = _crash_traceback(exc, redact=redact)
         crash_log = "Live preflight crashed"
         if crash_traceback is not None:
@@ -746,7 +743,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = LivePreflightResult(
             ok=False,
             config_path=str(args.config),
-            accounts_env_path=str(accounts_env),
+            accounts_env_path=str(accounts_env_file),
             accounts=[],
             deployment_errors=[_crash_message(exc, redact=redact)],
             db_deployments=db_report,

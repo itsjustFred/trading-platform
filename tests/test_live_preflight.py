@@ -1625,7 +1625,7 @@ def test_live_preflight_ctrader_invalid_demo_value_is_redacted(tmp_path: Path) -
 def test_redact_values_matches_a_value_in_its_repr_escaped_form() -> None:
     """Exception text often quotes a value with ``!r``; a backslash or quote in
     the value is then escaped, so the raw value alone would not match."""
-    from live_runner.preflight import _redact_values
+    from live_runner.accounts_env import redact as _redact_values
 
     value = "tok\\en-'quoted'-secret"
     message = f"Invalid value: {value!r}. Raw: {value}"
