@@ -384,6 +384,24 @@ def test_read_file_drops_empty_keys(tmp_path: Path) -> None:
     assert values["A"] == "ok"
 
 
+def test_read_file_drops_empty_keys_from_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``key`` guard drops empty keys even when the dotenv parser yields
+    one; pin it at the module seam so the filter cannot be removed silently."""
+    env_file = _write_env(tmp_path / ".accounts.env", "A=ok\n")
+
+    def _loaded(_path: object) -> dict[str, str]:
+        return {"": "orphan", "A": "ok"}
+
+    monkeypatch.setattr(accounts_env, "dotenv_values", _loaded)
+
+    values = read_file(env_file)
+
+    assert "" not in values
+    assert values["A"] == "ok"
+
+
 def test_lookup_recorder_mapping_protocol_iterates_all_keys() -> None:
     recorder = LookupRecorder({"A": "1", "B": "2"})
 

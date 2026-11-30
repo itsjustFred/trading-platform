@@ -76,6 +76,18 @@ def test_ctrader_credentials_garbage_demo_raises_naming_var_and_valid_values(
     assert "false" in message
 
 
+@pytest.mark.parametrize(
+    "missing", ["CTRADER_APP_ID", "CTRADER_APP_SECRET", "CTRADER_ACCESS_TOKEN"]
+)
+def test_ctrader_credentials_missing_required_key_returns_none(missing: str) -> None:
+    """Each of app_id/app_secret/access_token is required: a partial set must
+    resolve to ``None`` so preflight reports missing credentials instead of
+    constructing an adapter with empty strings."""
+    env = {key: value for key, value in _CTRADER_CREDENTIALS.items() if key != missing}
+
+    assert _resolve_ctrader_credentials(env) is None
+
+
 def test_live_preflight_passes_for_demo_and_paper_accounts(tmp_path: Path) -> None:
     config_path = _write_config(
         tmp_path / "live_deployments.yaml",
@@ -140,6 +152,65 @@ def test_live_preflight_reports_missing_credentials(tmp_path: Path) -> None:
     assert result.ok is False
     assert result.accounts[0].ok is False
     assert "Missing Alpaca credentials" in result.accounts[0].errors[0]
+
+
+def test_live_preflight_warns_when_alpaca_account_resolves_to_live(
+    tmp_path: Path,
+) -> None:
+    """A resolved ``paper=False`` must surface the live-mode warning so an
+    operator notices a live account before connectivity runs."""
+    config_path = _write_config(
+        tmp_path / "live_deployments.yaml",
+        """
+        accounts:
+          - id: alpaca-live
+            broker: alpaca
+
+        deployments: []
+        """,
+    )
+
+    result = run_live_preflight(
+        config_path,
+        env={
+            "ALPACA_API_KEY": "alpaca-key",
+            "ALPACA_SECRET_KEY": "alpaca-secret",
+            "ALPACA_PAPER": "false",
+        },
+    )
+
+    assert result.accounts[0].paper is False
+    assert any(
+        "resolves to live mode" in warning
+        for warning in result.accounts[0].warnings
+    )
+
+
+def test_live_preflight_warns_when_ctrader_account_resolves_to_live(
+    tmp_path: Path,
+) -> None:
+    """A resolved ``demo=False`` must surface the live-mode warning."""
+    config_path = _write_config(
+        tmp_path / "live_deployments.yaml",
+        """
+        accounts:
+          - id: "10105152"
+            broker: ctrader
+
+        deployments: []
+        """,
+    )
+
+    result = run_live_preflight(
+        config_path,
+        env=dict(_CTRADER_CREDENTIALS, CTRADER_DEMO="false"),
+    )
+
+    assert result.accounts[0].demo is False
+    assert any(
+        "resolves to live mode" in warning
+        for warning in result.accounts[0].warnings
+    )
 
 
 def test_live_preflight_uses_default_accounts_env_when_none_provided(
