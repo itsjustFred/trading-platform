@@ -32,7 +32,9 @@ from typing import Any
 
 from shared.constants import LOG_DIR
 
-_monotonic_clock = time.monotonic  # module-level so tests can inject a fake clock
+# Module-level so tests can inject a fake clock; replacements must stay
+# monotonic and thread-safe - the cool-down windows depend on both.
+_monotonic_clock = time.monotonic
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 LOG_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -306,6 +308,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
         self._dropped = 0
         self._dropped_emit = 0
         self._had_open_failure = False
+        self._consecutive_open_failures = 0
 
     def _warn_once(self, message: str) -> None:
         # stderr bypasses the logging system: a logger here could recurse back
@@ -324,9 +327,18 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             self._open_failed = True
             self._open_failed_at = _monotonic_clock()
             self._had_open_failure = True
+            self._consecutive_open_failures += 1
             dropped = self._dropped
             self._dropped = 0
             suffix = f" ({dropped} records dropped)" if dropped else ""
+            # After many consecutive failed windows the outage is persistent,
+            # not transient: say so loudly so log monitoring does not have to
+            # diff per-minute stderr lines to notice the audit trail is gone.
+            if self._consecutive_open_failures >= 10:
+                suffix += (
+                    f" (PERSISTENT: {self._consecutive_open_failures} "
+                    "consecutive failed windows)"
+                )
             # ``_open`` retries at most once per cool-down window, so resetting
             # the shared once-flag here cannot spam - and it keeps an emit-side
             # (write) warning from masking this distinct open failure. This is
@@ -336,6 +348,7 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             self._warned = False
             self._warn_once(f"cannot open log file {self.baseFilename}: {exc}{suffix}\n")
             raise
+        self._consecutive_open_failures = 0
         if self._had_open_failure:
             # Recovery after an outage: report how many records the cool-down
             # windows dropped so the gap in the audit trail is visible - both
@@ -507,6 +520,12 @@ def ensure_log_dir() -> None:
     records inside the open-retry cool-down.
     """
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # ``mkdir(exist_ok=True)`` passes on an existing-but-unwritable directory
+    # (read-only mount, wrong owner); probe writability so the fail-fast
+    # covers that case too instead of surfacing only as dropped records.
+    probe = LOG_DIR / f".ensure_log_dir_probe_{os.getpid()}"
+    probe.touch()
+    probe.unlink()
 
 
 def managed_service_loggers() -> list[logging.Logger]:

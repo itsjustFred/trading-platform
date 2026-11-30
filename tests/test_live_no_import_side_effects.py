@@ -554,6 +554,31 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
     }
     assert callers == {"initialize_runtime", "main", "run_daemon"}
 
+    # Alias/import-rename guard: the name scan above only sees the literal
+    # names, so ``from shared.logging import ensure_log_dir as edl`` or
+    # ``init_rt = initialize_runtime`` would smuggle an init call past every
+    # check. Forbid both spellings for the init helpers.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in {"ensure_log_dir", "initialize_sentry"}:
+                    assert alias.asname is None, (
+                        f"{node.module}.{alias.name} must not be import-aliased"
+                    )
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            if (
+                isinstance(value, ast.Name)
+                and value.id in init_helpers
+            ):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for target in targets:
+                    assert not (
+                        isinstance(target, ast.Name) and target.id != value.id
+                    ), f"{value.id} must not be rebound to another name"
+
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
     return [
@@ -643,11 +668,21 @@ def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
                 for node in tree.body
             ), f"{rel} __main__ block"
 
-    # ``runner`` and ``viewer`` initialize Sentry at import (pre-existing);
-    # pin that this did not regress while the log-dir check moved inside.
-    for rel in ("runner/cli.py", "viewer/main.py"):
+    # ``runner`` and ``viewer`` used to initialize Sentry at import; the calls
+    # now live inside ``main()``/``lifespan`` like the daemon's, so importing
+    # either module (tests, ``--help``, uvicorn's app import) has no side
+    # effects. Pin both the absence at module level and the presence inside.
+    for rel, where in (("runner/cli.py", "main"), ("viewer/main.py", "lifespan")):
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
-        assert _top_level_named_calls(tree, "initialize_sentry"), rel
+        assert not _top_level_named_calls(tree, "initialize_sentry"), rel
+        assert _has_named_call(tree, "initialize_sentry"), rel
+        fn = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == where
+        )
+        assert _named_call_lines(fn, "initialize_sentry"), f"{rel}.{where}"
 
     # ``live_runner.preflight`` is both a library module and a ``__main__``
     # CLI: its ``ensure_log_dir()`` must stay inside ``main()`` (after
