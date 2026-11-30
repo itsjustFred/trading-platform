@@ -150,7 +150,7 @@ class DatasetEntry:
     #: Read-only mapping (entries are cached process-wide); excluded from
     #: equality/hash.
     file_stats: Mapping[str, tuple[int, str, str]] = field(
-        default_factory=dict, compare=False
+        default_factory=lambda: MappingProxyType({}), compare=False
     )
 
     def segment_label(self, path: str | Path) -> str:
@@ -713,7 +713,13 @@ def list_datasets(
     signature = tuple(
         (src, _manifest_stamp(ohlcv_root / src / "manifest.json")) for src in sources
     )
-    cache_key = (str(source or "").strip().lower(), wanted_symbol, wanted_timeframe, signature)
+    cache_key = (
+        str(root),
+        str(source or "").strip().lower(),
+        wanted_symbol,
+        wanted_timeframe,
+        signature,
+    )
     with _LIST_CACHE_LOCK:
         cached = _LIST_DATASETS_CACHE.get(cache_key)
     if cached is not None:
