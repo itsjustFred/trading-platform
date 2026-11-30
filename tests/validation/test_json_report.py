@@ -100,6 +100,7 @@ class TestAndToleranceGate:
         # abs diff 0.5 > 0.01 abs tol, rel diff 5e-7 < 1e-3 rel tol
         net = _delta(_compare_stats(expected, actual), "net_profit")
         assert net.passed is False
+        assert net.severity == "error"
 
     def test_gate_passes_when_all_tolerances_hold(self) -> None:
         expected = TradeStatistics(net_profit=100.0)

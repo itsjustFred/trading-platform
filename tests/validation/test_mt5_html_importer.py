@@ -1397,3 +1397,23 @@ class TestMutationSurvivorGuards:
         assert parse_locale_number("1,2345", decimal_comma=False) is None
         # German mode is unaffected: comma stays the decimal mark.
         assert parse_locale_number("1,234", decimal_comma=True) == 1.234
+
+
+def test_quantity_of_rejects_non_positive_fill_volume() -> None:
+    """``quantity_of`` must fail closed on zero/negative fill volumes —
+    the guard cannot rely on the downstream weighted-average check
+    (mutation survivor)."""
+    from validation.importers.mt5_html import _DealsView
+
+    header = [
+        "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+        "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
+    ]
+    view = _DealsView(header, False)
+    base = ["2024.01.02 08:00:00", "1", "EURUSD", "buy", "in",
+            "1.0", "1.08", "902", "0", "0", "0", "Entry"]
+    for bad in ("0", "-0.1", "abc"):
+        row = list(base)
+        row[5] = bad
+        with pytest.raises(ValueError, match="positive finite number"):
+            view.quantity_of(row)

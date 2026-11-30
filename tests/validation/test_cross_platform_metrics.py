@@ -763,3 +763,15 @@ def test_reference_sharpe_fails_closed_on_far_future_exit():
     )
 
     assert _reference_sharpe_ratio(reference) is None
+
+
+def test_normalize_reference_stats_prefers_net_profit_key() -> None:
+    """``net_profit`` wins over ``total_pnl`` when both are present —
+    swapping the priority would compare a stale alias (mutation
+    survivor)."""
+    from validation.statistics.cross_platform import _normalize_reference_stats
+
+    normalized = _normalize_reference_stats(
+        {"net_profit": 100.0, "total_pnl": 200.0}
+    )
+    assert normalized["net_profit"] == pytest.approx(100.0)
