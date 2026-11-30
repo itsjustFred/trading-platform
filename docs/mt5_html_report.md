@@ -85,8 +85,10 @@ A report is one or more HTML `<table>` elements:
   (`7 284.04 (6.06%)`, as seen in the archived XLSX text cells), so a
   German-labelled report can still contain ASCII numbers. A bare
   dot-grouped value (`\d{1,3}(\.\d{3})+`, e.g. a 3-decimal price `151.085`)
-  is ambiguous under decimal-comma and is rejected rather than guessed;
-  callers fall back to the opposite convention with a warning.
+  is ambiguous under decimal-comma and is refused outright — no fallback,
+  because the opposite convention would silently guess thousands vs
+  decimal. Other cells the detected convention cannot parse still fall
+  back to the opposite convention with a warning.
 - **Timestamps:** naive report times are resolved via `--source-timezone`
   (IANA) or `--broker-clock` (named broker server clock, e.g.
   `dukascopy_mt5_forex`). With neither given the importer warns and reads
