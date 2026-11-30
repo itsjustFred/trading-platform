@@ -756,9 +756,15 @@ class MT5HTMLImporter(BaseImporter):
                     val,
                 )
         elif label in ("Ersteinlage:", "Initial Deposit:"):
-            meta["initial_capital"] = MT5HTMLImporter._locale_float(
-                val, decimal_comma
-            )
+            parsed_capital = MT5HTMLImporter._locale_float(val, decimal_comma)
+            if val.strip() and parsed_capital is None:
+                # A present-but-unparseable capital cell must not silently
+                # become the 100000.0 fallback in resolve_initial_capital.
+                raise ValueError(
+                    f"Unparseable initial capital cell {val!r} "
+                    f"for label {label!r}"
+                )
+            meta["initial_capital"] = parsed_capital
         elif label in ("Hebel:", "Leverage:"):
             meta["leverage"] = val
 

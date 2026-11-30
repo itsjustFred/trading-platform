@@ -345,6 +345,15 @@ class TestGermanNumberParsing:
         )
         assert meta["initial_capital"] == 100000.0
 
+    def test_initial_capital_unparseable_raises(self):
+        """A present-but-unparseable capital cell must not silently become
+        the 100000.0 fallback in ``resolve_initial_capital``."""
+        meta: dict = {}
+        with pytest.raises(ValueError, match="initial capital"):
+            MT5HTMLImporter._apply_meta_label(
+                "Ersteinlage:", "not-a-number", meta, decimal_comma=True
+            )
+
     def test_detect_report_locale_needs_grouped_evidence(self):
         """UI labels alone never select decimal-comma; grouped cells do."""
         soup = BeautifulSoup(
