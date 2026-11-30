@@ -180,6 +180,32 @@ def test_download_task_spec_round_trips_through_parser():
     assert "command" not in spec
 
 
+def test_backtest_request_rejects_non_finite_sizing_fields():
+    """NaN/inf sizing values must not reach a recovered backtest run."""
+    from viewer.tasks import recovery
+
+    for field in ("risk_per_trade_pct", "max_position_pct", "max_leverage"):
+        with pytest.raises(ValueError):
+            recovery.backtest_request_from_recovery_spec(
+                {
+                    "parameters": {
+                        "strategy": "demo",
+                        "engine": "native",
+                        "symbols": ["AAPL"],
+                        field: float("nan"),
+                    }
+                }
+            )
+
+
+def test_recovery_executable_keys_match_database_scrubber():
+    """The two executable-command key sets must stay identical."""
+    from shared import database
+    from viewer.tasks import recovery
+
+    assert recovery.RECOVERY_EXECUTABLE_KEYS == set(database._EXECUTABLE_COMMAND_KEYS)
+
+
 def test_viewer_main_collaborators_resolve_at_call_time(monkeypatch):
     """``_main()`` must re-resolve ``viewer.main`` per call so patches propagate."""
     import viewer.main as viewer_main_module
