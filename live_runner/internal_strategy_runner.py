@@ -767,7 +767,10 @@ class InternalStrategyRunner:
         deployment's orders and never position protections. Best-effort:
         the refs read, the account lock or the cancel itself failing is
         reported and the exit still goes out - refusing to exit would leave
-        the open lots exposed, which is worse.
+        the open lots exposed, which is worse. A cancel outcome that leaves
+        refs unidentified, failed or still ``pending_cancel`` is reported
+        at ERROR: such an order can still fill in a cancel/fill race after
+        the exit.
         """
         deployment_id = str(deployment.id)
         try:
@@ -843,17 +846,15 @@ class InternalStrategyRunner:
             )
             return
         if unidentified or failed or pending_cancel:
-            logger.error(
+            self._report_once(
+                deployment_id,
+                f"entry_cancel_outcome:{symbol}",
                 "Internal strategy exit left working entry orders uncancelled",
-                extra={
-                    "data": {
-                        "deployment_id": deployment_id,
-                        "symbol": symbol,
-                        "unidentified": list(unidentified),
-                        "failed": list(failed),
-                        "pending_cancel": list(pending_cancel),
-                    }
-                },
+                deployment_id=deployment_id,
+                symbol=symbol,
+                unidentified=list(unidentified),
+                failed=list(failed),
+                pending_cancel=list(pending_cancel),
             )
 
     async def _broker_held_symbols(
