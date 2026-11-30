@@ -334,6 +334,31 @@ def test_native_run_refuses_dead_keys_in_dataframe_output(tmp_path: Path):
         adapter.run(config, strategy_path)
 
 
+def test_native_run_static_scan_refuses_all_nan_entry_stop(tmp_path: Path):
+    """Deliberate asymmetry: the static scan refuses ``entry_stop`` on key
+    *presence* (it cannot see values), while the runtime backstop accepts an
+    all-NaN column as inert. Fail-closed — a strategy publishing the key at
+    all is almost certainly relying on it."""
+    from runner.engines.native_adapter import NativeAdapter
+
+    strategy = tmp_path / "nan_entry_stop.py"
+    _write_strategy(
+        strategy,
+        "import pandas as pd\n\n\n"
+        "def generate_signals(df, params):\n"
+        "    entries = pd.Series(False, index=df.index)\n"
+        "    exits = pd.Series(False, index=df.index)\n"
+        "    indicators = {'entry_stop': pd.Series(float('nan'), index=df.index)}\n"
+        "    return entries, exits, indicators, []\n",
+    )
+    adapter = NativeAdapter()
+    config = _native_run_config(tmp_path)
+    strategy_path = str(strategy)
+
+    with pytest.raises(ValueError, match="entry_stop"):
+        adapter.run(config, strategy_path)
+
+
 def test_native_run_accepts_dynamically_built_atr_key(tmp_path: Path):
     """A computed ``atr*`` key bypasses the static scan and still runs —
     native consumes it for sizing like the removed adapter did."""

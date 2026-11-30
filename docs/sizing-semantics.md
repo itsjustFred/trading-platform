@@ -152,9 +152,12 @@ no finite stop level — no `stop_loss`/`sl_price`/sizing-only stop and no
 first such column's value on that bar supplies the sizing distance verbatim
 (`stop_distance = ATR`, multiplier 1.0), the same rule the removed vectorbt
 adapter applied (#484 follow-up). The distance is sizing-only: it never
-becomes `order.stop_loss`, so no protective stop is armed from it. This
-applies to `TradeEngine` runs (backtests); the live internal runner sizes
-through its own path and is unchanged.
+becomes `order.stop_loss`, so no protective stop is armed from it. The same
+distance also feeds the fallback *exposure* stop when `allow_fallback_stop`
+is on, so aggregate open-risk is measured at the declared sizing distance —
+coherent with the quantity sizing produced. This applies to `TradeEngine`
+runs (backtests); the live internal runner sizes through its own path and
+is unchanged.
 
 ## Fill prices feeding sizing and PnL (owner decision 2026-11-13)
 
