@@ -390,15 +390,19 @@ class ControlOutcome:
 
         Unlike ``complete`` this includes ``pending_cancel`` (an
         accepted-but-unsettled cancel can still fill in a cancel/fill race).
-        It is derived from every field except ``completed``, so a future
-        bucket is covered automatically - alert paths should key on this
-        rather than ``complete`` or a hand-listed subset of buckets.
+        It is derived from every tuple bucket field except ``completed``,
+        so a future bucket is covered automatically while a non-bucket
+        field can neither crash it nor read as outstanding - alert paths
+        should key on this rather than ``complete`` or a hand-listed
+        subset of buckets.
         """
-        return any(
-            getattr(self, f.name)
-            for f in fields(self)
-            if f.name != "completed"
-        )
+        for f in fields(self):
+            if f.name == "completed":
+                continue
+            bucket = getattr(self, f.name)
+            if isinstance(bucket, tuple) and bucket:
+                return True
+        return False
 
     def describe(self) -> str:
         """A one-line summary for logs and operator messages."""

@@ -2471,6 +2471,28 @@ def test_control_outcome_outstanding_covers_every_unresolved_bucket() -> None:
     assert ControlOutcome(completed=1, unidentified=("o-4",)).outstanding is True
 
 
+def test_control_outcome_outstanding_tracks_future_fields() -> None:
+    """``outstanding`` derives from the dataclass fields: a future tuple
+    bucket is covered automatically, while a non-bucket field can neither
+    crash it nor read as outstanding."""
+    from dataclasses import dataclass
+
+    from live_runner.base_adapter import ControlOutcome
+
+    @dataclass(frozen=True)
+    class _BucketedOutcome(ControlOutcome):
+        extra_refs: tuple[str, ...] = ()
+
+    @dataclass(frozen=True)
+    class _ScalarOutcome(ControlOutcome):
+        retries: int = 0
+        note: str = ""
+
+    assert _BucketedOutcome(completed=1, extra_refs=("o-9",)).outstanding is True
+    assert _BucketedOutcome(completed=1).outstanding is False
+    assert _ScalarOutcome(completed=1, retries=3, note="x").outstanding is False
+
+
 def test_uncancelled_entry_cancel_alerts_on_every_incident(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
