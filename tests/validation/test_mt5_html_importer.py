@@ -955,3 +955,50 @@ class TestFailClosedGuards:
                  "0", "1.08", "902", "0", "0", "0", "Entry"]]
         with pytest.raises(ValueError, match="zero total volume"):
             MT5HTMLImporter._entry_price_volume(rows, view)
+
+
+class TestSyntheticFixtureImports:
+    """Edge-case fixtures: hedged/partial positions and shared position ids.
+
+    Pins the reconstructed trades and the open/partial/orphan evidence so a
+    regression in position reconstruction cannot pass silently (the removed
+    XLSX fixture-shape tests covered the same scenarios)."""
+
+    def test_hedged_partial_open_fixture(self):
+        ref = MT5HTMLImporter().load(
+            Path("tests/fixtures/validation/mt5_html/hedged_partial_open.htm")
+        )
+        assert ref.stats["total_trades"] == 3
+        assert len(ref.trades) == 3
+        assert [t.direction for t in ref.trades] == ["LONG", "LONG", "SHORT"]
+        assert [t.quantity for t in ref.trades] == pytest.approx([0.1, 0.2, 0.1])
+        assert [t.pnl for t in ref.trades] == pytest.approx([50.0, 52.0, -15.0])
+        assert [t.net_pnl for t in ref.trades] == pytest.approx(
+            [48.6, 49.2, -16.7]
+        )
+        assert [t.fees for t in ref.trades] == pytest.approx([1.4, 2.8, 1.7])
+        assert [len(t.exits) for t in ref.trades] == [1, 2, 1]
+        summary = ref.raw_metadata["position_fills"]
+        assert summary["open_position_count_including_partial"] == 2
+        assert summary["partial_position_count"] == 1
+        assert summary["orphan_exit_count"] == 0
+
+    def test_position_id_shared_fixture(self):
+        ref = MT5HTMLImporter().load(
+            Path("tests/fixtures/validation/mt5_html/position_id_shared.htm")
+        )
+        assert ref.stats["total_trades"] == 3
+        assert len(ref.trades) == 3
+        assert [t.direction for t in ref.trades] == ["LONG", "SHORT", "LONG"]
+        assert [t.quantity for t in ref.trades] == pytest.approx(
+            [0.15, 0.2, 0.05]
+        )
+        assert [t.pnl for t in ref.trades] == pytest.approx([50.0, 40.0, 5.0])
+        assert [t.net_pnl for t in ref.trades] == pytest.approx(
+            [48.5, 38.0, 4.5]
+        )
+        assert [len(t.exits) for t in ref.trades] == [2, 1, 1]
+        summary = ref.raw_metadata["position_fills"]
+        assert summary["open_position_count_including_partial"] == 1
+        assert summary["partial_position_count"] == 1
+        assert summary["orphan_exit_count"] == 0

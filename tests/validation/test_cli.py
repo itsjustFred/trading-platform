@@ -551,7 +551,7 @@ class TestCliStatsToleranceArgument:
 
 
 class TestCliXlsxRejected:
-    @pytest.mark.parametrize("suffix", [".xlsx"])
+    @pytest.mark.parametrize("suffix", [".xlsx", ".xls"])
     @pytest.mark.parametrize("importer_name", ["auto", "mt5_html"])
     def test_xlsx_input_fails_with_html_message(
         self,

@@ -84,8 +84,10 @@ A report is one or more HTML `<table>` elements:
   `dukascopy_mt5_forex`). With neither given the importer warns and reads
   the wall time as UTC — correct only for reports whose server clock is
   UTC; always pass a clock for real broker exports.
-- **Refusals:** non-HTML input (including `.xlsx`) is rejected with a clear
-  error — export the report as HTML from the Strategy Tester.
+- **Refusals:** the CLI rejects non-HTML input (including `.xlsx`/`.xls`)
+  with a clear error — export the report as HTML from the Strategy Tester.
+  `MT5HTMLImporter.load` itself assumes HTML input and fails on anything
+  else.
 
 ## Fixtures
 
