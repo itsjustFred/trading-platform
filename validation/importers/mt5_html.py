@@ -144,6 +144,40 @@ _STAT_LABELS = [
     ("Correlation (Profits,MAE)", "corr_profit_mae"),
 ]
 
+# "Label:" cells in the report header that carry metadata, not statistics.
+# ``_parse_stats`` scans the same header rows as ``_parse_meta``, so these
+# must not warn as unrecognised stats. Includes the fields
+# ``_apply_meta_label`` consumes plus informational header fields MT5
+# writes (inputs/company/currency) that are intentionally ignored.
+_META_HEADER_LABELS = frozenset(
+    {
+        "Expertenprogramm:",
+        "Expert:",
+        "Symbol:",
+        "Periode:",
+        "Period:",
+        "Ersteinlage:",
+        "Initial Deposit:",
+        "Hebel:",
+        "Leverage:",
+        "Eingaben:",
+        "Inputs:",
+        "Firma:",
+        "Company:",
+        "Währung:",
+        "Currency:",
+        # Strategy Tester environment rows (English UI exports): run quality
+        # and tester-result metadata, not strategy statistics.
+        "History Quality:",
+        "Bars:",
+        "Ticks:",
+        "Symbols:",
+        "Margin Level:",
+        "Z-Score:",
+        "OnTester result:",
+    }
+)
+
 _STAT_LABEL_MAP: dict[str, str] = {}
 for label, key in _STAT_LABELS:
     _STAT_LABEL_MAP[label.rstrip(":")] = key
@@ -784,6 +818,15 @@ class MT5HTMLImporter(BaseImporter):
         if key is None:
             key = _STAT_LABEL_MAP.get(label.rstrip(" :"))
         if key is None:
+            # Real stat cells end with ":"; warn on a colon-terminated label
+            # that matches nothing so a renamed/new-UI stat is observable
+            # instead of silently dropped. Non-stat cells (headers, values)
+            # and known metadata labels do not warn.
+            if label.endswith(":") and label not in _META_HEADER_LABELS:
+                logger.warning(
+                    "MT5 HTML stats: unrecognised stat label %r ignored",
+                    label,
+                )
             return
 
         if key in ("winners_with_pct", "losers_with_pct"):
@@ -1350,6 +1393,11 @@ class MT5HTMLImporter(BaseImporter):
 
     @staticmethod
     def _infer_exit_reason(comment: str) -> str | None:
+        # Contract: MT5 writes broker-generated exit comments with these
+        # exact prefixes (lowercased here): "sl <price>" → stop_loss,
+        # "tp <price>" → take_profit, "trailing <…>" → trailing_stop.
+        # Anything else (incl. "sl"/"tp" without a trailing space, "SL:",
+        # localized comments) is not an exit marker and returns None.
         comment = " ".join(comment.lower().split())
         if comment.startswith("sl "):
             return "stop_loss"

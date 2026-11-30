@@ -1095,3 +1095,95 @@ class TestSltpMapWhitespace:
         ]
         mapping = I._build_sltp_map(rows, decimal_comma=False)
         assert mapping["42"] == {"sl": 1.5, "tp": 2.5}
+
+
+class TestStatLabelCoverage:
+    """Pre-mortem: every registered stat label must resolve, and a
+    colon-terminated label that matches nothing must warn instead of
+    being silently dropped."""
+
+    def test_every_stat_label_resolves(self):
+        from validation.importers import mt5_html as m
+
+        for label, key in m._STAT_LABELS:
+            assert m._STAT_LABEL_MAP[label.rstrip(":")] == key
+            # A real report cell carries a trailing colon; _apply_stat
+            # strips it before lookup, so "Label:" resolves identically.
+            assert m._STAT_LABEL_MAP[(label + ":").rstrip(":")] == key
+
+    def test_unrecognised_colon_label_warns(self, caplog):
+        import logging
+
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        with caplog.at_level(
+            logging.WARNING, logger="validation.importers.mt5_html"
+        ):
+            stats: dict = {}
+            I._apply_stat("Irgendein neuer Stat:", "1", stats)
+        assert stats == {}
+        assert "Irgendein neuer Stat" in caplog.text
+
+    def test_meta_and_tester_labels_do_not_warn(self, caplog):
+        import logging
+
+        from validation.importers.mt5_html import MT5HTMLImporter as I
+
+        with caplog.at_level(
+            logging.WARNING, logger="validation.importers.mt5_html"
+        ):
+            stats: dict = {}
+            for label, val in (
+                ("Symbol:", "EURUSD"),
+                ("Periode:", "M15 (2018.01.01 - 2026.06.23)"),
+                ("Ersteinlage:", "100 000.00"),
+                ("History Quality:", "100%"),
+                ("Margin Level:", "1930.12%"),
+                ("OnTester result:", "0"),
+            ):
+                I._apply_stat(label, val, stats)
+        assert "unrecognised stat label" not in caplog.text
+
+
+class TestPositionIdHeaderSpellings:
+    """Pre-mortem: pin the accepted position-id header spellings."""
+
+    _BASE = [
+        "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
+        "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
+    ]
+
+    @pytest.mark.parametrize("pid_header", ["Trade", "Deal"])
+    def test_accepted_spellings(self, pid_header):
+        from validation.importers.mt5_html import _DealsView
+
+        header = list(self._BASE)
+        header[1] = pid_header
+        view = _DealsView(header, False)
+        assert view.col_position_id == 1
+
+    @pytest.mark.parametrize("pid_header", ["Trade #", "Deal ID", "Position"])
+    def test_variants_refused(self, pid_header):
+        from validation.importers.mt5_html import _DealsView
+
+        header = list(self._BASE)
+        header[1] = pid_header
+        with pytest.raises(ValueError, match="Trade\\|Deal"):
+            _DealsView(header, False)
+
+
+class TestInferExitReasonContract:
+    """Pre-mortem: pin the three accepted exit-comment prefixes."""
+
+    def test_trailing_stop(self):
+        assert (
+            MT5HTMLImporter._infer_exit_reason("trailing 1.21000")
+            == "trailing_stop"
+        )
+
+    @pytest.mark.parametrize(
+        "comment",
+        ["sl", "tp", "SL:", "slightly off", "take profit hit"],
+    )
+    def test_non_marker_comments_return_none(self, comment):
+        assert MT5HTMLImporter._infer_exit_reason(comment) is None
