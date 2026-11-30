@@ -56,9 +56,6 @@ from shared.sentry import initialize_sentry
 from shared.strategy_registry import detect_strategy_type
 
 initialize_sentry("runner")
-# ``get_logger`` creates the file lazily now (G28); this restores the
-# fail-fast on a bad LOG_DIR the eager handler used to give at import.
-ensure_log_dir()
 logger = get_logger("runner")
 
 BACKTESTS_DIR = DATA_DIR / "backtests"
@@ -685,6 +682,7 @@ class _SizingAliasAction(argparse.Action):
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    ensure_log_dir()
     if not args.command:
         parser.print_help()
         sys.exit(1)

@@ -515,10 +515,18 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
 
     for entry_point in ("main", "run_daemon"):
         assert calls_any(entry_point, {"initialize_runtime"}), entry_point
+    # Every function that can place, size or flatten an order - not just the
+    # three obvious names - must stay free of runtime init. ``ast.walk``
+    # finds each def by name anywhere in the module.
     for order_path in (
         "prepare_order_with_risk",
         "submit_order_with_risk",
+        "prepare_exit_intent_order",
+        "size_live_signal_for_submission",
+        "_submit_internal_strategy_signal",
         "_prepare_claim_and_submit_signal",
+        "_prepare_claim_and_submit_signal_locked",
+        "_claim_and_submit_prepared_signal",
     ):
         # The order path must not run runtime init - neither through the
         # ``initialize_runtime`` wrapper nor inlined as the bare helpers, so a
@@ -557,59 +565,89 @@ def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
     ]
 
 
-def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
-    """``runner`` and ``viewer`` initialize Sentry at import (pre-existing,
-    outside G28's ``live_runner`` scope); with the lazy file handler the
-    bad-``LOG_DIR`` fail-fast moved to an explicit module-level
-    ``ensure_log_dir()`` after ``initialize_sentry``. Pin the placement so
-    the call cannot be dropped or reordered below the Sentry init."""
+def _has_named_call(tree: ast.AST, func_name: str) -> bool:
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == func_name
+        for node in ast.walk(tree)
+    )
 
+
+def _top_level_named_calls(tree: ast.Module, func_name: str) -> list[int]:
+    return [
+        stmt.value.lineno
+        for stmt in tree.body
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+        and stmt.value.func.id == func_name
+    ]
+
+
+def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
+    """Every service entry point that builds module-level loggers keeps the
+    bad-``LOG_DIR`` fail-fast, but inside its startup path - never at module
+    level, so importing the module (``--help``, test collection, uvicorn's
+    app import) cannot crash on a misconfigured host. ``runner`` and
+    ``viewer`` still initialize Sentry at import (pre-existing, outside G28's
+    ``live_runner`` scope); the runtime ``ensure_log_dir()`` runs inside
+    ``main()``/``lifespan``/the ``__main__`` block instead."""
+
+    moved = {
+        "runner/cli.py": "main",
+        "runner/backtest_matrix.py": "main",
+        "runner/backtest_grid.py": "main",
+        "viewer/main.py": "lifespan",
+        "scripts/live_kill_switch.py": "main",
+        "scripts/live_loss_breaker.py": "main",
+        "scripts/overnight_strategy_discovery.py": "__main__",
+        "scripts/signal_archive_market_features.py": "main",
+        "scripts/repair_ctrader_close_attribution.py": "main",
+        "scripts/run_risk_parity_backtest.py": "main",
+        "scripts/dedupe_executions.py": "main",
+    }
+    for rel, where in moved.items():
+        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
+        assert not _top_level_named_calls(tree, "ensure_log_dir"), (
+            f"{rel}: ensure_log_dir must not run at import time"
+        )
+        assert _has_named_call(tree, "ensure_log_dir"), (
+            f"{rel}: lost its bad-LOG_DIR fail-fast entirely"
+        )
+        if where == "main":
+            fn = next(
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == "main"
+            )
+            assert _named_call_lines(fn, "ensure_log_dir"), f"{rel}.main"
+        elif where == "lifespan":
+            fn = next(
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == "lifespan"
+            )
+            assert _named_call_lines(fn, "ensure_log_dir"), f"{rel}.lifespan"
+        else:  # __main__ block: the call must sit inside a module-level If
+            assert any(
+                isinstance(node, ast.If)
+                and any(
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "ensure_log_dir"
+                    for sub in ast.walk(node)
+                )
+                for node in tree.body
+            ), f"{rel} __main__ block"
+
+    # ``runner`` and ``viewer`` initialize Sentry at import (pre-existing);
+    # pin that this did not regress while the log-dir check moved inside.
     for rel in ("runner/cli.py", "viewer/main.py"):
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
-        top_level_exprs = [
-            stmt
-            for stmt in tree.body
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
-        ]
-        sentry_lines = [
-            stmt.value.lineno
-            for stmt in top_level_exprs
-            if isinstance(stmt.value.func, ast.Name)
-            and stmt.value.func.id == "initialize_sentry"
-        ]
-        ensure_lines = [
-            stmt.value.lineno
-            for stmt in top_level_exprs
-            if isinstance(stmt.value.func, ast.Name)
-            and stmt.value.func.id == "ensure_log_dir"
-        ]
-        assert sentry_lines and ensure_lines, rel
-        assert min(ensure_lines) > max(sentry_lines), rel
-
-    # Standalone scripts that call ``get_logger`` at module level get the same
-    # fail-fast (no ``initialize_sentry`` ordering to pin - they never init
-    # Sentry).
-    for rel in (
-        "scripts/live_kill_switch.py",
-        "scripts/live_loss_breaker.py",
-        "scripts/overnight_strategy_discovery.py",
-        "scripts/signal_archive_market_features.py",
-        "scripts/repair_ctrader_close_attribution.py",
-        "scripts/run_risk_parity_backtest.py",
-        "scripts/dedupe_executions.py",
-        "runner/backtest_matrix.py",
-        "runner/backtest_grid.py",
-    ):
-        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
-        ensure_lines = [
-            stmt.value.lineno
-            for stmt in tree.body
-            if isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Name)
-            and stmt.value.func.id == "ensure_log_dir"
-        ]
-        assert ensure_lines, rel
+        assert _top_level_named_calls(tree, "initialize_sentry"), rel
 
     # ``live_runner.preflight`` is both a library module and a ``__main__``
     # CLI: its ``ensure_log_dir()`` must stay inside ``main()`` (after

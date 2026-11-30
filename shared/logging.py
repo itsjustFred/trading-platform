@@ -475,7 +475,8 @@ def ensure_log_dir() -> None:
 
 def managed_service_loggers() -> list[logging.Logger]:
     """Loggers created through :func:`get_logger`, for shared.alerts install/close."""
-    return list(_loggers.values())
+    with _LOGGERS_LOCK:
+        return list(_loggers.values())
 
 
 def route_console_logs_to_stderr() -> None:

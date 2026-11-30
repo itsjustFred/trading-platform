@@ -51,9 +51,6 @@ try:
 except ImportError:
     DATA_DIR = PROJECT_ROOT / "data"
 
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("scripts.discovery")
 
 DISCOVERED_DIR = DATA_DIR / "discovered_strategies"
@@ -167,6 +164,8 @@ def run_discovery_batch(n_trials: int = 10, publish: bool = False) -> list[dict]
 
 
 if __name__ == "__main__":
+    # ``get_logger`` creates the file lazily now (G28); fail fast on a bad
+    # ``LOG_DIR`` here instead of at the first emitted record.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trials", type=int, default=20, help="Number of trial candidates")
     parser.add_argument(
@@ -175,6 +174,7 @@ if __name__ == "__main__":
         help="Write the candidates to the discovery directory consumed by the grid runner.",
     )
     args = parser.parse_args()
+    ensure_log_dir()
 
     logger.info("Overnight strategy discovery started")
     results = run_discovery_batch(n_trials=args.trials, publish=args.publish)

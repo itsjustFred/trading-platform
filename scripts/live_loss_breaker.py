@@ -103,9 +103,6 @@ from shared.database import (
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 from shared.models import LiveLossBreakerRecord
 
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("live-runner")
 
 
@@ -655,6 +652,7 @@ def _cmd_resolve_ledger_flag(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     route_console_logs_to_stderr()
     args = _build_parser().parse_args(argv)
+    ensure_log_dir()
     if args.command == "status":
         return _cmd_status(args)
     if args.command == "reset-drawdown":

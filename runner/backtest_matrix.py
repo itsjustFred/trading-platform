@@ -57,9 +57,6 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
 )
 
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("runner.matrix")
 
 MATRIX_OUTPUT_DIR = DATA_DIR / "backtests" / "matrix_runner"
@@ -748,6 +745,7 @@ def main() -> None:
         "--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite"
     )
     args = parser.parse_args()
+    ensure_log_dir()
 
     summary = run_backtest_matrix(
         strategy_identifiers=args.strategy,

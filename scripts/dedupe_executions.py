@@ -55,9 +55,6 @@ import shared  # noqa: F401
 from shared.database import get_session, init_db
 from shared.logging import ensure_log_dir, get_logger
 
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("scripts.dedupe-executions")
 
 # One identity per row: the broker's fill id when it is a usable positive integer, else the
@@ -183,6 +180,7 @@ def main() -> int:
         help="Actually delete the reported duplicate rows.",
     )
     args = parser.parse_args()
+    ensure_log_dir()
     if args.dry_run and args.confirm:
         parser.error("--dry-run and --confirm are mutually exclusive")
     dedupe_executions(dry_run=args.dry_run, confirm=args.confirm)

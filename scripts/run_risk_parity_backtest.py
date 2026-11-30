@@ -58,9 +58,6 @@ from runner.risk_parity_optimizer import (
 from shared.constants import ensure_path_within_workspace
 from shared.logging import ensure_log_dir, get_logger
 
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("scripts.run-risk-parity-backtest")
 
 _ISO_UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -975,6 +972,7 @@ def main() -> int:
         help="Backtest end date",
     )
     args = parser.parse_args()
+    ensure_log_dir()
 
     output_dir = ensure_path_within_workspace(Path(args.output_dir))
     output_dir.mkdir(parents=True, exist_ok=True)

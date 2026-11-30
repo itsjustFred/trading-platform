@@ -59,9 +59,6 @@ from shared.database import (
 )
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("live-runner")
 
 #: What to attribute a halt to when ``--actor`` is not given. There is no
@@ -290,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     # stdout is the result document for --json callers; the log lines go to stderr.
     route_console_logs_to_stderr()
     args = _build_parser().parse_args(argv)
+    ensure_log_dir()
     command = _COMMANDS[args.command]
     try:
         return command(args)

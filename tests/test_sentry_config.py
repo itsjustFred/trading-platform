@@ -153,6 +153,26 @@ def test_initialize_sentry_returns_false_when_disabled(
     assert sentry_module.initialize_sentry("tests", config=enabled) is True
 
 
+def test_initialize_sentry_warns_once_when_disabled(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A disabled Sentry config must not be silent: the first skipped init
+    warns on stderr once per process; repeat calls stay quiet."""
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    monkeypatch.setattr(sentry_module.sentry_sdk, "init", lambda **kwargs: None)
+    config = SentryConfig.from_env({})
+    assert config.enabled is False
+
+    assert sentry_module.initialize_sentry("tests", config=config) is False
+    assert sentry_module.initialize_sentry("tests", config=config) is False
+    assert capsys.readouterr().err.count("sentry: disabled") == 1
+
+    # Same ordering contract as the sibling test: leave _INITIALIZED True.
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    enabled = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+    assert sentry_module.initialize_sentry("tests", config=enabled) is True
+
+
 def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 

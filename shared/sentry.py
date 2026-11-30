@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _INITIALIZED = False
 _INITIALIZED_SERVICE: str | None = None
+_DISABLED_WARNED = False
 # ``initialize_sentry`` (via ``initialize_runtime``), ``flush_sentry`` and
 # ``_reset_for_tests`` are reachable from worker threads in embedders, so the
 # ``_INITIALIZED`` check-and-set must be atomic: two callers racing past the
@@ -119,13 +121,22 @@ def initialize_sentry(
     SENTRY_ENABLED=true was explicitly configured.
     """
 
-    global _INITIALIZED, _INITIALIZED_SERVICE
+    global _INITIALIZED, _INITIALIZED_SERVICE, _DISABLED_WARNED
     with _INIT_LOCK:
         if _INITIALIZED:
             return True
 
         resolved = config or SentryConfig.from_env()
         if not resolved.enabled:
+            # Once per process: a host with a broken Sentry config must not
+            # run with zero signal that error reporting is off.
+            if not _DISABLED_WARNED:
+                _DISABLED_WARNED = True
+                print(
+                    "sentry: disabled (missing DSN or SENTRY_ENABLED not set); "
+                    "error reporting is off for this process",
+                    file=sys.stderr,
+                )
             return False
 
         sentry_integrations = [
@@ -273,7 +284,8 @@ def _detect_release() -> str | None:
 
 
 def _reset_for_tests() -> None:
-    global _INITIALIZED, _INITIALIZED_SERVICE
+    global _INITIALIZED, _INITIALIZED_SERVICE, _DISABLED_WARNED
     with _INIT_LOCK:
         _INITIALIZED = False
         _INITIALIZED_SERVICE = None
+        _DISABLED_WARNED = False

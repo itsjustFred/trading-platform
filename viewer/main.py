@@ -234,9 +234,6 @@ initialize_sentry(
         FastApiIntegration(),
     ],
 )
-# ``get_logger`` creates the file lazily now (G28), so the fail-fast on a bad
-# LOG_DIR moves here: uvicorn imports this module to start the service.
-ensure_log_dir()
 logger = get_logger("viewer")
 AGENT_CONVERT_PROVIDER_NAMES: tuple[str, ...] = ("nim", "copilot_sdk")
 
@@ -1250,6 +1247,11 @@ def _resume_interrupted_downloader_task(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # ``get_logger`` creates the file lazily now (G28); uvicorn imports this
+    # module to start the service, so the bad-LOG_DIR fail-fast lives here at
+    # startup instead of at import (which would break `--help`-style probes
+    # and test collection on a misconfigured host).
+    ensure_log_dir()
     await asyncio.to_thread(init_db)
     await asyncio.to_thread(_recover_maintenance_deletes)
     json_migration_task = asyncio.create_task(

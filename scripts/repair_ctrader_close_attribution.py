@@ -88,9 +88,6 @@ from shared.database import (
 )
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("scripts.repair-ctrader-close-attribution")
 
 REPAIR_AUDIT_ACTION = "broker_close_attribution_repair"
@@ -533,6 +530,7 @@ def main() -> int:
         help="Write the repair. Without it the script only reports (default).",
     )
     args = parser.parse_args()
+    ensure_log_dir()
     # The report is the CLI's stdout contract (``| jq``): logs go to stderr.
     route_console_logs_to_stderr()
     report = repair_ctrader_close_attribution(apply=args.apply)

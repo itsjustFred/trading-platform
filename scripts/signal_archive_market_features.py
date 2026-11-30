@@ -68,9 +68,6 @@ from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("signal-archive-features")
 
 FEATURES_FILE_PREFIX = "discord_signal_features-"
@@ -395,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Restrict OHLCV selection to a source (see ohlcv_store.find_dataset)",
     )
     args = parser.parse_args(argv)
+    ensure_log_dir()
 
     route_console_logs_to_stderr()
 

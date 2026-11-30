@@ -56,9 +56,6 @@ GRID_SYMBOLS = ["XAUUSD", "SP500", "NAS100", "EURUSD", "USDJPY", "OIL"]
 GRID_TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"]
 GRID_START = "2020-01-01"
 DEFAULT_OUTPUT_DIR = DATA_DIR / "backtests" / "grid_runner"
-# ``get_logger`` creates the file lazily now (G28); fail fast on a
-# bad ``LOG_DIR`` here instead of at the first emitted record.
-ensure_log_dir()
 logger = get_logger("runner.grid")
 # One definition, in shared.constants. Kept as a module-level name because the
 # grid CLI and its tests read it from here.
@@ -1027,6 +1024,7 @@ def main() -> None:
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
     parser.add_argument("--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite")
     args = parser.parse_args()
+    ensure_log_dir()
 
     summary = run_backtest_grid(
         strategy=args.strategy,
