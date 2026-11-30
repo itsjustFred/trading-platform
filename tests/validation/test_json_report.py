@@ -166,15 +166,12 @@ class TestCanonicalStats:
         assert PERCENT_SCALE_FRAMEWORKS <= ALLOWED_FRAMEWORKS
         assert not (PERCENT_SCALE_FRAMEWORKS & FRACTION_SCALE_FRAMEWORKS)
 
-    def test_unclassified_framework_warns_and_defaults_fraction(
-        self, caplog
-    ) -> None:
-        """A framework outside both scale sets must not silently pick a scale."""
-        stats = _stats_from_values(
-            {"win_rate": 45.0}, source_framework="not_a_real_framework"
-        )
-        assert stats.win_rate == pytest.approx(45.0)
-        assert "not classified for stat scaling" in caplog.text
+    def test_unclassified_framework_fails_closed(self) -> None:
+        """A framework outside both scale sets is a registration bug."""
+        with pytest.raises(ValueError, match="not classified"):
+            _stats_from_values(
+                {"win_rate": 45.0}, source_framework="not_a_real_framework"
+            )
 
 
 class TestRiskEvidenceGate:
