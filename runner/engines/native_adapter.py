@@ -44,14 +44,14 @@ ONE_LOWER_SPELLINGS = contract.ONE_LOWER_SPELLINGS
 def native_unsupported_signal_key_errors(path: str) -> list[str]:
     """Signal keys no supported engine executes, detected statically (#484).
 
-    ``entry_stop`` (the D2-strict stop-entry fill) and the implicit ``atr*``
-    sizing/stop fallback when no stop-level key is emitted were only ever
-    run by the removed vectorbt adapter. Native ignores both, so a strategy
-    publishing them would silently produce the wrong trade set — refuse
-    instead, mirroring the matrix queue runner's exclusion.
+    ``entry_stop`` (the D2-strict stop-entry fill) was only ever run by the
+    removed vectorbt adapter. Native ignores it, so a strategy publishing it
+    would silently produce the wrong trade set — refuse instead, mirroring
+    the matrix queue runner's exclusion. ``atr*`` keys are NOT refused: the
+    native engine sizes risk from them exactly like the removed adapter did.
     """
     strategy_path = Path(path)
-    dead_keys, atr_keys = engine_dead_signal_keys_for_path(strategy_path)
+    dead_keys = engine_dead_signal_keys_for_path(strategy_path)
     errors: list[str] = []
     if dead_keys:
         errors.append(
@@ -59,13 +59,6 @@ def native_unsupported_signal_key_errors(path: str) -> list[str]:
             + ", ".join(sorted(dead_keys))
             + " (no supported engine executes them; the removed vectorbt "
             + "adapter was the only one that did)"
-        )
-    if atr_keys:
-        errors.append(
-            "strategy emits atr sizing keys with no stop-level key, which "
-            "native does not read: "
-            + ", ".join(sorted(atr_keys))
-            + " (emit stop_loss/sl_price or remove the atr keys)"
         )
     return errors
 

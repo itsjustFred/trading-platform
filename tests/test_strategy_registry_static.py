@@ -494,9 +494,9 @@ def test_vectorbt_only_signal_keys_real_registry() -> None:
     assert hits == {"us100_scalper"}
 
 
-def test_atr_sizing_keys_without_stop_flags_atr_only(tmp_path: Path) -> None:
-    """``atr*`` keys with no stop_loss/sl_price are the vectorbt ATR fallback."""
-    from shared.strategy_registry import atr_sizing_keys_without_stop
+def test_engine_dead_signal_keys_ignores_atr_keys(tmp_path: Path) -> None:
+    """``atr*`` keys are consumed by native ATR sizing — never dead (#484)."""
+    from shared.strategy_registry import engine_dead_signal_keys_for_path
 
     strategy_dir = tmp_path / "atr_only"
     strategy_dir.mkdir()
@@ -508,47 +508,67 @@ def test_atr_sizing_keys_without_stop_flags_atr_only(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    assert atr_sizing_keys_without_stop(strategy_dir / "atr_only.py") == frozenset(
-        {"atr", "atr_value"}
-    )
+    assert engine_dead_signal_keys_for_path(strategy_dir / "atr_only.py") == frozenset()
 
 
-def test_atr_sizing_keys_without_stop_respects_stop_keys(tmp_path: Path) -> None:
-    """A stop_loss/sl_price key keeps vectorbt off the ATR fallback."""
-    from shared.strategy_registry import atr_sizing_keys_without_stop
-
-    strategy_dir = tmp_path / "atr_with_stop"
-    strategy_dir.mkdir()
-    for name, stop_key in (
-        ("with_stop_loss", "stop_loss"),
-        ("with_sl_price", "sl_price"),
-        ("with_sizing_sl_price", "sizing_sl_price"),
-        ("with_sizing_sl", "sizing_sl"),
-    ):
-        (strategy_dir / f"{name}.py").write_text(
-            "def generate_signals(df, params):\n"
-            f"    indicators = {{'atr': 1.0, '{stop_key}': 2.0}}\n"
-            "    return None, None, indicators\n",
-            encoding="utf-8",
-        )
-        assert atr_sizing_keys_without_stop(strategy_dir / f"{name}.py") == frozenset()
-
-
-def test_atr_sizing_keys_without_stop_real_registry() -> None:
-    """No shipped strategy relies on the vectorbt ATR fallback today."""
+def test_engine_dead_signal_keys_real_registry() -> None:
+    """The shipped registry: only us100_scalper emits a dead signal key."""
     from shared.strategy_registry import (
-        atr_sizing_keys_without_stop,
+        engine_dead_signal_keys_for_path,
         iter_strategy_files,
+        strategy_slug_for_path,
     )
 
     strategies_dir = Path(__file__).resolve().parents[1] / "strategies"
     hits = {
-        path.name
+        strategy_slug_for_path(path, strategies_dir)
         for path in iter_strategy_files(strategies_dir)
-        if atr_sizing_keys_without_stop(path)
+        if engine_dead_signal_keys_for_path(path)
     }
 
-    assert hits == set()
+    assert hits == {"us100_scalper"}
+
+
+def test_published_signal_keys_ignores_param_reads(tmp_path: Path) -> None:
+    """``params['atr_period']`` reads and STRATEGY_META parameters are not
+    signal publications — the scan must not count tuning knob names."""
+    from shared.strategy_registry import engine_dead_signal_keys_for_path
+
+    strategy_dir = tmp_path / "param_reads"
+    strategy_dir.mkdir()
+    (strategy_dir / "param_reads.py").write_text(
+        "STRATEGY_META = {'parameters': {'atr_period': 14, 'entry_stop_timeout': 5}}\n"
+        "import pandas as pd\n"
+        "def generate_signals(df, params):\n"
+        "    period = params['atr_period']\n"
+        "    signals = {'stop_loss': pd.Series([1.0])}\n"
+        "    signals['stop_loss'] = signals['stop_loss'] * period\n"
+        "    return None, None, signals\n",
+        encoding="utf-8",
+    )
+
+    assert engine_dead_signal_keys_for_path(strategy_dir / "param_reads.py") == frozenset()
+
+
+def test_published_signal_keys_still_catches_subscript_writes(tmp_path: Path) -> None:
+    """Store-context subscripts publish keys; Load-context reads do not."""
+    from shared.strategy_registry import engine_dead_signal_keys_for_path
+
+    strategy_dir = tmp_path / "subscript_writes"
+    strategy_dir.mkdir()
+    (strategy_dir / "subscript_writes.py").write_text(
+        "import pandas as pd\n"
+        "def generate_signals(df, params):\n"
+        "    indicators = {}\n"
+        "    indicators['entry_stop'] = pd.Series([1.0])\n"
+        "    lookback = params.get('window', indicators.get('window', 3))\n"
+        "    return None, None, indicators\n",
+        encoding="utf-8",
+    )
+
+    assert engine_dead_signal_keys_for_path(
+        strategy_dir / "subscript_writes.py"
+    ) == frozenset({"entry_stop"})
 
 
 
@@ -570,35 +590,17 @@ def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
     assert module.MARKER == "loaded"
 
 
-def test_engine_dead_signal_keys_splits_runtime_key_sets() -> None:
-    """The runtime variant catches keys the static scan cannot see (#484)."""
+def test_engine_dead_signal_keys_runtime_scan() -> None:
+    """The runtime variant catches keys the static scan cannot see (#484).
+    ``atr*`` keys are consumed by native ATR sizing and are never dead."""
     from shared.strategy_registry import engine_dead_signal_keys
 
-    dead, atr = engine_dead_signal_keys(
+    assert engine_dead_signal_keys(
         {"entries", "exits", "Entry_Stop", "atr_value", "stop_loss", "sma"}
-    )
-    # Case-insensitive dead-key match; a stop-level key suppresses the
-    # atr* group entirely.
-    assert dead == frozenset({"entry_stop"})
-    assert atr == frozenset()
-
-
-def test_engine_dead_signal_keys_atr_without_stop() -> None:
-    from shared.strategy_registry import engine_dead_signal_keys
-
-    dead, atr = engine_dead_signal_keys({"atr_stop", "ATR_value", "take_profit"})
-    assert dead == frozenset()
-    assert atr == frozenset({"atr_stop", "atr_value"})
-
-
-def test_engine_dead_signal_keys_empty_and_clean() -> None:
-    from shared.strategy_registry import engine_dead_signal_keys
-
-    assert engine_dead_signal_keys(set()) == (frozenset(), frozenset())
-    assert engine_dead_signal_keys({"entries", "exits", "stop_loss"}) == (
-        frozenset(),
-        frozenset(),
-    )
+    ) == frozenset({"entry_stop"})
+    assert engine_dead_signal_keys({"atr_stop", "ATR_value", "take_profit"}) == frozenset()
+    assert engine_dead_signal_keys(set()) == frozenset()
+    assert engine_dead_signal_keys({"entries", "exits", "stop_loss"}) == frozenset()
 
 
 def test_load_strategy_meta_strict_raises_for_source_outside_dir(tmp_path: Path) -> None:

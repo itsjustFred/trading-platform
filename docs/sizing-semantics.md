@@ -146,6 +146,16 @@ documented here.
   have taken — there was no aggregate bound in replay before #387.
   This matches the native engine's unset-`max_leverage` → 1× behaviour.
 
+**ATR sizing distance (native, backtests only).** When an entry bar carries
+no finite stop level — no `stop_loss`/`sl_price`/sizing-only stop and no
+`stop_distance` — and the strategy publishes an `atr*`-prefixed signal, the
+first such column's value on that bar supplies the sizing distance verbatim
+(`stop_distance = ATR`, multiplier 1.0), the same rule the removed vectorbt
+adapter applied (#484 follow-up). The distance is sizing-only: it never
+becomes `order.stop_loss`, so no protective stop is armed from it. This
+applies to `TradeEngine` runs (backtests); the live internal runner sizes
+through its own path and is unchanged.
+
 ## Fill prices feeding sizing and PnL (owner decision 2026-11-13)
 
 Sizing is anchored on the price a position actually fills at (§ "entry"). The

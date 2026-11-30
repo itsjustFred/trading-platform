@@ -229,13 +229,20 @@ def test_native_run_refuses_vectorbt_only_signal_keys(tmp_path: Path):
         "    return entries, exits, indicators, []\n",
     )
     config = make_backtest_config(start_date="2024-01-01", end_date="2024-01-10")
+    adapter = NativeAdapter()
+    strategy_path = str(strategy)
 
     with pytest.raises(ValueError, match="entry_stop"):
-        NativeAdapter().run(config, str(strategy))
+        adapter.run(config, strategy_path)
 
 
-def test_native_run_refuses_atr_sizing_without_stop(tmp_path: Path):
-    """A bare ``atr*`` signal key silently did nothing on native (#484)."""
+def test_native_run_accepts_atr_sizing_keys(tmp_path: Path):
+    """``atr*`` keys are consumed by native ATR sizing, not refused (#484).
+
+    The removed vectorbt adapter sized risk from the first ``atr*`` signal
+    when the bar carried no finite stop; native now does the same, so a
+    strategy emitting a bare ``atr*`` key runs instead of being refused.
+    """
     from runner.engines.native_adapter import NativeAdapter
 
     strategy = tmp_path / "atr_sizing_strategy.py"
@@ -245,13 +252,12 @@ def test_native_run_refuses_atr_sizing_without_stop(tmp_path: Path):
         "def generate_signals(df, params):\n"
         "    entries = pd.Series(False, index=df.index)\n"
         "    exits = pd.Series(False, index=df.index)\n"
-        "    indicators = {'atr_stop': pd.Series(0.0, index=df.index)}\n"
+        "    indicators = {'atr_stop': pd.Series(1.0, index=df.index)}\n"
         "    return entries, exits, indicators, []\n",
     )
-    config = make_backtest_config(start_date="2024-01-01", end_date="2024-01-10")
 
-    with pytest.raises(ValueError, match="atr_stop"):
-        NativeAdapter().run(config, str(strategy))
+    result = NativeAdapter().run(_native_run_config(tmp_path), str(strategy))
+    assert result.trades == []
 
 
 def test_native_run_refuses_dynamically_built_dead_signal_keys(tmp_path: Path):
@@ -282,9 +288,11 @@ def test_native_run_refuses_dynamically_built_dead_signal_keys(tmp_path: Path):
         timeframe="1h",
         data_dir=str(data_dir),
     )
+    adapter = NativeAdapter()
+    strategy_path = str(strategy)
 
     with pytest.raises(ValueError, match="entry_stop"):
-        NativeAdapter().run(config, str(strategy))
+        adapter.run(config, strategy_path)
 
 
 def _native_run_config(tmp_path: Path):
@@ -318,13 +326,17 @@ def test_native_run_refuses_dead_keys_in_dataframe_output(tmp_path: Path):
         "    out[col] = 0.0\n"
         "    return out\n",
     )
+    adapter = NativeAdapter()
+    config = _native_run_config(tmp_path)
+    strategy_path = str(strategy)
 
     with pytest.raises(ValueError, match="entry_stop"):
-        NativeAdapter().run(_native_run_config(tmp_path), str(strategy))
+        adapter.run(config, strategy_path)
 
 
-def test_native_run_refuses_dynamically_built_atr_key(tmp_path: Path):
-    """A computed ``atr*`` key with no stop-level key is refused at runtime."""
+def test_native_run_accepts_dynamically_built_atr_key(tmp_path: Path):
+    """A computed ``atr*`` key bypasses the static scan and still runs —
+    native consumes it for sizing like the removed adapter did."""
     from runner.engines.native_adapter import NativeAdapter
 
     strategy = tmp_path / "dynamic_atr.py"
@@ -334,13 +346,97 @@ def test_native_run_refuses_dynamically_built_atr_key(tmp_path: Path):
         "def generate_signals(df, params):\n"
         "    entries = pd.Series(False, index=df.index)\n"
         "    exits = pd.Series(False, index=df.index)\n"
-        "    key = 'atr' + '_stop'\n"
-        "    indicators = {key: pd.Series(0.0, index=df.index)}\n"
+        "    key = 'atr' + '_value'\n"
+        "    indicators = {key: pd.Series(1.0, index=df.index)}\n"
         "    return entries, exits, indicators, []\n",
     )
 
-    with pytest.raises(ValueError, match="atr_stop"):
-        NativeAdapter().run(_native_run_config(tmp_path), str(strategy))
+    result = NativeAdapter().run(_native_run_config(tmp_path), str(strategy))
+    assert result.trades == []
+
+
+def test_native_run_refuses_dead_key_only_when_it_carries_values(tmp_path: Path):
+    """The runtime backstop checks values, not just key presence (#484).
+
+    An all-NaN ``entry_stop`` column executes nothing, so ``run`` accepts
+    it; the same key with real values is refused. (The static scan cannot
+    see values and still refuses the key up front on adapter runs.)
+    """
+    from runner.engine_pkg.trading_engine import TradeEngine
+
+    frame = _two_sided_frame()
+    engine = TradeEngine(
+        make_backtest_config(
+            start_date="2024-01-02",
+            end_date="2024-01-05",
+            symbols=["EURUSD"],
+            timeframe="1h",
+            parameters={"fees": "zero", "slippage": "none"},
+        ),
+        symbol="EURUSD",
+    )
+
+    def strategy_fn(df, params):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        dead = "entry" + "_stop"
+        return entries, exits, {dead: pd.Series(float("nan"), index=df.index)}, []
+
+    result = engine.run(frame, strategy_fn)
+    assert result.trades == []
+
+    engine2 = TradeEngine(
+        make_backtest_config(
+            start_date="2024-01-02",
+            end_date="2024-01-05",
+            symbols=["EURUSD"],
+            timeframe="1h",
+            parameters={"fees": "zero", "slippage": "none"},
+        ),
+        symbol="EURUSD",
+    )
+
+    def valued_strategy_fn(df, params):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        dead = "entry" + "_stop"
+        return entries, exits, {dead: pd.Series(1.0, index=df.index)}, []
+
+    with pytest.raises(ValueError, match="entry_stop"):
+        engine2.run(frame, valued_strategy_fn)
+
+
+def test_normalize_strategy_output_does_not_refuse_dead_signal_keys():
+    """The live internal runner calls ``_normalize_strategy_output``
+    directly; the dead-key refusal is a backtest gate and must not fire
+    there (#484 follow-up)."""
+    from runner.engine_pkg.trading_engine import TradeEngine
+
+    frame = _two_sided_frame()
+    engine = TradeEngine(
+        make_backtest_config(
+            start_date="2024-01-02",
+            end_date="2024-01-05",
+            symbols=["EURUSD"],
+            timeframe="1h",
+            parameters={"fees": "zero", "slippage": "none"},
+        ),
+        symbol="EURUSD",
+    )
+    entries = pd.Series(False, index=frame.index)
+    exits = pd.Series(False, index=frame.index)
+    dead = "entry" + "_stop"
+    output = (
+        entries,
+        exits,
+        {dead: pd.Series(1.0, index=frame.index)},
+        [],
+    )
+
+    norm_entries, norm_exits, _indicators, _drawings = (
+        engine._normalize_strategy_output(output, frame)
+    )
+    assert norm_entries is not None and norm_exits is not None
 
 
 def test_valid_engines_excludes_vectorbt_and_registry_refuses_it():

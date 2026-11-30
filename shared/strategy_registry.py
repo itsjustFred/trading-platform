@@ -62,37 +62,56 @@ class StrategyEntry:
 #: stop-entry fill, which the maintainer decided does not survive as a native
 #: option). ``exit_reason`` is deliberately absent: it is a label the native
 #: engine replaces with its own exit reasons, not a fill-semantics input.
-#: This is NOT the only engine difference the removed adapter had: it also
-#: treated any ``atr*``-prefixed signal as an implicit stop distance — it
-#: sized risk AND placed a 1xATR stop when the strategy emits no
-#: ``stop_loss``/``sl_price`` — while native never reads ``atr*`` series.
-#: That case is conditional on the missing stop key, so it is detected
-#: separately by :func:`atr_sizing_keys_without_stop` rather than listed here.
+#: ``atr*``-prefixed signals are NOT dead keys: the native engine sizes risk
+#: from the first ``atr*`` value on bars with no finite stop, the same rule
+#: the removed adapter applied (multiplier 1.0, sizing-only — see
+#: ``TradeEngine._atr_sizing_distance``), so they need no refusal group.
 VECTORBT_ONLY_SIGNAL_KEYS = frozenset({"entry_stop"})
 
-#: Stop-level spellings that kept the removed vectorbt adapter from falling
-#: back to the ``atr*`` implicit stop distance: it resolved sizing distance
-#: from ``sizing_stop or stop_loss`` before trying ``atr*`` (``take_profit``
-#: is not a stop distance). ``stop_distance`` is deliberately absent: the
-#: adapter did not read that key.
-_STOP_LEVEL_SIGNAL_KEYS = frozenset(
-    {
-        "stop_loss",
-        "sl_price",
-        "sizing_stop",
-        "sizing_sl_price",
-        "sizing_sl",
-    }
-)
+
+def _meta_value_node_ids(tree: ast.Module) -> set[int]:
+    """``id()`` of every ``STRATEGY_META`` value subtree root.
+
+    ``STRATEGY_META`` is configuration, not signal publication: its
+    ``parameters`` dict names tuning knobs (``atr_period``,
+    ``entry_stop_timeout``, …) that the naive key scan would misread as
+    published signal series.
+    """
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        if any(
+            isinstance(target, ast.Name) and target.id == "STRATEGY_META"
+            for target in targets
+        ) and isinstance(node.value, ast.expr):
+            ids.add(id(node.value))
+    return ids
+
+
+def _walk_signal_nodes(tree: ast.Module):
+    """Yield every node except ``STRATEGY_META`` value subtrees."""
+    skip = _meta_value_node_ids(tree)
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if id(node) in skip:
+            continue
+        yield node
+        stack.extend(ast.iter_child_nodes(node))
 
 
 def _published_signal_keys(path: Path) -> frozenset[str]:
     """All signal-series keys a strategy file publishes, lowercased.
 
-    Same publication forms as :func:`vectorbt_only_signal_keys`: dict literal
-    keys, subscript indices, ``dict(key=...)`` keywords and
-    ``setdefault("key", ...)`` positionals. Dynamic keys are undetectable
-    statically — the scan is best-effort.
+    Publication forms: dict literal keys, subscript *writes*
+    (``indicators["entry_stop"] = ...`` — reads like ``params["x"]`` are not
+    publications), ``dict(key=...)`` keywords and ``setdefault("key", ...)``
+    positionals. ``STRATEGY_META`` subtrees are configuration, not signals.
+    Dynamic keys are undetectable statically — the scan is best-effort.
     """
     source = _read_source(path)
     if source is None:
@@ -102,12 +121,15 @@ def _published_signal_keys(path: Path) -> frozenset[str]:
     except SyntaxError:
         return frozenset()
     found: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _walk_signal_nodes(tree):
         candidates: list[ast.expr] = []
         if isinstance(node, ast.Dict):
             candidates = [key for key in node.keys if key is not None]
         elif isinstance(node, ast.Subscript):
-            candidates = [node.slice]
+            # Only a Store-context subscript publishes a key; a Load read
+            # (``params["atr_period"]``, ``signals["stop_loss"]``) does not.
+            if isinstance(node.ctx, ast.Store):
+                candidates = [node.slice]
         elif isinstance(node, ast.Call):
             # ``dict(entry_stop=...)`` publishes the key as a keyword name;
             # ``mapping.setdefault("entry_stop", ...)`` as a positional
@@ -132,48 +154,27 @@ def _published_signal_keys(path: Path) -> frozenset[str]:
     return frozenset(found)
 
 
-def engine_dead_signal_keys(keys: Iterable[str]) -> tuple[frozenset[str], frozenset[str]]:
-    """Split an explicit set of published signal keys into dead-key groups.
+def engine_dead_signal_keys(keys: Iterable[str]) -> frozenset[str]:
+    """Published signal keys no supported engine executes, lowercased.
 
-    Returns ``(vectorbt_only_keys, atr_keys_without_stop)`` for *runtime*
-    key sets — e.g. the indicator dict ``generate_signals`` actually
-    returned, which catches keys built dynamically that the static
-    :func:`_published_signal_keys` scan cannot see (#484).
+    Used for *runtime* key sets — e.g. the indicator dict
+    ``generate_signals`` actually returned, which catches keys built
+    dynamically that the static :func:`_published_signal_keys` scan cannot
+    see (#484). ``atr*`` keys are consumed by native ATR sizing and are not
+    dead.
     """
     published = frozenset(str(key).lower() for key in keys)
-    dead = published & VECTORBT_ONLY_SIGNAL_KEYS
-    atr = (
-        frozenset()
-        if published & _STOP_LEVEL_SIGNAL_KEYS
-        else frozenset(key for key in published if key.startswith("atr"))
-    )
-    return dead, atr
+    return published & VECTORBT_ONLY_SIGNAL_KEYS
 
 
-def engine_dead_signal_keys_for_path(
-    path: Path,
-) -> tuple[frozenset[str], frozenset[str]]:
-    """Path-based :func:`engine_dead_signal_keys` — one AST scan, both groups."""
+def engine_dead_signal_keys_for_path(path: Path) -> frozenset[str]:
+    """Path-based :func:`engine_dead_signal_keys` — one AST scan."""
     return engine_dead_signal_keys(_published_signal_keys(path))
 
 
 def vectorbt_only_signal_keys(path: Path) -> frozenset[str]:
-    """Return the :data:`VECTORBT_ONLY_SIGNAL_KEYS` a strategy file emits.
-
-    Legacy name kept for callers that only need one group; new code should
-    use :func:`engine_dead_signal_keys_for_path`, which scans the file once
-    and returns both dead-key groups.
-    """
-    return engine_dead_signal_keys_for_path(path)[0]
-
-
-def atr_sizing_keys_without_stop(path: Path) -> frozenset[str]:
-    """``atr*``-prefixed signal keys emitted with no stop-level key.
-
-    Legacy single-group helper — see :func:`vectorbt_only_signal_keys`;
-    prefer :func:`engine_dead_signal_keys_for_path`.
-    """
-    return engine_dead_signal_keys_for_path(path)[1]
+    """Legacy name kept for callers; see :func:`engine_dead_signal_keys_for_path`."""
+    return engine_dead_signal_keys_for_path(path)
 
 
 #: Directories inside ``strategies/`` that hold source/reference material, not

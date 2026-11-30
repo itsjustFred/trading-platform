@@ -83,19 +83,12 @@ def engine_excluded_strategies(
         if path.name.endswith("_context.py"):
             continue
         slug = strategy_slug_for_path(path, strategies_dir)
-        dead_keys, atr_keys = engine_dead_signal_keys_for_path(path)
+        dead_keys = engine_dead_signal_keys_for_path(path)
         if dead_keys:
             excluded[slug] = (
                 f"emits vectorbt-only signal key(s) {sorted(dead_keys)}; engine "
                 f"{ENGINE!r} cannot execute them (stop-entry fills were dropped "
                 "per #318)"
-            )
-            continue
-        if atr_keys:
-            excluded[slug] = (
-                f"emits atr* sizing key(s) {sorted(atr_keys)} with no "
-                "stop_loss/sl_price; vectorbt sizes risk and places a 1xATR "
-                f"stop from them, engine {ENGINE!r} does not (#318)"
             )
     return excluded
 

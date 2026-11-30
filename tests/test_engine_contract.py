@@ -555,6 +555,58 @@ def test_native_engine_flags_the_stop_first_fallback_when_intrabar_is_missing(tm
 
 
 
+def test_native_engine_resolves_one_lower_intrabar_timeframe(tmp_path: Path):
+    """``modeling_resolution="1-lower"`` resolves to the next-finer timeframe.
+
+    On a 1h main frame ``1-lower`` means the 30m intrabar frame
+    (:func:`contract.resolve_intrabar_timeframe`). If resolution regresses
+    to ``None`` the engine never loads the sub-bar data and silently falls
+    back to the stop-first tie-break — a stop_loss exit here proves the
+    intrabar frame was ignored.
+    """
+    data = _deterministic_ohlcv(periods=10, freq="h")
+    data.loc[4, "high"] = 114.0
+    data.loc[4, "low"] = 96.0
+    _write_ohlcv(tmp_path, "PARITY", "1h", data)
+
+    intrabar = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01 04:00", periods=2, freq="30min", tz="UTC"),
+            # 04:00 sub-bar rallies through the TP (110.0) without touching the
+            # stop (100.0); the 04:30 sub-bar trades through both.
+            "open": [104.0, 100.6],
+            "high": [112.5, 104.5],
+            "low": [104.0, 96.0],
+            "close": [112.0, 100.5],
+            "volume": [100.0, 100.0],
+        }
+    )
+    _write_ohlcv(tmp_path, "PARITY", "30m", intrabar)
+
+    strategy = tmp_path / "sl_tp_strategy.py"
+    _sl_tp_strategy(strategy, stop=100.0, take_profit=110.0)
+
+    cfg = _config(
+        tmp_path,
+        strategy_name="sl_tp_strategy",
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        modeling_resolution="1-lower",
+        parameters={},
+    )
+
+    native = NativeAdapter().run(cfg, str(strategy))
+    assert len(native.trades) == 1
+    native_trade = native.trades[0]
+    assert native_trade.exits[-1].reason in {"tp", "take_profit"}, (
+        "native must resolve '1-lower' to the 30m intrabar frame; a "
+        "stop-first exit means the intrabar frame was never loaded"
+    )
+    assert native_trade.exits[-1].price == pytest.approx(110.0)
+    flag = native_trade.meta.get("same_bar_priority")
+    assert flag is None, "with the intrabar frame available no fallback flag may be recorded"
+
+
 
 def test_engines_agree_on_unresolvable_intrabar_spellings(tmp_path: Path):
     """Conformance: spellings no engine can resolve degrade identically.
