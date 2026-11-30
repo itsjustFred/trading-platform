@@ -10,6 +10,7 @@ points initialise explicitly in the same order as before.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import subprocess
 import sys
@@ -491,6 +492,103 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
         "_prepare_claim_and_submit_signal",
     ):
         assert not calls_initialize_runtime(order_path), order_path
+
+
+def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == func_name
+    ]
+
+
+def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
+    """``runner`` and ``viewer`` initialize Sentry at import (pre-existing,
+    outside G28's ``live_runner`` scope); with the lazy file handler the
+    bad-``LOG_DIR`` fail-fast moved to an explicit module-level
+    ``ensure_log_dir()`` after ``initialize_sentry``. Pin the placement so
+    the call cannot be dropped or reordered below the Sentry init."""
+
+    for rel in ("runner/cli.py", "viewer/main.py"):
+        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
+        top_level_exprs = [
+            stmt
+            for stmt in tree.body
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+        ]
+        sentry_lines = [
+            stmt.value.lineno
+            for stmt in top_level_exprs
+            if isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "initialize_sentry"
+        ]
+        ensure_lines = [
+            stmt.value.lineno
+            for stmt in top_level_exprs
+            if isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "ensure_log_dir"
+        ]
+        assert sentry_lines and ensure_lines, rel
+        assert min(ensure_lines) > max(sentry_lines), rel
+
+
+def test_scheduler_start_fails_fast_on_bad_log_dir_before_starting() -> None:
+    """``ServiceScheduler.start`` is the standalone-embedder boundary: pin
+    ``ensure_log_dir()`` ahead of ``self._scheduler.start()`` so a bad
+    ``LOG_DIR`` fails before the scheduler runs."""
+
+    tree = ast.parse((REPO_ROOT / "scheduler/scheduler.py").read_text(encoding="utf-8"))
+    cls = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "ServiceScheduler"
+    )
+    start_fn = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "start"
+    )
+    ensure_lines = _named_call_lines(start_fn, "ensure_log_dir")
+    scheduler_start_lines = [
+        node.lineno
+        for node in ast.walk(start_fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "start"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "_scheduler"
+    ]
+    assert ensure_lines and scheduler_start_lines
+    assert max(ensure_lines) < min(scheduler_start_lines)
+
+
+def test_live_smoke_order_worker_initializes_runtime_first() -> None:
+    """The cTrader e2e worker calls ``submit_order_with_risk`` without
+    ``main``/``run_daemon``; pin ``initialize_runtime()`` ahead of the order
+    chokepoint so the worker cannot submit before Sentry/log init."""
+
+    tree = ast.parse((REPO_ROOT / "scripts/live_smoke.py").read_text(encoding="utf-8"))
+    worker = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef)
+        and node.name == "_ctrader_strategy_e2e_worker"
+    )
+    init_lines = _named_call_lines(worker, "initialize_runtime")
+    order_lines = _named_call_lines(worker, "submit_order_with_risk")
+    assert init_lines and order_lines
+    assert max(init_lines) < min(order_lines)
+
+
+def test_lazy_handler_open_retry_cooldown_is_bounded() -> None:
+    """Pins the cool-down policy: without it every record on a dead
+    ``LOG_DIR`` retries ``_open`` and warns, flooding stderr."""
+    import shared.logging as shared_logging
+
+    cooldown = shared_logging._LazyRotatingFileHandler._OPEN_RETRY_COOLDOWN_SECONDS  # noqa: SLF001
+    assert cooldown == 60.0
 
 
 def test_lazy_handler_reports_recovery_and_dropped_count(

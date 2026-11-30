@@ -131,6 +131,28 @@ def test_initialize_sentry_initializes_the_sdk_only_once(
     assert len(init_calls) == 1
 
 
+def test_initialize_sentry_returns_false_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The disabled path must report ``False`` so a caller can tell Sentry is
+    not active; a ``True`` here would claim coverage that does not exist."""
+    monkeypatch.setattr(sentry_module.sentry_sdk, "init", lambda **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_tag", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sentry_module.sentry_sdk, "set_context", lambda *args, **kwargs: None)
+    sentry_module._reset_for_tests()  # noqa: SLF001
+
+    config = SentryConfig.from_env({})
+    assert config.enabled is False
+    assert sentry_module.initialize_sentry("tests", config=config) is False
+
+    # Later tests in this file rely on _INITIALIZED staying True (the flush
+    # tests never initialize themselves), so restore the state this reset
+    # cleared.
+    sentry_module._reset_for_tests()  # noqa: SLF001
+    enabled = SentryConfig.from_env({"SENTRY_DSN": "https://public@example.com/1"})
+    assert sentry_module.initialize_sentry("tests", config=enabled) is True
+
+
 def test_capture_exception_uses_scoped_context(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, object] = {}
 
