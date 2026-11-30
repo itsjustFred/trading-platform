@@ -695,6 +695,12 @@ class MT5HTMLImporter(BaseImporter):
                     "start": period_match.group(1).replace(".", "-"),
                     "end": period_match.group(2).replace(".", "-"),
                 }
+            else:
+                logger.warning(
+                    "MT5 report period label %r carried no date range: %r",
+                    label,
+                    val,
+                )
         elif label in ("Ersteinlage:", "Initial Deposit:"):
             meta["initial_capital"] = MT5HTMLImporter._locale_float(
                 val, decimal_comma
