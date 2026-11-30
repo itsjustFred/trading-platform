@@ -166,6 +166,26 @@ class TestCanonicalStats:
         assert PERCENT_SCALE_FRAMEWORKS <= ALLOWED_FRAMEWORKS
         assert not (PERCENT_SCALE_FRAMEWORKS & FRACTION_SCALE_FRAMEWORKS)
 
+    def test_stat_scale_classification_matches_expected_frameworks(self) -> None:
+        """Pin which scale each known framework uses: the partition tests
+        prove coverage and disjointness but not that a framework landed in
+        the *correct* set."""
+        from validation.reference import (
+            FRACTION_SCALE_FRAMEWORKS,
+            PERCENT_SCALE_FRAMEWORKS,
+        )
+
+        # MT5 report stats print win_rate/max_drawdown_pct on a 0-100
+        # scale; every other importer normalises to fractions.
+        assert PERCENT_SCALE_FRAMEWORKS == {"mt5_html", "mt5_xlsx"}
+        assert FRACTION_SCALE_FRAMEWORKS == {
+            "lean",
+            "stockkit",
+            "vectorbt",
+            "pynecore",
+            "unknown",
+        }
+
     def test_unclassified_framework_fails_closed(self) -> None:
         """A framework outside both scale sets is a registration bug."""
         with pytest.raises(ValueError, match="not classified"):

@@ -1168,7 +1168,7 @@ class MT5HTMLImporter(BaseImporter):
             tags=tags,
             meta={
                 "position_id": fills.position_id,
-                "order_id": order_id if order_id else None,
+                "order_id": order_id if order_id != "" else None,
                 "stop_loss": sl,
                 "take_profit": tp,
                 "swap": swap,
