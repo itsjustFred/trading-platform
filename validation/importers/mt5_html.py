@@ -1129,7 +1129,7 @@ class MT5HTMLImporter(BaseImporter):
         order_ids = [
             view._text(row, view.col_order_id, "") for row in fills.entries
         ]
-        order_id = next((oid for oid in order_ids if oid), "")
+        order_id = next((oid for oid in order_ids if oid != ""), "")
         sl, tp = MT5HTMLImporter._lookup_sltp(sltp_map, order_ids)
 
         return Trade(
