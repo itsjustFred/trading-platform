@@ -2256,7 +2256,8 @@ def test_instruments_registry_resolves_full_feed():
     assert len(symbols) == len(set(symbols))
 
     eurusd = instruments.resolve("EURUSD")
-    assert eurusd is not None and eurusd.code == "EURUSD"
+    assert eurusd is not None
+    assert eurusd.code == "EURUSD"
     assert eurusd.asset_class == "forex"
     assert eurusd.decimal_factor == 100000
 
@@ -2265,7 +2266,8 @@ def test_instruments_registry_resolves_full_feed():
     assert instruments.canonical_symbol("USOIL") == "CRUDE"
     # Display-name and feed-code spellings resolve for non-weekly instruments.
     aapl = instruments.resolve("AAPL.US/USD")
-    assert aapl is not None and aapl.symbol == "AAPLUSUSD"
+    assert aapl is not None
+    assert aapl.symbol == "AAPLUSUSD"
     assert aapl.asset_class == "equity"
     assert instruments.resolve("NOSUCHSYM") is None
 
@@ -2342,7 +2344,8 @@ def test_tick_download_publishes_monthly_segments(tmp_path):
 
     tick_path = root / "EURUSD" / "EURUSD_TICK_2026_11.parquet"
     s1_path = root / "EURUSD" / "EURUSD_S1_2026_11.parquet"
-    assert tick_path.exists() and s1_path.exists()
+    assert tick_path.exists()
+    assert s1_path.exists()
 
     tick = pd.read_parquet(tick_path)
     assert {"bid_open", "ask_open", "bid_volume", "ask_volume"} <= set(tick.columns)

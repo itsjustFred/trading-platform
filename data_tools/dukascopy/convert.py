@@ -394,6 +394,50 @@ def decode_tick_hour(raw: bytes, hour_start, factor: int) -> tuple[pd.DataFrame,
     return bid, ask
 
 
+def _tick_file_hour(path: Path) -> datetime | None:
+    """Hour instant a ``<Y>/<M>/<D>/<HH>.bi5`` tick file covers, or None."""
+    try:
+        return datetime(
+            int(path.parent.parent.parent.name),
+            int(path.parent.parent.name),
+            int(path.parent.name),
+            int(path.stem),
+            tzinfo=timezone.utc,
+        )
+    except (ValueError, IndexError):
+        return None
+
+
+def _decode_tick_file(
+    path: Path, factor: int, start_ts: pd.Timestamp | None, end_ts: pd.Timestamp | None
+) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    """Decoded (bid, ask) frames for one hourly tick file inside the window."""
+    import lzma
+
+    hour = _tick_file_hour(path)
+    if hour is None:
+        return None
+    hour_ts = pd.Timestamp(hour)
+    if start_ts is not None and hour_ts < start_ts:
+        return None
+    if end_ts is not None and hour_ts >= end_ts:
+        return None
+    raw = path.read_bytes()
+    if not raw:
+        return None
+    return decode_tick_hour(lzma.decompress(raw), hour, factor)
+
+
+def _concat_tick_parts(parts: list[pd.DataFrame]) -> pd.DataFrame:
+    if not parts:
+        return _empty_side_ticks()
+    return (
+        pd.concat(parts, ignore_index=True)
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+
+
 def load_tick_sides(
     ticks_dir: Path,
     factor: int,
@@ -407,48 +451,20 @@ def load_tick_sides(
     an incremental run decodes only the hours it fetched. Files are named by
     the hour they cover; an absent or empty file contributes nothing.
     """
-    import lzma
-
+    start_ts = pd.Timestamp(start.isoformat(), tz="UTC") if start else None
+    end_ts = pd.Timestamp(end.isoformat(), tz="UTC") if end else None
     parts_bid: list[pd.DataFrame] = []
     parts_ask: list[pd.DataFrame] = []
     for f in sorted(ticks_dir.glob("*/*/*/*.bi5")):
-        try:
-            hour = datetime(
-                int(f.parent.parent.parent.name),
-                int(f.parent.parent.name),
-                int(f.parent.name),
-                int(f.stem),
-                tzinfo=timezone.utc,
-            )
-        except (ValueError, IndexError):
+        decoded = _decode_tick_file(f, factor, start_ts, end_ts)
+        if decoded is None:
             continue
-        if start is not None:
-            start_ts = pd.Timestamp(start.isoformat(), tz="UTC")
-            if hour < start_ts:
-                continue
-        if end is not None:
-            end_ts = pd.Timestamp(end.isoformat(), tz="UTC")
-            if hour >= end_ts:
-                continue
-        raw = f.read_bytes()
-        if not raw:
-            continue
-        bid, ask = decode_tick_hour(lzma.decompress(raw), hour, factor)
+        bid, ask = decoded
         if not bid.empty:
             parts_bid.append(bid)
         if not ask.empty:
             parts_ask.append(ask)
-    bid = (
-        pd.concat(parts_bid, ignore_index=True).sort_values("timestamp").reset_index(drop=True)
-        if parts_bid
-        else _empty_side_ticks()
-    )
-    ask = (
-        pd.concat(parts_ask, ignore_index=True).sort_values("timestamp").reset_index(drop=True)
-        if parts_ask
-        else _empty_side_ticks()
-    )
-    return bid, ask
+    return _concat_tick_parts(parts_bid), _concat_tick_parts(parts_ask)
 
 
 def tick_frames(bid_ticks: pd.DataFrame, ask_ticks: pd.DataFrame) -> dict[str, pd.DataFrame]:

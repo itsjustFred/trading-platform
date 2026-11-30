@@ -366,6 +366,21 @@ def _edge_timestamps(pf: pq.ParquetFile) -> dict[str, str]:
     }
 
 
+def _file_drift_problem(path: Path, info: dict) -> str | None:
+    """Drift description for one manifest file, or None when it matches."""
+    footer = _parquet_footer(path)
+    if footer is None:
+        return "unreadable"
+    if footer.get("rows") != info.get("rows"):
+        return f"rows {footer.get('rows')} != manifest {info.get('rows')}"
+    if "first" in footer and (
+        footer.get("first") != info.get("first")
+        or footer.get("last") != info.get("last")
+    ):
+        return "span mismatch"
+    return None
+
+
 def _entry_file_problems(
     data_root: Path, symbol: str, entry: dict
 ) -> list[tuple[str, str]]:
@@ -385,20 +400,9 @@ def _entry_file_problems(
         if not path.exists():
             problems.append((fname, "missing file"))
             continue
-        footer = _parquet_footer(path)
-        if footer is None:
-            problems.append((fname, "unreadable"))
-            continue
-        if footer.get("rows") != info.get("rows"):
-            problems.append(
-                (fname, f"rows {footer.get('rows')} != manifest {info.get('rows')}")
-            )
-            continue
-        if "first" in footer and (
-            footer.get("first") != info.get("first")
-            or footer.get("last") != info.get("last")
-        ):
-            problems.append((fname, "span mismatch"))
+        problem = _file_drift_problem(path, info)
+        if problem is not None:
+            problems.append((fname, problem))
     return problems
 
 
@@ -863,14 +867,21 @@ def _all_frames(
     return frames, existing_frames, existing_fps
 
 
+@dataclass(frozen=True)
+class _SymbolJob:
+    """Identity and fetch window for one symbol's pipeline pass."""
+
+    data_root: Path
+    raw_dir: Path
+    symbol: str
+    dukascopy_symbol: str
+    factor: int
+    fetch_start: date
+    fetch_end: date
+
+
 def _process_symbol(
-    data_root: Path,
-    raw_dir: Path,
-    symbol: str,
-    dukascopy_symbol: str,
-    factor: int,
-    fetch_start: date,
-    fetch_end: date,
+    job: _SymbolJob,
     *,
     full: bool,
     tf_rebuild: bool,
@@ -881,6 +892,13 @@ def _process_symbol(
     fetcher: FetchFn,
     staged: list[tuple[Path, Path]],
 ) -> SymbolReport:
+    data_root = job.data_root
+    raw_dir = job.raw_dir
+    symbol = job.symbol
+    dukascopy_symbol = job.dukascopy_symbol
+    factor = job.factor
+    fetch_start = job.fetch_start
+    fetch_end = job.fetch_end
     report = SymbolReport(symbol=symbol, dukascopy_symbol=dukascopy_symbol)
     sym_dir = _file_path(data_root, symbol, "M1").parent
     sym_dir.mkdir(parents=True, exist_ok=True)
@@ -1021,6 +1039,43 @@ def _segment_entries_on_disk(
     return out
 
 
+def _stage_tick_segment(
+    data_root: Path,
+    symbol: str,
+    tf: str,
+    label: str,
+    fresh: pd.DataFrame,
+    win_start: pd.Timestamp,
+    win_end: pd.Timestamp,
+    report: SymbolReport,
+    staged: list[tuple[Path, Path]],
+    file_entries: dict[str, dict],
+) -> bool:
+    """Merge one month of fresh ticks into the stored segment; stage if changed.
+
+    Returns True when the published segment content changed.
+    """
+    final = _segment_path(data_root, symbol, tf, label)
+    if final is None:  # pragma: no cover - tfs are tick-native only
+        return False
+    existing = _read_parquet(final)
+    merged = _merge_window_frame(existing, fresh, win_start, win_end)
+    if merged.empty:
+        return False
+    one_sided = validate.validate_frame(merged, context=f"{symbol} {tf} {label}")
+    report.one_sided_rows[tf] = max(report.one_sided_rows.get(tf, 0), one_sided)
+    fp_existing = (
+        _fingerprint(existing) if existing is not None and not existing.empty else None
+    )
+    if fp_existing != _fingerprint(merged):
+        tmp = _write_parquet_tmp(merged, final)
+        staged.append((tmp, final))
+        file_entries[final.name] = convert.file_entry(merged)
+        return True
+    file_entries[final.name] = convert.file_entry(merged)
+    return False
+
+
 def _process_symbol_ticks(
     data_root: Path,
     raw_dir: Path,
@@ -1084,31 +1139,18 @@ def _process_symbol_ticks(
         fresh_frames = convert.tick_frames(bid_ticks, ask_ticks)
         del bid_ticks, ask_ticks
         for tf in tfs:
-            final = _segment_path(data_root, symbol, tf, label)
-            if final is None:  # pragma: no cover - tfs are tick-native only
-                continue
-            fname = final.name
-            fresh = fresh_frames[tf]
-            existing = _read_parquet(final)
-            merged = _merge_window_frame(existing, fresh, win_start, win_end)
-            if merged.empty:
-                continue
-            one_sided = validate.validate_frame(
-                merged, context=f"{symbol} {tf} {label}"
-            )
-            report.one_sided_rows[tf] = max(
-                report.one_sided_rows.get(tf, 0), one_sided
-            )
-            fp_existing = (
-                _fingerprint(existing)
-                if existing is not None and not existing.empty
-                else None
-            )
-            if fp_existing != _fingerprint(merged):
-                changed = True
-                tmp = _write_parquet_tmp(merged, final)
-                staged.append((tmp, final))
-            file_entries[fname] = convert.file_entry(merged)
+            changed = _stage_tick_segment(
+                data_root,
+                symbol,
+                tf,
+                label,
+                fresh_frames[tf],
+                win_start,
+                win_end,
+                report,
+                staged,
+                file_entries,
+            ) or changed
 
     if not changed:
         report.status = "up-to-date"
@@ -1572,7 +1614,7 @@ def _merge_symbol_reports(primary: SymbolReport, secondary: SymbolReport) -> Non
         )
 
 
-def update_dataset(
+def update_dataset(  # NOSONAR - flat kwargs are the public contract (CLI/tests/scoped key)
     data_root: str | Path,
     *,
     symbols: list[str] | str | None = None,
@@ -1799,13 +1841,15 @@ def update_dataset(
                 log(f"{symbol}: fetching {code} {fetch_start} -> {fetch_end}")
                 try:
                     candle_report = _process_symbol(
-                        data_root,
-                        raw_dir,
-                        symbol,
-                        code,
-                        factor,
-                        fetch_start,
-                        fetch_end,
+                        _SymbolJob(
+                            data_root=data_root,
+                            raw_dir=raw_dir,
+                            symbol=symbol,
+                            dukascopy_symbol=code,
+                            factor=factor,
+                            fetch_start=fetch_start,
+                            fetch_end=fetch_end,
+                        ),
                         full=full,
                         tf_rebuild=tf_rebuild,
                         tfs=candle_tfs,
