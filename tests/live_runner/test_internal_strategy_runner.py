@@ -2233,6 +2233,142 @@ def test_strategy_exit_with_no_working_entries_skips_cancel(
     assert len(sent) == 1
 
 
+def test_entry_cancel_refs_read_failure_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An exit that cannot even list the still-working entry orders must
+    alert: a possibly-live entry can fill after the close. WARNING never
+    reaches the ops sink, so the report is ERROR."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+
+    def _unreadable(deployment_id: str, symbol: str | None = None) -> set[str]:
+        raise RuntimeError("ledger unreadable")
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        _unreadable,
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": FakeAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    record = next(
+        r
+        for r in caplog.records
+        if "cannot prove which entry orders" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+
+
+def test_entry_cancel_raise_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A cancel_orders call that raises leaves named entry orders possibly
+    working past the exit - ERROR so the ops sink pages."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+
+    class _BrokenCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            raise RuntimeError("broker refused")
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _BrokenCancelAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    record = next(
+        r
+        for r in caplog.records
+        if "could not cancel the deployment's" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+
+
+def test_uncancelled_entry_orders_outcome_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A cancel outcome with unidentified or failed refs leaves named entry
+    orders possibly working past the exit - ERROR so the ops sink pages."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    class _PartiallyCancellingAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            return ControlOutcome(
+                completed=1, failed=tuple(sorted(order_refs))
+            )
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _PartiallyCancellingAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    record = next(
+        r
+        for r in caplog.records
+        if "left working entry orders uncancelled" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+    assert record.data["failed"] == ["sig-open"]
+
+
 class _CTraderFakeAdapter(FakeAdapter):
     """Name carries 'ctrader' so ``_adapter_calendar_source`` routes it."""
 

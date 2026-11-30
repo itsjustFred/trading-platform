@@ -781,7 +781,6 @@ class InternalStrategyRunner:
                 deployment_id=deployment_id,
                 symbol=symbol,
                 error=str(exc),
-                level="warning",
             )
             return
         if not refs:
@@ -799,11 +798,10 @@ class InternalStrategyRunner:
                 symbol=symbol,
                 refs=sorted(refs),
                 error=str(exc),
-                level="warning",
             )
             return
         if outcome.unidentified or outcome.failed:
-            logger.warning(
+            logger.error(
                 "Internal strategy exit left working entry orders uncancelled",
                 extra={
                     "data": {
