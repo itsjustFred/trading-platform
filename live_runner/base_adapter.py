@@ -4,7 +4,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Collection
 from contextlib import AbstractAsyncContextManager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import Any, Iterator
 
@@ -376,7 +376,11 @@ class ControlOutcome:
 
     @property
     def complete(self) -> bool:
-        """Whether every item the adapter could see was acted on successfully."""
+        """Whether every item the adapter could see was acted on successfully.
+
+        Deliberately tolerates ``pending_cancel``; callers that must know
+        whether anything can still fill or rest should use ``outstanding``.
+        """
         return not self.unidentified and not self.failed and not self.unknown
 
     @property
@@ -386,15 +390,14 @@ class ControlOutcome:
 
         Unlike ``complete`` this includes ``pending_cancel`` (an
         accepted-but-unsettled cancel can still fill in a cancel/fill race).
-        Alert paths should key on this rather than ``complete`` or a
-        hand-listed subset of buckets, so a future bucket cannot be silently
-        missed.
+        It is derived from every field except ``completed``, so a future
+        bucket is covered automatically - alert paths should key on this
+        rather than ``complete`` or a hand-listed subset of buckets.
         """
-        return bool(
-            self.unidentified
-            or self.failed
-            or self.pending_cancel
-            or self.unknown
+        return any(
+            getattr(self, f.name)
+            for f in fields(self)
+            if f.name != "completed"
         )
 
     def describe(self) -> str:
