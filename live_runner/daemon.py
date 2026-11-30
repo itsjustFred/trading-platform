@@ -5620,8 +5620,6 @@ async def _run_daemon_locked(
     # ``install_runtime``'s contract in live_runner/runtime.py.
     runtime = current_runtime()
     shutdown = shutdown if shutdown is not None else runtime.shutdown
-    # The submission gate must follow the coordinator this run drains on.
-    runtime.active_shutdown = shutdown
     shutdown.bind(asyncio.get_running_loop())
     installed_signals: list[str] = []
     if install_signal_handlers:
@@ -5652,6 +5650,10 @@ async def _run_daemon_locked(
         # Marks the run live so ``install_runtime`` refuses a mid-run swap of
         # the process runtime (G28); decremented in the ``finally`` below.
         runtime.active_run_count += 1
+        # The submission gate must follow the coordinator this run drains on.
+        # Inside the ``try`` so the ``finally`` restore covers every exit,
+        # including a startup failure in the setup window above (G28).
+        runtime.active_shutdown = shutdown
         # The shutdown waiter is created first so a signal that lands during
         # startup is acted on immediately: the startup work runs as its own task
         # and is cancelled, instead of the daemon finishing an unbounded start

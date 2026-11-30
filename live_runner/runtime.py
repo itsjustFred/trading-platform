@@ -156,6 +156,10 @@ def install_runtime(runtime: DaemonRuntime) -> None:
     resolves ``current_runtime()`` at use, so a mid-run swap would split the
     submission gate across two coordinators.
     """
+    if not isinstance(runtime, DaemonRuntime):
+        raise TypeError(
+            f"install_runtime expects a DaemonRuntime, got {type(runtime).__name__}"
+        )
     global _RUNTIME
     with _RUNTIME_LOCK:
         existing = _RUNTIME

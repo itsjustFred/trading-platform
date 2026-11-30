@@ -319,8 +319,9 @@ def test_run_daemon_gates_submissions_on_the_injected_coordinator(
                 cleanup_timeout_seconds=1.0,
             )
         )
-        # ``bind`` runs right after the active coordinator is swapped in, so a
-        # bound event proves the swap already happened.
+        # ``bind`` runs just before the swap, and both complete before the
+        # daemon next yields to the loop, so a bound event proves the swap
+        # already happened.
         for _ in range(200):
             if coordinator._event is not None:
                 break

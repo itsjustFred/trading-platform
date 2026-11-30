@@ -143,6 +143,17 @@ def test_install_runtime_refuses_a_mid_run_replacement(
     assert current_runtime() is replacement
 
 
+def test_install_runtime_rejects_non_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runtime_module, "_RUNTIME", None)
+    with pytest.raises(TypeError, match="DaemonRuntime"):
+        install_runtime(None)  # type: ignore[arg-type]
+    # Nothing was installed: current_runtime still fails closed.
+    with pytest.raises(RuntimeError, match="current_runtime"):
+        current_runtime()
+
+
 def test_two_runtimes_are_independent() -> None:
     first = DaemonRuntime()
     second = DaemonRuntime()
