@@ -7272,6 +7272,20 @@ def _format_catalog_date(value: object) -> str | None:
     return timestamp.date().isoformat()
 
 
+def _manifest_stat_date(value: object) -> str | None:
+    """Date for a manifest ``first``/``last`` stat — ISO fast path, pandas fallback."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return _format_catalog_date(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).date().isoformat()
+
+
 def _catalog_timestamp_to_epoch(value: object) -> float | None:
     if value is None:
         return None
@@ -7397,12 +7411,32 @@ def _scan_single_file_ohlcv_entries(
         logger.warning("Could not list OHLCV datasets: %s", exc)
         return []
 
+    manifest_mtime_by_source: dict[str, int | None] = {}
+
+    def _source_manifest_mtime_ns(source: str) -> int | None:
+        if source not in manifest_mtime_by_source:
+            try:
+                manifest_mtime_by_source[source] = os.stat(
+                    ohlcv_store.manifest_path(DATA_DIR, source)
+                ).st_mtime_ns
+            except OSError:
+                manifest_mtime_by_source[source] = None
+        return manifest_mtime_by_source[source]
+
     entries: list[dict[str, Any]] = []
     for dataset in datasets:
+        manifest_mtime_ns = _source_manifest_mtime_ns(dataset.source)
+        file_stats = dataset.file_stats
         for parquet_path in sorted(dataset.segments):
-            if not parquet_path.is_file() or parquet_path.is_symlink():
+            # One lstat covers is_file() + is_symlink(): only real files.
+            try:
+                file_stat = os.lstat(parquet_path)
+            except OSError:
                 continue
-            segment = ohlcv_store.segment_for_path(DATA_DIR, parquet_path)
+            if not stat.S_ISREG(file_stat.st_mode):
+                continue
+            file_mtime = file_stat.st_mtime
+            segment = dataset.segment_label(parquet_path)
             parsed: dict[str, Any] = {
                 "source": dataset.source,
                 "asset_class": dataset.asset_class,
@@ -7418,15 +7452,9 @@ def _scan_single_file_ohlcv_entries(
             path_key = str(parquet_path)
             cached_entry = metadata_by_path.get(path_key)
 
-            try:
-                file_mtime = os.path.getmtime(parquet_path)
-            except OSError:
-                file_mtime = None
-
             used_cached_summary = False
             if (
-                file_mtime is not None
-                and _should_reuse_cached_parquet_entry(cached_entry, file_mtime)
+                _should_reuse_cached_parquet_entry(cached_entry, file_mtime)
                 and isinstance(cached_entry, dict)
             ):
                 for key in ("rows", "size_bytes", "columns", "start", "end", "last_updated"):
@@ -7435,16 +7463,33 @@ def _scan_single_file_ohlcv_entries(
                 used_cached_summary = True
 
             if not used_cached_summary:
-                try:
-                    parsed.update(_read_parquet_summary(parquet_path))
-                except (OSError, ValueError, KeyError) as exc:
-                    logger.warning("Could not read date range from %s: %s", parquet_path, exc)
+                # Manifest stats are authoritative while the parquet is not
+                # newer than the manifest that declared it — writers always
+                # publish data first and manifest last. A file touched after
+                # its manifest falls back to a footer read.
+                stat_row = file_stats.get(parquet_path.name)
+                start_value = end_value = None
+                rows = None
+                if (
+                    stat_row is not None
+                    and manifest_mtime_ns is not None
+                    and file_stat.st_mtime_ns <= manifest_mtime_ns
+                ):
+                    rows, first, last = stat_row
+                    start_value = _manifest_stat_date(first)
+                    end_value = _manifest_stat_date(last)
+                if rows is not None and (start_value is not None or end_value is not None):
+                    parsed["rows"] = rows
+                    parsed["start"] = start_value
+                    parsed["end"] = end_value
+                else:
+                    try:
+                        parsed.update(_read_parquet_summary(parquet_path))
+                    except (OSError, ValueError, KeyError) as exc:
+                        logger.warning("Could not read date range from %s: %s", parquet_path, exc)
 
             if parsed.get("size_bytes") is None:
-                try:
-                    parsed["size_bytes"] = os.path.getsize(parquet_path)
-                except OSError:
-                    parsed["size_bytes"] = 0
+                parsed["size_bytes"] = file_stat.st_size
 
             entries.append(parsed)
 
@@ -7453,8 +7498,12 @@ def _scan_single_file_ohlcv_entries(
 
 
 def _cached_catalog_ohlcv_entries() -> list[dict[str, Any]]:
+    # Peek only: a full catalog build scans every parquet footer and the
+    # fundamentals tree — far too slow for a listing endpoint on large
+    # stores. Without a usable catalog the manifest store scan below answers
+    # the same question directly from manifest.json.
     try:
-        entries = cache_manager.get_catalog_ohlcv_entries(DATA_DIR, unsafe_no_copy=True)
+        entries = cache_manager.peek_catalog_ohlcv_entries(DATA_DIR)
     except Exception as exc:
         logger.warning("Catalog cache load failed, falling back to catalog/file scan: %s", exc)
         entries = []
@@ -7463,13 +7512,10 @@ def _cached_catalog_ohlcv_entries() -> list[dict[str, Any]]:
         entries = []
 
     if not entries:
-        legacy_entries, used_legacy_catalog = _load_catalog_ohlcv_entries()
-        if used_legacy_catalog and isinstance(legacy_entries, list):
-            return [
-                dict(entry)
-                for entry in legacy_entries
-                if isinstance(entry, dict) and str(entry.get("path", "")).endswith(OHLCV_PARQUET_SUFFIX)
-            ]
+        # No usable catalog: peek already rejected a stale catalog.json, so
+        # re-reading that same file raw would serve exactly what the
+        # fingerprint check refused. The manifest store scan is the source
+        # of truth for the listing.
         return _scan_single_file_ohlcv_entries({})
 
     include_last_updated = (DATA_DIR / "catalog.json").exists()
@@ -7513,7 +7559,12 @@ def _data_views_cache_key() -> tuple[Any, ...]:
     except Exception:
         cache_stamp = None
 
-    return str(DATA_DIR), catalog_stamp, cache_stamp
+    try:
+        store_stamp = ohlcv_store.store_signature(DATA_DIR)
+    except Exception:
+        store_stamp = ()
+
+    return str(DATA_DIR), catalog_stamp, cache_stamp, store_stamp
 
 
 def _metadata_only_segment(segment: dict[str, Any]) -> dict[str, Any]:
@@ -15696,6 +15747,8 @@ async def delete_symbol_data(path: str = Query(default="")) -> dict[str, Any]:
         entry = ohlcv_store.entry_for_path(DATA_DIR, file_path)
         if entry is not None:
             with ohlcv_store.manifest_update_lock(DATA_DIR, entry.source):
+                # read_manifest returns a private copy of the cached
+                # payload, safe to mutate below.
                 manifest = ohlcv_store.read_manifest(DATA_DIR, entry.source)
                 # Snapshot for rollback: if the unlink below fails, the
                 # parquet is still on disk and must stay declared or the
