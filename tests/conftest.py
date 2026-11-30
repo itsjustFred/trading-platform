@@ -1469,6 +1469,12 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     cache TTL (this is the #236 strategy-list leak).
     """
     module = viewer_main_module or sys.modules.get("viewer.main")
+    # Rebound scalars live in viewer.state; ``viewer.main._X`` reads delegate
+    # there but assignments would shadow the delegation, so writes target the
+    # state module directly.
+    state_module = sys.modules.get("viewer.state")
+    if state_module is None and module is not None:
+        import viewer.state as state_module
     # ``viewer.core`` is the legacy module ``viewer.main`` wraps; a session
     # that imported only ``viewer.core`` still needs its OHLCV cache reset.
     legacy_module = (
@@ -1488,7 +1494,7 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
             module._LIVE_ACCOUNTS_CACHE["provider_marker"] = None
         with _viewer_state_lock(module._BACKTEST_META_CACHE_LOCK, "_BACKTEST_META_CACHE_LOCK"):
             module._BACKTEST_META_CACHE.clear()
-            module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
+            state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
         with _viewer_state_lock(
             module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK,
             "_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK",
@@ -1496,12 +1502,12 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
             module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
         with _viewer_state_lock(module._PORTFOLIO_META_CACHE_LOCK, "_PORTFOLIO_META_CACHE_LOCK"):
             module._PORTFOLIO_META_CACHE.clear()
-            module._PORTFOLIO_META_CACHE_WARMED = False
+            state_module._PORTFOLIO_META_CACHE_WARMED = False
         with _viewer_state_lock(module._TASK_CACHE_HYDRATION_LOCK, "_TASK_CACHE_HYDRATION_LOCK"):
-            module._TASK_CACHE_HYDRATED = False
+            state_module._TASK_CACHE_HYDRATED = False
         with _viewer_state_lock(module._DATA_VIEWS_CACHE_LOCK, "_DATA_VIEWS_CACHE_LOCK"):
             module._invalidate_data_views_cache()
-            module._DATA_VIEWS_PREWARM_DONE = False
+            state_module._DATA_VIEWS_PREWARM_DONE = False
         with _viewer_state_lock(
             module._COALESCED_CLEANUP_STATE_LOCK, "_COALESCED_CLEANUP_STATE_LOCK"
         ):

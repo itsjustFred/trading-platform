@@ -1,0 +1,69 @@
+"""Characterization tests for ``viewer.state`` (S07 part 2).
+
+``viewer.main`` moved its process-global caches, locks, flags and the
+live-stream broker into ``viewer.state``. ``viewer.main._X`` reads delegate
+via module ``__getattr__``; writes must target ``viewer.state`` so rebound
+scalars are not shadowed. These tests pin that contract.
+"""
+
+
+def test_state_owns_the_moved_globals():
+    import viewer.main as viewer_main
+    import viewer.state as viewer_state
+
+    for name in (
+        "_STRATEGIES_CACHE",
+        "_STRATEGIES_CACHE_LOCK",
+        "_LIVE_ACCOUNTS_CACHE",
+        "_DATA_VIEWS_CACHE",
+        "_BACKTEST_META_CACHE",
+        "_BACKTEST_EQUITY_PREVIEW_CACHE",
+        "_PORTFOLIO_META_CACHE",
+        "_TASK_STATUS_WEIGHTS",
+        "_COALESCED_CLEANUP_PENDING",
+        "_COALESCED_CLEANUP_STATE_LOCK",
+        "_LIVE_STREAM_BROKER",
+        "_BACKGROUND_PREWARM_EXECUTOR",
+        "_DaemonThreadPoolExecutor",
+    ):
+        assert getattr(viewer_state, name) is getattr(viewer_main, name), name
+
+
+def test_state_scalars_are_not_shadowed_by_viewer_main():
+    """A write on ``viewer.state`` is visible through ``viewer.main._X``."""
+    import viewer.main as viewer_main
+    import viewer.state as viewer_state
+
+    sentinel = object()
+    original = viewer_state._TASK_CACHE_HYDRATED
+    try:
+        viewer_state._TASK_CACHE_HYDRATED = sentinel
+        assert viewer_main._TASK_CACHE_HYDRATED is sentinel
+    finally:
+        viewer_state._TASK_CACHE_HYDRATED = original
+
+
+def test_viewer_main_does_not_shadow_state_names_in_its_dict():
+    """Delegated names must not exist in ``viewer.main.__dict__`` — a stale
+    module-level binding would silently bypass ``viewer.state``."""
+    import viewer.main as viewer_main
+
+    for name in (
+        "_STRATEGIES_CACHE",
+        "_TASK_CACHE_HYDRATED",
+        "_LEGACY_HOOKS_INSTALLED",
+        "_LIVE_STREAM_BROKER",
+        "_COALESCED_CLEANUP_MAX_ENTRIES",
+    ):
+        assert name not in vars(viewer_main), name
+
+
+def test_unknown_attribute_still_raises_attribute_error():
+    import viewer.main as viewer_main
+
+    try:
+        viewer_main._definitely_not_a_viewer_global
+    except AttributeError:
+        pass
+    else:  # pragma: no cover - assertion failure path
+        raise AssertionError("expected AttributeError")

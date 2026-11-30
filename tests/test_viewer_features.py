@@ -2070,6 +2070,7 @@ def test_data_download_discards_persisted_record_for_coalesced_request(
 
 def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
     first_write_started = threading.Event()
@@ -2110,7 +2111,7 @@ def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
             return False
 
     monkeypatch.setattr(
-        viewer_app_module, "_COALESCED_CLEANUP_STATE_LOCK", _AcquireSpyLock()
+        viewer_state_module, "_COALESCED_CLEANUP_STATE_LOCK", _AcquireSpyLock()
     )
 
     first = threading.Thread(
@@ -2341,8 +2342,9 @@ def test_coalesced_cleanup_exhaustion_is_terminal_across_restart(
 
 def test_coalesced_cleanup_exhausted_memory_is_bounded(monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
-    monkeypatch.setattr(viewer_app_module, "_COALESCED_CLEANUP_MAX_ENTRIES", 2)
+    monkeypatch.setattr(viewer_state_module, "_COALESCED_CLEANUP_MAX_ENTRIES", 2)
     viewer_app_module._COALESCED_CLEANUP_EXHAUSTED.clear()
     for index in range(3):
         viewer_app_module._remember_coalesced_cleanup_exhausted(f"exhausted-{index}")
@@ -2353,6 +2355,7 @@ def test_coalesced_cleanup_exhausted_memory_is_bounded(monkeypatch):
 
 def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     task_id = "task-provisional-hydrated"
     deleted: list[str] = []
@@ -2363,7 +2366,7 @@ def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeyp
             "status": "starting",
         }
         viewer_app_module._COALESCED_CLEANUP_PENDING.add(task_id)
-    monkeypatch.setattr(viewer_app_module, "_TASK_CACHE_HYDRATED", True)
+    monkeypatch.setattr(viewer_state_module, "_TASK_CACHE_HYDRATED", True)
     monkeypatch.setattr(
         viewer_app_module,
         "delete_background_task_record",
@@ -2668,16 +2671,16 @@ def test_data_download_builds_huggingface_and_alpaca_commands(viewer_client, mon
     assert captured[1]["source"] == "alpaca"
 
 
-def test_auto_download_source_prefers_yfinance_for_non_forex_symbols(viewer_client):
-    import viewer.main as viewer_app_module
+def test_auto_download_source_prefers_yfinance_for_non_forex_symbols():
+    from data_tools.auto_download import auto_download_source
 
-    assert viewer_app_module._auto_download_source("AAPL", "1d") == "yfinance"
-    assert viewer_app_module._auto_download_source("AAPL", "1h") == "huggingface"
-    assert viewer_app_module._auto_download_source("SP500", "1m") == "dukascopy"
-    assert viewer_app_module._auto_download_source("NAS100", "15m") == "dukascopy"
-    assert viewer_app_module._auto_download_source("US100", "15m") == "dukascopy"
-    assert viewer_app_module._auto_download_source("BTC/USD", "1h") == "dukascopy"
-    assert viewer_app_module._auto_download_source("EURUSD", "1h") == "dukascopy"
+    assert auto_download_source("AAPL", "1d") == "yfinance"
+    assert auto_download_source("AAPL", "1h") == "huggingface"
+    assert auto_download_source("SP500", "1m") == "dukascopy"
+    assert auto_download_source("NAS100", "15m") == "dukascopy"
+    assert auto_download_source("US100", "15m") == "dukascopy"
+    assert auto_download_source("BTC/USD", "1h") == "dukascopy"
+    assert auto_download_source("EURUSD", "1h") == "dukascopy"
 
 
 def test_auto_download_source_plan_splits_us_intraday_range(viewer_client):
@@ -4797,11 +4800,12 @@ def test_portfolio_list_preserves_unmeasured_metrics_as_null(
     an unmeasured Sharpe/CAGR sorted as a measured zero instead of last.
     """
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
     with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
         viewer_app_module._PORTFOLIO_META_CACHE.clear()
-        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+        viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -5253,6 +5257,7 @@ def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monke
 
 def test_backtests_cache_refreshes_when_sqlite_changes(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     call_count = {"value": 0}
 
@@ -5321,7 +5326,7 @@ def test_backtests_cache_refreshes_when_sqlite_changes(viewer_client, monkeypatc
 
     with viewer_app_module._BACKTEST_META_CACHE_LOCK:
         viewer_app_module._BACKTEST_META_CACHE.clear()
-        viewer_app_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
+        viewer_state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
     with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
@@ -5787,11 +5792,12 @@ def test_create_portfolio_allows_empty_components(viewer_client):
 
 def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
     with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
         viewer_app_module._PORTFOLIO_META_CACHE.clear()
-        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+        viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -5859,11 +5865,12 @@ def test_portfolio_contributions_keep_unmeasured_metrics_null(
 ):
     """A component whose sharpe_ratio is undefined must not average in as 0."""
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
     with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
         viewer_app_module._PORTFOLIO_META_CACHE.clear()
-        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+        viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -5932,11 +5939,12 @@ def test_portfolio_contributions_without_backtest_publish_null_metrics(
     """A component with no linked backtest has *unmeasured* metrics: the fold
     must publish null, not the fabricated 0.0/1.0 defaults."""
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
     with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
         viewer_app_module._PORTFOLIO_META_CACHE.clear()
-        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+        viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -7882,6 +7890,7 @@ def test_verify_missing_download_coverage_uses_given_timeframe(monkeypatch):
 
 def test_resume_dispatches_backtest_recovery_to_bound_helper(monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     calls = []
     record = {
@@ -7890,7 +7899,7 @@ def test_resume_dispatches_backtest_recovery_to_bound_helper(monkeypatch):
         "status": "interrupted",
         "config_json": {"task_spec": {"version": 1, "kind": "backtest", "operation": "run"}},
     }
-    monkeypatch.setattr(viewer_app_module, "_LEGACY_HOOKS_INSTALLED", True)
+    monkeypatch.setattr(viewer_state_module, "_LEGACY_HOOKS_INSTALLED", True)
     monkeypatch.setattr(
         viewer_app_module,
         "list_background_task_records",

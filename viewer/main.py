@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures.thread
 import copy
 import errno
 import json
@@ -18,11 +17,9 @@ import threading
 import time
 import traceback
 import uuid
-import weakref
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -233,9 +230,26 @@ from viewer import (
     live_control,
     live_stats,  # module attribute: tests patch viewer.main.live_stats.<name>
 )
+from viewer import state as _viewer_state
 from viewer.tasks import recovery as _task_recovery
 from viewer.utils import safe_float as _safe_float
 from viewer.utils import serialize_live_timestamp as _serialize_live_timestamp
+
+
+def __getattr__(name: str) -> Any:
+    """Delegate moved process-state globals to ``viewer.state``.
+
+    Read-compat shim for ``viewer.main._X`` references that predate the move
+    to ``viewer/state.py`` (tests, the conftest runtime-state reset). Writes
+    must go through ``_viewer_state._X`` — a ``viewer.main._X = ...``
+    assignment would shadow this delegation instead of updating
+    ``viewer.state``.
+    """
+    try:
+        return getattr(_viewer_state, name)
+    except AttributeError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+
 
 initialize_sentry(
     "viewer",
@@ -470,89 +484,6 @@ _LEGACY_SNAPSHOT_TASK = _snapshot_task
 _LEGACY_GET_TASK = _get_task
 _LEGACY_SERIALIZE_TASK = _serialize_task
 
-_JSON_MIGRATION_STATUS_LOCK = threading.Lock()
-_JSON_MIGRATION_STATUS = "pending"
-
-
-class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
-    """``ThreadPoolExecutor`` whose workers do not pin interpreter shutdown.
-
-    ``concurrent.futures.ThreadPoolExecutor`` hardcodes non-daemon workers and,
-    in ``_adjust_thread_count``, registers each one in the module-level
-    ``_threads_queues`` map. Two independent joins then wait on those workers:
-
-    * ``threading._shutdown`` joins every **non-daemon** thread via
-      ``_shutdown_locks``, and
-    * ``concurrent.futures.thread._python_exit`` walks ``_threads_queues`` and
-      calls ``t.join()`` on every entry — *regardless of the daemon flag*.
-
-    So neither mechanism alone is sufficient, and both deviations below are
-    load-bearing:
-
-    1. ``daemon=True`` keeps the worker out of ``threading._shutdown``'s
-       non-daemon join.
-    2. This override deliberately **does not** populate ``_threads_queues``, so
-       ``_python_exit`` never sees the worker. ``daemon`` alone would not be
-       enough — ``_python_exit`` joins daemon and non-daemon entries alike.
-
-    **Do not "restore" the missing ``_threads_queues[t] = self._work_queue``
-    line.** Copying it back from CPython would re-arm ``_python_exit`` and
-    re-introduce the very interpreter-exit hang this class exists to remove.
-
-    Startup prewarms fan out into blocking database scans; a worker that is cut
-    off at teardown is the intended trade-off — shutdown must never wait on
-    them.
-
-    The override mirrors CPython's private ``ThreadPoolExecutor`` internals
-    (``_worker``, ``_idle_semaphore``, ``_threads`` and the weakref callback)
-    and is validated against CPython 3.12, the interpreter this project pins
-    (``requires-python``, the CI matrix and ``sonar.python.version`` all set
-    3.12). ``_adjust_thread_count`` therefore fails fast on any other minor
-    version rather than silently mis-mirroring the internals; widen the guard
-    only after re-checking the upstream source against the new interpreter.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        if sys.version_info[:2] != (3, 12):
-            raise RuntimeError(
-                "_DaemonThreadPoolExecutor mirrors CPython 3.12 private "
-                "ThreadPoolExecutor internals; revalidate against "
-                f"{sys.version_info.major}.{sys.version_info.minor} before use"
-            )
-        super().__init__(*args, **kwargs)
-
-    def _adjust_thread_count(self) -> None:
-        if self._idle_semaphore.acquire(timeout=0):
-            return
-
-        def weakref_cb(_, q=self._work_queue):
-            q.put(None)
-
-        num_threads = len(self._threads)
-        if num_threads < self._max_workers:
-            thread_name = "%s_%d" % (self._thread_name_prefix or self, num_threads)
-            thread = threading.Thread(
-                name=thread_name,
-                target=concurrent.futures.thread._worker,
-                args=(
-                    weakref.ref(self, weakref_cb),
-                    self._work_queue,
-                    self._initializer,
-                    self._initargs,
-                ),
-                daemon=True,
-            )
-            thread.start()
-            self._threads.add(thread)
-
-
-# Dedicated daemon-thread pool for fire-and-forget startup cache prewarms.
-# Daemon threading (see above) keeps the event loop's default-executor join and
-# the interpreter-exit thread join from waiting on in-flight blocking scans.
-_BACKGROUND_PREWARM_EXECUTOR = _DaemonThreadPoolExecutor(
-    max_workers=4, thread_name_prefix="viewer-prewarm"
-)
-
 
 def _run_background_job(job):
     """Schedule the blocking callable ``job`` on the daemon-thread prewarm pool.
@@ -563,7 +494,7 @@ def _run_background_job(job):
     ``wait=True`` — so an event-loop shutdown (e.g. a ``TestClient`` lifespan
     exit, or uvicorn draining) blocks until every in-flight blocking scan
     finishes, which can be unbounded on a populated database. Routing these
-    fire-and-forget cache warmers at :class:`_DaemonThreadPoolExecutor` decouples
+    fire-and-forget cache warmers at ``viewer.state._DaemonThreadPoolExecutor`` decouples
     shutdown from both the loop's default executor and the interpreter-exit
     thread join.
 
@@ -577,7 +508,7 @@ def _run_background_job(job):
     reconcile.
     """
     return asyncio.get_running_loop().run_in_executor(
-        _BACKGROUND_PREWARM_EXECUTOR, job
+        _viewer_state._BACKGROUND_PREWARM_EXECUTOR, job
     )
 
 
@@ -586,22 +517,21 @@ async def _run_background_job_async(job):
 
 
 def _run_json_to_sqlite_migration() -> None:
-    global _JSON_MIGRATION_STATUS
-    with _JSON_MIGRATION_STATUS_LOCK:
-        if _JSON_MIGRATION_STATUS in {"running", "completed"}:
+    with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+        if _viewer_state._JSON_MIGRATION_STATUS in {"running", "completed"}:
             return
-        _JSON_MIGRATION_STATUS = "running"
+        _viewer_state._JSON_MIGRATION_STATUS = "running"
     try:
         summary = migrate_json_to_sqlite()
         logger.info(
             "Startup JSON→SQLite migration finished",
             extra={"data": {"summary": summary}},
         )
-        with _JSON_MIGRATION_STATUS_LOCK:
-            _JSON_MIGRATION_STATUS = "completed"
+        with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+            _viewer_state._JSON_MIGRATION_STATUS = "completed"
     except Exception as exc:
-        with _JSON_MIGRATION_STATUS_LOCK:
-            _JSON_MIGRATION_STATUS = "failed"
+        with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+            _viewer_state._JSON_MIGRATION_STATUS = "failed"
         logger.warning("Startup JSON→SQLite migration failed: %s", exc)
 
 async def _prewarm_data_views_background() -> None:
@@ -848,7 +778,7 @@ async def lifespan(app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await task
         with suppress(Exception):
-            await _LIVE_STREAM_BROKER.shutdown()
+            await _viewer_state._LIVE_STREAM_BROKER.shutdown()
         with suppress(Exception):
             await _live_market_data_service.stop()
 
@@ -1644,21 +1574,6 @@ def _restart_interrupted_task(task_id: str) -> dict[str, Any]:
     raise HTTPException(status_code=409, detail=f"Task type '{task_type}' does not support restart")
 
 
-_DATA_VIEWS_CACHE_LOCK = threading.RLock()
-_DATA_VIEWS_CACHE: dict[str, Any] = {
-    "key": None,
-    "overview_categories": [],
-    "category_symbols": {},
-    "symbols_payload": {"symbols": [], "categories": {}},
-}
-_DATA_VIEWS_PREWARM_DONE = False
-_LIVE_ACCOUNTS_CACHE_LOCK = threading.RLock()
-_LIVE_ACCOUNTS_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": [], "provider_marker": None}
-_LIVE_ACCOUNTS_CACHE_TTL_SECONDS = 30.0
-_STRATEGIES_CACHE_LOCK = threading.RLock()
-_STRATEGIES_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": []}
-_STRATEGIES_CACHE_TTL_SECONDS = 60.0
-_LIVE_WS_QUEUE_MAX_SIZE = 64
 _LIVE_WS_HEARTBEAT_SECONDS = 15.0
 # Live streams refresh every few seconds (not 1 Hz): each poll fans out DB
 # and broker requests, and the previous 1 Hz default rate-limited brokers.
@@ -1666,158 +1581,7 @@ _LIVE_WS_ACCOUNTS_POLL_SECONDS = 5.0
 _LIVE_WS_SIGNALS_POLL_SECONDS = 3.0
 _LIVE_WS_EXECUTIONS_POLL_SECONDS = 3.0
 _LIVE_WS_POSITIONS_POLL_SECONDS = 3.0
-_BACKTEST_META_CACHE_LOCK = threading.RLock()
-_BACKTEST_META_CACHE: dict[str, dict[str, Any]] = {}
-_BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
-_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK = threading.RLock()
-_BACKTEST_EQUITY_PREVIEW_CACHE: dict[tuple[str, int], list[float]] = {}
-_PORTFOLIO_META_CACHE_LOCK = threading.RLock()
-_PORTFOLIO_META_CACHE: dict[str, dict[str, Any]] = {}
-_PORTFOLIO_META_CACHE_WARMED = False
-_TASK_CACHE_HYDRATION_LOCK = threading.RLock()
-_TASK_CACHE_HYDRATED = False
-_TASK_STATUS_WEIGHTS: dict[str, float] = {
-    "queued": 5.0,
-    "starting": 10.0,
-    "running": 50.0,
-    "paused": 50.0,
-    "completed": 100.0,
-    "failed": 100.0,
-    "cancelled": 100.0,
-    "interrupted": 100.0,
-    "partial": 100.0,
-    "skipped": 100.0,
-    "manual_required": 100.0,
-    "cleanup_pending": 100.0,
-    "cleanup_exhausted": 100.0,
-}
 
-
-@dataclass
-class _LiveStreamTopicState:
-    topic: str
-    fetch_payload: Callable[[], Awaitable[dict[str, Any]]]
-    poll_seconds: float
-    subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
-    last_signature: str | None = None
-    last_payload: dict[str, Any] | None = None
-    producer_task: asyncio.Task[None] | None = None
-
-
-class _LiveStreamBroker:
-    def __init__(self) -> None:
-        self._topics: dict[str, _LiveStreamTopicState] = {}
-        self._lock = asyncio.Lock()
-
-    async def subscribe(
-        self,
-        *,
-        topic: str,
-        fetch_payload: Callable[[], Awaitable[dict[str, Any]]],
-        poll_seconds: float,
-        seed_payload: dict[str, Any] | None = None,
-    ) -> asyncio.Queue[dict[str, Any]]:
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_LIVE_WS_QUEUE_MAX_SIZE)
-        async with self._lock:
-            state = self._topics.get(topic)
-            if state is None:
-                state = _LiveStreamTopicState(
-                    topic=topic,
-                    fetch_payload=fetch_payload,
-                    poll_seconds=poll_seconds,
-                )
-                self._topics[topic] = state
-            else:
-                state.fetch_payload = fetch_payload
-                state.poll_seconds = poll_seconds
-
-            if seed_payload is not None and state.last_signature is None:
-                state.last_payload = seed_payload
-                state.last_signature = _stable_payload_signature(seed_payload)
-
-            state.subscribers.add(queue)
-            if state.producer_task is None or state.producer_task.done():
-                state.producer_task = asyncio.create_task(
-                    self._run_topic(state),
-                    name=f"ws-live-topic-{topic}",
-                )
-        return queue
-
-    async def unsubscribe(self, topic: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
-        producer_task: asyncio.Task[None] | None = None
-        async with self._lock:
-            state = self._topics.get(topic)
-            if state is None:
-                return
-            state.subscribers.discard(queue)
-            if state.subscribers:
-                return
-            producer_task = state.producer_task
-            state.producer_task = None
-            self._topics.pop(topic, None)
-        if producer_task is not None and not producer_task.done():
-            producer_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await producer_task
-
-    async def _broadcast(
-        self,
-        state: _LiveStreamTopicState,
-        payload: dict[str, Any],
-    ) -> None:
-        subscribers = tuple(state.subscribers)
-        for queue in subscribers:
-            await _queue_live_ws_message(queue, payload)
-
-    async def _run_topic(self, state: _LiveStreamTopicState) -> None:
-        while True:
-            await asyncio.sleep(max(0.1, state.poll_seconds))
-            try:
-                payload = await state.fetch_payload()
-            except Exception as exc:
-                await self._broadcast(
-                    state,
-                    {
-                        "type": "error",
-                        "topic": state.topic,
-                        "error": _live_ws_error_detail(exc),
-                        "ts": time.time(),
-                    },
-                )
-                continue
-
-            signature = _stable_payload_signature(payload)
-            is_initial = state.last_signature is None
-            if signature == state.last_signature:
-                continue
-            state.last_signature = signature
-            state.last_payload = payload
-            if is_initial:
-                continue
-            await self._broadcast(
-                state,
-                {
-                    "type": "update",
-                    "topic": state.topic,
-                    "data": payload,
-                    "ts": time.time(),
-                },
-            )
-
-    async def shutdown(self) -> None:
-        states: list[_LiveStreamTopicState]
-        async with self._lock:
-            states = list(self._topics.values())
-            self._topics.clear()
-        for state in states:
-            task = state.producer_task
-            if task is not None and not task.done():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-
-
-_LIVE_STREAM_BROKER = _LiveStreamBroker()
 
 _DATA_SYMBOL_METADATA_KEYS = {
     "symbol",
@@ -1959,7 +1723,7 @@ def _task_status_or_manual(value: object) -> str:
 
 
 def _task_status_weight(value: object) -> float:
-    return _TASK_STATUS_WEIGHTS.get(_task_status_or_manual(value), 100.0)
+    return _viewer_state._TASK_STATUS_WEIGHTS.get(_task_status_or_manual(value), 100.0)
 
 
 def _ensure_task_runtime_metadata(task: dict[str, Any]) -> None:
@@ -2328,25 +2092,24 @@ def _refresh_portfolio_meta_cache() -> int:
         if not portfolio_id:
             continue
         next_cache[portfolio_id] = _portfolio_summary_from_payload(payload)
-    global _PORTFOLIO_META_CACHE_WARMED
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE.clear()
-        _PORTFOLIO_META_CACHE.update(next_cache)
-        _PORTFOLIO_META_CACHE_WARMED = True
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE.clear()
+        _viewer_state._PORTFOLIO_META_CACHE.update(next_cache)
+        _viewer_state._PORTFOLIO_META_CACHE_WARMED = True
     return len(next_cache)
 
 
 def _ensure_portfolio_meta_cache() -> None:
-    with _PORTFOLIO_META_CACHE_LOCK:
-        if _PORTFOLIO_META_CACHE_WARMED:
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        if _viewer_state._PORTFOLIO_META_CACHE_WARMED:
             return
     _refresh_portfolio_meta_cache()
 
 
 def _snapshot_portfolio_meta_cache() -> list[dict[str, Any]]:
     _ensure_portfolio_meta_cache()
-    with _PORTFOLIO_META_CACHE_LOCK:
-        return [dict(item) for item in _PORTFOLIO_META_CACHE.values()]
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        return [dict(item) for item in _viewer_state._PORTFOLIO_META_CACHE.values()]
 
 
 def _upsert_portfolio_meta_cache_from_payload(payload: dict[str, Any]) -> None:
@@ -2354,10 +2117,9 @@ def _upsert_portfolio_meta_cache_from_payload(payload: dict[str, Any]) -> None:
     if not portfolio_id:
         return
     summary = _portfolio_summary_from_payload(payload)
-    global _PORTFOLIO_META_CACHE_WARMED
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE[portfolio_id] = summary
-        _PORTFOLIO_META_CACHE_WARMED = True
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE[portfolio_id] = summary
+        _viewer_state._PORTFOLIO_META_CACHE_WARMED = True
 
 
 def _upsert_portfolio_meta_cache(portfolio_id: str) -> None:
@@ -2372,8 +2134,8 @@ def _remove_portfolio_meta_cache(portfolio_id: str) -> None:
     normalized_id = str(portfolio_id or "").strip()
     if not normalized_id:
         return
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE.pop(normalized_id, None)
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE.pop(normalized_id, None)
 
 
 def _sanitize_portfolio_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -3087,23 +2849,22 @@ def _refresh_backtest_meta_cache() -> int:
         (backtest_id, 50): list(preview_map.get(backtest_id, []))
         for backtest_id in backtest_ids
     }
-    global _BACKTEST_META_CACHE_SOURCE_MTIME_NS
-    with _BACKTEST_META_CACHE_LOCK:
-        _BACKTEST_META_CACHE.clear()
-        _BACKTEST_META_CACHE.update(next_cache)
-        _BACKTEST_META_CACHE_SOURCE_MTIME_NS = source_mtime_ns
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        _BACKTEST_EQUITY_PREVIEW_CACHE.clear()
-        _BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        _viewer_state._BACKTEST_META_CACHE.clear()
+        _viewer_state._BACKTEST_META_CACHE.update(next_cache)
+        _viewer_state._BACKTEST_META_CACHE_SOURCE_MTIME_NS = source_mtime_ns
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
     return len(next_cache)
 
 
 def _ensure_backtest_meta_cache() -> None:
     source_mtime_ns = _current_backtest_store_mtime_ns()
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         if (
-            _BACKTEST_META_CACHE
-            and _BACKTEST_META_CACHE_SOURCE_MTIME_NS >= source_mtime_ns
+            _viewer_state._BACKTEST_META_CACHE
+            and _viewer_state._BACKTEST_META_CACHE_SOURCE_MTIME_NS >= source_mtime_ns
         ):
             return
     _refresh_backtest_meta_cache()
@@ -3166,43 +2927,51 @@ def _upsert_backtest_meta_cache(backtest_id: str) -> None:
             except (TypeError, ValueError):
                 continue
 
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         if row is None:
-            _BACKTEST_META_CACHE.pop(normalized_id, None)
+            _viewer_state._BACKTEST_META_CACHE.pop(normalized_id, None)
         else:
-            _BACKTEST_META_CACHE[normalized_id] = dict(row)
+            _viewer_state._BACKTEST_META_CACHE[normalized_id] = dict(row)
 
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        stale_keys = [key for key in _BACKTEST_EQUITY_PREVIEW_CACHE if key[0] == normalized_id]
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        stale_keys = [
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+            if key[0] == normalized_id
+        ]
         for key in stale_keys:
-            _BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
         if row is not None:
-            _BACKTEST_EQUITY_PREVIEW_CACHE[(normalized_id, 50)] = list(preview_values)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[(normalized_id, 50)] = list(preview_values)
 
 
 def _remove_backtest_meta_cache(backtest_id: str) -> None:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
         return
-    with _BACKTEST_META_CACHE_LOCK:
-        _BACKTEST_META_CACHE.pop(normalized_id, None)
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        _viewer_state._BACKTEST_META_CACHE.pop(normalized_id, None)
     _remove_backtest_equity_preview_cache(normalized_id)
 
 
 def _snapshot_backtest_meta_cache() -> list[dict[str, Any]]:
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
-        return [dict(item) for item in _BACKTEST_META_CACHE.values()]
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        return [dict(item) for item in _viewer_state._BACKTEST_META_CACHE.values()]
 
 
 def _remove_backtest_equity_preview_cache(backtest_id: str) -> None:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
         return
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        stale_keys = [key for key in _BACKTEST_EQUITY_PREVIEW_CACHE if key[0] == normalized_id]
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        stale_keys = [
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+            if key[0] == normalized_id
+        ]
         for key in stale_keys:
-            _BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
 
 
 def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> list[float]:
@@ -3217,8 +2986,8 @@ def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> lis
     normalized_limit = max(1, min(normalized_limit, 200))
 
     cache_key = (normalized_id, normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        cached = _BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        cached = _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
         if cached is not None:
             return list(cached)
 
@@ -3230,8 +2999,8 @@ def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> lis
         except (TypeError, ValueError):
             continue
 
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        _BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
     return values
 
 
@@ -3247,18 +3016,20 @@ def _cached_backtest_equity_preview_only(backtest_id: str, *, limit: int = 50) -
     normalized_limit = max(1, min(normalized_limit, 200))
 
     cache_key = (normalized_id, normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        cached = _BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        cached = _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
         if cached is not None:
             return list(cached)
 
         fallback_keys = [
-            key for key in _BACKTEST_EQUITY_PREVIEW_CACHE.keys() if key[0] == normalized_id
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.keys()
+            if key[0] == normalized_id
         ]
         if not fallback_keys:
             return []
         fallback_keys.sort(key=lambda key: key[1], reverse=True)
-        return list(_BACKTEST_EQUITY_PREVIEW_CACHE.get(fallback_keys[0], []))
+        return list(_viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(fallback_keys[0], []))
 
 
 def _bulk_warm_backtest_equity_preview(backtest_ids: list[str], *, limit: int = 50) -> None:
@@ -3273,20 +3044,20 @@ def _bulk_warm_backtest_equity_preview(backtest_ids: list[str], *, limit: int = 
     normalized_limit = max(1, min(normalized_limit, 200))
 
     missing_ids: list[str] = []
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         for backtest_id in normalized_ids:
             cache_key = (backtest_id, normalized_limit)
-            if cache_key not in _BACKTEST_EQUITY_PREVIEW_CACHE:
+            if cache_key not in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE:
                 missing_ids.append(backtest_id)
     if not missing_ids:
         return
 
     preview_map = load_backtest_equity_preview_map(missing_ids, limit=normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         for backtest_id in missing_ids:
             cache_key = (backtest_id, normalized_limit)
             values = preview_map.get(backtest_id, [])
-            _BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
 
 
 def _warm_backtest_equity_preview_cache(limit: int = 50) -> None:
@@ -4016,7 +3787,7 @@ def _coalesced_cleanup_state_path() -> Path:
 
 
 def _load_coalesced_cleanup_state() -> dict[str, dict[str, Any]]:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         try:
             payload = json.loads(_coalesced_cleanup_state_path().read_text(encoding="utf-8"))
         except (OSError, TypeError, ValueError):
@@ -4036,13 +3807,13 @@ def _load_coalesced_cleanup_state() -> dict[str, dict[str, Any]]:
                 "attempts": attempts,
                 "exhausted": bool(entry.get("exhausted")),
             }
-            if len(state) >= _COALESCED_CLEANUP_MAX_ENTRIES:
+            if len(state) >= _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES:
                 break
         return state
 
 
 def _write_coalesced_cleanup_state(state: dict[str, dict[str, Any]]) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         path = _coalesced_cleanup_state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomically(path, json.dumps(state, sort_keys=True))
@@ -4051,19 +3822,19 @@ def _write_coalesced_cleanup_state(state: dict[str, dict[str, Any]]) -> None:
 def _update_coalesced_cleanup_state(
     task_id: str, *, attempts: int, exhausted: bool
 ) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         state = _load_coalesced_cleanup_state()
         state[task_id] = {
             "attempts": max(0, int(attempts)),
             "exhausted": bool(exhausted),
         }
-        while len(state) > _COALESCED_CLEANUP_MAX_ENTRIES:
+        while len(state) > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES:
             state.pop(next(iter(state)))
         _write_coalesced_cleanup_state(state)
 
 
 def _clear_coalesced_cleanup_state(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         state = _load_coalesced_cleanup_state()
         if task_id not in state:
             return
@@ -4130,41 +3901,39 @@ def _coalesced_cleanup_attempts(
             )
         except (TypeError, ValueError):
             config_attempts = 0
-    return max(persisted, config_attempts, _COALESCED_CLEANUP_ATTEMPTS.get(task_id, 0))
-
-
-_COALESCED_CLEANUP_PENDING: set[str] = set()
-_COALESCED_CLEANUP_ORDER: list[str] = []
-_COALESCED_CLEANUP_ATTEMPTS: dict[str, int] = {}
-_COALESCED_CLEANUP_EXHAUSTED: set[str] = set()
-_COALESCED_CLEANUP_MAX_ENTRIES = 1024
-_COALESCED_CLEANUP_MAX_ATTEMPTS = 5
-_COALESCED_CLEANUP_STATE_LOCK = threading.RLock()
+    return max(
+        persisted,
+        config_attempts,
+        _viewer_state._COALESCED_CLEANUP_ATTEMPTS.get(task_id, 0),
+    )
 
 
 def _remember_coalesced_cleanup(task_id: str) -> tuple[str, ...]:
     evicted: list[str] = []
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        if task_id not in _COALESCED_CLEANUP_PENDING:
-            _COALESCED_CLEANUP_PENDING.add(task_id)
-            while task_id in _COALESCED_CLEANUP_ORDER:
-                _COALESCED_CLEANUP_ORDER.remove(task_id)
-            _COALESCED_CLEANUP_ORDER.append(task_id)
-        while len(_COALESCED_CLEANUP_ORDER) > _COALESCED_CLEANUP_MAX_ENTRIES:
-            oldest = _COALESCED_CLEANUP_ORDER.pop(0)
-            _COALESCED_CLEANUP_PENDING.discard(oldest)
-            _COALESCED_CLEANUP_ATTEMPTS.pop(oldest, None)
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        if task_id not in _viewer_state._COALESCED_CLEANUP_PENDING:
+            _viewer_state._COALESCED_CLEANUP_PENDING.add(task_id)
+            while task_id in _viewer_state._COALESCED_CLEANUP_ORDER:
+                _viewer_state._COALESCED_CLEANUP_ORDER.remove(task_id)
+            _viewer_state._COALESCED_CLEANUP_ORDER.append(task_id)
+        while (
+            len(_viewer_state._COALESCED_CLEANUP_ORDER)
+            > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES
+        ):
+            oldest = _viewer_state._COALESCED_CLEANUP_ORDER.pop(0)
+            _viewer_state._COALESCED_CLEANUP_PENDING.discard(oldest)
+            _viewer_state._COALESCED_CLEANUP_ATTEMPTS.pop(oldest, None)
             evicted.append(oldest)
     return tuple(evicted)
 
 
 def _forget_coalesced_cleanup(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        _COALESCED_CLEANUP_PENDING.discard(task_id)
-        _COALESCED_CLEANUP_ATTEMPTS.pop(task_id, None)
-        _COALESCED_CLEANUP_EXHAUSTED.discard(task_id)
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        _viewer_state._COALESCED_CLEANUP_PENDING.discard(task_id)
+        _viewer_state._COALESCED_CLEANUP_ATTEMPTS.pop(task_id, None)
+        _viewer_state._COALESCED_CLEANUP_EXHAUSTED.discard(task_id)
         try:
-            _COALESCED_CLEANUP_ORDER.remove(task_id)
+            _viewer_state._COALESCED_CLEANUP_ORDER.remove(task_id)
         except ValueError:
             pass
 
@@ -4219,14 +3988,17 @@ def _persist_coalesced_cleanup_state(
 
 
 def _remember_coalesced_cleanup_exhausted(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        _COALESCED_CLEANUP_EXHAUSTED.add(task_id)
-        while len(_COALESCED_CLEANUP_EXHAUSTED) > _COALESCED_CLEANUP_MAX_ENTRIES:
-            _COALESCED_CLEANUP_EXHAUSTED.pop()
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        _viewer_state._COALESCED_CLEANUP_EXHAUSTED.add(task_id)
+        while (
+            len(_viewer_state._COALESCED_CLEANUP_EXHAUSTED)
+            > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES
+        ):
+            _viewer_state._COALESCED_CLEANUP_EXHAUSTED.pop()
 
 
 def _exhaust_coalesced_cleanup(task_id: str, attempts: int) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         _forget_coalesced_cleanup(task_id)
     _remember_coalesced_cleanup_exhausted(task_id)
     _persist_coalesced_cleanup_state(task_id, attempts=attempts, exhausted=True)
@@ -4237,10 +4009,10 @@ def _retry_coalesced_cleanup(task_id: str) -> bool:
         delete_background_task_record(task_id)
     except Exception as exc:
         attempts = _coalesced_cleanup_attempts(task_id) + 1
-        with _COALESCED_CLEANUP_STATE_LOCK:
-            _COALESCED_CLEANUP_ATTEMPTS[task_id] = attempts
+        with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+            _viewer_state._COALESCED_CLEANUP_ATTEMPTS[task_id] = attempts
             _remember_coalesced_cleanup(task_id)
-        if attempts >= _COALESCED_CLEANUP_MAX_ATTEMPTS:
+        if attempts >= _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS:
             _exhaust_coalesced_cleanup(task_id, attempts)
         else:
             _persist_coalesced_cleanup_state(
@@ -4252,7 +4024,7 @@ def _retry_coalesced_cleanup(task_id: str) -> bool:
             exc,
         )
         return False
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         _forget_coalesced_cleanup(task_id)
     try:
         _clear_coalesced_cleanup_state(task_id)
@@ -4267,8 +4039,8 @@ def _get_task(task_id: str) -> dict[str, Any] | None:
         return None
     task_id = normalized
     with DATA_TASKS_LOCK:
-        cleanup_pending = task_id in _COALESCED_CLEANUP_PENDING
-        cleanup_exhausted = task_id in _COALESCED_CLEANUP_EXHAUSTED
+        cleanup_pending = task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+        cleanup_exhausted = task_id in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
         if cleanup_pending or cleanup_exhausted:
             DATA_TASKS.pop(task_id, None)
     if cleanup_exhausted:
@@ -4323,10 +4095,10 @@ def _evict_coalesced_cleanup_tasks() -> tuple[set[str], int]:
     with DATA_TASKS_LOCK:
         cleanup_ids = {
             task_id
-            for task_id in _COALESCED_CLEANUP_PENDING
-            if task_id not in _COALESCED_CLEANUP_EXHAUSTED
+            for task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+            if task_id not in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
         }
-        for task_id in set(_COALESCED_CLEANUP_PENDING):
+        for task_id in set(_viewer_state._COALESCED_CLEANUP_PENDING):
             DATA_TASKS.pop(task_id, None)
         return cleanup_ids, len(DATA_TASKS)
 
@@ -4336,12 +4108,15 @@ def _hydrate_background_task_records(
 ) -> tuple[set[str], int]:
     cleanup_ids: set[str] = {
         task_id
-        for task_id in _COALESCED_CLEANUP_PENDING
-        if task_id not in _COALESCED_CLEANUP_EXHAUSTED
+        for task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+        if task_id not in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
     }
     exhausted_ids: set[str] = set()
     with DATA_TASKS_LOCK:
-        for task_id in set(_COALESCED_CLEANUP_PENDING) | _COALESCED_CLEANUP_EXHAUSTED:
+        for task_id in (
+            set(_viewer_state._COALESCED_CLEANUP_PENDING)
+            | _viewer_state._COALESCED_CLEANUP_EXHAUSTED
+        ):
             DATA_TASKS.pop(task_id, None)
         for record in records:
             task_id = str(record.get("id") or "").strip()
@@ -4353,7 +4128,10 @@ def _hydrate_background_task_records(
                 continue
             if _is_coalesced_cleanup_pending(record):
                 DATA_TASKS.pop(task_id, None)
-                if _coalesced_cleanup_attempts(task_id, record) >= _COALESCED_CLEANUP_MAX_ATTEMPTS:
+                if (
+                    _coalesced_cleanup_attempts(task_id, record)
+                    >= _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS
+                ):
                     exhausted_ids.add(task_id)
                 else:
                     _remember_coalesced_cleanup(task_id)
@@ -4377,15 +4155,18 @@ def _hydrate_background_task_records(
                 DATA_TASKS.pop(task_id, None)
     for task_id in exhausted_ids:
         _exhaust_coalesced_cleanup(
-            task_id, max(_COALESCED_CLEANUP_MAX_ATTEMPTS, _coalesced_cleanup_attempts(task_id))
+            task_id,
+            max(
+                _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS,
+                _coalesced_cleanup_attempts(task_id),
+            ),
         )
     return cleanup_ids, len(DATA_TASKS)
 
 
 def _hydrate_task_cache_once(force: bool = False) -> int:
-    global _TASK_CACHE_HYDRATED
-    with _TASK_CACHE_HYDRATION_LOCK:
-        if _TASK_CACHE_HYDRATED and not force:
+    with _viewer_state._TASK_CACHE_HYDRATION_LOCK:
+        if _viewer_state._TASK_CACHE_HYDRATED and not force:
             cleanup_ids, size = _evict_coalesced_cleanup_tasks()
             for task_id in cleanup_ids:
                 _retry_coalesced_cleanup(task_id)
@@ -4394,7 +4175,7 @@ def _hydrate_task_cache_once(force: bool = False) -> int:
         cleanup_ids, size = _hydrate_background_task_records(records)
         for task_id in cleanup_ids:
             _retry_coalesced_cleanup(task_id)
-        _TASK_CACHE_HYDRATED = True
+        _viewer_state._TASK_CACHE_HYDRATED = True
         return size
 
 
@@ -4692,9 +4473,6 @@ def _serialize_task(
     return safe_payload if isinstance(safe_payload, dict) else {}
 
 
-_LEGACY_HOOKS_INSTALLED = False
-
-
 def install_legacy_task_hooks() -> None:
     """Wire the persistence-aware task wrappers into the legacy core module.
 
@@ -4706,8 +4484,7 @@ def install_legacy_task_hooks() -> None:
     ``_resume_interrupted_tasks`` enforces this with a RuntimeError; the other
     helpers rely on the lifespan calling this first.
     """
-    global _LEGACY_HOOKS_INSTALLED
-    if _LEGACY_HOOKS_INSTALLED:
+    if _viewer_state._LEGACY_HOOKS_INSTALLED:
         return
     legacy_viewer._create_task_record = _create_task_record
     legacy_viewer._get_task = _get_task
@@ -4717,15 +4494,7 @@ def install_legacy_task_hooks() -> None:
     legacy_viewer._update_task_progress = _update_task_progress
     legacy_viewer._mark_task_finished = _mark_task_finished
     legacy_viewer._serialize_task = _serialize_task
-    _LEGACY_HOOKS_INSTALLED = True
-
-
-def _stable_payload_signature(payload: Any) -> str:
-    try:
-        safe_payload = redact_value(payload)
-        return json.dumps(safe_payload, sort_keys=True, default=str, separators=(",", ":"))
-    except Exception:
-        return redact_text(repr(payload))
+    _viewer_state._LEGACY_HOOKS_INSTALLED = True
 
 
 def _redact_ws_message(message: Any) -> dict[str, Any]:
@@ -4822,7 +4591,7 @@ async def _stream_live_payload(
         )
     )
 
-    queue = await _LIVE_STREAM_BROKER.subscribe(
+    queue = await _viewer_state._LIVE_STREAM_BROKER.subscribe(
         topic=topic,
         fetch_payload=fetch_payload,
         poll_seconds=poll_seconds,
@@ -4851,7 +4620,7 @@ async def _stream_live_payload(
             with suppress(asyncio.CancelledError):
                 await consumer_task
         if queue is not None:
-            await _LIVE_STREAM_BROKER.unsubscribe(topic, queue)
+            await _viewer_state._LIVE_STREAM_BROKER.unsubscribe(topic, queue)
 
 
 def _serialize_live_account_payload(account: Any) -> dict[str, Any]:
@@ -5012,21 +4781,23 @@ def _discover_live_accounts_payload() -> list[dict[str, Any]]:
 def _cached_live_accounts_payload(*, force_refresh: bool = False) -> list[dict[str, Any]]:
     now = time.monotonic()
     provider_marker = id(discover_configured_accounts)
-    with _LIVE_ACCOUNTS_CACHE_LOCK:
+    with _viewer_state._LIVE_ACCOUNTS_CACHE_LOCK:
         if (
             not force_refresh
-            and now < float(_LIVE_ACCOUNTS_CACHE.get("expires_at", 0.0))
-            and _LIVE_ACCOUNTS_CACHE.get("provider_marker") == provider_marker
+            and now < float(_viewer_state._LIVE_ACCOUNTS_CACHE.get("expires_at", 0.0))
+            and _viewer_state._LIVE_ACCOUNTS_CACHE.get("provider_marker") == provider_marker
         ):
-            cached = _LIVE_ACCOUNTS_CACHE.get("payload", [])
+            cached = _viewer_state._LIVE_ACCOUNTS_CACHE.get("payload", [])
             if isinstance(cached, list):
                 return [dict(item) for item in cached if isinstance(item, dict)]
 
     payload = _discover_live_accounts_payload()
-    with _LIVE_ACCOUNTS_CACHE_LOCK:
-        _LIVE_ACCOUNTS_CACHE["payload"] = [dict(item) for item in payload]
-        _LIVE_ACCOUNTS_CACHE["expires_at"] = time.monotonic() + _LIVE_ACCOUNTS_CACHE_TTL_SECONDS
-        _LIVE_ACCOUNTS_CACHE["provider_marker"] = provider_marker
+    with _viewer_state._LIVE_ACCOUNTS_CACHE_LOCK:
+        _viewer_state._LIVE_ACCOUNTS_CACHE["payload"] = [dict(item) for item in payload]
+        _viewer_state._LIVE_ACCOUNTS_CACHE["expires_at"] = (
+            time.monotonic() + _viewer_state._LIVE_ACCOUNTS_CACHE_TTL_SECONDS
+        )
+        _viewer_state._LIVE_ACCOUNTS_CACHE["provider_marker"] = provider_marker
         return [dict(item) for item in payload]
 
 
@@ -5092,16 +4863,20 @@ def _list_strategies_payload() -> list[dict[str, Any]]:
 
 def _cached_strategies_payload(*, force_refresh: bool = False) -> list[dict[str, Any]]:
     now = time.monotonic()
-    with _STRATEGIES_CACHE_LOCK:
-        if not force_refresh and now < float(_STRATEGIES_CACHE.get("expires_at", 0.0)):
-            cached = _STRATEGIES_CACHE.get("payload", [])
+    with _viewer_state._STRATEGIES_CACHE_LOCK:
+        if not force_refresh and now < float(
+            _viewer_state._STRATEGIES_CACHE.get("expires_at", 0.0)
+        ):
+            cached = _viewer_state._STRATEGIES_CACHE.get("payload", [])
             if isinstance(cached, list):
                 return [dict(item) for item in cached if isinstance(item, dict)]
 
     payload = _list_strategies_payload()
-    with _STRATEGIES_CACHE_LOCK:
-        _STRATEGIES_CACHE["payload"] = [dict(item) for item in payload]
-        _STRATEGIES_CACHE["expires_at"] = time.monotonic() + _STRATEGIES_CACHE_TTL_SECONDS
+    with _viewer_state._STRATEGIES_CACHE_LOCK:
+        _viewer_state._STRATEGIES_CACHE["payload"] = [dict(item) for item in payload]
+        _viewer_state._STRATEGIES_CACHE["expires_at"] = (
+            time.monotonic() + _viewer_state._STRATEGIES_CACHE_TTL_SECONDS
+        )
         return [dict(item) for item in payload]
 
 
@@ -7409,18 +7184,18 @@ def _build_symbols_payload(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _invalidate_data_views_cache() -> None:
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_CACHE["key"] = None
-        _DATA_VIEWS_CACHE["overview_categories"] = []
-        _DATA_VIEWS_CACHE["category_symbols"] = {}
-        _DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_CACHE["key"] = None
+        _viewer_state._DATA_VIEWS_CACHE["overview_categories"] = []
+        _viewer_state._DATA_VIEWS_CACHE["category_symbols"] = {}
+        _viewer_state._DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
 
 
 def _get_data_views() -> dict[str, Any]:
     key = _data_views_cache_key()
-    with _DATA_VIEWS_CACHE_LOCK:
-        if _DATA_VIEWS_CACHE.get("key") == key:
-            return _DATA_VIEWS_CACHE
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        if _viewer_state._DATA_VIEWS_CACHE.get("key") == key:
+            return _viewer_state._DATA_VIEWS_CACHE
 
     entries = _cached_catalog_ohlcv_entries()
     logical_entries = _aggregate_symbol_timeframe_entries(
@@ -7444,9 +7219,9 @@ def _get_data_views() -> dict[str, Any]:
         "symbols_payload": _build_symbols_payload(logical_entries),
     }
 
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_CACHE.update(computed)
-        return _DATA_VIEWS_CACHE
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_CACHE.update(computed)
+        return _viewer_state._DATA_VIEWS_CACHE
 
 
 def _normalize_coverage_date(value: str | None) -> str | None:
@@ -7591,68 +7366,6 @@ def _data_check_result(
     return {"available": available, "missing_range": missing_range}
 
 
-US_INTRADAY_TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h"}
-# Vendor intraday coverage windows live in data_tools.auto_download and are
-# configurable via HF_INTRADAY_COVERAGE_END / ALPACA_INTRADAY_START env vars;
-# _auto_download_source_plan re-reads them, so no module-level mirror here.
-_US_STOCK_SYMBOL_PATTERN = re.compile(r"^[A-Z][A-Z.\-]{0,9}$")
-
-
-def _is_forex_symbol(symbol: str) -> bool:
-    normalized_symbol = str(symbol or "").strip().upper()
-    if "/" in normalized_symbol:
-        return True
-    if len(normalized_symbol) == 6 and normalized_symbol.isalpha():
-        return True
-
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
-
-        known_forex_symbols = {
-            key.upper()
-            for key, value in SYMBOL_CONFIG.items()
-            if str(value.get("asset_class", "")).strip().lower() == "forex"
-        }
-    except Exception:
-        known_forex_symbols = set()
-
-    return normalized_symbol in known_forex_symbols
-
-
-def _is_dukascopy_symbol(symbol: str) -> bool:
-    normalized_symbol = str(symbol or "").strip().upper()
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
-
-        return normalized_symbol in {key.upper() for key in SYMBOL_CONFIG}
-    except Exception:
-        return False
-
-
-def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if normalized_timeframe not in US_INTRADAY_TIMEFRAMES:
-        return False
-    if _is_forex_symbol(normalized_symbol) or _is_dukascopy_symbol(normalized_symbol):
-        return False
-    if not _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized_symbol):
-        return False
-    if normalized_symbol.endswith("USD") and len(normalized_symbol) > 5:
-        return False
-    return True
-
-
-def _auto_download_source(symbol: str, timeframe: str) -> str:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if _is_dukascopy_symbol(normalized_symbol) or _is_forex_symbol(normalized_symbol):
-        return "dukascopy"
-    if _is_us_intraday_stock(normalized_symbol, normalized_timeframe):
-        return "huggingface"
-    return "yfinance"
-
-
 def _auto_download_source_plan(
     *,
     symbol: str,
@@ -7662,7 +7375,7 @@ def _auto_download_source_plan(
 ) -> list[dict[str, str | None]]:
     """Shared vendor plan from data_tools.auto_download (env-configurable)."""
     reload_coverage_windows()
-    return _auto_download_config._auto_download_source_plan(
+    return _auto_download_config.auto_download_source_plan(
         symbol=symbol,
         timeframe=timeframe,
         start=start or None,
@@ -7678,103 +7391,19 @@ def _download_missing_ohlcv_data(
     end: str | None,
     source: str,
 ) -> None:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(timeframe) or "1d"
-    selected_source = str(source or "").strip().lower() or "dukascopy"
+    """Dispatch through the shared ``data_tools.auto_download`` implementation.
 
-    if selected_source == "huggingface":
-        from data_tools.downloaders.huggingface_dl import HuggingFaceDownloader
-
-        downloader = HuggingFaceDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if selected_source == "alpaca":
-        from data_tools.downloaders.alpaca_dl import AlpacaDownloader
-
-        try:
-            downloader = AlpacaDownloader()
-            downloader.download(
-                symbol=normalized_symbol,
-                timeframe=normalized_timeframe,
-                output_dir=DATA_DIR,
-                start=start or None,
-                end=end or None,
-            )
-        except RuntimeError as exc:
-            message = str(exc)
-            if "Missing Alpaca credentials" not in message:
-                raise
-            logger.warning(
-                "Alpaca credentials missing for auto-download; falling back to yfinance",
-                extra={
-                    "data": {
-                        "symbol": normalized_symbol,
-                        "timeframe": normalized_timeframe,
-                        "start": start,
-                        "end": end,
-                    }
-                },
-            )
-            from data_tools.downloaders.yfinance_dl import YFinanceDownloader
-
-            fallback = YFinanceDownloader()
-            fallback.download(
-                symbol=normalized_symbol,
-                timeframe=normalized_timeframe,
-                output_dir=DATA_DIR,
-                start=start or None,
-                end=end or None,
-            )
-        return
-
-    if selected_source == "yfinance":
-        from data_tools.downloaders.yfinance_dl import YFinanceDownloader
-
-        downloader = YFinanceDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if selected_source == "dolthub":
-        from data_tools.downloaders.dolthub_dl import DolthubDownloader
-
-        downloader = DolthubDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if selected_source in {"dukascopy", "jforex"}:
-        from data_tools.dukascopy.native import DukascopyDownloader
-
-        downloader = DukascopyDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-            offer_side="bid",
-        )
-        return
-
-    raise ValueError(f"Unsupported auto-download source '{selected_source}' for {normalized_symbol}")
+    The viewer roots downloads at ``DATA_DIR``; vendor selection and the
+    Alpaca→yfinance credential fallback live in ``download_missing_ohlcv_data``.
+    """
+    _auto_download_config.download_missing_ohlcv_data(
+        data_root=DATA_DIR,
+        symbol=symbol,
+        timeframe=timeframe,
+        start=start or None,
+        end=end or None,
+        source=source,
+    )
 
 
 def _collect_missing_backtest_data(
@@ -7802,7 +7431,7 @@ def _collect_missing_backtest_data(
                 "symbol": symbol,
                 "timeframe": timeframe,
                 "missing_range": availability.get("missing_range"),
-                "source": _auto_download_source(symbol, timeframe),
+                "source": _auto_download_config.auto_download_source(symbol, timeframe),
             }
         )
     return missing_items
@@ -7962,9 +7591,8 @@ def _ensure_backtest_data_availability(
 
 
 def _prewarm_data_views_once() -> None:
-    global _DATA_VIEWS_PREWARM_DONE
-    with _DATA_VIEWS_CACHE_LOCK:
-        if _DATA_VIEWS_PREWARM_DONE:
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        if _viewer_state._DATA_VIEWS_PREWARM_DONE:
             return
 
     try:
@@ -7973,8 +7601,8 @@ def _prewarm_data_views_once() -> None:
         logger.warning("Data views prewarm failed: %s", exc)
         return
 
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_PREWARM_DONE = True
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_PREWARM_DONE = True
 
 
 def _needs_data_views_cache(path: str) -> bool:
@@ -7992,7 +7620,7 @@ async def data_views_prewarm_middleware(request: Request, call_next):
         if isinstance(prewarm_task, asyncio.Task) and not prewarm_task.done():
             with suppress(asyncio.CancelledError):
                 await asyncio.shield(prewarm_task)
-        elif not _DATA_VIEWS_PREWARM_DONE:
+        elif not _viewer_state._DATA_VIEWS_PREWARM_DONE:
             await asyncio.to_thread(_prewarm_data_views_once)
     return await call_next(request)
 
@@ -9264,8 +8892,8 @@ async def get_backtest_equity_preview(
         raise HTTPException(status_code=400, detail="Backtest id is required")
 
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
-        exists = normalized_id in _BACKTEST_META_CACHE
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        exists = normalized_id in _viewer_state._BACKTEST_META_CACHE
     if not exists:
         raise HTTPException(status_code=404, detail=f"Backtest '{normalized_id}' not found")
     return _cached_backtest_equity_preview(normalized_id, limit=limit)
@@ -9289,9 +8917,11 @@ async def get_backtest_equity_preview_batch(
     requested_ids = requested_ids[:100]
 
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         existing_ids = [
-            backtest_id for backtest_id in requested_ids if backtest_id in _BACKTEST_META_CACHE
+            backtest_id
+            for backtest_id in requested_ids
+            if backtest_id in _viewer_state._BACKTEST_META_CACHE
         ]
     if not existing_ids:
         return {}

@@ -7,6 +7,7 @@ import time
 def _poison_viewer_state() -> None:
     """Fill every cache ``_reset_viewer_runtime_state`` covers with a marker."""
     import viewer.main as m
+    import viewer.state as state_module
     from viewer import core as legacy
 
     far_future = time.monotonic() + 3600
@@ -19,18 +20,18 @@ def _poison_viewer_state() -> None:
         m._LIVE_ACCOUNTS_CACHE["provider_marker"] = "poison"
     with m._BACKTEST_META_CACHE_LOCK:
         m._BACKTEST_META_CACHE["poison"] = {"id": "poison"}
-        m._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 12345
+        state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 12345
     with m._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         m._BACKTEST_EQUITY_PREVIEW_CACHE[("poison", 50)] = [1.0, 2.0]
     with m._PORTFOLIO_META_CACHE_LOCK:
         m._PORTFOLIO_META_CACHE["poison"] = {"id": "poison"}
-        m._PORTFOLIO_META_CACHE_WARMED = True
+        state_module._PORTFOLIO_META_CACHE_WARMED = True
     with m._TASK_CACHE_HYDRATION_LOCK:
-        m._TASK_CACHE_HYDRATED = True
+        state_module._TASK_CACHE_HYDRATED = True
     with m._DATA_VIEWS_CACHE_LOCK:
         m._DATA_VIEWS_CACHE["key"] = "poison"
         m._DATA_VIEWS_CACHE["overview_categories"] = ["poison"]
-        m._DATA_VIEWS_PREWARM_DONE = True
+        state_module._DATA_VIEWS_PREWARM_DONE = True
     with m.DATA_TASKS_LOCK:
         m.DATA_TASKS["poison"] = {"status": "poison"}
     with m._COALESCED_CLEANUP_STATE_LOCK:
