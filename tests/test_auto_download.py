@@ -149,3 +149,31 @@ def test_mn1_coverage_entries_use_nominal_month_spacing():
     assert "mn1" in auto_download.TIMEFRAME_ORDER
     assert auto_download.TIMEFRAME_ORDER[-1] == "mn1"
     assert auto_download.TIMEFRAME_MINUTES["mn1"] == 43200.0
+
+
+def test_download_dukascopy_pipeline_missing_accepts_genesis_timeframe(
+    tmp_path, monkeypatch
+):
+    """Genesis spellings (``m5``, ``h4`` …) normalize onto the platform
+    tokens the pipeline whitelist serves (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    calls: list[dict] = []
+
+    def fake_update_dataset(data_root, **kwargs):
+        calls.append(kwargs)
+        return dukascopy_pipeline.UpdateReport(root=data_root)
+
+    monkeypatch.setattr(
+        dukascopy_pipeline, "update_dataset", fake_update_dataset
+    )
+
+    _download_dukascopy_pipeline_missing(
+        data_root=tmp_path,
+        symbol="EURUSD",
+        timeframe="m5",
+        start=None,
+        end=None,
+    )
+
+    assert calls[0]["timeframes"] == ["5m"]

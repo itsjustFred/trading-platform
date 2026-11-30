@@ -2443,3 +2443,16 @@ def test_new_registry_symbol_publishes_with_derived_asset_class(tmp_path):
     assert entry["asset_class"] == "equity"
     assert entry["dukascopy_symbol"] == "AAPLUSUSD"
     assert "AAPLUSUSD_M1.parquet" in entry["files"]
+
+
+def test_instruments_alias_inputs_resolve_start_date_and_asset_class():
+    """``start_date_for``/``asset_class_for`` accept alias spellings: a
+    caller passing ``US100`` gets NAS100's start date and asset class
+    rather than a misleading ``None``/fallback (#488)."""
+    from data_tools.dukascopy import instruments, pipeline
+
+    nas100 = instruments.resolve("NAS100")
+    assert nas100 is not None
+    assert instruments.start_date_for("US100") == nas100.start_tick
+    assert instruments.start_date_for("NOSUCHSYM") is None
+    assert pipeline.asset_class_for("US100") == "indices"

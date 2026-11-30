@@ -267,8 +267,13 @@ def instrument_for_symbol(symbol: str) -> Instrument | None:
 
 
 def start_date_for(symbol: str) -> date | None:
-    """Earliest feed date for ``symbol`` (its ``start_tick``), or ``None``."""
-    inst = instrument_for_symbol(symbol)
+    """Earliest feed date for ``symbol`` (its ``start_tick``), or ``None``.
+
+    Alias and feed-code spellings resolve to the canonical entry, so a
+    caller passing ``US100`` gets NAS100's start date rather than ``None``
+    (#488).
+    """
+    inst = resolve(symbol)
     return inst.start_tick if inst is not None else None
 
 

@@ -1915,7 +1915,14 @@ def _download_dukascopy_pipeline_missing(
     # timeframe from M1. There is no per-timeframe or single-side mode.
     from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
-    pipeline_timeframe = normalize_timeframe(timeframe)
+    # ``normalize_timeframe`` only knows the small alias table; genesis
+    # spellings (``m5``, ``h4``, ``w1`` …) pass through unchanged and would
+    # fail the whitelist below. ``platform_timeframe_spelling`` maps both
+    # genesis and platform spellings onto the platform tokens the pipeline
+    # serves (#488).
+    pipeline_timeframe = dukascopy_pipeline.convert.platform_timeframe_spelling(
+        normalize_timeframe(timeframe)
+    )
     if pipeline_timeframe not in dukascopy_pipeline.TIMEFRAME_WHITELIST:
         raise ValueError(
             f"Dukascopy pipeline does not provide timeframe "

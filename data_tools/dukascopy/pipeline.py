@@ -150,7 +150,7 @@ def asset_class_for(symbol: str) -> str:
     Registry instruments carry their derived/declared class; anything else
     falls back to the store's dukascopy table.
     """
-    inst = instruments.instrument_for_symbol(symbol)
+    inst = instruments.resolve(symbol)
     if inst is not None and inst.asset_class:
         return inst.asset_class
     return ohlcv_store.default_asset_class(SOURCE, symbol)
