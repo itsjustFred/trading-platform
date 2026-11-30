@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import subprocess
-import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,18 +14,16 @@ import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
 
 import shared.constants  # noqa: F401
-from shared.logging import redact_value
+from shared.logging import get_logger, redact_value
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _INITIALIZED = False
 _INITIALIZED_SERVICE: str | None = None
-_DISABLED_WARNED = False
-_MISMATCH_WARNED = False
 # ``initialize_sentry`` (via ``initialize_runtime``), ``flush_sentry`` and
-# ``_reset_for_tests`` are reachable from worker threads in embedders, so the
-# ``_INITIALIZED`` check-and-set must be atomic: two callers racing past the
-# check would init the SDK twice.
+# ``_reset_for_tests`` are reachable from worker threads in embedders, so
+# the ``_INITIALIZED`` check-and-set must be atomic: two callers racing
+# past the check would init the SDK twice.
 _INIT_LOCK = threading.RLock()
 _REDACTED = "[Filtered]"
 
@@ -119,55 +115,17 @@ def initialize_sentry(
 ) -> bool:
     """Initialize Sentry once for the current process.
 
-    Returns True when the SDK is active for ``service_name``. A missing DSN
-    disables Sentry unless SENTRY_ENABLED=true was explicitly configured, and
-    a second call under a different service name returns False: the SDK keeps
-    the first service's tags, so the second service is not actually covered.
+    Returns True when the SDK is active. A missing DSN disables Sentry unless
+    SENTRY_ENABLED=true was explicitly configured.
     """
 
-    global _INITIALIZED, _INITIALIZED_SERVICE, _DISABLED_WARNED, _MISMATCH_WARNED
+    global _INITIALIZED, _INITIALIZED_SERVICE
     with _INIT_LOCK:
         if _INITIALIZED:
-            # Single-service-per-process: the SDK keeps the first service's
-            # tags, so a second caller under a different name must not pass
-            # silently - its errors would be misattributed, and True would
-            # claim coverage that does not exist for it.
-            if service_name != _INITIALIZED_SERVICE:
-                # Only the first mismatch warns: the architecture assumes one
-                # service per process, so a third caller is already covered by
-                # the documented single-service contract.
-                if not _MISMATCH_WARNED:
-                    _MISMATCH_WARNED = True
-                    # stderr, not get_logger: logging under _INIT_LOCK would
-                    # invert the _INIT_LOCK -> _LOGGERS_LOCK order and could
-                    # deadlock against a thread holding _LOGGERS_LOCK.
-                    with contextlib.suppress(OSError):
-                        print(
-                            "sentry: initialize_sentry("
-                            f"{service_name!r}) ignored: already initialized "
-                            f"for {_INITIALIZED_SERVICE!r}; events keep the "
-                            "first service's tags",
-                            file=sys.stderr,
-                        )
-                return False
             return True
 
         resolved = config or SentryConfig.from_env()
         if not resolved.enabled:
-            # Once per process: a host with a broken Sentry config must not
-            # run with zero signal that error reporting is off.
-            if not _DISABLED_WARNED:
-                _DISABLED_WARNED = True
-                # A dead stderr (closed pipe, broken container log driver)
-                # must not turn a disabled-Sentry warning into a startup
-                # crash: this runs inside initialize_runtime on the order
-                # path's entry points.
-                with contextlib.suppress(OSError):
-                    print(
-                        "sentry: disabled (missing DSN or SENTRY_ENABLED not set); "
-                        "error reporting is off for this process",
-                        file=sys.stderr,
-                    )
             return False
 
         sentry_integrations = [
@@ -239,16 +197,14 @@ def flush_sentry(timeout: float) -> bool:
             return False
     try:
         sentry_sdk.flush(timeout=timeout)
-    except Exception as exc:
-        # stderr, not get_logger: this runs during shutdown after the log
-        # handlers are flushed, and routing through the logging system here
-        # could create a fresh log file (lazy handler) or contend on
-        # _LOGGERS_LOCK. A dead stderr must not crash the exit path either.
-        with contextlib.suppress(OSError):
-            print(
-                f"sentry: flush failed; queued events are lost: {exc}",
-                file=sys.stderr,
-            )
+    except Exception:
+        # Resolved here rather than at import: a logger created by this module
+        # adds a log file to every process that imports it, and nothing else in
+        # here writes one.
+        get_logger("shared.sentry").warning(
+            "Flushing Sentry failed; the events it had queued are lost",
+            exc_info=True,
+        )
         return False
     return True
 
@@ -317,9 +273,7 @@ def _detect_release() -> str | None:
 
 
 def _reset_for_tests() -> None:
-    global _INITIALIZED, _INITIALIZED_SERVICE, _DISABLED_WARNED, _MISMATCH_WARNED
+    global _INITIALIZED, _INITIALIZED_SERVICE
     with _INIT_LOCK:
         _INITIALIZED = False
         _INITIALIZED_SERVICE = None
-        _DISABLED_WARNED = False
-        _MISMATCH_WARNED = False

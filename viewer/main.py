@@ -227,6 +227,13 @@ from shared.strategy_registry import (
 )
 from viewer import core as legacy_viewer
 
+initialize_sentry(
+    "viewer",
+    integrations=[
+        StarletteIntegration(),
+        FastApiIntegration(),
+    ],
+)
 logger = get_logger("viewer")
 AGENT_CONVERT_PROVIDER_NAMES: tuple[str, ...] = ("nim", "copilot_sdk")
 
@@ -1241,18 +1248,10 @@ def _resume_interrupted_downloader_task(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ``get_logger`` creates the file lazily now (G28); uvicorn imports this
-    # module to start the service, so runtime init lives here at startup
-    # instead of at import (which would break `--help`-style probes and test
-    # collection on a misconfigured host). Same order as the daemon's
-    # ``initialize_runtime``.
+    # module to start the service, so ``ensure_log_dir`` runs here at startup
+    # instead of at import. Sentry stays at import time (web integrations must
+    # patch route/middleware construction, which happens before lifespan).
     ensure_log_dir()
-    initialize_sentry(
-        "viewer",
-        integrations=[
-            StarletteIntegration(),
-            FastApiIntegration(),
-        ],
-    )
     await asyncio.to_thread(init_db)
     await asyncio.to_thread(_recover_maintenance_deletes)
     json_migration_task = asyncio.create_task(

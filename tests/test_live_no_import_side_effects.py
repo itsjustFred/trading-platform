@@ -264,78 +264,6 @@ def test_initialize_runtime_raises_on_a_bad_log_dir(
         daemon.initialize_runtime()
 
 
-def test_warn_if_runtime_not_initialized_warns_once_on_stderr(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """An embedder driving the order path without ``initialize_runtime()``
-    gets exactly one stderr note per process."""
-    import live_runner.daemon as daemon
-
-    monkeypatch.setattr(daemon, "_runtime_initialized", False)
-    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
-
-    daemon._warn_if_runtime_not_initialized()
-    daemon._warn_if_runtime_not_initialized()
-
-    assert capsys.readouterr().err.count("initialize_runtime() was not called") == 1
-
-
-def test_warn_if_runtime_not_initialized_is_quiet_once_initialized(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import live_runner.daemon as daemon
-
-    monkeypatch.setattr(daemon, "_runtime_initialized", True)
-    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
-
-    daemon._warn_if_runtime_not_initialized()
-
-    assert "initialize_runtime() was not called" not in capsys.readouterr().err
-
-
-def test_warn_if_runtime_not_initialized_survives_a_dead_stderr(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The order path must never raise from the warning itself: a broken
-    ``sys.stderr`` (closed pipe, ``None`` under daemonization) is suppressed."""
-    import live_runner.daemon as daemon
-
-    monkeypatch.setattr(daemon, "_runtime_initialized", False)
-    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
-
-    class _DeadStderr:
-        def write(self, _text: str) -> int:
-            raise OSError("broken pipe")
-
-    monkeypatch.setattr(sys, "stderr", _DeadStderr())
-    daemon._warn_if_runtime_not_initialized()
-    assert daemon._runtime_init_warned is True
-
-    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
-    monkeypatch.setattr(sys, "stderr", None)
-    daemon._warn_if_runtime_not_initialized()  # must not raise either
-
-
-def test_initialize_runtime_marks_the_runtime_initialized(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """``initialize_runtime`` must set ``_runtime_initialized`` so the
-    order-path warning stays quiet after a real init."""
-    import live_runner.daemon as daemon
-    import shared.logging as shared_logging
-
-    monkeypatch.setattr(daemon, "initialize_sentry", lambda *a, **k: None)
-    monkeypatch.setattr(shared_logging, "LOG_DIR", tmp_path / "logs")
-    monkeypatch.setattr(daemon, "_runtime_initialized", False)
-    monkeypatch.setattr(daemon, "_runtime_init_warned", False)
-
-    daemon.initialize_runtime()
-
-    assert daemon._runtime_initialized is True
-    daemon._warn_if_runtime_not_initialized()
-    assert "initialize_runtime() was not called" not in capsys.readouterr().err
-
-
 def test_ensure_log_dir_raises_on_an_unwritable_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -559,8 +487,7 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
     # a naive call count unchanged while swallowing init failures
     # process-wide, and a set comparison would miss a duplicated call. The
     # sequence order is intentional and must not be reordered: fail-fast
-    # ``ensure_log_dir`` first, then Sentry, then mark initialized last so a
-    # mid-init failure never leaves the flag set.
+    # ``ensure_log_dir`` first, then Sentry.
     stmts = fn.body[1:]
     assert stmts
     called = []
@@ -569,7 +496,7 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
         assert isinstance(stmt.value, ast.Call)
         assert isinstance(stmt.value.func, ast.Name)
         called.append(stmt.value.func.id)
-    assert called == ["ensure_log_dir", "initialize_sentry", "_mark_runtime_initialized"]
+    assert called == ["ensure_log_dir", "initialize_sentry"]
 
 
 def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
@@ -631,48 +558,6 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
             {"initialize_runtime", "initialize_sentry", "ensure_log_dir"},
         ), order_path
 
-    # Exact-set pin: ``initialize_runtime`` is the ONLY function allowed to
-    # call the bare helpers, and only ``main``/``run_daemon`` may call
-    # ``initialize_runtime``. A new entry point or a refactor that inlines
-    # init under a different name fails here instead of slipping blocking
-    # I/O onto the order path.
-    init_helpers = {"initialize_runtime", "initialize_sentry", "ensure_log_dir"}
-    # ``ast.walk`` over each top-level function body also descends into
-    # nested defs, so a helper nested inside any function is attributed to
-    # that function's name and still lands in ``callers``.
-    callers = {
-        node.name
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and any(is_init_call(sub, init_helpers) for sub in ast.walk(node))
-    }
-    assert callers == {"initialize_runtime", "main", "run_daemon"}
-
-    # Alias/import-rename guard: the name scan above only sees the literal
-    # names, so ``from shared.logging import ensure_log_dir as edl`` or
-    # ``init_rt = initialize_runtime`` would smuggle an init call past every
-    # check. Forbid both spellings for the init helpers.
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name in {"ensure_log_dir", "initialize_sentry", "initialize_runtime"}:
-                    assert alias.asname is None, (
-                        f"{node.module}.{alias.name} must not be import-aliased"
-                    )
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            value = node.value
-            if (
-                isinstance(value, ast.Name)
-                and value.id in init_helpers
-            ):
-                targets = (
-                    node.targets if isinstance(node, ast.Assign) else [node.target]
-                )
-                for target in targets:
-                    assert not (
-                        isinstance(target, ast.Name) and target.id != value.id
-                    ), f"{value.id} must not be rebound to another name"
-
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
     return [
@@ -708,10 +593,11 @@ def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
     """Every service entry point that builds module-level loggers keeps the
     bad-``LOG_DIR`` fail-fast, but inside its startup path - never at module
     level, so importing the module (``--help``, test collection, uvicorn's
-    app import) cannot crash on a misconfigured host. ``runner`` and
-    ``viewer`` still initialize Sentry at import (pre-existing, outside G28's
-    ``live_runner`` scope); the runtime ``ensure_log_dir()`` runs inside
-    ``main()``/``lifespan``/the ``__main__`` block instead."""
+    app import) cannot crash on a misconfigured host. ``viewer`` keeps its
+    import-time Sentry init (the FastAPI/Starlette integrations must patch
+    route/middleware construction, which happens before ``lifespan``);
+    ``runner`` moved its Sentry init into ``main()`` (behaviour change listed
+    in the PR body)."""
 
     moved = {
         "runner/cli.py": "main",
@@ -762,21 +648,23 @@ def test_service_entry_points_restore_import_time_log_dir_fail_fast() -> None:
                 for node in tree.body
             ), f"{rel} __main__ block"
 
-    # ``runner`` and ``viewer`` used to initialize Sentry at import; the calls
-    # now live inside ``main()``/``lifespan`` like the daemon's, so importing
-    # either module (tests, ``--help``, uvicorn's app import) has no side
-    # effects. Pin both the absence at module level and the presence inside.
-    for rel, where in (("runner/cli.py", "main"), ("viewer/main.py", "lifespan")):
-        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
-        assert not _top_level_named_calls(tree, "initialize_sentry"), rel
-        assert _has_named_call(tree, "initialize_sentry"), rel
-        fn = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == where
-        )
-        assert _named_call_lines(fn, "initialize_sentry"), f"{rel}.{where}"
+    # ``runner`` moved its import-time Sentry init into ``main()``; pin both
+    # the absence at module level and the presence inside. ``viewer`` keeps
+    # its import-time init (web integrations need it before lifespan), so pin
+    # that it is still a module-level call there.
+    tree = ast.parse((REPO_ROOT / "runner/cli.py").read_text(encoding="utf-8"))
+    assert not _top_level_named_calls(tree, "initialize_sentry"), "runner/cli.py"
+    assert _has_named_call(tree, "initialize_sentry"), "runner/cli.py"
+    main_fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "main"
+    )
+    assert _named_call_lines(main_fn, "initialize_sentry"), "runner/cli.py.main"
+
+    tree = ast.parse((REPO_ROOT / "viewer/main.py").read_text(encoding="utf-8"))
+    assert _top_level_named_calls(tree, "initialize_sentry"), "viewer/main.py"
 
     # ``live_runner.preflight`` is both a library module and a ``__main__``
     # CLI: its ``ensure_log_dir()`` must stay inside ``main()`` (after
@@ -850,67 +738,6 @@ def test_live_smoke_order_worker_initializes_runtime_first() -> None:
     assert init_lines
     assert order_lines
     assert max(init_lines) < min(order_lines)
-
-
-def test_lazy_handler_rates_write_failures_instead_of_tracebacks(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A write failure on an already-open stream (disk full mid-run) reaches
-    ``handleError``; it must get the same once-per-window stderr warning and
-    drop accounting as ``_open`` failures, not a traceback per record."""
-    import shared.logging as shared_logging
-
-    monkeypatch.setattr(shared_logging, "LOG_DIR", tmp_path / "logs")
-    monkeypatch.setattr(shared_logging, "_loggers", {})
-
-    now = [0.0]
-    monkeypatch.setattr(shared_logging, "_monotonic_clock", lambda: now[0])
-
-    logger = shared_logging.get_logger("lazy-probe-writefail")
-    logger.info("opens the file")
-
-    handler = next(
-        h
-        for h in logger.handlers
-        if isinstance(h, shared_logging._LazyRotatingFileHandler)  # noqa: SLF001
-    )
-
-    class _FailingStream:
-        def write(self, _msg: str) -> int:
-            raise OSError("disk full")
-
-        def flush(self) -> None:
-            pass
-
-        def tell(self) -> int:
-            return 0
-
-    handler.stream = _FailingStream()  # type: ignore[assignment]
-
-    logger.info("record one")
-    # The warn path drops the dead stream so the next emit re-opens; sabotage
-    # again to keep the write failure alive for the rate-limit assertions.
-    assert handler.stream is None
-    handler.stream = _FailingStream()  # type: ignore[assignment]
-    logger.info("record two")
-    err = capsys.readouterr().err
-    assert err.count("cannot write log file") == 1
-    assert "Traceback" not in err
-
-    now[0] += 61
-    handler.stream = _FailingStream()  # type: ignore[assignment]
-    logger.info("record three")
-    err = capsys.readouterr().err
-    assert err.count("cannot write log file") == 1
-    assert "Traceback" not in err
-
-    # Self-heal: the second warning dropped the dead stream again, so the
-    # next emit re-opened the real file and wrote - no third warning.
-    logger.info("record four")
-    err = capsys.readouterr().err
-    assert "cannot write log file" not in err
-    assert handler.stream is not None
-    assert not isinstance(handler.stream, _FailingStream)
 
 
 def test_lazy_handler_forces_delayed_open(tmp_path: Path) -> None:

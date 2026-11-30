@@ -291,36 +291,6 @@ def initialize_runtime() -> None:
     # (``exist_ok=True`` makes repeat calls cheap.)
     ensure_log_dir()
     initialize_sentry("live-runner")
-    _mark_runtime_initialized()
-
-
-_runtime_initialized = False
-_runtime_init_warned = False
-
-
-def _mark_runtime_initialized() -> None:
-    global _runtime_initialized
-    _runtime_initialized = True
-
-
-def _warn_if_runtime_not_initialized() -> None:
-    """One-time stderr note when the order path runs without ``initialize_runtime``.
-
-    The AST pin covers every in-repo entry point, but an external embedder or
-    a future caller can still drive ``prepare_order_with_risk``/
-    ``submit_order_with_risk`` directly; without init, Sentry stays off and a
-    bad ``LOG_DIR`` is never fail-fast validated, so this makes the omission
-    observable instead of silent.
-    """
-    global _runtime_init_warned
-    if _runtime_initialized or _runtime_init_warned:
-        return
-    _runtime_init_warned = True
-    with contextlib.suppress(Exception):
-        sys.stderr.write(
-            "live_runner: initialize_runtime() was not called before the order "
-            "path; Sentry is off and LOG_DIR was not validated\n"
-        )
 
 
 def _is_terminal_ctrader_runtime_error(exc: BaseException | str) -> bool:
@@ -1975,7 +1945,6 @@ async def prepare_order_with_risk(
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
     """
-    _warn_if_runtime_not_initialized()
     # Runtime init (``initialize_runtime``: Sentry + ``ensure_log_dir``)
     # deliberately stays OFF this path - a logging failure here could refuse
     # an exit that should flatten a position. Pinned by AST test; see
@@ -2343,7 +2312,6 @@ async def submit_order_with_risk(
     alternative is sending an order through connections that are being torn down,
     outside the drain that would have waited for it.
     """
-    _warn_if_runtime_not_initialized()
     # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     async with _broker_mutation() as admitted:
         if not admitted:
@@ -2822,7 +2790,6 @@ async def _prepare_claim_and_submit_signal(
     refuses with ``account_order_lock_timeout`` - the order is never sized or
     submitted on a read that may be stale.
     """
-    _warn_if_runtime_not_initialized()
     # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     # Refusal logs name the actual metadata source rather than a hardcoded
     # label: "internal" is the internal strategy runner's stamp.

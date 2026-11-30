@@ -275,13 +275,13 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
     open - at most one retry (and one fresh warning) per
     ``_FAILURE_RETRY_COOLDOWN_SECONDS``, so a transient failure recovers on its own while
     a permanent one cannot spam a traceback per record. The logger's console
-    ``StreamHandler`` is unaffected throughout and keeps emitting.
+    ``StreamHandler`` is unaffected throughout and keeps emitting. Write
+    failures on an already-open stream are not handled here: they reach the
+    stdlib ``handleError`` exactly as a plain ``RotatingFileHandler`` would.
     """
 
     # One minute balances stderr/traceback spam against audit-trail gaps; the
     # console StreamHandler keeps emitting every record during the window.
-    # Governs both the ``_open`` retry window and the ``handleError``
-    # write-failure warning window.
     _FAILURE_RETRY_COOLDOWN_SECONDS = 60.0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -301,25 +301,17 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                 "_LazyRotatingFileHandler failed to force delay=True "
                 f"(got delay={getattr(self, 'delay', 'missing')!r})"
             )
-        self._warned_open = False
-        self._warned_emit = False
+        self._warned = False
         self._open_failed = False
         self._open_failed_at = 0.0
-        # ``-inf`` so the first failure is never mistaken for an in-window
-        # repeat when a test injects a clock starting at 0.
-        self._emit_failed_at = float("-inf")
         self._dropped = 0
-        self._dropped_emit = 0
         self._had_open_failure = False
-        self._had_emit_failure = False
-        self._dropped_total = 0
-        self._consecutive_open_failures = 0
 
-    def _warn_once(self, message: str, *, flag: str) -> None:
+    def _warn_once(self, message: str) -> None:
         # stderr bypasses the logging system: a logger here could recurse back
         # into this same handler; a dead stderr must not crash the money path.
-        if not getattr(self, flag):
-            setattr(self, flag, True)
+        if not self._warned:
+            self._warned = True
             with contextlib.suppress(OSError):
                 sys.stderr.write(message)
 
@@ -333,62 +325,31 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             self._open_failed = True
             self._open_failed_at = _monotonic_clock()
             self._had_open_failure = True
-            self._consecutive_open_failures += 1
             dropped = self._dropped
             self._dropped = 0
-            suffix = (
-                f" ({dropped} records dropped, {self._dropped_total} total)"
-                if dropped
-                else ""
-            )
-            # After many consecutive failed windows the outage is persistent,
-            # not transient: say so loudly so log monitoring does not have to
-            # diff per-minute stderr lines to notice the audit trail is gone.
-            if self._consecutive_open_failures >= 10:
-                suffix += (
-                    f" (PERSISTENT: {self._consecutive_open_failures} "
-                    "consecutive failed windows)"
-                )
+            suffix = f" ({dropped} records dropped)" if dropped else ""
             # ``_open`` retries at most once per cool-down window, so resetting
-            # the shared once-flag here cannot spam - and it keeps an emit-side
-            # (write) warning from masking this distinct open failure. This is
-            # the mirror of the reset in ``handleError``: each failure mode
-            # clears the flag at its own window boundary so neither masks the
-            # other's first warning; each mode owns its flag, so a boundary
-            # in one mode can never mask or re-arm the other's warning.
-            self._warned_open = False
+            # the once-flag here cannot spam.
+            self._warned = False
             self._warn_once(
-                f"cannot open log file {self.baseFilename}: {exc}{suffix}\n",
-                flag="_warned_open",
+                f"cannot open log file {self.baseFilename}: {exc}{suffix}\n"
             )
             raise
-        self._consecutive_open_failures = 0
         if self._had_open_failure:
             # Recovery after an outage: report how many records the cool-down
-            # windows dropped so the gap in the audit trail is visible - both
-            # the open-failure drops and any write-failure drops counted by
-            # ``handleError``. Reset ``_warned_open`` afterwards: the recovery
-            # ``_warn_once`` just set the flag, and without the reset the NEXT
-            # outage's first window would drop records silently for a whole
-            # cool-down.
+            # windows dropped so the gap in the audit trail is visible. Reset
+            # ``_warned`` afterwards: the recovery ``_warn_once`` just set the
+            # flag, and without the reset the NEXT outage's first window would
+            # drop records silently for a whole cool-down.
             self._had_open_failure = False
-            dropped_open = self._dropped
-            dropped_write = self._dropped_emit
+            dropped = self._dropped
             self._dropped = 0
-            self._dropped_emit = 0
-            total = dropped_open + dropped_write
-            if total:
-                breakdown = []
-                if dropped_open:
-                    breakdown.append(f"{dropped_open} while the file could not be opened")
-                if dropped_write:
-                    breakdown.append(f"{dropped_write} to write failures")
+            if dropped:
                 self._warn_once(
-                    f"log file {self.baseFilename} recovered; {total} records "
-                    f"were dropped during the outage ({'; '.join(breakdown)})\n",
-                    flag="_warned_open",
+                    f"log file {self.baseFilename} recovered; {dropped} records "
+                    "were dropped during the outage\n"
                 )
-            self._warned_open = False
+            self._warned = False
         return stream
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -402,12 +363,9 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
             window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
             if _monotonic_clock() - self._open_failed_at < window:
                 self._dropped += 1
-                self._dropped_total += 1
                 return
             self._open_failed = False
-            # Open-mode window boundary: re-arm only ``_warned_open``; the
-            # write mode's ``_warned_emit`` is owned by ``handleError``.
-            self._warned_open = False
+            self._warned = False
         if self.stream is None:
             # Open here so a failure is reported by _open's once-per-window
             # stderr warning instead of propagating through handleError as a
@@ -417,66 +375,8 @@ class _LazyRotatingFileHandler(RotatingFileHandler):
                 self.stream = self._open()
             except OSError:
                 self._dropped += 1
-                self._dropped_total += 1
                 return
-            if self._had_emit_failure:
-                # Write-failure recovery (handleError dropped the dead stream):
-                # report the drops the cool-down windows accumulated, mirroring
-                # _open's open-failure recovery report. ``_warned_emit`` is
-                # still True from the failure warning - reset it BEFORE
-                # ``_warn_once`` or the recovery message is suppressed.
-                self._had_emit_failure = False
-                dropped = self._dropped_emit
-                self._dropped_emit = 0
-                self._warned_emit = False
-                if dropped:
-                    self._warn_once(
-                        f"log file {self.baseFilename} recovered; "
-                        f"{dropped} records were dropped to write failures\n",
-                        flag="_warned_emit",
-                    )
         super().emit(record)
-
-    def handleError(self, record: logging.LogRecord) -> None:
-        # Write, flush and rollover failures on an already-open stream reach
-        # here through StreamHandler/RotatingFileHandler.emit; without this
-        # override each one prints a traceback per record
-        # (``logging.raiseExceptions``), bypassing the cool-down policy
-        # ``_open`` failures get. Apply the same once-per-window stderr
-        # warning and drop accounting instead. Open failures never reach this
-        # path (``emit`` returns before ``super().emit``). The once-flag is
-        # per-mode (``_warned_open``/``_warned_emit``) and each mode resets
-        # only its own at its window boundary, so neither mode can mask or
-        # re-arm the other's warning; the drop counters are per-mode too.
-        now = _monotonic_clock()
-        window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
-        if now - self._emit_failed_at < window:
-            self._dropped_emit += 1
-            self._dropped_total += 1
-            return
-        self._emit_failed_at = now
-        # Write-mode window boundary: re-arm only ``_warned_emit``; the open
-        # mode's ``_warned_open`` is owned by ``_open``/``emit``.
-        self._warned_emit = False
-        self._had_emit_failure = True
-        dropped = self._dropped_emit
-        self._dropped_emit = 1
-        self._dropped_total += 1
-        # Drop the dead stream so the next ``emit`` re-opens through ``_open``
-        # once the cool-down window elapses - without this a transient write
-        # failure (disk full, then recovered) would leave the file handler
-        # dead for the rest of the process.
-        self.stream = None
-        exc = sys.exc_info()[1]
-        suffix = (
-            f" ({dropped} records dropped, {self._dropped_total} total)"
-            if dropped
-            else ""
-        )
-        self._warn_once(
-            f"cannot write log file {self.baseFilename}: {exc}{suffix}\n",
-            flag="_warned_emit",
-        )
 
 
 def get_logger(service: str) -> logging.Logger:
@@ -499,56 +399,42 @@ def get_logger(service: str) -> logging.Logger:
 
         level = getattr(logging, LOG_LEVEL, logging.INFO)
         formatter = JsonFormatter()
-        added: list[logging.Handler] = []
-        try:
-            # File handler with rotation; the file itself is created on the
-            # first emitted record (see _LazyRotatingFileHandler), not at
-            # import time. ``delay`` is forced inside the handler's ``__init__``.
-            file_handler = _LazyRotatingFileHandler(
-                LOG_DIR / f"{service}.log",
-                maxBytes=MAX_BYTES,
-                backupCount=BACKUP_COUNT,
-                encoding="utf-8",
-            )
-            file_handler.setFormatter(formatter)
-            file_handler.setLevel(level)
-            logger.addHandler(file_handler)
-            added.append(file_handler)
+        # File handler with rotation; the file itself is created on the
+        # first emitted record (see _LazyRotatingFileHandler), not at
+        # import time. ``delay`` is forced inside the handler's ``__init__``.
+        file_handler = _LazyRotatingFileHandler(
+            LOG_DIR / f"{service}.log",
+            maxBytes=MAX_BYTES,
+            backupCount=BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        file_handler.setLevel(level)
+        logger.addHandler(file_handler)
 
-            # Console handler (stdout, or stderr after route_console_logs_to_stderr())
-            stream_handler = logging.StreamHandler(stream=getattr(sys, _console_stream_name))
-            stream_handler.setFormatter(formatter)
-            stream_handler.setLevel(level)
-            stream_handler._trading_console = True  # type: ignore[attr-defined]
-            logger.addHandler(stream_handler)
-            added.append(stream_handler)
+        # Console handler (stdout, or stderr after route_console_logs_to_stderr())
+        stream_handler = logging.StreamHandler(stream=getattr(sys, _console_stream_name))
+        stream_handler.setFormatter(formatter)
+        stream_handler.setLevel(level)
+        stream_handler._trading_console = True  # type: ignore[attr-defined]
+        logger.addHandler(stream_handler)
 
-            # Ops alert sink (shared/alerts.py): installed per-process by the
-            # entry point that wants alerting (today only the live daemon).
-            # Lazy import keeps this module free of an alerts -> logging ->
-            # alerts cycle.
-            from shared.alerts import get_alert_handler
+        # Ops alert sink (shared/alerts.py): installed per-process by the
+        # entry point that wants alerting (today only the live daemon).
+        # Lazy import keeps this module free of an alerts -> logging ->
+        # alerts cycle.
+        from shared.alerts import get_alert_handler
 
-            alert_handler = get_alert_handler()
-            if alert_handler is not None:
-                if alert_handler not in logger.handlers:
-                    logger.addHandler(alert_handler)
-                    added.append(alert_handler)
-                # LOG_LEVEL now lives on the output handlers above, so
-                # `data.alert` markers below it still reach the sink; file and
-                # console output is unchanged.
-                logger.setLevel(logging.DEBUG)
-            else:
-                logger.setLevel(level)
-        except Exception:
-            # A failure mid-construction (e.g. the lazy alerts import) must
-            # not leave handlers attached to the shared ``logging.Logger``:
-            # ``_loggers`` was never populated, so a retry would otherwise
-            # stack duplicate file/console/alert handlers on it.
-            for handler in added:
-                with contextlib.suppress(Exception):
-                    logger.removeHandler(handler)
-            raise
+        alert_handler = get_alert_handler()
+        if alert_handler is not None:
+            if alert_handler not in logger.handlers:
+                logger.addHandler(alert_handler)
+            # LOG_LEVEL now lives on the output handlers above, so
+            # `data.alert` markers below it still reach the sink; file and
+            # console output is unchanged.
+            logger.setLevel(logging.DEBUG)
+        else:
+            logger.setLevel(level)
 
         _loggers[service] = logger
         return logger
