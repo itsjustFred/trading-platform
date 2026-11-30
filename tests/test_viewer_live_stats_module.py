@@ -108,3 +108,55 @@ def test_unpriced_fill_marks_realized_stats_incomplete(monkeypatch):
     assert payload["total_pnl"] is None
     assert payload["total_trades"] is None
     assert payload["win_rate"] is None
+    assert payload["net_pnl"] is None
+    assert payload["net_pnl_complete"] is False
+
+
+def test_closed_round_trip_commission_is_none_when_pool_fee_unknown():
+    rows = [
+        _row("AAPL", "buy", 100.0, 1.0, 0, commission=None),
+        _row("AAPL", "sell", 110.0, 1.0, 5, commission=0.0),
+    ]
+
+    assert live_stats.closed_round_trip_commission(rows) is None
+
+
+def test_position_at_flat_threshold_still_realizes_pnl():
+    qty = live_stats.LIVE_POSITION_FLAT_THRESHOLD
+    rows = [
+        _row("AAPL", "buy", 100.0, qty, 0),
+        _row("AAPL", "sell", 200.0, qty, 5),
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+
+    assert total_pnl == pytest.approx((200.0 - 100.0) * qty)
+    assert (wins, losses) == (1, 0)
+
+
+def test_pnl_and_commission_walks_agree_on_shared_fixture():
+    rows = [
+        _row("AAPL", "buy", 100.0, 2.0, 0, commission=4.0),
+        _row("AAPL", "buy", 200.0, 2.0, 1, commission=4.0),
+        _row("AAPL", "sell", 300.0, 1.0, 5, commission=1.0),
+        _row("AAPL", "sell", 400.0, 5.0, 10, commission=5.0),
+        _row("AAPL", "buy", 500.0, 2.0, 15, commission=2.0),
+    ]
+
+    total_pnl, wins, losses = live_stats.calculate_realized_live_pnl(rows)
+    closed_commission = live_stats.closed_round_trip_commission(rows)
+
+    assert total_pnl == pytest.approx(700.0)
+    assert (wins, losses) == (2, 1)
+    assert closed_commission == pytest.approx(16.0)
+
+
+def test_safe_float_and_live_timestamp_helpers_sanitize_edge_inputs():
+    from viewer import utils
+
+    assert utils.safe_float(float("nan")) == 0.0
+    assert utils.safe_float(float("inf")) == 0.0
+    assert utils.safe_float(None) == 0.0
+    assert utils.safe_float("not-a-number", default=-1.0) == -1.0
+    assert utils.serialize_live_timestamp("not-a-date") == ("", 0.0)
+    assert utils.serialize_live_timestamp(None) == ("", 0.0)
