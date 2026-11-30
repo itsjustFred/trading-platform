@@ -185,3 +185,16 @@ def test_non_sl_exit_reason_is_time(tmp_path: pathlib.Path) -> None:
     log = _write_log(tmp_path / "t.log", lines)
     trades = _PARSER.parse_log_trades(log, 1.0)
     assert trades[0]["reason"] == "time"
+
+
+def test_num_ambiguous_dot_grouped_raises_under_german() -> None:
+    """A bare dot-grouped cell in a German-detected report is ambiguous;
+    the audit parser must refuse it like the importer, not guess via the
+    ASCII fallback."""
+    import pytest
+
+    assert _PARSER._num("1.234,56", True) == pytest.approx(1234.56)
+    with pytest.raises(ValueError, match="ambiguous dot-grouped"):
+        _PARSER._num("2.500", True)
+    # ASCII-detected reports still read it as a decimal unambiguously.
+    assert _PARSER._num("2.500", False) == pytest.approx(2.5)

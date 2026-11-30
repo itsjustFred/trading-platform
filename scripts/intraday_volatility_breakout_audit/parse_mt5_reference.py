@@ -43,6 +43,7 @@ from bs4 import BeautifulSoup  # noqa: E402
 # locale detection; the helpers module is private to validation.importers
 # by design.
 from validation.importers._numbers import (  # noqa: E402, PLC2701
+    is_ambiguous_dot_grouped,
     parse_locale_number,
 )
 from validation.importers.mt5_html import (  # noqa: E402
@@ -341,6 +342,10 @@ def _report_decimal_comma(report_path: pathlib.Path) -> bool:
 def _num(raw, decimal_comma: bool) -> float:
     """Parse a report number cell in the detected locale (fail loudly)."""
     text = str(raw).replace("\xa0", "").replace(" ", "").replace("%", "")
+    if decimal_comma and is_ambiguous_dot_grouped(text):
+        # Same fail-closed rule as the importer: a bare dot-grouped cell in
+        # a German-detected report cannot be resolved safely.
+        raise ValueError(f"ambiguous dot-grouped report number: {raw!r}")
     parsed = parse_locale_number(text, decimal_comma=decimal_comma)
     if parsed is not None:
         return parsed
