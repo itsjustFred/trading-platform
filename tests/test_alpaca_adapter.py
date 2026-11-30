@@ -7066,10 +7066,12 @@ def test_expired_stop_heal_own_reprotect_stop_is_informational(
 ) -> None:
     """A working stop carrying our own ``-reprotect`` client order id means
     an earlier heal already covered the position: informational only - no
-    ERROR alert and no audit row (SF5)."""
+    ERROR alert and no audit row (SF5). The stop covers only PART of the
+    position, so the position-covering clause cannot answer "protected" -
+    the ``-reprotect`` clause alone does."""
     entry_id = str(uuid4())
     parent, _leg = _expired_entry_parent(entry_signal_id=entry_id)
-    own_stop = _working_stop("NVDA")
+    own_stop = _working_stop("NVDA", qty=100.0)
     own_stop.client_order_id = f"{entry_id}-reprotect-earlier"
     client = _naked_position_client(parents=[parent], orders=[own_stop])
     audits, adapter = _patch_heal_ledger(
@@ -9944,6 +9946,40 @@ def test_expiring_stop_replace_warns_once_on_structural_quote_gap(
     assert len(warnings) == 1
 
 
+def test_expiring_stop_replace_equity_quote_gap_stays_info(
+    monkeypatch, caplog
+) -> None:
+    """The WARNING is for the STRUCTURAL crypto gap only: an equity quote
+    outage is transient, so the same deferral logs INFO and never WARNING -
+    a later pass can fix it."""
+    client, adapter, audits, _parent, _expiring = _expiring_replace_setup(
+        monkeypatch
+    )
+
+    async def _quote_outage(_symbol: str):
+        raise RuntimeError("quote feed unavailable")
+
+    monkeypatch.setattr(adapter, "get_quote", _quote_outage)
+
+    with caplog.at_level("INFO"):
+        _run_heal(adapter)
+        _run_heal(adapter)
+
+    assert "expiring-stop-1" not in client.cancelled
+    assert client.submitted == []
+    assert audits == []
+    assert not any(
+        record.levelno == logging.WARNING
+        and "deferring replacement" in record.message
+        for record in caplog.records
+    )
+    assert any(
+        record.levelno == logging.INFO
+        and "deferring replacement" in record.message
+        for record in caplog.records
+    )
+
+
 def test_heal_close_client_order_id_never_truncates_the_nonce() -> None:
     """Pre-mortem severe: the 128-char cap must cut only the trailing tag,
     never the entry prefix, marker or per-attempt nonce - otherwise two
@@ -9967,3 +10003,54 @@ def test_heal_close_client_order_id_refuses_an_overlong_prefix() -> None:
     than silently re-keyed."""
     with pytest.raises(ValueError, match="client order id prefix"):
         alpaca_module._heal_close_client_order_id("e" * 200, "tag")
+
+
+def test_heal_close_overlong_entry_id_cancels_and_submits_nothing(
+    monkeypatch, caplog
+) -> None:
+    """The coid refusal must fire BEFORE the cancel-all: an entry id too
+    long for the 128-char cap leaves every working order untouched, submits
+    nothing, and alerts a specific heal-close reason with the leg ids -
+    not the generic ``heal_error`` the per-symbol handler would raise."""
+    overlong_entry = "e" * 200
+    parent, _leg = _expired_entry_parent(
+        entry_signal_id="not-a-signal-id", stop_price=150.0
+    )
+    # A working BUY-side limit is not protection and not an exit in flight,
+    # so the heal reaches the close path - where its cancel-all would run
+    # if the coid were still built after it.
+    bid_order = _FakeOrder(
+        "bid-1",
+        "NVDA",
+        "buy",
+        order_type="limit",
+        qty=135.0,
+        limit_price=140.0,
+        status="new",
+    )
+    client = _naked_position_client(parents=[parent], orders=[bid_order])
+    audits, adapter = _patch_heal_ledger(
+        monkeypatch,
+        ledger_qty=135.0,
+        open_lots=[_heal_lot(signal_id=overlong_entry)],
+        quote_bid=149.0,
+        quote_ask=149.5,
+    )
+    adapter._trading_client = client
+
+    with caplog.at_level("ERROR"):
+        _run_heal(adapter)
+
+    assert client.cancelled == []
+    assert client.submitted == []
+    assert client.positions
+    reasons = _alert_reasons(audits)
+    assert "heal_close_place_failed" in reasons
+    assert "heal_error" not in reasons
+    row = next(
+        row
+        for row in audits
+        if row.get("detail", {}).get("reason") == "heal_close_place_failed"
+    )
+    assert row["detail"].get("leg_order_ids")
+    assert row["detail"].get("entry_signal_id") == overlong_entry

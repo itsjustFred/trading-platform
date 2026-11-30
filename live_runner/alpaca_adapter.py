@@ -7529,6 +7529,22 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         """
         qty, side = position
         leg_ids = list(leg_order_ids)
+        # The client order id is built BEFORE anything else: its refusal
+        # (an entry id too long for the 128-char cap) must not fire after
+        # the cancel-all below already dropped the symbol's working orders.
+        try:
+            client_order_id = _heal_close_client_order_id(entry_signal_id, tag)
+        except ValueError as exc:
+            await self._expired_stop_heal_alert(
+                symbol,
+                "heal_close_place_failed",
+                {
+                    "leg_order_ids": leg_ids,
+                    "entry_signal_id": entry_signal_id,
+                    "error": repr(exc),
+                },
+            )
+            return
         try:
             working = await self._working_book_on_symbol(client, symbol)
         except Exception as exc:  # except-kind: money-decision
@@ -7598,7 +7614,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         order_side, time_in_force, market_request_cls = (
             self._load_alpaca_order_types()
         )
-        client_order_id = _heal_close_client_order_id(entry_signal_id, tag)
         request = market_request_cls(
             symbol=symbol,
             qty=abs(qty),
@@ -8186,7 +8201,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # the same level would be rejected - or fill at once - where the
         # resting order would simply have triggered at the open. Unlike the
         # lost-stop path there is no naked position to protect here, so an
-        # unusable quote defers silently too: the place-anyway rule in
+        # unusable quote defers too - INFO, or WARNING once per order when
+        # the gap is structural (crypto): the place-anyway rule in
         # ``_heal_price_decision`` is for naked positions only, and there are
         # days of lead left before the aged cancel - a later pass re-decides.
         stop_price = _usable_stop_price(order)
