@@ -32,6 +32,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import pytest
 
 import live_runner.daemon as daemon
@@ -369,6 +370,7 @@ def test_invalid_max_quote_age_is_rejected_at_dispatch(bad):
         {"max_entry_quote_age_seconds": -5},
         {"max_entry_quote_age_seconds": float("inf")},
         {"max_entry_quote_age_seconds": True},
+        {"max_entry_quote_age_seconds": np.bool_(True)},
     ],
 )
 def test_entry_gate_settings_validator_rejects_invalid_values(settings):
