@@ -55,8 +55,8 @@ RECOVERY_EXECUTABLE_KEYS = {
 
 def is_executable_recovery_key(key: object) -> bool:
     normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
-    # Local constant, not `_main()._RECOVERY_EXECUTABLE_KEYS`: the safety gate
-    # must read this module's own set so it cannot desync from the alias.
+    # Deliberately the module-local set, not `_main()._RECOVERY_EXECUTABLE_KEYS`:
+    # the safety gate must not follow patches to the viewer.main alias.
     return normalized in RECOVERY_EXECUTABLE_KEYS
 
 
