@@ -7405,21 +7405,21 @@ def _scan_single_file_ohlcv_entries(
         logger.warning("Could not list OHLCV datasets: %s", exc)
         return []
 
-    manifest_mtime_by_source: dict[str, float] = {}
+    manifest_mtime_by_source: dict[str, int] = {}
 
-    def _source_manifest_mtime(source: str) -> float:
+    def _source_manifest_mtime_ns(source: str) -> int:
         if source not in manifest_mtime_by_source:
             try:
-                manifest_mtime_by_source[source] = os.path.getmtime(
+                manifest_mtime_by_source[source] = os.stat(
                     ohlcv_store.manifest_path(DATA_DIR, source)
-                )
+                ).st_mtime_ns
             except OSError:
-                manifest_mtime_by_source[source] = 0.0
+                manifest_mtime_by_source[source] = 0
         return manifest_mtime_by_source[source]
 
     entries: list[dict[str, Any]] = []
     for dataset in datasets:
-        manifest_mtime = _source_manifest_mtime(dataset.source)
+        manifest_mtime_ns = _source_manifest_mtime_ns(dataset.source)
         file_stats = dataset.file_stats
         for parquet_path in sorted(dataset.segments):
             # One lstat covers is_file() + is_symlink(): only real files.
@@ -7464,7 +7464,10 @@ def _scan_single_file_ohlcv_entries(
                 stat_row = file_stats.get(parquet_path.name)
                 start_value = end_value = None
                 rows = None
-                if stat_row is not None and file_mtime <= manifest_mtime + 1e-6:
+                if (
+                    stat_row is not None
+                    and file_stat.st_mtime_ns <= manifest_mtime_ns
+                ):
                     rows, first, last = stat_row
                     start_value = _manifest_stat_date(first)
                     end_value = _manifest_stat_date(last)

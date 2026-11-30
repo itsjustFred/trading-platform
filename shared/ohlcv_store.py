@@ -126,6 +126,7 @@ _DEFAULT_ASSET_CLASS_BY_SOURCE: dict[str, dict[str, str]] = {
 }
 
 _SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_PARQUET_SUFFIX = ".parquet"
 
 
 @dataclass(frozen=True)
@@ -410,9 +411,9 @@ def _parse_dataset_filename(symbol: str, filename: str) -> tuple[str, str] | Non
     underscores or token-like suffixes cannot be mis-split: the remainder
     after ``{symbol}_`` must start with a known file token.
     """
-    if not filename.endswith(".parquet"):
+    if not filename.endswith(_PARQUET_SUFFIX):
         return None
-    stem = filename[: -len(".parquet")]
+    stem = filename[: -len(_PARQUET_SUFFIX)]
     prefix = f"{symbol}_"
     if not stem.startswith(prefix):
         return None
@@ -499,44 +500,61 @@ def _dataset_entries_for_symbol(
     path_prefix = f"{src_dir}/{symbol}/"
     entries: list[DatasetEntry] = []
     for timeframe, names in grouped.items():
-        rows = 0
-        firsts: list = []
-        lasts: list = []
-        file_stats: dict[str, tuple[int, str, str]] = {}
-        canonical_name = f"{symbol}_{tf_token(timeframe)}.parquet"
-        preferred: Path | None = None
-        paths: list[Path] = []
-        for filename in sorted(names):
-            file_rows, file_first, file_last = _file_stat(files[filename])
-            rows += file_rows
-            file_stats[filename] = (file_rows, file_first, file_last)
-            path = Path(f"{path_prefix}{filename}")
-            paths.append(path)
-            if filename == canonical_name:
-                preferred = path
-            for raw, sink in ((file_first, firsts), (file_last, lasts)):
-                stamp = _manifest_timestamp(raw)
-                if stamp is not None:
-                    sink.append(stamp)
-        first = min(firsts).isoformat() if firsts else ""
-        last = max(lasts).isoformat() if lasts else ""
         entries.append(
-            DatasetEntry(
-                source=src,
-                symbol=symbol,
-                timeframe=timeframe,
-                asset_class=_entry_asset_class(meta, src, symbol),
-                region=str(meta.get("region") or "").strip().lower(),
-                source_symbol=_entry_source_symbol(meta, src, symbol),
-                path=preferred if preferred is not None else paths[0],
-                rows=rows,
-                first=first,
-                last=last,
-                segments=tuple(paths),
-                file_stats=file_stats,
+            _dataset_entry_for_timeframe(
+                src, symbol, meta, timeframe, names,
+                files=files, path_prefix=path_prefix,
             )
         )
     return entries
+
+
+def _dataset_entry_for_timeframe(
+    src: str,
+    symbol: str,
+    meta: Mapping[str, Any],
+    timeframe: str,
+    names: list[str],
+    *,
+    files: Mapping[str, Any],
+    path_prefix: str,
+) -> DatasetEntry:
+    """Aggregate one timeframe's declared files into a single entry."""
+    rows = 0
+    firsts: list = []
+    lasts: list = []
+    file_stats: dict[str, tuple[int, str, str]] = {}
+    canonical_name = f"{symbol}_{tf_token(timeframe)}.parquet"
+    preferred: Path | None = None
+    paths: list[Path] = []
+    for filename in sorted(names):
+        file_rows, file_first, file_last = _file_stat(files[filename])
+        rows += file_rows
+        file_stats[filename] = (file_rows, file_first, file_last)
+        path = Path(f"{path_prefix}{filename}")
+        paths.append(path)
+        if filename == canonical_name:
+            preferred = path
+        for raw, sink in ((file_first, firsts), (file_last, lasts)):
+            stamp = _manifest_timestamp(raw)
+            if stamp is not None:
+                sink.append(stamp)
+    first = min(firsts).isoformat() if firsts else ""
+    last = max(lasts).isoformat() if lasts else ""
+    return DatasetEntry(
+        source=src,
+        symbol=symbol,
+        timeframe=timeframe,
+        asset_class=_entry_asset_class(meta, src, symbol),
+        region=str(meta.get("region") or "").strip().lower(),
+        source_symbol=_entry_source_symbol(meta, src, symbol),
+        path=preferred if preferred is not None else paths[0],
+        rows=rows,
+        first=first,
+        last=last,
+        segments=tuple(paths),
+        file_stats=file_stats,
+    )
 
 
 def _dataset_entries_for_source(
@@ -583,7 +601,7 @@ def _unmanifested_file_count(data_root: str | Path, source: str) -> int:
             with os.scandir(symbol_dir) as files:
                 for parquet in files:
                     if (
-                        parquet.name.endswith(".parquet")
+                        parquet.name.endswith(_PARQUET_SUFFIX)
                         and parquet.name not in declared
                     ):
                         count += 1
