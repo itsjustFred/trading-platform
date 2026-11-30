@@ -2192,7 +2192,7 @@ def test_strategy_exit_survives_a_failed_entry_cancel(
 
     assert len(sent) == 1
     assert sent[0].metadata["signal_intent"] == "exit"
-    assert (str(deployment.id), "entry_cancel:AAPL") in runner._reported
+    assert (str(deployment.id), "entry_cancel_raise:AAPL") in runner._reported
 
 
 def test_strategy_exit_with_no_working_entries_skips_cancel(
@@ -2275,6 +2275,7 @@ def test_entry_cancel_refs_read_failure_is_an_error(
         if "cannot prove which entry orders" in r.getMessage()
     )
     assert record.levelno == logging.ERROR
+    assert record.data["error"] == "ledger unreadable"
 
 
 def test_entry_cancel_raise_is_an_error(
@@ -2319,6 +2320,8 @@ def test_entry_cancel_raise_is_an_error(
         if "could not cancel the deployment's" in r.getMessage()
     )
     assert record.levelno == logging.ERROR
+    assert record.data["refs"] == ["sig-open"]
+    assert record.data["error"] == "broker refused"
 
 
 def test_uncancelled_entry_orders_outcome_is_an_error(
@@ -2366,7 +2369,149 @@ def test_uncancelled_entry_orders_outcome_is_an_error(
         if "left working entry orders uncancelled" in r.getMessage()
     )
     assert record.levelno == logging.ERROR
+    assert record.data["deployment_id"] == str(deployment.id)
+    assert record.data["symbol"] == "AAPL"
+    assert record.data["unidentified"] == []
     assert record.data["failed"] == ["sig-open"]
+
+
+def test_unidentified_entry_orders_outcome_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The ``unidentified`` bucket is a distinct failure mode - orders the
+    broker sees but cannot address - and must reach the alert payload too."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    class _UnidentifyingAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            return ControlOutcome(completed=0, unidentified=("sig-x",))
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-x"},
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _UnidentifyingAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    record = next(
+        r
+        for r in caplog.records
+        if "left working entry orders uncancelled" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+    assert record.data["unidentified"] == ["sig-x"]
+    assert record.data["failed"] == []
+
+
+def test_pending_cancel_entry_orders_outcome_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A ``pending_cancel`` ref is a cancel the broker accepted but has not
+    settled: it can still fill in a cancel/fill race after the exit, so it
+    must alert exactly like an outright failure."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    class _PendingCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            return ControlOutcome(completed=1, pending_cancel=("sig-open",))
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _PendingCancelAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    record = next(
+        r
+        for r in caplog.records
+        if "left working entry orders uncancelled" in r.getMessage()
+    )
+    assert record.levelno == logging.ERROR
+    assert record.data["pending_cancel"] == ["sig-open"]
+    assert record.data["failed"] == []
+
+
+def test_successful_entry_cancel_emits_no_uncancelled_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A fully clean ``ControlOutcome`` must stay silent: logging ERROR on
+    every successful cancel would page the ops sink for non-events."""
+    import logging
+
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.base_adapter import ControlOutcome
+
+    class _CleanCancelAdapter(FakeAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            return ControlOutcome(completed=len(order_refs))
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_unfilled_entry_order_refs",
+        lambda deployment_id, symbol=None: {"sig-open"},
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
+    deployment = _deployment()
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": _CleanCancelAdapter()},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    assert not [
+        r
+        for r in caplog.records
+        if "left working entry orders uncancelled" in r.getMessage()
+    ]
 
 
 class _CTraderFakeAdapter(FakeAdapter):

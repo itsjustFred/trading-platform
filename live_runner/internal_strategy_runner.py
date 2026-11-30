@@ -775,7 +775,7 @@ class InternalStrategyRunner:
         except Exception as exc:  # except-kind: money-decision
             self._report_once(
                 deployment_id,
-                f"entry_cancel:{symbol}",
+                f"entry_cancel_read:{symbol}",
                 "Internal strategy exit cannot prove which entry orders are "
                 "still working; the exit goes out without cancelling them",
                 deployment_id=deployment_id,
@@ -791,7 +791,7 @@ class InternalStrategyRunner:
         except Exception as exc:  # except-kind: money-decision
             self._report_once(
                 deployment_id,
-                f"entry_cancel:{symbol}",
+                f"entry_cancel_raise:{symbol}",
                 "Internal strategy exit could not cancel the deployment's "
                 "still-working entry orders; the exit goes out without them",
                 deployment_id=deployment_id,
@@ -800,7 +800,11 @@ class InternalStrategyRunner:
                 error=str(exc),
             )
             return
-        if outcome.unidentified or outcome.failed:
+        if (
+            outcome.unidentified
+            or outcome.failed
+            or outcome.pending_cancel
+        ):
             logger.error(
                 "Internal strategy exit left working entry orders uncancelled",
                 extra={
@@ -809,6 +813,7 @@ class InternalStrategyRunner:
                         "symbol": symbol,
                         "unidentified": list(outcome.unidentified),
                         "failed": list(outcome.failed),
+                        "pending_cancel": list(outcome.pending_cancel),
                     }
                 },
             )
