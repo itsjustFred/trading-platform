@@ -488,13 +488,15 @@ def test_daemon_age_budget_derives_from_timeframe_seconds():
     assert _timeframe_age_budget_seconds("1h") == 3600.0
     assert _timeframe_age_budget_seconds("1w") == 604800.0
     assert _timeframe_age_budget_seconds("H1") == 3600.0  # alias canonicalises
-    assert _timeframe_age_budget_seconds("2h") == 7200.0  # grammar-derived
     # tick/empty are recognised labels with no bar length: the historical
     # 300s floor the caller wraps in ``max(300.0, 2 * budget)``.
     for tf in ("tick", ""):
         assert _timeframe_age_budget_seconds(tf) == 300.0
-    # Unrecognised and variable-duration labels are refused outright, the
-    # same answer `wait_for_candle_close`/`signal_is_fresh` give (#488).
-    for tf in ("mn1", "M15"):
+    # Everything else is refused: unrecognised spellings (`M15`), labels the
+    # ``<n><unit>`` grammar parses but the vocabulary does not list (`2h`,
+    # `999999w` - an unbounded count must never size a budget), and
+    # variable-duration timeframes - the same answer `wait_for_candle_close`
+    # and `signal_is_fresh` give (#488).
+    for tf in ("mn1", "M15", "2h", "999999w"):
         with pytest.raises(ValueError):
             _timeframe_age_budget_seconds(tf)

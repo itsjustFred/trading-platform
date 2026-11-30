@@ -121,20 +121,19 @@ def signal_is_fresh(
     stamps `received_at` at receipt, so this only rejects signals that
     bypassed stamping.
     """
+    normalized = normalize_timeframe(timeframe)
+    if normalized in {"", "tick"}:
+        # ``tick``/empty genuinely have no candle to be stale against -
+        # "no budget" is the correct answer, and this permissive branch
+        # exists for them alone (#488).
+        return True
+    # One vocabulary, one answer: a label outside ``VALID_TIMEFRAMES`` is
+    # refused here exactly as `wait_for_candle_close` refuses it, and a
+    # variable-duration timeframe that leaked into the vocabulary is stale
+    # rather than fresh - "no budget" must never read as "no limit".
+    _require_recognised_timeframe(timeframe, "signal_is_fresh")
     max_age = max_signal_age_seconds(timeframe)
     if max_age is None:
-        normalized = normalize_timeframe(timeframe)
-        if normalized in {"", "tick"}:
-            # ``tick``/empty genuinely have no candle to be stale against -
-            # "no budget" is the correct answer, and this permissive branch
-            # exists for them alone (#488).
-            return True
-        # Anything else with no fixed bar length is either unrecognised
-        # (refused below) or a variable-duration timeframe that leaked into
-        # ``VALID_TIMEFRAMES``: no staleness budget can be computed, so the
-        # only safe answer is stale - trading it would be the same silent
-        # wrong-trade `wait_for_candle_close` refuses to allow.
-        _require_recognised_timeframe(timeframe, "signal_is_fresh")
         return False
     received_at = _parse_signal_timestamp(signal.metadata.get("received_at"))
     if received_at is None:
@@ -145,20 +144,19 @@ def signal_is_fresh(
 
 async def wait_for_candle_close(signal: TradeSignal, timeframe: str) -> None:
     """Wait until the next candle close for the given timeframe."""
+    # ``tick``/empty genuinely have no candle close; every other label must
+    # be in ``VALID_TIMEFRAMES`` - a grammar-parseable but unlisted label
+    # (`2h`, `999999w`) is a configuration error, not a bar length, and an
+    # unbounded ``<n><unit>`` count must never size a wait (#488).
+    if normalize_timeframe(timeframe) in {"", "tick"}:
+        return
+    _require_recognised_timeframe(timeframe, "wait_for_candle_close")
     bar_seconds = timeframe_seconds(timeframe)
     if bar_seconds is None:
-        # See `signal_is_fresh`. Returning here for an unrecognised label means
-        # "no wait", which turns the operator's requested candle-close entry into
-        # an immediate market order at a different price than the strategy was
-        # validated against - a silent change in what the strategy does.
-        # ``tick``/empty genuinely have no candle close; anything else that is
-        # recognised but has no fixed bar length (e.g. a variable-duration
-        # timeframe that leaked into ``VALID_TIMEFRAMES``) must fail loudly —
-        # there is no close to compute, and a silent return is the same wrong
-        # trade as an unrecognised label (#488).
-        if normalize_timeframe(timeframe) in {"", "tick"}:
-            return
-        _require_recognised_timeframe(timeframe, "wait_for_candle_close")
+        # Recognised but no fixed bar length: only a variable-duration
+        # timeframe that leaked into ``VALID_TIMEFRAMES`` can land here -
+        # there is no close to compute, and a silent return is the same
+        # wrong trade as an unrecognised label.
         raise ValueError(
             f"wait_for_candle_close: timeframe {timeframe!r} has no fixed "
             "bar length, so no candle close can be computed"
