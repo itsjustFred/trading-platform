@@ -182,6 +182,20 @@ def test_read_file_unreadable_warns_and_returns_empty(
     assert any("Could not read accounts env file" in message for message in warnings)
 
 
+def test_read_file_strict_propagates_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = _write_env(tmp_path / ".accounts.env", "A=file-value\n")
+
+    def _raise_oserror(_path: object) -> dict[str, str]:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(accounts_env, "dotenv_values", _raise_oserror)
+
+    with pytest.raises(PermissionError):
+        read_file(env_file, strict=True)
+
+
 def test_mtime_missing_file_returns_none(tmp_path: Path) -> None:
     assert mtime(tmp_path / "nope.env") is None
 

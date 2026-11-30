@@ -52,12 +52,9 @@ def _utc_now() -> str:
 
 
 def _env_values(path: Path) -> dict[str, str]:
-    # The shared reader warns-and-continues on OSError; this operator-facing
-    # smoke keeps failing fast like the inline dotenv_values call it replaced.
-    if path.exists():
-        with path.open("rb"):
-            pass
-    return accounts_env.read_file(path)
+    # The daemons warn-and-continue on an unreadable accounts file; this
+    # operator-facing smoke fails fast like the dotenv_values call it replaced.
+    return accounts_env.read_file(path, strict=True)
 
 
 _WORKER_NO_JSON_ERROR = "worker returned no JSON payload"

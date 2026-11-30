@@ -121,12 +121,14 @@ def overlay(
     return values
 
 
-def read_file(path: Path | str) -> dict[str, str]:
+def read_file(path: Path | str, *, strict: bool = False) -> dict[str, str]:
     """Values `.accounts.env` defines, stripped. No process-environment fill.
 
     A file that does not exist is an empty result; one that exists but cannot
     be read warns and is also an empty result, so the caller decides what a
-    missing key means.
+    missing key means. ``strict=True`` propagates the ``OSError`` instead -
+    for operator-facing one-shot readers (the smoke scripts) that must fail
+    fast rather than trade on a degraded view.
     """
     values: dict[str, str] = {}
     try:
@@ -135,6 +137,8 @@ def read_file(path: Path | str) -> dict[str, str]:
         # No file is the normal single-machine setup: env-only credentials.
         loaded = {}
     except OSError as exc:
+        if strict:
+            raise
         # A file that exists but cannot be read is a config error. Discovery
         # decides from this result which accounts exist, so a silent empty
         # result would look like "no accounts configured" instead of a
