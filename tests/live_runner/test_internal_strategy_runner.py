@@ -90,18 +90,28 @@ def _deployment(
     opted_in: bool = True,
 ) -> LiveDeploymentConfig:
     merged_settings = {"internal_runner_enabled": opted_in, **(settings or {})}
-    return LiveDeploymentConfig(
-        id=uuid.uuid4(),
-        strategy_name="fake_strategy",
-        account_id="acct-1",
-        symbols=symbols if symbols is not None else ["AAPL"],
-        timeframe=timeframe,
-        status=status,  # type: ignore[arg-type]
-        signal_source_type=source_type,  # type: ignore[arg-type]
-        signal_source=source,  # type: ignore[arg-type]
-        settings=merged_settings,
-        signal_config=signal_config or {},
-    )
+    fields = {
+        "id": uuid.uuid4(),
+        "strategy_name": "fake_strategy",
+        "account_id": "acct-1",
+        "symbols": symbols if symbols is not None else ["AAPL"],
+        "timeframe": timeframe,
+        "status": status,
+        "signal_source_type": source_type,
+        "signal_source": source,
+        "settings": merged_settings,
+        "signal_config": signal_config or {},
+    }
+    if "discord" in {str(source).lower(), str(source_type).lower()}:
+        # Discord ingestion is retired: the model refuses the source on a new
+        # deployment, but stored rows still carry it - load through the
+        # stored-row path the DB read uses.
+        from shared.models import STORED_ROW_CONTEXT
+
+        return LiveDeploymentConfig.model_validate(
+            fields, context={STORED_ROW_CONTEXT: True}
+        )
+    return LiveDeploymentConfig(**fields)  # type: ignore[arg-type]
 
 
 def _strategy_file(tmp_path: Path, body: str) -> Path:
@@ -357,6 +367,42 @@ def test_market_data_failure_log_carries_the_exception_and_traceback(
     assert record.exc_info[0] is RuntimeError
     assert record.exc_info[1] is not None
     assert "feed down" in str(record.exc_info[1])
+
+
+def test_bad_strategy_meta_refuses_only_that_deployment(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A strategy whose STRATEGY_META cannot be loaded is refused for that
+    deployment (ERROR, no defaults) while other deployments still trade."""
+    import logging
+
+    good_path = tmp_path / "good_strategy.py"
+    good_path.write_text(META)
+    bad_path = tmp_path / "bad_strategy.py"
+    bad_path.write_text("STRATEGY_META = object()\n")
+
+    sent, submit = _collect()
+    runner = InternalStrategyRunner(
+        submit_signal=submit,
+        load_target=lambda name: _target_for(good_path if name == "good" else bad_path),
+        load_module=lambda p, strategies_dir=None: _module_with(_entry_strategy),
+    )
+    good = _deployment()
+    good.strategy_name = "good"
+    bad = _deployment()
+    bad.strategy_name = "bad"
+    now = BASE + timedelta(seconds=70)
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            runner.run_once(
+                [bad, good], {"acct-1": FakeAdapter()}, now=now
+            )
+        )
+
+    assert len(sent) == 1
+    assert (str(bad.id), f"strategy_load:{bad_path.stat().st_mtime_ns}") in runner._reported
+    assert "failed to load" in caplog.text
 
 
 def test_inactive_and_discord_deployments_are_skipped(tmp_path: Path) -> None:
@@ -2029,7 +2075,7 @@ def test_run_daemon_creates_and_cancels_internal_strategy_task(
             raise
 
     monkeypatch.setattr(
-        daemon, "_discover_and_register_discord_services", lambda *_a, **_k: []
+        daemon, "_recover_failed_services", lambda *_a, **_k: []
     )
     monkeypatch.setattr(daemon, "_recover_failed_services", lambda: [])
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
@@ -2074,47 +2120,6 @@ def test_multi_lot_cap_is_refused_on_alpaca(tmp_path: Path) -> None:
 
     assert sent == []
     assert (str(deployment.id), "open_position_cap") in runner._reported
-
-
-def test_multi_lot_cap_is_refused_with_supertrend_flip(tmp_path: Path) -> None:
-    """#382 maintainer default: cap > 1 cannot combine with the live
-    ``supertrend_flip`` opt-in - the flip workflow manages exactly one
-    position per symbol."""
-    path = _strategy_file(tmp_path, META)
-    sent, submit = _collect()
-    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
-    deployment = _deployment(
-        settings={
-            "internal_max_open_per_symbol": 2,
-            "live_supertrend_flip": "true",
-        }
-    )
-
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
-        )
-    )
-
-    assert sent == []
-    assert (str(deployment.id), "open_position_cap") in runner._reported
-
-
-def test_flip_opt_in_with_single_lot_cap_still_enters(tmp_path: Path) -> None:
-    """The refusal is cap-scoped: the flip opt-in alone (cap 1) is the
-    maintainer-approved #168 shape and must keep trading."""
-    path = _strategy_file(tmp_path, META)
-    sent, submit = _collect()
-    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
-    deployment = _deployment(settings={"live_supertrend_flip": "yes"})
-
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
-        )
-    )
-
-    assert len(sent) == 1
 
 
 def test_strategy_exit_cancels_working_entry_orders(
@@ -2600,3 +2605,68 @@ def test_lot_position_map_skipped_for_single_lot_symbols(
     assert adapter.resolver_calls == []
     assert len(sent) == 1
     assert sent[0].symbol == "N2"
+
+
+def test_retired_discord_deployments_are_never_evaluated(tmp_path: Path) -> None:
+    """A stored discord row is inert to the internal runner: it is filtered
+    before strategy resolution, so nothing is submitted and nothing reported."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    discord_deployment = _deployment(
+        status="ACTIVE", source="discord", source_type="discord"
+    )
+
+    asyncio.run(
+        runner.run_once(
+            [discord_deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    ("direction", "shift", "expected_multiplier"),
+    [
+        ("LONG", 0.0, 0.98),
+        ("SHORT", 0.0, 1.02),
+        ("LONG", 100.0, 0.98),
+        ("SHORT", 100.0, 1.02),
+    ],
+)
+def test_fallback_broker_stop_price_characterization(
+    tmp_path: Path, direction: str, shift: float, expected_multiplier: float
+) -> None:
+    """Pin the fallback broker stop this live call site submits (G03).
+
+    The stop is ``fallback_stop_pct`` of the entry close, below for a long and
+    above for a short, at more than one price level.
+    """
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(tp_price=[110.0] * 30, direction=[direction] * 30)
+        return entries, exits, indicators, []
+
+    frame = _bars()
+    frame[["open", "high", "low", "close"]] += shift
+    last_close = float(frame["close"].iloc[-1])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    deployment = _deployment(signal_config={"allow_short": True})
+
+    asyncio.run(
+        runner.run_once(
+            [deployment],
+            {"acct-1": FakeAdapter(frame)},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert len(sent) == 1
+    assert sent[0].stop_loss == pytest.approx(last_close * expected_multiplier)
+    assert sent[0].metadata["internal_stop_source"] == "fallback_pct"

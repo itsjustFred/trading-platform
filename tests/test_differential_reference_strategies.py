@@ -78,6 +78,7 @@ from data_tools.differential_slice import (
 from runner.engines.base import BacktestConfig
 from runner.engines.native_adapter import NativeAdapter
 from runner.engines.vectorbt_adapter import VectorbtAdapter
+from tests.builders import make_backtest_config
 from tests.helpers.differential_slice import violations, write_slice_like
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -411,9 +412,11 @@ def ref_execute(frame: pd.DataFrame, sig: Signals, cfg: RefConfig) -> list[RefTr
 def _write(
     data_dir: Path, frame: pd.DataFrame, *, symbol="SYN", timeframe="1d", cls="equities"
 ) -> None:
-    target = data_dir / "ohlcv" / "test_source" / cls / symbol
-    target.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(target / f"{timeframe}.parquet", index=False)
+    from shared import ohlcv_store
+
+    ohlcv_store.write_frame(
+        data_dir, "test_source", symbol, timeframe, frame, asset_class=cls
+    )
 
 
 def _config(
@@ -439,7 +442,7 @@ def _config(
     # #130: the reference fills are gross, so the engine run must declare the
     # explicit no-slippage opt-out rather than inherit the per-class default.
     parameters.setdefault("slippage", "none")
-    return BacktestConfig(
+    return make_backtest_config(
         strategy_name="differential",
         symbols=["SYN"],
         timeframe=timeframe,

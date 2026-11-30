@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import numpy as np
+import pandas as pd
 import pytest
 
-from shared.money import MoneyParseError, parse_money, parse_optional
+from shared.money import MoneyParseError, is_bool_value, parse_money, parse_optional
 
 
 def test_parse_failures_are_money_parse_errors() -> None:
@@ -49,3 +51,37 @@ def test_parse_optional_still_raises_on_garbage(value) -> None:
     """"The broker sent something" must never degrade to "the broker sent nothing"."""
     with pytest.raises(ValueError):
         parse_optional(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        np.array(True),
+        pd.array([True], dtype="boolean"),
+    ],
+)
+def test_is_bool_value_recognises_every_boolean_spelling(value) -> None:
+    """Every form ``float()`` would read as ``1.0``/``0.0`` is a boolean."""
+    assert is_bool_value(value) is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        0,
+        1,
+        1.5,
+        "true",
+        "1",
+        None,
+        np.float64(1.0),
+        np.array([1.0]),
+        pd.array([1.0], dtype="Float64"),
+    ],
+)
+def test_is_bool_value_leaves_non_booleans_alone(value) -> None:
+    assert is_bool_value(value) is False

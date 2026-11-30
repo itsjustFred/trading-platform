@@ -69,16 +69,15 @@ ALLOWED_UPWARD_EDGES: frozenset[tuple[str, str]] = frozenset(
     {
         # shared/venue_calendar.py resolves Dukascopy symbol shapes through a
         # lazy, failure-tolerant import of the downloader's SYMBOL_CONFIG.
-        ("shared.venue_calendar", "data_tools.downloaders.dukascopy_native"),
+        ("shared.venue_calendar", "data_tools.dukascopy.native"),
         # shared/database.py lazy-imports live-runner helpers inside functions
         # to avoid import cycles at module load time.
+        ("shared.database", "live_runner.accounts_env"),
         ("shared.database", "live_runner.base_adapter"),
         ("shared.database", "live_runner.broker_reconciliation"),
-        ("shared.database", "live_runner.credential_env"),
         ("shared.database", "live_runner.exit_signals"),
         ("shared.database", "live_runner.loss_breaker"),
         ("shared.database", "live_runner.pre_submit_caps"),
-        ("shared.database", "live_runner.service_discovery"),
         ("shared.database", "live_runner.stockkit_routing"),
         ("shared.database", "risk.live"),
         # shared/strategy_registry.py lazy-imports the approval gate so listing
@@ -88,8 +87,8 @@ ALLOWED_UPWARD_EDGES: frozenset[tuple[str, str]] = frozenset(
         # import shared.trailing, so a module-level import would be a cycle.
         ("shared.trailing", "signal_bots.registry"),
         # data_tools/downloaders/alpaca_dl.py reads the paper-trading flag via
-        # a lazy import of the credential-env parser.
-        ("data_tools.downloaders.alpaca_dl", "live_runner.credential_env"),
+        # a lazy import of the accounts-env parser.
+        ("data_tools.downloaders.alpaca_dl", "live_runner.accounts_env"),
         # runner/promotion_cli.py lazy-imports the promotion flow.
         ("runner.promotion_cli", "live_runner.promotion"),
         # signal_bots is scheduled for removal; rocketfuel's processor still
@@ -99,9 +98,8 @@ ALLOWED_UPWARD_EDGES: frozenset[tuple[str, str]] = frozenset(
 )
 
 # Top-level directories that contain .py files but are deliberately not part
-# of the layered package graph: the test suite itself and one-off strategy
-# comparison/audit scripts (not importable packages, not platform code).
-NON_PACKAGE_DIRS = frozenset({"tests", "strategy-comparisons"})
+# of the layered package graph: the test suite itself.
+NON_PACKAGE_DIRS = frozenset({"tests"})
 
 _PRUNE_DIRS = frozenset({"node_modules", "__pycache__", ".venv"})
 

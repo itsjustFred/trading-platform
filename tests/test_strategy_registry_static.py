@@ -53,6 +53,189 @@ def test_iter_strategy_entries_does_not_execute_strategy_files(
     assert not no_strategy_imports
 
 
+def test_strategy_folder_auxiliary_dirs_are_not_strategies(tmp_path: Path) -> None:
+    """``mt5/``, ``reference/`` and ``_template/`` never load as strategies."""
+    from shared.strategy_registry import iter_strategy_entries, iter_strategy_files
+
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "foldered_strategy"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "foldered_strategy.py").write_text(
+        "STRATEGY_META = {'name': 'Folded Strategy'}\n",
+        encoding="utf-8",
+    )
+    (strategy_dir / "SOURCE.md").write_text("# source\n", encoding="utf-8")
+    (strategy_dir / "__init__.py").write_text("", encoding="utf-8")
+
+    mt5_dir = strategy_dir / "mt5"
+    mt5_dir.mkdir()
+    (mt5_dir / "mt5.py").write_text(
+        "STRATEGY_META = {'name': 'MT5 Helper'}\n",
+        encoding="utf-8",
+    )
+    reference_dir = strategy_dir / "reference"
+    reference_dir.mkdir()
+    (reference_dir / "reference.py").write_text(
+        "STRATEGY_META = {'name': 'Reference Helper'}\n",
+        encoding="utf-8",
+    )
+    template_dir = strategies_dir / "_template"
+    template_dir.mkdir()
+    (template_dir / "_template.py").write_text(
+        "STRATEGY_META = {'name': 'Template'}\n",
+        encoding="utf-8",
+    )
+
+    assert iter_strategy_files(strategies_dir) == [strategy_dir / "foldered_strategy.py"]
+    entries = iter_strategy_entries(strategies_dir)
+    assert [entry.slug for entry in entries] == ["foldered_strategy"]
+    assert entries[0].display_name == "Folded Strategy"
+
+
+def test_real_strategies_tree_nested_dirs_are_declared_auxiliary() -> None:
+    """Every directory nested inside a strategy folder must be ignored by name.
+
+    ``iter_strategy_files`` enumerates any ``<dir>/<dir>.py`` pair outside
+    ``_STRATEGY_IGNORED_DIRS``; a new auxiliary folder (``data/``,
+    ``fixtures/``, …) added without extending the set would be silently queued
+    as a runnable strategy. This pins the reserved names against the real
+    tree so adding one fails here instead of in a backtest queue.
+    """
+    from shared.strategy_registry import _STRATEGY_IGNORED_DIRS, DEFAULT_STRATEGIES_DIR
+
+    undeclared = sorted(
+        dirpath.name
+        for dirpath in DEFAULT_STRATEGIES_DIR.rglob("*")
+        if dirpath.is_dir()
+        and len(dirpath.relative_to(DEFAULT_STRATEGIES_DIR).parts) >= 2
+        and not dirpath.name.startswith((".", "__"))
+        and dirpath.name not in _STRATEGY_IGNORED_DIRS
+    )
+
+    assert undeclared == []
+
+
+def test_real_strategies_tree_top_level_dirs_are_strategies_or_auxiliary() -> None:
+    """Top-level ``strategies/`` dirs must be strategy folders or declared aux.
+
+    A strategy folder contains ``<name>.py``; a declared auxiliary dir is in
+    ``_STRATEGY_IGNORED_DIRS``; anything else must hold no Python at all
+    (e.g. a docs-only folder). A new auxiliary dir carrying ``.py`` files
+    would otherwise ship in the wheel and be linted as platform code.
+    """
+    from shared.strategy_registry import _STRATEGY_IGNORED_DIRS, DEFAULT_STRATEGIES_DIR
+
+    undeclared = []
+    collisions = []
+    for dirpath in DEFAULT_STRATEGIES_DIR.iterdir():
+        if not dirpath.is_dir():
+            continue
+        if dirpath.name in _STRATEGY_IGNORED_DIRS:
+            # A reserved aux dir holding <name>.py is never discovered — it
+            # would only masquerade as a strategy. Fail so the collision is
+            # renamed or the ignore set is revisited deliberately.
+            if (dirpath / f"{dirpath.name}.py").exists():
+                collisions.append(dirpath.name)
+            continue
+        if (dirpath / f"{dirpath.name}.py").exists():
+            continue
+        if not any(dirpath.rglob("*.py")):
+            continue
+        undeclared.append(dirpath.name)
+
+    assert undeclared == []
+    assert collisions == []
+
+
+def test_iter_strategy_files_skips_symlinked_auxiliary_code(tmp_path: Path) -> None:
+    """A strategy-named symlink into an ignored dir must not be discovered."""
+    from shared.strategy_registry import iter_strategy_files
+
+    strategies_dir = tmp_path / "strategies"
+    aux_dir = strategies_dir / "foo" / "reference"
+    aux_dir.mkdir(parents=True)
+    hidden = aux_dir / "hidden.py"
+    hidden.write_text("STRATEGY_META = {'name': 'Hidden'}\n", encoding="utf-8")
+    (strategies_dir / "foo" / "foo.py").symlink_to(hidden)
+
+    assert iter_strategy_files(strategies_dir) == []
+
+
+def test_iter_strategy_files_skips_symlink_out_of_aux_dir(tmp_path: Path) -> None:
+    """A symlink inside an aux dir resolving outside it must not be discovered.
+
+    ``foo/reference/reference.py`` -> ``../foo.py`` resolves to ``foo/foo.py``,
+    whose parents hold no ignored dir; only the candidate's own path reveals
+    the auxiliary location.
+    """
+    from shared.strategy_registry import iter_strategy_files
+
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "foo"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "foo.py").write_text("STRATEGY_META = {}\n", encoding="utf-8")
+    aux_dir = strategy_dir / "reference"
+    aux_dir.mkdir()
+    (aux_dir / "reference.py").symlink_to(strategy_dir / "foo.py")
+
+    files = iter_strategy_files(strategies_dir)
+
+    assert [path.name for path in files] == ["foo.py"]
+
+
+def test_iter_strategy_files_survives_symlink_loop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A self-referential symlink must not abort discovery of other strategies.
+
+    The skip is reported: a silently dropped strategy would vanish from
+    backtest queues without a trace.
+    """
+    import logging
+
+    from shared.strategy_registry import iter_strategy_files
+
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "foo"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "foo.py").write_text("STRATEGY_META = {}\n", encoding="utf-8")
+    bad_dir = strategies_dir / "bar"
+    bad_dir.mkdir()
+    (bad_dir / "bar.py").symlink_to(bad_dir / "bar.py")
+
+    with caplog.at_level(logging.WARNING, logger="shared.strategy_registry"):
+        files = iter_strategy_files(strategies_dir)
+
+    assert [path.name for path in files] == ["foo.py"]
+    assert "bar.py" in caplog.text
+
+
+def test_auxiliary_dir_exclusions_cover_ignore_set() -> None:
+    """Wheel, ruff and mypy excludes must cover ``_STRATEGY_IGNORED_DIRS``.
+
+    Discovery ignores aux dirs by name; the pyproject excludes keep the same
+    material out of the wheel and the lint/type surface. A name added to only
+    some of the sites ships restricted code or fails CI loudly — pin the
+    contract here instead.
+    """
+    import re
+    import tomllib
+
+    from shared.strategy_registry import _STRATEGY_IGNORED_DIRS
+
+    root = Path(__file__).resolve().parents[1]
+    config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    wheel_exclude = config["tool"]["hatch"]["build"]["targets"]["wheel"]["exclude"]
+    ruff_exclude = config["tool"]["ruff"]["extend-exclude"]
+    mypy_exclude = config["tool"]["mypy"]["exclude"]
+
+    for name in _STRATEGY_IGNORED_DIRS:
+        assert f"strategies/**/{name}" in wheel_exclude, name
+        assert f"strategies/**/{name}" in ruff_exclude, name
+        assert re.search(mypy_exclude, f"strategies/s/nested/{name}/x.py"), name
+        assert re.search(mypy_exclude, f"strategies/{name}/x.py"), name
+
+
 def test_find_strategy_entry_does_not_execute_strategy_files(
     tmp_path: Path, no_strategy_imports
 ) -> None:
@@ -101,6 +284,38 @@ def test_load_strategy_meta_without_literal(tmp_path: Path) -> None:
     )
 
     assert load_strategy_meta(strategy_dir / "dynamic_meta.py", strategy_dir) == {}
+
+
+def test_load_strategy_meta_resolves_a_relative_path_from_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative strategy path keeps its old meaning: relative to the cwd.
+
+    ``scripts/regenerate_backtests.py``, ``scripts/engine_speed_benchmark.py``
+    and the matrix runner pass paths such as
+    ``strategies/example_sma/example_sma.py`` while running from the repo root.
+    Joining that onto ``strategies_dir`` a second time would look in
+    ``strategies/strategies/...``, read nothing, and silently return ``{}``
+    (and ``MARKET_DATA`` from the type fallback).
+    """
+    from shared.models import StrategyType
+    from shared.strategy_registry import detect_strategy_type, load_strategy_meta
+
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "relative_strategy"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "relative_strategy.py").write_text(
+        "STRATEGY_META = {'name': 'Relative', 'strategy_type': 'signal_processor'}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    relative = Path("strategies") / "relative_strategy" / "relative_strategy.py"
+
+    assert load_strategy_meta(relative, strategies_dir) == {
+        "name": "Relative",
+        "strategy_type": "signal_processor",
+    }
+    assert detect_strategy_type(relative, strategies_dir) == StrategyType.SIGNAL_PROCESSOR
 
 
 def test_detect_strategy_type_is_static(tmp_path: Path) -> None:
@@ -407,3 +622,117 @@ def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
 
     module = load_strategy_module(strategy_dir / "explicit_strategy.py", strategy_dir)
     assert module.MARKER == "loaded"
+
+
+def test_load_strategy_meta_strict_raises_for_source_outside_dir(tmp_path: Path) -> None:
+    """A path escaping strategies_dir is an error, not a silent {}."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir()
+    outsider = tmp_path / "outsider.py"
+    outsider.write_text("STRATEGY_META = {'name': 'Out'}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="cannot load strategy metadata"):
+        load_strategy_meta_strict(outsider, strategies_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_syntax_error(tmp_path: Path) -> None:
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "bad_syntax"
+    strategy_dir.mkdir()
+    (strategy_dir / "bad_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid Python syntax"):
+        load_strategy_meta_strict(strategy_dir / "bad_syntax.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_non_dict_literal(tmp_path: Path) -> None:
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "list_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "list_meta.py").write_text(
+        "STRATEGY_META = ['not', 'a', 'dict']\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="STRATEGY_META is not a dict"):
+        load_strategy_meta_strict(strategy_dir / "list_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_returns_empty_for_missing_file(tmp_path: Path) -> None:
+    """No file means no STRATEGY_META to drop; the engine import fails loudly."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir()
+
+    assert load_strategy_meta_strict(
+        strategies_dir / "missing.py", strategies_dir
+    ) == {}
+
+
+def test_load_strategy_meta_strict_raises_on_literal_eval_failure(tmp_path: Path) -> None:
+    """``STRATEGY_META = object()`` is present but not a literal: strict must
+    raise, not return ``{}`` and let the run proceed on overrides alone."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "call_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "call_meta.py").write_text(
+        "STRATEGY_META = object()\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="not a literal dict"):
+        load_strategy_meta_strict(strategy_dir / "call_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_raises_on_augmented_assignment(tmp_path: Path) -> None:
+    """``STRATEGY_META += ...`` cannot be resolved to a literal dict — even
+    after a valid literal assignment, whose keys it would silently drop."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "aug_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "aug_meta.py").write_text(
+        "STRATEGY_META = {'a': 1}\nSTRATEGY_META += {'b': 2}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="augmented assignment"):
+        load_strategy_meta_strict(strategy_dir / "aug_meta.py", strategy_dir)
+
+
+def test_load_strategy_meta_strict_last_assignment_wins(tmp_path: Path) -> None:
+    """A rebound STRATEGY_META resolves to the last literal, like the module."""
+    from shared.strategy_registry import load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "rebind_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "rebind_meta.py").write_text(
+        "STRATEGY_META = {'a': 1}\nSTRATEGY_META = {'b': 2}\n",
+        encoding="utf-8",
+    )
+
+    assert load_strategy_meta_strict(
+        strategy_dir / "rebind_meta.py", strategy_dir
+    ) == {"b": 2}
+
+
+def test_lenient_and_strict_meta_readers_agree_on_valid_sources(tmp_path: Path) -> None:
+    """Both readers share ``_strategy_meta_statements``: on a resolvable
+    literal they must return the same metadata, or listing-time and
+    run-time parameter defaults would disagree."""
+    from shared.strategy_registry import load_strategy_meta, load_strategy_meta_strict
+
+    strategy_dir = tmp_path / "agree_meta"
+    strategy_dir.mkdir()
+    (strategy_dir / "agree_meta.py").write_text(
+        "STRATEGY_META: dict = {'a': 1}\nSTRATEGY_META = {'b': 2}\n",
+        encoding="utf-8",
+    )
+    path = strategy_dir / "agree_meta.py"
+
+    assert load_strategy_meta(path, strategy_dir) == {"b": 2}
+    assert load_strategy_meta_strict(path, strategy_dir) == {"b": 2}

@@ -159,9 +159,6 @@ def test_run_daemon_starts_the_protective_maintenance_loop(
         async def stop(self):
             return None
 
-    monkeypatch.setattr(
-        daemon, "_discover_and_register_discord_services", _noop_sync
-    )
     monkeypatch.setattr(daemon, "_recover_failed_services", _noop_sync)
     monkeypatch.setattr(daemon, "ServiceScheduler", lambda: _Scheduler())
     monkeypatch.setattr(daemon, "sync_deployments_loop", _noop_async)
@@ -169,7 +166,6 @@ def test_run_daemon_starts_the_protective_maintenance_loop(
     monkeypatch.setattr(daemon, "run_trailing_stops_loop", _noop_async)
     monkeypatch.setattr(daemon, "_backfill_commissions_loop", _noop_async)
     monkeypatch.setattr(daemon, "run_internal_strategy_loop", _noop_async)
-    monkeypatch.setattr(daemon, "run_flip_workflow_loop", _noop_async)
     monkeypatch.setattr(
         daemon, "run_protective_stop_maintenance_loop", _recorder
     )

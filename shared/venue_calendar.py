@@ -912,7 +912,9 @@ CRYPTO_ASSET_CLASSES = frozenset({"crypto", "cryptocurrency"})
 METALS_ASSET_CLASSES = frozenset({"metals", "metal", "xau", "xag", "xpt", "xpd"})
 INDEX_ASSET_CLASSES = frozenset({"index", "indices", "idx"})
 FUTURES_ASSET_CLASSES = frozenset({"futures", "future"})
-US_EQUITY_ASSET_CLASSES = frozenset({"equity", "stock", "stocks", "etf"})
+US_EQUITY_ASSET_CLASSES = frozenset(
+    {"equity", "equities", "stock", "stocks", "etf", "etfs"}
+)
 US_EQUITY_SOURCES = frozenset({"alpaca", "dolthub", "huggingface", "test", "yfinance"})
 
 #: Asset classes whose venue is a broker CFD schedule: no built-in session
@@ -964,7 +966,7 @@ def _dukascopy_symbol_config() -> Mapping[str, Any]:
     below instead of silently changing the venue.
     """
     try:
-        from data_tools.downloaders.dukascopy_native import SYMBOL_CONFIG
+        from data_tools.dukascopy.native import SYMBOL_CONFIG
     except Exception:
         logger.warning(
             "dukascopy SYMBOL_CONFIG unavailable; venue resolution uses "

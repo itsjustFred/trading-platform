@@ -34,6 +34,7 @@ from shared.single_instance import (
     SingleInstanceLock,
     process_lifetime_locks,
 )
+from tests.conftest import sandboxed_env
 from tests.helpers.lock_holder import await_held, read_holder_line, spawn_holder
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -145,7 +146,7 @@ class TestSingleInstanceGuard:
         reached: list[str] = []
         monkeypatch.setattr(
             daemon,
-            "_discover_and_register_discord_services",
+            "_recover_failed_services",
             lambda **_kwargs: reached.append("discovery"),
         )
         with SingleInstanceLock(daemon.daemon_lock_path()):
@@ -168,7 +169,7 @@ class TestSingleInstanceGuard:
         def _stop_at_discovery(*_args: Any, **_kwargs: Any) -> list[Any]:
             raise _DiscoveryReached("discovery reached")
 
-        monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _stop_at_discovery)
+        monkeypatch.setattr(daemon, "_recover_failed_services", _stop_at_discovery)
 
         with pytest.raises(_DiscoveryReached):
             asyncio.run(daemon.run_daemon())
@@ -212,7 +213,7 @@ class TestSingleInstanceGuard:
         def _stop_at_discovery(*_args: Any, **_kwargs: Any) -> list[Any]:
             raise RuntimeError("discovery reached")
 
-        monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _stop_at_discovery)
+        monkeypatch.setattr(daemon, "_recover_failed_services", _stop_at_discovery)
         loop = asyncio.new_event_loop()
         monkeypatch.setattr(loop, "_default_executor", _InterruptedJoin(), raising=False)
         try:
@@ -262,7 +263,7 @@ class TestSingleInstanceGuard:
             assert unblock.wait(10), "the test never unblocked the startup discovery"
             return []
 
-        monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _blocking_discovery)
+        monkeypatch.setattr(daemon, "_recover_failed_services", _blocking_discovery)
 
         def _run_daemon() -> None:
             loop = asyncio.new_event_loop()
@@ -391,7 +392,6 @@ def _stub_the_daemons_loops(monkeypatch: Any, adapter: _StreamAdapterStub) -> No
     async def _sync_loop(
         active_adapters: dict[str, Any],
         active_listener_tasks: dict[str, Any],
-        active_discord_tasks: dict[str, Any],
         **_kwargs: Any,
     ) -> None:
         active_adapters["account-1"] = adapter
@@ -403,7 +403,6 @@ def _stub_the_daemons_loops(monkeypatch: Any, adapter: _StreamAdapterStub) -> No
         await asyncio.sleep(0)
         raise _LoopsStopped("the daemon's loops stopped")
 
-    monkeypatch.setattr(daemon, "_discover_and_register_discord_services", _no_thread_call)
     monkeypatch.setattr(daemon, "_recover_failed_services", _no_thread_call)
     monkeypatch.setattr(daemon, "ServiceScheduler", _FakeScheduler)
     monkeypatch.setattr(daemon, "sync_deployments_loop", _sync_loop)
@@ -762,16 +761,15 @@ class TestLockPath:
 
 
 def _daemon_child_env(data_dir: Path) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if key != "DATABASE_URL"}
-    env["DATA_DIR"] = str(data_dir)
-    # Pointed at the child's scratch dir so the test can tell whether the heavy daemon module was
-    # imported at all: it creates the log directory from the logger factory on the way through.
-    env["LOG_DIR"] = str(data_dir / "logs")
-    existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = (
-        str(REPO_ROOT) if not existing else os.pathsep.join([str(REPO_ROOT), existing])
-    )
-    return env
+    """The sandboxed environment for a daemon child, pointed at ``data_dir``.
+
+    ``DATABASE_URL`` is not merely dropped: ``sandboxed_env()`` clears the
+    environment down to the allowlist the suite itself runs under, and the child
+    then resolves its data roots here. Pointed at the child's scratch dir so the
+    test can tell whether the heavy daemon module was imported at all: it creates
+    the log directory from the logger factory on the way through.
+    """
+    return sandboxed_env(DATA_DIR=str(data_dir), LOG_DIR=str(data_dir / "logs"))
 
 
 def _run_daemon_process(args: list[str], data_dir: Path, timeout: float = 120.0) -> Any:
