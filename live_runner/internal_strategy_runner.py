@@ -788,6 +788,7 @@ class InternalStrategyRunner:
                 deployment_id=deployment_id,
                 symbol=symbol,
                 error=str(exc),
+                level="error",
             )
             return
         if not refs:
@@ -805,6 +806,7 @@ class InternalStrategyRunner:
                 symbol=symbol,
                 refs=sorted(refs, key=str),
                 error=str(exc),
+                level="error",
             )
             return
         if not isinstance(outcome, ControlOutcome):
@@ -817,6 +819,7 @@ class InternalStrategyRunner:
                 symbol=symbol,
                 refs=sorted(refs, key=str),
                 outcome_type=type(outcome).__name__,
+                level="error",
             )
             return
         try:
@@ -843,6 +846,7 @@ class InternalStrategyRunner:
                 symbol=symbol,
                 refs=sorted(refs, key=str),
                 error=str(exc),
+                level="error",
             )
             return
         if unidentified or failed or pending_cancel:
@@ -855,6 +859,7 @@ class InternalStrategyRunner:
                 unidentified=list(unidentified),
                 failed=list(failed),
                 pending_cancel=list(pending_cancel),
+                level="error",
             )
 
     async def _broker_held_symbols(
