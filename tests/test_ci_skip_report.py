@@ -371,7 +371,7 @@ def test_collect_skips_warns_on_missing_files(tmp_path: Path) -> None:
 def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     assert is_money_path("tests.live_runner.test_loss_breaker")
     assert is_money_path("tests.test_risk_engine.TestGrouping")
-    assert is_money_path("tests.test_vectorbt_sizing_semantics")
+    assert is_money_path("tests.test_pynecore_sizing_semantics")
     assert is_money_path("tests.test_live_daemon_sizing")
     # The shared broker fakes' contract tests drive the real adapters; a skip
     # there must fail CI, so the classification is pinned here — including
@@ -420,7 +420,6 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     allowed_reasons = (
         "set TP_TEST_OHLCV_DIR=/data to run this real-data smoke test",
         "the differential real-data slice is missing at /x",
-        "documented: vectorbt has no protective exits without intrabar data",
     )
     assert len(allowed_reasons) == len(ALLOWED_SKIPS)
     for module in (
@@ -874,10 +873,6 @@ def test_is_allowed_skip_is_scoped_to_the_emitting_module() -> None:
         diff_ref,
         "the differential real-data slice is missing at /x "
         "(point DIFFERENTIAL_REAL_SLICE_CSV at an existing slice)",
-    )
-    assert is_allowed_skip(
-        diff_ref,
-        "documented: vectorbt has no protective exits without intrabar data",
     )
     # The same reasons on any other module — including other money-path
     # modules — are not allowed.

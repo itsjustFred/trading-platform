@@ -852,7 +852,7 @@ def run_backtest_grid(
     timeframes: list[str] | None = None,
     start: str = GRID_START,
     end: str = "",
-    engine: str = "vectorbt",
+    engine: str = "native",
     capital: float = 100_000.0,
     risk_pct: float | None = 0.01,
     max_position_exposure_pct: float | None = None,
@@ -894,8 +894,7 @@ def run_backtest_grid(
     params = dict(params or {})
     # #130: an engine outside the slippage scope must refuse a declared
     # model up front rather than run every cell gross while the user
-    # believes slippage was applied (grid/walk-forward/matrix default to
-    # vectorbt, which has no slippage code path).
+    # believes slippage was applied.
     assert_slippage_supported(engine, params)
     _assert_native_strategy_parameters(engine, strategy, params)
 
@@ -991,7 +990,7 @@ def main() -> None:
     parser.add_argument("--timeframes", default=",".join(GRID_TIMEFRAMES), help="Comma-separated timeframes")
     parser.add_argument("--start", default=GRID_START, help="Start date, default 2020-01-01")
     parser.add_argument("--end", default="", help="End date, empty lets runner.cli auto-detect")
-    parser.add_argument("--engine", default="vectorbt", help="Backtest engine")
+    parser.add_argument("--engine", default="native", help="Backtest engine")
     parser.add_argument("--capital", type=float, default=100_000.0, help="Initial capital")
     parser.add_argument("--risk-pct", type=float, default=0.01, help="Risk per trade, e.g. 0.01")
     # Sizing flags (Cleanup 16-E semantics): the canonical

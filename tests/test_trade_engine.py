@@ -12,7 +12,6 @@ from runner.engine import TradeEngine
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import parse_date_bound
 from runner.engines.native_adapter import NativeAdapter
-from runner.engines.vectorbt_adapter import VectorbtAdapter
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from tests.builders import make_backtest_config
@@ -498,18 +497,12 @@ def test_trade_engine_configured_same_bar_take_profit_priority_falls_back_to_sto
     assert trade.pnl < 0
 
 
-def test_example_sma_native_vs_vectorbt_smoke_on_local_data():
+def test_example_sma_native_smoke_on_local_data():
     """Smoke test on whatever local 1h dataset exists (Decision Record 2026-08-31).
 
-    Named explicitly as a SMOKE test: on real/local data the engines use
-    different signal-exit fill conventions (ox-alpha F10), so exact parity
-    is not promised here. The deterministic-fixture parity test with exact
-    trade-count equality lives in tests/test_engine_parity.py.
-
-    Guards that were previously vacuous:
-    - an empty store no longer passes the test (both engines returning zero
-      trades is a failure, not "assert True");
-    - divergence is capped at one trade, not 30%.
+    Named explicitly as a SMOKE test: it guards that the native engine runs
+    the shipped example strategy end-to-end on real/local data and produces
+    trades (an empty store or a zero-trade run is a failure, not a pass).
 
     The dataset comes from the documented local opt-in (``TP_TEST_OHLCV_DIR``),
     resolved by the same shared helper the strategy data gate uses. It always
@@ -563,18 +556,12 @@ def test_example_sma_native_vs_vectorbt_smoke_on_local_data():
     )
 
     native_result = NativeAdapter().run(cfg, str(strategy_path))
-    vectorbt_result = VectorbtAdapter().run(cfg, str(strategy_path))
 
     native_count = len(native_result.trades)
-    vectorbt_count = len(vectorbt_result.trades)
 
-    assert (native_count, vectorbt_count) != (0, 0), (
-        f"Both engines produced zero trades on {symbol}/1h — the smoke test "
-        "must exercise at least one engine, not pass vacuously"
-    )
-    assert abs(native_count - vectorbt_count) <= 1, (
-        f"Trade-count divergence on real data must be at most one trade: "
-        f"native={native_count}, vectorbt={vectorbt_count} on {symbol}/1h"
+    assert native_count != 0, (
+        f"Native engine produced zero trades on {symbol}/1h — the smoke test "
+        "must exercise the engine, not pass vacuously"
     )
 
 

@@ -746,6 +746,7 @@ _resume_interrupted_downloader_task = _task_recovery.resume_interrupted_download
 _download_task_spec = _task_recovery.download_task_spec
 
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ``get_logger`` creates the file lazily now (G28); uvicorn imports this

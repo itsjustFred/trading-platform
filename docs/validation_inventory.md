@@ -37,7 +37,7 @@
 |------|-----|--------------|
 | `id` | `str` | Eindeutige ID |
 | `created_at` | `str` | ISO 8601 UTC |
-| `engine` | `str` | `vectorbt`, `lean`, `pynecore`, `stockkit` |
+| `engine` | `str` | `native`, `lean`, `pynecore` |
 | `strategies` | `list[str]` | Name der Strategie(n) |
 | `backtest_start` / `backtest_end` | `str` | Datums-String `YYYY-MM-DD` |
 | `initial_capital` | `float` | Default `100_000.0` |

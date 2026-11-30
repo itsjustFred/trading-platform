@@ -25,7 +25,7 @@ def test_build_cli_command_keeps_strategy_risk_and_symbol_cell(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=25000.0,
         risk_pct=0.0075,
         max_position_exposure_pct=None,
@@ -109,7 +109,7 @@ def test_subprocess_timeout_is_isolated_to_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -148,7 +148,7 @@ def test_subprocess_child_uses_filtered_environment(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -185,7 +185,7 @@ def test_subprocess_launch_failure_is_isolated_to_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -353,7 +353,7 @@ def test_subprocess_command_does_not_pass_grid_only_flags(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_pct=None,
@@ -379,7 +379,7 @@ def test_subprocess_command_forwards_keep_indicators(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_pct=None,
@@ -447,7 +447,7 @@ def test_missing_data_fails_only_that_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="",
         end="",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -746,7 +746,7 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
 def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     monkeypatch, tmp_path
 ):
-    """#130: an in-process vectorbt cell must record the explicit 'not
+    """#130: an in-process out-of-scope-engine cell must record the explicit 'not
     modeled' slippage note on its artifact — never silence. Guards the
     ``meta.data['slippage']`` setdefault in ``_run_backtest_in_process_body``."""
     from dataclasses import replace
@@ -754,7 +754,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
     from shared.models import BacktestMeta, BacktestResult
 
     request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
-    request = replace(request, engine="vectorbt")
+    request = replace(request, engine="pynecore")
     artifact.unlink()
     monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
     monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
@@ -774,7 +774,7 @@ def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
                 meta=BacktestMeta(
                     id=bg.build_run_id(strategy, "AAPL", "1d"),
                     created_at="2024-01-06T00:00:00+00:00",
-                    engine="vectorbt",
+                    engine="pynecore",
                     strategies=["demo"],
                     backtest_start="2024-01-01",
                     backtest_end="2024-01-05",

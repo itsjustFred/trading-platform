@@ -29,6 +29,7 @@ from runner.engines.mtm_equity import (
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.models import BacktestMeta, BacktestResult
+from shared.strategy_registry import engine_dead_signal_keys_for_path
 
 TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
 
@@ -38,6 +39,34 @@ TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
 # is how the "m1" alias ended up honored in one engine and dropped in the
 # other.
 ONE_LOWER_SPELLINGS = contract.ONE_LOWER_SPELLINGS
+
+
+def native_unsupported_signal_key_errors(path: str) -> list[str]:
+    """Signal keys no supported engine executes, detected statically (#484).
+
+    ``entry_stop`` (the D2-strict stop-entry fill) was only ever run by the
+    removed vectorbt adapter. Native ignores it, so a strategy publishing it
+    would silently produce the wrong trade set — refuse instead, mirroring
+    the matrix queue runner's exclusion. ``atr*`` keys are NOT refused: the
+    native engine sizes risk from them exactly like the removed adapter did.
+
+    The static scan refuses on key *presence* — it cannot see values, so an
+    all-NaN ``entry_stop`` column is refused here even though the runtime
+    backstop in ``TradeEngine.run`` would treat it as inert. That
+    fail-closed asymmetry is deliberate: a strategy that publishes the key
+    at all is almost certainly relying on it.
+    """
+    strategy_path = Path(path)
+    dead_keys = engine_dead_signal_keys_for_path(strategy_path)
+    errors: list[str] = []
+    if dead_keys:
+        errors.append(
+            "strategy emits signal keys no engine executes: "
+            + ", ".join(sorted(dead_keys))
+            + " (no supported engine executes them; the removed vectorbt "
+            + "adapter was the only one that did)"
+        )
+    return errors
 
 
 def load_strategy_module(path: str):
@@ -122,6 +151,9 @@ class NativeAdapter(EngineAdapter):
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
         require_generated_strategy_approval(strategy_path)
+        signal_key_errors = native_unsupported_signal_key_errors(strategy_path)
+        if signal_key_errors:
+            raise ValueError("; ".join(signal_key_errors))
 
         def emit_progress(percent: float, message: str) -> None:
             if progress_callback is None:

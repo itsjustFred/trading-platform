@@ -107,7 +107,7 @@ def _write_base_backtest(
         meta=BacktestMeta(
             id="base-demo",
             created_at="2026-03-11T09:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["example_sma"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -260,7 +260,7 @@ def _write_risk_parity_base_backtest(backtests_dir: Path, *, data_dir: Path | No
         meta=BacktestMeta(
             id="rp-base",
             created_at="2026-03-11T09:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["risk_parity"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -329,7 +329,7 @@ def _trial_result(config, *, metric: float, trade_count: int) -> BacktestResult:
         meta=BacktestMeta(
             id="trial-demo",
             created_at="2026-03-11T09:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=[config.strategy_name],
             backtest_start=config.start_date,
             backtest_end=config.end_date,
@@ -385,7 +385,7 @@ def test_run_optimization_rejects_empty_test_bar_segment_before_study(
     monkeypatch.setattr(optimizer_module.optuna, "create_study", forbidden_create_study)
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         _forbid_call("Backtest started before exact bar coverage validation"),
     )
 
@@ -511,7 +511,7 @@ def test_run_optimization_saves_best_params_and_oos_stats(monkeypatch, tmp_path:
         trade_count = 0 if window == 1 else 1
         return _trial_result(config, metric=metric, trade_count=trade_count)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     progress_updates: list[tuple[float, str]] = []
     payload = optimizer_module.run_optimization(
@@ -525,6 +525,7 @@ def test_run_optimization_saves_best_params_and_oos_stats(monkeypatch, tmp_path:
         progress_callback=lambda percent, message: progress_updates.append((percent, message)),
     )
 
+    assert payload["engine"] == "native"
     assert payload["best_params"] == {"window": 3}
     assert payload["effective_best_parameters"] == {"fixed": 3, "window": 3}
     assert payload["train_stats"]["sharpe_ratio"] == 2.5
@@ -564,7 +565,7 @@ def test_run_optimization_persists_raw_metric_for_risk_adjusted_objective(
         metric = 2.0 if config.start_date.startswith("2024-01-01T00:00:00") else 1.0
         return _trial_result(config, metric=metric, trade_count=1)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
     monkeypatch.setattr(
         optimizer_module,
         "compute_stats_for_result",
@@ -602,7 +603,7 @@ def test_run_optimization_rejects_legacy_base_before_study(monkeypatch, tmp_path
         meta=BacktestMeta(
             id="legacy-demo",
             created_at="2024-01-01T00:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["example_sma"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -640,7 +641,7 @@ def test_run_optimization_propagates_explicit_base_risk_to_real_config(
         propagated.append(config.risk_per_trade_pct)
         return _trial_result(config, metric=1.0, trade_count=1)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -675,7 +676,7 @@ def test_run_optimization_passes_explicit_session_to_coverage_gate(
     monkeypatch.setattr(optimizer_module, "has_sufficient_segment_coverage", fake_coverage)
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial_result(config, metric=1.0, trade_count=1),
     )
 
@@ -696,7 +697,7 @@ def test_run_optimization_propagates_backtest_errors(monkeypatch, tmp_path: Path
     _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[2])
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         _forbid_call("strategy blew up", RuntimeError),
     )
 
@@ -740,7 +741,7 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
     )
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial_result(config, metric=1.25, trade_count=1),
     )
     monkeypatch.setattr(
@@ -760,6 +761,7 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
         )
     )
 
+    assert payload["engine"] == "native"
     assert payload["optimization_mode"] == "risk_parity_covariance"
     assert payload["target_metric"] == "risk_parity_score"
     assert payload["oos_status"] == "available"
@@ -773,6 +775,8 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
     assert payload["train_stats"]["risk_parity_sharpe"] is not None
     saved_files = list(optimizations_dir.glob("rp_cov_rp-base_*.json"))
     assert len(saved_files) == 1
+    saved_payload = json.loads(saved_files[0].read_text(encoding="utf-8"))
+    assert saved_payload["engine"] == "native"
 
 
 def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_path: Path):
@@ -787,7 +791,7 @@ def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_pa
             return _trial_result(config, metric=-50.0, trade_count=0)
         return _trial_result(config, metric=-0.5, trade_count=1)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -836,7 +840,7 @@ def test_undefined_target_metric_trial_never_wins_the_study(monkeypatch, tmp_pat
             result.stats["undefined_metrics"] = ["sharpe_ratio"]
         return result
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -868,7 +872,7 @@ def test_zero_target_metric_trial_is_rankable(monkeypatch, tmp_path: Path):
         window = int(config.parameters["window"])
         return _trial_result(config, metric=0.0 if window == 1 else -0.5, trade_count=1)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -899,7 +903,7 @@ def test_ruined_cagr_target_trial_never_wins_the_study(monkeypatch, tmp_path: Pa
         result.stats["ruined"] = window == 1
         return result
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -930,7 +934,7 @@ def test_degenerate_curve_total_return_target_never_wins_the_study(monkeypatch, 
             result.stats["undefined_metrics"] = ["total_return"]
         return result
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -964,7 +968,7 @@ def test_ruined_negative_equity_trial_with_raw_target_is_penalised_not_failed(
             result.stats["max_drawdown_pct"] = -1.5
         return result
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -1037,7 +1041,7 @@ def test_metric_reaching_no_trade_penalty_floor_fails_loudly(monkeypatch, tmp_pa
     _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[2], pass_through_stats=True)
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial_result(
             config, metric=optimizer_module.NO_TRADE_PENALTY - 1.0, trade_count=1
         ),
@@ -1086,7 +1090,7 @@ def test_all_trials_failing_raises_informative_error(monkeypatch, tmp_path: Path
     )
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         _forbid_call("strategy blew up", RuntimeError),
     )
 
@@ -1320,7 +1324,7 @@ class TestGridHardening:
         meta = BacktestMeta(
             id="cell-1",
             created_at="2026-01-01T00:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["sma"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -1335,7 +1339,7 @@ class TestGridHardening:
             timeframe="1d",
             start="2024-01-01",
             end="2024-01-10",
-            engine="vectorbt",
+            engine="native",
             capital=100000.0,
             risk_pct=0.01,
             params={"fast": 2},
@@ -1348,7 +1352,7 @@ class TestGridHardening:
             timeframe="1d",
             start="2024-01-01",
             end="2024-01-10",
-            engine="vectorbt",
+            engine="native",
             capital=100000.0,
             risk_pct=0.01,
             params={"fast": 3},
@@ -1423,7 +1427,7 @@ def test_risk_parity_withholds_test_stats_below_oos_minimum(
     )
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial_result(config, metric=1.25, trade_count=1),
     )
     monkeypatch.setattr(
@@ -1486,7 +1490,7 @@ def test_risk_parity_oos_daily_observation_boundary(
     )
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial_result(config, metric=1.25, trade_count=1),
     )
     monkeypatch.setattr(
@@ -1516,3 +1520,43 @@ def test_risk_parity_oos_daily_observation_boundary(
     else:
         assert "sharpe_ratio" not in payload["test_stats"]
         assert payload["test_stats"]["total_pnl"] is not None
+
+
+@pytest.mark.parametrize("engine", ["pynecore", "lean", "vectorbt"])
+def test_run_optimization_rejects_non_native_base_engine(
+    monkeypatch, tmp_path: Path, engine: str
+):
+    """#484: optimization is native-only; a stored lean/pynecore/vectorbt
+    base must refuse before a study is created."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id=f"{engine}-demo",
+            created_at="2024-01-01T00:00:00+00:00",
+            engine=engine,
+            strategies=["example_sma"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-10",
+            initial_capital=100_000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+    )
+    result.save(backtests_dir / f"{engine}-demo.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(
+        optimizer_module.optuna,
+        "create_study",
+        _forbid_call("study must not be created for a non-native base"),
+    )
+
+    with pytest.raises(ValueError, match="native base backtests only"):
+        optimizer_module.run_optimization(
+            optimizer_module.OptimizationConfig(
+                base_backtest_id=f"{engine}-demo",
+                target_metric="sharpe",
+                n_trials=1,
+                parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+            )
+        )

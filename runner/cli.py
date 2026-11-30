@@ -2,7 +2,7 @@
 Backtest Runner CLI — unified interface to run backtests on any engine.
 
 Usage:
-    python -m runner.cli run --engine vectorbt --strategy strategies/example_sma/example_sma.py \\
+    python -m runner.cli run --strategy strategies/example_sma/example_sma.py \\
         --symbols AAPL MSFT --timeframe 1h --start 2023-01-01 --end 2025-01-01
 
     python -m runner.converters.cli lean path/to/lean_result.json \\
@@ -323,7 +323,7 @@ def cmd_run(args):
     }
     # #130: every run records the slippage model used. The native and
     # signal-replay adapters record their per-symbol models themselves;
-    # engines outside the #130 scope (vectorbt/pynecore, LEAN import-only
+    # engines outside the #130 scope (pynecore, LEAN import-only
     # per #318) get an explicit "not modeled" record, never silence.
     result.meta.data.setdefault(
         "slippage",
@@ -394,11 +394,6 @@ def cmd_engines(args):
     """List available engines."""
     engines = [
         ("native", "Event-based bar-by-bar simulation engine (default)"),
-        (
-            "vectorbt",
-            "FROZEN (bug fixes only, #318): Python bar-loop adapter "
-            "(simple signal-based strategies)",
-        ),
         (
             "lean",
             "FROZEN, import-only going forward (#318): QuantConnect LEAN "
@@ -700,8 +695,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument(
         "--engine",
         "-e",
-        required=True,
-        help="Engine: native, vectorbt, lean, pynecore",
+        default="native",
+        help="Engine: native (default), lean, pynecore",
     )
     run_p.add_argument("--strategy", "-s", required=True, help="Path to strategy file")
     run_p.add_argument("--symbols", nargs="+", default=[], help="Symbols to trade")
@@ -724,7 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["", "next_open", "close"],
         help=(
             "Signal-exit fill convention. Default: 'next_open' on native; the "
-            "frozen engines (vectorbt, pynecore, lean) only implement the legacy "
+            "frozen engines (pynecore, lean) only implement the legacy "
             "signal-bar fills and default to 'close' — they refuse 'next_open'"
         ),
     )
@@ -793,7 +788,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Walk-forward validation command
     wf_p = subparsers.add_parser("walkforward", help="Run walk-forward validation")
     wf_p.add_argument("--strategy", "-s", required=True, help="Strategy name or path")
-    wf_p.add_argument("--engine", default="vectorbt", help="Backtest engine")
+    wf_p.add_argument("--engine", default="native", help="Backtest engine")
     wf_p.add_argument("--symbols", required=True, help=HELP_COMMA_SEPARATED_SYMBOLS)
     wf_p.add_argument("--timeframe", "-tf", default="1d", help="Data timeframe")
     wf_p.add_argument("--start", required=True, help="Walk-forward start date")
@@ -839,7 +834,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grid_p.add_argument("--start", default="2020-01-01", help="Start date")
     grid_p.add_argument("--end", default="", help="End date, empty = auto-detect")
-    grid_p.add_argument("--engine", default="vectorbt", help="Backtest engine")
+    grid_p.add_argument("--engine", default="native", help="Backtest engine")
     grid_p.add_argument("--capital", type=float, default=100000, help="Initial capital")
     _add_sizing_flags(grid_p, risk_default=0.01)
     _add_fee_flags(grid_p)
