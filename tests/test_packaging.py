@@ -349,3 +349,19 @@ def test_live_deployment_file_is_not_tracked_and_example_is_symbolic() -> None:
     assert "${ALPACA_PAPER_ACCOUNT_REFERENCE}" in example
     assert "${CTRADER_DEMO_CTID}" in example
     assert re.search(r"\bPA[0-9A-Z]{10,}\b", example) is None
+
+
+def test_verify_ctrader_order_loads_credentials_from_accounts_env(tmp_path: Path) -> None:
+    env_file = tmp_path / ".accounts.env"
+    env_file.write_text(
+        "CTRADER_APP_ID=app\n"
+        "CTRADER_APP_SECRET=secret\n"
+        "CTRADER_ACCESS_TOKEN=token\n"
+        "CTRADER_REFRESH_TOKEN=refresh\n",
+        encoding="utf-8",
+    )
+
+    credentials = verify_ctrader_order._load_credentials(env_file)  # noqa: SLF001
+
+    assert credentials["CTRADER_APP_ID"] == "app"
+    assert credentials["CTRADER_ACCESS_TOKEN"] == "token"

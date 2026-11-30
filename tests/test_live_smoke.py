@@ -470,3 +470,10 @@ def test_strategy_e2e_worker_signal_carries_live_price_and_sl_tp(monkeypatch) ->
         stub, signal, metadata["stop_loss"], metadata["take_profit"]
     )
     assert relative_stop > 0 and relative_take > 0
+
+
+def test_env_values_reads_the_accounts_env_file(tmp_path: Path) -> None:
+    env_file = tmp_path / ".accounts.env"
+    env_file.write_text("ALPACA_API_KEY=smoke-key\n", encoding="utf-8")
+
+    assert live_smoke._env_values(env_file)["ALPACA_API_KEY"] == "smoke-key"  # noqa: SLF001
