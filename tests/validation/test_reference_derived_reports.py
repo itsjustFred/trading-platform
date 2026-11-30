@@ -29,40 +29,61 @@ REFERENCE_DIR = (
     / "reference"
 )
 
-# (file, trade_count, total_pnl, sha256 of [trade.to_dict() for trade in trades])
-# Hashes recorded from the archived XLSX reports via the pre-removal
-# MT5XLSXImporter on main; verified identical after the XLSX->HTML conversion.
+# (file, trade_count, total_pnl, sha256 of [trade.to_dict() for trade in trades],
+#  (max_drawdown_abs, max_drawdown_max_abs, max_drawdown_max_pct))
+# Values recorded from the archived XLSX reports; the drawdown triple pins
+# the absolut row separately from the maximal row's absolute part.
 EXPECTED = {
     "EURUSD_H1": (
         492,
         21868.81,
         "780724f7fbc952806b9ff4f25f92a20811f7f65088273322d8214a9490ecd9aa",
+        (499.6, 6617.58, 5.52),
     ),
     "NAS100_M15": (
         597,
         43791.14,
         "f4e7fb605fa37fe8d8082b7b43c53c7bf00ca31e120c81368c79c68b37ea5237",
+        (297.81, 8258.71, 7.33),
     ),
     "SP500_M1": (
         512,
         39255.92,
         "b0e0930869f3f7089ccc8803d53d5e5078c93fc5ca3a2a85ddd03750f8df2c49",
+        (409.24, 5395.97, 4.12),
     ),
 }
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
 def test_derived_report_matches_xlsx_facts(name: str) -> None:
-    count, net_pnl, digest = EXPECTED[name]
+    count, net_pnl, digest, drawdown = EXPECTED[name]
     ref = MT5HTMLImporter().load(REFERENCE_DIR / f"{name}.htm")
 
     assert len(ref.trades) == count
     assert ref.stats["total_pnl"] == pytest.approx(net_pnl)
+    dd_abs, dd_max_abs, dd_max_pct = drawdown
+    assert ref.stats["max_drawdown_abs"] == pytest.approx(dd_abs)
+    assert ref.stats["max_drawdown_max_abs"] == pytest.approx(dd_max_abs)
+    assert ref.stats["max_drawdown_max_pct"] == pytest.approx(dd_max_pct)
 
     blob = json.dumps(
         [t.to_dict() for t in ref.trades], sort_keys=True, default=str
     )
     assert hashlib.sha256(blob.encode()).hexdigest() == digest
+
+
+def test_parsed_report_period_round_trips_to_cross_platform() -> None:
+    """Contract: the importer's parsed_meta.report_period shape is exactly
+    what cross_platform._meta_report_period consumes for CAGR."""
+    from validation.statistics.cross_platform import _meta_report_period
+
+    ref = MT5HTMLImporter().load(REFERENCE_DIR / "EURUSD_H1.htm")
+    period = _meta_report_period(ref.raw_metadata["parsed_meta"])
+    assert period is not None
+    start, end = period
+    assert start.isoformat() == "2018-01-01T00:00:00+00:00"
+    assert end.isoformat() == "2026-06-23T00:00:00+00:00"
 
 
 def test_original_xlsx_evidence_is_archived_not_parsed() -> None:
