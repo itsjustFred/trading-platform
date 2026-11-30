@@ -407,9 +407,15 @@ def test_execution_timeframes_are_store_set_minus_mn1() -> None:
     this test pins the single deliberate exclusion."""
     from shared import constants, models
 
+    # Pinned literally: a new store timeframe must force a decision here —
+    # either it has a fixed duration and joins this set, or it joins
+    # ``_VARIABLE_DURATION_TIMEFRAMES`` — rather than leaking into the
+    # execution vocabulary by default (#488).
+    assert set(models.VALID_TIMEFRAMES) == {
+        "tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w",
+    }
     assert "mn1" in constants.VALID_TIMEFRAMES
-    assert "mn1" in models._VARIABLE_DURATION_TIMEFRAMES  # noqa: SLF001
-    assert "mn1" not in models.VALID_TIMEFRAMES
+    assert models._VARIABLE_DURATION_TIMEFRAMES == frozenset({"mn1"})  # noqa: SLF001
     assert set(models.VALID_TIMEFRAMES) == (
         set(constants.VALID_TIMEFRAMES) - set(models._VARIABLE_DURATION_TIMEFRAMES)  # noqa: SLF001
     )

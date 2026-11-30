@@ -23,8 +23,15 @@ from runner.fees import resolve_fee_model
 from runner.slippage import BarSpreadSlippage, resolve_slippage_model
 from runner.stats import compute_stats_for_result
 from shared import ohlcv_store
-from shared.constants import DATA_DIR, VALID_TIMEFRAMES, normalize_timeframe
-from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
+from shared.constants import DATA_DIR, normalize_timeframe
+from shared.models import (
+    VALID_TIMEFRAMES,
+    BacktestMeta,
+    BacktestResult,
+    EquityPoint,
+    Trade,
+    TradeExit,
+)
 from shared.trailing import (
     REPLAY_SUPPORTED_TRAILING_MODES,
     TRAILING_SL_CONFIG_METADATA_KEY,
