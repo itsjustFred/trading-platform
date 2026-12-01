@@ -5615,6 +5615,46 @@ def test_another_accounts_signal_fill_is_not_absorbed_by_the_flatten_marker(
     assert not any("flatten fill" in record.getMessage() for record in caplog.records)
 
 
+def test_a_failed_foreign_fill_flag_write_does_not_suppress_the_retry(
+    monkeypatch, caplog
+) -> None:
+    """#429 pre-mortem: the once-per-order marker lands only after the audit
+    flag write, so a failed write must leave the redelivery free to alert."""
+    adapter = _adapter(_FakeTradingClient(positions=[]))
+    adapter.account_id = "acc-1"
+    flagged: list[dict] = []
+    attempts = 0
+
+    def _flag(**kwargs: Any) -> dict:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("audit write failed")
+        flagged.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(alpaca_module, "flag_live_ledger_reconciliation", _flag)
+    monkeypatch.setattr(
+        alpaca_module, "get_live_signal_account_id", lambda _sid: "other-account"
+    )
+    update = _unknown_uuid_fill("AAPL", side="sell", order_type="market")
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(adapter._on_trade_update(update))
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert attempts == 2
+    assert len(flagged) == 1
+    assert flagged[0]["cause"] == "alpaca_foreign_order_fill"
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
+    ]
+    assert len(errors) == 1
+
+
 def test_recovery_task_holds_account_lock_then_book_lock(monkeypatch) -> None:
     """The connect-time replay takes the account lock BEFORE the book lock.
 
