@@ -3260,6 +3260,7 @@ def test_data_download_builds_huggingface_and_alpaca_commands(viewer_client, mon
 
 
 def test_auto_download_source_prefers_yfinance_for_non_forex_symbols():
+    import viewer.main as viewer_app_module
     from data_tools.auto_download import auto_download_source
 
     assert viewer_app_module._auto_download_source("AAPL", "1d") == "yfinance"
