@@ -154,9 +154,9 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument(
         "--timeframes",
         type=_timeframes_arg,
-        help="Comma-separated timeframe scope (platform or genesis "
-        "spellings, e.g. m1,m30,mn1 or tick,s1). Default: the weekly "
-        "candle set M1..W1.",
+        help="Comma-separated timeframe scope; accepts genesis spellings "
+        "(m1, m30, mn1, tick, s1) and platform spellings (1m, 30m, monthly, "
+        "1w). Default: the weekly candle set M1..W1.",
     )
     up.add_argument("--raw-dir", help="bi5 cache dir (default: <root>/_raw)")
     up.add_argument("--concurrency", type=int, default=8)

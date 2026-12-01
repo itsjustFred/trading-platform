@@ -56,9 +56,10 @@ DEFAULT_SYMBOLS = ["XAUUSD", "SP500", "NAS100", "EURUSD", "USDJPY", "OIL"]
 # derivable and the exclusion may be an oversight. That is a decision about this
 # pipeline rather than something to settle by editing a constant, so the set is
 # pinned by a test and the question is left visible.
-# mn1 is excluded because data_tools/resample.py's TIMEFRAME_MAP has no monthly
-# rule; the Dukascopy pipeline resamples MN1 itself (#488).
-UNSUPPORTED_TIMEFRAMES = frozenset({"tick", "s1", "1w", "mn1"})
+# mn1 is served: every fetch goes through ``update_dataset``, which resamples
+# and publishes MN1 from M1 itself (#489), so the request passes straight
+# through and ``_materialize_timeframe`` reads the pipeline's file.
+UNSUPPORTED_TIMEFRAMES = frozenset({"tick", "s1", "1w"})
 TIMEFRAME_ORDER = [tf for tf in STORE_TIMEFRAMES if tf not in UNSUPPORTED_TIMEFRAMES]
 # The CLI default is the served set, not a fourth copy of the same list.
 DEFAULT_TIMEFRAMES = list(TIMEFRAME_ORDER)

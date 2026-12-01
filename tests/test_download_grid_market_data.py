@@ -67,11 +67,11 @@ def test_valid_timeframes():
     The name moved. `STORE_TIMEFRAMES` is now the canonical set imported from
     `shared.constants`, and what this downloader can serve is that set minus the
     timeframes it cannot produce - see `UNSUPPORTED_TIMEFRAMES` in the module. The
-    assertion is unchanged in strength: still the exact seven.
+    assertion is unchanged in strength: still the exact served set.
     """
     from data_tools.download_grid_market_data import SUPPORTED_TIMEFRAMES
 
-    expected = {"1m", "5m", "15m", "30m", "1h", "4h", "1d"}
+    expected = {"1m", "5m", "15m", "30m", "1h", "4h", "1d", "mn1"}
     assert SUPPORTED_TIMEFRAMES == expected
 
 
@@ -138,6 +138,55 @@ def test_download_symbol_invalid_timeframes(monkeypatch, tmp_path):
             "full": False,
         }
     ]
+
+
+def test_download_symbol_serves_mn1_through_pipeline(monkeypatch, tmp_path):
+    """``mn1`` is served: the request reaches ``update_dataset`` unchanged and
+    the pipeline-published MN1 file is materialized like any other timeframe
+    (#489 — the pipeline resamples MN1 from M1 itself)."""
+    import data_tools.download_grid_market_data as dl
+    from data_tools.download_grid_market_data import download_symbol
+
+    calls: list[dict] = []
+
+    def fake_update_dataset(data_root, **kwargs):
+        calls.append(kwargs)
+        from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+        return dukascopy_pipeline.UpdateReport(root=data_root)
+
+    monkeypatch.setattr(
+        "data_tools.dukascopy.pipeline.update_dataset", fake_update_dataset
+    )
+    materialized: list[dict] = []
+
+    def fake_materialize(output_dir, **kwargs):
+        materialized.append(kwargs)
+        return tmp_path / f"{kwargs['requested_symbol']}_MN1.parquet"
+
+    monkeypatch.setattr(dl, "_materialize_timeframe", fake_materialize)
+
+    result = download_symbol(
+        requested_symbol="EURUSD",
+        canonical_symbol="EURUSD",
+        timeframes=["mn1"],
+        output_dir=tmp_path,
+        start="2024-01-01",
+        end="2024-12-31",
+        force=False,
+    )
+
+    assert result["status"] == "ok"
+    assert calls == [
+        {
+            "symbols": ["EURUSD"],
+            "timeframes": ["mn1"],
+            "start": "2024-01-01",
+            "end": "2025-01-01",
+            "full": False,
+        }
+    ]
+    assert [m["timeframe"] for m in materialized] == ["mn1"]
 
 
 def test_download_symbol_routes_fetch_through_pipeline(monkeypatch, tmp_path):

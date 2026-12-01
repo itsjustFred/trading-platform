@@ -1637,8 +1637,9 @@ def _rebuild_manifest(
             # Merge, never replace: a scoped run only rewrites the
             # timeframes it fetched, so prior entries — pipeline candle
             # files outside the scope, untouched tick segments, and
-            # viewer/JForex-registered files — must survive. New entries
-            # win on conflicts (#488).
+            # files registered by other store writers (e.g. grid alias
+            # copies via ``ohlcv_store.register_file``) — must survive.
+            # New entries win on conflicts (#488).
             prior_files = entry.get("files")
             if isinstance(prior_files, dict):
                 files = {**prior_files, **files}

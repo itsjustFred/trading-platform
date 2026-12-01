@@ -1073,7 +1073,7 @@ export function DownloadModal({
                   />
                 </div>
               )}
-            {isDukascopy && !startDate && (
+            {isDukascopy && !startDate && !requestsTickScope && (
               <div
                 style={{
                   fontSize: "0.78rem",
@@ -1082,9 +1082,19 @@ export function DownloadModal({
               >
                 If Start Date is empty, the download will start from the
                 earliest known date for each timeframe (or provider default when
-                coverage is unknown). Tick and 1-second scopes require an
-                explicit start date, so one is filled in automatically —
-                adjust it to widen or narrow the window.
+                coverage is unknown).
+              </div>
+            )}
+            {isDukascopy && requestsTickScope && (
+              <div
+                style={{
+                  fontSize: "0.78rem",
+                  color: "var(--color-text-muted)",
+                }}
+              >
+                Tick and 1-second downloads require an explicit start date —
+                the field is pre-filled with the last {TICK_SCOPE_LOOKBACK_DAYS}{" "}
+                days; adjust it to widen or narrow the window.
               </div>
             )}
             {error && (

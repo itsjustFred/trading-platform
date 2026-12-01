@@ -32,8 +32,11 @@ SOURCE_TIMEFRAME = "1m"
 FASTER_THAN_SOURCE = ("tick", "s1")
 
 # The order the tool actually served before it was derived, recorded so that
-# changing it is a deliberate act with a test failing, not a side effect of an edit.
-SERVED_BEFORE_DERIVATION = ("1m", "5m", "15m", "30m", "1h", "4h", "1d")
+# changing it is a deliberate act with a test failing, not a side effect of an
+# edit. ``mn1`` joined the served set once the pipeline began publishing MN1
+# itself (#489) — the downloader passes the request straight through, so no
+# local monthly resample is needed.
+SERVED_BEFORE_DERIVATION = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "mn1")
 
 
 def test_every_canonical_timeframe_is_either_served_or_explicitly_excluded() -> None:
@@ -98,9 +101,9 @@ def test_weekly_bars_are_still_excluded_and_the_question_is_left_visible() -> No
 
 
 def test_the_cli_default_is_the_served_set_and_not_a_fourth_copy() -> None:
-    """`DEFAULT_TIMEFRAMES` used to be another literal of the same seven values."""
+    """`DEFAULT_TIMEFRAMES` used to be another literal of the same served set."""
     assert tuple(grid.DEFAULT_TIMEFRAMES) == tuple(grid.TIMEFRAME_ORDER)
-    assert ",".join(grid.DEFAULT_TIMEFRAMES) == "1m,5m,15m,30m,1h,4h,1d"
+    assert ",".join(grid.DEFAULT_TIMEFRAMES) == "1m,5m,15m,30m,1h,4h,1d,mn1"
 
 
 def test_the_derived_sets_are_not_plain_copies() -> None:
