@@ -727,14 +727,34 @@ def test_entry_with_an_unknown_signal_timeframe_is_refused(timeframe: str) -> No
     (`M15`) are configuration errors on the entry path: the vocabulary check
     refuses them at any age when no budget is pinned (#522)."""
     deployment = _deployment()
+    fresh = _aged_trade_signal(timeframe, 10.0)
 
     with pytest.raises(ValueError, match="unrecognised live timeframe"):
-        _check_signal_age(
-            _aged_trade_signal(timeframe, 10.0),
-            deployment,
-            timeframe=timeframe,
-            is_exit=False,
-        )
+        _check_signal_age(fresh, deployment, timeframe=timeframe, is_exit=False)
+
+
+@pytest.mark.parametrize("timeframe", ["2h", "M15"])
+def test_unstamped_entry_with_an_unknown_signal_timeframe_is_refused(
+    timeframe: str,
+) -> None:
+    """The vocabulary refusal is about the label, not the stamp: a signal
+    with no ``received_at`` skips the age comparison, and an entry carrying
+    an unrecognised timeframe must not slip through that skip (#522)."""
+    deployment = _deployment()
+    unstamped = TradeSignal(
+        action="buy",
+        symbol="EURUSD",
+        entry_price=100.0,
+        stop_loss=None,
+        take_profit=None,
+        timeframe=timeframe,
+        metadata={},
+    )
+
+    with pytest.raises(ValueError, match="unrecognised live timeframe"):
+        _check_signal_age(unstamped, deployment, timeframe=timeframe, is_exit=False)
+    # The same unstamped signal on the exit path is never refused.
+    _check_signal_age(unstamped, deployment, timeframe=timeframe, is_exit=True)
 
 
 @pytest.mark.parametrize("timeframe", ["2h", "M15"])
@@ -753,13 +773,9 @@ def test_exit_with_an_unknown_signal_timeframe_keeps_the_default_budget(
         timeframe=timeframe,
         is_exit=True,
     )
+    stale = _aged_trade_signal(timeframe, 700.0)
     with pytest.raises(ValueError, match="stale"):
-        _check_signal_age(
-            _aged_trade_signal(timeframe, 700.0),
-            deployment,
-            timeframe=timeframe,
-            is_exit=True,
-        )
+        _check_signal_age(stale, deployment, timeframe=timeframe, is_exit=True)
 
 
 @pytest.mark.parametrize("is_exit", [False, True])
@@ -784,13 +800,9 @@ def test_pinned_max_signal_age_seconds_wins_over_the_vocabulary_check(
         timeframe=timeframe,
         is_exit=is_exit,
     )
+    stale = _aged_trade_signal(timeframe, 1500.0)
     with pytest.raises(ValueError, match="stale"):
-        _check_signal_age(
-            _aged_trade_signal(timeframe, 1500.0),
-            deployment,
-            timeframe=timeframe,
-            is_exit=is_exit,
-        )
+        _check_signal_age(stale, deployment, timeframe=timeframe, is_exit=is_exit)
 
 
 def test_s1_keeps_the_300_second_effective_age_budget() -> None:
@@ -802,13 +814,9 @@ def test_s1_keeps_the_300_second_effective_age_budget() -> None:
     _check_signal_age(
         _aged_trade_signal("s1", 250.0), deployment, timeframe="s1", is_exit=False
     )
+    stale = _aged_trade_signal("s1", 350.0)
     with pytest.raises(ValueError, match="stale"):
-        _check_signal_age(
-            _aged_trade_signal("s1", 350.0),
-            deployment,
-            timeframe="s1",
-            is_exit=False,
-        )
+        _check_signal_age(stale, deployment, timeframe="s1", is_exit=False)
 
 
 def test_exit_with_unknown_signal_timeframe_reaches_the_broker(monkeypatch) -> None:
@@ -853,7 +861,9 @@ def test_entry_with_unknown_signal_timeframe_is_refused_after_the_lock(
     monkeypatch,
 ) -> None:
     """End-to-end counterpart: the same label on an entry is refused before
-    any broker read or submit, with the aged-out reason (#522)."""
+    any broker read or submit, with the aged-out reason (#522). The signal
+    deliberately carries no ``received_at``: the age comparison is a no-op
+    without a stamp, but the vocabulary refusal must still run."""
     _patch_claims(monkeypatch)
     deployment = _deployment(account_id="acc-entry-unknown-tf")
     adapter = _BlockingAdapter(positions=[])
@@ -864,7 +874,7 @@ def test_entry_with_unknown_signal_timeframe_is_refused_after_the_lock(
         stop_loss=95.0,
         take_profit=110.0,
         timeframe="2h",
-        metadata={"received_at": datetime.now(timezone.utc).isoformat()},
+        metadata={},
     )
     live_signal = LiveSignal(
         deployment_id=str(deployment.id),

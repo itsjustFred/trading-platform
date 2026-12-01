@@ -155,7 +155,10 @@ from live_runner.signal_archive import (
     SignalDecisionRecorder,
     get_signal_archive,
 )
-from live_runner.signal_sources.execution_timing import timeframe_age_budget_seconds
+from live_runner.signal_sources.execution_timing import (
+    _require_recognised_timeframe,
+    timeframe_age_budget_seconds,
+)
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
@@ -178,6 +181,7 @@ from risk.live import (
 from risk.models import realized_risk_amount, realized_risk_percent
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
+from shared.constants import normalize_timeframe
 from shared.database import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
@@ -569,6 +573,36 @@ def _live_account_broker_login(account_id: str) -> str:
 _timeframe_age_budget_seconds = timeframe_age_budget_seconds
 
 
+def _refuse_unrecognised_entry_timeframe(timeframe: str, *, is_exit: bool) -> None:
+    """Refuse an entry whose timeframe label the execution vocabulary lacks.
+
+    Runs before the stamp checks on purpose: a signal with no
+    ``received_at`` skips the age gate entirely, and an unrecognised label
+    must not slip through that skip (#522). Exits are never refused - a
+    refused exit leaves the position open - and ``tick``/empty are
+    recognised labels with no bar length.
+    """
+    if is_exit or normalize_timeframe(timeframe) in {"", "tick"}:
+        return
+    _require_recognised_timeframe(timeframe, "_validate_signal_age_before_wait")
+
+
+def _unpinned_age_budget_seconds(timeframe: str, *, is_exit: bool) -> float:
+    """Bar-length budget behind the ``max(300.0, 2 * budget)`` age gate.
+
+    ``timeframe_age_budget_seconds`` refuses labels outside
+    ``VALID_TIMEFRAMES``; on the exit path that refusal is downgraded to
+    the 300s default every unlisted label had before the vocabulary check,
+    because a refused exit leaves the position open (#522).
+    """
+    try:
+        return _timeframe_age_budget_seconds(timeframe)
+    except ValueError:
+        if not is_exit:
+            raise
+        return 300.0
+
+
 def _validate_signal_age_before_wait(
     signal: TradeSignal,
     deployment: LiveDeploymentConfig,
@@ -594,6 +628,9 @@ def _validate_signal_age_before_wait(
     position open (#522 maintainer decision).
     """
     metadata = signal.metadata or {}
+    configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
+    if configured is None:
+        _refuse_unrecognised_entry_timeframe(timeframe, is_exit=is_exit)
     received_raw = str(metadata.get("received_at") or "").strip()
     if not received_raw:
         if require_producer_timestamp:
@@ -605,23 +642,10 @@ def _validate_signal_age_before_wait(
         raise ValueError("Signal has an invalid received_at timestamp") from exc
     if received_at.tzinfo is None:
         received_at = received_at.replace(tzinfo=timezone.utc)
-    configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
     if configured is None:
-        try:
-            budget = _timeframe_age_budget_seconds(timeframe)
-        except ValueError:
-            if not is_exit:
-                # An unrecognised or variable-duration label is a
-                # configuration error on the entry path (#488); ``tick``/
-                # empty never reach here - they resolve to a budget.
-                raise
-            # Exits are never refused on the vocabulary check: a refused
-            # exit leaves the position open. The label keeps the 300s
-            # budget the pre-#488 table gave every unlisted label, so the
-            # effective ``max(300.0, 2 * budget)`` = 600s gate is the one
-            # it had on main - bounded, not "no limit" (#522).
-            budget = 300.0
-        max_age = max(300.0, 2.0 * budget)
+        max_age = max(
+            300.0, 2.0 * _unpinned_age_budget_seconds(timeframe, is_exit=is_exit)
+        )
     else:
         # An operator-pinned budget wins over the vocabulary check (#522):
         # the pin already answers the staleness question the label cannot,
@@ -2814,37 +2838,34 @@ async def _prepare_claim_and_submit_signal(
             # The lock wait is bounded but can still be long: re-run the age
             # gate now that the section has started, so a signal that was fresh
             # at dispatch cannot be sized and submitted after it expired (#362).
-            # ``received_at`` absent means the gate is a no-op anyway
-            # (require_producer_timestamp=False), so skip the call rather than
-            # touch attributes a minimal signal stand-in may not have.
-            normalized_metadata = getattr(normalized_signal, "metadata", None)
-            if isinstance(normalized_metadata, Mapping) and normalized_metadata.get(
-                "received_at"
-            ):
-                try:
-                    _validate_signal_age_before_wait(
-                        normalized_signal,
-                        deployment,
-                        timeframe=(
-                            getattr(normalized_signal, "timeframe", None)
-                            or str(
-                                (live_signal.metadata or {}).get("timeframe")
-                                or deployment.timeframe
-                            )
-                        ),
-                        require_producer_timestamp=False,
-                        is_exit=is_exit,
-                    )
-                except ValueError as exc:
-                    return await _refuse_signal_aged_out_after_lock(
-                        account_id,
-                        deployment,
-                        live_signal,
-                        is_exit=is_exit,
-                        decision=decision,
-                        exc=exc,
-                        source_label=source_label,
-                    )
+            # The call is unconditional: ``received_at`` absent makes the age
+            # comparison a no-op, but the entry timeframe-vocabulary refusal
+            # must still run - an unstamped entry with an unrecognised label
+            # cannot slip through the skip (#522).
+            try:
+                _validate_signal_age_before_wait(
+                    normalized_signal,
+                    deployment,
+                    timeframe=(
+                        getattr(normalized_signal, "timeframe", None)
+                        or str(
+                            (live_signal.metadata or {}).get("timeframe")
+                            or deployment.timeframe
+                        )
+                    ),
+                    require_producer_timestamp=False,
+                    is_exit=is_exit,
+                )
+            except ValueError as exc:
+                return await _refuse_signal_aged_out_after_lock(
+                    account_id,
+                    deployment,
+                    live_signal,
+                    is_exit=is_exit,
+                    decision=decision,
+                    exc=exc,
+                    source_label=source_label,
+                )
             return await _prepare_claim_and_submit_signal_locked(
                 account_id,
                 adapter,
