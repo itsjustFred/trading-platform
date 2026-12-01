@@ -183,6 +183,22 @@ class _PositionOrdersUnreadableRetentionError(_BudgetFreeFillRetentionError):
     park_reason = "the position's order list is unreadable"
 
 
+class _FillOrderOwnershipUnverifiableRetentionError(_BudgetFreeFillRetentionError):
+    """A position-close fill retained while its order ownership is unknown.
+
+    The ``clientOrderId`` resolved a signal but the fill's broker order id is
+    in neither the submit map nor the signal's persisted ``broker_order_id`` -
+    and none is recorded, so ownership is UNKNOWN, not disproven (#519
+    pre-mortem). Rerouting could book e.g. a netted-book entry fill as a
+    synthetic close of another deployment's parent, so the event is flagged
+    ``fill_order_ownership_unverifiable`` and parked budget-free; if the
+    broker order id is persisted later, the next reconcile pass books the
+    fill normally and the flag resolves with it.
+    """
+
+    park_reason = "the fill's broker order ownership could not be verified"
+
+
 def _format_key_quantity(value: float) -> str:
     """A stable text form for a quantity inside a dedupe key.
 
@@ -2908,6 +2924,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     "cTrader exit-only requires exactly one broker position id."
                 )
             raw_position_id = raw_position_ids[0]
+            if raw_position_id is None:
+                # ``position_ids=[None]`` is malformed metadata, not "no
+                # recorded position": coercing it to None would let the
+                # claim skip the position cross-check entirely.
+                raise ValueError("cTrader exit-only position id is not an integer.")
         if raw_position_id is None:
             return None
         if isinstance(raw_position_id, bool):
@@ -6576,9 +6597,38 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # fill's order id IS that entry's own order, so it is the entry's
             # fill, not a broker-side close to reroute.
             position_id = self._position_id_from_payload(order, deal)
-            if not await self._resolved_signal_owns_fill_order(
+            owns_fill_order = await self._resolved_signal_owns_fill_order(
                 signal_id, order_id=order_id
-            ):
+            )
+            if owns_fill_order is None:
+                # Order identity is UNKNOWN, not disproven: the signal's
+                # broker order id was never persisted, so this fill's order
+                # may still be its own. Rerouting could book a netted-book
+                # entry fill as a synthetic close of another deployment's
+                # parent - retain budget-free and flag for the operator; a
+                # later persist lets reconcile book it normally.
+                self._flag_ledger_reconciliation(
+                    self._fill_symbol_name(
+                        order_id=order_id, order=order, deal=deal
+                    )
+                    or "",
+                    "fill_order_ownership_unverifiable",
+                    {
+                        "order_id": str(order_id or ""),
+                        "deal_id": _deal_id_or_none(deal),
+                        "execution_type": execution_type,
+                        "signal_id": str(signal_id),
+                        "deal_timestamp_ms": self._resolve_execution_timestamp_ms(
+                            order=order, deal=deal
+                        ),
+                    },
+                )
+                raise _FillOrderOwnershipUnverifiableRetentionError(
+                    "cTrader position-close fill retained while its broker "
+                    "order ownership could not be verified; parked for "
+                    "reconciliation."
+                )
+            if not owns_fill_order:
                 signal_id = await self._position_close_exit_claim(
                     signal_id,
                     position_id=position_id,
@@ -8393,17 +8443,16 @@ class CTraderLiveAdapter(BaseLiveAdapter):
     def _extract_order_and_client_ids(
         self, order: Any | None, deal: Any | None
     ) -> tuple[int | None, str]:
+        # ``orderId`` is int64: ``_positive_int`` keeps the full precision -
+        # routing it through ``float`` would truncate ids above 2^53 and the
+        # order-identity check would compare a different order.
         order_id: int | None = None
         client_order_id = ""
         if order is not None:
-            raw_order_id = _to_float(getattr(order, "orderId", 0), default=0.0)
-            if raw_order_id > 0:
-                order_id = int(raw_order_id)
+            order_id = self._positive_int(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "")
         if order_id is None and deal is not None:
-            raw_order_id = _to_float(getattr(deal, "orderId", 0), default=0.0)
-            if raw_order_id > 0:
-                order_id = int(raw_order_id)
+            order_id = self._positive_int(getattr(deal, "orderId", 0))
         if not client_order_id and order_id is not None:
             client_order_id = self._order_id_to_signal_id.get(order_id, "")
         return order_id, client_order_id
@@ -8506,7 +8555,9 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         the ledger's own definition, ``is_exit_only_signal_metadata`` - and
         have a recorded position id that does not disprove the match. A
         signal with no position id recorded cannot disprove the match and
-        keeps the claim; malformed position metadata fails closed. The
+        keeps the claim; malformed position metadata fails closed. The FILL
+        must name its position: without ``positionId`` the cross-check
+        cannot run and the claim fails closed to the broker-close path. The
         account check lives here, not in the callers, so no attribution path
         can invoke the metadata check without it.
         """
@@ -8519,25 +8570,28 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # of reducing it.
         if not is_exit_only_signal_metadata(metadata or {}):
             return False
-        if position_id is not None:
-            # A broker order id is not unique, so the resolved exit can still
-            # be the wrong owner: its recorded position id is the last check
-            # that it closed THIS position. A signal with none recorded
-            # cannot disprove the match and keeps the attribution.
-            try:
-                owner_position_id = self._requested_exit_position_id(metadata or {})
-            except ValueError:
-                # Malformed position metadata cannot disprove the match, but
-                # a corrupt exit signal must not claim the fill either:
-                # fail closed to the broker-close path.
-                return False
-            if owner_position_id is not None and owner_position_id != position_id:
-                return False
-        return True
+        if position_id is None:
+            # The fill names no position, so the recorded-position
+            # cross-check below cannot run: without it ANY exit signal of
+            # this account could claim a close on ANY position. Fail closed -
+            # the broker-close path flags ``no_position_id`` for the operator.
+            return False
+        # A broker order id is not unique, so the resolved exit can still
+        # be the wrong owner: its recorded position id is the last check
+        # that it closed THIS position. A signal with none recorded
+        # cannot disprove the match and keeps the attribution.
+        try:
+            owner_position_id = self._requested_exit_position_id(metadata or {})
+        except ValueError:
+            # Malformed position metadata cannot disprove the match, but
+            # a corrupt exit signal must not claim the fill either:
+            # fail closed to the broker-close path.
+            return False
+        return owner_position_id is None or owner_position_id == position_id
 
     async def _resolved_signal_owns_fill_order(
         self, signal_id: UUID, *, order_id: int | None
-    ) -> bool:
+    ) -> bool | None:
         """Whether the fill's broker order id proves the resolved signal owns it.
 
         Order identity, not the close marker, decides who a position-close
@@ -8553,6 +8607,12 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         order id - including a broker-created SL/TP order echoing the entry's
         ``clientOrderId`` - keeps the reroute to the exit claim and then the
         broker-close path.
+
+        Returns ``None`` when ownership is UNKNOWN rather than disproven: the
+        in-memory map missed AND the signal has no persisted ``broker_order_id``
+        to compare (a crash between the submit ack and the persist). The
+        caller must retain such a fill, never reroute it - ``False`` is
+        reserved for a proven mismatch.
         """
         if order_id is None:
             return False
@@ -8565,17 +8625,19 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 return UUID(str(mapped)) == signal_id
             except (ValueError, AttributeError, TypeError):
                 return False
-        persisted_order_id = await asyncio.to_thread(
-            get_live_signal_broker_order_id, str(signal_id)
-        )
-        if persisted_order_id != str(order_id):
-            return False
         account_id = await asyncio.to_thread(
             get_live_signal_account_id, str(signal_id)
         )
-        return account_id is not None and str(account_id) == str(
-            self.account_config_id
+        if account_id is None or str(account_id) != str(self.account_config_id):
+            # A signal on another account can never own this account's fill:
+            # disproven, not unknown.
+            return False
+        persisted_order_id = await asyncio.to_thread(
+            get_live_signal_broker_order_id, str(signal_id)
         )
+        if not persisted_order_id:
+            return None
+        return persisted_order_id == str(order_id)
 
     async def _position_close_exit_claim(
         self, signal_id: UUID, *, position_id: int | None
@@ -8885,6 +8947,30 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         and requeue the event for attribution. ``reason`` names the cause
         in the park log.
         """
+        deal_id = _deal_id_or_none(getattr(event, "deal", None))
+        if deal_id is not None:
+            # Coalesce redeliveries of the same deal: a flapping broker read
+            # re-parks the same fill on every reconcile pass, and without
+            # this the deque fills with duplicates until the budgeted
+            # fallback can exhaust EXECUTION_RETRY_LIMIT and end the
+            # listener. A deal id names exactly one fill, so skipping the
+            # duplicate loses nothing.
+            for parked_event in self._unresolved_execution_events:
+                if id(parked_event) not in self._budget_free_fill_event_ids:
+                    continue
+                if _deal_id_or_none(getattr(parked_event, "deal", None)) == deal_id:
+                    logger.info(
+                        "cTrader budget-free fill for this deal is already "
+                        "parked; not parking the redelivery again",
+                        extra={
+                            "data": {
+                                "account_id": self.ctid_trader_account_id,
+                                "deal_id": deal_id,
+                                "reason": reason,
+                            }
+                        },
+                    )
+                    return
         if len(self._unresolved_execution_events) >= UNRESOLVED_EXECUTION_EVENT_LIMIT:
             # Degenerate overflow: the deque is full, so fall back to the
             # budgeted path rather than dropping the fill.

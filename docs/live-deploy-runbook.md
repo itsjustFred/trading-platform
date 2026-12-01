@@ -1569,7 +1569,20 @@ from the broker. A transient read failure flags the deal once
 budget-free — it does not spend the retry budget that would otherwise end
 the listener; other unattributable causes still retain against the retry
 budget, and exhausting it raises the usual "broker reconciliation is
-required" error. An ambiguous opener (several opening orders on a netted
+required" error. Budget-free parks coalesce redeliveries of the same deal so
+a flapping read cannot fill the unresolved deque with duplicates.
+
+Two more retains join the same budget-free park. A fill whose order
+identity is **unknown** — the `clientOrderId` resolved a signal but the
+signal's `broker_order_id` was never persisted (crash between submit ack
+and persist) and the in-memory map missed — is flagged
+`fill_order_ownership_unverifiable` and parked rather than rerouted: on a
+netted book rerouting could book another deployment's entry fill as a
+synthetic close. If the order id is persisted later the next reconcile pass
+books the fill and the flag resolves; otherwise an operator must. And an
+exit claim now requires the fill to name its `positionId`: a close fill
+without one fails closed to the broker-close path, which flags
+`no_position_id`. An ambiguous opener (several opening orders on a netted
 book) or a proven-foreign close flags `ledger_reconciliation_required` and
 is retried by the reconcile pass, never guessed into a ledger.
 
