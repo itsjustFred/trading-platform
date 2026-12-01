@@ -8428,17 +8428,17 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         """Whether the persisted signal may claim a position-close fill.
 
         THE shared exit-claim predicate for every attribution path (#441,
-        #519): only an exit-only signal - the ledger's own definition,
-        ``is_exit_only_signal_metadata`` - whose recorded position id does
-        not disprove the match may own a fill that closes position volume. A
+        #519): the signal must live on THIS account, be an exit-only signal -
+        the ledger's own definition, ``is_exit_only_signal_metadata`` - and
+        have a recorded position id that does not disprove the match. A
         signal with no position id recorded cannot disprove the match and
-        keeps the claim; malformed position metadata fails closed.
-
-        Callers must establish ACCOUNT ownership themselves first: the
-        broker-order-id path resolves account-scoped ids already, while the
-        ``clientOrderId`` path checks ``get_live_signal_account_id`` before
-        calling this.
+        keeps the claim; malformed position metadata fails closed. The
+        account check lives here, not in the callers, so no attribution path
+        can invoke the metadata check without it.
         """
+        account_id = await asyncio.to_thread(get_live_signal_account_id, signal_id)
+        if account_id is None or str(account_id) != str(self.account_config_id):
+            return False
         metadata = await asyncio.to_thread(get_live_signal_metadata, signal_id)
         # The LEDGER's exit predicate, not a looser one: a fill attributed to
         # a signal the ledger counts as an entry would open quantity instead
@@ -8478,9 +8478,6 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         path, which resolves the position's real opener.
         """
         resolved = str(signal_id)
-        account_id = await asyncio.to_thread(get_live_signal_account_id, resolved)
-        if account_id is None or str(account_id) != str(self.account_config_id):
-            return None
         if not await self._exit_metadata_allows_position_close_claim(
             resolved, position_id=position_id
         ):
