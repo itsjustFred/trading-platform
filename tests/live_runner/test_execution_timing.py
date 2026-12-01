@@ -577,3 +577,17 @@ def test_every_execution_vocabulary_timeframe_has_a_fixed_bar_length():
         if tf != "tick" and timeframe_seconds(tf) is None
     }
     assert unsized == set()
+
+
+def test_variable_duration_set_is_the_shared_models_one():
+    """``execution_timing`` must refuse exactly the tokens
+    ``shared.models`` classifies as variable-duration - a private copy
+    would drift the day a second variable-duration store timeframe lands
+    (#489 pre-mortem)."""
+    from live_runner.signal_sources import execution_timing
+    from shared import models
+
+    assert (
+        execution_timing._VARIABLE_DURATION_TIMEFRAMES
+        is models.VARIABLE_DURATION_TIMEFRAMES
+    )
