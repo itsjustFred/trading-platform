@@ -546,6 +546,63 @@ def _published_first_ts(
     return None
 
 
+def _window_gap_extension(
+    *,
+    full: bool,
+    allow_gap: bool,
+    start: date | None,
+    end: date,
+    last_day: date | None,
+    first_day: date | None,
+) -> tuple[date | None, date | None]:
+    """``(extend_fetch_back_to, extend_fetch_end_to)`` for gap coverage.
+
+    Candle frames merge across the whole stored span, so a request that
+    does not touch the stored edges would publish across a hole. The
+    backward extension refetches the whole last stored day; the forward
+    one reaches ``first_day + 1`` — the whole first stored day — because
+    ``end`` is exclusive. ``full`` rebuilds keep the exact requested
+    window (the published-span check guards them) and ``allow_gap``
+    segmented stores (tick/S1 monthly files) tolerate gaps by design.
+    """
+    if full or allow_gap:
+        return None, None
+    if start is not None and last_day is not None and start > last_day:
+        return last_day, None
+    if first_day is not None and end <= first_day:
+        return None, first_day + timedelta(days=1)
+    return None, None
+
+
+def _window_fetch_start(
+    *,
+    full: bool,
+    start: date | None,
+    last_day: date | None,
+    gap_extend_from: date | None,
+    floor: date | None,
+) -> date:
+    """Fetch start: requested, gap-extended, stored edge or dataset floor."""
+    if full:
+        fetch_start = start or DATASET_START
+    elif gap_extend_from is not None:
+        fetch_start = gap_extend_from
+    elif start is not None:
+        fetch_start = start
+    elif last_day is None:
+        fetch_start = DATASET_START
+    else:
+        # Refetch the whole day containing the last bar: cheap, and covers
+        # bars Dukascopy published late for that day.
+        fetch_start = last_day
+    if floor is not None:
+        # The feed serves nothing before the instrument's ``start_tick``
+        # (clamped to ``DATASET_START``), so earlier requests clamp to it
+        # instead of fetching years of guaranteed-empty days.
+        fetch_start = max(fetch_start, floor)
+    return fetch_start
+
+
 def _symbol_window(
     manifest: dict,
     symbol: str,
@@ -577,50 +634,34 @@ def _symbol_window(
     published day so candle frames never publish across a hole, and logs
     the extension (#488 review). The mirror case — a requested ``end`` at
     or before the first published day — extends the fetch forward through
-    the first stored day for the same reason; ``full`` rebuilds keep the
-    exact requested window and rely on the published-span check instead.
+    the first stored day for the same reason.
     """
     entry = manifest.get(symbol) or {}
     last = _published_last_ts(entry, symbol, last_ts, m1_fallback)
     last_day = last.date() if last is not None else None
     first = _published_first_ts(entry, symbol, first_ts, m1_fallback)
     first_day = first.date() if first is not None else None
-    gap_extend_from: date | None = None
-    gap_extend_to: date | None = None
-    if not full and not allow_gap:
-        if (
-            start is not None
-            and last_day is not None
-            and start > last_day
-        ):
-            gap_extend_from = last_day
-        elif first_day is not None and end <= first_day:
-            # ``end`` is exclusive: reaching ``first_day + 1`` refetches the
-            # whole first stored day, mirroring the last-day refetch above.
-            gap_extend_to = first_day + timedelta(days=1)
-    if full:
-        fetch_start = start or DATASET_START
-    elif gap_extend_from is not None:
-        if log is not None:
-            log(
-                f"{symbol}: requested start {start} is after the last "
-                f"published bar ({last_day}); extending the fetch back to "
-                f"{last_day} to cover the gap"
-            )
-        fetch_start = gap_extend_from
-    elif start is not None:
-        fetch_start = start
-    elif last_day is None:
-        fetch_start = DATASET_START
-    else:
-        # Refetch the whole day containing the last bar: cheap, and covers
-        # bars Dukascopy published late for that day.
-        fetch_start = last_day
-    if floor is not None:
-        # The feed serves nothing before the instrument's ``start_tick``
-        # (clamped to ``DATASET_START``), so earlier requests clamp to it
-        # instead of fetching years of guaranteed-empty days.
-        fetch_start = max(fetch_start, floor)
+    gap_extend_from, gap_extend_to = _window_gap_extension(
+        full=full,
+        allow_gap=allow_gap,
+        start=start,
+        end=end,
+        last_day=last_day,
+        first_day=first_day,
+    )
+    fetch_start = _window_fetch_start(
+        full=full,
+        start=start,
+        last_day=last_day,
+        gap_extend_from=gap_extend_from,
+        floor=floor,
+    )
+    if gap_extend_from is not None and log is not None:
+        log(
+            f"{symbol}: requested start {start} is after the last "
+            f"published bar ({last_day}); extending the fetch back to "
+            f"{last_day} to cover the gap"
+        )
     fetch_end = end
     if gap_extend_to is not None:
         if log is not None:
