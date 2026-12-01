@@ -38,7 +38,7 @@ from shared.atomic_io import atomic_replace, write_parquet_atomically
 from shared.constants import (
     DATA_DIR,
     GRID_TIMEFRAME_ALIASES,
-    VALID_TIMEFRAMES,
+    STORE_TIMEFRAMES,
     normalize_timeframe,
 )
 
@@ -59,7 +59,7 @@ DEFAULT_SYMBOLS = ["XAUUSD", "SP500", "NAS100", "EURUSD", "USDJPY", "OIL"]
 # mn1 is excluded because data_tools/resample.py's TIMEFRAME_MAP has no monthly
 # rule; the Dukascopy pipeline resamples MN1 itself (#488).
 UNSUPPORTED_TIMEFRAMES = frozenset({"tick", "s1", "1w", "mn1"})
-TIMEFRAME_ORDER = [tf for tf in VALID_TIMEFRAMES if tf not in UNSUPPORTED_TIMEFRAMES]
+TIMEFRAME_ORDER = [tf for tf in STORE_TIMEFRAMES if tf not in UNSUPPORTED_TIMEFRAMES]
 # The CLI default is the served set, not a fourth copy of the same list.
 DEFAULT_TIMEFRAMES = list(TIMEFRAME_ORDER)
 SUPPORTED_TIMEFRAMES = frozenset(TIMEFRAME_ORDER)

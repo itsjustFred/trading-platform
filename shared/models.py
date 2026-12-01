@@ -33,7 +33,7 @@ from pydantic import (
 )
 
 from shared.atomic_io import write_text_atomically
-from shared.constants import VALID_TIMEFRAMES as _STORE_VALID_TIMEFRAMES
+from shared.constants import STORE_TIMEFRAMES
 from shared.paths import PathContainmentError, safe_join
 from shared.trailing import (
     validate_live_deployment_trailing_override,
@@ -647,7 +647,7 @@ def _execution_timeframe(tf: str) -> bool:
 
 _UNCLASSIFIED_TIMEFRAMES = tuple(
     tf
-    for tf in _STORE_VALID_TIMEFRAMES
+    for tf in STORE_TIMEFRAMES
     if tf not in _VARIABLE_DURATION_TIMEFRAMES and not _execution_timeframe(tf)
 )
 if _UNCLASSIFIED_TIMEFRAMES:
@@ -658,14 +658,14 @@ if _UNCLASSIFIED_TIMEFRAMES:
     )
 
 # Execution vocabulary, deliberately narrower than the store's
-# ``shared.constants.VALID_TIMEFRAMES``: monthly data is downloadable and
+# ``shared.constants.STORE_TIMEFRAMES``: monthly data is downloadable and
 # analysable but refused on the execution paths. THIS is the import
-# execution-path code must use - ``shared.constants.VALID_TIMEFRAMES``
+# execution-path code must use - ``shared.constants.STORE_TIMEFRAMES``
 # still contains the variable-duration tokens. Derived from the store set
 # so the two cannot silently drift; a test pins the exclusion.
 VALID_TIMEFRAMES = tuple(
     tf
-    for tf in _STORE_VALID_TIMEFRAMES
+    for tf in STORE_TIMEFRAMES
     if tf not in _VARIABLE_DURATION_TIMEFRAMES
 )
 

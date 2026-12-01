@@ -25,7 +25,9 @@ except ImportError:  # pragma: no cover - Windows
 # duration. Execution paths (live_runner, runner, risk, backtests) must
 # import ``VALID_TIMEFRAMES`` from ``shared.models`` instead, which
 # excludes the variable-duration tokens (#488); a test pins that split.
-VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1")
+# The distinct name is deliberate: ``STORE_TIMEFRAMES`` cannot be
+# mistaken for the execution vocabulary by a same-named import (#488).
+STORE_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1")
 VALID_DIRECTIONS = ("LONG", "SHORT")
 VALID_ENGINES = ("native", "lean", "pynecore")
 TIMEFRAME_ALIASES: dict[str, str] = {
@@ -50,7 +52,7 @@ TIMEFRAME_ALIASES: dict[str, str] = {
 # edited, and then they disagree silently, with the disagreement only observable as a
 # grid that accepts a timeframe one entry point normalises and the other does not.
 #
-# Every value must be in VALID_TIMEFRAMES, and every key in TIMEFRAME_ALIASES must be
+# Every value must be in STORE_TIMEFRAMES, and every key in TIMEFRAME_ALIASES must be
 # present here with the same target. `tests/test_grid_timeframe_set.py` asserts both.
 GRID_TIMEFRAME_ALIASES: dict[str, str] = {
     "m1": "1m",

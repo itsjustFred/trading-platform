@@ -36,7 +36,7 @@ from typing import Any, Mapping
 import pandas as pd
 
 from shared import venue_calendar
-from shared.constants import OHLCV_COLUMNS, VALID_TIMEFRAMES, normalize_timeframe
+from shared.constants import OHLCV_COLUMNS, STORE_TIMEFRAMES, normalize_timeframe
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ __all__ = [
     "write_manifest",
 ]
 
-_PLATFORM_TIMEFRAMES = frozenset(VALID_TIMEFRAMES)
+_PLATFORM_TIMEFRAMES = frozenset(STORE_TIMEFRAMES)
 
 #: OHLC side prefixes a frame may carry; every derived column set below
 #: comes from this one list so a new side cannot bypass validation.
@@ -238,7 +238,7 @@ def tf_token(timeframe: str) -> str:
     if normalized == "mn1":
         return "MN1"
     match = _TOKEN_RE.fullmatch(normalized)
-    if match is None:  # pragma: no cover - VALID_TIMEFRAMES guards this
+    if match is None:  # pragma: no cover - STORE_TIMEFRAMES guards this
         raise ValueError(f"Unknown OHLCV timeframe: {timeframe!r}")
     return f"{match.group(2).upper()}{match.group(1)}"
 
@@ -274,11 +274,11 @@ def platform_timeframe(token: str) -> str:
 
 
 # Every store timeframe must round-trip through the file-token spellings: a
-# new ``VALID_TIMEFRAMES`` entry needs its ``tf_token``/``platform_timeframe``
+# new ``STORE_TIMEFRAMES`` entry needs its ``tf_token``/``platform_timeframe``
 # case (like ``mn1``→``MN1``) or publishing raises mid-write with no token
 # (#488). Asserted at import so the vocabulary and the token grammar cannot
 # drift apart silently.
-for _tf in VALID_TIMEFRAMES:
+for _tf in STORE_TIMEFRAMES:
     if platform_timeframe(tf_token(_tf)) != _platform_timeframe(_tf):
         raise ValueError(
             f"OHLCV timeframe {_tf!r} does not round-trip through "

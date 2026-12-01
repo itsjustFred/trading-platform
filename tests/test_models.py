@@ -414,15 +414,15 @@ def test_execution_timeframes_are_store_set_minus_mn1() -> None:
     assert set(models.VALID_TIMEFRAMES) == {
         "tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w",
     }
-    assert "mn1" in constants.VALID_TIMEFRAMES
+    assert "mn1" in constants.STORE_TIMEFRAMES
     assert models._VARIABLE_DURATION_TIMEFRAMES == frozenset({"mn1"})  # noqa: SLF001
     assert set(models.VALID_TIMEFRAMES) == (
-        set(constants.VALID_TIMEFRAMES) - set(models._VARIABLE_DURATION_TIMEFRAMES)  # noqa: SLF001
+        set(constants.STORE_TIMEFRAMES) - set(models._VARIABLE_DURATION_TIMEFRAMES)  # noqa: SLF001
     )
 
 
 def test_execution_paths_import_timeframes_from_models_not_constants() -> None:
-    """``shared.constants.VALID_TIMEFRAMES`` is the STORE vocabulary and
+    """``shared.constants.STORE_TIMEFRAMES`` is the STORE vocabulary and
     still contains ``mn1``; execution-path modules must take the narrower
     ``shared.models.VALID_TIMEFRAMES`` or a variable-duration token can be
     treated as executable (#488)."""
@@ -438,7 +438,7 @@ def test_execution_paths_import_timeframes_from_models_not_constants() -> None:
             for match in re.finditer(
                 r"from\s+shared\.constants\s+import\s+([^#\n]+)", text
             ):
-                if re.search(r"\bVALID_TIMEFRAMES\b", match.group(1)):
+                if re.search(r"\b(?:VALID_TIMEFRAMES|STORE_TIMEFRAMES)\b", match.group(1)):
                     line = text[: match.start()].count("\n") + 1
                     offenders.append(f"{rel}:{line}")
             # The store vocabulary must not leak in by any other spelling:
@@ -453,12 +453,12 @@ def test_execution_paths_import_timeframes_from_models_not_constants() -> None:
                 offenders.append(f"{rel}:{line}")
             for match in re.finditer(
                 r"\b(?!models\b|shared\.models\b)[A-Za-z_][\w.]*"
-                r"\.VALID_TIMEFRAMES\b",
+                r"\.(?:VALID_TIMEFRAMES|STORE_TIMEFRAMES)\b",
                 text,
             ):
                 line = text[: match.start()].count("\n") + 1
                 offenders.append(f"{rel}:{line}")
     assert offenders == [], (
         "execution-path modules must import VALID_TIMEFRAMES from "
-        f"shared.models, not shared.constants: {offenders}"
+        f"shared.models, not shared.constants (STORE_TIMEFRAMES): {offenders}"
     )

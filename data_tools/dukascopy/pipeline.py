@@ -1658,7 +1658,10 @@ def update_dataset(
     ``timeframes`` scopes the run: candle timeframes rebuild from M1 fetches
     (M1 is always included as the resample base), ``tick``/``s1`` fetch
     hourly bi5 tick files and publish monthly segment files. ``None`` keeps
-    the weekly job's candle-only behaviour.
+    the weekly job's candle-only behaviour. Any NEW kwarg that changes what
+    is fetched or published must be added to ``SCOPED_FETCH_PARAMS`` (or the
+    non-scope list in ``test_update_dataset_kwargs_are_classified_scope_or_not``)
+    so the viewer's single-flight key cannot coalesce distinct requests (#488).
     """
     data_root = Path(data_root)
     src_dir = _source_dir(data_root)

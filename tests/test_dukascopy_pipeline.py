@@ -1984,6 +1984,30 @@ def test_supports_scoped_fetch_derives_from_update_dataset_signature():
     assert pipeline.supports_scoped_fetch() is expected
 
 
+def test_update_dataset_kwargs_are_classified_scope_or_not():
+    """Every ``update_dataset`` kwarg must be classified: either it is in
+    ``SCOPED_FETCH_PARAMS`` (the viewer's single-flight key honours it) or
+    it is in this explicit non-scope list. A new kwarg that changes what is
+    fetched/published but is added without a decision here fails this test —
+    otherwise the viewer would coalesce requests that differ in it (#488).
+    """
+    params = set(inspect.signature(pipeline.update_dataset).parameters) - {
+        "data_root"
+    }
+    scoped = set(pipeline.SCOPED_FETCH_PARAMS)
+    non_scoped = {
+        # Identity/scope already carried by dedicated key fields.
+        "symbols", "start", "end", "timeframes",
+        # Execution controls that do not change what is fetched.
+        "full", "bootstrap", "raw_dir", "fetcher", "tick_fetcher",
+        "concurrency", "log",
+    }
+    # ``timeframes`` lives in both views: it is a SCOPED_FETCH_PARAM and a
+    # dedicated key field — counted once, as scoped.
+    assert params == scoped | non_scoped
+    assert not (scoped - {"timeframes"}) & (non_scoped - {"timeframes"})
+
+
 def test_genesis_spelling_known_rejects_passthrough_spellings():
     """Spellings with no explicit alias-map entry are not "known": a new
     timeframe must add both map directions or requests in the genesis
@@ -2238,9 +2262,9 @@ def test_mn1_and_m30_resample_from_m1():
 
 
 def test_store_mn1_token_roundtrip(tmp_path):
-    from shared.constants import VALID_TIMEFRAMES
+    from shared.constants import STORE_TIMEFRAMES
 
-    assert "mn1" in VALID_TIMEFRAMES
+    assert "mn1" in STORE_TIMEFRAMES
     assert ohlcv_store.tf_token("mn1") == "MN1"
     assert ohlcv_store.platform_timeframe("MN1") == "mn1"
     path = ohlcv_store.data_path(tmp_path, "dukascopy", "EURUSD", "mn1")

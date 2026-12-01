@@ -64,7 +64,7 @@ def test_parse_csv_list():
 def test_valid_timeframes():
     """Test the timeframe set this tool actually serves.
 
-    The name moved. `VALID_TIMEFRAMES` is now the canonical set imported from
+    The name moved. `STORE_TIMEFRAMES` is now the canonical set imported from
     `shared.constants`, and what this downloader can serve is that set minus the
     timeframes it cannot produce - see `UNSUPPORTED_TIMEFRAMES` in the module. The
     assertion is unchanged in strength: still the exact seven.
