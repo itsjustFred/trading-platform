@@ -1245,6 +1245,40 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
                 existing
             ):
                 target[timeframe_key] = genesis
+
+    # The genesis file only covers a handful of instruments, but the feed
+    # registry knows the ``start_tick`` floor for all ~1600 of them — and
+    # the pipeline cannot serve anything earlier for ANY timeframe, since
+    # every output derives from M1/tick data bounded by it. Merge the
+    # registry in so coverage lookups and the start-date guard see the
+    # full feed instead of reporting "Not found" for unlisted instruments
+    # (#489). A file claim later than the floor is kept (the file asserts
+    # narrower coverage); an earlier one clamps up to the floor.
+    from data_tools.dukascopy import instruments as dukascopy_instruments
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import genesis_timeframe_spelling
+
+    coverage_timeframes = {
+        genesis_timeframe_spelling(token)
+        for token in dukascopy_pipeline.TIMEFRAME_WHITELIST
+    }
+    for inst in dukascopy_instruments.registry():
+        if inst.start_tick is None:
+            continue
+        floor = inst.start_tick.isoformat()
+        floor_key = _genesis_claim_key(floor)
+        symbol_data = normalized.setdefault(inst.symbol, {})
+        for timeframe in coverage_timeframes:
+            existing = symbol_data.get(timeframe)
+            if existing is None:
+                symbol_data[timeframe] = floor
+            else:
+                existing_key = _genesis_claim_key(existing)
+                # Rank-0 claims are ISO-parseable dates and order
+                # chronologically; rank-1 (unparseable) claims cannot be
+                # ordered against the floor, so they are kept untouched.
+                if existing_key[0] == 0 and floor_key > existing_key:
+                    symbol_data[timeframe] = floor
     return normalized
 
 

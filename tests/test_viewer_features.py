@@ -142,21 +142,24 @@ def test_get_dukascopy_genesis(viewer_client, tmp_path):
     assert resp.status_code == 200
     data = resp.json()
     assert data["source"] == "dukascopy"
+    # The registry's ``start_tick`` floor bounds every timeframe the
+    # pipeline can serve, so claims earlier than it clamp up and symbols
+    # missing from the file resolve from the registry (#489).
     assert data["coverage"] == {
         "EURUSD": {
-            "d1": {"available": True, "start": "1999-01-01"},
+            "d1": {"available": True, "start": "2003-05-04"},
             "s1": {"available": True, "start": "2003-05-04"},
             "h4": {"available": True, "start": "2003-05-04"},
         },
         "XAUUSD": {
-            "d1": {"available": True, "start": "1999-01-01"},
-            "s1": {"available": True, "start": "2003-05-04"},
-            "h4": {"available": True, "start": "2003-05-04"},
+            "d1": {"available": True, "start": "2003-05-05"},
+            "s1": {"available": True, "start": "2003-05-05"},
+            "h4": {"available": True, "start": "2003-05-05"},
         },
         "GBPUSD": {
-            "d1": {"available": False, "start": None},
-            "s1": {"available": False, "start": None},
-            "h4": {"available": False, "start": None},
+            "d1": {"available": True, "start": "2003-05-04"},
+            "s1": {"available": True, "start": "2003-05-04"},
+            "h4": {"available": True, "start": "2003-05-04"},
         },
     }
 
@@ -296,8 +299,45 @@ def test_get_dukascopy_genesis_returns_missing_timeframes_as_unavailable(
 
     coverage = resp.json()["coverage"]["EURUSD"]
     assert coverage["tick"] == {"available": True, "start": "2003-05-04"}
-    assert coverage["h4"] == {"available": False, "start": None}
-    assert coverage["m1"] == {"available": False, "start": None}
+    # h4/m1 are not in the runtime genesis file, but the instrument
+    # registry knows the feed floor, so coverage resolves from it (#489).
+    assert coverage["h4"] == {"available": True, "start": "2003-05-04"}
+    assert coverage["m1"] == {"available": True, "start": "2003-05-04"}
+
+
+def test_get_dukascopy_genesis_uses_full_instrument_registry(
+    viewer_client, tmp_path
+):
+    """Instruments absent from the genesis file still report coverage from
+    the registry's ``start_tick`` floor: the feed serves ~1600 instruments,
+    so "Not found" must mean unserved, not merely unlisted (#489)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "2003-05-04"},
+    }))
+
+    resp = viewer_client.get(
+        "/api/data/dukascopy/genesis"
+        "?symbols=EURGBP,BTCUSD,NOTASERVEDSYM&timeframes=m1,mn1,w1"
+    )
+    assert resp.status_code == 200
+    coverage = resp.json()["coverage"]
+
+    # EURGBP feed inception is 2003-08-03; BTCUSD's is 2017-05-07 — both
+    # come from the registry, not the three-symbol genesis file.
+    for timeframe in ("m1", "mn1", "w1"):
+        assert coverage["EURGBP"][timeframe] == {
+            "available": True,
+            "start": "2003-08-03",
+        }
+        assert coverage["BTCUSD"][timeframe] == {
+            "available": True,
+            "start": "2017-05-07",
+        }
+    # A spelling the registry does not serve stays honestly unavailable.
+    assert coverage["NOTASERVEDSYM"]["m1"] == {
+        "available": False,
+        "start": None,
+    }
 
 
 def test_data_check_endpoint_reports_availability_from_catalog(viewer_client, monkeypatch):
