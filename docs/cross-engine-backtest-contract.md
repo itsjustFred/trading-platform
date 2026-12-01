@@ -95,7 +95,8 @@ next open. The signal contract, all optional except `entries`:
   type without a usable level refuses loudly.
 - `entry_expiry_bars`: whole number ≥ 1 — the order dies after N bars.
   `entry_expiry_time`: ISO 8601 timestamp — the order dies at the first bar
-  whose timestamp reaches it. Both may be given (earliest wins); MARKET
+  whose timestamp reaches it; offset-aware values keep their instant and
+  naive values are read as UTC. Both may be given (earliest wins); MARKET
   orders ignore expiry.
 
 Fill semantics:

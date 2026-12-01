@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+import pandas as pd
+
 from shared.models import TradeExit
 
 
@@ -30,7 +32,7 @@ class Order:
     # ``created_index < i <= expires_index`` and on bars whose timestamp is
     # before ``expires_time``; either bound expiring drops the order.
     expires_index: int | None = None
-    expires_time: Any = None
+    expires_time: pd.Timestamp | None = None
     stop_loss: float | None = None
     stop_distance: float | None = None
     take_profit: float | None = None

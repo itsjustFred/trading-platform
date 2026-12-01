@@ -1438,9 +1438,7 @@ class TradeEngine:
         expiry_time_raw = self._entry_signal_raw(row, "entry_expiry_time")
         if expiry_time_raw is not None:
             try:
-                expires_time = pd.Timestamp(
-                    pd.to_datetime(expiry_time_raw, utc=True)
-                )
+                expires_time = pd.to_datetime(expiry_time_raw, utc=True)
             except (TypeError, ValueError) as exc:
                 raise ValueError(
                     f"entry_expiry_time must be an ISO 8601 timestamp, "
