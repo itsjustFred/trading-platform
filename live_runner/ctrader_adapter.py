@@ -8413,14 +8413,33 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     resolved = exit_owners[0]
         if not resolved:
             return None
-        metadata = await asyncio.to_thread(
-            get_live_signal_metadata, str(resolved)
-        )
+        if not await self._exit_metadata_allows_position_close_claim(
+            str(resolved), position_id=position_id
+        ):
+            return None
+        try:
+            return UUID(str(resolved))
+        except (ValueError, AttributeError, TypeError):
+            return None
+
+    async def _exit_metadata_allows_position_close_claim(
+        self, signal_id: str, *, position_id: int | None
+    ) -> bool:
+        """Whether the persisted signal may claim a position-close fill.
+
+        THE shared exit-claim predicate for every attribution path (#441,
+        #519): only an exit-only signal - the ledger's own definition,
+        ``is_exit_only_signal_metadata`` - whose recorded position id does
+        not disprove the match may own a fill that closes position volume. A
+        signal with no position id recorded cannot disprove the match and
+        keeps the claim; malformed position metadata fails closed.
+        """
+        metadata = await asyncio.to_thread(get_live_signal_metadata, signal_id)
         # The LEDGER's exit predicate, not a looser one: a fill attributed to
         # a signal the ledger counts as an entry would open quantity instead
         # of reducing it.
         if not is_exit_only_signal_metadata(metadata or {}):
-            return None
+            return False
         if position_id is not None:
             # A broker order id is not unique, so the resolved exit can still
             # be the wrong owner: its recorded position id is the last check
@@ -8432,13 +8451,10 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 # Malformed position metadata cannot disprove the match, but
                 # a corrupt exit signal must not claim the fill either:
                 # fail closed to the broker-close path.
-                return None
+                return False
             if owner_position_id is not None and owner_position_id != position_id:
-                return None
-        try:
-            return UUID(str(resolved))
-        except (ValueError, AttributeError, TypeError):
-            return None
+                return False
+        return True
 
     async def _position_close_exit_claim(
         self, signal_id: UUID, *, position_id: int | None
@@ -8452,8 +8468,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         while the broker cumulative cap swallows the close until the next
         reconnect. The rule ``_exit_signal_uuid_for_order_id`` applies to
         broker order ids applies here too: only an exit-only signal of THIS
-        account, whose recorded position id does not disprove the match, may
-        claim a position-close fill. Anything else returns ``None`` so the
+        account may claim the fill. Anything else returns ``None`` so the
         caller takes the exit order-id fallback and then the broker-close
         path, which resolves the position's real opener.
         """
@@ -8461,18 +8476,10 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         account_id = await asyncio.to_thread(get_live_signal_account_id, resolved)
         if account_id is None or str(account_id) != str(self.account_config_id):
             return None
-        metadata = await asyncio.to_thread(get_live_signal_metadata, resolved)
-        if not is_exit_only_signal_metadata(metadata or {}):
+        if not await self._exit_metadata_allows_position_close_claim(
+            resolved, position_id=position_id
+        ):
             return None
-        if position_id is not None:
-            # Same last check as the order-id path: a recorded position id
-            # that disagrees disproves the match; none recorded cannot.
-            try:
-                owner_position_id = self._requested_exit_position_id(metadata or {})
-            except ValueError:
-                return None
-            if owner_position_id is not None and owner_position_id != position_id:
-                return None
         return signal_id
 
     def _close_position_fill_pending(self, *, order: Any | None, deal: Any | None) -> bool:
