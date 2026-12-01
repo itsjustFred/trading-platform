@@ -10,11 +10,11 @@ verifizieren, bis Trade-Listen und Stats (nahezu) identisch sind.
 | Quelle | EURUSD H1 | NAS100 M15 | SP500 M1 |
 |---|---|---|---|
 | MT5-Tester-Logs (USD-Runs, deals) | 492 / +22.080,69 / WR 45,1 % | 597 / +51.682,60 / WR 43,6 % | 512 / +47.379,01 / WR 45,5 % |
-| XLSX-Reports (EUR-Runs, inkl. Swaps) | 492 / +21.868,81 / PF 1,197557 / Sharpe 2,71 | 597 / +43.791,14 / PF 1,341993 / Sharpe 4,68 | 512 / +39.255,92 / PF 1,352901 / Sharpe 4,60 |
+| HTML-Reports (EUR-Runs, inkl. Swaps) | 492 / +21.868,81 / PF 1,197557 / Sharpe 2,71 | 597 / +43.791,14 / PF 1,341993 / Sharpe 4,68 | 512 / +39.255,92 / PF 1,352901 / Sharpe 4,60 |
 | M1-CSVs (gleiche Ticks wie Tester) | 20.02.–02.04.26 | 20.03.–01.05.26 | 20.03.–15.05.26 |
 
 Kontrakte (auf den Cent verifiziert): EURUSD 1 Lot = 100.000, Indices 1 Lot = 1.
-XLSX = EUR-Account (500 € Risk, Swaps, USD→EUR-Konvertierung), Logs = USD-Runs.
+HTML-Reports = EUR-Account (500 € Risk, Swaps, USD→EUR-Konvertierung), Logs = USD-Runs.
 
 Reproduktion der Referenz-Seite (vom Repo-Root aufrufen):
 
@@ -31,7 +31,7 @@ mit Exit-Code 2 und Meldung auf stderr ab. Das Skript lässt sich auch aus
 `audit/` heraus mit relativem Pfad aufrufen.
 
 (Skript failt laut bei jeder Inkonsistenz: Deal-Sequenz, Volumen-Paarung,
-Final-Balance-Delta, XLSX↔Log-Keys.)
+Final-Balance-Delta, Report↔Log-Keys.)
 
 ## Platform-Backtests (exakte MT5-Daily-ATR injiziert, sonst andere ATR-Historie)
 
@@ -161,7 +161,7 @@ Fenster mit Wochenend-Zeilen verseucht ist) – erst zusammen wird der ATR exakt
 
 ### Gleicher Bug außerhalb dieser Strategie
 
-`validation/statistics/cross_platform.py` las die MT5-XLSX-Zeiten als
+`validation/statistics/cross_platform.py` las die MT5-Report-Zeiten als
 `Europe/Athens`; für diese Broker-Historie ist das 2018–2023 für Indizes im
 Sommer und ab 2024-04 in den US-only-DST-Wochen falsch (1 h, betroffen sind
 389/1024 SP500-, 392/1194 NAS100- und 18/984 EURUSD-Zeitstempel der Reports).

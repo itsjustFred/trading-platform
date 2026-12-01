@@ -454,7 +454,7 @@ def _build_trades(
         risk_unit_value = _price_unit_value(symbol, entry_row["timestamp"], conversion, account_currency)
         # Bug-3b-Fix: MT5-Tick-Sizing (.mq5 Z.389) + Broker-Clamp, statt
         # contract/rate-Näherung (für USD identisch, für NAS100/EUR belegt:
-        # Tick-statisch 31 Lots wie XLSX statt 37 via contract/rate).
+        # Tick-statisch 31 Lots wie der MT5-Report statt 37 via contract/rate).
         if risk_stop_distance > 0:
             qty = _round_mt5_lots(symbol, _mt5_raw_lots(symbol, fixed_risk_amount, risk_stop_distance))
         else:

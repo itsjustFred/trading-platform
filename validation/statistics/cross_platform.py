@@ -13,8 +13,8 @@ report was produced on instead of assuming a fixed timezone.
 from __future__ import annotations
 
 import json
+import logging
 import math
-import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,7 +23,9 @@ from typing import Any
 import pandas as pd
 
 from shared.models import BacktestResult
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
+
+logger = logging.getLogger(__name__)
 
 AUDIT_METRICS = ("trade_count", "win_rate", "net_profit", "cagr", "sharpe_ratio")
 REFERENCE_RISK_FREE_RATE = 0.0
@@ -76,19 +78,19 @@ def build_comparison_matrix(
     mt5_cases = [
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_sp500_m1",
-            reference_path=ivb_reference_dir / "SP500_M1.xlsx",
+            reference_path=ivb_reference_dir / "SP500_M1.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_sp500_m1.json",
             broker_clock="dukascopy_mt5_index",
         ),
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_eurusd_h1",
-            reference_path=ivb_reference_dir / "EURUSD_H1.xlsx",
+            reference_path=ivb_reference_dir / "EURUSD_H1.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_eurusd_h1.json",
             broker_clock="dukascopy_mt5_forex",
         ),
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_nas100_m15",
-            reference_path=ivb_reference_dir / "NAS100_M15.xlsx",
+            reference_path=ivb_reference_dir / "NAS100_M15.htm",
             platform_path=platform_data_dir / "intraday_volatility_breakout_nas100_m15.json",
             broker_clock="dukascopy_mt5_index",
         ),
@@ -118,10 +120,8 @@ def build_comparison_matrix(
 
 
 def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
-    reference = MT5XLSXImporter().load(case.reference_path, broker_clock=case.broker_clock)
-    reference_stats = _normalize_mt5_stats(
-        reference.stats, case.reference_path, reference.raw_metadata
-    )
+    reference = MT5HTMLImporter().load(case.reference_path, broker_clock=case.broker_clock)
+    reference_stats = _normalize_mt5_stats(reference.stats, reference.raw_metadata)
     platform_stats = _load_platform_stats(
         case.platform_path, risk_free_rate=REFERENCE_RISK_FREE_RATE
     )
@@ -148,7 +148,7 @@ def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
     )
     row = _row_payload(
         case_id=case.case_id,
-        reference_framework="mt5_xlsx",
+        reference_framework="mt5_html",
         reference_path=case.reference_path,
         platform_path=case.platform_path,
         reference_stats=reference_stats,
@@ -165,7 +165,7 @@ def _build_mt5_row(case: MT5ComparisonCase) -> dict[str, Any]:
             ),
             (
                 "MT5 CAGR is derived from report period, initial deposit and "
-                "net profit because the XLSX summary omits CAGR."
+                "net profit because the MT5 report summary omits CAGR."
             ),
             (
                 "Sharpe parity applies the platform's trading-day filtering "
@@ -276,7 +276,7 @@ def _realized_exit_sharpe_ratio(
     """Platform Sharpe formula applied to a trade list's realized exits.
 
     Neither side of the parity check carries a like-for-like equity graph
-    (the MT5 XLSX report has none at all, and the platform artifact's curve
+    (the MT5 HTML report has none at all, and the platform artifact's curve
     is mark-to-market), so the curve is rebuilt
     from the trade list: initial capital plus cumulative net PnL booked at
     each position's last exit — the same realized-equity evidence the trade
@@ -449,13 +449,24 @@ def _metric_delta(
 
 def _normalize_mt5_stats(
     stats: dict[str, Any],
-    reference_path: Path,
     raw_metadata: dict[str, Any],
 ) -> dict[str, float | None]:
     normalized = _normalize_reference_stats(stats)
     meta = raw_metadata.get("parsed_meta", {}) if isinstance(raw_metadata, dict) else {}
     initial_capital = _safe_float(meta.get("initial_capital"))
-    period = _extract_mt5_period(reference_path)
+    period = _meta_report_period(meta)
+    if (
+        normalized["cagr"] is None
+        and initial_capital
+        and normalized["net_profit"] is not None
+        and period is None
+    ):
+        # Every other CAGR input is present but the report period is not:
+        # the row will silently lack CAGR, so make the gap observable.
+        logger.warning(
+            "MT5 reference has no parsed report_period; CAGR cannot be "
+            "derived and will be absent from the parity matrix."
+        )
     if (
         normalized["cagr"] is None
         and initial_capital
@@ -514,23 +525,46 @@ def _load_platform_stats(
     return normalized
 
 
-def _extract_mt5_period(path: Path) -> tuple[datetime, datetime] | None:
-    try:
-        df = pd.read_excel(path, sheet_name=0, header=None, nrows=12, dtype=object)
-    except Exception:
+def _meta_report_period(meta: Any) -> tuple[datetime, datetime] | None:
+    """Read the period the importer already parsed into ``parsed_meta``."""
+    if not isinstance(meta, dict):
         return None
+    period = meta.get("report_period")
+    if period is None:
+        # MT5 imports always write report_period; its absence means a
+        # stored/hand-built reference predates the field — CAGR cannot be
+        # derived, so make the gap observable.
+        logger.warning("parsed_meta has no report_period; CAGR skipped")
+        return None
+    if not isinstance(period, dict):
+        # The importer stores {"start","end"} ISO strings; anything else is
+        # a contract drift — make it observable instead of dropping CAGR
+        # silently.
+        logger.warning(
+            "parsed_meta.report_period has unexpected shape %r; CAGR skipped",
+            type(period).__name__,
+        )
+        return None
+    try:
+        start = _iso_to_utc(period["start"])
+        end = _iso_to_utc(period["end"])
+    except (KeyError, TypeError, ValueError):
+        logger.warning(
+            "parsed_meta.report_period %r is not parseable as "
+            "{start,end} ISO dates; CAGR skipped",
+            period,
+        )
+        return None
+    return start, end
 
-    pattern = re.compile(r"\((\d{4}\.\d{2}\.\d{2})\s*-\s*(\d{4}\.\d{2}\.\d{2})\)")
-    for value in df.to_numpy().ravel():
-        if value is None or (isinstance(value, float) and math.isnan(value)):
-            continue
-        match = pattern.search(str(value))
-        if not match:
-            continue
-        start = datetime.strptime(match.group(1), "%Y.%m.%d").replace(tzinfo=timezone.utc)
-        end = datetime.strptime(match.group(2), "%Y.%m.%d").replace(tzinfo=timezone.utc)
-        return start, end
-    return None
+
+def _iso_to_utc(value: Any) -> datetime:
+    """Parse an ISO timestamp to UTC, converting aware values instead of
+    re-labelling them (the importer stores naive UTC dates)."""
+    parsed = datetime.fromisoformat(str(value))
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc)
+    return parsed.replace(tzinfo=timezone.utc)
 
 
 def _safe_float(value: Any) -> float | None:

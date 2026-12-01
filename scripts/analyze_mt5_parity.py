@@ -59,7 +59,7 @@ from scripts.regenerate_mt5_parity_artifacts import (
 )
 from shared.broker_clock import BrokerClock, resolve_broker_clock
 from strategies.intraday_volatility_breakout.intraday_volatility_breakout import generate_signals
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 from validation.reference import resolve_initial_capital
 
 
@@ -71,9 +71,9 @@ class CasePaths:
 
 
 MT5_REPORTS = {
-    "EURUSD_H1": Path("strategies/intraday_volatility_breakout/reference/EURUSD_H1.xlsx"),
-    "NAS100_M15": Path("strategies/intraday_volatility_breakout/reference/NAS100_M15.xlsx"),
-    "SP500_M1": Path("strategies/intraday_volatility_breakout/reference/SP500_M1.xlsx"),
+    "EURUSD_H1": Path("strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm"),
+    "NAS100_M15": Path("strategies/intraday_volatility_breakout/reference/NAS100_M15.htm"),
+    "SP500_M1": Path("strategies/intraday_volatility_breakout/reference/SP500_M1.htm"),
 }
 
 
@@ -111,7 +111,7 @@ def _broker_clock(label: str) -> BrokerClock:
 
 def _load_reference(label: str, path: Path) -> Any:
     """Read an MT5 report on the broker clock its comparison case ran on."""
-    return MT5XLSXImporter().load(path, broker_clock=_broker_clock(label))
+    return MT5HTMLImporter().load(path, broker_clock=_broker_clock(label))
 
 
 def _load_platform(path: Path) -> dict[str, Any]:

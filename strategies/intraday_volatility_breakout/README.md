@@ -89,9 +89,9 @@ Nicht vorhanden.
 | `Magic_Number` | int | 123456 | Magic Number für Order-Zuordnung |
 
 ## Dateninputs / Backtest-Reports
-Die XLSX-Reports des Vergleichs referenzieren folgende Haupt-Timeframes:
+Die HTML-Reports des Vergleichs referenzieren folgende Haupt-Timeframes:
 
-| Report/Symbol | Haupt-Timeframe (XLSX) | ATR-Quelle (EA) | Confirmation TF |
+| Report/Symbol | Haupt-Timeframe (HTML) | ATR-Quelle (EA) | Confirmation TF |
 |---------------|------------------------|-----------------|-----------------|
 | EURUSD | H1 | PERIOD_D1 | M15 (falls `Use_Candle_Close=true`) |
 | NAS100 | M15 | PERIOD_D1 | M15 |
