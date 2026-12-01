@@ -36,7 +36,7 @@ from typing import Any, Mapping
 import pandas as pd
 
 from shared import venue_calendar
-from shared.constants import OHLCV_COLUMNS, VALID_TIMEFRAMES, normalize_timeframe
+from shared.constants import OHLCV_COLUMNS, STORE_TIMEFRAMES, normalize_timeframe
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ __all__ = [
     "write_manifest",
 ]
 
-_PLATFORM_TIMEFRAMES = frozenset(VALID_TIMEFRAMES)
+_PLATFORM_TIMEFRAMES = frozenset(STORE_TIMEFRAMES)
 
 #: OHLC side prefixes a frame may carry; every derived column set below
 #: comes from this one list so a new side cannot bypass validation.
@@ -92,7 +92,7 @@ _VALUE_CHECKED_COLUMNS = _OHLC_PRICE_COLUMNS | frozenset(
 
 #: File-token spellings, derived from the platform timeframe strings so the
 #: two can never disagree: ``1m``→``M1``, ``1h``→``H1``, ``1w``→``W1``,
-#: ``tick``→``TICK``, ``s1``→``S1``.
+#: ``tick``→``TICK``, ``s1``→``S1``, ``mn1``→``MN1``.
 _TOKEN_RE = re.compile(r"^(\d+)([mhdw])$")
 _TOKEN_UNIT = {"m": "m", "h": "h", "d": "d", "w": "w"}
 _FILE_TOKEN_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -150,6 +150,14 @@ class DatasetEntry:
     #: Read-only mapping (entries are cached process-wide); excluded from
     #: equality/hash.
     file_stats: Mapping[str, tuple[int, str, str]] = field(
+        default_factory=lambda: MappingProxyType({}), compare=False
+    )
+    #: ``filename -> column names`` as declared in the manifest (writers
+    #: record the schema at publish time) so listings can report columns -
+    #: e.g. the two-sided ``bid_*``/``ask_*`` marker - without opening the
+    #: parquet files. Files written before this field existed simply have
+    #: no entry. Read-only mapping; excluded from equality/hash.
+    file_columns: Mapping[str, tuple[str, ...]] = field(
         default_factory=lambda: MappingProxyType({}), compare=False
     )
 
@@ -210,6 +218,16 @@ def manifest_path(data_root: str | Path, source: str) -> Path:
     return source_dir(data_root, source) / _MANIFEST_FILENAME
 
 
+def temp_sibling(path: Path) -> Path:
+    """Publish-temp sibling of ``path``: ``.<name>.<pid>.tmp``.
+
+    The pid-in-name contract is shared with the Dukascopy pipeline's
+    orphan-temp cleanup (``data_tools/dukascopy/pipeline.py``
+    ``_TMP_PID_RE``); both sides pin it at import time (#488).
+    """
+    return path.with_name(f".{path.name}.{os.getpid()}.tmp")
+
+
 def tf_token(timeframe: str) -> str:
     """Platform timeframe string → file token (``1h`` → ``H1``)."""
     normalized = _platform_timeframe(timeframe)
@@ -217,8 +235,10 @@ def tf_token(timeframe: str) -> str:
         return "TICK"
     if normalized == "s1":
         return "S1"
+    if normalized == "mn1":
+        return "MN1"
     match = _TOKEN_RE.fullmatch(normalized)
-    if match is None:  # pragma: no cover - VALID_TIMEFRAMES guards this
+    if match is None:  # pragma: no cover - STORE_TIMEFRAMES guards this
         raise ValueError(f"Unknown OHLCV timeframe: {timeframe!r}")
     return f"{match.group(2).upper()}{match.group(1)}"
 
@@ -236,6 +256,8 @@ def platform_timeframe(token: str) -> str:
         result = "tick"
     elif text == "S1":
         result = "s1"
+    elif text == "MN1":
+        result = "mn1"
     else:
         match = _FILE_TOKEN_RE.fullmatch(text)
         if match is None:
@@ -249,6 +271,20 @@ def platform_timeframe(token: str) -> str:
         result = candidate
     _PLATFORM_TF_CACHE[text] = result
     return result
+
+
+# Every store timeframe must round-trip through the file-token spellings: a
+# new ``STORE_TIMEFRAMES`` entry needs its ``tf_token``/``platform_timeframe``
+# case (like ``mn1``→``MN1``) or publishing raises mid-write with no token
+# (#488). Asserted at import so the vocabulary and the token grammar cannot
+# drift apart silently.
+for _tf in STORE_TIMEFRAMES:
+    if platform_timeframe(tf_token(_tf)) != _platform_timeframe(_tf):
+        raise ValueError(
+            f"OHLCV timeframe {_tf!r} does not round-trip through "
+            "tf_token/platform_timeframe; add its file-token spelling"
+        )
+del _tf
 
 
 def data_path(
@@ -362,7 +398,7 @@ def write_manifest(
     """Atomically replace ``<source>/manifest.json`` (temp file + replace)."""
     path = manifest_path(data_root, source)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = temp_sibling(path)
     tmp.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -538,6 +574,22 @@ def _dataset_entries_for_symbol(
     return entries
 
 
+def _segment_file_stats(
+    file_meta: Any,
+) -> tuple[int, str, str, tuple[str, ...] | None]:
+    """Row count, first/last timestamps and declared columns for one file."""
+    file_rows, file_first, file_last = _file_stat(file_meta)
+    declared_columns = (
+        file_meta.get("columns") if isinstance(file_meta, Mapping) else None
+    )
+    columns = (
+        tuple(str(c) for c in declared_columns)
+        if isinstance(declared_columns, (list, tuple))
+        else None
+    )
+    return file_rows, file_first, file_last, columns
+
+
 def _dataset_entry_for_timeframe(
     src: str,
     symbol: str,
@@ -553,13 +605,18 @@ def _dataset_entry_for_timeframe(
     firsts: list = []
     lasts: list = []
     file_stats: dict[str, tuple[int, str, str]] = {}
+    file_columns: dict[str, tuple[str, ...]] = {}
     canonical_name = f"{symbol}_{tf_token(timeframe)}.parquet"
     preferred: Path | None = None
     paths: list[Path] = []
     for filename in sorted(names):
-        file_rows, file_first, file_last = _file_stat(files[filename])
+        file_rows, file_first, file_last, columns = _segment_file_stats(
+            files[filename]
+        )
         rows += file_rows
         file_stats[filename] = (file_rows, file_first, file_last)
+        if columns is not None:
+            file_columns[filename] = columns
         path = Path(f"{path_prefix}{filename}")
         paths.append(path)
         if filename == canonical_name:
@@ -583,6 +640,7 @@ def _dataset_entry_for_timeframe(
         last=last,
         segments=tuple(paths),
         file_stats=MappingProxyType(file_stats),
+        file_columns=MappingProxyType(file_columns),
     )
 
 
@@ -1309,7 +1367,7 @@ def write_frame(
     checked, timestamps = _validate_write_frame(frame)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = temp_sibling(path)
     try:
         checked.to_parquet(tmp, index=False)
         os.replace(tmp, path)
@@ -1333,6 +1391,10 @@ def write_frame(
             "rows": len(checked),
             "first": str(timestamps.min()),
             "last": str(timestamps.max()),
+            # Manifest-driven listings report the schema (e.g. the viewer's
+            # two-sided ``bid_*``/``ask_*`` marker) without opening the
+            # parquet - the whole point of #507's manifest fast path.
+            "columns": [str(c) for c in checked.columns],
         }
         meta["asset_class"] = str(asset_class or "").strip().lower()
         meta["region"] = str(region or "").strip().lower()
@@ -1379,6 +1441,13 @@ def register_file(
 
     rows = _parquet_row_count(target)
     bounds = timestamp_bounds(target)
+    columns: list[str] = []
+    try:
+        import pyarrow.parquet as pq
+
+        columns = [str(c) for c in pq.ParquetFile(str(target)).schema_arrow.names]
+    except Exception:  # noqa: BLE001 - schema is advisory; rows/bounds already guard
+        columns = []
     with manifest_update_lock(data_root, src):
         # See write_frame: the cached manifest payload must not be mutated.
         manifest = copy.deepcopy(dict(_manifest_payload(data_root, src)))
@@ -1394,6 +1463,7 @@ def register_file(
             "rows": rows or 0,
             "first": bounds[0].isoformat() if bounds else "",
             "last": bounds[1].isoformat() if bounds else "",
+            "columns": columns,
         }
         meta["asset_class"] = str(asset_class or "").strip().lower()
         meta["region"] = str(region or "").strip().lower()

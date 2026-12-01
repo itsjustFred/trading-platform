@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Awaitable, BinaryIO, Callable, Literal, NamedTuple
@@ -415,8 +415,6 @@ def _register_job(job_id: str, job: dict[str, Any]) -> None:
 
 _refresh_catalog = legacy_viewer._refresh_catalog
 _LEGACY_START_DATA_TASK = legacy_viewer._start_data_task
-_LEGACY_START_DUKASCOPY_TASK = legacy_viewer._start_dukascopy_task
-_LEGACY_START_JFOREX_TASK = legacy_viewer._start_jforex_task
 _create_task_record = legacy_viewer._create_task_record
 _set_task_status = legacy_viewer._set_task_status
 _update_task_progress = legacy_viewer._update_task_progress
@@ -565,39 +563,6 @@ async def _prewarm_tasks_cache_background() -> None:
         logger.warning("Task cache prewarm failed: %s", exc)
 
 
-async def _prewarm_jforex_jvm_background() -> None:
-    try:
-        from data_tools.downloaders import jforex_dl
-
-        # Called directly, NOT via asyncio.to_thread: JPype requires the JVM to
-        # be started from the main thread, and this coroutine already runs there
-        # because the lifespan schedules it with asyncio.create_task. Handing it
-        # to a worker thread starts the JVM off the main thread, and JPype's
-        # atexit shutdown then deadlocks - the process hangs forever after the
-        # tests report success, holding its RAM. Verified both directions: a
-        # main-thread start exits in ~1s, a worker-thread start hangs, and a
-        # main-thread shutdownJVM() does not rescue a worker-thread start.
-        # Losing the ~1s of loop blocking is the point: it is a background task,
-        # so the server is not delayed by it.
-        jforex_dl.prewarm_jvm()
-        logger.info("JVM prewarmed for JForex")
-    except ImportError:
-        logger.info("JPype not available, JForex disabled")
-    except RuntimeError as exc:
-        message = str(exc).lower()
-        if (
-            "jpype is required" in message
-            or "failed to import 'com.dukascopy'" in message
-            or "jforex sdk classpath" in message
-            or "failed to start jvm" in message
-        ):
-            logger.info("JPype not available, JForex disabled")
-            return
-        logger.warning("JForex JVM prewarm failed: %s", exc)
-    except Exception as exc:
-        logger.warning("JForex JVM prewarm failed: %s", exc)
-
-
 def _run_coroutine_sync(coroutine_factory: Callable[[], Any]) -> Any:
     """Drive an async helper from sync code without `asyncio.run()`.
 
@@ -710,7 +675,6 @@ async def lifespan(app: FastAPI):
     backtests_meta_prewarm_task = asyncio.create_task(_prewarm_backtest_metadata_background())
     portfolios_meta_prewarm_task = asyncio.create_task(_prewarm_portfolio_metadata_background())
     task_cache_prewarm_task = asyncio.create_task(_prewarm_tasks_cache_background())
-    jforex_jvm_prewarm_task = asyncio.create_task(_prewarm_jforex_jvm_background())
     live_market_data_sync_task = asyncio.create_task(_sync_live_market_data_stream_background())
     app.state.json_migration_task = json_migration_task
     app.state.data_views_prewarm_task = data_views_prewarm_task
@@ -719,7 +683,6 @@ async def lifespan(app: FastAPI):
     app.state.backtests_meta_prewarm_task = backtests_meta_prewarm_task
     app.state.portfolios_meta_prewarm_task = portfolios_meta_prewarm_task
     app.state.task_cache_prewarm_task = task_cache_prewarm_task
-    app.state.jforex_jvm_prewarm_task = jforex_jvm_prewarm_task
     app.state.live_market_data_sync_task = live_market_data_sync_task
     await asyncio.to_thread(
         mark_background_tasks_interrupted,
@@ -743,7 +706,6 @@ async def lifespan(app: FastAPI):
             backtests_meta_prewarm_task,
             portfolios_meta_prewarm_task,
             task_cache_prewarm_task,
-            jforex_jvm_prewarm_task,
             live_market_data_sync_task,
         ):
             if not task.done():
@@ -756,7 +718,6 @@ async def lifespan(app: FastAPI):
             backtests_meta_prewarm_task,
             portfolios_meta_prewarm_task,
             task_cache_prewarm_task,
-            jforex_jvm_prewarm_task,
             live_market_data_sync_task,
         ):
             with suppress(asyncio.CancelledError):
@@ -1581,6 +1542,7 @@ _DATA_SYMBOL_METADATA_KEYS = {
     "sources",
     "asset_class",
     "asset_classes",
+    "columns",
     "last_updated",
     "validation",
     "warning_message",
@@ -4259,17 +4221,132 @@ def _discard_coalesced_download_registration(task_id: str) -> None:
         )
 
 
+def _dukascopy_scope_identity(
+    identity: dict[str, Any],
+    dukascopy_pipeline: Any,
+    dukascopy_scoped: bool,
+) -> dict[str, Any]:
+    """Single-flight scope fields, derived from ``SCOPED_FETCH_PARAMS`` (#488).
+
+    Every field the pipeline's ``update_dataset`` honours must participate
+    in the key, so the field set is read from ``SCOPED_FETCH_PARAMS`` — not
+    hard-coded — and each value is normalised from the parameter's declared
+    default (``bool`` flags coerce with ``bool()``, string/``None`` fields
+    with ``str()``). ``timeframes`` is excluded: it is already a top-level
+    genesis-normalized key. When the pipeline does not honour scoped
+    fetching yet, every field collapses to its type-empty so differently
+    scoped requests still share one key.
+    """
+    import inspect
+
+    params = inspect.signature(dukascopy_pipeline.update_dataset).parameters
+    scope: dict[str, Any] = {}
+    for param_name in dukascopy_pipeline.SCOPED_FETCH_PARAMS:
+        if param_name == "timeframes":
+            continue
+        default = params[param_name].default if param_name in params else None
+        if not dukascopy_scoped:
+            scope[param_name] = _dukascopy_scope_default(default)
+            continue
+        scope[param_name] = _dukascopy_scope_value(identity, param_name, default)
+    return scope
+
+
+def _dukascopy_scope_default(default: Any) -> Any:
+    """Type-empty scope value used when scoped fetching is unsupported."""
+    if isinstance(default, bool):
+        return False
+    if isinstance(default, str) or default is None:
+        return ""
+    return None
+
+
+def _dukascopy_scope_value(identity: dict[str, Any], param_name: str, default: Any) -> Any:
+    """Normalise one request field the way ``update_dataset`` declares it."""
+    value = identity.get(param_name)
+    if param_name == "price_type":
+        value = value or identity.get("offer_side")
+    if isinstance(default, bool):
+        return bool(value)
+    if isinstance(default, str) or default is None:
+        return str(value or "")
+    return value
+
+
+def _dukascopy_request_identity(identity: dict[str, Any]) -> dict[str, Any]:
+    """Single-flight identity fields for a dukascopy download request (#488).
+
+    Symbols key on their canonical pipeline name so an alias request and a
+    canonical request coalesce instead of running two pipeline updates on the
+    same dataset; timeframes key on genesis spellings; ``end`` is clamped to
+    the last complete UTC day exactly as ``_dukascopy_download_command`` does,
+    or identical commands would get distinct keys and duplicate updates.
+    """
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    symbols = [
+        canonical_symbol(str(symbol)) or str(symbol).strip().upper()
+        for symbol in identity.get("symbols", [])
+    ]
+    # ``supports_scoped_fetch`` is derived from ``update_dataset``'s
+    # signature, so the collapse below tracks the implemented capability —
+    # there is no flag to flip ahead of the implementation (#488).
+    dukascopy_scoped = dukascopy_pipeline.supports_scoped_fetch()
+    if dukascopy_scoped:
+        # Genesis spellings (m1, h1, ...) are the canonical key form; a
+        # caller bypassing _prepare_download_request could pass platform
+        # spellings (1m, 1h) that would otherwise split the single-flight
+        # key for the same dataset (#488).
+        timeframes = list(
+            dict.fromkeys(
+                _normalize_dukascopy_genesis_timeframe(str(t))
+                for t in identity.get("timeframes", [])
+            )
+        )
+    else:
+        timeframes = []
+    end = identity.get("end") or None
+    if end:
+        end_day = _iso_date_or_none(end)
+        last_complete = dukascopy_pipeline.last_complete_utc_day()
+        if end_day is not None and end_day > last_complete:
+            end = last_complete.isoformat()
+    return {
+        "symbols": symbols,
+        "timeframes": timeframes,
+        "end": end,
+        "scope": _dukascopy_scope_identity(identity, dukascopy_pipeline, dukascopy_scoped),
+    }
+
+
 def _download_request_key_for_source(identity: dict[str, Any]) -> str:
-    source = str(identity.get("source") or "")
+    source = _normalize_download_source(identity.get("source"))
+    if source == "dukascopy":
+        dukascopy_identity = _dukascopy_request_identity(identity)
+        symbols = dukascopy_identity["symbols"]
+        timeframes = dukascopy_identity["timeframes"]
+        end = dukascopy_identity["end"]
+        scope = dukascopy_identity["scope"]
+    else:
+        symbols = [
+            str(symbol).strip().upper() for symbol in identity.get("symbols", [])
+        ]
+        timeframes = identity.get("timeframes", [])
+        end = identity.get("end") or None
+        scope = {}
     request_identity = {
         "source": source,
-        "symbols": identity.get("symbols", []),
-        "timeframes": identity.get("timeframes", []),
+        "symbols": symbols,
+        "timeframes": timeframes,
         "start": identity.get("start") or None,
-        "end": identity.get("end") or None,
-        "price_type": "",
-        "merge_tick": False,
-        "merge_s1": False,
+        "end": end,
+        # ``scope`` carries exactly the fields in
+        # ``dukascopy_pipeline.SCOPED_FETCH_PARAMS`` (derived, not
+        # hard-coded) when the pipeline honours them; pacing and
+        # validation-only options always collapse because ``update_dataset``
+        # manages its own pacing (#488).
+        "scope": scope,
         "batch_size": 0,
         "pause_ms": 0,
         "options": {},
@@ -4282,18 +4359,6 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         # If dolthub_manager ever gains scoped updates, this collapse becomes
         # a bug: a differently scoped request would merge into the running one.
         request_identity.update(symbols=[], timeframes=[], start=None, end=None)
-    if source in {"dukascopy", "jforex"}:
-        request_identity["price_type"] = identity.get("offer_side", "")
-        request_identity["options"] = {
-            "query_timeout_seconds": identity.get("query_timeout_seconds", 900)
-        }
-    if source in {"dukascopy", "jforex"}:
-        request_identity.update(
-            merge_tick=bool(identity.get("merge_tick")),
-            merge_s1=bool(identity.get("merge_s1")),
-            batch_size=identity.get("batch_size", 0),
-            pause_ms=identity.get("pause_ms", 0),
-        )
     return legacy_viewer._download_request_key(request_identity)
 
 
@@ -4356,52 +4421,6 @@ def _start_data_task(
         _LEGACY_START_DATA_TASK,
         cmd,
         **kwargs,
-    )
-
-
-def _start_dukascopy_task(
-    task_id: str, cmd: list[str], **kwargs: Any
-) -> dict[str, Any]:
-    request_key = _download_request_key_for_source(
-        {
-            "source": "dukascopy",
-            "symbols": kwargs.get("symbols", []),
-            "timeframes": kwargs.get("timeframes", []),
-            "start": kwargs.get("start"),
-            "end": kwargs.get("end"),
-            "offer_side": kwargs.get("price_type", "bid"),
-            "merge_tick": kwargs.get("merge_tick", False),
-            "merge_s1": kwargs.get("merge_s1", False),
-            "batch_size": kwargs.get("batch_size", 10),
-            "pause_ms": kwargs.get("pause_ms", 1000),
-            "query_timeout_seconds": kwargs.get("query_timeout_seconds", 900),
-        }
-    )
-    return _start_singleflight_download(
-        task_id, request_key, _LEGACY_START_DUKASCOPY_TASK, cmd, **kwargs
-    )
-
-
-def _start_jforex_task(
-    task_id: str, cmd: list[str], **kwargs: Any
-) -> dict[str, Any]:
-    request_key = _download_request_key_for_source(
-        {
-            "source": kwargs.get("source_label", "jforex"),
-            "symbols": kwargs.get("symbols", []),
-            "timeframes": kwargs.get("timeframes", []),
-            "start": kwargs.get("start"),
-            "end": kwargs.get("end"),
-            "offer_side": kwargs.get("offer_side", "bid"),
-            "merge_tick": kwargs.get("merge_tick", False),
-            "merge_s1": kwargs.get("merge_s1", False),
-            "batch_size": kwargs.get("batch_size", 10),
-            "pause_ms": kwargs.get("pause_ms", 1000),
-            "query_timeout_seconds": kwargs.get("query_timeout_seconds", 900),
-        }
-    )
-    return _start_singleflight_download(
-        task_id, request_key, _LEGACY_START_JFOREX_TASK, cmd, **kwargs
     )
 
 
@@ -6880,15 +6899,16 @@ def _read_row_group_stat(
 def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     parquet_file = pq.ParquetFile(parquet_path)
     metadata = parquet_file.metadata
+    columns = list(parquet_file.schema_arrow.names)
     summary: dict[str, Any] = {
         "rows": metadata.num_rows if metadata is not None else None,
         "start": None,
         "end": None,
+        "columns": columns,
     }
     if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
         return summary
 
-    columns = list(parquet_file.schema_arrow.names)
     lowered = {column.lower(): column for column in columns}
     timestamp_column = None
     for candidate in ("timestamp", "datetime", "date", "time"):
@@ -6957,6 +6977,7 @@ def _scan_single_file_ohlcv_entries(
     for dataset in datasets:
         manifest_mtime_ns = _source_manifest_mtime_ns(dataset.source)
         file_stats = dataset.file_stats
+        file_columns = dataset.file_columns
         for parquet_path in sorted(dataset.segments):
             # One lstat covers is_file() + is_symlink(): only real files.
             try:
@@ -6978,6 +6999,12 @@ def _scan_single_file_ohlcv_entries(
                 parsed["region"] = dataset.region
             if segment:
                 parsed["segment"] = segment
+            # Schema declared at publish time: the manifest fast path never
+            # opens the parquet, so columns (e.g. the two-sided bid_*/ask_*
+            # marker) come from the manifest when the writer recorded them.
+            declared_columns = file_columns.get(parquet_path.name)
+            if declared_columns:
+                parsed["columns"] = list(declared_columns)
 
             path_key = str(parquet_path)
             cached_entry = metadata_by_path.get(path_key)
@@ -7218,15 +7245,54 @@ def _normalize_coverage_date(value: str | None) -> str | None:
     return parsed.date().isoformat()
 
 
+def _availability_entry_span(entry: dict[str, Any]) -> tuple[int, int]:
+    """(coverage span in days, row count) for picking the widest alias entry."""
+
+    def _day(value: Any) -> date | None:
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            return None
+
+    start = _day(entry.get("start") or entry.get("start_date"))
+    end = _day(entry.get("end") or entry.get("end_date"))
+    span = (end - start).days if start is not None and end is not None and end >= start else 0
+    try:
+        rows = int(entry.get("row_count") or 0)
+    except (TypeError, ValueError):
+        rows = 0
+    return span, rows
+
+
 def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
+    from data_tools.dukascopy.convert import canonical_symbol
+
     entries = _aggregate_symbol_timeframe_entries(_cached_catalog_ohlcv_entries())
     index: dict[tuple[str, str], dict[str, Any]] = {}
+    canonical_keys: set[tuple[str, str]] = set()
     for entry in entries:
-        symbol = str(entry.get("symbol") or "").strip().upper()
+        raw_symbol = str(entry.get("symbol") or "").strip().upper()
         timeframe = normalize_timeframe(str(entry.get("timeframe") or "").strip())
-        if not symbol or not timeframe:
+        if not raw_symbol or not timeframe:
             continue
-        index[(symbol, timeframe)] = entry
+        # Legacy spellings in older catalog entries resolve to the canonical
+        # pipeline name so canonicalized requests still find them (#488). The
+        # widest coverage wins — a short-range alias must not hide a longer
+        # dataset — and an entry stored under the canonical spelling wins
+        # every span tie.
+        symbol = canonical_symbol(raw_symbol) or raw_symbol
+        key = (symbol, timeframe)
+        is_canonical = symbol == raw_symbol
+        span = _availability_entry_span(entry)
+        existing = index.get(key)
+        if existing is None or span > _availability_entry_span(existing) or (
+            span == _availability_entry_span(existing)
+            and is_canonical
+            and key not in canonical_keys
+        ):
+            index[key] = entry
+            if is_canonical:
+                canonical_keys.add(key)
     return index
 
 
@@ -7340,6 +7406,11 @@ def _data_check_result(
     if not normalized_symbol or not normalized_timeframe:
         return {"available": False, "missing_range": {"start": "", "end": ""}}
 
+    # The index is keyed by canonical pipeline names; resolve legacy
+    # spellings so alias and canonical requests see the same coverage (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    normalized_symbol = canonical_symbol(normalized_symbol) or normalized_symbol
     index = availability_index if availability_index is not None else _build_ohlcv_availability_index()
     entry = index.get((normalized_symbol, normalized_timeframe))
     available, missing_range = _check_entry_range_coverage(
@@ -7348,6 +7419,12 @@ def _data_check_result(
         requested_end=end,
     )
     return {"available": available, "missing_range": missing_range}
+
+
+def _auto_download_source(symbol: str, timeframe: str) -> str:
+    """Vendor plan source; the routing rules live in data_tools.auto_download."""
+    return _auto_download_config.auto_download_source(symbol, timeframe)
+
 
 
 def _auto_download_source_plan(
@@ -7430,7 +7507,11 @@ def _verify_missing_download_coverage(
     log_callback: Callable[[str], None] | None = None,
 ) -> None:
     """Re-check coverage after an auto-download; tolerate only small boundary gaps."""
+    from data_tools.dukascopy.convert import canonical_symbol
+
     availability_index = _build_ohlcv_availability_index()
+    canonical = canonical_symbol(symbol) or str(symbol).strip().upper()
+    timeframe_key = normalize_timeframe(str(timeframe or "").strip())
     verification = _data_check_result(
         symbol=symbol,
         timeframe=timeframe,
@@ -7440,7 +7521,7 @@ def _verify_missing_download_coverage(
     )
     if verification.get("available"):
         return
-    coverage_entry = availability_index.get((symbol, timeframe))
+    coverage_entry = availability_index.get((canonical, timeframe_key))
     tolerated_gap = False
     tolerated_reason: str | None = None
     if isinstance(coverage_entry, dict):
@@ -7551,6 +7632,20 @@ def _ensure_backtest_data_availability(
     symbol_list = [str(symbol or "").strip().upper() for symbol in symbols if str(symbol or "").strip()]
     if not symbol_list or not normalized_timeframe:
         return []
+
+    # Legacy spellings (US100 -> NAS100) must resolve to the canonical names
+    # the pipeline publishes, or the availability check, the download and the
+    # post-download verify would each key on a different symbol (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    deduped_symbols: list[str] = []
+    seen_symbols: set[str] = set()
+    for symbol in symbol_list:
+        resolved = canonical_symbol(symbol) or symbol
+        if resolved not in seen_symbols:
+            seen_symbols.add(resolved)
+            deduped_symbols.append(resolved)
+    symbol_list = deduped_symbols
 
     missing_items = _collect_missing_backtest_data(
         symbol_list=symbol_list,
@@ -7727,6 +7822,20 @@ def _aggregate_ohlcv_entry_payload(
         for item in (entry.get("sources") if isinstance(entry.get("sources"), list) else [])
         if str(item).strip()
     ]
+    asset_class_values = [
+        str(item).strip()
+        for item in (
+            entry.get("asset_classes")
+            if isinstance(entry.get("asset_classes"), list)
+            else []
+        )
+        if str(item).strip()
+    ]
+    column_values = [
+        str(item).strip()
+        for item in (entry.get("columns") if isinstance(entry.get("columns"), list) else [])
+        if str(item).strip()
+    ]
 
     output_entry: dict[str, Any] = {
         "symbol": str(entry.get("symbol") or "Unknown"),
@@ -7745,6 +7854,12 @@ def _aggregate_ohlcv_entry_payload(
         output_entry["row_count"] = row_count
     if source_values:
         output_entry["sources"] = sorted(set(source_values))
+    if asset_class:
+        output_entry["asset_class"] = asset_class
+    if asset_class_values:
+        output_entry["asset_classes"] = sorted(set(asset_class_values))
+    if column_values:
+        output_entry["columns"] = sorted(set(column_values))
     if include_size_bytes:
         output_entry["size_bytes"] = size_bytes
 
@@ -9883,6 +9998,18 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
     symbols = list(payload.symbols or [])
     if not strategy or not symbols:
         raise HTTPException(status_code=400, detail="strategy and symbols required")
+
+    # Legacy spellings (US100 -> NAS100) resolve to the canonical names the
+    # OHLCV store publishes, so the availability check, the download and the
+    # runner all read the same dataset (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    symbols = list(
+        dict.fromkeys(
+            canonical_symbol(str(symbol)) or str(symbol).strip().upper()
+            for symbol in symbols
+        )
+    )
 
     params = payload.parameters or {}
     if not isinstance(params, dict):
@@ -13922,6 +14049,20 @@ async def invalidate_data_cache(
     )
 
 
+_DUKASCOPY_SOURCE_ALIASES = frozenset({"jforex"})
+
+
+def _normalize_download_source(source: object) -> str:
+    """Collapse retired download-source spellings to the canonical name.
+
+    "jforex" is the retired spelling of the same Dukascopy dataset; every
+    request-prep, keying and recovery path routes it through the in-repo
+    pipeline (#488).
+    """
+    normalized = str(source or "").strip().lower()
+    return "dukascopy" if normalized in _DUKASCOPY_SOURCE_ALIASES else normalized
+
+
 @dataclass(frozen=True)
 class _PreparedDownloadRequest:
     source: str
@@ -13959,7 +14100,7 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
         raise HTTPException(status_code=400, detail="batch_size must be between 1 and 50")
     if request.pause_ms < 0 or request.pause_ms > 60000:
         raise HTTPException(status_code=400, detail="pause_ms must be between 0 and 60000")
-    if request.source in {"dukascopy", "jforex"} and (
+    if request.source == "dukascopy" and (
         request.query_timeout_seconds < 30
         or request.query_timeout_seconds > legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS
     ):
@@ -13970,20 +14111,163 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
                 f"{int(legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS)}"
             ),
         )
+    if request.source == "dukascopy":
+        _validate_dukascopy_download_scope(request)
+
+
+def _validate_dukascopy_download_scope(request: _PreparedDownloadRequest) -> None:
+    """Pipeline-specific request checks for ``source == "dukascopy"`` (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import (
+        TICK_TIMEFRAMES,
+        canonical_symbol,
+        platform_timeframe_spelling,
+    )
+
+    # Requests carry genesis spellings (m1, h1, ...); compare in
+    # platform-token space against the pipeline whitelist so a new
+    # timeframe cannot drift out of sync with the spelling map. Unknown
+    # spellings still fail loudly here.
+    unsupported = sorted(
+        timeframe
+        for timeframe in request.timeframe_list
+        if platform_timeframe_spelling(timeframe)
+        not in dukascopy_pipeline.TIMEFRAME_WHITELIST
+    )
+    if unsupported:
+        supported = sorted(
+            {
+                _normalize_dukascopy_genesis_timeframe(platform)
+                for platform in dukascopy_pipeline.TIMEFRAME_WHITELIST
+            }
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Dukascopy pipeline downloads support timeframes "
+                + ", ".join(supported)
+                + "; got unsupported: "
+                + ", ".join(unsupported)
+            ),
+        )
+    # Tick/s1 scopes fetch hourly bi5 files; without an explicit start the
+    # pipeline would pull every tick hour since the instrument's first tick
+    # — years of data. Refuse at the boundary with a clear 400 (#488).
+    tick_platform_tokens = {
+        ohlcv_store.platform_timeframe(token) for token in TICK_TIMEFRAMES
+    }
+    requests_tick = any(
+        platform_timeframe_spelling(timeframe) in tick_platform_tokens
+        for timeframe in request.timeframe_list
+    )
+    if requests_tick and not str(request.start or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "tick/s1 downloads require an explicit start date; "
+                "without one the fetch covers every hourly tick file "
+                "since the instrument's first tick"
+            ),
+        )
+    # Symbols the pipeline cannot fetch must fail at the request
+    # boundary, not inside the download subprocess (#488).
+    unserved = sorted(
+        {
+            symbol
+            for symbol in request.symbol_list
+            if canonical_symbol(symbol) is None
+        }
+    )
+    if unserved:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Dukascopy pipeline does not serve symbol(s): "
+                + ", ".join(unserved)
+            ),
+        )
+    # The pipeline's date parser accepts ISO datetimes as well as dates;
+    # reject malformed values here so the request fails with 400 instead
+    # of crashing the task.
+    for label, value in (("start", request.start), ("end", request.end)):
+        text = str(value or "").strip()
+        if not text:
+            continue
+        try:
+            datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label} must be an ISO date (YYYY-MM-DD)",
+            ) from exc
+    # The pipeline clamps ``end`` to the last complete UTC day internally;
+    # a ``start`` beyond it can never be served, so refuse it here with a
+    # clear 400 instead of a failed download task (#488).
+    start_day = _iso_date_or_none(request.start)
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    if start_day is not None and start_day > last_complete:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"start {request.start} is after the last complete UTC day "
+                f"({last_complete.isoformat()}); Dukascopy has published "
+                "no data beyond it"
+            ),
+        )
+
+
+def _iso_date_or_none(value: object) -> date | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").strip())
+    except ValueError:
+        return None
+    # Match pipeline._parse_date: aware datetimes resolve to the UTC day,
+    # not the wall-clock day (#488).
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.date()
+
+
+def _dukascopy_genesis_violations(
+    request: _PreparedDownloadRequest, genesis_index: dict[str, dict[str, str]]
+) -> dict[str, str]:
+    """``{symbol/timeframe: genesis}`` pairs the request start precedes."""
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    # Compare parsed dates, not strings: request.start may be an ISO datetime
+    # and genesis keys are zero-padded dates, so lexical order can disagree
+    # with chronological order (#488).
+    request_start = _iso_date_or_none(request.start)
+    too_early: dict[str, str] = {}
+    for symbol in request.symbol_list:
+        # The genesis index is keyed by canonical names; legacy spellings
+        # (US100 -> NAS100) must resolve before the lookup or the guard is
+        # silently skipped (#488).
+        canonical = canonical_symbol(symbol)
+        if canonical is None:
+            continue
+        symbol_data = genesis_index.get(canonical, {})
+        for timeframe in request.timeframe_list:
+            genesis = symbol_data.get(timeframe)
+            if not genesis:
+                continue
+            genesis_day = _iso_date_or_none(genesis)
+            precedes = (
+                request_start < genesis_day
+                if request_start is not None and genesis_day is not None
+                else request.start < genesis
+            )
+            if precedes:
+                too_early[f"{symbol}/{timeframe}"] = genesis
+    return too_early
 
 
 def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
-    if request.source not in {"dukascopy", "jforex"} or not request.start:
+    if request.source != "dukascopy" or not request.start:
         return
 
     genesis_index = _load_dukascopy_genesis()
-    too_early: dict[str, str] = {}
-    for symbol in request.symbol_list:
-        symbol_data = genesis_index.get(symbol, {})
-        for timeframe in request.timeframe_list:
-            genesis = symbol_data.get(timeframe)
-            if genesis and request.start < genesis:
-                too_early[f"{symbol}/{timeframe}"] = genesis
+    too_early = _dukascopy_genesis_violations(request, genesis_index)
     if not too_early:
         return
 
@@ -13997,8 +14281,12 @@ def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
 
 
 def _prepare_download_request(payload: DataDownloadRequest) -> _PreparedDownloadRequest:
+    # "jforex" is the retired spelling of the same Dukascopy dataset; both
+    # route to the in-repo pipeline, which is the only writer of
+    # ohlcv/dukascopy (#488).
+    source = _normalize_download_source(payload.source or "dukascopy")
     request = _PreparedDownloadRequest(
-        source=str(payload.source or "dukascopy").strip().lower(),
+        source=source,
         symbols=payload.symbols,
         timeframes=payload.timeframes,
         start=payload.start,
@@ -14022,62 +14310,81 @@ def _prepare_download_request(payload: DataDownloadRequest) -> _PreparedDownload
     return request
 
 
-def _jforex_download_command(request: _PreparedDownloadRequest) -> list[str]:
+def _dukascopy_download_command(request: _PreparedDownloadRequest) -> list[str]:
+    """Pipeline command for a manual Dukascopy download (#488).
+
+    Runs ``python -m data_tools.dukascopy update`` against DATA_DIR *without*
+    ``--upload``: only the weekly cron mirrors the dataset to R2. The pipeline
+    fetches bi5, stores two-sided bid/ask M1 and rebuilds the requested
+    candle timeframes from M1; ``tick``/``s1`` come from the hourly tick
+    feed as monthly segment files. Offer side, merge flags, batch/pause do
+    not appear here — the published layout is always two-sided.
+    """
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
     cmd = [
         sys.executable,
         "-u",
         "-m",
-        "data_tools.downloaders.jforex_dl",
+        "data_tools.dukascopy",
+        "update",
+        "--data-dir",
+        str(DATA_DIR),
         "--symbols",
         ",".join(request.symbol_list),
         "--timeframes",
         ",".join(request.timeframe_list),
-        "--query-timeout-seconds",
-        str(request.query_timeout_seconds),
     ]
     if request.start:
         cmd.extend(["--start", request.start])
-    if request.end:
-        cmd.extend(["--end", request.end])
-    if request.offer_side:
-        cmd.extend(["--price-type", request.offer_side])
+    # The UI end date is inclusive; the pipeline fetch window is exclusive.
+    # Clamp it to the last complete UTC day here too so the recorded command
+    # matches what the pipeline will actually fetch — today's bi5 files are
+    # still unpublished (#488).
+    end = request.end or None
+    end_day = _iso_date_or_none(end)
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    if end_day is not None and end_day > last_complete:
+        end = last_complete.isoformat()
+    exclusive_end = dukascopy_pipeline.exclusive_end_for_inclusive(end)
+    if exclusive_end:
+        cmd.extend(["--end", exclusive_end])
     return cmd
 
 
-def _start_jforex_download(
+def _start_dukascopy_download(
     task_id: str,
     request: _PreparedDownloadRequest,
     *,
     name: str,
     description: str,
 ) -> dict[str, Any]:
-    source_label = "dukascopy" if request.source == "dukascopy" else "jforex"
-    cmd = _jforex_download_command(request)
-    result = _start_jforex_task(
+    cmd = _dukascopy_download_command(request)
+    request_key = _download_request_key_for_source(
+        {
+            "source": "dukascopy",
+            "symbols": request.symbol_list,
+            "timeframes": request.timeframe_list,
+            "start": request.start or None,
+            "end": request.end or None,
+        }
+    )
+    result = _start_singleflight_download(
         task_id,
+        request_key,
+        _LEGACY_START_DATA_TASK,
         cmd,
-        source_label=source_label,
-        allow_native_fallback=(source_label == "dukascopy"),
-        symbols=request.symbol_list,
-        timeframes=request.timeframe_list,
-        start=request.start or None,
-        end=request.end or None,
-        offer_side=request.offer_side,
-        merge_tick=request.merge_tick,
-        merge_s1=request.merge_s1,
-        batch_size=request.batch_size,
-        pause_ms=request.pause_ms,
-        query_timeout_seconds=request.query_timeout_seconds,
-        total_items=max(len(request.symbol_list) * len(request.timeframe_list), 1),
+        total_items=max(len(request.symbol_list), 1),
         name=name,
         description=description,
+        source="dukascopy",
     )
     if not result.get("coalesced"):
         _apply_recovery_data_metadata(
             task_id,
             command=[str(part) for part in cmd],
-            downloader=source_label,
-            task_spec=_download_task_spec(request, source=source_label),
+            downloader="dukascopy",
+            task_spec=_download_task_spec(request),
             symbols=request.symbol_list,
             timeframes=request.timeframe_list,
             start=request.start or None,
@@ -14164,8 +14471,8 @@ async def data_download(payload: DataDownloadRequest) -> dict[str, Any]:
     name, description = _download_task_labels(
         request.source, request.symbol_list, request.timeframe_list
     )
-    if request.source in {"dukascopy", "jforex"}:
-        return _start_jforex_download(task_id, request, name=name, description=description)
+    if request.source == "dukascopy":
+        return _start_dukascopy_download(task_id, request, name=name, description=description)
     return _start_generic_download(task_id, request, name=name, description=description)
 
 
@@ -14253,6 +14560,32 @@ async def get_dukascopy_genesis(
     return {
         "source": "dukascopy",
         "coverage": coverage,
+    }
+
+
+@app.get("/api/data/dukascopy/instruments")
+async def get_dukascopy_instruments() -> dict[str, Any]:
+    """Every instrument the Dukascopy feed registry can serve.
+
+    The download modal's symbol picker is searchable over this list; the
+    registry (~1600 entries) is the same one ``update_dataset`` resolves
+    against, so anything listed here passes request validation.
+    """
+    from data_tools.dukascopy import instruments as dukascopy_instruments
+
+    return {
+        "source": "dukascopy",
+        "instruments": [
+            {
+                "symbol": inst.symbol,
+                "name": inst.name,
+                "asset_class": inst.asset_class,
+                "start_tick": (
+                    inst.start_tick.isoformat() if inst.start_tick else None
+                ),
+            }
+            for inst in dukascopy_instruments.registry()
+        ],
     }
 
 

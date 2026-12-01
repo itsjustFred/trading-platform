@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import os
 import sys
 import types
 from pathlib import Path
 from threading import Event
 
 import pandas as pd
-import pytest
 
 
 def test_native_downloader_accepts_control_events_and_reports_progress(
@@ -403,155 +401,6 @@ def test_download_bi5_files_caps_backoff_and_resets_after_cooldown(monkeypatch):
     assert any("starting 15s cooldown and resetting pause" in line for line in log_lines)
 
 
-def test_jforex_classpath_bootstraps_from_jnlp_when_no_local_jars(monkeypatch, tmp_path: Path):
-    import data_tools.downloaders.jforex_dl as jforex
-
-    monkeypatch.setattr(jforex, "DATA_DIR", tmp_path)
-    monkeypatch.setenv("DUKASCOPY_JNLP_URL", "https://example.com/jforex.jnlp")
-    monkeypatch.delenv("JFOREX_CLASSPATH", raising=False)
-    monkeypatch.delenv("JFOREX_JARS", raising=False)
-    monkeypatch.delenv("JFOREX_HOME", raising=False)
-
-    def fake_download_jars(jnlp_url, target_dir):
-        target_dir.mkdir(parents=True, exist_ok=True)
-        api_jar = target_dir / "api.jar"
-        sdk_jar = target_dir / "sdk.jar"
-        api_jar.write_text("api", encoding="utf-8")
-        sdk_jar.write_text("sdk", encoding="utf-8")
-        return [api_jar, sdk_jar]
-
-    monkeypatch.setattr(
-        jforex,
-        "_download_jforex_jars_from_jnlp",
-        fake_download_jars,
-    )
-
-    classpath = jforex._resolve_jforex_classpath()
-    expected = [str(tmp_path / ".jforex-sdk" / "api.jar"), str(tmp_path / ".jforex-sdk" / "sdk.jar")]
-    assert classpath == expected
-
-
-def test_jforex_classpath_prefers_explicit_env(monkeypatch):
-    import data_tools.downloaders.jforex_dl as jforex
-
-    monkeypatch.setenv("JFOREX_CLASSPATH", os.pathsep.join(["/tmp/a.jar", "/tmp/b.jar"]))
-    classpath = jforex._resolve_jforex_classpath()
-    assert classpath == ["/tmp/a.jar", "/tmp/b.jar"]
-
-
-def test_jforex_discovers_and_dedupes_resolved_jvm_paths(monkeypatch, tmp_path: Path):
-    import data_tools.downloaders.jforex_dl as jforex
-
-    java_home = tmp_path / "jdk"
-    jvm_path = java_home / "bin" / "server" / "jvm.dll"
-    jvm_path.parent.mkdir(parents=True)
-    jvm_path.write_text("fake-jvm", encoding="utf-8")
-
-    monkeypatch.setenv("JAVA_HOME", str(java_home))
-    monkeypatch.setenv("JFOREX_TRUSTED_JAVA_HOME", str(java_home))
-    monkeypatch.setenv("JFOREX_ALLOW_CUSTOM_JVM", "1")
-    monkeypatch.setenv("JFOREX_JVM_PATH", str(jvm_path))
-    monkeypatch.setattr(jforex, "JPYPE_AVAILABLE", False)
-
-    discovered = jforex._discover_jvm_paths()
-
-    assert discovered == [str(jvm_path.resolve(strict=True))]
-
-
-def test_jforex_accepts_legacy_java_home_jvm_layout(monkeypatch, tmp_path: Path):
-    import data_tools.downloaders.jforex_dl as jforex
-
-    java_home = tmp_path / "legacy-jdk"
-    jvm_path = java_home / "jre" / "bin" / "server" / "jvm.dll"
-    jvm_path.parent.mkdir(parents=True)
-    jvm_path.write_text("fake-jvm", encoding="utf-8")
-
-    monkeypatch.setenv("JFOREX_TRUSTED_JAVA_HOME", str(java_home))
-
-    assert jforex._is_trusted_custom_jvm_path(jvm_path)
-
-
-def test_jforex_formats_startup_diagnostics(monkeypatch):
-    import data_tools.downloaders.jforex_dl as jforex
-
-    diagnostics = jforex._format_jvm_startup_diagnostics(
-        classpath=["/tmp/sdk.jar"],
-        classpath_source="explicit env",
-        candidates=[("/tmp/jvm.dll", "access denied")],
-        final_error=RuntimeError("boom"),
-    )
-
-    assert "Classpath source: explicit env" in diagnostics
-    assert "Classpath entries (1):" in diagnostics
-    assert "JVM candidates tried (1):" in diagnostics
-    assert "reason: access denied" in diagnostics
-    assert "Last error: boom" in diagnostics
-
-
-def test_jforex_cli_validation_raises_value_error(monkeypatch):
-    import data_tools.downloaders.jforex_dl as jforex
-
-    monkeypatch.setattr(
-        jforex.argparse.ArgumentParser,
-        "parse_args",
-        lambda self: types.SimpleNamespace(
-            symbols=None,
-            timeframes="1h",
-            start="2024-01-01",
-            end="2024-01-02",
-            output=str(Path(".")),
-            offer_side="bid",
-            query_timeout_seconds=900,
-            list=False,
-        ),
-    )
-
-    with pytest.raises(ValueError, match="--symbols is required"):
-        jforex.main()
-
-
-def test_jforex_aligns_daily_query_range_to_bar_boundaries():
-    import data_tools.downloaders.jforex_dl as jforex
-
-    start_dt = jforex._parse_datetime("2025-01-01", is_end=False)
-    end_dt = jforex._parse_datetime("2025-01-31", is_end=True)
-    start_ms = int(start_dt.timestamp() * 1000)
-    end_ms = int(end_dt.timestamp() * 1000)
-
-    aligned_start, aligned_end = jforex._align_bar_query_range("1d", start_ms, end_ms)
-
-    expected_end = int(jforex._parse_datetime("2025-01-31", is_end=False).timestamp() * 1000)
-    assert aligned_start == start_ms
-    assert aligned_end == expected_end
-
-
-def test_jforex_aligns_hourly_query_range_to_hour_starts():
-    import data_tools.downloaders.jforex_dl as jforex
-
-    start_ms = int(pd.Timestamp("2025-01-01T00:17:15Z").timestamp() * 1000)
-    end_ms = int(pd.Timestamp("2025-01-01T03:59:59.900Z").timestamp() * 1000)
-
-    aligned_start, aligned_end = jforex._align_bar_query_range("1h", start_ms, end_ms)
-
-    assert aligned_start == int(pd.Timestamp("2025-01-01T00:00:00Z").timestamp() * 1000)
-    assert aligned_end == int(pd.Timestamp("2025-01-01T03:00:00Z").timestamp() * 1000)
-
-
-def test_jforex_normalize_timeframe_aliases():
-    import data_tools.downloaders.jforex_dl as jforex
-
-    assert jforex._normalize_timeframe("m1") == "1m"
-    assert jforex._normalize_timeframe("h1") == "1h"
-    assert jforex._normalize_timeframe("d1") == "1d"
-    assert jforex._normalize_timeframe("1h") == "1h"
-
-
-def test_jforex_daily_window_equals_one_day():
-    import data_tools.downloaders.jforex_dl as jforex
-
-    assert jforex.WINDOW_DAYS_BY_BASE_TF["1d"] == 1
-
-
 def test_zero_volume_buckets_kept_and_flagged() -> None:
     """C5: illiquid time stays visible (flagged), never filtered invisible."""
     import pandas as pd
@@ -573,3 +422,16 @@ def test_zero_volume_buckets_kept_and_flagged() -> None:
     assert len(out) == 2
     assert "zero_volume_bar" in out.columns
     assert out["zero_volume_bar"].tolist() == [True, False]
+
+
+def test_get_decimal_factor_rounds_float_factors() -> None:
+    """The instruments JSON stores some factors as ``999999.9999999999``;
+    ``int()`` truncates them to a non-power-of-ten while ``round()``
+    recovers the intended 1000000 (#488 review; mirrors
+    ``instruments.registry()`` and the pipeline powers-of-ten test)."""
+    import data_tools.dukascopy.native as native
+
+    for instrument in ("audcnh", "czkthb", "czktry", "mxnczk", "mxnthb"):
+        assert native.get_decimal_factor(instrument) == 1000000, instrument
+    assert native.get_decimal_factor("EURUSD") == 100000
+    assert native.get_decimal_factor("NOSUCHINSTRUMENT") == 1
