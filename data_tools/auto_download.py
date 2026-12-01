@@ -455,7 +455,7 @@ def ensure_backtest_data(
                 f"Downloading data for {requirement.symbol} {requirement.timeframe}...",
             )
 
-        source_plan = _auto_download_source_plan(
+        source_plan = auto_download_source_plan(
             symbol=requirement.symbol,
             timeframe=requirement.timeframe,
             start=requirement.start or None,
@@ -477,7 +477,7 @@ def ensure_backtest_data(
                     f"via {source} ({step_start or 'auto'} -> {step_end or 'latest'})"
                     f"{coverage_note}"
                 )
-            _download_missing_ohlcv_data(
+            download_missing_ohlcv_data(
                 data_root=data_root,
                 symbol=requirement.symbol,
                 timeframe=requirement.timeframe,
@@ -988,7 +988,7 @@ def _uses_us_equity_calendar(
     if asset_classes:
         return False
     normalized = str(symbol or "").strip().upper()
-    if _is_forex_symbol(normalized) or _is_dukascopy_symbol(normalized):
+    if is_forex_symbol(normalized) or is_dukascopy_symbol(normalized):
         return False
     crypto_bases = {"BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LTC", "AVAX"}
     base = normalized.split("-", 1)[0].removesuffix("USD")
@@ -1689,7 +1689,7 @@ def _normalize_coverage_date(value: str | None) -> str | None:
     return pd.Timestamp(parsed).date().isoformat()
 
 
-def _is_forex_symbol(symbol: str) -> bool:
+def is_forex_symbol(symbol: str) -> bool:
     normalized = str(symbol or "").strip().upper()
     if "/" in normalized:
         return True
@@ -1707,7 +1707,7 @@ def _is_forex_symbol(symbol: str) -> bool:
         return False
 
 
-def _is_dukascopy_symbol(symbol: str) -> bool:
+def is_dukascopy_symbol(symbol: str) -> bool:
     normalized = str(symbol or "").strip().upper()
     try:
         from data_tools.dukascopy.native import SYMBOL_CONFIG
@@ -1717,12 +1717,12 @@ def _is_dukascopy_symbol(symbol: str) -> bool:
         return False
 
 
-def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
+def is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
     if normalized_timeframe not in US_INTRADAY_TIMEFRAMES:
         return False
-    if _is_forex_symbol(normalized_symbol) or _is_dukascopy_symbol(normalized_symbol):
+    if is_forex_symbol(normalized_symbol) or is_dukascopy_symbol(normalized_symbol):
         return False
     if not _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized_symbol):
         return False
@@ -1731,17 +1731,17 @@ def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
     return True
 
 
-def _auto_download_source(symbol: str, timeframe: str) -> str:
+def auto_download_source(symbol: str, timeframe: str) -> str:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if _is_dukascopy_symbol(normalized_symbol) or _is_forex_symbol(normalized_symbol):
+    if is_dukascopy_symbol(normalized_symbol) or is_forex_symbol(normalized_symbol):
         return "dukascopy"
-    if _is_us_intraday_stock(normalized_symbol, normalized_timeframe):
+    if is_us_intraday_stock(normalized_symbol, normalized_timeframe):
         return "huggingface"
     return "yfinance"
 
 
-def _auto_download_source_plan(
+def auto_download_source_plan(
     *,
     symbol: str,
     timeframe: str,
@@ -1750,7 +1750,7 @@ def _auto_download_source_plan(
 ) -> list[dict[str, str | None]]:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    default_source = _auto_download_source(normalized_symbol, normalized_timeframe)
+    default_source = auto_download_source(normalized_symbol, normalized_timeframe)
     if default_source != "huggingface":
         return [{"source": default_source, "start": start, "end": end}]
 
@@ -1802,7 +1802,7 @@ def _auto_download_source_plan(
     return plan
 
 
-def _download_missing_ohlcv_data(
+def download_missing_ohlcv_data(
     *,
     data_root: Path,
     symbol: str,

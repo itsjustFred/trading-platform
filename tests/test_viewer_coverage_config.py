@@ -52,7 +52,7 @@ def test_plan_reports_coverage_unknown_when_no_leg_covers_range(monkeypatch):
     monkeypatch.setenv("ALPACA_INTRADAY_START", "2026-01-01")
     auto_download.reload_coverage_windows()
 
-    plan = auto_download._auto_download_source_plan(
+    plan = auto_download.auto_download_source_plan(
         symbol="AAPL",
         timeframe="1h",
         start="2025-06-20",
@@ -72,7 +72,7 @@ def test_plan_inside_known_windows_has_no_unknown_marker(monkeypatch):
     monkeypatch.delenv("ALPACA_INTRADAY_START", raising=False)
     auto_download.reload_coverage_windows()
 
-    plan = auto_download._auto_download_source_plan(
+    plan = auto_download.auto_download_source_plan(
         symbol="AAPL",
         timeframe="1h",
         start="2025-06-20",
