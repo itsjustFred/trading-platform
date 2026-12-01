@@ -775,8 +775,9 @@ def test_ctrader_close_without_position_id_flags_no_position_id(ctrader_db) -> N
     order = _closing_order()
     order.positionId = 0
 
+    pending = adapter._persist_execution_event(_close_event(order, deal))
     with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_close_event(order, deal)))
+        asyncio.run(pending)
 
     _assert_flag(ctrader_db, "no_position_id")
 
@@ -795,8 +796,9 @@ def test_ctrader_close_with_unreadable_order_list_flags_position_orders_unreadab
 
     adapter._send_request_with_refresh_retry = flaky_send  # type: ignore[assignment]
 
+    pending = adapter._persist_execution_event(_close_event(_closing_order(), _close_deal()))
     with pytest.raises(_PositionOrdersUnreadableRetentionError):
-        asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
+        asyncio.run(pending)
 
     _assert_flag(ctrader_db, "position_orders_unreadable")
 
@@ -805,8 +807,9 @@ def test_ctrader_close_with_no_opening_order_flags_no_opening_order(ctrader_db) 
     _ctrader_entry(ctrader_db)
     adapter = _ctrader_adapter(ctrader_db, position_orders={CTRADER_POSITION_ID: []})
 
+    pending = adapter._persist_execution_event(_close_event(_closing_order(), _close_deal()))
     with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
+        asyncio.run(pending)
 
     _assert_flag(ctrader_db, "no_opening_order")
 
@@ -824,8 +827,9 @@ def test_ctrader_close_with_two_parents_flags_ambiguous_parent(ctrader_db) -> No
         },
     )
 
+    pending = adapter._persist_execution_event(_close_event(_closing_order(), _close_deal()))
     with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
+        asyncio.run(pending)
 
     _assert_flag(ctrader_db, "ambiguous_parent")
 
@@ -839,8 +843,9 @@ def test_ctrader_close_without_deal_id_flags_unusable_fill(ctrader_db) -> None:
     deal = _close_deal()
     deal.dealId = 0
 
+    pending = adapter._persist_execution_event(_close_event(_closing_order(), deal))
     with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), deal)))
+        asyncio.run(pending)
 
     _assert_flag(ctrader_db, "unusable_fill")
 
@@ -857,8 +862,9 @@ def test_ctrader_close_without_volume_flags_unusable_volume(ctrader_db) -> None:
     deal.filledVolume = 0.0
     deal.volume = 0.0
 
+    pending = adapter._persist_execution_event(_close_event(order, deal))
     with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_close_event(order, deal)))
+        asyncio.run(pending)
 
     _assert_flag(ctrader_db, "unusable_volume")
 
@@ -876,8 +882,9 @@ def test_ctrader_close_with_unmapped_symbol_flags_unusable_symbol(ctrader_db) ->
     order = _closing_order()
     order.symbolId = 999
 
+    pending = adapter._persist_execution_event(_close_event(order, deal))
     with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_close_event(order, deal)))
+        asyncio.run(pending)
 
     _assert_flag(ctrader_db, "unusable_symbol")
 
@@ -894,8 +901,9 @@ def test_ctrader_close_without_timestamp_flags_unusable_timestamp(ctrader_db) ->
     deal.executionTimestamp = 0
     deal.utcLastUpdateTimestamp = 0
 
+    pending = adapter._persist_execution_event(_close_event(order, deal))
     with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_close_event(order, deal)))
+        asyncio.run(pending)
 
     _assert_flag(ctrader_db, "unusable_timestamp")
 
@@ -917,8 +925,9 @@ def test_ctrader_close_past_the_parent_fill_flags_record_refused(ctrader_db) -> 
     second = _close_deal(deal_id=9100, order_id=CTRADER_CLOSE_ORDER_ID + 1, volume=5.0)
     second_order = _closing_order(order_id=CTRADER_CLOSE_ORDER_ID + 1, volume=5.0)
 
+    pending = adapter._persist_execution_event(_close_event(second_order, second))
     with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_close_event(second_order, second)))
+        asyncio.run(pending)
 
     flags = _audit_flags(ctrader_db, CTRADER_ACCOUNT)
     assert [flag["detail"]["cause"] for flag in flags] == ["record_refused"]
