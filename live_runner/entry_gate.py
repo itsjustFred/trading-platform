@@ -617,10 +617,11 @@ class EntryGate:
 
         Independent of the sizing code that produced the order. The caller
         wraps this in ``order_not_submitted()`` so a refusal is provably
-        pre-request, exactly as before. The entry-only halt re-check runs
-        right after it, still before ``adapter.submit_order``. Like
-        ``check_halt_recheck`` this runs on a gate that never ran ``check()``
-        - do not read the pre-broker pipeline attributes here.
+        pre-request, exactly as before. The caller runs the entry-only halt
+        re-check right after this method, still before
+        ``adapter.submit_order``. Like ``check_halt_recheck`` this runs on a
+        gate that never ran ``check()`` - do not read the pre-broker pipeline
+        attributes here.
         """
         try:
             qty = await daemon.enforce_pre_submit_caps(

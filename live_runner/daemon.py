@@ -2102,12 +2102,17 @@ async def submit_order_with_risk(
                 # The caps awaited up to PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
                 # of broker reads; a halt written inside that window must
                 # still stop the order. Entries only - an exit is never
-                # blocked. This is the last halt read before submit_order.
+                # blocked. This is the last halt read before submit_order on
+                # this path (the leased path has its own, inside the lease).
                 if not is_exit:
                     halt_decision = await entry_gate.EntryGate(
                         adapter, deployment, signal
                     ).check_halt_recheck(deployment.account_id)
                     if halt_decision is not None:
+                        # check_halt_recheck only refuses with LiveHaltError;
+                        # like the post-prepare re-check above, the raw
+                        # exception propagates - this path has no lease or
+                        # refusal recording to route it through.
                         raise halt_decision.exc
             return await adapter.submit_order(prepared_signal, qty=prepared_qty)
 
@@ -3128,7 +3133,8 @@ async def _claim_and_submit_prepared_signal(
                 # The caps awaited up to PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
                 # of broker reads; a halt written inside that window must
                 # still stop the order. Entries only - an exit is never
-                # blocked. This is the last halt read before submit_order.
+                # blocked. This is the last halt read before submit_order on
+                # this path (the direct path has its own, without a lease).
                 if not is_exit:
                     halt_decision = await entry_gate.EntryGate(
                         adapter, deployment, live_signal

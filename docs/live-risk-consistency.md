@@ -258,9 +258,9 @@ gedeutet.
 ## Pre-Submit-Hart-Caps (#302)
 
 `live_runner/pre_submit_caps.py::enforce_pre_submit_caps()` ist die letzte
-Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
-Submission-Claim, unmittelbar vor `adapter.submit_order()` (der
-entries-only Halt-Recheck läuft zwischen Caps und Submit). Sie wird an beiden
+Cap-Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
+Submission-Claim; danach läuft der entries-only Halt-Recheck, dann
+`adapter.submit_order()`. Sie wird an beiden
 Submit-Chokepoints aufgerufen (`submit_order_with_risk()` und der Discord-
 Dispatch in `_prepare_claim_and_submit_signal()`). Innerhalb von
 `scripts/live_smoke.py` laufen nur die direkten Order-Calls an den Caps
