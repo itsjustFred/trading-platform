@@ -610,6 +610,25 @@ def test_tmp_owner_pid_recognises_store_temp_names():
         assert pipeline._tmp_owner_pid(Path(name)) == pid
 
 
+def test_clean_stale_tmps_sweeps_dotfile_store_temps(tmp_path):
+    """``ohlcv_store`` names temps ``.<name>.<pid>.tmp`` — a leading dot.
+    ``_clean_stale_tmps`` must still match them or every orphaned store
+    temp accumulates forever (#488)."""
+    src = tmp_path / "dukascopy"
+    sym_dir = src / "EURUSD"
+    sym_dir.mkdir(parents=True)
+    store_tmp = sym_dir / ".EURUSD_M1.parquet.999999.deadbeef.tmp"
+    store_tmp.write_text("dead")
+    pipeline_tmp = sym_dir / f".EURUSD_M1.parquet.{os.getpid()}.abc.tmp"
+    pipeline_tmp.write_text("live")
+
+    removed = pipeline._clean_stale_tmps(src)
+
+    assert removed == 1
+    assert not store_tmp.exists()
+    assert pipeline_tmp.exists()
+
+
 def test_clean_stale_tmps_keeps_live_owner_temps(tmp_path):
     """Stale-temp cleanup must not delete a concurrent run's in-flight
     temps: names embed the owner pid and live pids are skipped (#488)."""

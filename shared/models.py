@@ -651,6 +651,18 @@ if _UNCLASSIFIED_TIMEFRAMES:
         "_VARIABLE_DURATION_TIMEFRAMES or _FIXED_DURATION_TIMEFRAMES"
     )
 
+# A token in BOTH classes is a misclassification, not an unclassified one —
+# e.g. ``mn1`` added to the fixed set would leak into ``VALID_TIMEFRAMES``
+# and give live paths a fabricated bar length (#488 pre-mortem).
+_MISCLASSIFIED_TIMEFRAMES = (
+    _VARIABLE_DURATION_TIMEFRAMES & _FIXED_DURATION_TIMEFRAMES
+)
+if _MISCLASSIFIED_TIMEFRAMES:
+    raise ValueError(
+        "timeframes classified as both fixed and variable duration: "
+        f"{sorted(_MISCLASSIFIED_TIMEFRAMES)}"
+    )
+
 # Execution vocabulary, deliberately narrower than the store's
 # ``shared.constants.STORE_TIMEFRAMES``: monthly data is downloadable and
 # analysable but refused on the execution paths. THIS is the import
@@ -662,6 +674,11 @@ VALID_TIMEFRAMES = tuple(
     for tf in STORE_TIMEFRAMES
     if tf not in _VARIABLE_DURATION_TIMEFRAMES
 )
+if set(VALID_TIMEFRAMES) & _VARIABLE_DURATION_TIMEFRAMES:
+    raise ValueError(
+        "variable-duration timeframes leaked into the execution "
+        f"vocabulary: {sorted(set(VALID_TIMEFRAMES) & _VARIABLE_DURATION_TIMEFRAMES)}"
+    )
 
 VALID_DIRECTIONS = ("LONG", "SHORT")
 
