@@ -2045,6 +2045,177 @@ def test_one_deal_reaching_both_fill_paths_is_booked_once(database) -> None:
     assert _ledger(database) == pytest.approx(0.0)
 
 
+# ─── #519: an SL/TP close order that echoes the entry's clientOrderId ─────────────────────────
+#
+# On the live accounts a broker-side SL/TP close does not arrive unnamed: the
+# close order the broker generates carries the ENTRY order's ``clientOrderId``
+# (or an order id that resolves to the entry signal), so the fill resolves to
+# the entry signal and the order's cumulative cap then swallows it as a
+# "duplicate, or beyond the broker cumulative so far". The close only lands at
+# the next reconnect through ``_reconcile_position_close_deal`` - hours of
+# ``position_qty_mismatch`` and Sentry noise in between. A deal that closes
+# position volume may be booked as an ordinary fill ONLY by an exit-only
+# signal; anything else takes the broker-close path, which resolves the
+# position's real opener and books the same synthetic close signal the
+# reconnect path would.
+
+
+def _sltp_closing_order(
+    entry_signal_id: str, *, order_id: int = CLOSE_ORDER_ID, volume: float = 10.0
+) -> Any:
+    """The SL/TP-triggered close order as cTrader reports it on the wire.
+
+    ``closingOrder`` plus the deal's ``closePositionDetail`` mark it a
+    position close, and its ``clientOrderId`` echoes the ENTRY order's - the
+    #519 attribution trap.
+    """
+    order = _closing_order(order_id=order_id, volume=volume)
+    order.orderType = 4  # STOP_LOSS_TAKE_PROFIT
+    order.clientOrderId = str(entry_signal_id)
+    return order
+
+
+def test_a_stop_loss_close_echoing_the_entry_client_order_id_books_live(
+    database,
+) -> None:
+    """#519: the SL/TP close order carries the entry's clientOrderId, so the
+    fill resolves to the ENTRY signal - and the cumulative cap then swallows
+    it. The position-close check must run before that booking: the close is
+    booked live against the parent's synthetic close signal, not skipped."""
+    import shared.database as db
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _protection_order()]},
+    )
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(_sltp_closing_order(entry_id), _close_deal())
+        )
+    )
+
+    assert _ledger(database) == pytest.approx(0.0)
+    close_rows = _signal_execution_rows(database, db.broker_close_signal_id(entry_id))
+    assert [row.dedupe_key for row in close_rows] == ["ctrader:deal:9001"]
+    # The entry signal keeps only its own fill: the close never touched it.
+    assert len(_signal_execution_rows(database, entry_id)) == 1
+    assert _reconciliation_flags(database) == []
+
+
+def test_a_reconnect_reconcile_does_not_double_book_the_stream_close(
+    database,
+) -> None:
+    """#519 idempotency: the stream books the SL/TP close live; the reconnect
+    deal-list pass must see the same ``ctrader:deal:{dealId}`` key and skip -
+    the two paths share one identity, so no second row and no re-flag."""
+    import shared.database as db
+
+    entry_id = _persist_entry(database, qty=10.0)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    deal = _close_deal(timestamp_ms=now_ms)
+    stream_adapter = _adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _protection_order()]},
+    )
+    asyncio.run(
+        stream_adapter._persist_execution_event(
+            _event(_sltp_closing_order(entry_id), deal)
+        )
+    )
+    assert _ledger(database) == pytest.approx(0.0)
+
+    adapter = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id)]},
+        deal_list=[deal],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+    )
+    asyncio.run(adapter.reconcile_executions())
+
+    with db.get_session() as session:
+        rows = session.exec(
+            db.select(db.LiveExecutionModel).where(
+                db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            )
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].signal_id == db.broker_close_signal_id(entry_id)
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_an_own_exit_close_still_attributes_when_the_order_echoes_an_entry_id(
+    database,
+) -> None:
+    """#519 must not break #441: when the close order's broker order id is
+    owned by an exit signal, the fill lands on that exit even though the
+    order echoes the ENTRY's clientOrderId - the entry signal a position
+    close resolves to is never a fill target, and the exit-order-id fallback
+    still runs before the broker-close path."""
+    import shared.database as db
+
+    entry_id = _persist_entry(database, qty=10.0)
+    exit_id = _persist_exit_signal(database)  # owns CLOSE_ORDER_ID
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(_sltp_closing_order(entry_id), _close_deal())
+        )
+    )
+
+    exit_rows = _signal_execution_rows(database, exit_id)
+    assert len(exit_rows) == 1
+    assert exit_rows[0].dedupe_key == "ctrader:deal:9001"
+    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_a_partial_stop_loss_close_books_only_the_closed_slice(database) -> None:
+    """A partial SL/TP fill on the echoed-clientOrderId close order books
+    just its slice against the parent's close signal - capped by the closing
+    order's own cumulative - and the remainder stays open in the ledger."""
+    import shared.database as db
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _protection_order()]},
+    )
+
+    # First slice: 4 of 10 closed; the closing order's executedVolume is 4.
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(
+                _sltp_closing_order(entry_id, volume=4.0),
+                _close_deal(deal_id=9001, volume=4.0),
+            )
+        )
+    )
+    assert _ledger(database) == pytest.approx(6.0)
+
+    # Second slice: the order's cumulative is now 10, the deal adds 6.
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(
+                _sltp_closing_order(entry_id, volume=10.0),
+                _close_deal(deal_id=9002, order_id=CLOSE_ORDER_ID, volume=6.0),
+            )
+        )
+    )
+
+    assert _ledger(database) == pytest.approx(0.0)
+    close_rows = _signal_execution_rows(database, db.broker_close_signal_id(entry_id))
+    assert [row.dedupe_key for row in close_rows] == [
+        "ctrader:deal:9001",
+        "ctrader:deal:9002",
+    ]
+    assert _reconciliation_flags(database) == []
+
+
 # ─── the flag itself ──────────────────────────────────────────────────────────────────────────
 
 

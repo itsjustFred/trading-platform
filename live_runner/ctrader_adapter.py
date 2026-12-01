@@ -6530,6 +6530,20 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         signal_id = self._parse_client_order_id(
             client_order_id, order_id=order_id, execution_type=execution_type
         )
+        if signal_id is not None and self._event_is_position_close(order, deal):
+            # #519: a broker-side SL/TP close order can echo the ENTRY order's
+            # clientOrderId, so the fill resolves to the entry signal and the
+            # order's cumulative cap then swallows it as a "duplicate" - the
+            # close is only booked at the next reconnect. A deal that closes
+            # position volume may be booked as an ordinary fill ONLY by an
+            # exit-only signal; anything else falls through to the exit
+            # order-id fallback and then the broker-close path, which resolves
+            # the position's real opener and books the same synthetic close
+            # signal the reconnect reconcile would.
+            signal_id = await self._position_close_exit_claim(
+                signal_id,
+                position_id=self._position_id_from_payload(order, deal),
+            )
         if signal_id is None:
             # A ClosePositionReq has no clientOrderId of ours: the fill's id
             # is SDK-assigned, so the broker order id the submit persisted is
@@ -8425,6 +8439,41 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             return UUID(str(resolved))
         except (ValueError, AttributeError, TypeError):
             return None
+
+    async def _position_close_exit_claim(
+        self, signal_id: UUID, *, position_id: int | None
+    ) -> UUID | None:
+        """The signal a position-close fill's resolved id may claim, or ``None``.
+
+        A ``clientOrderId`` that parses to a signal is trusted for ordinary
+        fills because only this platform writes it - but a broker-side SL/TP
+        close order can ECHO the entry order's id onto the close (#519), and
+        booking that fill on the entry would add quantity on the wrong side
+        while the broker cumulative cap swallows the close until the next
+        reconnect. The rule ``_exit_signal_uuid_for_order_id`` applies to
+        broker order ids applies here too: only an exit-only signal of THIS
+        account, whose recorded position id does not disprove the match, may
+        claim a position-close fill. Anything else returns ``None`` so the
+        caller takes the exit order-id fallback and then the broker-close
+        path, which resolves the position's real opener.
+        """
+        resolved = str(signal_id)
+        account_id = await asyncio.to_thread(get_live_signal_account_id, resolved)
+        if account_id is None or str(account_id) != str(self.account_config_id):
+            return None
+        metadata = await asyncio.to_thread(get_live_signal_metadata, resolved)
+        if not is_exit_only_signal_metadata(metadata or {}):
+            return None
+        if position_id is not None:
+            # Same last check as the order-id path: a recorded position id
+            # that disagrees disproves the match; none recorded cannot.
+            try:
+                owner_position_id = self._requested_exit_position_id(metadata or {})
+            except ValueError:
+                return None
+            if owner_position_id is not None and owner_position_id != position_id:
+                return None
+        return signal_id
 
     def _close_position_fill_pending(self, *, order: Any | None, deal: Any | None) -> bool:
         """Whether this position-close fill belongs to an in-flight close submit.
