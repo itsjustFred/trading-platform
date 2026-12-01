@@ -1953,8 +1953,7 @@ class TradeEngine:
                         ),
                     )
                 if (
-                    order.order_type == OrderType.MARKET
-                    and order.stop_distance is not None
+                    order.stop_distance is not None
                     and order.stop_distance > 0
                     and not getattr(order, "_sizing_only_stop", False)
                 ):
@@ -2060,6 +2059,7 @@ class TradeEngine:
                             order.quantity,
                             f" ({rejection})" if rejection else "",
                         )
+                        self._pending_entry_stats["skipped"] += 1
                         continue
                     self._record_fixed_risk_sizing(
                         order,

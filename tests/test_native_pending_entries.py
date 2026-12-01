@@ -702,3 +702,79 @@ def test_market_order_does_not_replace_a_same_side_pending() -> None:
     assert pending_stats["expired"] == 1
     # the market order filled; the pending stop never did
     assert len(result.trades) == 1
+
+
+# ─── Protective stop from stop_distance ───────────────────────────────────────
+
+
+def test_pending_stop_entry_with_stop_distance_arms_a_live_stop() -> None:
+    """A ``stop_distance``-only signal must still place a live protective stop
+    on the filled position (#525): the MARKET-only conversion left pending
+    positions bare."""
+    bars = [
+        *_flat_bars(3),
+        (100.0, 106.0, 99.8, 100.5),  # bar 3: touches the 105 stop -> fills
+        *_flat_bars(2),
+        (100.0, 100.2, 90.0, 95.0),  # bar 6: trades through the 95 stop
+        *_flat_bars(1),
+    ]
+    data = _frame(bars)
+    result = _run(data, {0: {"entry_stop": 105.0, "stop_distance": 10.0}})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(105.0)
+    # fill 105 - distance 10 -> protective stop at 95, and it must be live
+    assert trade.stop_loss == pytest.approx(95.0)
+    assert trade.exits[-1].reason == "stop_loss"
+
+
+def test_pending_limit_entry_with_stop_distance_arms_a_live_stop() -> None:
+    bars = [
+        *_flat_bars(2),
+        (100.0, 100.3, 94.0, 99.0),  # bar 2: ask_low reaches the 95 limit
+        *_flat_bars(2),
+        (99.0, 99.2, 80.0, 90.0),  # bar 5: bid trades through the 85 stop
+        *_flat_bars(1),
+    ]
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 95.0,
+             "stop_distance": 10.0}},
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(95.0)
+    assert trade.stop_loss == pytest.approx(85.0)
+    assert trade.exits[-1].reason == "stop_loss"
+
+
+def test_pending_fill_sized_to_zero_counts_as_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pending fill whose fill-time sizing yields quantity <= 0 is consumed
+    AND counted in ``skipped`` — same as the degenerate-stop guard."""
+    bars = [
+        *_flat_bars(3),
+        (100.0, 106.0, 99.8, 100.5),  # bar 3: fills the 105 stop
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+
+    real_size = TradeEngine._calculate_position_size
+
+    def fake_size(self: TradeEngine, **kwargs: Any) -> float:
+        # Creation passes no ``exclude_order``; the fill-time re-size does.
+        if kwargs.get("exclude_order") is not None:
+            return 0.0
+        return real_size(self, **kwargs)
+
+    monkeypatch.setattr(TradeEngine, "_calculate_position_size", fake_size)
+
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["skipped"] == 1
+    assert result.stats["pending_entry_orders"]["filled"] == 0

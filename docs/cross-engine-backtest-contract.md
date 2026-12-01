@@ -128,7 +128,10 @@ Lifecycle:
   that cannot be sized (degenerate sizing stop, non-positive quantity,
   inverted protective stop) is skipped loudly and the order is consumed —
   the same drop-once semantics MARKET fills already had; it does not rest
-  for a later bar.
+  for a later bar. A signal carrying `stop_distance` but no protective
+  stop level gets the same fill-time `stop_distance` → `stop_loss`
+  conversion MARKET fills already had, so the opened position is never
+  bare (sizing-only stops stay sizing-only).
 - Reporting: `Position.order_type` carries `"stop"`/`"limit"`,
   `position.meta["entry_requested_price"]` records the requested level next
   to the realised `entry_price`, and `result.stats["pending_entry_orders"]`
