@@ -396,6 +396,53 @@ def test_alpaca_flatten_fill_flags_with_its_cause(alpaca_db) -> None:
     assert len(_execution_rows(alpaca_db)) == 1
 
 
+# ─── Alpaca: order reconcile ─────────────────────────────────────────────────
+
+
+def test_alpaca_reconciled_fill_persists_the_exact_execution_row(alpaca_db) -> None:
+    """The missed-fill backfill books ``alpaca:order:{id}:reconciled:{qty}``."""
+    signal_id = _alpaca_signal_only(alpaca_db)
+    adapter = _alpaca_adapter()
+    broker_order_id = "9e107d9d-372b-4c81-9d9f-9e107d9d372b"
+    order = SimpleNamespace(
+        id=broker_order_id,
+        client_order_id=signal_id,
+        status="filled",
+        symbol="AAPL",
+        order_type="market",
+        side="buy",
+        qty="25",
+        filled_qty="25",
+        filled_avg_price="101.5",
+        filled_at=T0_ISO,
+        updated_at=T0_ISO,
+        asset_class="us_equity",
+    )
+    adapter._trading_client = SimpleNamespace(
+        get_order_by_id=lambda *a, **k: order,
+        get_order_by_client_id=lambda _cid: order,
+    )
+
+    recovered = asyncio.run(adapter._reconcile_signal_fill(signal_id))
+
+    assert recovered == 1
+    rows = _execution_rows(alpaca_db)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["signal_id"] == signal_id
+    assert row["dedupe_key"] == f"alpaca:order:{broker_order_id}:reconciled:25.0"
+    assert row["broker_order_id"] == broker_order_id
+    assert row["broker_fill_id"] is None
+    assert row["filled_qty"] == pytest.approx(25.0)
+    assert row["actual_price"] == pytest.approx(101.5)
+    assert row["actual_price_observed"] == "derived"
+    assert row["commission"] == 0.0
+    # SQLite stores the instant naive; the wall time is still T0 UTC.
+    assert row["timestamp"] == T0.replace(tzinfo=None)
+    assert row["order_type"] == "market"
+    assert row["requested_qty"] == pytest.approx(25.0)
+
+
 # ─── cTrader harness ─────────────────────────────────────────────────────────
 
 CTRADER_SYMBOL_ID = 101
@@ -411,8 +458,8 @@ def ctrader_db(isolated_db):
     return db
 
 
-def _ctrader_entry(database, *, qty: float = 10.0) -> str:
-    """One persisted entry signal of the golden deployment, filled and recorded."""
+def _ctrader_signal_only(database) -> str:
+    """A persisted entry signal whose fill the stream never delivered."""
     signal = LiveSignal(
         deployment_id=CTRADER_DEP,
         symbol="EURUSD",
@@ -423,6 +470,12 @@ def _ctrader_entry(database, *, qty: float = 10.0) -> str:
     )
     signal_id, created = database.save_live_signal(signal)
     assert created
+    return signal_id
+
+
+def _ctrader_entry(database, *, qty: float = 10.0) -> str:
+    """One persisted entry signal of the golden deployment, filled and recorded."""
+    signal_id = _ctrader_signal_only(database)
     assert database.save_live_execution(
         LiveExecution(
             signal_id=UUID(signal_id),
@@ -712,6 +765,54 @@ def test_ctrader_replayed_fill_dedupes_to_one_row(ctrader_db) -> None:
     rows = _execution_rows(ctrader_db)
     assert len(rows) == 2
     assert any(row["dedupe_key"] == "ctrader:deal:1201" for row in rows)
+
+
+def test_ctrader_recovered_deal_persists_the_exact_execution_row(ctrader_db) -> None:
+    """The reconcile backfill books the missed deal under ``ctrader:deal:{id}``."""
+    signal_id = _ctrader_signal_only(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    deal = SimpleNamespace(
+        dealId=8801,
+        orderId=45678,
+        positionId=None,
+        symbolId=CTRADER_SYMBOL_ID,
+        volume=500.0,
+        filledVolume=500.0,
+        dealStatus=2,
+        tradeSide=1,
+        executionPrice=1.2345,
+        executionTimestamp=T0_MS,
+        utcLastUpdateTimestamp=0,
+        commission=0,
+    )
+    order = SimpleNamespace(
+        orderId=45678,
+        executedVolume=500.0,
+        utcLastUpdateTimestamp=T0_MS,
+    )
+    details_res = _OrderDetailsRes(order=order, deals=[deal])
+
+    recovered = asyncio.run(
+        adapter._persist_recovered_deals(
+            signal_id=signal_id,
+            signal_uuid=UUID(signal_id),
+            broker_order_id=str(CTRADER_ENTRY_ORDER_ID),
+            details_res=details_res,
+        )
+    )
+
+    assert recovered == 1
+    rows = _execution_rows(ctrader_db)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["signal_id"] == signal_id
+    assert row["dedupe_key"] == "ctrader:deal:8801"
+    assert row["broker_fill_id"] == 8801
+    assert row["broker_order_id"] == str(CTRADER_ENTRY_ORDER_ID)
+    assert row["filled_qty"] == pytest.approx(500.0)
+    assert row["actual_price"] == pytest.approx(1.2345)
+    assert row["actual_price_observed"] == "observed"
+    assert row["timestamp"] == T0.replace(tzinfo=None)
 
 
 # ─── cTrader: broker-side close ──────────────────────────────────────────────
@@ -1148,3 +1249,88 @@ _CTRADER_CLOSE_DEALS = [
 def test_ctrader_deal_dedupe_key_matches_the_frozen_old_builder(deal: Any) -> None:
     old = _old_ctrader_broker_close_dedupe_key(deal)
     assert ledger_writer.ctrader_deal_dedupe_key(_old_deal_id_or_none(deal)) == old
+
+
+# ─── writer unit: require_cumulative (G02 review S1) ─────────────────────────
+
+
+def test_record_fill_require_cumulative_never_calls_the_plain_save() -> None:
+    """The Alpaca order-reconcile site called the cumulative save unconditionally
+    on main; ``require_cumulative`` keeps that fail-closed contract: a missing or
+    non-finite cumulative must never fall through to a plain insert."""
+    execution = LiveExecution(
+        signal_id=UUID("00000000-0000-4000-8000-0000000000aa"),
+        actual_price=100.0,
+        actual_price_observed="observed",
+        filled_qty=25.0,
+        commission=0.0,
+        timestamp=T0,
+        broker_order_id="order-reconcile",
+    )
+    calls: list[str] = []
+
+    def plain_save(_: LiveExecution) -> bool:
+        calls.append("plain")
+        return True
+
+    def cumulative_save(_: LiveExecution, _qty: float, **_kwargs: Any) -> float:
+        calls.append("cumulative")
+        return 0.0
+
+    for cumulative in (0.0, float("nan"), -1.0):
+        result = asyncio.run(
+            ledger_writer.record_fill(
+                execution,
+                cumulative_filled_qty=cumulative,
+                save_live_execution=plain_save,
+                save_live_execution_up_to_cumulative=cumulative_save,
+                require_cumulative=True,
+            )
+        )
+        assert result.persisted_qty == 0.0
+        assert result.stored is False
+    assert calls == ["cumulative"] * 3
+
+
+def test_record_fill_without_require_cumulative_keeps_the_branch() -> None:
+    """Default ``require_cumulative=False`` is the stream-path rule: a
+    non-positive cumulative takes the plain save, a positive one the cap."""
+    execution = LiveExecution(
+        signal_id=UUID("00000000-0000-4000-8000-0000000000bb"),
+        actual_price=100.0,
+        actual_price_observed="observed",
+        filled_qty=1.0,
+        commission=0.0,
+        timestamp=T0,
+        broker_order_id="order-stream",
+    )
+    calls: list[str] = []
+
+    def plain_save(ex: LiveExecution) -> bool:
+        calls.append("plain")
+        return True
+
+    def cumulative_save(_: LiveExecution, _qty: float, **_kwargs: Any) -> float:
+        calls.append("cumulative")
+        return 0.5
+
+    result = asyncio.run(
+        ledger_writer.record_fill(
+            execution,
+            cumulative_filled_qty=0.0,
+            save_live_execution=plain_save,
+            save_live_execution_up_to_cumulative=cumulative_save,
+        )
+    )
+    assert calls == ["plain"] and result.stored is True
+
+    calls.clear()
+    result = asyncio.run(
+        ledger_writer.record_fill(
+            execution,
+            cumulative_filled_qty=2.0,
+            save_live_execution=plain_save,
+            save_live_execution_up_to_cumulative=cumulative_save,
+        )
+    )
+    assert calls == ["cumulative"] and result.persisted_qty == 0.5

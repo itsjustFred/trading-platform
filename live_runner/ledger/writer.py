@@ -88,6 +88,12 @@ class FillWriteResult:
     persisted_qty: float
     stored: bool
 
+    def __bool__(self) -> bool:
+        raise TypeError(
+            "FillWriteResult is always truthy as a container; read .stored "
+            "or .persisted_qty instead of testing the result itself."
+        )
+
 
 async def record_fill(
     execution: LiveExecution,
@@ -96,6 +102,7 @@ async def record_fill(
     save_live_execution: _SaveFill,
     save_live_execution_up_to_cumulative: _SaveFillCumulative,
     cumulative_avg_price: float | None = None,
+    require_cumulative: bool = False,
 ) -> FillWriteResult:
     """Persist one fill; returns what the write stored.
 
@@ -104,8 +111,15 @@ async def record_fill(
     (``save_live_execution_up_to_cumulative``); a non-positive or absent
     cumulative takes the plain insert. ``cumulative_avg_price`` is forwarded
     only when given, matching the callers that derive a remainder price.
+
+    ``require_cumulative`` is for the callers that used to invoke the
+    cumulative save unconditionally (the Alpaca order-reconcile backfill): the
+    cumulative path is taken even when the cumulative is non-positive or
+    non-finite, so the plain insert can never store a fill the broker's own
+    cumulative says is not there. The cumulative save fails closed on such
+    input (``0.0``, nothing stored), which is exactly the old contract.
     """
-    if cumulative_filled_qty > 0.0:
+    if require_cumulative or cumulative_filled_qty > 0.0:
         if cumulative_avg_price is None:
             persisted_qty = await asyncio.to_thread(
                 save_live_execution_up_to_cumulative,

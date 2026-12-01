@@ -6975,8 +6975,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if len(candidates) == 1:
             return next(iter(candidates)), "ok"
         if not candidates:
-            return None, "no_opening_order"
-        return None, "ambiguous_parent"
+            return None, LedgerReconciliationCause.NO_OPENING_ORDER
+        return None, LedgerReconciliationCause.AMBIGUOUS_PARENT
 
     def _close_side_from_payload(self, order: Any | None, deal: Any | None) -> str | None:
         """``buy``/``sell`` of the closing deal, for the insert's side cross-check."""
@@ -7621,6 +7621,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             if flagged_deal_id <= 0:
                 return
             deal_key = ledger_writer.ctrader_deal_dedupe_key(flagged_deal_id)
+            # ``flagged_deal_id > 0`` above guarantees a key; the ``None``
+            # branch only narrows the Optional return for the type checker.
             if deal_key is not None:
                 required_keys.add(deal_key)
         present = await asyncio.to_thread(

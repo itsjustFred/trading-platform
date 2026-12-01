@@ -2133,6 +2133,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                             save_live_execution_up_to_cumulative
                         ),
                         cumulative_avg_price=cumulative_avg_price,
+                        # This site always used the cumulative save: a missing
+                        # or non-finite broker cumulative must fail closed,
+                        # never fall through to a plain insert.
+                        require_cumulative=True,
                     )
                 ).persisted_qty
                 if persisted_qty > 0.0:
