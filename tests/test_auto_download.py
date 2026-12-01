@@ -192,6 +192,20 @@ def test_mn1_coverage_entries_use_nominal_month_spacing():
     assert "mn1" in auto_download.TIMEFRAME_ORDER
     assert auto_download.TIMEFRAME_ORDER[-1] == "mn1"
     assert auto_download.TIMEFRAME_MINUTES["mn1"] == 43200.0
+    # Pin every nominal spacing, not just the key set: the import-time
+    # assert only proves coverage, so a wrong VALUE would slip through and
+    # silently skew gap/density verdicts (#488 pre-mortem).
+    assert auto_download.TIMEFRAME_MINUTES == {
+        "1m": 1.0,
+        "5m": 5.0,
+        "15m": 15.0,
+        "30m": 30.0,
+        "1h": 60.0,
+        "4h": 240.0,
+        "1d": 1440.0,
+        "1w": 10080.0,
+        "mn1": 43200.0,
+    }
 
 
 def test_download_dukascopy_pipeline_missing_accepts_genesis_timeframe(
