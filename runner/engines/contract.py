@@ -32,12 +32,14 @@ import pandas as pd
 from shared.models import VALID_TIMEFRAMES
 from shared.ohlcv_store import (
     apply_date_filter,
+    normalize_ohlcv_frame,
     parse_date_bound,
 )
 
 __all__ = [
     "apply_date_filter",
     "flag_missing_intrabar",
+    "normalize_ohlcv_frame",
     "parse_date_bound",
     "resolve_protective_exit",
     "resolve_same_bar_exit",
