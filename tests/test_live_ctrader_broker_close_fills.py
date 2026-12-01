@@ -2470,8 +2470,9 @@ def test_an_unreadable_position_order_list_parks_the_close_fill_budget_free(
     adapter._send_request_with_refresh_retry = unreadable_order_list  # type: ignore[assignment]
 
     event = _event(_closing_order(), _close_deal())
+    persist = adapter._persist_execution_event(event)
     with pytest.raises(_PositionOrdersUnreadableRetentionError) as excinfo:
-        asyncio.run(adapter._persist_execution_event(event))
+        asyncio.run(persist)
     assert isinstance(excinfo.value, _BudgetFreeFillRetentionError)
 
     # Flagged once for the operator; nothing booked.
@@ -2518,8 +2519,9 @@ def test_a_failed_position_order_read_parks_the_close_fill_budget_free(
     adapter._send_request_with_refresh_retry = failing_order_list  # type: ignore[assignment]
 
     event = _event(_closing_order(), _close_deal())
+    persist = adapter._persist_execution_event(event)
     with pytest.raises(_PositionOrdersUnreadableRetentionError):
-        asyncio.run(adapter._persist_execution_event(event))
+        asyncio.run(persist)
 
     assert _ledger(database) == pytest.approx(10.0)
     flags = _reconciliation_flags(database)
