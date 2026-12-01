@@ -1,9 +1,10 @@
-"""Matrix queue runner engine default and vectorbt-only exclusions (#318).
+"""Matrix queue runner engine default and dead-key exclusions (#318, #525).
 
 The queue must default to the native engine and refuse — loudly, per strategy —
 to queue strategies whose signal output no remaining engine can execute
-faithfully (``entry_stop`` stop-entry fills were dropped per the #318 decision,
-and the vectorbt adapter was removed in #484).
+faithfully. ``entry_stop`` stop-entry fills are honoured by the native engine
+since #525, so the shipped dead-key set is empty and nothing is excluded; the
+machinery stays for future engine-unsupported keys.
 """
 
 from __future__ import annotations
@@ -59,12 +60,12 @@ def test_invalid_matrix_engine_fails_fast(monkeypatch, tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="not a valid engine"):
         module._validate_engine()
 
-def test_native_engine_excludes_entry_stop_strategies(queue_runner) -> None:
-    """us100_scalper emits ``entry_stop``; native cannot honour stop-entry fills."""
+def test_native_engine_does_not_exclude_entry_stop_strategies(queue_runner) -> None:
+    """us100_scalper emits ``entry_stop``; native honours it as a pending stop
+    entry since #525, so it is queueable again."""
     excluded = queue_runner.engine_excluded_strategies()
 
-    assert "us100_scalper" in excluded
-    assert "entry_stop" in excluded["us100_scalper"]
+    assert "us100_scalper" not in excluded
 
 def test_native_engine_does_not_exclude_native_compatible_strategies(queue_runner) -> None:
     """Strategies using only shared signal keys stay queued.
@@ -79,18 +80,17 @@ def test_native_engine_does_not_exclude_native_compatible_strategies(queue_runne
     assert "example_sma" not in excluded
 
 @pytest.mark.parametrize("engine", ["native", "lean", "pynecore"])
-def test_engine_exclusion_fires_for_every_engine(
+def test_engine_exclusion_does_not_fire_while_dead_set_is_empty(
     monkeypatch, tmp_path: Path, engine: str
 ) -> None:
-    """No remaining engine executes ``entry_stop``; none may queue it."""
+    """No shipped strategy emits a dead key (#525); none may be excluded."""
     monkeypatch.setenv("MATRIX_ENGINE", engine)
     module = _load_script("matrix_queue_runner.py")
     monkeypatch.setattr(module, "MATRIX_DIR", tmp_path / "matrix")
 
     excluded = module.engine_excluded_strategies()
 
-    assert "us100_scalper" in excluded
-    assert engine in excluded["us100_scalper"]
+    assert "us100_scalper" not in excluded
 
 def test_engine_exclusion_does_not_fire_for_atr_sizing_keys(
     queue_runner, tmp_path: Path
