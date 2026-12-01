@@ -2176,7 +2176,11 @@ class TradeEngine:
                         if order.quantity <= 0:
                             # Usually the free-margin leverage clamp (no free
                             # margin remains) — log like the creation skip
-                            # instead of dropping the fill silently.
+                            # instead of dropping the fill silently. MARKET
+                            # orders are not pending entries, so this drop is
+                            # logged but NOT counted in
+                            # pending_entry_orders stats (every non-MARKET
+                            # fill-time drop is counted at its own guard).
                             logger.warning(
                                 "Skipping %s %s order at %s: fill-time sized "
                                 "quantity %.6g <= 0",
