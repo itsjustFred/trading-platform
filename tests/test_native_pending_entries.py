@@ -579,8 +579,9 @@ def test_pending_order_type_without_a_level_is_refused() -> None:
 
 def test_invalid_expiry_bars_is_refused() -> None:
     data = _frame(_flat_bars(4))
+    signals = {0: _entry_stop_fields(105.0, entry_expiry_bars=0)}
     with pytest.raises(ValueError, match="entry_expiry_bars"):
-        _run(data, {0: _entry_stop_fields(105.0, entry_expiry_bars=0)})
+        _run(data, signals)
 
 
 def test_unfilled_pending_entries_expire_at_end_of_data() -> None:

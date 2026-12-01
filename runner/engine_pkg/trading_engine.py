@@ -1346,86 +1346,107 @@ class TradeEngine:
         """
         entry_price_level = self._entry_signal_price(row, "entry_price")
         entry_stop_level = self._entry_signal_price(row, "entry_stop")
+        order_type = self._entry_order_type(row, entry_stop_level)
+        level = self._entry_pending_level(
+            order_type, entry_price_level, entry_stop_level
+        )
+        expires_index, expires_time = self._entry_expiry_bounds(row, i, order_type)
+        return order_type, level, expires_index, expires_time
 
+    def _entry_order_type(
+        self, row: pd.Series, entry_stop_level: float | None
+    ) -> OrderType:
         raw_type = self._entry_signal_raw(row, "entry_order_type")
         if raw_type is None:
-            order_type = (
-                OrderType.STOP if entry_stop_level is not None else OrderType.MARKET
+            return OrderType.STOP if entry_stop_level is not None else OrderType.MARKET
+        if is_bool_value(raw_type):
+            raise ValueError(
+                f"entry_order_type must be 'market', 'stop' or 'limit', "
+                f"got boolean {raw_type!r}"
             )
-        else:
-            if is_bool_value(raw_type):
-                raise ValueError(
-                    f"entry_order_type must be 'market', 'stop' or 'limit', "
-                    f"got boolean {raw_type!r}"
-                )
-            spelling = str(raw_type).strip().lower()
-            if spelling not in self._ENTRY_ORDER_TYPES:
-                raise ValueError(
-                    f"entry_order_type must be 'market', 'stop' or 'limit', "
-                    f"got {raw_type!r}"
-                )
-            order_type = self._ENTRY_ORDER_TYPES[spelling]
+        spelling = str(raw_type).strip().lower()
+        if spelling not in self._ENTRY_ORDER_TYPES:
+            raise ValueError(
+                f"entry_order_type must be 'market', 'stop' or 'limit', "
+                f"got {raw_type!r}"
+            )
+        return self._ENTRY_ORDER_TYPES[spelling]
 
-        level: float | None = None
+    @staticmethod
+    def _entry_pending_level(
+        order_type: OrderType,
+        entry_price_level: float | None,
+        entry_stop_level: float | None,
+    ) -> float | None:
         if order_type == OrderType.STOP:
-            level = entry_price_level if entry_price_level is not None else entry_stop_level
+            level = (
+                entry_price_level
+                if entry_price_level is not None
+                else entry_stop_level
+            )
             if level is None:
                 raise ValueError(
                     "entry_order_type='stop' requires a level via 'entry_price' "
                     "or 'entry_stop'"
                 )
-        elif order_type == OrderType.LIMIT:
-            level = entry_price_level
-            if level is None:
+            return level
+        if order_type == OrderType.LIMIT:
+            if entry_price_level is None:
                 raise ValueError(
                     "entry_order_type='limit' requires a level via 'entry_price'"
                 )
+            return entry_price_level
+        return None
 
+    def _entry_expiry_bounds(
+        self, row: pd.Series, i: int, order_type: OrderType
+    ) -> tuple[int | None, Any]:
+        if order_type == OrderType.MARKET:
+            return None, None
         expires_index: int | None = None
         expires_time: Any = None
-        if order_type != OrderType.MARKET:
-            expiry_bars_raw = self._entry_signal_raw(row, "entry_expiry_bars")
-            if expiry_bars_raw is not None:
-                if is_bool_value(expiry_bars_raw):
-                    raise ValueError(
-                        f"entry_expiry_bars must be a whole number >= 1, "
-                        f"got boolean {expiry_bars_raw!r}"
-                    )
-                try:
-                    expiry_bars = float(expiry_bars_raw)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        f"entry_expiry_bars must be a whole number >= 1, "
-                        f"got {expiry_bars_raw!r}"
-                    ) from exc
-                if (
-                    not math.isfinite(expiry_bars)
-                    or expiry_bars < 1
-                    or not expiry_bars.is_integer()
-                ):
-                    raise ValueError(
-                        f"entry_expiry_bars must be a whole number >= 1, "
-                        f"got {expiry_bars_raw!r}"
-                    )
-                expires_index = i + int(expiry_bars)
+        expiry_bars_raw = self._entry_signal_raw(row, "entry_expiry_bars")
+        if expiry_bars_raw is not None:
+            if is_bool_value(expiry_bars_raw):
+                raise ValueError(
+                    f"entry_expiry_bars must be a whole number >= 1, "
+                    f"got boolean {expiry_bars_raw!r}"
+                )
+            try:
+                expiry_bars = float(expiry_bars_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"entry_expiry_bars must be a whole number >= 1, "
+                    f"got {expiry_bars_raw!r}"
+                ) from exc
+            if (
+                not math.isfinite(expiry_bars)
+                or expiry_bars < 1
+                or not expiry_bars.is_integer()
+            ):
+                raise ValueError(
+                    f"entry_expiry_bars must be a whole number >= 1, "
+                    f"got {expiry_bars_raw!r}"
+                )
+            expires_index = i + int(expiry_bars)
 
-            expiry_time_raw = self._entry_signal_raw(row, "entry_expiry_time")
-            if expiry_time_raw is not None:
-                try:
-                    expires_time = pd.Timestamp(
-                        pd.to_datetime(expiry_time_raw, utc=True)
-                    )
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(
-                        f"entry_expiry_time must be an ISO 8601 timestamp, "
-                        f"got {expiry_time_raw!r}"
-                    ) from exc
-                if pd.isna(expires_time):
-                    raise ValueError(
-                        f"entry_expiry_time must be an ISO 8601 timestamp, "
-                        f"got {expiry_time_raw!r}"
-                    )
-        return order_type, level, expires_index, expires_time
+        expiry_time_raw = self._entry_signal_raw(row, "entry_expiry_time")
+        if expiry_time_raw is not None:
+            try:
+                expires_time = pd.Timestamp(
+                    pd.to_datetime(expiry_time_raw, utc=True)
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"entry_expiry_time must be an ISO 8601 timestamp, "
+                    f"got {expiry_time_raw!r}"
+                ) from exc
+            if pd.isna(expires_time):
+                raise ValueError(
+                    f"entry_expiry_time must be an ISO 8601 timestamp, "
+                    f"got {expiry_time_raw!r}"
+                )
+        return expires_index, expires_time
 
     def _retire_superseded_pending_entries(
         self, direction: str, *, replace_same_side: bool
@@ -1623,6 +1644,15 @@ class TradeEngine:
             )
         self.pending_orders.append(order)
 
+    @staticmethod
+    def _entry_requested_price(order: Order) -> float | None:
+        """The pending level an entry order asked for (#525), if any."""
+        if order.order_type == OrderType.LIMIT:
+            return order.limit_price
+        if order.order_type in {OrderType.STOP, OrderType.STOP_LIMIT}:
+            return order.stop_price
+        return None
+
     def _open_position(self, order: Order, fill_price: float, fill_time: str, i: int) -> None:
         # A-M4 (D5): record the equity basis at fill time so the adapter-level
         # shared-equity replay can rescale multi-symbol trades onto one
@@ -1631,13 +1661,7 @@ class TradeEngine:
         position_meta = dict(getattr(order, "meta", None) or {})
         # #525: report the requested level next to the fill so a gap-through
         # or better-than-level fill is auditable (requested vs filled).
-        requested_price = (
-            order.limit_price
-            if order.order_type == OrderType.LIMIT
-            else order.stop_price
-            if order.order_type in {OrderType.STOP, OrderType.STOP_LIMIT}
-            else None
-        )
+        requested_price = self._entry_requested_price(order)
         if requested_price is not None:
             position_meta["entry_requested_price"] = float(requested_price)
         # The basis is the equity the order was SIZED from (realized cash,
