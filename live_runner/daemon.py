@@ -155,6 +155,10 @@ from live_runner.signal_archive import (
     SignalDecisionRecorder,
     get_signal_archive,
 )
+from live_runner.signal_sources.execution_timing import (
+    _require_recognised_timeframe,
+    timeframe_age_budget_seconds,
+)
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
@@ -564,25 +568,40 @@ def _live_account_broker_login(account_id: str) -> str:
     return str(getattr(account, "broker_login", "") or getattr(account, "ctid", "") or "")
 
 
-def _timeframe_age_budget_seconds(timeframe: str) -> float:
-    # Through `normalize_timeframe`, not a bare `.lower()`. It used to lower-case only, so `M1`/`m1`
-    # missed the `1m` entry and fell through to the 300.0 default: the same 1-minute candle got a
-    # 600s effective staleness budget under `M1` and 300s under `1m`, because the daemon's caller
-    # computes `max(300.0, 2.0 * budget)`. `normalize_timeframe` is what every other consumer uses -
-    # `execution_timing.timeframe_seconds` routes through it - so the two halves of the same signal
-    # path disagreed on what `M1` means. Two spellings of one timeframe must not buy two policies.
-    normalized = normalize_timeframe(timeframe)
-    seconds_by_timeframe = {
-        "1m": 60.0,
-        "5m": 300.0,
-        "15m": 900.0,
-        "30m": 1800.0,
-        "1h": 3600.0,
-        "4h": 14400.0,
-        "1d": 86400.0,
-        "1w": 604800.0,
-    }
-    return seconds_by_timeframe.get(normalized, 300.0)
+# The budget derivation lives in `execution_timing.timeframe_age_budget_seconds`
+# so `signal_is_fresh` and this gate share one source of truth - a duplicated
+# constant here is what let the two freshness answers drift apart (#488).
+_timeframe_age_budget_seconds = timeframe_age_budget_seconds
+
+
+def _refuse_unrecognised_entry_timeframe(timeframe: str, *, is_exit: bool) -> None:
+    """Refuse an entry whose timeframe label the execution vocabulary lacks.
+
+    Runs before the stamp checks on purpose: a signal with no
+    ``received_at`` skips the age gate entirely, and an unrecognised label
+    must not slip through that skip (#522). Exits are never refused - a
+    refused exit leaves the position open - and ``tick``/empty are
+    recognised labels with no bar length.
+    """
+    if is_exit or normalize_timeframe(timeframe) in {"", "tick"}:
+        return
+    _require_recognised_timeframe(timeframe, "_validate_signal_age_before_wait")
+
+
+def _unpinned_age_budget_seconds(timeframe: str, *, is_exit: bool) -> float:
+    """Bar-length budget behind the ``max(300.0, 2 * budget)`` age gate.
+
+    ``timeframe_age_budget_seconds`` refuses labels outside
+    ``VALID_TIMEFRAMES``; on the exit path that refusal is downgraded to
+    the 300s default every unlisted label had before the vocabulary check,
+    because a refused exit leaves the position open (#522).
+    """
+    try:
+        return _timeframe_age_budget_seconds(timeframe)
+    except ValueError:
+        if not is_exit:
+            raise
+        return 300.0
 
 
 def _validate_signal_age_before_wait(
@@ -591,6 +610,7 @@ def _validate_signal_age_before_wait(
     *,
     timeframe: str,
     require_producer_timestamp: bool,
+    is_exit: bool,
 ) -> None:
     """Fail closed on a signal that is already too old to trade.
 
@@ -604,8 +624,15 @@ def _validate_signal_age_before_wait(
     new caller has to state its policy instead of inheriting one: a producer
     that always stamps ``received_at`` asks for the fail-closed branch, one
     that does not passes False and only the stale/future checks apply.
+    ``is_exit`` is required for the same reason: the timeframe-vocabulary
+    refusal applies to entries only, because a refused exit leaves the
+    position open (#522 maintainer decision).
     """
-    metadata = signal.metadata or {}
+    raw_metadata = getattr(signal, "metadata", None)
+    metadata = raw_metadata if isinstance(raw_metadata, Mapping) else {}
+    configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
+    if configured is None:
+        _refuse_unrecognised_entry_timeframe(timeframe, is_exit=is_exit)
     received_raw = str(metadata.get("received_at") or "").strip()
     if not received_raw:
         if require_producer_timestamp:
@@ -617,12 +644,17 @@ def _validate_signal_age_before_wait(
         raise ValueError("Signal has an invalid received_at timestamp") from exc
     if received_at.tzinfo is None:
         received_at = received_at.replace(tzinfo=timezone.utc)
-    configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
     if configured is None:
-        max_age = max(300.0, 2.0 * _timeframe_age_budget_seconds(timeframe))
+        max_age = max(
+            300.0, 2.0 * _unpinned_age_budget_seconds(timeframe, is_exit=is_exit)
+        )
     else:
-        # Through the shared coercer: a boolean or a non-finite value is a config
-        # error, not a budget. `float(True)` silently means one second.
+        # An operator-pinned budget wins over the vocabulary check (#522):
+        # the pin already answers the staleness question the label cannot,
+        # so an unknown label is not refused and the pinned budget applies.
+        # Through the shared coercer: a boolean or a non-finite value is a
+        # config error, not a budget. `float(True)` silently means one
+        # second.
         max_age = coerce_setting_float(configured, field_name="max_signal_age_seconds")
     if max_age <= 0:
         raise ValueError("max_signal_age_seconds must be positive")
@@ -2799,36 +2831,34 @@ async def _prepare_claim_and_submit_signal(
             # The lock wait is bounded but can still be long: re-run the age
             # gate now that the section has started, so a signal that was fresh
             # at dispatch cannot be sized and submitted after it expired (#362).
-            # ``received_at`` absent means the gate is a no-op anyway
-            # (require_producer_timestamp=False), so skip the call rather than
-            # touch attributes a minimal signal stand-in may not have.
-            normalized_metadata = getattr(normalized_signal, "metadata", None)
-            if isinstance(normalized_metadata, Mapping) and normalized_metadata.get(
-                "received_at"
-            ):
-                try:
-                    _validate_signal_age_before_wait(
-                        normalized_signal,
-                        deployment,
-                        timeframe=(
-                            getattr(normalized_signal, "timeframe", None)
-                            or str(
-                                (live_signal.metadata or {}).get("timeframe")
-                                or deployment.timeframe
-                            )
-                        ),
-                        require_producer_timestamp=False,
-                    )
-                except ValueError as exc:
-                    return await _refuse_signal_aged_out_after_lock(
-                        account_id,
-                        deployment,
-                        live_signal,
-                        is_exit=is_exit,
-                        decision=decision,
-                        exc=exc,
-                        source_label=source_label,
-                    )
+            # The call is unconditional: ``received_at`` absent makes the age
+            # comparison a no-op, but the entry timeframe-vocabulary refusal
+            # must still run - an unstamped entry with an unrecognised label
+            # cannot slip through the skip (#522).
+            try:
+                _validate_signal_age_before_wait(
+                    normalized_signal,
+                    deployment,
+                    timeframe=(
+                        getattr(normalized_signal, "timeframe", None)
+                        or str(
+                            (live_signal.metadata or {}).get("timeframe")
+                            or deployment.timeframe
+                        )
+                    ),
+                    require_producer_timestamp=False,
+                    is_exit=is_exit,
+                )
+            except ValueError as exc:
+                return await _refuse_signal_aged_out_after_lock(
+                    account_id,
+                    deployment,
+                    live_signal,
+                    is_exit=is_exit,
+                    decision=decision,
+                    exc=exc,
+                    source_label=source_label,
+                )
             return await _prepare_claim_and_submit_signal_locked(
                 account_id,
                 adapter,
