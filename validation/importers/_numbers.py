@@ -7,7 +7,7 @@ silently corrupts dot-thousands values ("2.500" -> 2.5) and aborts on
 mixed-format values ("1.234,56" -> "1.234.56" -> ValueError).
 
 Because "2.500" alone is genuinely ambiguous, the report locale must be
-detected first (:func:`detect_decimal_comma`) and handed to
+detected first (:func:`detect_decimal_comma_evidence`) and handed to
 :func:`parse_locale_number`.
 """
 
@@ -21,29 +21,56 @@ import re
 _GERMAN_GROUPED = re.compile(r"^\d{1,3}(\.\d{3})+,\d{1,4}$")
 # ASCII grouping: "12,345.67".
 _ASCII_GROUPED = re.compile(r"^\d{1,3}(,\d{3})+\.\d{1,4}$")
+# Bare comma-grouped integer ("1,234"): thousands under the ASCII
+# convention — the dot is the only decimal mark there.
+_COMMA_GROUPED = re.compile(r"^\d{1,3}(,\d{3})+$")
+# Bare dot-grouped integer ("2.500"): ambiguous — thousands under the
+# German convention but a decimal price under ASCII. Never auto-resolved.
+_GROUPED_DOT = re.compile(r"^\d{1,3}(\.\d{3})+$")
+# MT5's real thousands grouping is a plain space with a dot decimal
+# ("100 000.00", "6 617.58"). ``_normalise_number`` strips the spaces, so
+# this must be matched on the raw cell text — it is ASCII evidence.
+_SPACE_GROUPED_ASCII = re.compile(r"^\d{1,3}( \d{3})+\.\d+$")
 
-def detect_decimal_comma(values: list[str | None]) -> bool:
-    """Return True when any value proves the report uses German formatting.
+def detect_decimal_comma_evidence(values: list[str | None]) -> bool | None:
+    """Return True (German), False (ASCII) or None (no grouped evidence).
 
     A value matching the German grouped pattern ("1.234,56") selects the
     German convention; an ASCII grouped value ("12,345.67") selects the
     ASCII convention. Conflicting evidence raises ``ValueError``; ambiguous
-    or ungrouped values decide nothing.
+    or ungrouped values decide nothing (None), which callers must treat as
+    the ASCII convention — UI labels are never number-locale evidence.
     """
     detected: bool | None = None
     for raw in values:
-        text = _normalise_number(raw)
-        if text is None:
+        if raw is None:
             continue
-        if _GERMAN_GROUPED.match(text):
+        stripped = str(raw).strip()
+        if _SPACE_GROUPED_ASCII.match(stripped):
+            # Space-grouped dot-decimal is MT5's real ASCII format; the
+            # normalised text would lose the grouping and report no
+            # evidence at all.
+            evidence: bool | None = False
+        else:
+            text = _normalise_number(stripped)
+            if text is None:
+                continue
+            if _GERMAN_GROUPED.match(text):
+                evidence = True
+            elif _ASCII_GROUPED.match(text):
+                evidence = False
+            else:
+                continue
+        if evidence is True:
             if detected is False:
                 raise ValueError("conflicting German and ASCII number formats")
             detected = True
-        elif _ASCII_GROUPED.match(text):
+        else:
             if detected is True:
                 raise ValueError("conflicting German and ASCII number formats")
             detected = False
-    return bool(detected)
+    return detected
+
 
 def _normalise_number(raw: str | None) -> str | None:
     """Return the stripped, separator-free text of *raw* (or None)."""
@@ -65,10 +92,12 @@ def _split_german(text: str, last_comma: int) -> tuple[str, str] | None:
             return None
         return digits, decimal
 
-    # Dot only: thousands group when the digits group by three,
-    # decimal mark otherwise ("1.08500" stays 1.085).
+    # Dot only: a bare dot-grouped integer ("2.500", "151.085") is ambiguous
+    # — it reads as thousands under this convention but as a decimal price
+    # under ASCII, and real MT5 exports do write 3-decimal dot prices.  Do
+    # not guess: report it unparseable so callers warn/fail loudly.
     if _GROUPED_DOT.match(text):
-        return text.replace(".", ""), ""
+        return None
     if text.count(".") != 1:
         return None
     digits, _, decimal = text.partition(".")
@@ -86,10 +115,14 @@ def _split_ascii(text: str, last_dot: int) -> tuple[str, str] | None:
         digits = text[:last_dot].replace(",", "")
         decimal = text[last_dot + 1 :]
         return digits, decimal
-    if text.count(",") != 1:
-        return None
-    digits, _, decimal = text.partition(",")
-    return digits, decimal
+    # Reaching here means last_dot == -1: a comma-grouped integer
+    # ("1,234", "12,345,678") is thousands under this convention. Any other
+    # comma is not a valid ASCII decimal mark — reject it so callers fall
+    # back to the detected convention observably instead of guessing
+    # 1,5 -> 1.5.
+    if _COMMA_GROUPED.match(text):
+        return text.replace(",", ""), ""
+    return None
 
 
 def _split_sign(text: str | None) -> tuple[str | None, bool]:
@@ -105,13 +138,24 @@ def _split_sign(text: str | None) -> tuple[str | None, bool]:
     return (text or None), negative
 
 
+def is_ambiguous_dot_grouped(raw: str | None) -> bool:
+    """True when *raw* is a bare dot-grouped value (``"2.500"``,
+    ``"151.085"``) that the German convention refuses as ambiguous but
+    ASCII would silently read as a decimal. Callers detecting German
+    must not fall back to ASCII for these — the value is a guess either
+    way, so it has to fail closed."""
+    text = _normalise_number(raw)
+    return text is not None and _GROUPED_DOT.match(text) is not None
+
+
 def parse_locale_number(raw: str | None, decimal_comma: bool) -> float | None:
     """Parse a locale-formatted number into a float.
 
-    German mode (``decimal_comma=True``): a dot is a thousands separator when
-    the digits form groups of exactly three (``"2.500"`` -> ``2500.0``) and a
-    decimal mark otherwise (``"1.08500"`` -> ``1.085``); the comma is always
-    the decimal mark (``"1.234,56"`` -> ``1234.56``).
+    German mode (``decimal_comma=True``): the comma is the decimal mark
+    (``"1.234,56"`` -> ``1234.56``); dots are thousands separators. A bare
+    dot-grouped value with no comma (``"2.500"``, ``"151.085"``) is
+    ambiguous — it could be German thousands or an ASCII decimal price —
+    so it is rejected (``None``) instead of guessed.
 
     ASCII mode (``decimal_comma=False``): the dot is the decimal mark
     (``"2.500"`` -> ``2.5``), commas are thousands separators
@@ -152,11 +196,8 @@ def parse_locale_number(raw: str | None, decimal_comma: bool) -> float | None:
     return -value if negative else value
 
 
-_GROUPED_DOT = re.compile(r"^\d{1,3}(\.\d{3})+$")
-
-
 def parse_german_number(raw: str | None) -> float | None:
-    """Parse a German-locale number ("2.500" -> 2500.0).
+    """Parse a German-locale number ("1.234,56" -> 1234.56).
 
     Thin convenience wrapper over :func:`parse_locale_number` with
     ``decimal_comma=True``; use :func:`parse_locale_number` directly when the
