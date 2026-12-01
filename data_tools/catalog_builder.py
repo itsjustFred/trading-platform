@@ -604,7 +604,7 @@ def _group_ohlcv_entries(entries: list[dict]) -> list[dict]:
 def _single_or_label(values: list[str], default: str) -> str:
     if len(values) == 1:
         return values[0]
-    return "mixed" if values else default
+    return _MERGE_SENTINEL if values else default
 
 
 def _build_grouped_entry(aggregate: dict) -> dict:

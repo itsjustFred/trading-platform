@@ -362,3 +362,11 @@ def test_build_catalog_recomputes_on_content_change_same_second(
 
     recomputed = build_catalog(sample_data_dir)
     assert recomputed["ohlcv"][0]["rows"] != first_catalog["ohlcv"][0]["rows"]
+
+
+def test_merge_sentinel_is_what_single_or_label_emits() -> None:
+    """#514 pre-mortem: the skip set and the emitted label share one constant,
+    so a spelling change cannot let ``"mixed"`` re-enter aggregated sets."""
+    assert catalog_builder._MERGE_SENTINELS == frozenset({catalog_builder._MERGE_SENTINEL})  # noqa: SLF001
+    assert catalog_builder._single_or_label(["a", "b"], "") == catalog_builder._MERGE_SENTINEL  # noqa: SLF001
+    assert catalog_builder._single_or_label([], "d") == "d"  # noqa: SLF001

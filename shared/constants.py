@@ -60,6 +60,11 @@ _FIXED_DURATION_TIMEFRAMES = frozenset(
     {"tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"}
 )
 
+# Public spelling of the fixed-duration half of the classification, for
+# consumers (``shared.models``) that re-export the pair without reaching
+# into private names (#514 pre-mortem).
+FIXED_DURATION_TIMEFRAMES = _FIXED_DURATION_TIMEFRAMES
+
 _UNCLASSIFIED_TIMEFRAMES = tuple(
     tf
     for tf in STORE_TIMEFRAMES

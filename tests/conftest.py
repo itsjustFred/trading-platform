@@ -88,30 +88,19 @@ def _checkout_env_file() -> Path:
 
 
 def _dotenv_value(env_file: Path, key: str) -> str | None:
-    """Best-effort ``KEY=value`` read of an ``.env`` file.
+    """Best-effort read of one key from an ``.env`` file.
 
-    Runs before the audit hook exists and before any ``shared`` import, so
-    it cannot use ``dotenv`` semantics beyond the plain ``KEY=VALUE`` form
-    the platform documents; anything fancier is ignored rather than guessed.
+    Delegates to ``python-dotenv`` — already imported at module top, before
+    the audit hook exists — so quoting and ``${VAR}`` expansion resolve the
+    same way ``shared.constants``' own ``load_dotenv`` resolves them; a
+    hand-rolled parser would silently miss a configured ``DATA_DIR`` and
+    leave the real store unguarded (#514 pre-mortem).
     """
     try:
-        lines = env_file.read_text(encoding="utf-8").splitlines()
+        value = dotenv.dotenv_values(env_file).get(key)
     except OSError:
         return None
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("export "):
-            stripped = stripped[len("export "):].lstrip()
-        name, sep, value = stripped.partition("=")
-        if not sep or name.strip() != key:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        return value or None
-    return None
+    return str(value) if value else None
 
 
 def _real_data_dirs() -> frozenset[Path]:
