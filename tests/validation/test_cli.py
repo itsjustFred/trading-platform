@@ -40,7 +40,7 @@ def _make_sample_trade(
 def _make_reference(**overrides: Any) -> ValidationReference:
     defaults = {
         "strategy_name": "test_strategy",
-        "source_framework": "mt5_xlsx",
+        "source_framework": "mt5_html",
         "symbol": "EURUSD",
         "timeframe": "1h",
         "settings": {"period": 14},
@@ -100,7 +100,7 @@ class TestCliHelp:
         assert "--reference" in result.stdout
         assert "--platform" in result.stdout
         assert "quantconnect" in result.stdout
-        assert "mt5_html" not in result.stdout
+        assert "mt5_html" in result.stdout
 
 
 class TestCliAutoImporterFallback:
@@ -239,41 +239,10 @@ class TestCliOutputToFile:
         assert data["passed"] is True
 
 
-class TestCliAutoImporterXLSX:
-    def test_cli_auto_importer_xlsx(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-        pytest.importorskip("openpyxl")
-        from openpyxl import Workbook
-
-        wb = Workbook()
-        ws = wb.active
-
-        # Header meta rows
-        ws.append(["Expertenprogramm:", "", "", "TestStrategy"])
-        ws.append(["Symbol:", "", "", "EURUSD"])
-        ws.append(["Periode:", "", "", "H1 (1 hour)"])
-        ws.append(["Ersteinlage:", "", "", "10000"])
-        ws.append(["Hebel:", "", "", "1:100"])
-        ws.append([])
-        ws.append(["Orders"])
-        ws.append(["Auftrag", "S / L", "T / P"])
-        ws.append(["1", "1.0900", "1.1200"])
-        ws.append([])
-        ws.append(["Trades"])
-        ws.append([
-            "Zeit", "Trade", "Symbol", "Typ", "Richtung", "Volumen",
-            "Preis", "Auftrag", "Kommission", "Swap", "Gewinn", "Kommentar",
-        ])
-        ws.append([
-            "2024.01.01 10:00:00", "1", "EURUSD", "buy", "in",
-            "0.1", "1.10000", "1", "0", "0", "0", "entry",
-        ])
-        ws.append([
-            "2024.01.01 11:00:00", "1", "EURUSD", "sell", "out",
-            "0.1", "1.10500", "1", "0", "0", "50.00", "tp 1",
-        ])
-
-        ref_path = tmp_path / "report.xlsx"
-        wb.save(ref_path)
+class TestCliAutoImporterHTML:
+    def test_cli_auto_importer_html(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+        ref_path = tmp_path / "report.htm"
+        ref_path.write_text(_MINIMAL_MT5_HTML, encoding="utf-8")
 
         # Use the same file as both reference and platform
         rc, out = _invoke_cli([
@@ -290,11 +259,41 @@ class TestCliAutoImporterXLSX:
         assert data["readiness"] is not None
 
 
+_MINIMAL_MT5_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"></head><body>
+<table>
+<tr><th>Expertenprogramm:</th><td>TestStrategy</td></tr>
+<tr><td>Symbol:</td><td>EURUSD</td></tr>
+<tr><td>Periode:</td><td>H1 (2024.01.01 - 2024.01.31)</td></tr>
+<tr><td>Ersteinlage:</td><td>10000</td></tr>
+<tr><td>Hebel:</td><td>1:100</td></tr>
+</table>
+<table>
+<tr><th>Auftrag</th><th>Zeit</th><th>Symbol</th><th>Typ</th><th>Richtung</th>
+<th>Volumen</th><th>Preis</th><th>S / L</th><th>T / P</th><th>Kommentar</th></tr>
+<tr><td>1</td><td>2024.01.01 10:00:00</td><td>EURUSD</td><td>buy</td><td>in</td>
+<td>0.1</td><td>1.10000</td><td>1.0900</td><td>1.1200</td><td>entry</td></tr>
+<tr><td>2</td><td>2024.01.01 11:00:00</td><td>EURUSD</td><td>sell</td><td>out</td>
+<td>0.1</td><td>1.10500</td><td></td><td></td><td>tp 1</td></tr>
+</table>
+<table>
+<tr><th>Zeit</th><th>Trade</th><th>Symbol</th><th>Typ</th><th>Richtung</th>
+<th>Volumen</th><th>Preis</th><th>Auftrag</th><th>Kommission</th>
+<th>Swap</th><th>Gewinn</th><th>Kommentar</th></tr>
+<tr><td>2024.01.01 10:00:00</td><td>1</td><td>EURUSD</td><td>buy</td><td>in</td>
+<td>0.1</td><td>1.10000</td><td>1</td><td>0</td><td>0</td><td></td><td>entry</td></tr>
+<tr><td>2024.01.01 11:00:00</td><td>1</td><td>EURUSD</td><td>sell</td><td>out</td>
+<td>0.1</td><td>1.10500</td><td>2</td><td>0</td><td>0</td><td>50.00</td><td>tp 1</td></tr>
+</table>
+</body></html>
+"""
+
+
 class TestCliMt5TimezoneOptions:
-    def test_load_forwards_source_timezone_to_xlsx_importer(
+    def test_load_forwards_source_timezone_to_html_importer(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        source = tmp_path / "report.xlsx"
+        source = tmp_path / "report.htm"
         calls: list[dict[str, Any]] = []
 
         class _Importer:
@@ -302,11 +301,11 @@ class TestCliMt5TimezoneOptions:
                 calls.append({"path": path, **kwargs})
                 return _make_reference()
 
-        monkeypatch.setattr(validation_cli, "MT5XLSXImporter", _Importer)
+        monkeypatch.setattr(validation_cli, "MT5HTMLImporter", _Importer)
 
         validation_cli._load_validation_reference(
             source,
-            "mt5_xlsx",
+            "mt5_html",
             source_timezone="Europe/Athens",
         )
 
@@ -318,11 +317,11 @@ class TestCliMt5TimezoneOptions:
             }
         ]
 
-    def test_cli_forwards_broker_clock_to_xlsx_importer(
+    def test_cli_forwards_broker_clock_to_html_importer(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        reference_path = tmp_path / "reference.xlsx"
-        platform_path = tmp_path / "platform.xlsx"
+        reference_path = tmp_path / "reference.htm"
+        platform_path = tmp_path / "platform.htm"
         calls: list[dict[str, Any]] = []
 
         class _Importer:
@@ -330,12 +329,12 @@ class TestCliMt5TimezoneOptions:
                 calls.append({"path": path, **kwargs})
                 return _make_reference()
 
-        monkeypatch.setattr(validation_cli, "MT5XLSXImporter", _Importer)
+        monkeypatch.setattr(validation_cli, "MT5HTMLImporter", _Importer)
 
         rc, _ = _invoke_cli([
             "--reference", str(reference_path),
             "--platform", str(platform_path),
-            "--importer", "mt5_xlsx",
+            "--importer", "mt5_html",
             "--broker-clock", "dukascopy_mt5_index",
             "--format", "json",
         ], capsys)
@@ -551,21 +550,21 @@ class TestCliStatsToleranceArgument:
         assert data["stat_passed"] is False
 
 
-class TestCliMt5HtmlRejected:
-    @pytest.mark.parametrize("suffix", [".html", ".htm"])
-    @pytest.mark.parametrize("importer_name", ["auto", "mt5_xlsx"])
-    def test_html_input_fails_with_xlsx_message(
+class TestCliXlsxRejected:
+    @pytest.mark.parametrize("suffix", [".xlsx", ".xls"])
+    @pytest.mark.parametrize("importer_name", ["auto", "mt5_html"])
+    def test_xlsx_input_fails_with_html_message(
         self,
         tmp_path: Path,
         suffix: str,
         importer_name: str,
     ) -> None:
         report_path = tmp_path / f"report{suffix}"
-        report_path.write_text("<html></html>", encoding="utf-8")
+        report_path.write_bytes(b"PK\x03\x04")
 
         with pytest.raises(
             ValueError,
-            match="HTML reports are not parsed; export the XLSX report",
+            match="XLSX reports are not parsed",
         ):
             validation_cli._load_validation_reference(report_path, importer_name)
 
@@ -585,3 +584,61 @@ class TestCliStdinStdoutBehavior:
         assert rc == 0
         # Default format is markdown, so verify markdown output on stdout
         assert "# Validation Report" in out
+
+
+class TestCliNegativeToleranceRejected:
+    """Mutation survivor: a negative tolerance is meaningless and must be
+    refused with exit code 2 before any comparison runs."""
+
+    @pytest.mark.parametrize(
+        "flag",
+        [
+            "--time-tolerance",
+            "--price-tolerance",
+            "--volume-tolerance",
+            "--pnl-absolute-tolerance",
+            "--stats-tolerance",
+        ],
+    )
+    def test_negative_tolerance_exits_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+    ):
+        rc, _ = _invoke_cli(
+            [
+                "--reference", str(tmp_path / "ref.json"),
+                "--platform", str(tmp_path / "plat.json"),
+                flag, "-1",
+            ],
+            capsys,
+        )
+        assert rc == 2
+
+
+class TestNegativeToleranceRejected:
+    def test_negative_price_tolerance_returns_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        """A negative tolerance is meaningless and would invert every
+        comparison; the CLI must reject it (mutation survivor)."""
+        ref = _make_reference(
+            trades=[_make_sample_trade(entry_time="2024-01-01T10:00:00Z")]
+        )
+        platform = _make_reference(
+            trades=[_make_sample_trade(entry_time="2024-01-01T10:00:00Z")]
+        )
+        ref_path = tmp_path / "ref.json"
+        platform_path = tmp_path / "platform.json"
+        ref_path.write_text(ref.model_dump_json(indent=2), encoding="utf-8")
+        platform_path.write_text(
+            platform.model_dump_json(indent=2), encoding="utf-8"
+        )
+
+        rc, _ = _invoke_cli(
+            [
+                "--reference", str(ref_path),
+                "--platform", str(platform_path),
+                "--price-tolerance=-0.001",
+            ],
+            capsys,
+        )
+        assert rc == 2

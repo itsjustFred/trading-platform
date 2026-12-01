@@ -763,7 +763,13 @@ class InternalStrategyRunner:
         deployment's orders and never position protections. Best-effort:
         the refs read, the account lock or the cancel itself failing is
         reported and the exit still goes out - refusing to exit would leave
-        the open lots exposed, which is worse.
+        the open lots exposed, which is worse. A cancel outcome that leaves
+        refs unidentified, failed, still ``pending_cancel`` or ``unknown``
+        is reported at ERROR: such an order can still fill in a cancel/fill
+        race after the exit. Each report is a distinct incident, so every
+        one is logged - the ops sink already dedupes identical alerts, and
+        a ``_report_once`` marker would silence every later incident on the
+        same deployment+symbol for the daemon's lifetime.
         """
         deployment_id = str(deployment.id)
         try:
@@ -773,15 +779,16 @@ class InternalStrategyRunner:
                 symbol,
             )
         except Exception as exc:  # except-kind: money-decision
-            self._report_once(
-                deployment_id,
-                f"entry_cancel:{symbol}",
+            logger.exception(
                 "Internal strategy exit cannot prove which entry orders are "
                 "still working; the exit goes out without cancelling them",
-                deployment_id=deployment_id,
-                symbol=symbol,
-                error=str(exc),
-                level="warning",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "error": str(exc),
+                    }
+                },
             )
             return
         if not refs:
@@ -790,20 +797,25 @@ class InternalStrategyRunner:
             async with account_order_placement(str(deployment.account_id)):
                 outcome = await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
-            self._report_once(
-                deployment_id,
-                f"entry_cancel:{symbol}",
+            logger.exception(
                 "Internal strategy exit could not cancel the deployment's "
                 "still-working entry orders; the exit goes out without them",
-                deployment_id=deployment_id,
-                symbol=symbol,
-                refs=sorted(refs),
-                error=str(exc),
-                level="warning",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "refs": sorted(refs, key=str),
+                        "error": str(exc),
+                    }
+                },
             )
             return
-        if outcome.unidentified or outcome.failed or outcome.unknown:
-            logger.warning(
+        # ``ControlOutcome.complete`` deliberately tolerates
+        # ``pending_cancel`` (an accepted-but-unsettled cancel can still
+        # fill), so this alert keys on ``outstanding`` - every bucket a ref
+        # can be left in - rather than on ``complete``.
+        if outcome.outstanding:
+            logger.error(
                 "Internal strategy exit left working entry orders uncancelled",
                 extra={
                     "data": {
@@ -811,6 +823,7 @@ class InternalStrategyRunner:
                         "symbol": symbol,
                         "unidentified": list(outcome.unidentified),
                         "failed": list(outcome.failed),
+                        "pending_cancel": list(outcome.pending_cancel),
                         "unknown": list(outcome.unknown),
                     }
                 },

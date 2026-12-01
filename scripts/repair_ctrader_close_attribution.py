@@ -86,7 +86,7 @@ from shared.database import (
     init_db,
     is_exit_only_signal_metadata,
 )
-from shared.logging import get_logger, route_console_logs_to_stderr
+from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
 logger = get_logger("scripts.repair-ctrader-close-attribution")
 
@@ -530,6 +530,7 @@ def main() -> int:
         help="Write the repair. Without it the script only reports (default).",
     )
     args = parser.parse_args()
+    ensure_log_dir()
     # The report is the CLI's stdout contract (``| jq``): logs go to stderr.
     route_console_logs_to_stderr()
     report = repair_ctrader_close_attribution(apply=args.apply)

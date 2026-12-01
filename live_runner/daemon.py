@@ -208,7 +208,7 @@ from shared.database import (
     update_service_status,
 )
 from shared.fill_keys import canonical_utc_timestamp
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.lot_grid import floor_qty_to_step
 from shared.models import (
     LiveAccountConfig,
@@ -232,7 +232,11 @@ from shared.trailing import (
     validate_trailing_sl_config,
 )
 
-initialize_sentry("live-runner")
+# No I/O at import (G28): Sentry is initialised by ``initialize_runtime`` from
+# the entry points (``main``/``run_daemon``), and ``get_logger`` creates its
+# file only on the first emitted record, so importing this module - helpers,
+# ``--help`` before the daemon_cli split, smoke scripts, tests - touches
+# neither Sentry nor the filesystem.
 logger = get_logger("live-runner")
 
 _ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
@@ -262,6 +266,38 @@ SERVICE_SYNC_INTERVAL_SECONDS = 60
 _CTRADER_AUTH_BLOCKED_ACCOUNTS: set[str] = set()
 _CTRADER_AUTH_BLOCKED_REASONS: dict[str, str] = {}
 _CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES: dict[str, str] = {}
+
+
+def initialize_runtime() -> None:
+    """Process-level initialisation that must not run at import (G28).
+
+    Everything the daemon used to do as an import side effect lives here and
+    is called explicitly by the entry points: ``main`` (the CLI path through
+    ``daemon_cli``) and ``run_daemon`` (the async entry embedders and tests
+    drive directly). ``initialize_sentry`` is idempotent, so calling it from
+    both is harmless; the order is unchanged - Sentry is up before the first
+    log record, alert install or broker connect, exactly as the old
+    import-time call guaranteed.
+
+    It is deliberately NOT called from the order path: a logging or Sentry
+    problem must never refuse an order (an exit that should flatten a
+    position is sent even when ``LOG_DIR`` is broken). A process that drives
+    ``prepare_order_with_risk``/``submit_order_with_risk`` without
+    ``main``/``run_daemon`` - ``scripts/live_smoke.py`` is the in-repo
+    example - must call ``initialize_runtime()`` itself first. Any NEW
+    entry point added to this module MUST do the same - the AST pin in
+    ``tests/test_live_no_import_side_effects.py`` only covers the names
+    listed above, so the obligation lives here until the guard learns to
+    enumerate. Keep it cheap and idempotent - do NOT add non-idempotent
+    startup work (alert sink installs, DB connects, thread spawns) here;
+    that belongs in ``run_daemon``/``main``.
+    """
+    # ``ensure_log_dir`` restores the fail-fast the old import-time
+    # ``get_logger`` mkdir gave: a bad LOG_DIR raises here at startup rather
+    # than silently dropping records at first emit.
+    # (``exist_ok=True`` makes repeat calls cheap.)
+    ensure_log_dir()
+    initialize_sentry("live-runner")
 
 
 def _is_terminal_ctrader_runtime_error(exc: BaseException | str) -> bool:
@@ -1908,6 +1944,10 @@ async def prepare_order_with_risk(
     when a broker position row states no readable quantity (#263): the entry
     is refused rather than sized as if the account were flat.
     """
+    # Runtime init (``initialize_runtime``: Sentry + ``ensure_log_dir``)
+    # deliberately stays OFF this path - a logging failure here could refuse
+    # an exit that should flatten a position. Pinned by AST test; see
+    # ``initialize_runtime``'s docstring.
     metadata = dict(signal.metadata or {})
     if is_exit_order(signal.action, metadata):
         # Every exit closes only this deployment's own ledger quantity (#121),
@@ -2271,6 +2311,7 @@ async def submit_order_with_risk(
     alternative is sending an order through connections that are being torn down,
     outside the drain that would have waited for it.
     """
+    # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     async with _broker_mutation() as admitted:
         if not admitted:
             raise SubmissionRefusedError(
@@ -2748,6 +2789,7 @@ async def _prepare_claim_and_submit_signal(
     refuses with ``account_order_lock_timeout`` - the order is never sized or
     submitted on a read that may be stale.
     """
+    # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     # Refusal logs name the actual metadata source rather than a hardcoded
     # label: "internal" is the internal strategy runner's stamp.
     _metadata = getattr(live_signal, "metadata", None) or {}
@@ -5788,6 +5830,7 @@ async def run_daemon(
     coordinator inside ``_run_daemon_locked`` (unless ``install_signal_handlers``
     is false, e.g. in tests that drive the coordinator directly).
     """
+    initialize_runtime()
     # Ops alert channel (#304): ERROR records and explicit `alert=` records are
     # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the
     # daemon behaves exactly as before. Installed here rather than at import so
@@ -5957,6 +6000,7 @@ def main() -> None:
     skips, and an operator acts on that traceback, so it is written explicitly -
     before the handlers are closed - rather than lost with the rest.
     """
+    initialize_runtime()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     exit_code = EXIT_OK

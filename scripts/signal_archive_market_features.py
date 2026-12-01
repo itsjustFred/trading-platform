@@ -66,7 +66,7 @@ from live_runner.signal_sources.execution_timing import timeframe_seconds
 from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, normalize_timeframe
-from shared.logging import get_logger, route_console_logs_to_stderr
+from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 
 logger = get_logger("signal-archive-features")
 
@@ -397,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Restrict OHLCV selection to a source (see ohlcv_store.find_dataset)",
     )
     args = parser.parse_args(argv)
+    ensure_log_dir()
 
     route_console_logs_to_stderr()
 

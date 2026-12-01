@@ -17,7 +17,7 @@ from pathlib import Path
 from validation.comparison.comparison import TradeComparisonConfig
 from validation.comparison.delta_report import TradeDeltaReport
 from validation.comparison.matcher import MatchResult, TradeMatcher
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 from validation.importers.quantconnect_result import QuantConnectResultImporter
 from validation.readiness.models import ReadinessConfig, ReadinessReport
 from validation.readiness.validator import ReadinessValidator
@@ -56,14 +56,17 @@ def _load_validation_reference(
 ) -> ValidationReference:
     """Load a ValidationReference from a file path.
 
-    Supports JSON and XLSX.  JSON is parsed directly as a
-    ``ValidationReference`` or as a QuantConnect result.  XLSX is handled by
+    Supports JSON and HTML.  JSON is parsed directly as a
+    ``ValidationReference`` or as a QuantConnect result.  HTML is handled by
     the MT5 importer.
     """
     suffix = path.suffix.lower()
 
-    if suffix in {".html", ".htm"}:
-        raise ValueError("HTML reports are not parsed; export the XLSX report")
+    if suffix in {".xlsx", ".xls"}:
+        raise ValueError(
+            "XLSX reports are not parsed; save the MT5 Strategy Tester "
+            "report as HTML and pass the .html/.htm file"
+        )
 
     if suffix == ".json" and importer_name == "quantconnect":
         importer = QuantConnectResultImporter()
@@ -89,16 +92,16 @@ def _load_validation_reference(
                 ) from fallback_error
 
     if importer_name == "auto":
-        if suffix == ".xlsx":
-            importer_name = "mt5_xlsx"
+        if suffix in {".html", ".htm"}:
+            importer_name = "mt5_html"
         else:
             raise ValueError(
                 f"Cannot auto-detect importer for file '{path}' (unknown extension '{suffix}'). "
                 "Use --importer to specify explicitly."
             )
 
-    if importer_name == "mt5_xlsx":
-        importer = MT5XLSXImporter()
+    if importer_name == "mt5_html":
+        importer = MT5HTMLImporter()
         return importer.load(
             path,
             source_timezone=source_timezone,
@@ -117,12 +120,12 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reference", "-r",
         required=True,
-        help="Path to the reference file (JSON or XLSX) or a ValidationReference JSON.",
+        help="Path to the reference file (JSON or HTML) or a ValidationReference JSON.",
     )
     parser.add_argument(
         "--platform", "-p",
         required=True,
-        help="Path to the platform file (JSON or XLSX) or a ValidationReference JSON.",
+        help="Path to the platform file (JSON or HTML) or a ValidationReference JSON.",
     )
     parser.add_argument(
         "--format", "-f",
@@ -137,7 +140,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--importer", "-i",
-        choices=["auto", "mt5_xlsx", "quantconnect"],
+        choices=["auto", "mt5_html", "quantconnect"],
         default="auto",
         help="Importer to use for non-canonical files (default: auto).",
     )
@@ -148,11 +151,11 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     timezone_group = parser.add_mutually_exclusive_group()
     timezone_group.add_argument(
         "--source-timezone",
-        help="IANA timezone for naive MT5 XLSX report timestamps (e.g. Europe/Athens).",
+        help="IANA timezone for naive MT5 HTML report timestamps (e.g. Europe/Athens).",
     )
     timezone_group.add_argument(
         "--broker-clock",
-        help="Named broker server clock for MT5 XLSX report timestamps "
+        help="Named broker server clock for MT5 HTML report timestamps "
              "(e.g. dukascopy_mt5_index).",
     )
     parser.add_argument(

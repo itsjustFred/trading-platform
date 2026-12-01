@@ -169,7 +169,7 @@ from shared.database import (
 from shared.database import (
     save_portfolio as save_portfolio_record,
 )
-from shared.logging import get_logger, redact_text, redact_value
+from shared.logging import ensure_log_dir, get_logger, redact_text, redact_value
 from shared.models import (
     BacktestResult,
     EquityPoint,
@@ -714,6 +714,11 @@ _download_task_spec = _task_recovery.download_task_spec
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # ``get_logger`` creates the file lazily now (G28); uvicorn imports this
+    # module to start the service, so ``ensure_log_dir`` runs here at startup
+    # instead of at import. Sentry stays at import time (web integrations must
+    # patch route/middleware construction, which happens before lifespan).
+    ensure_log_dir()
     await asyncio.to_thread(init_db)
     await asyncio.to_thread(_recover_maintenance_deletes)
     json_migration_task = asyncio.create_task(

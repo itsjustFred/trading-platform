@@ -36,7 +36,7 @@ from live_runner.deployment_policy import (
 from live_runner.promotion import enforce_promotion_gate, is_real_money
 from live_runner.shutdown import release_twisted_reactor_threads
 from runner.promotion_gate import StrategyNotPromotedError
-from shared.logging import get_logger, route_console_logs_to_stderr
+from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 
 logger = get_logger("live-runner")
@@ -706,6 +706,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # stdout carries exactly one JSON result document; log lines go to stderr.
     route_console_logs_to_stderr()
+    # ``get_logger`` creates the file lazily now (G28); this CLI's ``main`` is
+    # its process boundary, so fail fast on a bad ``LOG_DIR`` here rather than
+    # at the first emitted record. After ``parse_args`` so ``--help`` stays clean.
+    ensure_log_dir()
     try:
         result = run_live_preflight(
             args.config,
