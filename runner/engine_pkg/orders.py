@@ -16,10 +16,8 @@ class OrderType(Enum):
     STOP_LIMIT = "stop_limit"
 
 
-@dataclass
+@dataclass(kw_only=True)
 class Order:
-    # Construct by keyword only: the #525 lifecycle fields were inserted
-    # mid-dataclass, so positional construction can silently mis-bind.
     symbol: str
     direction: str
     order_type: OrderType
@@ -37,6 +35,13 @@ class Order:
     stop_distance: float | None = None
     take_profit: float | None = None
     take_profit_levels: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # The engine compares ``order.order_type`` against OrderType members;
+        # coerce the string spelling (tests, replayed orders) so a bare
+        # "market" cannot silently miss every ``== OrderType.MARKET`` check.
+        if not isinstance(self.order_type, OrderType):
+            self.order_type = OrderType(self.order_type)
 
 
 @dataclass
