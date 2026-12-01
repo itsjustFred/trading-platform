@@ -613,7 +613,10 @@ def test_the_audit_hook_refuses_fd_based_mutations_of_the_real_data_dir(
     event on a read-only fd too."""
     monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
     root = _protected_data_dir()
-    victim = next((p for p in root.iterdir() if p.is_file()), None)
+    try:
+        victim = next((p for p in root.iterdir() if p.is_file()), None)
+    except OSError:
+        victim = None  # e.g. a fresh CI checkout with no data/ dir at all
     if victim is None:
         pytest.skip("protected DATA_DIR has no file to hold an fd")
     fd = os.open(victim, os.O_RDONLY)
