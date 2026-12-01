@@ -81,10 +81,12 @@ logger = logging.getLogger(__name__)
 SOURCE = "dukascopy"
 
 # ``update_dataset`` honours the scope fields in ``SCOPED_FETCH_PARAMS``:
-# ``timeframes`` selects the candle-resample and tick-native outputs,
+# ``timeframes`` selects the candle-resample and tick-native outputs.
 # ``price_type``/``merge_tick``/``merge_s1`` are accepted for signature
-# compatibility but do not change the published two-sided layout. The
-# viewer's single-flight key (``viewer/main.py``
+# compatibility but do not change the published two-sided layout, so they
+# are deliberately NOT scope: keying single-flight on them would split
+# identical downloads into redundant concurrent runs. The viewer's
+# single-flight key (``viewer/main.py``
 # ``_download_request_key_for_source``) keys on exactly these fields via
 # ``supports_scoped_fetch`` (#488).
 
@@ -1743,10 +1745,10 @@ def update_dataset(
     fetcher: FetchFn | None = None,
     tick_fetcher: Callable[..., "fetch.FetchStats"] | None = None,
     timeframes: list[str] | str | None = None,
-    # ``SCOPED_FETCH_PARAMS`` compatibility fields: the pipeline always
-    # publishes the two-sided bid/ask layout, so these are accepted and
-    # ignored — they exist so ``supports_scoped_fetch`` can key the
-    # viewer's single-flight register on the real signature (#488).
+    # Signature-compatibility fields the pipeline accepts and ignores: the
+    # two-sided bid/ask layout is always published, so they cannot change
+    # what is fetched — and must not split the viewer's single-flight key
+    # into redundant identical runs (#488 review).
     price_type: str | None = None,
     merge_tick: bool = False,
     merge_s1: bool = False,
@@ -2072,10 +2074,12 @@ def update_dataset(
 #: ``update_dataset`` kwargs that carry request scope. Any new kwarg that
 #: changes what is fetched or published must be added here, or the viewer's
 #: single-flight key will coalesce requests that should not coalesce (#488).
-#: ``supports_scoped_fetch`` derives capability from exactly this list, and
-#: the viewer's single-flight key honours exactly these fields — one
-#: definition shared by both sides so they cannot drift (#488).
-SCOPED_FETCH_PARAMS = ("timeframes", "price_type", "merge_tick", "merge_s1")
+#: Ignored compatibility kwargs (``price_type``/``merge_tick``/``merge_s1``)
+#: stay OUT: identical work must share one key. ``supports_scoped_fetch``
+#: derives capability from exactly this list, and the viewer's
+#: single-flight key honours exactly these fields — one definition shared
+#: by both sides so they cannot drift (#488).
+SCOPED_FETCH_PARAMS = ("timeframes",)
 
 
 def supports_scoped_fetch() -> bool:

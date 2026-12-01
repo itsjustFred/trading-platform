@@ -2202,8 +2202,17 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
     }
 
     baseline = viewer_app_module._download_request_key_for_source(identity)
+    # ``timeframes`` is real fetch scope and must split the key; the
+    # side/merge fields are ignored by ``update_dataset`` (the pipeline
+    # always publishes two-sided), so they collapse — keying on them would
+    # run redundant identical downloads (#488 review).
+    assert (
+        viewer_app_module._download_request_key_for_source(
+            {**identity, "timeframes": ["h1"]}
+        )
+        != baseline
+    )
     for override in (
-        {"timeframes": ["h1"]},
         {"offer_side": "ask"},
         {"merge_tick": True},
         {"merge_s1": True},
@@ -2212,7 +2221,7 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
             viewer_app_module._download_request_key_for_source(
                 {**identity, **override}
             )
-            != baseline
+            == baseline
         )
     # Pacing and validation-only options are not fetch scope — they stay
     # collapsed even when the pipeline honours SCOPED_FETCH_PARAMS (#488).
@@ -2248,7 +2257,10 @@ def test_dukascopy_request_identity_covers_every_scoped_fetch_param():
     )
     covered = set(identity["scope"]) | {"timeframes"}
     assert set(dukascopy_pipeline.SCOPED_FETCH_PARAMS) <= covered
-    # And a differently valued scope field must change the request key.
+    # Ignored compatibility fields must NOT split the key: ``merge_tick``
+    # cannot change what ``update_dataset`` fetches or publishes, so two
+    # requests differing only in it share one single-flight slot (#488
+    # review — keying on them ran redundant identical downloads).
     base = {
         "source": "dukascopy",
         "symbols": ["EURUSD"],
@@ -2259,7 +2271,7 @@ def test_dukascopy_request_identity_covers_every_scoped_fetch_param():
     }
     assert viewer_app_module._download_request_key_for_source(
         base
-    ) != viewer_app_module._download_request_key_for_source(
+    ) == viewer_app_module._download_request_key_for_source(
         {**base, "merge_tick": True}
     )
 

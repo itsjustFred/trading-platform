@@ -1841,9 +1841,10 @@ def test_publish_keeps_foreign_symbol_entries(tmp_path):
 def test_update_dataset_scoped_fetch_params_match_viewer_key():
     """``update_dataset`` honours the scope fields in ``SCOPED_FETCH_PARAMS``
     (``timeframes`` selects candle/tick outputs; the side/merge fields are
-    signature-compatible no-ops), so ``supports_scoped_fetch`` is True and
-    the viewer's single-flight key partitions requests by them. Removing a
-    param here silently collapses distinct scopes into one download (#488).
+    signature-compatible no-ops and deliberately not scope), so
+    ``supports_scoped_fetch`` is True and the viewer's single-flight key
+    partitions requests by them. Removing a param here silently collapses
+    distinct scopes into one download (#488).
     """
     assert pipeline.supports_scoped_fetch() is True
     params = inspect.signature(pipeline.update_dataset).parameters
@@ -2004,6 +2005,10 @@ def test_update_dataset_kwargs_are_classified_scope_or_not():
     non_scoped = {
         # Identity/scope already carried by dedicated key fields.
         "symbols", "start", "end", "timeframes",
+        # Ignored signature-compatibility fields: they cannot change what
+        # is fetched or published, so they must NOT split the
+        # single-flight key into redundant identical runs (#488 review).
+        "price_type", "merge_tick", "merge_s1",
         # Execution controls that do not change what is fetched.
         "full", "bootstrap", "raw_dir", "fetcher", "tick_fetcher",
         "concurrency", "log",
