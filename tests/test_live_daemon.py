@@ -8,6 +8,7 @@ import pytest
 
 import live_runner.daemon as daemon
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
+from live_runner.runtime import current_runtime
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 
 
@@ -72,8 +73,8 @@ def test_ensure_adapter_for_active_account_keeps_adapter_after_connect_failure(m
 
 
 def test_ensure_adapter_for_active_account_blocks_ctrader_terminal_auth(monkeypatch):
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
 
     @dataclass(slots=True)
     class _TerminalFailAdapter:
@@ -118,8 +119,8 @@ def test_ensure_adapter_for_active_account_blocks_ctrader_terminal_auth(monkeypa
     assert adapter.connect_calls == 1
     assert adapter.disconnect_calls == 1
     assert active_adapters == {}
-    assert "acc-ctrader" in daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS
-    assert "not authorized" in daemon._CTRADER_AUTH_BLOCKED_REASONS["acc-ctrader"].lower()
+    assert "acc-ctrader" in current_runtime().ctrader_auth_blocked_accounts
+    assert "not authorized" in current_runtime().ctrader_auth_blocked_reasons["acc-ctrader"].lower()
 
 
 def test_disconnect_inactive_adapters_removes_and_disconnects() -> None:
@@ -135,10 +136,10 @@ def test_disconnect_inactive_adapters_removes_and_disconnects() -> None:
 
 
 def test_disconnect_inactive_adapters_clears_stale_ctrader_block() -> None:
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.add("drop")
-    daemon._CTRADER_AUTH_BLOCKED_REASONS["drop"] = "old auth failure"
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_auth_blocked_accounts.add("drop")
+    current_runtime().ctrader_auth_blocked_reasons["drop"] = "old auth failure"
     drop_adapter = _TrackingAdapter()
     active_adapters = {"drop": drop_adapter}
 
@@ -146,8 +147,8 @@ def test_disconnect_inactive_adapters_clears_stale_ctrader_block() -> None:
 
     assert active_adapters == {}
     assert drop_adapter.disconnect_calls == 1
-    assert "drop" not in daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS
-    assert "drop" not in daemon._CTRADER_AUTH_BLOCKED_REASONS
+    assert "drop" not in current_runtime().ctrader_auth_blocked_accounts
+    assert "drop" not in current_runtime().ctrader_auth_blocked_reasons
 
 
 def test_resolve_ctrader_credentials_defaults_demo_true_when_unset() -> None:
@@ -207,9 +208,9 @@ def test_refresh_ctrader_blocked_state_survives_invalid_bool_config() -> None:
         LiveAccountConfig(id="acc-1", broker="ctrader", name="Broker One"),
         LiveAccountConfig(id="acc-2", broker="ctrader", name="Broker Two"),
     ]
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_account_credential_signatures.clear()
     try:
         assert daemon._refresh_ctrader_blocked_state_for_accounts(accounts, {}) == set()
         typo_env = {
@@ -226,9 +227,9 @@ def test_refresh_ctrader_blocked_state_survives_invalid_bool_config() -> None:
         # Stable across cycles: no rotation churn while the typo persists.
         assert daemon._refresh_ctrader_blocked_state_for_accounts(accounts, typo_env) == set()
     finally:
-        daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-        daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-        daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+        current_runtime().ctrader_auth_blocked_accounts.clear()
+        current_runtime().ctrader_auth_blocked_reasons.clear()
+        current_runtime().ctrader_account_credential_signatures.clear()
 
 
 def _deployment_with_signal_config(
@@ -289,7 +290,7 @@ def test_ensure_adapter_skips_account_with_invalid_bool_config(monkeypatch) -> N
     """A typo'd ALPACA_PAPER_ACC{N} raises ValueError inside adapter creation.
     The account must be skipped with an error log — not propagated, which would
     abort the whole deployment sync iteration every cycle."""
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
 
     account = LiveAccountConfig(
         id="acc-typo",
@@ -320,7 +321,7 @@ def test_ctrader_blocked_state_refresh_survives_demo_bool_typo() -> None:
     """A typo'd CTRADER_DEMO must not abort the whole deployment sync
     iteration: the signature refresh skips the account with a warning, so
     healthy accounts in the same iteration keep being served."""
-    daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+    current_runtime().ctrader_account_credential_signatures.clear()
     accounts = [
         LiveAccountConfig(id="acc-ctrader", broker="ctrader", name="Demo"),
         LiveAccountConfig(id="acc-alpaca", broker="alpaca", name="Paper"),
@@ -338,7 +339,7 @@ def test_ctrader_blocked_state_refresh_survives_demo_bool_typo() -> None:
     assert changed == set()
     # The account is recorded with the invalid signature marker so a later fix
     # of the typo still triggers the credential-change path.
-    assert "acc-ctrader" in daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES
+    assert "acc-ctrader" in current_runtime().ctrader_account_credential_signatures
 
 
 def test_ctrader_auth_block_clears_for_all_accounts_when_shared_credentials_change() -> None:
@@ -352,42 +353,42 @@ def test_ctrader_auth_block_clears_for_all_accounts_when_shared_credentials_chan
         "CTRADER_ACCESS_TOKEN": "token",
         "DISCORD_BOT_TOKEN": "old",
     }
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_account_credential_signatures.clear()
     assert daemon._refresh_ctrader_blocked_state_for_accounts(accounts, original) == set()
     daemon._block_ctrader_account("acc-1", CTraderAuthTerminalError("bad token"))
     daemon._block_ctrader_account("acc-2", CTraderAuthTerminalError("bad token"))
 
     unrelated_change = {**original, "DISCORD_BOT_TOKEN": "new"}
     assert daemon._refresh_ctrader_blocked_state_for_accounts(accounts, unrelated_change) == set()
-    assert daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS == {"acc-1", "acc-2"}
+    assert current_runtime().ctrader_auth_blocked_accounts == {"acc-1", "acc-2"}
 
     credential_change = {**unrelated_change, "CTRADER_ACCESS_TOKEN": "new-token"}
     assert daemon._refresh_ctrader_blocked_state_for_accounts(
         accounts, credential_change
     ) == {"acc-1", "acc-2"}
-    assert daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS == set()
+    assert current_runtime().ctrader_auth_blocked_accounts == set()
 
 
 def test_ctrader_deferred_error_does_not_block_account() -> None:
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
 
     daemon._block_ctrader_account("acc-1", RuntimeError("(15, 'Deferred')"))
 
-    assert "acc-1" not in daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS
-    assert "acc-1" not in daemon._CTRADER_AUTH_BLOCKED_REASONS
+    assert "acc-1" not in current_runtime().ctrader_auth_blocked_accounts
+    assert "acc-1" not in current_runtime().ctrader_auth_blocked_reasons
 
 
 def test_ctrader_transient_error_does_not_block_account() -> None:
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
 
     daemon._block_ctrader_account("acc-1", RuntimeError("Connection timeout"))
 
-    assert "acc-1" not in daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS
-    assert "acc-1" not in daemon._CTRADER_AUTH_BLOCKED_REASONS
+    assert "acc-1" not in current_runtime().ctrader_auth_blocked_accounts
+    assert "acc-1" not in current_runtime().ctrader_auth_blocked_reasons
 
 
 def test_rotate_changed_ctrader_adapters_disconnects_and_cancels_tasks() -> None:
@@ -486,10 +487,10 @@ def test_connect_active_accounts_runs_concurrently(monkeypatch) -> None:
 
 
 def test_start_missing_tasks_skips_ctrader_auth_blocked_accounts() -> None:
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.add("blocked-ctrader")
-    daemon._CTRADER_AUTH_BLOCKED_REASONS["blocked-ctrader"] = "not authorized"
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_auth_blocked_accounts.add("blocked-ctrader")
+    current_runtime().ctrader_auth_blocked_reasons["blocked-ctrader"] = "not authorized"
 
     active_tasks: dict[str, asyncio.Task[None]] = {}
     daemon._start_missing_tasks(
@@ -895,11 +896,11 @@ def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
         actor="operator",
     )
 
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.add(account.id)
-    daemon._CTRADER_AUTH_BLOCKED_REASONS[account.id] = stored_reason
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_account_credential_signatures.clear()
+    current_runtime().ctrader_auth_blocked_accounts.add(account.id)
+    current_runtime().ctrader_auth_blocked_reasons[account.id] = stored_reason
 
     connected_account_ids: list[set[str]] = []
 
@@ -917,9 +918,9 @@ def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
             asyncio.run(daemon.refuse_entry_while_halted(account.id))
     finally:
         live_logger.removeHandler(caplog.handler)
-        daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-        daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-        daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+        current_runtime().ctrader_auth_blocked_accounts.clear()
+        current_runtime().ctrader_auth_blocked_reasons.clear()
+        current_runtime().ctrader_account_credential_signatures.clear()
 
     reports = [
         record

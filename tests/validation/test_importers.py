@@ -6,14 +6,20 @@ from pathlib import Path
 
 import pytest
 
-from validation.importers import BaseImporter, MT5XLSXImporter
+from validation.importers import BaseImporter, MT5HTMLImporter
 from validation.reference import ValidationReference
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "validation"
 
 
 def test_importer_package_exports_supported_importers() -> None:
-    assert issubclass(MT5XLSXImporter, BaseImporter)
+    import validation.importers as pkg
+
+    assert issubclass(MT5HTMLImporter, BaseImporter)
+    # ``from validation.importers import *`` must expose the importer;
+    # a name dropped from ``__all__`` would silently break star imports.
+    assert "MT5HTMLImporter" in pkg.__all__
+    assert pkg.MT5HTMLImporter is MT5HTMLImporter
 
 
 def test_base_importer_cannot_be_instantiated() -> None:
@@ -21,16 +27,16 @@ def test_base_importer_cannot_be_instantiated() -> None:
         BaseImporter()
 
 
-def test_xlsx_importer_normalizes_to_validation_reference_from_any_cwd(
+def test_html_importer_normalizes_to_validation_reference_from_any_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
 
-    ref = MT5XLSXImporter().load(FIXTURE_ROOT / "mt5_xlsx" / "hedged_partial_open.xlsx")
+    ref = MT5HTMLImporter().load(FIXTURE_ROOT / "mt5_html" / "hedged_partial_open.htm")
 
     assert isinstance(ref, ValidationReference)
-    assert ref.source_framework == "mt5_xlsx"
+    assert ref.source_framework == "mt5_html"
     assert ref.strategy_name == "Synthetic Hedge Partial Fixture"
     assert ref.symbol == "EURUSD"
     assert ref.timeframe == "h1"
@@ -40,4 +46,4 @@ def test_xlsx_importer_normalizes_to_validation_reference_from_any_cwd(
 
 def test_importer_missing_source_raises_file_not_found() -> None:
     with pytest.raises(FileNotFoundError):
-        MT5XLSXImporter().load(FIXTURE_ROOT / "mt5_xlsx" / "missing.xlsx")
+        MT5HTMLImporter().load(FIXTURE_ROOT / "mt5_html" / "missing.htm")
