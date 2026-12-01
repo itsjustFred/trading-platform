@@ -1489,10 +1489,6 @@ class TradeEngine:
         order_type, pending_level, expires_index, expires_time = (
             self._entry_order_spec(row, i)
         )
-        # An entry signal in the opposite direction cancels resting pending
-        # entries before this order is even sized: the strategy changed its
-        # mind, so a stale opposite order must not fill later.
-        self._retire_superseded_pending_entries(direction, replace_same_side=False)
         stop_loss, tp_levels = self._extract_levels(row)
         # A-M3: sizing-only protective levels (e.g. mean_reversion_rsi_bb
         # ``sizing_sl_price``) size the position but must NEVER become a live
@@ -1635,13 +1631,17 @@ class TradeEngine:
         # sizing fallback keeps its creation-time estimate (D4), so re-reading
         # the ledger at fill time could record a basis the quantity never saw.
         order._sizing_equity = float(self._sizing_equity)
-        if order_type != OrderType.MARKET:
-            # A new pending order replaces resting same-side pending entries
-            # (#525): at most one pending entry per symbol and side. MARKET
-            # orders skip this — they are not pending-order replacements.
-            self._retire_superseded_pending_entries(
-                direction, replace_same_side=True
-            )
+        # #525: an entry signal supersedes resting pendings only once the
+        # new order is actually created — a signal that fails validation or
+        # sizing must not silently cancel orders it never replaced.
+        # Opposite-direction signals retire every pending entry; a new
+        # pending order additionally replaces same-side ones, keeping at
+        # most one pending entry per symbol and side. MARKET orders never
+        # replace a same-side pending order — they are not pending-order
+        # replacements.
+        self._retire_superseded_pending_entries(
+            direction, replace_same_side=order_type != OrderType.MARKET
+        )
         self.pending_orders.append(order)
 
     @staticmethod
@@ -1975,7 +1975,13 @@ class TradeEngine:
                     sizing_stop_price = (
                         order.stop_loss
                         if order.stop_loss is not None
-                        else self._order_atr_sizing_stop(order, float(fill_price))
+                        else (
+                            getattr(order, "_sizing_stop_loss", None)
+                            if getattr(order, "_sizing_only_stop", False)
+                            else self._order_atr_sizing_stop(
+                                order, float(fill_price)
+                            )
+                        )
                     )
                     # #525: a better-than-level or gap-through fill can land
                     # on — or beyond — the protective stop, leaving a zero or
@@ -3207,7 +3213,7 @@ class TradeEngine:
         return build_indicator_series(indicators, data)
 
     def _build_result(self) -> BacktestResult:
-        return build_result(
+        result = build_result(
             config=self.config,
             symbol=self.symbol,
             closed_trades=self.closed_trades,
@@ -3215,6 +3221,10 @@ class TradeEngine:
             indicator_series=self._indicator_series,
             drawings=self.drawings,
         )
+        # #525: pending-entry stats exist on every path, including the
+        # empty-data early return in run().
+        result.stats["pending_entry_orders"] = dict(self._pending_entry_stats)
+        return result
 
     def _resolve_two_sided_slippage(self, frame: pd.DataFrame) -> None:
         """#472: ``spread_price_col`` is ignored on a two-sided frame.
@@ -3415,6 +3425,4 @@ class TradeEngine:
             self._close_position(last_row, total_bars - 1, reason="end_of_data")
             self._update_equity(last_row, total_bars - 1)
 
-        result = self._build_result()
-        result.stats["pending_entry_orders"] = dict(self._pending_entry_stats)
-        return result
+        return self._build_result()

@@ -589,3 +589,84 @@ def test_unfilled_pending_entries_expire_at_end_of_data() -> None:
     result = _run(data, {0: _entry_stop_fields(105.0)})
     assert result.trades == []
     assert result.stats["pending_entry_orders"]["expired"] == 1
+
+
+# ─── Sizing-only stops on pending fills ───────────────────────────────────────
+
+
+def test_pending_fill_uses_sizing_only_stop_for_quantity() -> None:
+    """A pending order sized from ``sizing_sl_price`` (no protective stop)
+    must re-size at the fill from that same sizing stop — the MARKET path's
+    ``_sizing_only_stop`` rule applies to LIMIT/STOP fills too."""
+    bars = [
+        *_flat_bars(3),
+        (100.0, 106.0, 99.8, 100.5),  # bar 3: touches the 105 stop -> fills
+        *_flat_bars(3),
+    ]
+    data = _frame(bars)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = "LONG"
+        signals["entry_stop"] = pd.Series(index=df.index, dtype=float)
+        signals["sizing_sl_price"] = pd.Series(index=df.index, dtype=float)
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "entry_stop"] = 105.0
+        signals.loc[0, "sizing_sl_price"] = 95.0
+        signals.loc[5, "exits"] = True
+        return signals
+
+    result = TradeEngine(_config(), symbol="TEST").run(data, strategy_fn)
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    # fill 105, sizing stop 95 -> risk distance 10 -> qty = 1000 / 10 = 100
+    assert trade.quantity == pytest.approx(100.0)
+    assert trade.meta["sizing_stop_loss"] == pytest.approx(95.0)
+
+
+def test_failed_entry_signal_does_not_cancel_resting_pendings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation is atomic with order creation (#525): an opposite-direction
+    signal that cannot be sized leaves the resting pending order alone."""
+    bars = [
+        *_flat_bars(1),
+        (100.0, 100.2, 99.8, 100.0),  # bar 1: opposite SHORT signal, unsizeable
+        *_flat_bars(1),
+        (100.0, 106.0, 99.8, 100.5),  # bar 3: touches the 105 stop -> fills
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+
+    real_size = TradeEngine._calculate_position_size
+
+    def fake_size(self: TradeEngine, **kwargs: Any) -> float:
+        if kwargs.get("direction") == "SHORT":
+            return 0.0
+        return real_size(self, **kwargs)
+
+    monkeypatch.setattr(TradeEngine, "_calculate_position_size", fake_size)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = pd.Series(index=df.index, dtype=object)
+        signals["entry_stop"] = pd.Series(index=df.index, dtype=float)
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "direction"] = "LONG"
+        signals.loc[0, "entry_stop"] = 105.0
+        # bar 1: opposite-direction MARKET entry — patched to size to zero
+        signals.loc[1, "entries"] = True
+        signals.loc[1, "direction"] = "SHORT"
+        return signals
+
+    result = TradeEngine(_config(), symbol="TEST").run(data, strategy_fn)
+
+    # the LONG stop filled at bar 3; the failed SHORT signal cancelled nothing
+    assert len(result.trades) == 1
+    assert result.trades[0].direction == "LONG"
+    assert result.stats["pending_entry_orders"]["cancelled"] == 0
