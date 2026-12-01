@@ -46,7 +46,7 @@ Useful options:
 
 ## Queue runner
 
-`scripts/matrix_queue_runner.py` works through the same strategy × symbol × timeframe grid one cell at a time and writes resumable state to `data/backtests/matrix_runner_v2/` (status JSON for a status page). Its engine comes from `MATRIX_ENGINE` (default `native`). Strategies whose signals need vectorbt-only semantics — `entry_stop` stop-entry fills — are marked `excluded` under every remaining engine rather than queued with silently different results (#318, #484). `atr*` sizing keys are not excluded: the native engine sizes risk from them exactly like the removed vectorbt adapter did.
+`scripts/matrix_queue_runner.py` works through the same strategy × symbol × timeframe grid one cell at a time and writes resumable state to `data/backtests/matrix_runner_v2/` (status JSON for a status page). Its engine comes from `MATRIX_ENGINE` (default `native`). No shipped strategy is currently excluded: `entry_stop` stop-entry fills are honoured by the native engine since #525, so the dead-key set is empty; the exclusion machinery stays for future engine-unsupported signal keys. `atr*` sizing keys are not excluded: the native engine sizes risk from them exactly like the removed vectorbt adapter did.
 
 ## Grid identity: when a cached cell may be reused
 

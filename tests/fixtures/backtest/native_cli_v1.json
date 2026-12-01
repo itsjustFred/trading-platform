@@ -451,6 +451,13 @@
     "max_drawdown_pct": -0.003126,
     "max_drawdown_realized_pct": -0.003126,
     "p_value": 0.33407,
+    "pending_entry_fill_bar_fallback": 0,
+    "pending_entry_orders": {
+      "cancelled": 0,
+      "expired": 0,
+      "filled": 0,
+      "skipped": 0
+    },
     "profit_factor": 2.4802,
     "risk_free_rate": 0.0,
     "ruin_time": null,

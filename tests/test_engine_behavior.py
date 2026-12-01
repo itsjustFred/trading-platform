@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -405,8 +406,12 @@ class TestSizingEquityExcludesUnrealizedPnl:
         frame = pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=6, freq="h", tz="UTC"),
-                "open": [100.0, 100.0, 97.0, 96.0, 96.0, 96.0],
-                "high": [100.5, 100.5, 97.5, 96.5, 96.5, 96.5],
+                # Bar 2 opens at 98.5 — ABOVE the 98.0 limit, so the buy
+                # limit is not marketable at the open and fills at its
+                # level (#525 better-than-level fill would otherwise price
+                # it at 97.0 and change the risk distance this test pins).
+                "open": [100.0, 100.0, 98.5, 96.0, 96.0, 96.0],
+                "high": [100.5, 100.5, 99.0, 96.5, 96.5, 96.5],
                 "low": [99.5, 99.5, 94.5, 96.0, 96.0, 96.0],
                 "close": [100.0, 100.0, 96.0, 96.0, 96.0, 96.0],
                 "volume": [1000.0] * 6,
@@ -445,10 +450,12 @@ class TestSizingEquityExcludesUnrealizedPnl:
                 )
             )
 
-        def patched_fill(row: pd.Series, i: int) -> None:
+        def patched_fill(
+            row: pd.Series, i: int, next_time: Any = None
+        ) -> None:
             if i == 1:
                 create_limit(row, i)
-            original_fill(row, i)
+            original_fill(row, i, next_time)
 
         engine._fill_pending_orders = patched_fill  # type: ignore[method-assign]
         engine.run(frame, strategy)
@@ -2021,12 +2028,14 @@ class TestOrderTypeSizingSemantics:
                 )
             )
 
-        def patched_fill(row: pd.Series, i: int) -> None:
+        def patched_fill(
+            row: pd.Series, i: int, next_time: Any = None
+        ) -> None:
             if not engine.pending_orders:
                 if bool(entries.iloc[i]):
                     create_limit(row, i, "LONG")
                 return
-            original_fill(row, i)
+            original_fill(row, i, next_time)
 
         engine._fill_pending_orders = patched_fill  # type: ignore[method-assign]
         engine.run(frame, strategy)
@@ -2053,8 +2062,10 @@ class TestOrderTypeSizingSemantics:
         frame.loc[2, "high"] = 102.5
         frame.loc[2, "open"] = 101.7
 
+        # No entry signals: an entries=True bar would ALSO create a MARKET
+        # order through _create_order, and since #525 an opposite-direction
+        # entry signal retires the resting SHORT stop before it can fill.
         entries = pd.Series([False] * len(frame), index=frame.index)
-        entries.iloc[1] = True
         exits = pd.Series([False] * len(frame), index=frame.index)
         strategy = lambda df, params: (  # noqa: E731
         entries, exits)  # noqa: E731
@@ -2083,12 +2094,13 @@ class TestOrderTypeSizingSemantics:
                 )
             )
 
-        def patched_fill(row: pd.Series, i: int) -> None:
-            if not engine.pending_orders:
-                if bool(entries.iloc[i]):
-                    create_stop(row, i)
+        def patched_fill(
+            row: pd.Series, i: int, next_time: Any = None
+        ) -> None:
+            if i == 1 and not engine.pending_orders:
+                create_stop(row, i)
                 return
-            original_fill(row, i)
+            original_fill(row, i, next_time)
 
         engine._fill_pending_orders = patched_fill  # type: ignore[method-assign]
         engine.run(frame, strategy)
@@ -2232,7 +2244,9 @@ class TestPendingOrderCreationBarGuard:
             "SHORT",
             created_index=1,
             limit_price=101.0,
-            stop_loss=102.0,
+            # #525: the sell limit price-improves to the 102.0 open, so the
+            # protective stop must sit above the FILL, not the level.
+            stop_loss=103.0,
         )
         engine.pending_orders.append(order)
 
@@ -2241,13 +2255,12 @@ class TestPendingOrderCreationBarGuard:
         assert engine.positions == []
         assert engine.pending_orders == [order]
 
-        # Bar 2 high (102.5) still trades through -> fills at the limit.
-        # Bar 2 opens at 102.0, above the 101.0 sell limit, so a real fill
-        # would price-improve to the open; LIMIT deliberately keeps the
-        # conservative level fill (#371).
+        # Bar 2 high (102.5) still trades through -> fills at the open: a
+        # sell limit is marketable above its price, so the 102.0 open beats
+        # the 101.0 level (#525 better-than-level fill).
         engine._fill_pending_orders(frame.iloc[2], 2)
         assert len(engine.positions) == 1
-        assert engine.positions[0].entry_price == pytest.approx(101.0)
+        assert engine.positions[0].entry_price == pytest.approx(102.0)
 
     def test_stop_long_cannot_fill_on_creation_bar(self, tmp_path):
         from runner.engine import OrderType
@@ -2686,7 +2699,10 @@ class TestPendingStopGapPricing:
         assert len(engine.positions) == 1
         assert engine.positions[0].entry_price == pytest.approx(99.0)
 
-    def test_limit_long_favorable_gap_stays_at_limit(self, tmp_path):
+    def test_limit_long_favorable_gap_fills_at_open(self, tmp_path):
+        """#525: a buy limit marketable below its price fills at the open —
+        favourable price improvement, superseding the #371 conservative
+        level fill."""
         from runner.engine import OrderType
 
         engine = self._engine(tmp_path)
@@ -2708,7 +2724,7 @@ class TestPendingStopGapPricing:
         self._fill(engine, frame)
 
         assert len(engine.positions) == 1
-        assert engine.positions[0].entry_price == pytest.approx(101.5)
+        assert engine.positions[0].entry_price == pytest.approx(100.5)
 
     # ── #472: a gap-through open fill is marketable, so it fills at the open
     # on the order's own side — the ask for a buy, the bid for a sell. A
