@@ -16,15 +16,16 @@ level: ``daemon`` reaches this module through function-local imports at its
 call sites, while this module reads ``daemon``'s attributes at call time -
 neither side binds a name from the other during import.
 
-Phases are deliberately NOT merged. ``check()`` is the ``pre_broker`` phase:
-it produces the sized, validated order and contains the broker reads in
-their original positions. ``check_halt_recheck()`` and
-``check_pre_submit_caps()`` are the ``post_broker`` phase: they are the
-re-checks that must run *after* the broker awaits (and, on the leased path,
-after the submission claim) and before ``adapter.submit_order``. A halt -
-or any other refusal - written while the broker was being read must still
-stop the order, which is only possible because these stay separate calls at
-their own await points.
+Phases are deliberately NOT merged. ``check()`` is the ``pre_broker``
+phase: it runs the whole ``prepare_order_with_risk`` entry branch in one
+ordered pass - the local checks first, then the broker reads and the
+checks that depend on them - and produces the sized, validated order.
+``check_halt_recheck()`` and ``check_pre_submit_caps()`` are the
+``post_broker`` phase: they are the re-checks that must run *after* the
+broker awaits (and, on the leased path, after the submission claim) and
+before ``adapter.submit_order``. A halt - or any other refusal - written
+while the broker was being read must still stop the order, which is only
+possible because these stay separate calls at their own await points.
 
 Exits never reach this gate: ``prepare_order_with_risk`` returns early for
 exit orders, and every post-broker step is invoked under the same
@@ -38,16 +39,13 @@ import inspect
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from live_runner import daemon
-from shared.logging import get_logger
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
     from shared.models import LiveDeploymentConfig, LiveSignal
-
-logger = get_logger("live-runner")
 
 
 @dataclass(frozen=True)
@@ -84,6 +82,31 @@ class EntryGate:
     the way the locals of the old function body did.
     """
 
+    # The ordered entry checks, exactly as ``prepare_order_with_risk`` ran
+    # them on main: the local checks first (no broker state read), then the
+    # broker reads and the checks that depend on them. ``check()`` iterates
+    # this list; a ``_step_*`` method that is not listed here is dead code,
+    # and a test pins that every ``_step_*`` method appears exactly once.
+    _STEP_NAMES: ClassVar[tuple[str, ...]] = (
+        "_step_entry_halt",
+        "_step_trailing_config",
+        "_step_trailing_timeframe",
+        "_step_promotion_gate",
+        "_step_broker_exposure",
+        "_step_account_balance",
+        "_step_loss_breaker_limits",
+        "_step_loss_breaker_equity",
+        "_step_loss_breaker_pnl",
+        "_step_loss_breaker_gate",
+        "_step_pip_value",
+        "_step_broker_max_leverage",
+        "_step_sizing",
+        "_step_levels",
+        "_step_stop_loss_take_profit_guard",
+        "_step_entry_deviation",
+        "_step_assemble_order",
+    )
+
     def __init__(
         self,
         adapter: BaseLiveAdapter,
@@ -115,42 +138,18 @@ class EntryGate:
         Exits must be routed to ``prepare_exit_intent_order`` by the caller
         first - this gate is entry-only by design.
         """
-        # Phase ``pre_broker``: the checks that run before any broker state
-        # is read. The halt check is deliberately FIRST and BEFORE the
-        # broker awaits: a halted account costs no round-trip, and an
-        # unreadable halt state refuses the entry rather than trading on a
-        # guess. It is re-run after the awaits (``check_halt_recheck``) -
-        # that second call is a different phase, not a duplicate to merge.
-        for step in (
-            self._step_entry_halt,
-            self._step_trailing_config,
-            self._step_trailing_timeframe,
-            self._step_promotion_gate,
-        ):
-            decision = await self._guard(step)
-            if decision is not None:
-                return decision
-        # Phase ``post_broker``: the broker reads and the checks that depend
-        # on them, in the order they ran before. The awaits inside these
-        # steps are the reason ``check_halt_recheck`` exists: a halt written
-        # while this phase awaited the broker is invisible to the first
-        # ``_step_entry_halt`` and must be caught after it returns.
-        for step in (
-            self._step_broker_exposure,
-            self._step_account_balance,
-            self._step_loss_breaker_limits,
-            self._step_loss_breaker_equity,
-            self._step_loss_breaker_pnl,
-            self._step_loss_breaker_gate,
-            self._step_pip_value,
-            self._step_broker_max_leverage,
-            self._step_sizing,
-            self._step_levels,
-            self._step_stop_loss_take_profit_guard,
-            self._step_entry_deviation,
-            self._step_assemble_order,
-        ):
-            decision = await self._guard(step)
+        # ``_STEP_NAMES`` is the single source of order. The halt check is
+        # deliberately FIRST and BEFORE the broker awaits: a halted account
+        # costs no round-trip, and an unreadable halt state refuses the
+        # entry rather than trading on a guess. It is re-run after the
+        # awaits (``check_halt_recheck``) - that second call is the
+        # ``post_broker`` phase, not a duplicate to merge. The awaits inside
+        # the broker-read steps are the reason ``check_halt_recheck``
+        # exists: a halt written while this pass awaited the broker is
+        # invisible to the first ``_step_entry_halt`` and must be caught
+        # after it returns.
+        for name in self._STEP_NAMES:
+            decision = await self._guard(getattr(self, name))
             if decision is not None:
                 return decision
         return Allow(
@@ -214,7 +213,7 @@ class EntryGate:
             ),
         )
 
-    # ── post_broker steps (broker reads + dependent checks, original order) ──
+    # ── broker-read steps (reads + dependent checks, original order) ────────
 
     async def _step_broker_exposure(self) -> None:
         # Feed broker truth into sizing so max_positions / max_total_exposure
@@ -483,7 +482,7 @@ class EntryGate:
 
     def _step_assemble_order(self) -> None:
         if self._take_profit is None and self._unbounded_tp:
-            logger.warning(
+            daemon.logger.warning(
                 "Submitting live order with explicitly unbounded take profit "
                 "(exit on opposite signal)",
                 extra={

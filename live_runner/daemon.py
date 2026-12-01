@@ -2036,11 +2036,13 @@ async def submit_order_with_risk(
             # being sized must still stop it. Entries only - an exit is never blocked.
             # Both post-prepare checks are the gate's post_broker phase, invoked at
             # the same points they ran before the move (G27).
-            # Function-local import: entry_gate imports this module.
-            from live_runner import entry_gate
+            is_exit = is_exit_order(signal.action, signal.metadata or {})
+            if not is_exit:
+                # Function-local import: entry_gate imports this module. Exits
+                # skip it here; the caps call below imports it for every order.
+                from live_runner import entry_gate
 
-            gate = entry_gate.EntryGate(adapter, deployment, signal)
-            if not is_exit_order(signal.action, signal.metadata or {}):
+                gate = entry_gate.EntryGate(adapter, deployment, signal)
                 halt_decision = await gate.check_halt_recheck(
                     deployment.account_id
                 )
@@ -2050,7 +2052,12 @@ async def submit_order_with_risk(
             # the sizing code that produced it. Inside order_not_submitted so a
             # refusal is provably pre-request.
             with order_not_submitted():
-                caps_decision = await gate.check_pre_submit_caps(
+                # Function-local import: entry_gate imports this module.
+                from live_runner import entry_gate
+
+                caps_decision = await entry_gate.EntryGate(
+                    adapter, deployment, signal
+                ).check_pre_submit_caps(
                     prepared_signal,
                     prepared_qty,
                     risk_config=_risk_config_for_deployment(deployment),
@@ -2841,10 +2848,10 @@ async def _prepare_claim_and_submit_signal_locked(
     # halt is being used. Nothing has been claimed at this point, so a refusal
     # costs no submission lease. Exits skip it for the same reason they skip the
     # gate in `prepare_order_with_risk`: a halt must never trap an open position.
-    # Function-local import: entry_gate imports this module.
-    from live_runner import entry_gate
-
     if not is_exit:
+        # Function-local import: entry_gate imports this module.
+        from live_runner import entry_gate
+
         halt_decision = await entry_gate.EntryGate(
             adapter, deployment, live_signal
         ).check_halt_recheck(account_id)
@@ -2985,10 +2992,10 @@ async def _claim_and_submit_prepared_signal(
     # lease is held: a refusal releases the lease (the order never reached the
     # broker, so nothing is in flight) and this is the last checkpoint before
     # `adapter.submit_order`. Exits skip it for the same reason as above.
-    # Function-local import: entry_gate imports this module.
-    from live_runner import entry_gate
-
     if not is_exit:
+        # Function-local import: entry_gate imports this module.
+        from live_runner import entry_gate
+
         halt_decision = await entry_gate.EntryGate(
             adapter, deployment, live_signal
         ).check_halt_recheck(account_id)
@@ -3034,6 +3041,9 @@ async def _claim_and_submit_prepared_signal(
             # order_not_submitted so a refusal is provably pre-request and
             # the submission lease is released below.
             with order_not_submitted():
+                # Function-local import: entry_gate imports this module.
+                from live_runner import entry_gate
+
                 caps_decision = await entry_gate.EntryGate(
                     adapter, deployment, live_signal
                 ).check_pre_submit_caps(
