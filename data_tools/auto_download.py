@@ -606,6 +606,19 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
     return count
 
 
+# Every store timeframe must resolve through an explicit branch above — the
+# numeric-prefix fallback cannot express unit-first labels like ``mn1``, so
+# a new store token without a branch would silently size as 1.0 day and
+# skew gap/coverage math (#489 pre-mortem).
+_NOMINAL_DAYS_LABEL_RE = re.compile(r"^\d+(?:\.\d+)?(?:mo|[smhdw])$")
+assert all(
+    tf in _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS
+    or tf == "mn1"
+    or _NOMINAL_DAYS_LABEL_RE.match(tf) is not None
+    for tf in STORE_TIMEFRAMES
+), "store timeframe missing a timeframe_nominal_days branch"
+
+
 def scaled_gap_threshold_days(
     timeframe: str | None,
     base_days: float,

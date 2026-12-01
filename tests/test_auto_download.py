@@ -208,6 +208,32 @@ def test_mn1_coverage_entries_use_nominal_month_spacing():
     }
 
 
+def test_every_store_timeframe_has_explicit_nominal_days():
+    """``timeframe_nominal_days`` must size EVERY store timeframe
+    explicitly — a future unit-first label (like ``mn1`` was) that misses
+    its branch falls through to the 1.0-day default and silently skews
+    gap/coverage math (#489 pre-mortem)."""
+    from data_tools import auto_download
+    from shared.constants import STORE_TIMEFRAMES
+
+    expected = {
+        "tick": 1.0 / 86_400.0,
+        "s1": 1.0 / 86_400.0,
+        "1m": 1.0 / 1440.0,
+        "5m": 5.0 / 1440.0,
+        "15m": 15.0 / 1440.0,
+        "30m": 30.0 / 1440.0,
+        "1h": 1.0 / 24.0,
+        "4h": 4.0 / 24.0,
+        "1d": 1.0,
+        "1w": 7.0,
+        "mn1": 30.0,
+    }
+    assert set(expected) == set(STORE_TIMEFRAMES)
+    for tf in STORE_TIMEFRAMES:
+        assert auto_download.timeframe_nominal_days(tf) == expected[tf], tf
+
+
 def test_download_dukascopy_pipeline_missing_accepts_genesis_timeframe(
     tmp_path, monkeypatch
 ):
