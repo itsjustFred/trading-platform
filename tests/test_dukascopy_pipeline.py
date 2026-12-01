@@ -2296,6 +2296,29 @@ def test_instruments_registry_resolves_full_feed():
     assert instruments.resolve("NOSUCHSYM") is None
 
 
+def test_instruments_registry_decimal_factors_are_exact_powers_of_ten():
+    """``convert._price_decimals`` requires the factor to be an exact power
+    of ten; the JSON stores some as floats like ``999999.9999999999`` and an
+    ``int()`` read truncates them to a non-power-of-ten that makes every
+    download for those instruments fail (#488 review)."""
+    from data_tools.dukascopy import instruments
+
+    powers_of_ten = {10**k for k in range(10)}
+    for inst in instruments.registry():
+        factor = inst.decimal_factor
+        assert factor in powers_of_ten, (
+            f"{inst.code} ({inst.symbol}) decimal_factor {factor!r} is not an "
+            "exact power of ten"
+        )
+
+    # The five instruments whose JSON factor is 999999.9999999999 must
+    # resolve to 1000000, not the truncated 999999.
+    for code in ("AUDCNH", "CZKTHB", "CZKTRY", "MXNCZK", "MXNTHB"):
+        inst = instruments.resolve(code)
+        assert inst is not None, code
+        assert inst.decimal_factor == 1000000, (code, inst.decimal_factor)
+
+
 def test_scoped_candle_run_publishes_only_requested_timeframes(tmp_path):
     """``timeframes=["m1","m30"]`` writes M1+M30 and nothing else; a later
     differently-scoped run keeps the earlier files' manifest entries."""
