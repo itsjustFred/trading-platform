@@ -4420,6 +4420,51 @@ def _discard_coalesced_download_registration(task_id: str) -> None:
         )
 
 
+def _dukascopy_scope_identity(
+    identity: dict[str, Any],
+    dukascopy_pipeline: Any,
+    dukascopy_scoped: bool,
+) -> dict[str, Any]:
+    """Single-flight scope fields, derived from ``SCOPED_FETCH_PARAMS`` (#488).
+
+    Every field the pipeline's ``update_dataset`` honours must participate
+    in the key, so the field set is read from ``SCOPED_FETCH_PARAMS`` — not
+    hard-coded — and each value is normalised from the parameter's declared
+    default (``bool`` flags coerce with ``bool()``, string/``None`` fields
+    with ``str()``). ``timeframes`` is excluded: it is already a top-level
+    genesis-normalized key. When the pipeline does not honour scoped
+    fetching yet, every field collapses to its type-empty so differently
+    scoped requests still share one key.
+    """
+    import inspect
+
+    params = inspect.signature(dukascopy_pipeline.update_dataset).parameters
+    scope: dict[str, Any] = {}
+    for param_name in dukascopy_pipeline.SCOPED_FETCH_PARAMS:
+        if param_name == "timeframes":
+            continue
+        default = params[param_name].default if param_name in params else None
+        if not dukascopy_scoped:
+            scope[param_name] = (
+                False
+                if isinstance(default, bool)
+                else ""
+                if isinstance(default, str) or default is None
+                else None
+            )
+            continue
+        value = identity.get(param_name)
+        if param_name == "price_type":
+            value = value or identity.get("offer_side")
+        if isinstance(default, bool):
+            scope[param_name] = bool(value)
+        elif isinstance(default, str) or default is None:
+            scope[param_name] = str(value or "")
+        else:
+            scope[param_name] = value
+    return scope
+
+
 def _dukascopy_request_identity(identity: dict[str, Any]) -> dict[str, Any]:
     """Single-flight identity fields for a dukascopy download request (#488).
 
@@ -4459,21 +4504,11 @@ def _dukascopy_request_identity(identity: dict[str, Any]) -> dict[str, Any]:
         last_complete = dukascopy_pipeline.last_complete_utc_day()
         if end_day is not None and end_day > last_complete:
             end = last_complete.isoformat()
-    # Only the fields in ``dukascopy_pipeline.SCOPED_FETCH_PARAMS``
-    # participate when the pipeline honours them; pacing and
-    # validation-only options always collapse because ``update_dataset``
-    # manages its own pacing (#488).
     return {
         "symbols": symbols,
         "timeframes": timeframes,
         "end": end,
-        "price_type": (
-            str(identity.get("price_type") or identity.get("offer_side") or "")
-            if dukascopy_scoped
-            else ""
-        ),
-        "merge_tick": bool(identity.get("merge_tick")) if dukascopy_scoped else False,
-        "merge_s1": bool(identity.get("merge_s1")) if dukascopy_scoped else False,
+        "scope": _dukascopy_scope_identity(identity, dukascopy_pipeline, dukascopy_scoped),
     }
 
 
@@ -4484,31 +4519,26 @@ def _download_request_key_for_source(identity: dict[str, Any]) -> str:
         symbols = dukascopy_identity["symbols"]
         timeframes = dukascopy_identity["timeframes"]
         end = dukascopy_identity["end"]
-        price_type = dukascopy_identity["price_type"]
-        merge_tick = dukascopy_identity["merge_tick"]
-        merge_s1 = dukascopy_identity["merge_s1"]
+        scope = dukascopy_identity["scope"]
     else:
         symbols = [
             str(symbol).strip().upper() for symbol in identity.get("symbols", [])
         ]
         timeframes = identity.get("timeframes", [])
         end = identity.get("end") or None
-        price_type = ""
-        merge_tick = False
-        merge_s1 = False
+        scope = {}
     request_identity = {
         "source": source,
         "symbols": symbols,
         "timeframes": timeframes,
         "start": identity.get("start") or None,
         "end": end,
-        # Only the fields in ``dukascopy_pipeline.SCOPED_FETCH_PARAMS``
-        # participate when the pipeline honours them; pacing and
-        # validation-only options always collapse because
-        # ``update_dataset`` manages its own pacing (#488).
-        "price_type": price_type,
-        "merge_tick": merge_tick,
-        "merge_s1": merge_s1,
+        # ``scope`` carries exactly the fields in
+        # ``dukascopy_pipeline.SCOPED_FETCH_PARAMS`` (derived, not
+        # hard-coded) when the pipeline honours them; pacing and
+        # validation-only options always collapse because ``update_dataset``
+        # manages its own pacing (#488).
+        "scope": scope,
         "batch_size": 0,
         "pause_ms": 0,
         "options": {},

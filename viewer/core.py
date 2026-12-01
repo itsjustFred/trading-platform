@@ -2541,9 +2541,10 @@ def _download_request_key(identity: dict[str, Any]) -> str:
         ),
         "start": identity.get("start") or None,
         "end": identity.get("end") or None,
-        "price_type": str(identity.get("price_type") or "").strip().lower(),
-        "merge_tick": bool(identity.get("merge_tick")),
-        "merge_s1": bool(identity.get("merge_s1")),
+        # ``scope`` carries the pipeline's SCOPED_FETCH_PARAMS fields for
+        # dukascopy downloads (derived in ``viewer.main``); every other
+        # source collapses to ``{}`` (#488).
+        "scope": identity.get("scope") or {},
         "batch_size": int(identity.get("batch_size") or 0),
         "pause_ms": int(identity.get("pause_ms") or 0),
         "options": identity.get("options") or {},

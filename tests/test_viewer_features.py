@@ -2194,6 +2194,41 @@ def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch
         )
 
 
+def test_dukascopy_request_identity_covers_every_scoped_fetch_param():
+    """The single-flight scope is derived from ``SCOPED_FETCH_PARAMS``, so a
+    new scoped ``update_dataset`` field joins the key automatically; this
+    pins that derivation — a hard-coded field list must fail here (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    identity = viewer_app_module._dukascopy_request_identity(
+        {
+            "source": "dukascopy",
+            "symbols": ["EURUSD"],
+            "timeframes": ["m1"],
+            "price_type": "bid",
+            "merge_tick": False,
+            "merge_s1": False,
+        }
+    )
+    covered = set(identity["scope"]) | {"timeframes"}
+    assert set(dukascopy_pipeline.SCOPED_FETCH_PARAMS) <= covered
+    # And a differently valued scope field must change the request key.
+    base = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+        "merge_tick": False,
+    }
+    assert viewer_app_module._download_request_key_for_source(
+        base
+    ) != viewer_app_module._download_request_key_for_source(
+        {**base, "merge_tick": True}
+    )
+
+
 def test_dukascopy_request_key_normalizes_timeframe_spellings_when_scoped(
     monkeypatch,
 ):

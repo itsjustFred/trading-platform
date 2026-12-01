@@ -1205,7 +1205,8 @@ def _repair_symbol(
 # (``*.parquet.<pid>.tmp`` / ``.manifest.json.<pid>.tmp``); a rename on
 # either side silently disables orphan cleanup below (#488).
 _TMP_PID_RE = re.compile(
-    r"\.parquet\.(\d+)(?:\.[^.]+)?\.tmp$|\.manifest\.json\.(\d+)\.tmp$"
+    r"\.parquet\.(\d+)(?:\.[^.]+)*\.tmp$"
+    r"|\.manifest\.json\.(\d+)(?:\.[^.]+)*\.tmp$"
 )
 
 # Import-time contract check: the pid regex must recognise the temp names
@@ -1216,6 +1217,10 @@ for _probe in (
     ohlcv_store.temp_sibling(Path("EURUSD_M1.parquet")).name,
     ohlcv_store.temp_sibling(Path(MANIFEST_NAME)).name,
     f"EURUSD_M1.parquet.{os.getpid()}.abc123.tmp",  # pipeline _tmp_sibling
+    # mkstemp-style names may grow extra dot-segments; cleanup must still
+    # recognise them or orphan temps silently accumulate (#488).
+    f"EURUSD_M1.parquet.{os.getpid()}.abc123.def456.tmp",
+    f".manifest.json.{os.getpid()}.abc123.tmp",
 ):
     assert _TMP_PID_RE.search(_probe), f"temp naming contract broken: {_probe}"
 del _probe
