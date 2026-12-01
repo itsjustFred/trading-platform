@@ -3922,6 +3922,50 @@ def test_ctrader_order_recovery_fails_closed_when_match_is_not_unique(
     assert recovered is None
 
 
+def test_ctrader_order_recovery_ignores_echoing_closing_order():
+    """#523: a broker-side SL/TP close order can echo the entry's clientOrderId.
+
+    The closing order is never the signal's own order, so the clientOrderId
+    branch must exclude ``closingOrder`` matches - otherwise recovery sees two
+    candidates and refuses, leaving a fill unrecoverable.
+    """
+    _module, adapter = _make_ctrader_adapter()
+
+    class _OrderListReq:
+        def __init__(self) -> None:
+            self.ctidTraderAccountId = 0
+            self.fromTimestamp = 0
+            self.toTimestamp = 0
+
+    class _OrderListRes:
+        def __init__(self) -> None:
+            self.order = [
+                SimpleNamespace(
+                    orderId=45678, clientOrderId="signal-1", closingOrder=False
+                ),
+                SimpleNamespace(
+                    orderId=45679, clientOrderId="signal-1", closingOrder=True
+                ),
+            ]
+            self.hasMore = False
+
+    async def _send(request, *, timeout_seconds=15):
+        assert isinstance(request, _OrderListReq)
+        return _OrderListRes()
+
+    adapter._send_request_with_refresh_retry = _send
+    adapter._ProtoOAOrderListReq = _OrderListReq
+    adapter._ProtoOAOrderListRes = _OrderListRes
+
+    recovered = asyncio.run(
+        adapter._recover_broker_order_id(
+            "signal-1", datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
+        )
+    )
+
+    assert recovered == "45678"
+
+
 def test_ctrader_reconcile_skips_signals_without_broker_order_id(monkeypatch):
     """cTrader reconcile must skip signals that have no broker_order_id persisted."""
     module, adapter = _make_ctrader_adapter()

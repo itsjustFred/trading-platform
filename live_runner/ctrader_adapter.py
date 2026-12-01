@@ -3683,6 +3683,10 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 for order in getattr(response, "order", [])
                 if str(getattr(order, "clientOrderId", "") or "").strip() == signal_id
                 and int(getattr(order, "orderId", 0) or 0) > 0
+                # #523: a broker-side SL/TP close order can echo the entry
+                # order's clientOrderId; it is never the signal's own order,
+                # so it must not count toward the uniqueness check.
+                and not bool(getattr(order, "closingOrder", False))
             ]
         else:
             matches = [
