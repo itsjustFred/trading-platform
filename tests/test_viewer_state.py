@@ -113,16 +113,26 @@ def test_viewer_main_module_class_forwards_writes():
     assert type(viewer_main).__name__ == "_ViewerMainModule"
 
 
-def test_no_from_imports_of_viewer_state_anywhere():
-    """``viewer.state`` globals must be read as attributes, never from-imported.
+def test_state_globals_never_imported_or_globalized_by_value():
+    """Rebound ``viewer.state`` scalars must be attribute-accessed only.
 
-    A ``from viewer.state import _X`` freezes rebound scalars at import
-    time; ``viewer.state`` has no public by-value API, so no first-party
-    module may from-import it at all.
+    Static scan (ast) over first-party sources forbids the three ways a
+    reader/writer could bypass the live binding:
+
+    - ``from viewer.state import ...`` — freezes the value at import time
+      (``viewer.state`` has no public by-value API);
+    - ``from viewer.main import <delegated name>`` — same freeze through
+      the delegation shim;
+    - ``global <delegated name>`` — ``STORE_GLOBAL`` writes
+      ``viewer.main.__dict__`` directly, bypassing ``__setattr__``
+      write-forwarding.
     """
-    import re
+    import ast
     from pathlib import Path
 
+    import viewer.main as viewer_main
+
+    delegated = viewer_main._STATE_DELEGATED_NAMES
     repo_root = Path(__file__).resolve().parent.parent
     offenders = []
     for path in repo_root.rglob("*.py"):
@@ -130,12 +140,34 @@ def test_no_from_imports_of_viewer_state_anywhere():
         if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
             continue
         try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, SyntaxError):
             continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if re.match(r"\s*from\s+viewer\.state\s+import\b", line):
-                offenders.append(f"{path.relative_to(repo_root)}:{lineno}")
+        rel = path.relative_to(repo_root)
+        in_viewer_pkg = rel_parts[0] == "viewer"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                is_state_import = module == "viewer.state" or (
+                    node.level > 0 and module == "state" and in_viewer_pkg
+                )
+                is_main_import = module == "viewer.main" or (
+                    node.level > 0 and module == "main" and in_viewer_pkg
+                )
+                if is_state_import:
+                    offenders.append(f"{rel}:{node.lineno} from viewer.state import")
+                elif is_main_import:
+                    offenders.extend(
+                        f"{rel}:{node.lineno} from viewer.main import {alias.name}"
+                        for alias in node.names
+                        if alias.name in delegated
+                    )
+            elif isinstance(node, ast.Global):
+                offenders.extend(
+                    f"{rel}:{node.lineno} global {name}"
+                    for name in node.names
+                    if name in delegated
+                )
     assert not offenders, offenders
 
 
