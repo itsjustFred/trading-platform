@@ -6531,7 +6531,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return False
         try:
             order = await asyncio.to_thread(get_order, order_id)
-        except Exception:  # fail closed: read proves nothing  # except-kind: money-decision
+        except Exception:  # fail closed: a read that raises proves nothing  # except-kind: money-decision
             return False
         if _order_status(order) not in _GONE_WITHOUT_EXECUTING:
             return False

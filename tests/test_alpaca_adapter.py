@@ -4172,6 +4172,85 @@ def test_stream_watchdog_ignores_another_accounts_exit_signal(
     ]
 
 
+@pytest.mark.parametrize(
+    "account_lookup",
+    ["raises", "returns_none", "none_account_none_signal"],
+)
+def test_stream_watchdog_fails_closed_on_account_lookup_failure(
+    monkeypatch, caplog, account_lookup
+) -> None:
+    """#524 fail-closed branches of the account-ownership check.
+
+    A lookup that raises, one that returns ``None``, and a ``None`` signal
+    account on an adapter with no ``account_id`` (where ``str(None) ==
+    str(None)`` would otherwise count as owned) must all resolve to "not
+    owned": no metadata read, no alert, and no exception escaping
+    ``_on_trade_update``.
+    """
+    client = _FakeTradingClient(
+        orders=[_working_oco(qty=6.0)],
+        positions=[_FakePosition("AAPL", 6.0)],
+    )
+    adapter = _adapter(client)
+    adapter.account_id = None if account_lookup == "none_account_none_signal" else "acc-1"
+    signal_id = str(uuid4())
+    metadata_calls: list[str] = []
+
+    def _metadata(sid: object) -> dict:
+        metadata_calls.append(str(sid))
+        return {
+            "risk_sizing_mode": "exit_only",
+            "signal_intent": "exit",
+            "exit_reprotection": {
+                "side": "sell",
+                "stop_price": 190.0,
+                "take_profit_price": 210.0,
+                "entry_signal_id": "entry-1",
+                "exit_qty": 4.0,
+            },
+        }
+
+    monkeypatch.setattr(alpaca_module, "get_live_signal_metadata", _metadata)
+    if account_lookup == "raises":
+        def _lookup_raises(_sid: object) -> str:
+            raise RuntimeError("account lookup failed")
+
+        monkeypatch.setattr(
+            alpaca_module, "get_live_signal_account_id", _lookup_raises, raising=False
+        )
+    else:
+        monkeypatch.setattr(
+            alpaca_module, "get_live_signal_account_id", lambda _sid: None, raising=False
+        )
+    cleared = _patch_marker_clears(monkeypatch)
+    update = SimpleNamespace(
+        event="expired",
+        order=SimpleNamespace(
+            id="exit-1",
+            client_order_id=signal_id,
+            status="expired",
+            symbol="AAPL",
+            filled_qty=0.0,
+        ),
+        timestamp=datetime.now(timezone.utc),
+        qty=0.0,
+    )
+
+    with caplog.at_level("ERROR"):
+        # Must return normally: the lookup failure fails closed, it does not
+        # propagate into the stream handler.
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert metadata_calls == []
+    assert client.submitted == []
+    assert cleared == []
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR" and "re-protection marker is pending" in record.message
+    ]
+
+
 def test_list_orders_status_all_pages_until_plus_one_microsecond() -> None:
     """``until`` steps one microsecond past the page's oldest ``submitted_at``.
 
