@@ -456,9 +456,14 @@ def test_unrecognised_signal_config_timeframe_is_surfaced_not_silent(
 ) -> None:
     """``signal_config.timeframe`` is operator input the ``<n><unit>``
     grammar used to size a fabricated bar from (``2h`` -> 7200s) while the
-    entry path refused the same label. The schedule now falls back to the
-    minute pace instead of crashing, and the position pass surfaces the
-    refusal as a permanent failure (#488)."""
+    entry path refused the same label.
+
+    This pins behaviour that already existed on main: the position pass
+    surfaced the refusal (``2h`` as "cannot serve market data", ``mn1`` as
+    "no bar length") and no stop was amended. What this PR changed is only
+    the schedule's polling pace, covered by
+    ``test_unrecognised_signal_config_timeframe_does_not_size_the_schedule``
+    (#488)."""
     live.deployment.signal_config = {"timeframe": bad_timeframe}
 
     live.tick(LiveTrailingStopManager(), T0 + MINUTE)
@@ -466,6 +471,30 @@ def test_unrecognised_signal_config_timeframe_is_surfaced_not_silent(
     assert live.client.replace_calls == []
     assert surfaced
     assert "timeframe" in surfaced[0][1]["error"]
+
+
+@pytest.mark.parametrize("bad_timeframe", ["2h", "999999w"])
+def test_unrecognised_signal_config_timeframe_does_not_size_the_schedule(
+    live: _Live, surfaced, bad_timeframe: str
+) -> None:
+    """A grammar-parseable but unlisted label must not size the account's
+    polling slot: on main ``timeframe_seconds("2h")`` returned 7200, so a
+    deployment signalling on ``2h`` was only visited once per two-hour slot
+    even though the position pass refused it every time. The schedule now
+    falls back to the minute pace, so the next minute slot is due
+    (#488). Fails on main: the second tick lands in the same 7200s slot and
+    the account is not visited at all."""
+    live.deployment.signal_config = {"timeframe": bad_timeframe}
+    manager = LiveTrailingStopManager()
+
+    live.tick(manager, T0 + MINUTE)
+    reads_after_first = live.client.position_reads
+
+    # Same two-hour slot, next minute slot: due only if the fabricated bar
+    # length stopped sizing the schedule.
+    live.tick(manager, T0 + 2 * MINUTE)
+
+    assert live.client.position_reads == reads_after_first + 1
 
 
 # ── restart safety ───────────────────────────────────────────────────────────

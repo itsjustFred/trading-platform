@@ -155,10 +155,7 @@ from live_runner.signal_archive import (
     SignalDecisionRecorder,
     get_signal_archive,
 )
-from live_runner.signal_sources.execution_timing import (
-    _require_recognised_timeframe,
-    timeframe_age_budget_seconds,
-)
+from live_runner.signal_sources.execution_timing import timeframe_age_budget_seconds
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
@@ -181,7 +178,6 @@ from risk.live import (
 from risk.models import realized_risk_amount, realized_risk_percent
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
-from shared.constants import normalize_timeframe
 from shared.database import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
@@ -579,6 +575,7 @@ def _validate_signal_age_before_wait(
     *,
     timeframe: str,
     require_producer_timestamp: bool,
+    is_exit: bool,
 ) -> None:
     """Fail closed on a signal that is already too old to trade.
 
@@ -592,6 +589,9 @@ def _validate_signal_age_before_wait(
     new caller has to state its policy instead of inheriting one: a producer
     that always stamps ``received_at`` asks for the fail-closed branch, one
     that does not passes False and only the stale/future checks apply.
+    ``is_exit`` is required for the same reason: the timeframe-vocabulary
+    refusal applies to entries only, because a refused exit leaves the
+    position open (#522 maintainer decision).
     """
     metadata = signal.metadata or {}
     received_raw = str(metadata.get("received_at") or "").strip()
@@ -605,19 +605,30 @@ def _validate_signal_age_before_wait(
         raise ValueError("Signal has an invalid received_at timestamp") from exc
     if received_at.tzinfo is None:
         received_at = received_at.replace(tzinfo=timezone.utc)
-    # Vocabulary check before EITHER budget branch: an operator-pinned
-    # ``max_signal_age_seconds`` must not let an unrecognised or
-    # variable-duration timeframe skip the refusal the computed branch
-    # applies (#488). ``tick``/empty stay allowed - they are recognised
-    # labels with no bar length.
-    if normalize_timeframe(timeframe) not in {"", "tick"}:
-        _require_recognised_timeframe(timeframe, "_validate_signal_age_before_wait")
     configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
     if configured is None:
-        max_age = max(300.0, 2.0 * _timeframe_age_budget_seconds(timeframe))
+        try:
+            budget = _timeframe_age_budget_seconds(timeframe)
+        except ValueError:
+            if not is_exit:
+                # An unrecognised or variable-duration label is a
+                # configuration error on the entry path (#488); ``tick``/
+                # empty never reach here - they resolve to a budget.
+                raise
+            # Exits are never refused on the vocabulary check: a refused
+            # exit leaves the position open. The label keeps the 300s
+            # budget the pre-#488 table gave every unlisted label, so the
+            # effective ``max(300.0, 2 * budget)`` = 600s gate is the one
+            # it had on main - bounded, not "no limit" (#522).
+            budget = 300.0
+        max_age = max(300.0, 2.0 * budget)
     else:
-        # Through the shared coercer: a boolean or a non-finite value is a config
-        # error, not a budget. `float(True)` silently means one second.
+        # An operator-pinned budget wins over the vocabulary check (#522):
+        # the pin already answers the staleness question the label cannot,
+        # so an unknown label is not refused and the pinned budget applies.
+        # Through the shared coercer: a boolean or a non-finite value is a
+        # config error, not a budget. `float(True)` silently means one
+        # second.
         max_age = coerce_setting_float(configured, field_name="max_signal_age_seconds")
     if max_age <= 0:
         raise ValueError("max_signal_age_seconds must be positive")
@@ -2822,6 +2833,7 @@ async def _prepare_claim_and_submit_signal(
                             )
                         ),
                         require_producer_timestamp=False,
+                        is_exit=is_exit,
                     )
                 except ValueError as exc:
                     return await _refuse_signal_aged_out_after_lock(
