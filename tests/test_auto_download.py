@@ -49,6 +49,22 @@ def test_us_equity_calendar_rejects_dukascopy_aliases(tmp_path):
         assert _uses_us_equity_calendar(alias, "1h", data_dir=tmp_path) is False
 
 
+def test_exotic_currency_pairs_stay_forex_not_us_equity(tmp_path):
+    """Pairs quoting a currency outside ``FX_CURRENCY_CODES`` (BDT, XOF) are
+    still forex. The strict both-halves ISO check must not re-admit them as
+    US-equity tickers: the stock pattern accepts any 6-letter symbol, so a
+    False here silently applies the US calendar to forex coverage (#488)."""
+    from data_tools.auto_download import _is_forex_symbol, _is_us_intraday_stock
+
+    for pair in ("USDBDT", "EURXOF"):
+        assert _is_forex_symbol(pair) is True
+        assert _uses_us_equity_calendar(pair, "1h", data_dir=tmp_path) is False
+        assert _is_us_intraday_stock(pair, "1h") is False
+    # A six-letter equity ticker with no currency-code half stays out of the
+    # forex bucket - that strictness is what keeps NVIDIA/GOLD out.
+    assert _is_forex_symbol("NVIDIA") is False
+
+
 def test_download_dukascopy_pipeline_missing_rejects_unsupported_timeframe(tmp_path):
     """The auto-download route must refuse timeframes the pipeline does not
     publish instead of letting them reach ``update_dataset`` (#488)."""

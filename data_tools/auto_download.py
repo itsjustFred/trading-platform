@@ -1719,12 +1719,22 @@ def _is_forex_symbol(symbol: str) -> bool:
     # Calendar heuristic only — it decides whether the US equity calendar
     # applies, not which vendor serves the symbol. Routing is decided by
     # ``_dukascopy_canonical_symbol``/``_is_dukascopy_symbol`` (#488).
-    # Registry-backed, not shape-based: both halves must be ISO currency
-    # codes from ``venue_calendar.FX_CURRENCY_CODES``, so an unknown forex
-    # spelling fails closed instead of being silently classed as US equity.
+    normalized = str(symbol or "").strip().upper()
+    if venue_calendar.is_fx_pair(normalized):
+        return True
+    # Exotic pairs can quote a currency outside ``FX_CURRENCY_CODES``
+    # (USDBDT, EURXOF). Requiring BOTH halves ISO would class them as US
+    # equity tickers - the stock pattern accepts any 6-letter symbol - so a
+    # single known currency half is enough. Requiring NEITHER would
+    # re-admit equity names like NVIDIA into the forex bucket.
+    if len(normalized) == 6 and normalized.isalpha():
+        return (
+            normalized[:3] in venue_calendar.FX_CURRENCY_CODES
+            or normalized[3:] in venue_calendar.FX_CURRENCY_CODES
+        )
     # Metals (XAUUSD/XAGUSD) are Dukascopy instruments and are excluded by
     # the ``_is_dukascopy_symbol`` checks at both call sites.
-    return venue_calendar.is_fx_pair(symbol)
+    return False
 
 
 def _dukascopy_canonical_symbol(symbol: str) -> str | None:
