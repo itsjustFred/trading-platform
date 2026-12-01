@@ -36,6 +36,7 @@ from live_runner.ctrader_adapter import (
     CTraderApiError,
     CTraderLiveAdapter,
     SymbolScale,
+    _FillOrderOwnership,
 )
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
@@ -2308,13 +2309,13 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=999)
         )
-        is True
+        is _FillOrderOwnership.OWNS
     )
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=997)
         )
-        is True
+        is _FillOrderOwnership.OWNS
     )
     # The persisted broker_order_id proves it once the map is empty (restart).
     assert (
@@ -2323,21 +2324,21 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
                 signal_uuid, order_id=ENTRY_ORDER_ID
             )
         )
-        is True
+        is _FillOrderOwnership.OWNS
     )
     # An order id nothing ties to the signal is not proof.
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=777)
         )
-        is False
+        is _FillOrderOwnership.MISMATCH
     )
     # No broker order id to compare at all is UNKNOWN, not disproven.
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=None)
         )
-        is None
+        is _FillOrderOwnership.UNKNOWN
     )
     # An order id mapped to a DIFFERENT signal is not this signal's fill.
     adapter._order_id_to_signal_id[778] = "00000000-0000-4000-8000-000000000000"
@@ -2345,7 +2346,7 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=778)
         )
-        is False
+        is _FillOrderOwnership.MISMATCH
     )
     # A non-UUID value in the map cannot be compared at all - UNKNOWN, so
     # the fill parks rather than taking the reroute.
@@ -2354,7 +2355,7 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=779)
         )
-        is None
+        is _FillOrderOwnership.UNKNOWN
     )
     # A persisted id match on ANOTHER account's signal is not proof either.
     foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
@@ -2364,7 +2365,7 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(UUID(foreign_id), order_id=777)
         )
-        is False
+        is _FillOrderOwnership.MISMATCH
     )
 
 
@@ -2600,7 +2601,7 @@ def test_position_close_order_identity_is_unknown_without_a_persisted_id(
                 signal_uuid, order_id=ENTRY_ORDER_ID
             )
         )
-        is None
+        is _FillOrderOwnership.UNKNOWN
     )
     # The map still proves ownership when it saw the submit.
     adapter._order_id_to_signal_id[ENTRY_ORDER_ID] = entry_id
@@ -2610,7 +2611,7 @@ def test_position_close_order_identity_is_unknown_without_a_persisted_id(
                 signal_uuid, order_id=ENTRY_ORDER_ID
             )
         )
-        is True
+        is _FillOrderOwnership.OWNS
     )
     # A signal id naming no persisted signal at all is unknown as well:
     # nothing can disprove ownership. (Order id 999 is not in the map.)
@@ -2621,7 +2622,7 @@ def test_position_close_order_identity_is_unknown_without_a_persisted_id(
                 order_id=999,
             )
         )
-        is None
+        is _FillOrderOwnership.UNKNOWN
     )
 
 
@@ -2796,8 +2797,10 @@ def test_budget_free_parks_coalesce_redeliveries_of_the_same_deal(database) -> N
 def test_budget_free_parks_coalesce_deal_less_redeliveries(database) -> None:
     """Pre-mortem: a deal-less position-close fill has no ``dealId`` to
     coalesce on, but a flapping read still re-parks it every pass. The
-    fallback key (order + position + timestamp + volume) matches a
-    redelivery exactly while leaving a distinct partial fill parked."""
+    fallback key prefers the order's cumulative executed volume - which
+    strictly increases per fill - over order + timestamp + volume, so a
+    redelivery coalesces while a distinct partial fill stays parked even
+    when two partials coincidentally share timestamp and volume."""
     adapter = _adapter(database)
 
     def deal_less_event(*, volume: float) -> Any:
@@ -2814,6 +2817,30 @@ def test_budget_free_parks_coalesce_deal_less_redeliveries(database) -> None:
 
     assert list(adapter._unresolved_execution_events) == [first, partial]
     assert id(redelivery) not in adapter._budget_free_fill_event_ids
+
+    # Two sequential partials CAN share order id + timestamp + fill volume;
+    # only the cumulative executed volume separates them (#519 pre-mortem).
+    def sequential_partial(cumulative: float) -> Any:
+        order = SimpleNamespace(
+            orderId=999,
+            executedVolume=cumulative,
+            utcLastUpdateTimestamp=T1_MS,
+        )
+        deal = _close_deal(deal_id=0, order_id=999, volume=4.0)
+        return _event(order, deal)
+
+    seq_first = sequential_partial(4.0)
+    seq_second = sequential_partial(8.0)
+
+    adapter._park_budget_free_fill(seq_first, reason="test")
+    adapter._park_budget_free_fill(seq_second, reason="test")
+
+    assert list(adapter._unresolved_execution_events) == [
+        first,
+        partial,
+        seq_first,
+        seq_second,
+    ]
 
 
 def test_budget_free_retention_subclasses_must_name_their_park_reason() -> None:

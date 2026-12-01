@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -139,6 +140,20 @@ class CTraderConnectionLostError(ConnectionError):
     written, so callers must treat the outcome as unknown - never as
     provably-not-submitted and never as a broker refusal.
     """
+
+
+class _FillOrderOwnership(Enum):
+    """Tri-state answer to "does the fill's order id prove the signal owns it".
+
+    An enum, not ``bool | None``: collapsing ``UNKNOWN`` into a falsy branch
+    would silently reroute an unverifiable fill onto the broker-close path,
+    and a named member makes that collapse a type error at the call site
+    (#519 pre-mortem).
+    """
+
+    OWNS = "owns"
+    MISMATCH = "mismatch"
+    UNKNOWN = "unknown"
 
 
 class _BudgetFreeFillRetentionError(ValueError):
@@ -601,13 +616,18 @@ BROKER_CLOSE_SCAN_STATE_KEY = "ctrader_broker_close_scan"
 #: a booking retry: deal-list ``from/to`` bounds are half-open, and clock
 #: skew between the event timestamp and the deal row must not drop it.
 BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS = 5 * 60 * 1000
+#: Flag cause for a position-close fill whose order list could not be read.
+#: One constant for the producer (``_resolve_position_parent_signal``), the
+#: flag writer and the budget-free-park consumer so a rename cannot split
+#: them (#519 pre-mortem).
+POSITION_ORDERS_UNREADABLE_CAUSE = "position_orders_unreadable"
 #: Flag causes worth retrying on later passes. These are the transient
 #: ones: the order list was unreadable, the record was refused, or the
 #: opener was not found inside the lookup window. Deterministic causes
 #: (``no_position_id``, ``ambiguous_parent``, ``unusable_*``) cannot
 #: resolve by retrying, so their windows are not re-scanned.
 BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES = frozenset(
-    {"position_orders_unreadable", "record_refused", "no_opening_order"}
+    {POSITION_ORDERS_UNREADABLE_CAUSE, "record_refused", "no_opening_order"}
 )
 #: Consecutive deal-window failures that end the pass's scan early: a
 #: flapping broker must not turn one reconcile into a timeout per pending
@@ -6628,7 +6648,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             owns_fill_order = await self._resolved_signal_owns_fill_order(
                 signal_id, order_id=order_id
             )
-            if owns_fill_order is None:
+            if owns_fill_order is _FillOrderOwnership.UNKNOWN:
                 # Order identity is UNKNOWN, not disproven: the signal's
                 # broker order id was never persisted, so this fill's order
                 # may still be its own. Rerouting could book a netted-book
@@ -6656,7 +6676,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     "order ownership could not be verified; parked for "
                     "reconciliation."
                 )
-            if not owns_fill_order:
+            if owns_fill_order is _FillOrderOwnership.MISMATCH:
                 signal_id = await self._position_close_exit_claim(
                     signal_id,
                     position_id=position_id,
@@ -7021,7 +7041,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             pace=pace,
         )
         if orders is None:
-            return None, "position_orders_unreadable"
+            return None, POSITION_ORDERS_UNREADABLE_CAUSE
         candidates: set[str] = set()
         for order in getattr(orders, "order", []) or []:
             if bool(getattr(order, "closingOrder", False)):
@@ -7333,7 +7353,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 self._raise_terminal_auth_from_api_error(exc)
             self._flag_ledger_reconciliation(
                 symbol,
-                "position_orders_unreadable",
+                POSITION_ORDERS_UNREADABLE_CAUSE,
                 {
                     **base_detail,
                     "position_id": position_id,
@@ -7349,7 +7369,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             self._flag_ledger_reconciliation(
                 symbol, cause, {**base_detail, "position_id": position_id}
             )
-            if cause == "position_orders_unreadable":
+            if cause == POSITION_ORDERS_UNREADABLE_CAUSE:
                 raise _PositionOrdersUnreadableRetentionError(
                     "cTrader position-close fill retained while the position's "
                     "order list is unreadable; parked for reconciliation."
@@ -8638,7 +8658,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
     async def _resolved_signal_owns_fill_order(
         self, signal_id: UUID, *, order_id: int | None
-    ) -> bool | None:
+    ) -> _FillOrderOwnership:
         """Whether the fill's broker order id proves the resolved signal owns it.
 
         Order identity, not the close marker, decides who a position-close
@@ -8655,15 +8675,15 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         ``clientOrderId`` - keeps the reroute to the exit claim and then the
         broker-close path.
 
-        Returns ``None`` when ownership is UNKNOWN rather than disproven: no
-        broker order id to compare at all, or the in-memory map missed AND
-        the signal has no persisted ``broker_order_id`` to compare (a crash
-        between the submit ack and the persist). The caller must retain such
-        a fill, never reroute it - ``False`` is reserved for a proven
-        mismatch.
+        Returns ``_FillOrderOwnership.UNKNOWN`` when ownership is unknown
+        rather than disproven: no broker order id to compare at all, or the
+        in-memory map missed AND the signal has no persisted
+        ``broker_order_id`` to compare (a crash between the submit ack and
+        the persist). The caller must retain such a fill, never reroute it -
+        ``MISMATCH`` is reserved for a proven mismatch.
         """
         if order_id is None:
-            return None
+            return _FillOrderOwnership.UNKNOWN
         mapped = self._order_id_to_signal_id.get(order_id)
         if mapped is not None:
             # Compare as UUIDs, not strings: the map and ``signal_id`` are
@@ -8672,26 +8692,35 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # A value that does not parse cannot be compared at all - that is
             # UNKNOWN, not a proven mismatch, so it parks rather than reroutes.
             try:
-                return UUID(str(mapped)) == signal_id
+                owns = UUID(str(mapped)) == signal_id
             except (ValueError, AttributeError, TypeError):
-                return None
+                return _FillOrderOwnership.UNKNOWN
+            return (
+                _FillOrderOwnership.OWNS
+                if owns
+                else _FillOrderOwnership.MISMATCH
+            )
         account_id = await asyncio.to_thread(
             get_live_signal_account_id, str(signal_id)
         )
         if account_id is None:
             # The signal row (or its deployment) is not in the DB at all, so
             # nothing can disprove ownership either - unknown, not disproven.
-            return None
+            return _FillOrderOwnership.UNKNOWN
         if str(account_id) != str(self.account_config_id):
             # A signal on another account can never own this account's fill:
             # disproven, not unknown.
-            return False
+            return _FillOrderOwnership.MISMATCH
         persisted_order_id = await asyncio.to_thread(
             get_live_signal_broker_order_id, str(signal_id)
         )
         if not persisted_order_id:
-            return None
-        return persisted_order_id == str(order_id)
+            return _FillOrderOwnership.UNKNOWN
+        return (
+            _FillOrderOwnership.OWNS
+            if persisted_order_id == str(order_id)
+            else _FillOrderOwnership.MISMATCH
+        )
 
     async def _position_close_exit_claim(
         self, signal_id: UUID, *, position_id: int | None
@@ -8991,13 +9020,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         """Identity used to coalesce budget-free park redeliveries.
 
         ``dealId`` names exactly one fill, so it is the key whenever present.
-        Without one the fallback is the SAME identity the ledger's own
-        dedupe key derives for a deal-less fill - order id, timestamp and
-        volume (``_build_dedupe_key``'s ``ctrader:order:...`` branch): two
-        fills that collide here would dedupe-merge at booking anyway, so
-        coalescing them loses nothing, while a distinct partial fill differs
-        in at least one field and still parks. ``None`` - no stable identity
-        at all - means the event is always parked.
+        Without one the fallback mirrors ``_build_dedupe_key``'s own
+        deal-less identity: the order's CUMULATIVE executed volume when the
+        order is readable - it strictly increases per fill, so two distinct
+        partials cannot collide - and otherwise order id + timestamp +
+        volume, the same weaker identity the ledger would dedupe-merge on
+        anyway. ``order_id`` must be present either way; ``None`` - no
+        stable identity at all - means the event is always parked.
         """
         order = getattr(event, "order", None)
         deal = getattr(event, "deal", None)
@@ -9013,6 +9042,9 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 break
         if order_id is None:
             return None
+        cumulative_volume = self._resolve_order_cumulative_volume(order)
+        if cumulative_volume > 0:
+            return ("fill-cum", order_id, cumulative_volume)
         return (
             "fill",
             order_id,
