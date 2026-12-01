@@ -55,7 +55,10 @@ _PENDING_ENTRY_TYPES = frozenset(
 # Every OrderType member must be classified: a new member fails here at
 # import time instead of silently falling outside the pending-entry stats
 # and cancellation scope. A raise, not an assert — ``python -O`` strips
-# asserts and this guard must survive optimization.
+# asserts and this guard must survive optimization. Adding a member also
+# requires teaching the engine's fill paths (``_ENTRY_ORDER_TYPES``,
+# ``_fill_pending_orders``) and ``_PENDING_ENTRY_TYPES`` together — this
+# guard only proves the enum is classified, not that fills exist.
 if _PENDING_ENTRY_TYPES | {OrderType.MARKET} != set(OrderType):
     raise RuntimeError(
         "OrderType members must be classified as MARKET or a pending "

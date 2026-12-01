@@ -3106,8 +3106,12 @@ def test_pending_entry_signal_is_skipped_not_marketed(tmp_path: Path) -> None:
     assert sent == []
 
 
-def test_explicit_pending_order_type_is_skipped_not_marketed(tmp_path: Path) -> None:
-    """``entry_order_type='limit'`` + ``entry_price`` is a resting order too."""
+@pytest.mark.parametrize("order_type", ["limit", "stop"])
+def test_explicit_pending_order_type_is_skipped_not_marketed(
+    tmp_path: Path, order_type: str
+) -> None:
+    """``entry_order_type`` + ``entry_price`` is a resting order too — the
+    skip must not depend on the ``entry_stop`` key being present."""
 
     def strategy(df: pd.DataFrame, params: dict[str, Any]):
         entries = pd.Series(False, index=df.index)
@@ -3116,7 +3120,7 @@ def test_explicit_pending_order_type_is_skipped_not_marketed(tmp_path: Path) -> 
         indicators = _indicators(
             sl_price=[95.0] * 30,
             direction=["LONG"] * 30,
-            entry_order_type=["limit"] * 30,
+            entry_order_type=[order_type] * 30,
             entry_price=[99.0] * 30,
         )
         return entries, exits, indicators, []
