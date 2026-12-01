@@ -288,7 +288,12 @@ class TradeEngine:
         # Pending-entry lifecycle counters (#525): published on
         # ``result.stats["pending_entry_orders"]`` so expired and cancelled
         # orders are visible in the run's stats, not just silently dropped.
-        self._pending_entry_stats = {"filled": 0, "expired": 0, "cancelled": 0}
+        self._pending_entry_stats = {
+            "filled": 0,
+            "expired": 0,
+            "cancelled": 0,
+            "skipped": 0,
+        }
         # Owner decision 2026-11-13: signal exits fill at the NEXT bar's open
         # (``signal_exit_fill="next_open"``, default). The exit signal of bar N
         # is parked here and executed at the open of bar N+1, before that bar's
@@ -2019,6 +2024,7 @@ class TradeEngine:
                                 fill_time,
                                 sizing_stop_price,
                             )
+                            self._pending_entry_stats["skipped"] += 1
                             continue
                     order.quantity = self._calculate_position_size(
                         entry_price=float(fill_price),
@@ -2128,6 +2134,7 @@ class TradeEngine:
                                 order.quantity,
                                 f" ({rejection})" if rejection else "",
                             )
+                            self._pending_entry_stats["skipped"] += 1
                             continue
                         self._record_fixed_risk_sizing(
                             order,
@@ -2201,6 +2208,8 @@ class TradeEngine:
                             float(order.stop_loss),
                             float(fill_price),
                         )
+                        if order.order_type != OrderType.MARKET:
+                            self._pending_entry_stats["skipped"] += 1
                         continue
                 self._open_position(order, float(fill_price), fill_time, i)
                 if order.order_type != OrderType.MARKET:

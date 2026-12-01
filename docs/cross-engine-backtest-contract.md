@@ -132,8 +132,9 @@ Lifecycle:
 - Reporting: `Position.order_type` carries `"stop"`/`"limit"`,
   `position.meta["entry_requested_price"]` records the requested level next
   to the realised `entry_price`, and `result.stats["pending_entry_orders"]`
-  counts `filled` / `expired` / `cancelled` (end-of-data drains still-resting
-  orders into `expired`).
+  counts `filled` / `expired` / `cancelled` / `skipped` (end-of-data
+  drains still-resting orders into `expired`; `skipped` counts fills
+  consumed by the unsizeable/inverted-stop guards).
 
 ### Protective exits (stop-loss / take-profit)
 

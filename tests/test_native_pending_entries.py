@@ -524,7 +524,9 @@ def test_pending_fill_landing_on_its_stop_is_skipped_not_sized() -> None:
              "sl_price": 100.0}},
     )
     assert result.trades == []
-    assert result.stats["pending_entry_orders"]["filled"] == 0
+    pending_stats = result.stats["pending_entry_orders"]
+    assert pending_stats["filled"] == 0
+    assert pending_stats["skipped"] == 1
 
 
 # ─── Reporting ────────────────────────────────────────────────────────────────
@@ -670,3 +672,33 @@ def test_failed_entry_signal_does_not_cancel_resting_pendings(
     assert len(result.trades) == 1
     assert result.trades[0].direction == "LONG"
     assert result.stats["pending_entry_orders"]["cancelled"] == 0
+
+
+def test_market_order_does_not_replace_a_same_side_pending() -> None:
+    """MARKET orders are not pending-order replacements (#525): a same-side
+    market signal leaves the resting pending entry alive to expire."""
+    bars = [
+        *_flat_bars(1),
+        *_flat_bars(1),  # bar 1: same-side MARKET entry signal
+        *_flat_bars(4),  # 105 is never touched -> pending expires at end
+    ]
+    data = _frame(bars)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = "LONG"
+        signals["entry_stop"] = pd.Series(index=df.index, dtype=float)
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "entry_stop"] = 105.0
+        signals.loc[1, "entries"] = True  # MARKET (no order type)
+        return signals
+
+    result = TradeEngine(_config(), symbol="TEST").run(data, strategy_fn)
+
+    pending_stats = result.stats["pending_entry_orders"]
+    assert pending_stats["cancelled"] == 0
+    assert pending_stats["expired"] == 1
+    # the market order filled; the pending stop never did
+    assert len(result.trades) == 1
