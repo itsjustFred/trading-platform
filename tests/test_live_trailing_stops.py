@@ -27,6 +27,7 @@ from live_runner.alpaca_adapter import (
 )
 from live_runner.base_adapter import BaseLiveAdapter, ProtectiveStop
 from live_runner.ctrader_adapter import CTraderLiveAdapter
+from live_runner.runtime import current_runtime
 from live_runner.shutdown import EXIT_OK, ShutdownCoordinator
 from live_runner.trailing_stops import (
     TRAILING_RETRY_INITIAL_SECONDS,
@@ -998,7 +999,7 @@ def test_a_running_stop_amendment_is_drained_not_cancelled(
     cancelled.
     """
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
 
     started = threading.Event()
@@ -1124,7 +1125,7 @@ def test_a_stop_amendment_is_refused_once_shutdown_was_requested(
     (the broker-side stop was left where it was), not silently dropped.
     """
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     coordinator.request("SIGTERM")
     manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
 
@@ -1156,7 +1157,7 @@ def test_a_refused_amendment_asks_to_come_back_early(
     broker-side stop stale through a pass that already knows the better one.
     """
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     coordinator.request("SIGTERM")
     manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
     live.closes.append(103.0)

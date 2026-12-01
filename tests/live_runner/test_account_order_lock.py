@@ -40,16 +40,6 @@ from risk import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveSignal
 
 
-@pytest.fixture(autouse=True)
-def _fresh_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``run_daemon`` leaves the process-wide gate closed; never leak that."""
-    from live_runner.shutdown import ShutdownCoordinator
-
-    fresh = ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
-    monkeypatch.setattr(daemon, "_SHUTDOWN", fresh)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", fresh)
-
-
 def _deployment(
     *, account_id: str = "acc-shared", status: str = "ACTIVE"
 ) -> LiveDeploymentConfig:

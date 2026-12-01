@@ -23,6 +23,8 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from pydantic import Field as PydanticField
 
+from viewer import state as _viewer_state
+
 if TYPE_CHECKING:
     import viewer.main as _main_types
 
@@ -508,7 +510,7 @@ def dispatch_typed_data_recovery(
 
 
 def resume_interrupted_tasks() -> None:
-    if not _main()._LEGACY_HOOKS_INSTALLED:
+    if not _viewer_state._LEGACY_HOOKS_INSTALLED:
         raise RuntimeError(
             "install_legacy_task_hooks() must run before _resume_interrupted_tasks: "
             "the resume path writes task records through the persistence-aware "

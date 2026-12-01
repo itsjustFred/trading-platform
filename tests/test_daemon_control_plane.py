@@ -16,6 +16,7 @@ import pytest
 import live_runner.daemon as daemon
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import ControlOutcome, LiveQuote, order_not_submitted
+from live_runner.runtime import current_runtime
 from live_runner.shutdown import ShutdownCoordinator
 from shared.database import (
     clear_live_deployment_stopped_enforced,
@@ -104,15 +105,6 @@ class _ControlAdapter:
 
     async def disconnect(self) -> None:
         self.disconnect_calls += 1
-
-
-@pytest.fixture(autouse=True)
-def _fresh_process_wide_coordinator(monkeypatch: pytest.MonkeyPatch) -> ShutdownCoordinator:
-    """``run_daemon`` leaves the process-wide gate closed; never leak that to other tests."""
-    fresh = ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
-    monkeypatch.setattr(daemon, "_SHUTDOWN", fresh)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", fresh)
-    return fresh
 
 
 def _seed(database, *, status: str = "STOPPED", is_demo: bool = True) -> None:
@@ -237,7 +229,7 @@ def test_a_running_stopped_enforcement_is_drained_not_cancelled(
     _seed(database)
     adapter = _HoldingAdapter()
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
 
     async def _probe() -> bool:
         coordinator.bind(asyncio.get_running_loop())
@@ -282,7 +274,7 @@ def test_a_stopped_sweep_is_refused_once_shutdown_was_requested(
     _seed(database)
     adapter = _ControlAdapter()
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     coordinator.request("SIGTERM")
 
     with caplog.at_level("WARNING"):
@@ -352,7 +344,7 @@ def test_the_orphan_sweep_after_the_flatten_is_drained_not_cancelled(
     _seed(database)
     adapter = _HoldingOrphanAdapter()
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
 
     async def _probe() -> bool:
         coordinator.bind(asyncio.get_running_loop())
@@ -398,7 +390,7 @@ def test_the_orphan_sweep_runs_when_the_signal_lands_during_the_flatten(
     database, _, _ = isolated_db_sandbox
     _seed(database)
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _SignalOnFlattenAdapter(coordinator)
 
     with caplog.at_level("WARNING"):
@@ -479,7 +471,7 @@ def test_pending_cancel_blocks_the_stamp_but_still_flattens(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     adapter = _ControlAdapter(cancel=_PENDING)
 
     with caplog.at_level("WARNING"):
@@ -498,7 +490,7 @@ def test_pending_cancel_blocks_the_stamp_but_still_flattens(
 def test_pending_cancel_that_cancels_is_stamped_next_pass(isolated_db_sandbox) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     _enforce(database, _ControlAdapter(cancel=_PENDING))
     assert not _stamped(database)
 
@@ -506,7 +498,7 @@ def test_pending_cancel_that_cancels_is_stamped_next_pass(isolated_db_sandbox) -
 
     assert _stamped(database)
     assert ledger == {DEPLOYMENT_ID}
-    assert daemon._PENDING_CANCEL_PASSES == {}
+    assert current_runtime().pending_cancel_passes == {}
 
 
 def test_pending_cancel_that_fills_is_flattened_then_stamped(
@@ -514,7 +506,7 @@ def test_pending_cancel_that_fills_is_flattened_then_stamped(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     _enforce(database, _ControlAdapter(cancel=_PENDING))
 
     # The order filled: the book is clean, the flatten now closes the new position.
@@ -530,7 +522,7 @@ def test_persistent_pending_cancel_escalates_to_error(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     limit = daemon.PENDING_CANCEL_ESCALATION_PASSES
 
     with caplog.at_level("WARNING"):
@@ -550,21 +542,21 @@ def test_pending_cancel_counter_resets_when_deployment_leaves_stopped(
 ) -> None:
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     for _ in range(3):
         _enforce(database, _ControlAdapter(cancel=_PENDING))
-    assert daemon._PENDING_CANCEL_PASSES[DEPLOYMENT_ID] == 3
+    assert current_runtime().pending_cancel_passes[DEPLOYMENT_ID] == 3
 
     # Resumed (or deleted): the stuck episode is over, so its count must not survive.
     update_live_deployment_status(DEPLOYMENT_ID, "PAUSED")
     _enforce(database, _ControlAdapter())
-    assert DEPLOYMENT_ID not in daemon._PENDING_CANCEL_PASSES
+    assert DEPLOYMENT_ID not in current_runtime().pending_cancel_passes
 
     # A later STOPPED episode starts from pass 1: WARNING, not an inflated ERROR.
     update_live_deployment_status(DEPLOYMENT_ID, "STOPPED")
     with caplog.at_level("WARNING"):
         _enforce(database, _ControlAdapter(cancel=_PENDING))
-    assert daemon._PENDING_CANCEL_PASSES[DEPLOYMENT_ID] == 1
+    assert current_runtime().pending_cancel_passes[DEPLOYMENT_ID] == 1
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
