@@ -1267,7 +1267,9 @@ Two checkpoints, both fail closed:
   every deployment passes through. It runs *after* the exit branch
   there, so a halt never blocks closing a position - trapping an operator in open exposure is
   the opposite of what the feature is for. It also runs before any broker state is read, so a
-  halted account costs no round-trip.
+  halted account costs no round-trip. The halt is read again after the broker awaits, after
+  the submission claim and once more directly before `adapter.submit_order`, so a halt written
+  at any point up to the submit still stops the entry.
 - **On every tick.** The deployment-sync loop, so a halt written while nothing was running is
   enforced by the first tick after a restart. A completed sweep is repeated every
   `KILL_SWITCH_SWEEP_INTERVAL_SECONDS` (30 s) while the halt stands, because refusing entries

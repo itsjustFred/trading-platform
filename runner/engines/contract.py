@@ -39,6 +39,7 @@ from shared.ohlcv_store import (
 __all__ = [
     "apply_date_filter",
     "flag_missing_intrabar",
+    "normalize_ohlcv_frame",
     "parse_date_bound",
     "resolve_protective_exit",
     "resolve_same_bar_exit",
@@ -521,6 +522,16 @@ def flag_missing_intrabar(
         "intrabar_available": intrabar_coverage,
         "reason": reason,
     }
+
+
+# ─── Pending-entry stats keys (#525/#528) ───────────────────────────────────
+#
+# ``TradeEngine`` produces these on ``result.stats`` and ``NativeAdapter``
+# re-publishes them summed across symbols; the names live here once so a
+# rename on either side cannot silently zero the counts.
+PENDING_ENTRY_ORDERS_KEY = "pending_entry_orders"
+PENDING_ENTRY_FILL_BAR_FALLBACK_KEY = "pending_entry_fill_bar_fallback"
+PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────

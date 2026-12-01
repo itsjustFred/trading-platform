@@ -426,6 +426,55 @@ def test_direct_submit_rejections(
     assert adapter.submitted == []
 
 
+def test_direct_submit_halt_written_during_pre_submit_caps(
+    account, monkeypatch
+) -> None:
+    """An entries halt landing while the pre-submit caps run still stops the
+    order: the halt is read one last time directly before
+    ``adapter.submit_order`` (G13)."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    real_caps = daemon.enforce_pre_submit_caps
+
+    async def _caps(*args: Any, **kwargs: Any) -> Any:
+        set_live_kill_switch(
+            KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator"
+        )
+        return await real_caps(*args, **kwargs)
+
+    monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+
+    with pytest.raises(LiveHaltError):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.submitted == []
+
+
+def test_direct_submit_exit_halt_written_during_pre_submit_caps(
+    account, monkeypatch
+) -> None:
+    """The pre-submit halt re-check is entry-only on the direct path too:
+    an exit with a halt landing during the caps still reaches the broker."""
+    deployment = _deployment()
+    adapter = _Adapter(positions=[{"symbol": "AAPL", "qty": 5.0}])
+    signal = _exit_signal(deployment)
+    _patch_exit_ledger(monkeypatch, deployment, 5.0)
+    real_caps = daemon.enforce_pre_submit_caps
+
+    async def _caps(*args: Any, **kwargs: Any) -> Any:
+        set_live_kill_switch(
+            KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator"
+        )
+        return await real_caps(*args, **kwargs)
+
+    monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+
+    asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert len(adapter.submitted) == 1
+
+
 def _arrange_leased_unreadable_equity(
     monkeypatch: pytest.MonkeyPatch, *_args: Any
 ) -> None:
@@ -550,6 +599,26 @@ def _leased_run(
             id="halt-during-claim",
         ),
         pytest.param(
+            "halt_during_caps",
+            {"is_exit": False, "halt_during_caps": True},
+            "refused",
+            ["claimed", "released"],
+            0,
+            id="halt-during-caps",
+        ),
+        pytest.param(
+            "exit_halt_during_caps",
+            {
+                "is_exit": True,
+                "patch_exit_ledger": True,
+                "halt_during_caps": True,
+            },
+            "submitted",
+            ["claimed", "released"],
+            1,
+            id="exit-halt-during-caps",
+        ),
+        pytest.param(
             "exit_not_blocked_by_entries_halt",
             {
                 "is_exit": True,
@@ -663,6 +732,19 @@ def test_leased_entry_gate_rows(
 
         monkeypatch.setattr(daemon, "refuse_entry_while_halted", _refuse)
 
+    if kwargs.get("halt_during_caps"):
+        # The halt lands while the pre-submit caps are reading broker facts -
+        # after the post-claim re-check, before ``adapter.submit_order``.
+        real_caps = daemon.enforce_pre_submit_caps
+
+        async def _caps(*args: Any, **caps_kwargs: Any) -> Any:
+            set_live_kill_switch(
+                KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator"
+            )
+            return await real_caps(*args, **caps_kwargs)
+
+        monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+
     arrange_name = kwargs.get("arrange")
     if arrange_name == "unreadable_equity":
         _arrange_leased_unreadable_equity(monkeypatch)
@@ -697,10 +779,18 @@ def test_leased_entry_gate_rows(
         assert rows[0].stage == expected_stage
         assert rows[0].deployment_id == DEPLOYMENT_ID
 
-    if _name in ("halt_during_broker_awaits", "halt_during_claim"):
+    if _name in (
+        "halt_during_broker_awaits",
+        "halt_during_claim",
+        "halt_during_caps",
+    ):
         assert any(
             "kill switch" in record.getMessage() for record in caplog.records
         )
+    if _name == "halt_during_caps":
+        # Same record the post-claim halt refusal writes: stage "prepare",
+        # reason naming the halt that stopped the order.
+        assert "halted in 'entries' mode" in rows[0].reason
     if _name == "unreadable_broker_qty":
         alerts = [
             getattr(record, "data", {}).get("alert")
@@ -963,7 +1053,8 @@ _PREPARE_SEAM_ORDER = [
 
 def test_direct_submit_runs_the_gate_seams_in_order(account, monkeypatch) -> None:
     """Direct path: prepare seams, then the post-prepare halt re-check, caps,
-    submit - the exact order ``submit_order_with_risk`` ran on main."""
+    the pre-submit halt re-check, submit - the exact order
+    ``submit_order_with_risk`` runs."""
     deployment = _deployment()
     adapter = _Adapter()
     signal = _entry_signal(deployment)
@@ -979,6 +1070,9 @@ def test_direct_submit_runs_the_gate_seams_in_order(account, monkeypatch) -> Non
         # The caps step re-reads broker facts (equity among them) before it
         # lets the order through - a fresh read at submit time, as before.
         "get_equity",
+        # The caps' broker awaits are a halt window of their own: the halt is
+        # read one last time directly before the order reaches the broker.
+        "refuse_entry_while_halted",
         "submit_order",
     ]
     assert len(adapter.submitted) == 1
@@ -988,7 +1082,7 @@ def test_leased_submit_runs_the_gate_seams_in_order(
     isolated_db_sandbox, monkeypatch
 ) -> None:
     """Leased path: the same prepare seams, then halt re-check -> claim ->
-    halt re-check -> caps -> submit."""
+    halt re-check -> caps -> halt re-check -> submit."""
     database, _engine, _data_dir = isolated_db_sandbox
     database.init_db()
     deployment = _seed_deployment(database, status="ACTIVE")
@@ -1036,6 +1130,7 @@ def test_leased_submit_runs_the_gate_seams_in_order(
         "refuse_entry_while_halted",
         "enforce_pre_submit_caps",
         "get_equity",
+        "refuse_entry_while_halted",
         "submit_order",
     ]
     assert len(adapter.submitted) == 1
