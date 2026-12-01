@@ -2888,6 +2888,13 @@ def _patch_marker_clears(monkeypatch) -> list[str]:
     return cleared
 
 
+def _patch_own_account(monkeypatch, adapter: AlpacaLiveAdapter) -> None:
+    """Resolve every signal to the adapter's own account (#524 ownership check)."""
+    monkeypatch.setattr(
+        alpaca_module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
+
+
 def test_recovery_tops_up_shares_an_underfilled_exit_left_naked(
     monkeypatch,
 ) -> None:
@@ -3878,9 +3885,7 @@ def test_stream_expired_exit_alerts_without_placing_orders(monkeypatch, caplog) 
         if str(sid) == signal_id
         else {},
     )
-    monkeypatch.setattr(
-        alpaca_module, "get_live_signal_account_id", lambda _sid: adapter.account_id
-    )
+    _patch_own_account(monkeypatch, adapter)
     cleared = _patch_marker_clears(monkeypatch)
     update = SimpleNamespace(
         event="expired",
@@ -3963,9 +3968,7 @@ def test_stream_filled_exit_with_full_coverage_is_quiet_for_the_stream(
         if str(sid) == signal_id
         else {},
     )
-    monkeypatch.setattr(
-        alpaca_module, "get_live_signal_account_id", lambda _sid: adapter.account_id
-    )
+    _patch_own_account(monkeypatch, adapter)
     cleared = _patch_marker_clears(monkeypatch)
     update = SimpleNamespace(
         event="new",
@@ -4019,9 +4022,7 @@ def test_stream_filled_exit_short_of_recorded_qty_still_alerts(
         if str(sid) == signal_id
         else {},
     )
-    monkeypatch.setattr(
-        alpaca_module, "get_live_signal_account_id", lambda _sid: adapter.account_id
-    )
+    _patch_own_account(monkeypatch, adapter)
     _patch_marker_clears(monkeypatch)
     update = SimpleNamespace(
         event="new",
@@ -4078,9 +4079,7 @@ def test_stream_terminal_update_on_a_non_exit_only_signal_does_not_alert(
         if str(sid) == signal_id
         else {},
     )
-    monkeypatch.setattr(
-        alpaca_module, "get_live_signal_account_id", lambda _sid: adapter.account_id
-    )
+    _patch_own_account(monkeypatch, adapter)
     _patch_marker_clears(monkeypatch)
     update = SimpleNamespace(
         event="new",
