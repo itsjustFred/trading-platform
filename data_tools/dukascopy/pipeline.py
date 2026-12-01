@@ -200,13 +200,21 @@ def _manifest_file_path(data_root: Path, symbol: str, fname: str) -> Path | None
     return None
 
 
-def _m1_last_ts(entry: dict, symbol: str) -> pd.Timestamp | None:
+def _m1_edge_ts(entry: dict, symbol: str, key: str) -> pd.Timestamp | None:
     files = entry.get("files") or {}
     info = files.get(f"{symbol}_M1.parquet") or {}
-    if not info.get("last"):
+    if not info.get(key):
         return None
-    ts = pd.to_datetime(str(info["last"]), utc=True, errors="coerce")
+    ts = pd.to_datetime(str(info[key]), utc=True, errors="coerce")
     return None if pd.isna(ts) else pd.Timestamp(ts)
+
+
+def _m1_last_ts(entry: dict, symbol: str) -> pd.Timestamp | None:
+    return _m1_edge_ts(entry, symbol, "last")
+
+
+def _m1_first_ts(entry: dict, symbol: str) -> pd.Timestamp | None:
+    return _m1_edge_ts(entry, symbol, "first")
 
 
 def _fingerprint(df: pd.DataFrame) -> int:
@@ -524,6 +532,20 @@ def _published_last_ts(
     return None
 
 
+def _published_first_ts(
+    entry: dict,
+    symbol: str,
+    first_ts: pd.Timestamp | None,
+    m1_fallback: bool,
+) -> pd.Timestamp | None:
+    """Oldest published timestamp for the dataset ``_symbol_window`` extends."""
+    if first_ts is not None:
+        return first_ts
+    if m1_fallback:
+        return _m1_first_ts(entry, symbol)
+    return None
+
+
 def _symbol_window(
     manifest: dict,
     symbol: str,
@@ -532,6 +554,7 @@ def _symbol_window(
     start: date | None,
     end: date,
     last_ts: pd.Timestamp | None = None,
+    first_ts: pd.Timestamp | None = None,
     floor: date | None = None,
     m1_fallback: bool = True,
     allow_gap: bool = False,
@@ -539,33 +562,42 @@ def _symbol_window(
 ) -> tuple[date, date] | None:
     """``(fetch_start, fetch_end)`` for one symbol, or None when up-to-date.
 
-    ``last_ts`` is the newest published timestamp for the dataset being
-    extended (M1 for candle outputs, the newest tick segment for TICK/S1);
-    ``floor`` is the earliest date the feed can serve for a symbol with no
-    published data (``start_tick`` clamped to ``DATASET_START``).
-    ``m1_fallback=False`` disables the M1-based ``last`` lookup for callers
-    whose dataset has never been published — a tick-first download must
-    start at the floor, not at the last M1 bar.
+    ``last_ts``/``first_ts`` are the newest/oldest published timestamps for
+    the dataset being extended (M1 for candle outputs, the newest tick
+    segment for TICK/S1); ``floor`` is the earliest date the feed can serve
+    for a symbol with no published data (``start_tick`` clamped to
+    ``DATASET_START``). ``m1_fallback=False`` disables the M1-based edge
+    lookups for callers whose dataset has never been published — a
+    tick-first download must start at the floor, not at the M1 edges.
 
     A requested ``start`` after the last published day used to be refused
     outright. ``allow_gap=True`` (the segmented tick/S1 store, whose monthly
     files are independent) instead fetches only the requested window and
     leaves the gap unfilled; the default extends the fetch back to the last
     published day so candle frames never publish across a hole, and logs
-    the extension (#488 review).
+    the extension (#488 review). The mirror case — a requested ``end`` at
+    or before the first published day — extends the fetch forward through
+    the first stored day for the same reason; ``full`` rebuilds keep the
+    exact requested window and rely on the published-span check instead.
     """
     entry = manifest.get(symbol) or {}
     last = _published_last_ts(entry, symbol, last_ts, m1_fallback)
     last_day = last.date() if last is not None else None
+    first = _published_first_ts(entry, symbol, first_ts, m1_fallback)
+    first_day = first.date() if first is not None else None
     gap_extend_from: date | None = None
-    if (
-        not full
-        and start is not None
-        and last_day is not None
-        and start > last_day
-        and not allow_gap
-    ):
-        gap_extend_from = last_day
+    gap_extend_to: date | None = None
+    if not full and not allow_gap:
+        if (
+            start is not None
+            and last_day is not None
+            and start > last_day
+        ):
+            gap_extend_from = last_day
+        elif first_day is not None and end <= first_day:
+            # ``end`` is exclusive: reaching ``first_day + 1`` refetches the
+            # whole first stored day, mirroring the last-day refetch above.
+            gap_extend_to = first_day + timedelta(days=1)
     if full:
         fetch_start = start or DATASET_START
     elif gap_extend_from is not None:
@@ -589,9 +621,18 @@ def _symbol_window(
         # (clamped to ``DATASET_START``), so earlier requests clamp to it
         # instead of fetching years of guaranteed-empty days.
         fetch_start = max(fetch_start, floor)
-    if fetch_start >= end:
+    fetch_end = end
+    if gap_extend_to is not None:
+        if log is not None:
+            log(
+                f"{symbol}: requested end {end} is at or before the first "
+                f"published bar ({first_day}); extending the fetch forward "
+                f"to {gap_extend_to} to cover the gap"
+            )
+        fetch_end = gap_extend_to
+    if fetch_start >= fetch_end:
         return None
-    return fetch_start, end
+    return fetch_start, fetch_end
 
 
 def _resolve_symbol(key: str) -> "instruments.Instrument | None":
@@ -1881,7 +1922,7 @@ def update_dataset(
         else:
             sym_report = SymbolReport(symbol=symbol, dukascopy_symbol=code)
             if candle_window is not None:
-                fetch_start, _ = candle_window
+                fetch_start, candle_fetch_end = candle_window
                 coverage_floor = _coverage_floor(old_entry, symbol, full=full)
                 # Gap rules are safe on a first publish only for symbols
                 # whose holiday calendar is fully hardcoded (the FX majors);
@@ -1891,7 +1932,10 @@ def update_dataset(
                 check_gaps = bool(
                     (old_entry.get("files") or {}).get(f"{symbol}_M1.parquet")
                 ) or symbol in duk_calendar.FX_SYMBOLS
-                log(f"{symbol}: fetching {code} {fetch_start} -> {fetch_end}")
+                log(
+                    f"{symbol}: fetching {code} {fetch_start} -> "
+                    f"{candle_fetch_end}"
+                )
                 try:
                     candle_report = _process_symbol(
                         _SymbolJob(
@@ -1901,7 +1945,7 @@ def update_dataset(
                             dukascopy_symbol=code,
                             factor=factor,
                             fetch_start=fetch_start,
-                            fetch_end=fetch_end,
+                            fetch_end=candle_fetch_end,
                         ),
                         full=full,
                         tf_rebuild=tf_rebuild,

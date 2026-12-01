@@ -394,7 +394,10 @@ either scope may be requested alone. `tick`/`s1` scopes require an explicit
 instrument's first tick. Tick/S1 monthly segment files are independent, so
 non-adjacent windows (e.g. January, then June) are allowed and leave the
 gap unfilled; for candle timeframes a `--start` after the last published
-bar extends the fetch back to the stored end so the gap is covered. The
+bar extends the fetch back to the stored end, and an `--end` at or before
+the first published bar extends it forward through the first stored day,
+so the gap is covered in both directions and no timeframe publishes
+across a hole. The
 pipeline is intentionally **not** a scheduler job — it is run standalone (weekly, Sunday night UTC) so its
 multi-GB peak memory never lands in the live-trading daemon:
 

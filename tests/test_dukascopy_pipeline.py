@@ -2542,6 +2542,7 @@ def test_tick_scope_allows_non_adjacent_months(tmp_path):
     assert rep1.ok
     jan_path = root / "EURUSD" / "EURUSD_TICK_2026_01.parquet"
     assert jan_path.exists()
+    jan_bytes = jan_path.read_bytes()
 
     # June does not touch January's segment and must not fail on the gap.
     rep2 = pipeline.update_dataset(
@@ -2554,9 +2555,17 @@ def test_tick_scope_allows_non_adjacent_months(tmp_path):
         timeframes=["tick"],
     )
     assert rep2.ok
+    # "Fetches only itself" means the June run issues exactly one tick
+    # fetch for the June window — no backward extension into January, which
+    # would cost months of hourly bi5 files (#488 review).
+    assert tick_fetcher.calls == [
+        ("EURUSD", date(2026, 1, 5), date(2026, 1, 8)),
+        ("EURUSD", date(2026, 6, 1), date(2026, 6, 4)),
+    ]
     jun_path = root / "EURUSD" / "EURUSD_TICK_2026_06.parquet"
     assert jun_path.exists()
 
+    assert jan_path.read_bytes() == jan_bytes
     jan = pd.read_parquet(jan_path)
     assert jan["timestamp"].iloc[-1] < pd.Timestamp("2026-02-01", tz="UTC")
     assert pipeline.verify_manifest(data) == []
@@ -2628,6 +2637,82 @@ def test_candle_scope_extends_fetch_to_cover_gap(tmp_path):
         date(2026, 1, 16),
     ):
         assert day in covered
+
+
+def test_candle_scope_extends_fetch_forward_to_cover_gap(tmp_path):
+    """Mirror of the after-the-end gap-fill: a requested window that ends
+    before the stored first bar used to publish M1 and every higher
+    timeframe across a hole. The fetch now extends forward to cover the
+    gap through the first stored day (#488 review)."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+
+    # First publish: Sun 2026-01-18 .. Fri 2026-01-23.
+    days = _fixture_days(date(2026, 1, 18), 6)
+    fetcher = FakeFetcher(days)
+    rep1 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-18",
+        end="2026-01-24",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1", "h1", "d1"],
+    )
+    assert rep1.ok
+    m1_before = pd.read_parquet(root / "EURUSD" / "EURUSD_M1.parquet")
+    stored_tail = m1_before[
+        pd.to_datetime(m1_before["timestamp"], utc=True)
+        >= pd.Timestamp("2026-01-19", tz="UTC")
+    ]
+
+    # Second request ends Fri 2026-01-09 — before the stored first bar.
+    # Without the forward extension the merged M1 keeps a hole over
+    # Jan 9-17 (weekdays Jan 12-16) and every resampled TF inherits it.
+    gap_days = _fixture_days(date(2026, 1, 4), 15)  # Jan 4 .. Jan 18
+    fetcher2 = FakeFetcher(gap_days)
+    logs: list[str] = []
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-04",
+        end="2026-01-09",
+        raw_dir=raw,
+        fetcher=fetcher2,
+        timeframes=["m1", "h1", "d1"],
+        log=logs.append,
+    )
+    assert rep2.ok
+    assert any("extending the fetch forward" in line for line in logs), logs
+    # The fetch really covered the gap: it ended on the stored first day
+    # (2026-01-19 exclusive), not on the requested 2026-01-09.
+    assert fetcher2.calls == [("EURUSD", date(2026, 1, 4), date(2026, 1, 19))]
+
+    expected_days = {
+        date(2026, 1, d)
+        for d in range(5, 24)
+        if date(2026, 1, d).weekday() < 5
+    }
+    for tf in ("M1", "H1", "D1"):
+        df = pd.read_parquet(root / "EURUSD" / f"EURUSD_{tf}.parquet")
+        covered = set(pd.to_datetime(df["timestamp"], utc=True).dt.date)
+        missing = expected_days - covered
+        assert not missing, f"{tf} has a hole on {sorted(missing)}"
+
+    # Rows stored before the run are untouched: everything at/after the
+    # first day past the extended fetch window is byte-identical data.
+    m1_after = pd.read_parquet(root / "EURUSD" / "EURUSD_M1.parquet")
+    after_tail = m1_after[
+        pd.to_datetime(m1_after["timestamp"], utc=True)
+        >= pd.Timestamp("2026-01-19", tz="UTC")
+    ]
+    pd.testing.assert_frame_equal(
+        after_tail.reset_index(drop=True),
+        stored_tail.reset_index(drop=True),
+        check_dtype=False,
+    )
+    assert pipeline.verify_manifest(data) == []
 
 
 def test_new_registry_symbol_publishes_with_derived_asset_class(tmp_path):

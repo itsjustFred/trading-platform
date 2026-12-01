@@ -422,3 +422,16 @@ def test_zero_volume_buckets_kept_and_flagged() -> None:
     assert len(out) == 2
     assert "zero_volume_bar" in out.columns
     assert out["zero_volume_bar"].tolist() == [True, False]
+
+
+def test_get_decimal_factor_rounds_float_factors() -> None:
+    """The instruments JSON stores some factors as ``999999.9999999999``;
+    ``int()`` truncates them to a non-power-of-ten while ``round()``
+    recovers the intended 1000000 (#488 review; mirrors
+    ``instruments.registry()`` and the pipeline powers-of-ten test)."""
+    import data_tools.dukascopy.native as native
+
+    for instrument in ("audcnh", "czkthb", "czktry", "mxnczk", "mxnthb"):
+        assert native.get_decimal_factor(instrument) == 1000000, instrument
+    assert native.get_decimal_factor("EURUSD") == 100000
+    assert native.get_decimal_factor("NOSUCHINSTRUMENT") == 1
