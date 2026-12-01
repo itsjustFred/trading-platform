@@ -50,6 +50,11 @@ _PENDING_ENTRY_TYPES = frozenset(
     {OrderType.LIMIT, OrderType.STOP, OrderType.STOP_LIMIT}
 )
 
+# Every OrderType member must be classified: a new member fails here at
+# import time instead of silently falling outside the pending-entry stats
+# and cancellation scope.
+assert _PENDING_ENTRY_TYPES | {OrderType.MARKET} == set(OrderType)
+
 
 def is_pending_entry(order: Order) -> bool:
     """True for resting entry orders (LIMIT/STOP/STOP_LIMIT), False for MARKET.

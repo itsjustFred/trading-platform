@@ -1508,6 +1508,24 @@ class TradeEngine:
         self.pending_orders[:] = keep
 
     @staticmethod
+    def _nominal_next_time(
+        timestamps: list, i: int
+    ) -> pd.Timestamp | None:
+        """Estimated end of bar ``i`` when it is the LAST bar (#528).
+
+        ``next_time`` is ``None`` on the final bar, but the pending-entry
+        expiry clip needs a boundary to tell "expires inside this bar"
+        from "expires after the data ends". The spacing between the last
+        two bar opens is the bar duration for regular timeframe data; on
+        session-gap boundaries it overestimates, which only makes the
+        expiry clip more conservative (a bar is excluded, never filled
+        past expiry).
+        """
+        if i <= 0 or len(timestamps) < 2:
+            return None
+        return timestamps[i] + (timestamps[i] - timestamps[i - 1])
+
+    @staticmethod
     def _pending_entry_expired(order: Order, bar_time: pd.Timestamp, i: int) -> bool:
         if order.expires_index is not None and i > order.expires_index:
             return True
@@ -3662,12 +3680,17 @@ class TradeEngine:
                 row["timestamp"], utc=True
             ) < trade_from:
                 continue  # warmup bar: indicators only, no trading
+            nominal_next_time = self._nominal_next_time(timestamps, i)
             if self._eager_signal_rows:
                 next_time = (
-                    frame.iloc[i + 1]["timestamp"] if i + 1 < total_bars else None
+                    frame.iloc[i + 1]["timestamp"]
+                    if i + 1 < total_bars
+                    else nominal_next_time
                 )
             else:
-                next_time = timestamps[i + 1] if i + 1 < total_bars else None
+                next_time = (
+                    timestamps[i + 1] if i + 1 < total_bars else nominal_next_time
+                )
             self._check_stops(row, i, next_time)
             # The parked signal exit (if any) was consumed at this bar's open.
             self._pending_signal_exit = False

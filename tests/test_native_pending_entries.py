@@ -1150,6 +1150,55 @@ def test_entry_expiry_time_mid_bar_drops_post_expiry_intrabar_trigger() -> None:
     assert stats["filled"] == 0
 
 
+def test_entry_expiry_time_inside_last_bar_excludes_it_without_intrabar() -> None:
+    """``entry_expiry_time`` inside the FINAL bar: there is no next bar to
+    bound the window, but the nominal bar end (last observed spacing) still
+    clips it — without intrabar data the bar is excluded and the order
+    expires instead of filling past its expiry instant."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal bar (00:00-01:00)
+        *_flat_bars(1),             # 1: 01:00-02:00
+        (100.0, 106.0, 99.5, 105.5),  # 2: LAST bar 02:00-03:00, expiry 02:30
+    ]
+    data = _frame(bars)
+    result = _run(
+        data,
+        {
+            0: _entry_stop_fields(
+                105.0, entry_expiry_time="2024-01-01T02:30:00+00:00"
+            )
+        },
+    )
+
+    assert result.trades == []
+    stats = result.stats["pending_entry_orders"]
+    assert stats["expired"] == 1
+    assert stats["filled"] == 0
+
+
+def test_entry_expiry_time_after_last_bar_still_fills() -> None:
+    """An expiry beyond the data end must NOT clip the last bar: the nominal
+    boundary keeps "expires inside this bar" distinct from "expires after
+    the run", so a triggered last-bar fill still happens."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal bar (00:00-01:00)
+        *_flat_bars(1),             # 1: 01:00-02:00
+        (100.0, 106.0, 99.5, 105.5),  # 2: LAST bar 02:00-03:00, expiry next day
+    ]
+    data = _frame(bars)
+    result = _run(
+        data,
+        {
+            0: _entry_stop_fields(
+                105.0, entry_expiry_time="2024-01-02T00:00:00+00:00"
+            )
+        },
+    )
+
+    assert len(result.trades) == 1
+    assert result.stats["pending_entry_orders"]["filled"] == 1
+
+
 # ─── one-sided spread_price_col trigger (#528) ──────────────────────────────
 
 
