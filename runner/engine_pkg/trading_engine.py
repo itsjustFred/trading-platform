@@ -1477,7 +1477,9 @@ class TradeEngine:
                 self._pending_entry_stats["cancelled"] += 1
             else:
                 keep.append(order)
-        self.pending_orders = keep
+        # In-place: a caller holding a reference to the list must not keep
+        # seeing cancelled orders as still resting.
+        self.pending_orders[:] = keep
 
     @staticmethod
     def _pending_entry_expired(order: Order, bar_time: pd.Timestamp, i: int) -> bool:
@@ -2223,7 +2225,7 @@ class TradeEngine:
             else:
                 remaining.append(order)
 
-        self.pending_orders = remaining
+        self.pending_orders[:] = remaining
 
     def _close_partial(
         self,
@@ -3440,7 +3442,7 @@ class TradeEngine:
                         for order in unfilled_market
                     ],
                 )
-            self.pending_orders = []
+            self.pending_orders.clear()
 
         if self.positions:
             last_row = frame.iloc[-1]
