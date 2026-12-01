@@ -573,6 +573,54 @@ def test_no_repo_secret_file_has_been_touched_so_far() -> None:
     assert suite_conftest.repo_secret_opens() == ()
 
 
+# --- the suite must not write the real DATA_DIR --------------------------------------------- #
+
+
+def _protected_data_dir() -> Path:
+    """A real DATA_DIR root the guard protects (env-configured, else repo data)."""
+    configured = suite_conftest._REAL_DATA_DIRS - {suite_conftest.REPO_DATA_DIR}  # noqa: SLF001
+    return next(iter(configured)) if configured else suite_conftest.REPO_DATA_DIR
+
+
+def test_the_audit_hook_refuses_a_write_into_the_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#514: no test may write ``catalog.json`` — or anything — into the real
+    DATA_DIR; the host once collected a pytest artefact there."""
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
+    target = _protected_data_dir() / "catalog.json"
+    with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+        target.write_text("{}")
+    # The attempt is recorded too, so a swallowed refusal still fails the session.
+    assert suite_conftest.real_data_dir_violations() != ()
+
+
+def test_the_audit_hook_refuses_removing_from_the_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
+    target = _protected_data_dir() / "definitely-not-here.tmp"
+    with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+        os.remove(str(target))
+
+
+def test_a_read_from_the_real_data_dir_is_not_refused() -> None:
+    """Only writes are guarded: read-only verification against host data stays
+    possible (the issue asks for exactly that)."""
+    target = _protected_data_dir() / "catalog.json"
+    try:
+        with open(target, "rb") as handle:
+            handle.read(1)
+    except OSError:
+        pass  # absent on hosts without a catalog — the point is no violation
+
+
+def test_writes_under_tmp_path_are_not_refused(tmp_path: Path) -> None:
+    probe = tmp_path / "catalog.json"
+    probe.write_text("{}")
+    assert probe.read_text() == "{}"
+
+
 # --- the integration suite must not discover over HTTP while importing ------------------------ #
 
 
@@ -1831,8 +1879,11 @@ def test_real_pytest_process_exits_nonzero_when_a_test_writes_the_repo_data_dir(
     result = _run_throwaway_suite(tmp_path, leak, extra_args)
 
     assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
-    assert "ERROR: the repo directories" in result.stderr and "changed during" in result.stderr
-    assert "created: backtests.db" in result.stderr
+    # #514: the write is refused by the audit hook before it lands, so the
+    # directory snapshot never sees a change — the real-DATA_DIR guard is
+    # the mechanism that fails this run now.
+    assert "tried to write into a real DATA_DIR" in result.stderr
+    assert "backtests.db" in result.stderr
 
 
 @pytest.mark.parametrize("extra_args", [(), ("-n", "2")], ids=["serial", "xdist"])
