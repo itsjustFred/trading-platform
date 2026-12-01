@@ -2497,6 +2497,41 @@ def test_an_unreadable_position_order_list_parks_the_close_fill_budget_free(
     assert id(event) not in adapter._execution_retry_counts
 
 
+def test_a_failed_position_order_read_parks_the_close_fill_budget_free(
+    database,
+) -> None:
+    """Pre-mortem: ``position_orders_unreadable`` must cover a FAILED read,
+    not only a wrong response type. A broker error or timeout on the
+    position-order request is the same transient cause - the fill parks
+    budget-free instead of spending ``EXECUTION_RETRY_LIMIT``."""
+    from live_runner.ctrader_adapter import _PositionOrdersUnreadableRetentionError
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    inner_send = adapter._send_request_with_refresh_retry
+
+    async def failing_order_list(request: Any, **kwargs: Any) -> Any:
+        if isinstance(request, _OrderListReq):
+            raise CTraderApiError("TEST_FAILURE", "position order list failed")
+        return await inner_send(request, **kwargs)
+
+    adapter._send_request_with_refresh_retry = failing_order_list  # type: ignore[assignment]
+
+    event = _event(_closing_order(), _close_deal())
+    with pytest.raises(_PositionOrdersUnreadableRetentionError):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _ledger(database) == pytest.approx(10.0)
+    flags = _reconciliation_flags(database)
+    assert len(flags) == 1
+    assert flags[0]["detail"]["cause"] == "position_orders_unreadable"
+
+    adapter._park_budget_free_fill(event, reason="test")
+    assert event in adapter._unresolved_execution_events
+    assert id(event) in adapter._budget_free_fill_event_ids
+    assert id(event) not in adapter._execution_retry_counts
+
+
 # ─── the flag itself ──────────────────────────────────────────────────────────────────────────
 
 

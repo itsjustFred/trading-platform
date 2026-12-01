@@ -148,8 +148,11 @@ class _BudgetFreeFillRetentionError(ValueError):
     requeues them on each paced reconciliation pass WITHOUT counting against
     ``EXECUTION_RETRY_LIMIT``: the cause is expected to outlive the budget
     many times over, and a budgeted requeue would crash-loop the listener -
-    delaying every other fill on the account.
+    delaying every other fill on the account. ``park_reason`` names the cause
+    in the park log so a new subclass cannot silently mislabel it.
     """
+
+    park_reason = ""
 
 
 class _PendingCloseFillRetentionError(_BudgetFreeFillRetentionError):
@@ -164,6 +167,8 @@ class _PendingCloseFillRetentionError(_BudgetFreeFillRetentionError):
     window.
     """
 
+    park_reason = "its close submit is still in flight"
+
 
 class _PositionOrdersUnreadableRetentionError(_BudgetFreeFillRetentionError):
     """A position-close fill retained while the broker's order list is unreadable.
@@ -174,6 +179,8 @@ class _PositionOrdersUnreadableRetentionError(_BudgetFreeFillRetentionError):
     spending ``EXECUTION_RETRY_LIMIT``: every SL/TP close now reaches this
     path (#519), and a flapping order-list read must not end the listener.
     """
+
+    park_reason = "the position's order list is unreadable"
 
 
 def _format_key_quantity(value: float) -> str:
@@ -7212,9 +7219,35 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             self._flag_ledger_reconciliation(symbol, "no_position_id", base_detail)
             return False
         order_window = await self._broker_close_order_window()
-        parent_signal_id, cause = await self._resolve_position_parent_signal(
-            position_id, order_window=order_window
-        )
+        try:
+            parent_signal_id, cause = await self._resolve_position_parent_signal(
+                position_id, order_window=order_window
+            )
+        except (CTraderAuthTerminalError, CTraderConnectionLostError):
+            # Session teardown and terminal auth belong to the listener's
+            # reconnect/auth handling, not to the unreadable-retry path.
+            raise
+        except Exception as exc:  # except-kind: money-decision
+            # A FAILED order-list read (timeout, transport error, broker
+            # refusal) is the same transient cause as an unreadable one:
+            # flag it and park the fill budget-free instead of spending
+            # EXECUTION_RETRY_LIMIT on a flapping broker read (#519 review).
+            if isinstance(exc, CTraderApiError):
+                self._raise_terminal_auth_from_api_error(exc)
+            self._flag_ledger_reconciliation(
+                symbol,
+                "position_orders_unreadable",
+                {
+                    **base_detail,
+                    "position_id": position_id,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+            )
+            raise _PositionOrdersUnreadableRetentionError(
+                "cTrader position-close fill retained while the position's "
+                "order list could not be read; parked for reconciliation."
+            ) from exc
         if parent_signal_id is None:
             self._flag_ledger_reconciliation(
                 symbol, cause, {**base_detail, "position_id": position_id}
@@ -8947,11 +8980,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 ):
                     self._park_budget_free_fill(
                         event,
-                        reason=(
-                            "its close submit is still in flight"
-                            if isinstance(exc, _PendingCloseFillRetentionError)
-                            else "the position's order list is unreadable"
-                        ),
+                        reason=exc.park_reason or type(exc).__name__,
                     )
                     continue
                 if event is not None:
