@@ -2324,17 +2324,26 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         )
         is False
     )
+    # No broker order id to compare at all is UNKNOWN, not disproven.
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=None)
         )
-        is False
+        is None
     )
     # An order id mapped to a DIFFERENT signal is not this signal's fill.
     adapter._order_id_to_signal_id[778] = "00000000-0000-4000-8000-000000000000"
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=778)
+        )
+        is False
+    )
+    # A non-UUID value in the map can never equal the resolved signal's UUID.
+    adapter._order_id_to_signal_id[779] = "not-a-uuid"
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=779)
         )
         is False
     )
@@ -2539,6 +2548,29 @@ def test_a_failed_position_order_read_parks_the_close_fill_budget_free(
     assert event in adapter._unresolved_execution_events
     assert id(event) in adapter._budget_free_fill_event_ids
     assert id(event) not in adapter._execution_retry_counts
+
+
+def test_a_non_read_failure_in_close_attribution_is_not_parked_as_unreadable(
+    database,
+) -> None:
+    """Pre-mortem: only a FAILED BROKER READ is the transient
+    ``position_orders_unreadable`` cause. A defect in the attribution code
+    itself must propagate loudly through the budgeted retain path, not park
+    budget-free disguised as a flapping read."""
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    async def broken_resolver(position_id: int, **kwargs: Any) -> Any:
+        raise AttributeError("simulated attribution defect")
+
+    adapter._resolve_position_parent_signal = broken_resolver  # type: ignore[assignment]
+
+    with pytest.raises(AttributeError, match="simulated attribution defect"):
+        asyncio.run(
+            adapter._persist_execution_event(_event(_closing_order(), _close_deal()))
+        )
+
+    assert _reconciliation_flags(database) == []
 
 
 def test_position_close_order_identity_is_unknown_without_a_persisted_id(

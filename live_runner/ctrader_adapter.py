@@ -7278,6 +7278,25 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # reconnect/auth handling, not to the unreadable-retry path.
             raise
         except Exception as exc:  # except-kind: money-decision
+            # ONLY a failed broker read is the transient unreadable cause -
+            # the same classification the deal-list fetch uses. Anything
+            # else (a defect in the attribution code itself, a foreign-account
+            # refusal, a DB error) must fail loudly through the budgeted
+            # retain path, not park forever disguised as a flapping read.
+            is_timeout, _ = _classify_deferred_response_timeout(exc, str(exc))
+            if not (
+                isinstance(
+                    exc,
+                    (
+                        CTraderApiError,
+                        TimeoutError,
+                        ConnectionError,
+                        OSError,
+                    ),
+                )
+                or is_timeout
+            ):
+                raise
             # A FAILED order-list read (timeout, transport error, broker
             # refusal) is the same transient cause as an unreadable one:
             # flag it and park the fill budget-free instead of spending
@@ -8608,14 +8627,15 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         ``clientOrderId`` - keeps the reroute to the exit claim and then the
         broker-close path.
 
-        Returns ``None`` when ownership is UNKNOWN rather than disproven: the
-        in-memory map missed AND the signal has no persisted ``broker_order_id``
-        to compare (a crash between the submit ack and the persist). The
-        caller must retain such a fill, never reroute it - ``False`` is
-        reserved for a proven mismatch.
+        Returns ``None`` when ownership is UNKNOWN rather than disproven: no
+        broker order id to compare at all, or the in-memory map missed AND
+        the signal has no persisted ``broker_order_id`` to compare (a crash
+        between the submit ack and the persist). The caller must retain such
+        a fill, never reroute it - ``False`` is reserved for a proven
+        mismatch.
         """
         if order_id is None:
-            return False
+            return None
         mapped = self._order_id_to_signal_id.get(order_id)
         if mapped is not None:
             # Compare as UUIDs, not strings: the map and ``signal_id`` are
