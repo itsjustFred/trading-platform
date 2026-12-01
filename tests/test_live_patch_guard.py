@@ -341,13 +341,12 @@ def test_autouse_fixture_patches_are_recorded(
     live_runner_patch_guard: LiveRunnerPatchGuard,
 ) -> None:
     """Runtime proof the session-level install sees OTHER autouse fixtures'
-    ``MonkeyPatch`` calls: ``_isolate_daemon_shutdown_gate`` and
+    ``MonkeyPatch`` calls: ``_isolate_daemon_runtime`` and
     ``_isolate_loss_breaker_accounts_env`` patch ``live_runner`` names for
     every test, and a test requesting nothing must still find those records
     in its collection (the fixture-order bug this rework fixes)."""
     recorded = set(live_runner_patch_guard.records)
-    assert ("live_runner.daemon", "_SHUTDOWN") in recorded
-    assert ("live_runner.daemon", "_ACTIVE_SHUTDOWN") in recorded
+    assert ("live_runner.runtime", "_RUNTIME") in recorded
     assert ("live_runner.loss_breaker", "_ACCOUNTS_ENV_OVERRIDE") in recorded
 
 
