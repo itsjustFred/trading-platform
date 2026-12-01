@@ -207,6 +207,7 @@ interface DownloadSourceFieldsProps {
   isDukascopy: boolean;
   symbolsPlaceholder: string;
   dukascopyInstruments: DukascopyInstrument[] | null;
+  dukascopyRegistryFailed: boolean;
 }
 
 function DownloadSourceFields({
@@ -218,6 +219,7 @@ function DownloadSourceFields({
   isDukascopy,
   symbolsPlaceholder,
   dukascopyInstruments,
+  dukascopyRegistryFailed,
 }: Readonly<DownloadSourceFieldsProps>) {
   return (
     <div
@@ -271,6 +273,17 @@ function DownloadSourceFields({
                   <option key={inst} value={inst} />
                 ))}
           </datalist>
+        )}
+        {isDukascopy && dukascopyInstruments === null && dukascopyRegistryFailed && (
+          <span
+            style={{
+              fontSize: "0.72rem",
+              color: "var(--color-text-muted)",
+            }}
+          >
+            Instrument suggestions unavailable — type any Dukascopy symbol
+            (e.g. EURUSD); the backend validates on submit.
+          </span>
         )}
       </div>
     </div>
@@ -583,6 +596,7 @@ export function DownloadModal({
   const [dukascopyInstruments, setDukascopyInstruments] = useState<
     DukascopyInstrument[] | null
   >(null);
+  const [dukascopyRegistryFailed, setDukascopyRegistryFailed] = useState(false);
 
   // "jforex" was the retired spelling of the Dukascopy dataset; the backend
   // still accepts it as an alias, but the picker only offers "dukascopy".
@@ -760,7 +774,12 @@ export function DownloadModal({
         }
       })
       .catch(() => {
-        // Keep the fallback list; the backend still validates on submit.
+        // Keep the fallback list and say so; the backend still validates
+        // on submit, but a silent 34-entry datalist looks like the whole
+        // registry (#489 code review).
+        if (!cancelled) {
+          setDukascopyRegistryFailed(true);
+        }
       });
     return () => {
       cancelled = true;
@@ -975,6 +994,7 @@ export function DownloadModal({
                 isDukascopy={isDukascopy}
                 symbolsPlaceholder={symbolsPlaceholder}
                 dukascopyInstruments={dukascopyInstruments}
+                dukascopyRegistryFailed={dukascopyRegistryFailed}
               />
 
               {source !== "dolthub" && (

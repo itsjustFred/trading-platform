@@ -120,6 +120,17 @@ test("download modal stays open on the started task's live log", async () => {
   assert.doesNotMatch(submit[1], /onClose\(\)/);
 });
 
+test("dukascopy registry failure surfaces a fallback hint, not a silent shortlist", async () => {
+  const modal = stripComments(await read("../src/components/DownloadModal.tsx"));
+
+  // The datalist falls back to ~34 common instruments when
+  // /api/data/dukascopy/instruments fails; without a visible hint the
+  // shortlist reads as the whole ~1600-entry registry (#489 review).
+  assert.match(modal, /dukascopyRegistryFailed/);
+  assert.match(modal, /Instrument suggestions unavailable/);
+  assert.match(modal, /setDukascopyRegistryFailed\(true\)/);
+});
+
 test("/logs redirects to the canonical /logging route", async () => {
   const app = stripComments(await read("../src/App.tsx"));
 
