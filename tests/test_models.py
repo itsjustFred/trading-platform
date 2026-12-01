@@ -421,6 +421,20 @@ def test_execution_timeframes_are_store_set_minus_mn1() -> None:
     )
 
 
+def test_store_timeframes_have_explicit_execution_classification() -> None:
+    """Every store timeframe must be classified EXPLICITLY as fixed- or
+    variable-duration — inferring fixed duration from ``<n><unit>`` grammar
+    would let a future variable-duration token spelled like ``3m`` leak into
+    ``VALID_TIMEFRAMES`` and give live paths a fabricated bar length (#488
+    pre-mortem)."""
+    from shared import constants, models
+
+    variable = set(models._VARIABLE_DURATION_TIMEFRAMES)  # noqa: SLF001
+    fixed = set(models._FIXED_DURATION_TIMEFRAMES)  # noqa: SLF001
+    assert variable.isdisjoint(fixed)
+    assert variable | fixed == set(constants.STORE_TIMEFRAMES)
+
+
 def test_execution_paths_import_timeframes_from_models_not_constants() -> None:
     """``shared.constants.STORE_TIMEFRAMES`` is the STORE vocabulary and
     still contains ``mn1``; execution-path modules must take the narrower

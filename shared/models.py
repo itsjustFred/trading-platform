@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import re
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from datetime import datetime, timezone
@@ -631,30 +630,25 @@ _VARIABLE_DURATION_TIMEFRAMES = frozenset({"mn1"})
 # bar" and would otherwise read a monthly label as "no limit" (#488).
 VARIABLE_DURATION_TIMEFRAMES = _VARIABLE_DURATION_TIMEFRAMES
 
-# The ``<n><unit>`` grammar ``execution_timing.timeframe_seconds`` parses,
-# plus the ``s1``/``tick`` spellings it special-cases. A store timeframe that
-# matches none of these has no fixed bar length, so it MUST be named in
-# ``_VARIABLE_DURATION_TIMEFRAMES`` - asserted below at import. Without the
-# check a new variable-duration store timeframe would flow straight into
-# ``VALID_TIMEFRAMES`` and every execution path would read "no fixed bar
-# length" as "no limit" (#488).
-_EXECUTION_TIMEFRAME_RE = re.compile(r"^\d+[smhdw]$")
-
-
-def _execution_timeframe(tf: str) -> bool:
-    return tf in {"", "tick", "s1"} or _EXECUTION_TIMEFRAME_RE.match(tf) is not None
-
+# Fixed-duration store timeframes, enumerated explicitly: a future
+# variable-duration token must be named in ``_VARIABLE_DURATION_TIMEFRAMES``
+# — it cannot slip into the execution vocabulary merely by matching the
+# ``<n><unit>`` grammar (#488 pre-mortem).
+_FIXED_DURATION_TIMEFRAMES = frozenset(
+    {"tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"}
+)
 
 _UNCLASSIFIED_TIMEFRAMES = tuple(
     tf
     for tf in STORE_TIMEFRAMES
-    if tf not in _VARIABLE_DURATION_TIMEFRAMES and not _execution_timeframe(tf)
+    if tf not in _VARIABLE_DURATION_TIMEFRAMES
+    and tf not in _FIXED_DURATION_TIMEFRAMES
 )
 if _UNCLASSIFIED_TIMEFRAMES:
     raise ValueError(
         "store timeframes with no execution classification: "
         f"{_UNCLASSIFIED_TIMEFRAMES}; add each to "
-        "_VARIABLE_DURATION_TIMEFRAMES or give it a fixed bar length"
+        "_VARIABLE_DURATION_TIMEFRAMES or _FIXED_DURATION_TIMEFRAMES"
     )
 
 # Execution vocabulary, deliberately narrower than the store's
