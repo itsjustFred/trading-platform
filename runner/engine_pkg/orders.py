@@ -52,8 +52,13 @@ _PENDING_ENTRY_TYPES = frozenset(
 
 # Every OrderType member must be classified: a new member fails here at
 # import time instead of silently falling outside the pending-entry stats
-# and cancellation scope.
-assert _PENDING_ENTRY_TYPES | {OrderType.MARKET} == set(OrderType)
+# and cancellation scope. A raise, not an assert — ``python -O`` strips
+# asserts and this guard must survive optimization.
+if _PENDING_ENTRY_TYPES | {OrderType.MARKET} != set(OrderType):
+    raise RuntimeError(
+        "OrderType members must be classified as MARKET or a pending "
+        f"entry type; unclassified: {set(OrderType) - _PENDING_ENTRY_TYPES - {OrderType.MARKET}}"
+    )
 
 
 def is_pending_entry(order: Order) -> bool:

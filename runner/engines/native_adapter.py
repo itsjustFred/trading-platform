@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import logging
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,8 @@ from shared.models import BacktestMeta, BacktestResult
 from shared.strategy_registry import engine_dead_signal_keys_for_path
 
 TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
+
+logger = logging.getLogger(__name__)
 
 # Conformance (Cleanup 16-A, F8): the intrabar-resolution convention (spelling
 # table + base→intrabar mapping) lives in ONE place, contract.py, and both the
@@ -277,6 +280,18 @@ class NativeAdapter(EngineAdapter):
             symbol_pending = (
                 symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
             )
+            unexpected = set(symbol_pending) - set(pending_entry_orders)
+            if unexpected:
+                # A lifecycle outcome the summed key set does not know
+                # (e.g. a future "replaced") must not vanish silently —
+                # single-engine runs would report it, multi-symbol runs
+                # would drop it.
+                logger.warning(
+                    "pending_entry_orders: dropping unlisted stat keys %s "
+                    "for %s (add them to contract.PENDING_ENTRY_STAT_KEYS)",
+                    sorted(unexpected),
+                    symbol,
+                )
             for key in pending_entry_orders:
                 pending_entry_orders[key] += int(symbol_pending.get(key, 0) or 0)
             pending_entry_fill_bar_fallback += int(
