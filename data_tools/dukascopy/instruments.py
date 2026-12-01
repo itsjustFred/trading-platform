@@ -179,6 +179,28 @@ def _start_tick(value: Any) -> date | None:
         return None
 
 
+def _decimal_factor(code: str, raw: Any) -> int:
+    """Validated ``decimal_factor`` for a registry entry.
+
+    ``round``, not ``int``: the JSON stores some factors as floats
+    (``999999.9999999999``) and truncation yields a non-power-of-ten that
+    ``convert._price_decimals`` refuses, so those instruments could never
+    download (#488 review). A factor below 1 is meaningless — it is the
+    raw-price divisor — and ``round`` would silently turn e.g. ``0.4``
+    into ``0`` (a ``ZeroDivisionError`` at parse time) or ``0.6`` into
+    ``1`` (every price off by the full factor), so the registry refuses
+    it at build time instead (#488 pre-mortem).
+    """
+    factor = round(float(raw or 1))
+    if factor < 1:
+        raise ValueError(
+            f"dukascopy instruments entry {code!r} has decimal_factor "
+            f"{raw!r} (rounded to {factor}); the raw-price divisor must "
+            "be at least 1"
+        )
+    return factor
+
+
 @lru_cache(maxsize=1)
 def registry() -> tuple[Instrument, ...]:
     """Every instrument the feed catalogue lists, sorted by symbol."""
@@ -206,8 +228,8 @@ def registry() -> tuple[Instrument, ...]:
                 # floats (``999999.9999999999``) and truncation yields a
                 # non-power-of-ten that ``convert._price_decimals`` refuses,
                 # so those instruments could never download (#488 review).
-                decimal_factor=round(
-                    float((meta or {}).get("decimal_factor") or 1)
+                decimal_factor=_decimal_factor(
+                    code, (meta or {}).get("decimal_factor")
                 ),
                 start_tick=_start_tick((meta or {}).get("start_tick")),
             )

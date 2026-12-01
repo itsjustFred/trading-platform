@@ -2330,6 +2330,27 @@ def test_instruments_registry_decimal_factors_are_exact_powers_of_ten():
         assert inst.decimal_factor == 1000000, (code, inst.decimal_factor)
 
 
+def test_registry_rejects_sub_unit_decimal_factor(tmp_path, monkeypatch):
+    """A ``decimal_factor`` below 1 rounds to 0 (or a wrong power of ten)
+    and would silently rescale every raw price; the registry must refuse
+    it at build time instead (#488 pre-mortem)."""
+    import json
+
+    from data_tools.dukascopy import instruments
+
+    bad = tmp_path / "instruments.json"
+    bad.write_text(
+        json.dumps({"EURUSD": {"name": "Euro/US Dollar", "decimal_factor": 0.4}})
+    )
+    monkeypatch.setattr(instruments, "INSTRUMENTS_JSON", bad)
+    instruments.registry.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="decimal_factor"):
+            instruments.registry()
+    finally:
+        instruments.registry.cache_clear()
+
+
 def test_scoped_candle_run_publishes_only_requested_timeframes(tmp_path):
     """``timeframes=["m1","m30"]`` writes M1+M30 and nothing else; a later
     differently-scoped run keeps the earlier files' manifest entries."""
