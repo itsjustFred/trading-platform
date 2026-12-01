@@ -135,7 +135,7 @@ from live_runner.promotion import (
     enforce_promotion_gate,
     is_real_money,
 )
-from live_runner.runtime import begin_run_current, current_runtime, ensure_runtime
+from live_runner.runtime import current_runtime, ensure_runtime
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -284,22 +284,20 @@ def initialize_runtime() -> None:
     listed above, so the obligation lives here until the guard learns to
     enumerate. Keep it cheap and idempotent - do NOT add non-idempotent
     startup work (alert sink installs, DB connects, thread spawns) here;
-    that belongs in ``run_daemon``/``main``. ``ensure_runtime`` keeps an
-    already-installed runtime, so production entry points must not
-    pre-install one - a foreign runtime's coordinator and auth-block state
-    would leak into this process (tests isolate via the conftest fixture).
+    that belongs in ``run_daemon``/``main``.
     """
+    # The daemon's mutable process state (G28 part 2): built here, at the one
+    # seam every entry point already runs, so ``current_runtime()`` never has
+    # to invent one. First, before anything that can raise: a logging or
+    # Sentry problem must never leave the order path without a runtime.
+    # Idempotent - an already-installed runtime is kept.
+    ensure_runtime()
     # ``ensure_log_dir`` restores the fail-fast the old import-time
     # ``get_logger`` mkdir gave: a bad LOG_DIR raises here at startup rather
     # than silently dropping records at first emit.
     # (``exist_ok=True`` makes repeat calls cheap.)
     ensure_log_dir()
     initialize_sentry("live-runner")
-    # The daemon's mutable process state (G28 part 2): built here, at the one
-    # seam every entry point already runs, so ``current_runtime()`` never has
-    # to invent one. Idempotent - an already-installed runtime (a test's, an
-    # embedder's) is kept.
-    ensure_runtime()
 
 
 def _is_terminal_ctrader_runtime_error(exc: BaseException | str) -> bool:
@@ -5076,9 +5074,8 @@ async def sync_deployments_loop(
     # outlive a tick, or a flat account would be re-flattened every 10 s.
     halt_state = read_kill_switch_state()
     while True:
-        # Re-resolved every tick: the runtime is process-lifetime state, but a
-        # mid-run ``install_runtime`` (tests) must not leave this loop reading
-        # a stale coordinator or auth-block set (G28 pre-mortem).
+        # Resolved per tick rather than once before the loop: cheap, and it
+        # keeps the loop honest about which runtime it is reading (G28).
         runtime = current_runtime()
         try:
             # Once the stop flag is set for this loop the shutdown drain owns
@@ -5617,6 +5614,27 @@ async def _run_daemon_locked(
     crash re-raises after the bounded cleanup ran.
     """
     accounts_env = _accounts_env_file(accounts_env)
+    runtime = current_runtime()
+    shutdown = shutdown if shutdown is not None else runtime.shutdown
+    # The submission gate must follow the coordinator this run drains on.
+    runtime.active_shutdown = shutdown
+    shutdown.bind(asyncio.get_running_loop())
+    installed_signals: list[str] = []
+    if install_signal_handlers:
+        installed_signals = shutdown.install_signal_handlers()
+    logger.info(
+        "Starting live daemon",
+        extra={
+            "data": {
+                "accounts_env": str(accounts_env),
+                "shutdown_signals": installed_signals,
+            }
+        },
+    )
+    # The loss breaker resolves LOSS_BREAKER_* env file-first through the same
+    # accounts file the daemon was started with; without this a per-account
+    # override in a non-default --accounts-env file would be silently ignored.
+    set_accounts_env_file(accounts_env)
     active_adapters: dict[str, BaseLiveAdapter] = {}
     active_listener_tasks: dict[str, asyncio.Task[None]] = {}
     scheduler = ServiceScheduler()
@@ -5625,34 +5643,7 @@ async def _run_daemon_locked(
     cleanup_ok = True
     startup_phase = True
     deployment_snapshot: list[LiveDeploymentConfig] = []
-    # Resolves the runtime and marks the run live atomically under
-    # ``_RUNTIME_LOCK`` (G28), so ``install_runtime`` cannot slip a replacement
-    # between the resolve and the mark. The run keeps this object for its
-    # whole lifetime: the ``active_shutdown`` swap and its restore in
-    # ``finally`` must hit the same object.
-    runtime, run_token = begin_run_current()
-    shutdown = shutdown if shutdown is not None else runtime.shutdown
     try:
-        # The submission gate must follow the coordinator this run drains on.
-        runtime.active_shutdown = shutdown
-        shutdown.bind(asyncio.get_running_loop())
-        installed_signals: list[str] = []
-        if install_signal_handlers:
-            installed_signals = shutdown.install_signal_handlers()
-        logger.info(
-            "Starting live daemon",
-            extra={
-                "data": {
-                    "accounts_env": str(accounts_env),
-                    "shutdown_signals": installed_signals,
-                }
-            },
-        )
-        # The loss breaker resolves LOSS_BREAKER_* env file-first through the
-        # same accounts file the daemon was started with; without this a
-        # per-account override in a non-default --accounts-env file would be
-        # silently ignored.
-        set_accounts_env_file(accounts_env)
         # The shutdown waiter is created first so a signal that lands during
         # startup is acted on immediately: the startup work runs as its own task
         # and is cancelled, instead of the daemon finishing an unbounded start
@@ -5768,40 +5759,34 @@ async def _run_daemon_locked(
             )
         raise
     finally:
-        try:
-            # Refuse new submissions on every exit path (crash, cancel, signal).
-            shutdown.request("run_daemon_exit")
-            if shutdown is not runtime.shutdown:
-                # An injected coordinator gates this run, but
-                # ``runtime.active_shutdown`` is restored to the process-wide
-                # one below - and whatever reaches the submission gate after
-                # that consults it. Without the same verdict here a signal
-                # that was already refused by this run's coordinator could
-                # slip through the process gate and reach the broker while the
-                # daemon is on its way out. ``bind`` clears the flag for the
-                # next run, so this cannot leak into one.
-                runtime.shutdown.request("run_daemon_exit")
-            if stop_waiter is not None and not stop_waiter.done():
-                stop_waiter.cancel()
-            cleanup_ok = await _shutdown_cleanup(
-                loop_tasks=loop_tasks,
-                active_listener_tasks=active_listener_tasks,
-                active_adapters=active_adapters,
-                scheduler=scheduler,
-                shutdown=shutdown,
-                drain_timeout=drain_timeout_seconds,
-                cleanup_timeout=cleanup_timeout_seconds,
-            )
-            shutdown.restore_signal_handlers()
-        finally:
-            # Only after the cleanup has awaited every in-flight submission's
-            # ``_end_submission``: the last submission of this run must still
-            # be accounted on the coordinator this run used, not on the
-            # process one. In a ``finally`` so no exit-path failure - cleanup,
-            # ``request`` or ``cancel`` - can leave the gate on a stale
-            # injected coordinator or the run marked live (G28 pre-mortem).
-            runtime.active_shutdown = runtime.shutdown
-            runtime.end_run(run_token)
+        # Refuse new submissions on every exit path (crash, cancel, signal).
+        shutdown.request("run_daemon_exit")
+        if shutdown is not runtime.shutdown:
+            # An injected coordinator gates this run, but
+            # ``runtime.active_shutdown`` is restored to the process-wide
+            # one below - and whatever reaches the submission gate after
+            # that consults it. Without the same verdict here a signal
+            # that was already refused by this run's coordinator could
+            # slip through the process gate and reach the broker while the
+            # daemon is on its way out. ``bind`` clears the flag for the
+            # next run, so this cannot leak into one.
+            runtime.shutdown.request("run_daemon_exit")
+        if stop_waiter is not None and not stop_waiter.done():
+            stop_waiter.cancel()
+        cleanup_ok = await _shutdown_cleanup(
+            loop_tasks=loop_tasks,
+            active_listener_tasks=active_listener_tasks,
+            active_adapters=active_adapters,
+            scheduler=scheduler,
+            shutdown=shutdown,
+            drain_timeout=drain_timeout_seconds,
+            cleanup_timeout=cleanup_timeout_seconds,
+        )
+        shutdown.restore_signal_handlers()
+        # Only after the cleanup has awaited every in-flight submission's
+        # ``_end_submission``: the last submission of this run must still be
+        # accounted on the coordinator this run used, not on the process one.
+        runtime.active_shutdown = runtime.shutdown
         logger.info(
             "Stopping live daemon",
             extra={

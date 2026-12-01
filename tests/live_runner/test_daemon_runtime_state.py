@@ -348,7 +348,7 @@ def test_run_daemon_gates_submissions_on_the_injected_coordinator(
                 cleanup_timeout_seconds=1.0,
             )
         )
-        # ``bind`` runs just before the swap, and both complete before the
+        # The swap runs just before ``bind``, and both complete before the
         # daemon next yields to the loop, so a bound event proves the swap
         # already happened.
         for _ in range(200):
@@ -368,5 +368,4 @@ def test_run_daemon_gates_submissions_on_the_injected_coordinator(
     # The gate is back on the process-wide coordinator, which this run's exit
     # also marked ``run_daemon_exit`` - so it stays closed.
     assert current_runtime().active_shutdown is current_runtime().shutdown
-    assert current_runtime().active_run_count == 0
     assert _gate_open() is False

@@ -42,8 +42,7 @@ import weakref
 from live_runner.shutdown import ShutdownCoordinator
 
 _RUNTIME: DaemonRuntime | None = None
-# Guards the check-then-set in ``ensure_runtime``/``install_runtime`` so two
-# concurrent installers can never orphan a runtime (G28 pre-mortem).
+# Guards the check-then-set in ``ensure_runtime``.
 _RUNTIME_LOCK = threading.Lock()
 
 
@@ -70,14 +69,6 @@ class DaemonRuntime:
         self.exit_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]
         ] = weakref.WeakKeyDictionary()
-        # ``run_daemon`` brackets a run with ``begin_run``/``end_run`` so
-        # ``install_runtime`` can refuse a mid-run replacement (G28). The
-        # lock makes the check in ``install_runtime`` race-free, and each
-        # ``begin_run`` returns a token only that run's ``end_run`` accepts,
-        # so a stray second ``end_run`` cannot desync the count.
-        self.active_run_count = 0
-        self._run_count_lock = threading.Lock()
-        self._run_tokens: set[object] = set()
 
     # -- cTrader auth block ----------------------------------------------------
 
@@ -141,39 +132,6 @@ class DaemonRuntime:
             (str(account_id), str(symbol).upper()), asyncio.Lock()
         )
 
-    # -- run bracket -------------------------------------------------------------
-
-    def begin_run(self) -> object:
-        """Mark a daemon run live; returns the token ``end_run`` must present.
-
-        ``install_runtime`` refuses replacements until the matching
-        ``end_run`` brings the count back to zero.
-        """
-        token = object()
-        with self._run_count_lock:
-            self.active_run_count += 1
-            self._run_tokens.add(token)
-        return token
-
-    def end_run(self, token: object) -> None:
-        """End the run ``begin_run`` marked with ``token``.
-
-        A token that was never begun (or already ended) is ignored, so a
-        stray second ``end_run`` cannot drive the count negative or free the
-        guard while a run is still live. Never raises: it runs in
-        ``run_daemon``'s exit ``finally``, where an exception would mask the
-        run's own outcome.
-        """
-        with self._run_count_lock:
-            if token in self._run_tokens:
-                self._run_tokens.discard(token)
-                self.active_run_count = max(0, self.active_run_count - 1)
-
-    def run_is_active(self) -> bool:
-        """Whether a run is live (read under the same lock as the updates)."""
-        with self._run_count_lock:
-            return self.active_run_count > 0
-
     # -- shutdown ledger ---------------------------------------------------------
 
     def begin_submission(self) -> bool:
@@ -183,38 +141,6 @@ class DaemonRuntime:
     def end_submission(self) -> None:
         """Unregister it once the broker has answered."""
         self.active_shutdown.end_submission()
-
-
-def install_runtime(runtime: DaemonRuntime) -> None:
-    """Install ``runtime`` as the process runtime (replaces any previous one).
-
-    Contract: call this (or let ``ensure_runtime`` create it) BEFORE any
-    daemon run starts. Replacing the runtime while ``run_daemon`` is live is
-    refused with ``RuntimeError`` - the run keeps the runtime it resolved at
-    start for its ``active_shutdown`` swap/restore while every other reader
-    resolves ``current_runtime()`` at use, so a mid-run swap would split the
-    submission gate across two coordinators.
-
-    Lock order: ``_RUNTIME_LOCK`` may be held while acquiring a runtime's
-    ``_run_count_lock`` (``run_is_active``, ``begin_run``), never the reverse.
-    Callers must not hold ``_run_count_lock`` while calling this.
-    """
-    if not isinstance(runtime, DaemonRuntime):
-        raise TypeError(
-            f"install_runtime expects a DaemonRuntime, got {type(runtime).__name__}"
-        )
-    global _RUNTIME
-    with _RUNTIME_LOCK:
-        existing = _RUNTIME
-        if existing is not runtime and (
-            (existing is not None and existing.run_is_active())
-            or runtime.run_is_active()
-        ):
-            raise RuntimeError(
-                "live_runner.runtime.install_runtime() refused: a daemon run "
-                "is active on a runtime; install before run_daemon starts"
-            )
-        _RUNTIME = runtime
 
 
 def ensure_runtime() -> DaemonRuntime:
@@ -237,9 +163,9 @@ def current_runtime() -> DaemonRuntime:
 
     A caller that reaches daemon state without ``initialize_runtime`` having
     run has a bug in its entry point - a fresh object here would hide it behind
-    state nobody else can see. Resolve it per use, never cache the result at
-    import or module level: ``install_runtime`` can replace the object, and a
-    cached reference would keep reading the stale one.
+    state nobody else can see. Resolve it where it is used: ``_RUNTIME`` is
+    ``None`` until ``initialize_runtime`` runs, so binding it at import time
+    would raise there instead.
     """
     if _RUNTIME is None:
         raise RuntimeError(
@@ -248,25 +174,3 @@ def current_runtime() -> DaemonRuntime:
             "live_runner.daemon.initialize_runtime() first"
         )
     return _RUNTIME
-
-
-def begin_run_current() -> tuple[DaemonRuntime, object]:
-    """Resolve the installed runtime and mark a run live, atomically.
-
-    ``run_daemon`` uses this so the resolve and ``begin_run`` cannot be split
-    by a concurrent ``install_runtime``: both happen under ``_RUNTIME_LOCK``,
-    the same lock ``install_runtime`` holds while it checks
-    ``run_is_active``. Lock order is always ``_RUNTIME_LOCK`` then the
-    runtime's ``_run_count_lock`` - ``begin_run``/``end_run``/``run_is_active``
-    never take ``_RUNTIME_LOCK``, so no cycle exists. Returns the runtime and
-    the run token ``end_run`` must present.
-    """
-    with _RUNTIME_LOCK:
-        if _RUNTIME is None:
-            raise RuntimeError(
-                "live_runner.runtime.begin_run_current() called before a "
-                "DaemonRuntime was installed; entry points must call "
-                "live_runner.daemon.initialize_runtime() first"
-            )
-        runtime = _RUNTIME
-        return runtime, runtime.begin_run()

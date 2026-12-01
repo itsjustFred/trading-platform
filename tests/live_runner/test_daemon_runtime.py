@@ -10,17 +10,14 @@ raises rather than silently inventing state.
 from __future__ import annotations
 
 import asyncio
-import threading
 
 import pytest
 
 import live_runner.runtime as runtime_module
 from live_runner.runtime import (
     DaemonRuntime,
-    begin_run_current,
     current_runtime,
     ensure_runtime,
-    install_runtime,
 )
 from live_runner.shutdown import ShutdownCoordinator
 
@@ -119,91 +116,9 @@ def test_ensure_runtime_installs_once_and_keeps_existing(
     assert isinstance(first, DaemonRuntime)
     assert ensure_runtime() is first
     custom = DaemonRuntime(shutdown=_coordinator())
-    install_runtime(custom)
+    monkeypatch.setattr(runtime_module, "_RUNTIME", custom)
     assert current_runtime() is custom
     assert ensure_runtime() is custom
-
-
-def test_install_runtime_refuses_a_mid_run_replacement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """G28 pre-mortem guard: swapping the process runtime while a run is live
-    would split the submission gate across two coordinators, so
-    ``install_runtime`` refuses until the run's count drops."""
-    monkeypatch.setattr(runtime_module, "_RUNTIME", None)
-    active = DaemonRuntime()
-    install_runtime(active)
-    token = active.begin_run()
-    with pytest.raises(RuntimeError, match="install_runtime"):
-        install_runtime(DaemonRuntime())
-    # Re-installing the same object changes nothing and is allowed.
-    install_runtime(active)
-    assert current_runtime() is active
-    active.end_run(token)
-    replacement = DaemonRuntime()
-    install_runtime(replacement)
-    assert current_runtime() is replacement
-
-    # A desynced count cannot wedge the guard: end_run ignores a token that
-    # was never begun (or already ended) and an already-active incoming
-    # runtime is refused too.
-    active.end_run(token)  # already ended: ignored, count stays consistent
-    assert active.active_run_count == 0
-    active.end_run(object())  # foreign token: ignored
-    assert active.active_run_count == 0
-    busy = DaemonRuntime()
-    busy.begin_run()
-    with pytest.raises(RuntimeError, match="install_runtime"):
-        install_runtime(busy)
-
-
-def test_begin_run_current_resolves_and_marks_under_the_install_lock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``begin_run_current`` holds ``_RUNTIME_LOCK`` across resolve+``begin_run``.
-
-    ``install_runtime`` checks ``run_is_active`` under the same lock; without
-    it an install could land between the resolve and the run mark and the run
-    would count against the replaced runtime. The lock is observed through a
-    recording wrapper so the test fails if the ``with`` is dropped.
-    """
-    monkeypatch.setattr(runtime_module, "_RUNTIME", None)
-    runtime = ensure_runtime()
-    acquisitions = 0
-
-    class _RecordingLock:
-        def __init__(self) -> None:
-            self._inner = threading.Lock()
-
-        def __enter__(self) -> "_RecordingLock":
-            nonlocal acquisitions
-            acquisitions += 1
-            self._inner.acquire()
-            return self
-
-        def __exit__(self, *exc: object) -> None:
-            self._inner.release()
-
-    monkeypatch.setattr(runtime_module, "_RUNTIME_LOCK", _RecordingLock())
-    resolved, token = begin_run_current()
-    try:
-        assert resolved is runtime
-        assert acquisitions == 1
-        assert runtime.run_is_active() is True
-    finally:
-        runtime.end_run(token)
-    assert runtime.run_is_active() is False
-
-
-def test_install_runtime_rejects_non_runtime(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(runtime_module, "_RUNTIME", None)
-    with pytest.raises(TypeError, match="DaemonRuntime"):
-        install_runtime(None)  # type: ignore[arg-type]
-    # Nothing was installed: current_runtime still fails closed.
-    with pytest.raises(RuntimeError, match="current_runtime"):
-        current_runtime()
 
 
 def test_two_runtimes_are_independent() -> None:

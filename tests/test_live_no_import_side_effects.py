@@ -497,7 +497,7 @@ def test_initialize_runtime_only_calls_known_idempotent_helpers() -> None:
         assert isinstance(stmt.value, ast.Call)
         assert isinstance(stmt.value.func, ast.Name)
         called.append(stmt.value.func.id)
-    assert called == ["ensure_log_dir", "initialize_sentry", "ensure_runtime"]
+    assert called == ["ensure_runtime", "ensure_log_dir", "initialize_sentry"]
 
 
 def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
@@ -561,12 +561,11 @@ def test_every_runtime_entry_point_calls_initialize_runtime() -> None:
 
 
 def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
-    """Pins the G28 seam: ``live_runner.daemon`` must reach the process runtime
-    only via ``current_runtime()``/``ensure_runtime()`` - never by importing or
-    rebinding ``live_runner.runtime._RUNTIME`` itself, which is ``None`` at
-    import time and would stay stale (the module must remain import-side-effect
-    free, #499). The scan covers every ``live_runner`` module so a helper moved
-    out of ``daemon.py`` cannot smuggle the global out either."""
+    """Pins the G28 seam: no ``live_runner`` module other than ``runtime.py``
+    may name ``_RUNTIME`` itself - not as a Name, an Attribute, or an
+    ``from live_runner.runtime import _RUNTIME`` - which is ``None`` at import
+    time and would stay stale (the module must remain import-side-effect free,
+    #499). Callers go through ``current_runtime()``/``ensure_runtime()``."""
     import ast
 
     import live_runner.daemon as daemon
@@ -584,41 +583,6 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
 
     # No live_runner module may import ``_RUNTIME`` from live_runner.runtime -
     # only that module may bind it. ``runtime.py`` itself is exempt.
-    runtime_call_names = {"current_runtime", "begin_run_current", "ensure_runtime"}
-
-    def module_level_calls(node: ast.AST, names: set[str]) -> list[int]:
-        hits: list[int] = []
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in names
-        ):
-            hits.append(node.lineno)
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                # Only the parts evaluated at def time cache a runtime:
-                # decorators and argument defaults. The body resolves per
-                # call and lambdas defer evaluation, so both are skipped.
-                for part in (
-                    *child.decorator_list,
-                    *child.args.defaults,
-                    *(d for d in child.args.kw_defaults if d is not None),
-                ):
-                    hits.extend(module_level_calls(part, names))
-                continue
-            if isinstance(child, ast.Lambda):
-                continue
-            hits.extend(module_level_calls(child, names))
-        return hits
-
-    def value_calls_runtime(value: ast.AST | None) -> bool:
-        return value is not None and any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in runtime_call_names
-            for node in ast.walk(value)
-        )
-
     live_runner_dir = Path(daemon.__file__).resolve().parent
     for source in sorted(live_runner_dir.glob("*.py")):
         if source.name == "runtime.py":
@@ -639,78 +603,6 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
             or (isinstance(node, ast.Attribute) and node.attr == "_RUNTIME")
         ]
         assert bad_refs == [], f"{source.name}:{bad_refs}"
-
-        # ``current_runtime()`` must be resolved per use, never bound at
-        # module or class scope where it would cache a stale runtime after an
-        # ``install_runtime`` replacement. Calls inside functions are fine.
-        cached = module_level_calls(mod_tree, runtime_call_names)
-        assert cached == [], f"{source.name}: module-level runtime resolve {cached}"
-
-        # Storing the resolved runtime on an attribute
-        # (``self._runtime = current_runtime()``) caches it just as badly -
-        # the reference survives an ``install_runtime`` replacement. Locals
-        # resolved per call are fine.
-        bad_attr_caches = []
-        for node in ast.walk(mod_tree):
-            if isinstance(node, ast.Assign):
-                targets = node.targets
-                value = node.value
-            elif isinstance(node, ast.AnnAssign):
-                targets = [node.target]
-                value = node.value
-            else:
-                continue
-            if value_calls_runtime(value) and any(
-                isinstance(target, ast.Attribute) for target in targets
-            ):
-                bad_attr_caches.append(node.lineno)
-        assert bad_attr_caches == [], (
-            f"{source.name}: runtime cached on attribute {bad_attr_caches}"
-        )
-
-        # The same trap through a ``global``/``nonlocal`` binding: a function
-        # that assigns the resolved runtime to a declared non-local name
-        # caches it past an ``install_runtime`` replacement.
-        bad_scoped_caches = []
-        for fn in ast.walk(mod_tree):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            bound = {
-                name
-                for node in ast.walk(fn)
-                if isinstance(node, (ast.Global, ast.Nonlocal))
-                for name in node.names
-            }
-            if not bound:
-                continue
-            for node in ast.walk(fn):
-                if isinstance(node, ast.Assign):
-                    targets, value = node.targets, node.value
-                elif isinstance(node, ast.AnnAssign):
-                    targets, value = [node.target], node.value
-                else:
-                    continue
-                if value_calls_runtime(value) and any(
-                    isinstance(target, ast.Name) and target.id in bound
-                    for target in targets
-                ):
-                    bad_scoped_caches.append(node.lineno)
-        assert bad_scoped_caches == [], (
-            f"{source.name}: runtime cached via global/nonlocal {bad_scoped_caches}"
-        )
-
-        # ``begin_run`` must only be called inside ``begin_run_current`` - a
-        # direct ``runtime.begin_run()`` splits the atomic resolve+mark that
-        # keeps ``install_runtime`` from slipping in mid-run. ``end_run`` stays
-        # callable: ``run_daemon``'s exit ``finally`` must present the token.
-        bad_begins = [
-            node.lineno
-            for node in ast.walk(mod_tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "begin_run"
-        ]
-        assert bad_begins == [], f"{source.name}: direct begin_run {bad_begins}"
 
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
