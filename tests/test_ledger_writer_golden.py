@@ -30,6 +30,8 @@ from live_runner.ctrader_adapter import (
     SymbolScale,
     _PositionOrdersUnreadableRetentionError,
 )
+from live_runner.ledger import writer as ledger_writer
+from shared.fill_keys import canonical_utc_timestamp
 from shared.models import LiveExecution, LiveSignal
 from tests.builders import make_live_signal
 from tests.conftest import seed_live_deployments
@@ -945,3 +947,195 @@ def test_ctrader_close_with_ambiguous_order_ownership_flags(ctrader_db, monkeypa
 
     assert recovered == 0
     _assert_flag(ctrader_db, "ambiguous_broker_order_id")
+
+
+# ─── old-vs-new dedupe-key parity ────────────────────────────────────────────
+#
+# Frozen copies of the pre-G02 key builders, kept deliberately small: the
+# end-to-end golden tests above already pin the stored rows, and these copies
+# exist only to prove the moved implementations derive byte-identical keys
+# over the whole input matrix, not just the cases the stream tests happen to
+# exercise. If the writer's formats ever drift, this section is what fails.
+
+
+def _old_alpaca_fill_dedupe_key(
+    *,
+    execution_id: str,
+    broker_order_id: str,
+    event: str,
+    cumulative_filled_qty: float,
+    raw_timestamp: Any,
+    filled_qty: float,
+) -> str | None:
+    if execution_id:
+        return f"alpaca:exec:{execution_id}"
+    if cumulative_filled_qty > 0.0:
+        return f"alpaca:order:{broker_order_id}:{event}:cum:{cumulative_filled_qty:.8f}"
+    stamp = canonical_utc_timestamp(raw_timestamp)
+    if stamp is None:
+        return None
+    return f"alpaca:order:{broker_order_id}:{event}:{stamp}:{filled_qty}"
+
+
+def _old_format_key_quantity(value: float) -> str:
+    numeric = float(value)
+    if numeric.is_integer():
+        return str(int(numeric))
+    return repr(numeric)
+
+
+def _old_deal_id_or_none(deal: Any | None) -> int | None:
+    if deal is None:
+        return None
+    deal_id = int(getattr(deal, "dealId", 0) or 0)
+    return deal_id if deal_id > 0 else None
+
+
+def _old_ctrader_fill_dedupe_key(
+    deal: Any | None,
+    *,
+    order_id: int | None,
+    timestamp_ms: int,
+    filled_volume: float,
+    order_cumulative_volume: float = 0.0,
+) -> str:
+    deal_id = int(getattr(deal, "dealId", 0) or 0) if deal is not None else 0
+    if deal_id > 0:
+        return f"ctrader:deal:{deal_id}"
+    if order_cumulative_volume > 0:
+        cumulative_text = _old_format_key_quantity(order_cumulative_volume)
+        return f"ctrader:order:{order_id or ''}:cum:{cumulative_text}"
+    if timestamp_ms > 0:
+        return (
+            f"ctrader:order:{order_id or ''}:{timestamp_ms}:"
+            f"{_old_format_key_quantity(filled_volume)}"
+        )
+    raise ValueError(
+        "cTrader fill carries no deal id, no cumulative order volume and no timestamp, so "
+        "two distinct fills on this order would be indistinguishable; retaining the event "
+        "for reconciliation rather than storing it under a key that may collide."
+    )
+
+
+def _old_ctrader_broker_close_dedupe_key(deal: Any | None) -> str | None:
+    deal_id = _old_deal_id_or_none(deal)
+    if deal_id is None:
+        return None
+    return f"ctrader:deal:{deal_id}"
+
+
+_ALPACA_KEY_CASES = [
+    # execution id wins whenever present
+    dict(
+        execution_id="exec-1",
+        broker_order_id="o1",
+        event="fill",
+        cumulative_filled_qty=10.0,
+        raw_timestamp=T0_ISO,
+        filled_qty=10.0,
+    ),
+    dict(
+        execution_id="",
+        broker_order_id="o1",
+        event="partial_fill",
+        cumulative_filled_qty=10.0,
+        raw_timestamp=None,
+        filled_qty=4.0,
+    ),
+    dict(
+        execution_id=None,
+        broker_order_id="o2",
+        event="fill",
+        cumulative_filled_qty=0.000000001,
+        raw_timestamp=None,
+        filled_qty=0.001,
+    ),
+    dict(
+        execution_id=None,
+        broker_order_id="o2",
+        event="fill",
+        cumulative_filled_qty=0.0,
+        raw_timestamp=T0_ISO,
+        filled_qty=2.5,
+    ),
+    dict(
+        execution_id=None,
+        broker_order_id="o2",
+        event="fill",
+        cumulative_filled_qty=-1.0,
+        raw_timestamp="2026-07-15T10:00:00+02:00",
+        filled_qty=1.0,
+    ),
+    dict(
+        execution_id=None,
+        broker_order_id="o3",
+        event="leg",
+        cumulative_filled_qty=0.0,
+        raw_timestamp=None,
+        filled_qty=1.0,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _ALPACA_KEY_CASES)
+def test_alpaca_dedupe_key_matches_the_frozen_old_builder(case: dict[str, Any]) -> None:
+    assert ledger_writer.alpaca_fill_dedupe_key(**case) == _old_alpaca_fill_dedupe_key(**case)
+
+
+_CTRADER_KEY_CASES = [
+    dict(
+        deal=SimpleNamespace(dealId=42),
+        order_id=7,
+        timestamp_ms=T0_MS,
+        filled_volume=500.0,
+        order_cumulative_volume=900.0,
+    ),
+    dict(
+        deal=SimpleNamespace(dealId=0),
+        order_id=7,
+        timestamp_ms=T0_MS,
+        filled_volume=500.0,
+        order_cumulative_volume=900.0,
+    ),
+    dict(
+        deal=None, order_id=None, timestamp_ms=T0_MS, filled_volume=0.5, order_cumulative_volume=0.0
+    ),
+    dict(
+        deal=SimpleNamespace(dealId=0),
+        order_id=12,
+        timestamp_ms=T1_MS,
+        filled_volume=1000000.5,
+        order_cumulative_volume=0.0,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _CTRADER_KEY_CASES)
+def test_ctrader_fill_dedupe_key_matches_the_frozen_old_builder(case: dict[str, Any]) -> None:
+    deal = case.pop("deal")
+    assert ledger_writer.ctrader_fill_dedupe_key(deal, **case) == _old_ctrader_fill_dedupe_key(
+        deal, **case
+    )
+
+
+def test_ctrader_fill_dedupe_key_still_refuses_a_keyless_fill() -> None:
+    kwargs = dict(order_id=1, timestamp_ms=0, filled_volume=1.0, order_cumulative_volume=0.0)
+    with pytest.raises(ValueError, match="no deal id"):
+        ledger_writer.ctrader_fill_dedupe_key(None, **kwargs)
+    with pytest.raises(ValueError, match="no deal id"):
+        _old_ctrader_fill_dedupe_key(None, **kwargs)
+
+
+_CTRADER_CLOSE_DEALS = [
+    None,
+    SimpleNamespace(dealId=0),
+    SimpleNamespace(dealId=-1),
+    SimpleNamespace(dealId=26533115),
+    SimpleNamespace(),
+]
+
+
+@pytest.mark.parametrize("deal", _CTRADER_CLOSE_DEALS)
+def test_ctrader_deal_dedupe_key_matches_the_frozen_old_builder(deal: Any) -> None:
+    old = _old_ctrader_broker_close_dedupe_key(deal)
+    assert ledger_writer.ctrader_deal_dedupe_key(_old_deal_id_or_none(deal)) == old
