@@ -8399,8 +8399,6 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             dedupe_id = f"deal:{deal_id}"
         if dedupe_id and dedupe_id in self._foreign_fill_warned_ids:
             return
-        if dedupe_id:
-            self._foreign_fill_warned_ids.add(dedupe_id)
         symbol = (
             self._fill_symbol_name(order_id=order_id, order=order, deal=deal) or ""
         )
@@ -8414,6 +8412,10 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 "deal_id": deal_id,
             },
         )
+        # Marked only AFTER the audit write lands: a failed flag must not
+        # suppress the reconciliation alert for the rest of the process.
+        if dedupe_id:
+            self._foreign_fill_warned_ids.add(dedupe_id)
         logger.warning(
             "fill for an unknown signal (foreign order), not booked",
             extra={

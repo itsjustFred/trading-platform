@@ -1875,7 +1875,6 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         """
         if broker_order_id in self._foreign_fill_warned_order_ids:
             return
-        self._foreign_fill_warned_order_ids.add(broker_order_id)
         symbol = _order_symbol(order)
         flag_live_ledger_reconciliation(
             account_id=self.account_id,
@@ -1887,6 +1886,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "order_type": _order_type(order),
             },
         )
+        # Marked only AFTER the audit write lands: a failed flag must not
+        # suppress the reconciliation alert for the rest of the process.
+        self._foreign_fill_warned_order_ids.add(broker_order_id)
         logger.warning(
             "fill for an unknown signal (foreign order), not booked",
             extra={
