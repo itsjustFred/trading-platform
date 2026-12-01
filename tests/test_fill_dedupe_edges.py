@@ -327,7 +327,7 @@ def test_c19b_alpaca_timestamp_fallback_key_keeps_microsecond_precision(monkeypa
 
 def test_c19a_alpaca_fallback_key_keeps_sub_cent_cumulative_distinct() -> None:
     """Fractional cumulative quantities below a cent must stay distinct fills."""
-    from live_runner.alpaca_adapter import _alpaca_fill_dedupe_key
+    from live_runner.ledger.writer import alpaca_fill_dedupe_key as _alpaca_fill_dedupe_key
 
     keys = {
         _alpaca_fill_dedupe_key(
