@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import math
 import warnings
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 
 import pandas as pd
 
@@ -1282,7 +1282,7 @@ class TradeEngine:
             else float(entry_price) + float(distance)
         )
 
-    _ENTRY_ORDER_TYPES = {
+    _ENTRY_ORDER_TYPES: ClassVar[dict[str, OrderType]] = {
         "market": OrderType.MARKET,
         "stop": OrderType.STOP,
         "limit": OrderType.LIMIT,

@@ -31,7 +31,6 @@ import pytest
 
 from runner.engine import TradeEngine
 from runner.engines.base import BacktestConfig
-from tests.builders import make_backtest_config
 from tests.helpers import with_zero_fees
 
 SPREAD = 0.5
@@ -130,7 +129,7 @@ def _entry_stop_fields(level: float, **extra: Any) -> dict[str, Any]:
 
 def test_entry_stop_maps_to_buy_stop_filling_at_level() -> None:
     """``entry_stop`` alone implies a stop entry at that level (#525/#511)."""
-    bars = _flat_bars(3) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    bars = [*_flat_bars(3), (100.0, 106.0, 99.8, 100.5), *_flat_bars(3)]
     data = _frame(bars)
     result = _run(data, {0: _entry_stop_fields(105.0)})
 
@@ -145,7 +144,7 @@ def test_entry_stop_maps_to_buy_stop_filling_at_level() -> None:
 
 
 def test_entry_order_type_and_entry_price_drive_a_limit_order() -> None:
-    bars = _flat_bars(2) + [(100.0, 100.3, 94.0, 99.0)] + _flat_bars(3)
+    bars = [*_flat_bars(2), (100.0, 100.3, 94.0, 99.0), *_flat_bars(3)]
     data = _frame(bars)
     result = _run(
         data,
@@ -177,7 +176,7 @@ def test_explicit_market_order_type_keeps_next_open_fill() -> None:
 
 def test_pending_order_cannot_fill_on_its_signal_bar() -> None:
     """Bar 0 already trades through the level; the fill must wait for bar 1."""
-    bars = [(100.0, 106.0, 99.0, 100.5)] + _flat_bars(2) + [(100.0, 106.0, 99.0, 100.5)]
+    bars = [(100.0, 106.0, 99.0, 100.5), *_flat_bars(2), (100.0, 106.0, 99.0, 100.5)]
     data = _frame(bars)
     result = _run(data, {0: _entry_stop_fields(105.0)})
 
@@ -195,7 +194,7 @@ def test_buy_stop_triggers_and_fills_on_the_ask() -> None:
     # Flat bars: bid_high 100.2 -> ask_high 100.7. Level 100.8 sits above
     # every flat ask but below the touch bar's ask_high (100.4 + 0.5 = 100.9)
     # while its bid_high (100.4) stays below — only the ask can trigger.
-    bid = _flat_bars(3) + [(100.0, 100.4, 99.8, 100.2)] + _flat_bars(2)
+    bid = [*_flat_bars(3), (100.0, 100.4, 99.8, 100.2), *_flat_bars(2)]
     data = _frame(bid, two_sided=True)
     result = _run(data, {0: _entry_stop_fields(100.8)})
 
@@ -209,7 +208,7 @@ def test_buy_limit_triggers_on_the_ask_not_the_bid() -> None:
     """A buy limit must NOT fill on a bid-only touch of its level."""
     fields = {0: {"entry_order_type": "limit", "entry_price": 99.6, "sl_price": 95.0}}
     # bar 3: bid_low 99.4 <= 99.6 but ask_low 99.9 > 99.6 -> no fill.
-    bid = _flat_bars(3) + [(100.0, 100.2, 99.4, 100.0)] + _flat_bars(2)
+    bid = [*_flat_bars(3), (100.0, 100.2, 99.4, 100.0), *_flat_bars(2)]
     assert _run(_frame(bid, two_sided=True), fields).trades == []
 
     # bar 4: bid_low 99.0 -> ask_low 99.5 <= 99.6 -> fill at the level.
@@ -222,7 +221,7 @@ def test_buy_limit_triggers_on_the_ask_not_the_bid() -> None:
 def test_sell_stop_triggers_and_fills_on_the_bid() -> None:
     """Two-sided frame: the BID range triggers a sell stop; fill is bid-side."""
     # bar 3: bid_low 99.4 <= 99.6 triggers; ask_low 99.9 would not.
-    bid = _flat_bars(3) + [(100.0, 100.2, 99.4, 100.0)] + _flat_bars(2)
+    bid = [*_flat_bars(3), (100.0, 100.2, 99.4, 100.0), *_flat_bars(2)]
     data = _frame(bid, two_sided=True)
     result = _run(
         data,
@@ -244,7 +243,7 @@ def test_sell_stop_triggers_and_fills_on_the_bid() -> None:
 
 
 def test_sell_limit_fills_on_the_bid_at_level() -> None:
-    bid = _flat_bars(2) + [(100.0, 100.7, 99.8, 100.2)] + _flat_bars(2)
+    bid = [*_flat_bars(2), (100.0, 100.7, 99.8, 100.2), *_flat_bars(2)]
     data = _frame(bid, two_sided=True)
     result = _run(
         data,
@@ -268,7 +267,7 @@ def test_sell_limit_fills_on_the_bid_at_level() -> None:
 
 
 def test_buy_stop_gap_through_open_fills_at_the_open() -> None:
-    bars = _flat_bars(2) + [(106.0, 107.0, 105.5, 106.5)] + _flat_bars(2)
+    bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(2)]
     data = _frame(bars)
     result = _run(data, {0: _entry_stop_fields(105.0)})
 
@@ -281,7 +280,7 @@ def test_buy_stop_gap_through_open_fills_at_the_open() -> None:
 
 
 def test_sell_stop_gap_through_open_fills_at_the_open() -> None:
-    bars = _flat_bars(2) + [(94.0, 95.0, 93.0, 94.5)] + _flat_bars(2)
+    bars = [*_flat_bars(2), (94.0, 95.0, 93.0, 94.5), *_flat_bars(2)]
     data = _frame(bars)
     result = _run(
         data,
@@ -295,7 +294,7 @@ def test_sell_stop_gap_through_open_fills_at_the_open() -> None:
 
 def test_buy_limit_open_better_than_level_fills_at_the_open() -> None:
     """A buy limit is marketable at a lower open: fill at the open."""
-    bars = _flat_bars(2) + [(94.0, 94.5, 93.5, 94.2)] + _flat_bars(2)
+    bars = [*_flat_bars(2), (94.0, 94.5, 93.5, 94.2), *_flat_bars(2)]
     data = _frame(bars)
     result = _run(
         data,
@@ -309,7 +308,7 @@ def test_buy_limit_open_better_than_level_fills_at_the_open() -> None:
 
 
 def test_sell_limit_open_better_than_level_fills_at_the_open() -> None:
-    bars = _flat_bars(2) + [(106.0, 107.0, 105.5, 106.5)] + _flat_bars(2)
+    bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(2)]
     data = _frame(bars)
     result = _run(
         data,
@@ -324,7 +323,7 @@ def test_sell_limit_open_better_than_level_fills_at_the_open() -> None:
 def test_buy_limit_open_above_level_still_fills_at_the_level() -> None:
     """A buy limit gapping UP through its level keeps the level fill: the
     open is worse than the limit, so price must trade down to it."""
-    bars = _flat_bars(2) + [(97.0, 98.0, 94.0, 96.0)] + _flat_bars(2)
+    bars = [*_flat_bars(2), (97.0, 98.0, 94.0, 96.0), *_flat_bars(2)]
     data = _frame(bars)
     result = _run(
         data,
@@ -337,7 +336,7 @@ def test_buy_limit_open_above_level_still_fills_at_the_level() -> None:
 
 
 def test_buy_limit_does_not_fill_when_price_never_reaches_it() -> None:
-    bars = _flat_bars(2) + [(97.0, 98.0, 96.0, 97.5)] + _flat_bars(2)
+    bars = [*_flat_bars(2), (97.0, 98.0, 96.0, 97.5), *_flat_bars(2)]
     data = _frame(bars)
     result = _run(
         data,
@@ -354,7 +353,7 @@ def test_pending_entry_and_stop_loss_same_bar() -> None:
     """The fill bar itself trades through the protective stop: the existing
     intrabar resolution handles entry+SL on one bar (stop-first)."""
     # bar 3: high 106 triggers the 105 stop-entry; low 99 hits sl_price 100.
-    bars = _flat_bars(3) + [(100.0, 106.0, 99.0, 102.0)] + _flat_bars(2)
+    bars = [*_flat_bars(3), (100.0, 106.0, 99.0, 102.0), *_flat_bars(2)]
     data = _frame(bars)
     result = _run(data, {0: _entry_stop_fields(105.0)})
 
@@ -366,7 +365,7 @@ def test_pending_entry_and_stop_loss_same_bar() -> None:
 
 
 def test_pending_entry_and_take_profit_same_bar() -> None:
-    bars = _flat_bars(3) + [(100.0, 106.0, 99.8, 105.5)] + _flat_bars(2)
+    bars = [*_flat_bars(3), (100.0, 106.0, 99.8, 105.5), *_flat_bars(2)]
     data = _frame(bars)
     result = _run(
         data,
@@ -383,7 +382,7 @@ def test_pending_entry_and_take_profit_same_bar() -> None:
 
 
 def test_expiry_bars_drops_an_unfilled_order() -> None:
-    bars = _flat_bars(3) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    bars = [*_flat_bars(3), (100.0, 106.0, 99.8, 100.5), *_flat_bars(3)]
     data = _frame(bars)
     result = _run(
         data,
@@ -395,7 +394,7 @@ def test_expiry_bars_drops_an_unfilled_order() -> None:
 
 
 def test_expiry_bars_still_fills_within_window() -> None:
-    bars = _flat_bars(2) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    bars = [*_flat_bars(2), (100.0, 106.0, 99.8, 100.5), *_flat_bars(3)]
     data = _frame(bars)
     result = _run(
         data,
@@ -406,7 +405,7 @@ def test_expiry_bars_still_fills_within_window() -> None:
 
 
 def test_expiry_time_drops_an_unfilled_order() -> None:
-    bars = _flat_bars(2) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    bars = [*_flat_bars(2), (100.0, 106.0, 99.8, 100.5), *_flat_bars(3)]
     data = _frame(bars)
     expiry = data.iloc[2]["timestamp"].isoformat()
     result = _run(
@@ -422,7 +421,7 @@ def test_expiry_time_drops_an_unfilled_order() -> None:
 
 
 def test_opposite_entry_signal_cancels_a_pending_order() -> None:
-    bars = _flat_bars(2) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    bars = [*_flat_bars(2), (100.0, 106.0, 99.8, 100.5), *_flat_bars(3)]
     data = _frame(bars)
 
     def strategy_fn(df: pd.DataFrame, params: dict):
@@ -450,15 +449,15 @@ def test_opposite_entry_signal_cancels_a_pending_order() -> None:
 
 
 def test_new_pending_order_replaces_same_side_pending() -> None:
-    bars = (
-        _flat_bars(1)
+    bars = [
+        *_flat_bars(1),
         # bar 1 stays below the 105 level so the first order survives to be
         # replaced; the replacement signal lands on this same bar.
-        + [(100.0, 104.0, 99.8, 100.0)]
-        + _flat_bars(1)
-        + [(100.0, 111.0, 99.8, 100.5)]
-        + _flat_bars(2)
-    )
+        (100.0, 104.0, 99.8, 100.0),
+        *_flat_bars(1),
+        (100.0, 111.0, 99.8, 100.5),
+        *_flat_bars(2),
+    ]
     data = _frame(bars)
 
     def strategy_fn(df: pd.DataFrame, params: dict):
@@ -494,7 +493,7 @@ def test_new_pending_order_replaces_same_side_pending() -> None:
 
 
 def test_pending_entry_sizes_from_the_fill_price_and_stop_distance() -> None:
-    bars = _flat_bars(2) + [(106.0, 107.0, 105.5, 106.5)] + _flat_bars(3)
+    bars = [*_flat_bars(2), (106.0, 107.0, 105.5, 106.5), *_flat_bars(3)]
     data = _frame(bars)
     # gap-through fill at 106; sl at 101 -> distance 5 -> qty = 1000/5 = 200
     result = _run(data, {0: _entry_stop_fields(105.0)})
@@ -511,13 +510,13 @@ def test_pending_fill_landing_on_its_stop_is_skipped_not_sized() -> None:
     """A better-than-level fill can land exactly on the protective stop —
     a zero risk distance. The fill is refused loudly (like the MARKET
     path's invalid-sizing-stop skip) instead of crashing the risk engine."""
-    bars = (
-        _flat_bars(1)
+    bars = [
+        *_flat_bars(1),
         # Bar 1 opens at 100 — below the 105 buy limit, so the limit is
         # marketable at the open and fills at 100, exactly on sl_price.
-        + [(100.0, 106.0, 99.5, 105.0)]
-        + _flat_bars(3)
-    )
+        (100.0, 106.0, 99.5, 105.0),
+        *_flat_bars(3),
+    ]
     data = _frame(bars)
     result = _run(
         data,
@@ -532,17 +531,17 @@ def test_pending_fill_landing_on_its_stop_is_skipped_not_sized() -> None:
 
 
 def test_pending_entry_stats_count_filled_expired_cancelled() -> None:
-    bars = (
-        _flat_bars(2)
+    bars = [
+        *_flat_bars(2),
         # bar 2: nothing touches 105, so order A (expiry_bars=1) is already
         # dead by now; order B rests at 110.
-        + [(100.0, 104.0, 99.8, 100.0)]
+        (100.0, 104.0, 99.8, 100.0),
         # bar 3: stays below 110 so B is replaced by C at 112 on this bar.
-        + [(100.0, 108.0, 99.8, 100.0)]
+        (100.0, 108.0, 99.8, 100.0),
         # bar 4: reaches 112 -> C fills.
-        + [(100.0, 113.0, 99.8, 100.5)]
-        + _flat_bars(1)
-    )
+        (100.0, 113.0, 99.8, 100.5),
+        *_flat_bars(1),
+    ]
     data = _frame(bars)
 
     def stop_fields(level: float, **extra: Any) -> dict[str, Any]:
@@ -574,7 +573,7 @@ def test_unknown_entry_order_type_is_refused() -> None:
 
 def test_pending_order_type_without_a_level_is_refused() -> None:
     data = _frame(_flat_bars(4))
-    with pytest.raises(ValueError, match="entry_price|entry_stop|level"):
+    with pytest.raises(ValueError, match=r"entry_price|entry_stop|level"):
         _run(data, {0: {"entry_order_type": "stop", "sl_price": 95.0}})
 
 
