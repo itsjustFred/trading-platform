@@ -28,8 +28,11 @@ def _run(work_root: Path, *scenario_names: str) -> dict[str, Any]:
     env = sandboxed_env(PYTHONPATH=str(REPO_ROOT))
     cmd = [
         sys.executable,
-        "-m",
-        "tests.fakes.ctrader_reconcile_harness",
+        # ``-P`` keeps the script's own directory (tests/fakes, home of the
+        # ``ctrader`` fake) off sys.path so ``import ctrader`` still resolves
+        # the real open-api package; the repo root comes from PYTHONPATH.
+        "-P",
+        str(REPO_ROOT / "tests" / "fakes" / "ctrader_reconcile_harness.py"),
         str(work_root),
         *scenario_names,
     ]
