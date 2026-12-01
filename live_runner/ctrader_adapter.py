@@ -3678,16 +3678,24 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             )
             return None
         if position_id is None:
-            matches = [
+            candidates = [
                 order
                 for order in getattr(response, "order", [])
                 if str(getattr(order, "clientOrderId", "") or "").strip() == signal_id
                 and int(getattr(order, "orderId", 0) or 0) > 0
-                # #523: a broker-side SL/TP close order can echo the entry
-                # order's clientOrderId; it is never the signal's own order,
-                # so it must not count toward the uniqueness check.
-                and not bool(getattr(order, "closingOrder", False))
             ]
+            # #523: a broker-side SL/TP close order can echo the entry
+            # order's clientOrderId; prefer non-closing candidates so the
+            # echo never counts toward uniqueness. Closing orders stay
+            # eligible as a fallback: on netted accounts a position-reducing
+            # entry can be flagged closingOrder, and dropping it outright
+            # would make a recoverable signal unrecoverable.
+            non_closing = [
+                order
+                for order in candidates
+                if not bool(getattr(order, "closingOrder", False))
+            ]
+            matches = non_closing if non_closing else candidates
         else:
             matches = [
                 order
