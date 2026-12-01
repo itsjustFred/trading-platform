@@ -10217,3 +10217,16 @@ def test_data_dolthub_repos_category_omits_pending_range(viewer_client, tmp_path
     assert "Dolthub Repos" in categories
     assert categories["Dolthub Repos"]["start"] is None
     assert categories["Dolthub Repos"]["end"] is None
+
+
+def test_preferred_asset_class_demotes_generic_equity_labels() -> None:
+    """#514 pre-mortem: an asset class missing from the preference list still
+    beats a generic equity label when a symbol merges across sources."""
+    import viewer.main as viewer_app_module
+
+    assert viewer_app_module._preferred_asset_class(["equity", "etf"]) == "etf"  # noqa: SLF001
+    assert viewer_app_module._preferred_asset_class(["equity", "bond"]) == "bond"  # noqa: SLF001
+    assert (
+        viewer_app_module._preferred_asset_class(["equity", "stock"]) == "equity"  # noqa: SLF001
+    )
+    assert viewer_app_module._preferred_asset_class([]) == ""  # noqa: SLF001

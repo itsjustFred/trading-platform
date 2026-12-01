@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import importlib
 import ipaddress
+import logging
 import os
 import secrets
 import shutil
@@ -65,7 +66,14 @@ def _checkout_env_file() -> Path:
     except OSError:
         return REPO_ENV_FILE
     candidate = common_git.parent / ".env"
-    return candidate if candidate.exists() else REPO_ENV_FILE
+    if candidate.exists():
+        return candidate
+    logging.getLogger(__name__).warning(
+        "could not locate a checkout .env for the real-DATA_DIR guard; "
+        "only %s is protected",
+        REPO_DATA_DIR,
+    )
+    return REPO_ENV_FILE
 
 
 def _dotenv_value(env_file: Path, key: str) -> str | None:
@@ -140,7 +148,20 @@ def _real_data_dir_violation(
     against a repo-root cwd would refuse the suite's own sandbox teardown
     (#514).
     """
-    if isinstance(raw_path, int) or raw_path is None:
+    if isinstance(raw_path, int):
+        # An fd, not a path: ``os.ftruncate``/``os.chown``/``os.utime`` and
+        # the fd forms of the path APIs report the descriptor. Resolve it
+        # through /proc so a mutation through an already-open handle into
+        # the real DATA_DIR is refused the same way (#514 pre-mortem).
+        try:
+            resolved = Path(os.readlink(f"/proc/self/fd/{raw_path}")).resolve()
+        except OSError:
+            return None
+        for root in _REAL_DATA_DIRS:
+            if _path_within(root, resolved):
+                return resolved
+        return None
+    if raw_path is None:
         return None
     try:
         if isinstance(raw_path, bytes):
@@ -959,6 +980,17 @@ def _audit_hook(event: str, args: tuple) -> None:
         return
     if event == "os.truncate":
         _refuse_real_data_dir_write(args[0] if args else None, "truncate")
+        return
+    if event in ("os.chown", "os.utime"):
+        # First arg is a path or an fd; dir_fd, when the API takes one, is
+        # the trailing int argument (#514 pre-mortem). ``os.ftruncate``
+        # audits as ``os.truncate`` above, whose fd form lands here via the
+        # int-path resolution in ``_real_data_dir_violation``.
+        _refuse_real_data_dir_write(
+            args[0] if args else None,
+            event.removeprefix("os."),
+            args[-1] if len(args) > 1 and isinstance(args[-1], int) else None,
+        )
         return
     if event == "socket.connect":
         address = args[1] if len(args) > 1 else None

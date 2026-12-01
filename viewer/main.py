@@ -7811,6 +7811,9 @@ _PREFERRED_ASSET_CLASS_ORDER = (
 )
 
 
+_GENERIC_EQUITY_CLASSES = frozenset({"equity", "equities", "stock", "stocks"})
+
+
 def _preferred_asset_class(values: list[str]) -> str:
     normalized = sorted({str(v).strip().lower() for v in values if str(v or "").strip()})
     if not normalized:
@@ -7818,6 +7821,11 @@ def _preferred_asset_class(values: list[str]) -> str:
     for preferred in _PREFERRED_ASSET_CLASS_ORDER:
         if preferred in normalized:
             return preferred
+    # A class not yet in the preference list still beats a generic equity
+    # label: "bond"+"equity" is a bond, not an equity (#514 pre-mortem).
+    non_generic = [v for v in normalized if v not in _GENERIC_EQUITY_CLASSES]
+    if non_generic:
+        return non_generic[0]
     return normalized[0]
 
 

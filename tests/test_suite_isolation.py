@@ -604,6 +604,40 @@ def test_the_audit_hook_refuses_removing_from_the_real_data_dir(
         os.remove(str(target))
 
 
+def test_the_audit_hook_refuses_fd_based_mutations_of_the_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#514 pre-mortem: ``os.chown``/``os.utime`` accept a descriptor, so the
+    guard resolves fds through /proc. A *writable* fd cannot be opened here —
+    the ``open`` audit refuses it first — but chown/utime fire their audit
+    event on a read-only fd too."""
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
+    root = _protected_data_dir()
+    victim = next((p for p in root.iterdir() if p.is_file()), None)
+    if victim is None:
+        pytest.skip("protected DATA_DIR has no file to hold an fd")
+    fd = os.open(victim, os.O_RDONLY)
+    try:
+        with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+            os.utime(fd, None)
+        with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+            os.chown(fd, os.getuid(), os.getgid())
+    finally:
+        os.close(fd)
+    assert suite_conftest.real_data_dir_violations() != ()
+
+
+def test_the_audit_hook_refuses_chown_and_utime_on_the_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
+    target = str(_protected_data_dir() / "catalog.json")
+    with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+        os.utime(target, None)
+    with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+        os.chown(target, os.getuid(), os.getgid())
+
+
 def test_a_read_from_the_real_data_dir_is_not_refused() -> None:
     """Only writes are guarded: read-only verification against host data stays
     possible (the issue asks for exactly that)."""
