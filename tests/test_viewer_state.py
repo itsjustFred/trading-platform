@@ -22,17 +22,11 @@ _REBOUND_STATE_SCALARS = (
 )
 
 
-def test_state_owns_the_moved_globals():
-    """Every ``viewer.state`` global is absent from ``viewer.main``.
-
-    The name set is parsed from ``state.py`` source so a global added to
-    (or removed from) the module is covered automatically, and so a stale
-    ``viewer.main._X`` read or ``monkeypatch.setattr`` fails loudly here.
-    """
+def _state_module_global_names() -> set[str]:
+    """Top-level names ``viewer.state`` defines, parsed from source."""
     import ast
     from pathlib import Path
 
-    import viewer.main as viewer_main
     import viewer.state as viewer_state
 
     tree = ast.parse(Path(viewer_state.__file__).read_text(encoding="utf-8"))
@@ -44,6 +38,28 @@ def test_state_owns_the_moved_globals():
             defined.update(t.id for t in node.targets if isinstance(t, ast.Name))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             defined.add(node.target.id)
+    return defined
+
+
+def _iter_first_party_python(repo_root):
+    for path in repo_root.rglob("*.py"):
+        rel_parts = path.relative_to(repo_root).parts
+        if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+            continue
+        yield path
+
+
+def test_state_owns_the_moved_globals():
+    """Every ``viewer.state`` global is absent from ``viewer.main``.
+
+    The name set is parsed from ``state.py`` source so a global added to
+    (or removed from) the module is covered automatically, and so a stale
+    ``viewer.main._X`` read or ``monkeypatch.setattr`` fails loudly here.
+    """
+    import viewer.main as viewer_main
+    import viewer.state as viewer_state
+
+    defined = _state_module_global_names()
     assert defined, "no state globals parsed"
     for name in defined:
         assert hasattr(viewer_state, name), name
@@ -70,10 +86,8 @@ def test_rebound_state_scalars_never_imported_or_globalized_by_value():
     repo_root = Path(__file__).resolve().parent.parent
     state_path = repo_root / "viewer" / "state.py"
     offenders = []
-    for path in repo_root.rglob("*.py"):
+    for path in _iter_first_party_python(repo_root):
         rel_parts = path.relative_to(repo_root).parts
-        if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
-            continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, SyntaxError):
@@ -99,4 +113,60 @@ def test_rebound_state_scalars_never_imported_or_globalized_by_value():
                     for name in node.names
                     if name in _REBOUND_STATE_SCALARS
                 )
+    assert not offenders, offenders
+
+
+def test_state_names_never_assigned_on_other_modules():
+    """No ``<module>._<state name> = ...`` outside ``viewer.state``.
+
+    ``viewer.main`` no longer carries the moved names, so an attribute
+    store like ``viewer.main._TASK_CACHE_HYDRATED = ...`` would silently
+    create a dead attribute instead of rebinding ``viewer.state``.
+    ``monkeypatch.setattr`` already fails loudly on the missing name; this
+    scan covers plain assignment and ``del``. Writes on ``viewer.state``
+    aliases (``state_module``, ``viewer_state``, ``viewer.state._X`` …)
+    are the canonical form and are allowed.
+    """
+    import ast
+    from pathlib import Path
+
+    moved = _state_module_global_names() - {"_main"}
+    repo_root = Path(__file__).resolve().parent.parent
+    offenders = []
+    for path in _iter_first_party_python(repo_root):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        state_aliases = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "viewer.state":
+                        state_aliases.add(alias.asname or "viewer")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "viewer":
+                    for alias in node.names:
+                        if alias.name == "state":
+                            state_aliases.add(alias.asname or "state")
+                elif node.module == "viewer.state" or (
+                    node.level and node.module == "state"
+                ):
+                    state_aliases.update(alias.asname or alias.name for alias in node.names)
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and node.attr in moved
+            ):
+                continue
+            value = node.value
+            is_state_access = (
+                isinstance(value, ast.Name) and value.id in state_aliases
+            ) or (
+                isinstance(value, ast.Attribute) and value.attr == "state"
+            )
+            if not is_state_access:
+                rel = path.relative_to(repo_root)
+                offenders.append(f"{rel}:{node.lineno} {node.attr} ({type(node.ctx).__name__})")
     assert not offenders, offenders
