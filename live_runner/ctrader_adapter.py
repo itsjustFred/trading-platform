@@ -8433,6 +8433,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         not disprove the match may own a fill that closes position volume. A
         signal with no position id recorded cannot disprove the match and
         keeps the claim; malformed position metadata fails closed.
+
+        Callers must establish ACCOUNT ownership themselves first: the
+        broker-order-id path resolves account-scoped ids already, while the
+        ``clientOrderId`` path checks ``get_live_signal_account_id`` before
+        calling this.
         """
         metadata = await asyncio.to_thread(get_live_signal_metadata, signal_id)
         # The LEDGER's exit predicate, not a looser one: a fill attributed to
