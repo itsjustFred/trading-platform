@@ -1739,7 +1739,7 @@ def test_a_leg_fill_with_an_unreadable_cumulative_persists_nothing(
 # only under another account's deployment. Booking either would write an
 # execution against a signal that is not this account's (the foreign-key
 # violation used to be the only thing stopping the unknown case). The fill is
-# not booked; a WARNING with a stable alert key is the surface.
+# not booked; an ERROR with a stable alert key is the surface.
 
 FOREIGN_DEPLOYMENT = "99999999-9999-4999-8999-999999999999"
 

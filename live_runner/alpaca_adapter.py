@@ -1825,8 +1825,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         ``ledger_reconciliation_required`` audit row plus an ERROR alert; the
         fill is never guessed into a ledger. Once per broker order id per
         process - redeliveries and the reconcile scan see the same order again.
-        The key is marked only AFTER the audit write lands: a failed write must
-        not suppress the flag for the rest of the process.
+        ``flag_live_ledger_reconciliation`` never raises, so a failed audit
+        write is indistinguishable from a successful one and does not re-arm
+        the alert within the process.
         """
         if broker_order_id in self._reconciliation_flagged_ids:
             return
