@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dump a compact MT5 XLSX trade CSV and stats JSON for agent debugging.
+"""Dump a compact MT5 HTML trade CSV and stats JSON for agent debugging.
 
 The CSV has one row per position exit. Trade-level totals are repeated on
 every exit row so partial exits remain visible without a second file format.
@@ -45,7 +45,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from scripts.safe_path import reject_traversal
 from shared.atomic_io import write_text_atomically
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 from validation.reference import ValidationReference
 
 TRADE_CSV_FIELDS = [
@@ -187,9 +187,9 @@ def dump_reference(
 
 def _build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Write a compact CSV and JSON stats dump for an MT5 XLSX report."
+        description="Write a compact CSV and JSON stats dump for an MT5 HTML report."
     )
-    parser.add_argument("report", type=Path, help="Path to the MT5 XLSX report.")
+    parser.add_argument("report", type=Path, help="Path to the MT5 HTML report.")
     parser.add_argument("--csv", type=Path, required=True, help="CSV output path.")
     parser.add_argument(
         "--json", dest="json_path", type=Path, required=True, help="JSON output path."
@@ -197,11 +197,11 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     timezone_group = parser.add_mutually_exclusive_group()
     timezone_group.add_argument(
         "--source-timezone",
-        help="IANA timezone for naive MT5 XLSX report timestamps (e.g. Europe/Athens).",
+        help="IANA timezone for naive MT5 HTML report timestamps (e.g. Europe/Athens).",
     )
     timezone_group.add_argument(
         "--broker-clock",
-        help="Named broker server clock for MT5 XLSX report timestamps "
+        help="Named broker server clock for MT5 HTML report timestamps "
              "(e.g. dukascopy_mt5_index).",
     )
     return parser
@@ -212,12 +212,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     report = reject_traversal(args.report, field="report")
-    if report.suffix.lower() != ".xlsx":
-        print("report: expected an .xlsx MT5 report", file=sys.stderr)
+    if report.suffix.lower() not in {".html", ".htm"}:
+        print("report: expected an .html/.htm MT5 report", file=sys.stderr)
         return 2
 
     try:
-        reference = MT5XLSXImporter().load(
+        reference = MT5HTMLImporter().load(
             report,
             source_timezone=args.source_timezone,
             broker_clock=args.broker_clock,

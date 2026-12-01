@@ -11,9 +11,9 @@ the minimum evidence required before MT5, QuantConnect/LEAN, or future broker
 exports can be used to justify changes in signal, risk, execution, or reporting
 behavior.
 
-The current parity baseline already imports MT5 XLSX reports on the broker's
+The current parity baseline already imports MT5 HTML reports on the broker's
 server clock (`shared/broker_clock.py`) and keeps comparison-matrix metrics based
-on the XLSX header stats. This document does not change those semantics. It defines
+on the report header stats. This document does not change those semantics. It defines
 the next artifact shapes needed to diagnose remaining differences such as
 intraday stop paths, bid/ask fill side, lower-timeframe replay, Sharpe
 conventions, and QuantConnect rebalance fills.
@@ -32,7 +32,7 @@ conventions, and QuantConnect rebalance fills.
 6. Schema additions may be merged before new external artifacts exist; behavior
    changes require real evidence.
 
-## MT5 XLSX Baseline
+## MT5 HTML Baseline
 
 Current importer behavior:
 
@@ -52,8 +52,16 @@ Rules:
   normalization to UTC.
 - Exit comments such as `sl <price>` are evidence for MT5 stop-loss exits.
   Empty comments are not sufficient evidence for a platform behavior change.
-- XLSX reports do not expose bid/ask spread, intra-bar path, or EA-calculated
+- HTML reports do not expose bid/ask spread, intra-bar path, or EA-calculated
   stop distance at signal time. Those must come from supplemental artifacts.
+
+Provenance of the committed parity baselines: the
+`strategies/intraday_volatility_breakout/reference/*.htm` files are DERIVED
+artifacts produced by `scripts/mt5_xlsx_report_to_html.py` from the original
+MT5 XLSX exports archived unparsed in `reference/original_xlsx/`. They are
+not real MT5 HTML exports; `tests/validation/test_reference_derived_reports.py`
+pins them to the XLSX-recorded facts until a maintainer replaces them with
+genuine GUI exports.
 
 ## MT5 Supplemental Execution Evidence
 
@@ -61,7 +69,7 @@ Evidence requirements are claim-specific. Market-path, same-bar ordering, and
 bid/ask trigger claims require replay evidence. Signal-time levels, stop
 distance, sizing, and broker rounding claims require an EA signal snapshot.
 Claims that attribute a difference across signal, risk, and execution layers
-require both artifacts joined to the same XLSX trade.
+require both artifacts joined to the same report trade.
 
 ### Tick Or M1 Replay Window
 
@@ -73,9 +81,9 @@ Required fields:
 | `symbol` | MT5 report symbol. |
 | `timeframe` | Strategy timeframe. |
 | `timezone` | Source timezone for all raw timestamps. |
-| `entry_order_id` | MT5 order id used to join the XLSX trade, when applicable. |
-| `entry_deal_id` | MT5 deal id used to join the XLSX trade, when applicable. |
-| `join_key_type` | Identifier type used for the deterministic XLSX join, e.g. `order_id`, `deal_id`, or composite. |
+| `entry_order_id` | MT5 order id used to join the report trade, when applicable. |
+| `entry_deal_id` | MT5 deal id used to join the report trade, when applicable. |
+| `join_key_type` | Identifier type used for the deterministic report join, e.g. `order_id`, `deal_id`, or composite. |
 | `timestamp` | Tick or bar timestamp. |
 | `bid` | Bid price when available. |
 | `ask` | Ask price when available. |
@@ -98,9 +106,9 @@ Required fields:
 | Field | Meaning |
 |---|---|
 | `case_id` | Cross-platform case id. |
-| `entry_order_id` | MT5 order id used to join the XLSX trade, when applicable. |
-| `entry_deal_id` | MT5 deal id used to join the XLSX trade, when applicable. |
-| `join_key_type` | Identifier type used for the deterministic XLSX join, e.g. `order_id`, `deal_id`, or composite. |
+| `entry_order_id` | MT5 order id used to join the report trade, when applicable. |
+| `entry_deal_id` | MT5 deal id used to join the report trade, when applicable. |
+| `join_key_type` | Identifier type used for the deterministic report join, e.g. `order_id`, `deal_id`, or composite. |
 | `signal_timestamp` | Timezone-explicit timestamp when the EA decided to enter. |
 | `entry_reference_price` | Price used by the EA to compute levels. |
 | `fill_timestamp` | Timezone-explicit actual MT5 fill timestamp. |
@@ -179,7 +187,7 @@ Every importer should populate `raw_metadata` with at least:
 
 | Field | Meaning |
 |---|---|
-| `source_framework` | External framework, e.g. `mt5_xlsx`, `quantconnect`. |
+| `source_framework` | External framework, e.g. `mt5_html`, `quantconnect`. |
 | `source_path` | Source path or stable artifact identifier. |
 | `source_timezone` | Original timestamp timezone or `UTC` when truly UTC; `null` when the times are broker server wall time and no civil zone applies. |
 | `broker_clock` | Named broker server clock the timestamps were read on, or `null` when a civil timezone applies. |
@@ -208,12 +216,12 @@ The following files contain parity-sensitive behavior and must not be changed
 without a focused test and a before/after matrix note. Record the note in
 [Comparison Matrix Change Notes](comparison-matrix-change-notes.md):
 
-- `validation/importers/mt5_xlsx.py`
+- `validation/importers/mt5_html.py`
 - `validation/statistics/cross_platform.py`
 - `scripts/regenerate_mt5_parity_artifacts.py`
 - `scripts/regenerate_qc_risk_parity_artifact.py`
 - `scripts/run_risk_parity_backtest.py`
-- `tests/validation/test_mt5_xlsx_importer.py`
+- `tests/validation/test_mt5_html_importer.py`
 - `tests/validation/test_cross_platform_metrics.py`
 - `tests/test_mt5_parity_artifact_loader.py`
 - `tests/test_qc_risk_parity_artifact_loader.py`

@@ -7,7 +7,7 @@ importer, so each identity below checks the importer's trade list against an
 independent source.
 
 The identities are checked against the stored JSON; the money fields are
-additionally pinned to a fresh import (``TestGoldensMatchFreshImport``). The source ``.xlsx`` reports are tracked in
+additionally pinned to a fresh import (``TestGoldensMatchFreshImport``). The source ``.htm`` reports are tracked in
 ``strategies/intraday_volatility_breakout/reference/``, and
 ``scripts/generate_golden_files.py`` re-imports them to regenerate the goldens,
 so a golden can always be re-derived from its report.
@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 from shared.models import Trade
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 from validation.reference import ValidationReference
 from validation.stats.calculator import compute_trade_statistics
 
@@ -38,9 +38,9 @@ REPORT_DIR = (
     / "reference"
 )
 GOLDEN_REPORTS = {
-    "eurusd_h1_golden.json": "EURUSD_H1.xlsx",
-    "nas100_m15_golden.json": "NAS100_M15.xlsx",
-    "sp500_m1_golden.json": "SP500_M1.xlsx",
+    "eurusd_h1_golden.json": "EURUSD_H1.htm",
+    "nas100_m15_golden.json": "NAS100_M15.htm",
+    "sp500_m1_golden.json": "SP500_M1.htm",
 }
 MONEY_TOLERANCE = 0.01
 
@@ -142,7 +142,7 @@ class TestNetPnl:
 class TestGoldensMatchFreshImport:
     """The goldens must stay re-derivable from their tracked reports.
 
-    The source ``.xlsx`` reports are tracked in
+    The source ``.htm`` reports are tracked in
     ``strategies/intraday_volatility_breakout/reference/``, so each golden is
     a derived copy, not an independently maintained file. This pins the
     fields the importer owns about a trade's PnL (``fees``/``net_pnl``, and
@@ -158,7 +158,7 @@ class TestGoldensMatchFreshImport:
         golden = json.loads((GOLDEN_DIR / file_name).read_text(encoding="utf-8"))
         report = REPORT_DIR / GOLDEN_REPORTS[file_name]
         assert report.is_file(), f"tracked report is missing: {report}"
-        fresh: list[Trade] = MT5XLSXImporter().load(report).trades
+        fresh: list[Trade] = MT5HTMLImporter().load(report).trades
         committed = golden["trades"]
         assert [t.id for t in fresh] == [t["id"] for t in committed]
         assert len(fresh) == len(committed)

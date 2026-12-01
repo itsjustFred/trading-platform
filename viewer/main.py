@@ -19,12 +19,11 @@ import time
 import traceback
 import uuid
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Awaitable, BinaryIO, Callable, Literal, NamedTuple
@@ -44,8 +43,8 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ValidationError
 from pydantic import Field as PydanticField
+from pydantic import ValidationError
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlmodel import SQLModel
@@ -85,22 +84,28 @@ from live_runner.broker_reconciliation import load_reconciliation_report
 from live_runner.ctrader_deployment import build_ctrader_deployment_plan
 from live_runner.kill_switch import (
     KillSwitchMode,
-    kill_switch_payload,
+    kill_switch_payload,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     read_kill_switch_state,
 )
-from live_runner.promotion import enforce_promotion_gate, is_real_money
-from live_runner.stockkit_routing import validate_stockkit_deployment_route
+from live_runner.promotion import (
+    enforce_promotion_gate,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+    is_real_money,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
+from live_runner.stockkit_routing import (
+    validate_stockkit_deployment_route,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
 from risk.config import RiskConfig
 from risk.live import entry_gate_settings
 from runner.agent_process import build_backtest_child_env
 from runner.engines.base import native_strategy_parameter_errors
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from runner.grid_identity import data_staleness_reason, read_identity
-from runner.promotion_gate import StrategyNotPromotedError
+from runner.promotion_gate import (
+    StrategyNotPromotedError,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
 from shared.database import (
     BROKER_CLOSE_SIGNAL_SOURCE,
-    ENTRIES_HALT_SETTINGS_KEY,
-    LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
+    ENTRIES_HALT_SETTINGS_KEY,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     LiveDeploymentInUseError,
     LiveDeploymentSubmissionClaim,
     clear_live_kill_switch,
@@ -111,13 +116,13 @@ from shared.database import (
     delete_live_deployment,
     delete_service,
     deployments_with_broker_order_conflicts,
-    ensure_live_account,
-    entries_halt_marker_is_halted,
+    ensure_live_account,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+    entries_halt_marker_is_halted,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     get_background_task_record,
     get_latest_live_balances,
     get_live_account,
     get_live_deployment,
-    get_live_kill_switch_state,
+    get_live_kill_switch_state,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     get_service,
     init_db,
     list_background_task_records,
@@ -143,7 +148,7 @@ from shared.database import (
     mark_background_tasks_interrupted,
     migrate_json_to_sqlite,
     normalize_task_status,
-    record_live_control_audit,
+    record_live_control_audit,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     save_result_to_sqlite,
     set_live_kill_switch,
     update_live_deployment_account,
@@ -152,7 +157,7 @@ from shared.database import (
     upsert_background_task_record,
     upsert_live_accounts,
     upsert_verification_evidence,
-    utcnow_naive,
+    utcnow_naive,  # noqa: F401 - resolved via viewer.main by viewer.live_control
 )
 from shared.database import (
     DB_PATH as BACKTEST_DB_PATH,
@@ -224,7 +229,10 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
 )
 from viewer import core as legacy_viewer
-from viewer import live_stats  # module attribute: tests patch viewer.main.live_stats.<name>
+from viewer import (
+    live_control,
+    live_stats,  # module attribute: tests patch viewer.main.live_stats.<name>
+)
 from viewer.tasks import recovery as _task_recovery
 from viewer.utils import safe_float as _safe_float
 from viewer.utils import serialize_live_timestamp as _serialize_live_timestamp
@@ -745,6 +753,29 @@ _resume_interrupted_data_task = _task_recovery.resume_interrupted_data_task
 _resume_interrupted_downloader_task = _task_recovery.resume_interrupted_downloader_task
 _download_task_spec = _task_recovery.download_task_spec
 
+_live_control_actor = live_control.live_control_actor
+_require_live_control_confirmation = live_control.require_live_control_confirmation
+_audit_live_control = live_control.audit_live_control
+_log_live_endpoint_request = live_control.log_live_endpoint_request
+_ensure_live_account_for_deployment = live_control.ensure_live_account_for_deployment
+_serialize_live_deployment_payload = live_control.serialize_live_deployment_payload
+_resolve_live_deployment_signal_source = live_control.resolve_live_deployment_signal_source
+_PAUSE_REASON_LIVE = live_control._PAUSE_REASON_LIVE
+_PAUSE_REASON_UNKNOWN = live_control._PAUSE_REASON_UNKNOWN
+_pause_non_demo_deployments = live_control.pause_non_demo_deployments
+_broker_reported_demo_flag = live_control.broker_reported_demo_flag
+_promotion_gate_refusal = live_control.promotion_gate_refusal
+_require_promotion_gate = live_control.require_promotion_gate
+_validate_live_deployment_route = live_control.validate_live_deployment_route
+LiveSubmissionDrainOutcome = live_control.LiveSubmissionDrainOutcome
+LiveSubmissionDrainResult = live_control.LiveSubmissionDrainResult
+_drain_live_deployment_submissions = live_control.drain_live_deployment_submissions
+_reverify_account_against_broker = live_control.reverify_account_against_broker
+LiveKillSwitchHaltRequest = live_control.LiveKillSwitchHaltRequest
+LiveKillSwitchResumeRequest = live_control.LiveKillSwitchResumeRequest
+_require_kill_switch_confirmation = live_control.require_kill_switch_confirmation
+_kill_switch_details = live_control.kill_switch_details
+_live_kill_switch_state_payload = live_control.live_kill_switch_state_payload
 
 
 @asynccontextmanager
@@ -4867,96 +4898,6 @@ def _broker_order_conflict_health(
     }
 
 
-def _serialize_live_deployment_payload(
-    deployment: LiveDeploymentConfig,
-    broker_order_conflicts: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Serialize one deployment for the API.
-
-    ``broker_order_conflicts`` are this deployment's unresolved broker order id
-    conflicts (#126), already grouped for it by the caller, or ``None`` when the
-    caller did not read them. A deployment that is not ACTIVE *and* carries a
-    conflict is reported as ``halted_for_broker_order_conflict``: that is the
-    answer to "why is this paused" for a pause the operator did not set, and it
-    is what the operator needs to see before they resume anything. Callers that
-    did not read the conflicts pass the rows as an empty list rather than
-    ``None`` when they want the key to be decisive.
-    """
-    # STOPPED is a request, not a fact. The daemon marks
-    # `stopped_enforced_at` only after a *complete* cancel-and-flatten sweep, so
-    # a STOPPED row without that stamp still has exposure at the broker. The
-    # payload says so explicitly; a bare `status: STOPPED` is what let the
-    # dashboard report a stop that had only partially happened.
-    stopped_enforced_at = deployment.stopped_enforced_at
-    exposure_may_be_open = (
-        str(deployment.status or "").strip().upper() == "STOPPED"
-        and stopped_enforced_at is None
-    )
-    entries_halt_marker = (deployment.settings or {}).get(ENTRIES_HALT_SETTINGS_KEY)
-    entries_halt_details = (
-        entries_halt_marker if isinstance(entries_halt_marker, dict) else {}
-    )
-    # None means "this response did not read the conflict ledger", which is a different
-    # statement from "there is none" - the same distinction that makes
-    # `exposure_may_be_open` worth reporting. A create, update or re-point response never
-    # reads conflicts, so it must not answer for them.
-    read_conflicts = None if broker_order_conflicts is None else list(broker_order_conflicts)
-    conflicts = None
-    conflicts_truncated = False
-    if read_conflicts is not None:
-        # An HTTP payload has to be bounded, and a deployment with a pathological
-        # conflict backlog must not drag the whole deployments list with it. So the
-        # list is cut at the cap the dashboard already uses and the cut is *said*: a
-        # silently shortened list would read as "these are all of them" to the operator
-        # deciding whether to resolve, and the halt itself is unaffected - it is decided
-        # by the presence of any conflict, never by the count.
-        conflicts = read_conflicts[:MAX_BROKER_ORDER_CONFLICT_ROWS]
-        conflicts_truncated = len(read_conflicts) > MAX_BROKER_ORDER_CONFLICT_ROWS
-    halted_for_conflict = bool(read_conflicts) and (
-        str(deployment.status or "").strip().upper() != "ACTIVE"
-    )
-    payload = {
-        "id": str(deployment.id),
-        "strategy_name": deployment.strategy_name,
-        "account_id": deployment.account_id,
-        "symbols": deployment.symbols,
-        "timeframe": deployment.timeframe,
-        "status": deployment.status,
-        "stopped_enforced_at": (
-            stopped_enforced_at.isoformat() if stopped_enforced_at is not None else None
-        ),
-        "exposure_may_be_open": exposure_may_be_open,
-        # (#126) broker order ids recorded as conflicting for this deployment's
-        # signals: a broker order may exist that the ledger does not track. None when
-        # this response did not read them (see above).
-        "broker_order_conflicts": conflicts,
-        "broker_order_conflicts_truncated": conflicts_truncated,
-        "halted_for_broker_order_conflict": halted_for_conflict,
-        "signal_source_type": deployment.signal_source_type,
-        "signal_source_id": deployment.signal_source_id,
-        "symbol_filter": deployment.symbol_filter,
-        "signal_source": deployment.signal_source,
-        "signal_config": deployment.signal_config,
-        "settings": deployment.settings,
-        # The broker-reconciliation entry halt lives in ``settings``; surface
-        # it as a first-class flag so a deployment that is ACTIVE-but-not-
-        # trading-entries is visible without reading the settings blob (#303).
-        "entries_halted": entries_halt_marker_is_halted(entries_halt_marker),
-        "entries_halted_at": (
-            entries_halt_details.get("at")
-            if isinstance(entries_halt_details.get("at"), str)
-            else None
-        ),
-        "entries_halted_by": (
-            entries_halt_details.get("by")
-            if isinstance(entries_halt_details.get("by"), str)
-            else None
-        ),
-    }
-    safe_payload = redact_value(payload)
-    return safe_payload if isinstance(safe_payload, dict) else {}
-
-
 #: A service that has not reported activity for this long is reported stale. The
 #: daemon's poll interval is 10s, so this is a wide multiple of it: it is meant to
 #: catch a dead or wedged process, not to flicker on one slow loop.
@@ -5310,176 +5251,6 @@ def _waiting_countdown(signal_metadata: dict[str, Any], signal_time_unix: float)
     close_unix = ((int(signal_reference) // timeframe_seconds) + 1) * timeframe_seconds
     remaining = int(max(0, math.ceil(close_unix - now)))
     return remaining
-
-
-def _live_control_actor(request: Request | None = None) -> str:
-    """Who to attribute a live control to.
-
-    There is no authentication on this platform, so this is attribution by
-    claim, not proof. It is recorded rather than left blank because an
-    unattributed change to a live deployment is worse than a self-declared one:
-    "who did this" is answerable, and a wrong answer is visible.
-    """
-    header = None
-    if request is not None:
-        try:
-            header = request.headers.get("X-Operator")
-        except Exception:  # pragma: no cover - defensive
-            header = None
-    return str(header or "local-operator").strip() or "local-operator"
-
-
-async def _require_live_control_confirmation(
-    *,
-    action: str,
-    deployment_id: str,
-    confirmation: LiveControlConfirmation | None,
-    request: Request | None,
-) -> None:
-    """Refuse a state-changing live control that was not explicitly confirmed.
-
-    A confirmation dialog in the UI is not a control. The API is directly
-    callable, by a script, a stale tab, or anything that can reach the port - so
-    the constraint has to live here, on the server, or it constrains nothing but
-    the UI's own politeness.
-
-    Two things are checked, and the second is the one that matters. Presence
-    alone is satisfied by a client that always sends the field; echoing the
-    deployment id back proves the operator confirmed *this* row, which is the
-    mistake that actually happens when several similar deployments are stacked
-    in a list and the wrong one is deleted or re-pointed.
-
-    A missing confirmation is reported as 428 Precondition Required rather than
-    400, so a caller can tell "you did not confirm this" apart from "your
-    payload was malformed" - the first is a deliberate step, not a bug.
-    """
-    if confirmation is None:
-        await _audit_live_control(
-            action=action,
-            target_type="live_deployment",
-            target_id=deployment_id,
-            request=request,
-            succeeded=False,
-            detail={"reason": "no confirmation supplied"},
-        )
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                f"'{action}' changes live trading state and must be confirmed. "
-                f"Send confirmation.confirmed_deployment_id='{deployment_id}'."
-            ),
-        )
-    confirmed = str(confirmation.confirmed_deployment_id or "").strip()
-    if confirmed != str(deployment_id).strip():
-        await _audit_live_control(
-            action=action,
-            target_type="live_deployment",
-            target_id=deployment_id,
-            request=request,
-            succeeded=False,
-            detail={
-                "reason": "confirmation named a different deployment",
-                "confirmed_deployment_id": confirmed,
-            },
-        )
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Confirmation does not match this deployment "
-                f"(confirmed '{confirmed}', requested '{deployment_id}')."
-            ),
-        )
-
-
-async def _audit_live_control(
-    *,
-    action: str,
-    target_type: str,
-    target_id: str,
-    request: Request | None = None,
-    succeeded: bool = True,
-    detail: dict[str, Any] | None = None,
-) -> None:
-    """Record one state-changing live control, success or refusal alike.
-
-    A refused attempt is the more interesting half: it is how you find out that
-    something was trying to arm a deployment it should not have been able to.
-
-    Never raises. An audit write that could abort the operation it is recording
-    would be a worse failure than the missing record, and
-    ``record_live_control_audit`` already swallows its own database errors; this
-    is the belt to that braces.
-    """
-    try:
-        await asyncio.to_thread(
-            record_live_control_audit,
-            action=action,
-            target_type=target_type,
-            target_id=target_id,
-            actor=_live_control_actor(request),
-            succeeded=succeeded,
-            detail=detail or {},
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("Could not audit a live control: %r", exc)
-
-
-def _log_live_endpoint_request(endpoint: str, **params: Any) -> None:
-    logger.debug(
-        "Live API request params",
-        extra={"data": {"endpoint": endpoint, "params": params}},
-    )
-
-
-def _ensure_live_account_for_deployment(account_id: str) -> dict[str, Any]:
-    existing_accounts = {account.id: account for account in list_live_accounts()}
-    current = existing_accounts.get(account_id)
-    if current is not None:
-        return _serialize_live_account_payload(current)
-
-    try:
-        discovered_payload = _cached_live_accounts_payload(force_refresh=True)
-    except Exception as exc:
-        logger.warning(
-            "Could not discover broker accounts while creating deployment",
-            extra={"data": {"account_id": account_id, "error": str(exc)}},
-        )
-        discovered_payload = []
-
-    discovered = next(
-        (
-            item
-            for item in discovered_payload
-            if str(item.get("id") or "").strip() == account_id
-        ),
-        None,
-    )
-    if isinstance(discovered, dict):
-        broker = str(discovered.get("broker") or "").strip().lower() or "unknown"
-        name = str(discovered.get("name") or "").strip() or account_id
-        ctid = str(discovered.get("ctid") or "").strip() or None
-        broker_login = (
-            str(discovered.get("broker_login") or discovered.get("login") or "").strip() or None
-        )
-        account = ensure_live_account(
-            account_id,
-            broker,
-            name=name,
-            ctid=ctid,
-            broker_login=broker_login,
-        )
-        return _serialize_live_account_payload(account)
-
-    persisted = get_live_account(account_id)
-    if persisted is not None:
-        return _serialize_live_account_payload(persisted)
-
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            f"Unknown live account '{account_id}'. Select an account from /api/live/accounts."
-        ),
-    )
 
 
 def _ensure_equity_curve(result: BacktestResult, initial_capital: float) -> list[EquityPoint]:
@@ -13049,26 +12820,6 @@ async def create_verification_evidence(
         raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
 
 
-def _resolve_live_deployment_signal_source(
-    *,
-    strategy_name: str,
-    symbols: list[str],
-    signal_config_payload: dict[str, Any],
-) -> tuple[str, list[str], str, list[str], dict[str, Any]]:
-    """Validate/normalize the signal-source inputs for a live deployment.
-
-    Only ``internal`` remains: Discord signal ingestion was removed
-    (maintainer decision 2026-11-26) and the endpoint refuses ``discord``
-    before this runs. ``signal_source_id`` and ``symbol_filter`` come back
-    empty: they belonged to the retired Discord routing inputs.
-    """
-    if not strategy_name:
-        raise HTTPException(status_code=400, detail="strategy_name is required for internal signal source")
-    if not symbols:
-        raise HTTPException(status_code=400, detail="At least one symbol is required")
-    return "", [], strategy_name, symbols, signal_config_payload
-
-
 @app.get(LIVE_DEPLOYMENTS_PATH)
 async def get_live_deployments() -> list[dict[str, Any]]:
     _log_live_endpoint_request(LIVE_DEPLOYMENTS_PATH)
@@ -13261,160 +13012,6 @@ async def deploy_top_ctrader_strategies(payload: CTraderTopDeployRequest) -> dic
     }
 
 
-#: Why a top-N deployment was created PAUSED instead of ACTIVE (#261). Two texts
-#: because they ask different things of the operator: a broker-reported live
-#: account is a decision to accept, an unanswered question is a check to make.
-_PAUSE_REASON_LIVE = "the broker reports this account as live (non-demo)"
-_PAUSE_REASON_UNKNOWN = "the broker could not assert that this account is demo"
-
-
-def _pause_non_demo_deployments(
-    plan: Sequence[LiveDeploymentConfig],
-    demo_flags: Mapping[str, bool | None],
-) -> tuple[list[LiveDeploymentConfig], list[dict[str, Any]]]:
-    """Create the non-demo rows of a top-N plan PAUSED instead of ACTIVE (#261).
-
-    A bulk deploy is a one-shot action: it arms what it creates without the fresh
-    broker re-verification the single-deployment activate path performs, so
-    `activate` used to be the only route that could put an armed deployment on an
-    account the broker does not report as demo. Only the daemon's demo-only block
-    then stood between those rows and real money, and a single safeguard must not
-    be what protects a live account. A maintainer activates the rows by hand
-    instead, through the status endpoint, which re-verifies the account first.
-
-    The account classification is the shared one: :func:`is_real_money` over the
-    broker-reported flag, the same verdict the daemon's demo-only guard reaches
-    for its adapter. An account the broker did not assert as demo - including one
-    it could not answer for - is real money here too, so it fails closed. Demo
-    accounts keep the ACTIVE status they were given, and a row that was requested
-    PAUSED is never touched.
-
-    Returns the plan as it will be created, and one entry per deployment paused
-    here naming it and the reason, for the response and the log below.
-    """
-    deployments: list[LiveDeploymentConfig] = []
-    paused: list[dict[str, Any]] = []
-    labels: list[str] = []
-    for deployment in plan:
-        demo_flag = demo_flags.get(deployment.account_id)
-        if deployment.status == "ACTIVE" and is_real_money(demo_flag):
-            reason = _PAUSE_REASON_LIVE if demo_flag is False else _PAUSE_REASON_UNKNOWN
-            strategy_name = deployment.strategy_name
-            account_id = str(deployment.account_id)
-            paused.append(
-                {
-                    "strategy_name": strategy_name,
-                    "account_id": account_id,
-                    "reason": reason,
-                }
-            )
-            labels.append(f"'{strategy_name}' on account '{account_id}' ({reason})")
-            deployment = deployment.model_copy(update={"status": "PAUSED"})
-        deployments.append(deployment)
-    if paused:
-        logger.warning(
-            "cTrader top-N deploy created %d deployment(s) PAUSED instead of "
-            "ACTIVE, because a non-demo account is never armed by a bulk deploy "
-            "(#261): %s. Activate them by hand once reviewed.",
-            len(paused),
-            "; ".join(labels),
-            extra={"data": {"paused": paused}},
-        )
-    return deployments, paused
-
-
-async def _broker_reported_demo_flag(account_id: str) -> bool | None:
-    """What broker discovery says about ``account_id``: demo, not demo, or unknown.
-
-    The promotion gate's real-money verdict for deployment create and the
-    cTrader top-N deploy (#165), and the account classification that decides
-    whether that deploy may arm its rows (#261). It asks broker discovery
-    directly, bypassing the 30 s discovery cache, so a broker that reclassifies
-    the account is seen at once, as activation's re-verification sees it. It never
-    reads the stored account row. ``None`` means discovery failed, did not return
-    the account, or did not assert the flag; the gate treats that as real money.
-    """
-    try:
-        discovered = await asyncio.to_thread(
-            _cached_live_accounts_payload, force_refresh=True
-        )
-    except Exception as exc:
-        logger.warning(
-            "Broker discovery failed; the promotion gate treats the account as real money",
-            extra={"data": {"account_id": account_id, "error": repr(exc)}},
-        )
-        return None
-    for account in discovered:
-        if str(account.get("id") or "") != str(account_id):
-            continue
-        if account.get("is_demo_asserted") is not True:
-            return None
-        return account.get("is_demo") is True
-    return None
-
-
-def _promotion_gate_refusal(
-    deployment: LiveDeploymentConfig, *, demo_flag: bool | None
-) -> str | None:
-    """The promotion gate's refusal for ``deployment``, or None when it passes.
-
-    The single viewer-side call into :func:`enforce_promotion_gate`; create,
-    activate and the cTrader top-N deploy all go through here.
-    """
-    try:
-        enforce_promotion_gate(deployment, real_money=is_real_money(demo_flag))
-    except StrategyNotPromotedError as exc:
-        return str(exc)
-    return None
-
-
-def _require_promotion_gate(
-    deployment: LiveDeploymentConfig, *, demo_flag: bool | None
-) -> None:
-    refusal = _promotion_gate_refusal(deployment, demo_flag=demo_flag)
-    if refusal is not None:
-        raise HTTPException(status_code=409, detail=refusal)
-
-
-def _validate_live_deployment_route(
-    deployment: LiveDeploymentConfig, account_payload: dict[str, Any]
-) -> None:
-    """Run the shared routing check, mapping its refusal onto a 400.
-
-    The accounts-env values are loaded here rather than left to the shared
-    resolver's ``os.environ`` fallback: ``.accounts.env`` is never installed into
-    the environment, so without them the per-route account number resolves empty
-    and the check cannot run at all. ``account_broker_login`` is the
-    *broker-reported* number, not the local account id - they are different
-    identifier spaces, and comparing the local id would reject every correctly
-    routed deployment.
-    """
-    from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
-    from live_runner.accounts_env import load as load_accounts_env_values
-
-    try:
-        accounts_env_values = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
-    except Exception as exc:
-        # Same fallback the database layer uses: validation still runs and fails
-        # closed for a route it can no longer resolve, but it is not silent.
-        logger.warning(
-            "Could not load the accounts env for StockKit route validation: %s", exc
-        )
-        accounts_env_values = {}
-    try:
-        validate_stockkit_deployment_route(
-            deployment,
-            account_broker_login=str(
-                account_payload.get("broker_login") or account_payload.get("ctid") or ""
-            ),
-            accounts_env_values=accounts_env_values,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400, detail=_public_value_error_detail(exc)
-        ) from exc
-
-
 @app.post(
     LIVE_DEPLOYMENTS_PATH,
     status_code=201,
@@ -13518,156 +13115,6 @@ async def create_live_deployment_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
     return _serialize_live_deployment_payload(created)
-
-
-class LiveSubmissionDrainOutcome(str, Enum):
-    """What a PAUSE can honestly claim about orders that were already at the broker."""
-
-    #: Every lease held when the status changed was released before its TTL.
-    DRAINED = "DRAINED"
-    #: A dispatcher still holds a live lease, so an order may still be in flight.
-    IN_FLIGHT = "IN_FLIGHT"
-    #: A lease expired without being released, so whether its order landed is
-    #: unknown. Never reported as a clean drain.
-    INDETERMINATE = "INDETERMINATE"
-
-
-@dataclass(frozen=True)
-class LiveSubmissionDrainResult:
-    outcome: LiveSubmissionDrainOutcome
-    in_flight: int
-    expired_unreleased: int
-
-    @property
-    def complete(self) -> bool:
-        return self.outcome is LiveSubmissionDrainOutcome.DRAINED
-
-
-async def _drain_live_deployment_submissions(
-    deployment_id: str,
-    *,
-    timeout_seconds: float = LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
-    initial_claims: Sequence[LiveDeploymentSubmissionClaim] | None = None,
-) -> LiveSubmissionDrainResult:
-    """Wait out the submission leases held when a status change was applied.
-
-    The budget defaults to :data:`LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS`, which is
-    derived from the claim TTL so the drain can always outlast the lease it is
-    waiting on. A drain that gave up before the lease expired would report "in
-    flight" for perfectly healthy submissions.
-
-    ``initial_claims`` is the inventory taken *before* the status write and seeds
-    the ledger. Without it there is a window in which a lease could expire and be
-    reaped by a later claim attempt before the first poll ever saw it, and the
-    drain would then report a clean stop for a submission nobody observed. Seeds
-    and observations together cover every lease: a lease taken after the snapshot
-    is seen by the poll loop, and one that existed at the snapshot is accounted
-    for by the ledger.
-
-    The verdict is deliberately one-directional. ``DRAINED`` is returned only
-    when every lease seen during the drain was still within its TTL at the
-    moment it disappeared, i.e. it was released by a live claimor. A lease that
-    was ever observed expired, or that vanished only after its TTL had passed, is
-    reported as ``INDETERMINATE`` instead: the row disappearing proves nothing,
-    because the reaper in ``claim_live_deployment_submission`` deletes exactly the
-    same rows. Under-reporting progress is safe here; under-reporting the doubt
-    is not, so an ambiguous end state can never be reported as a clean stop.
-    Exactly one lease can exist per deployment (``UNIQUE(deployment_id)`` on the
-    claim table), so a lease that is still live is the only thing worth waiting
-    for.
-    """
-    deadline = asyncio.get_running_loop().time() + max(float(timeout_seconds), 0.0)
-    expired_seen: set[str] = set()
-    leases: dict[str, datetime] = {}
-    for claim in initial_claims or ():
-        leases[claim.token] = claim.expires_at
-        if claim.expired:
-            expired_seen.add(claim.token)
-    while True:
-        observed = await asyncio.to_thread(
-            list_live_deployment_submission_claims, deployment_id
-        )
-        present: dict[str, datetime] = {}
-        for claim in observed:
-            present[claim.token] = claim.expires_at
-            if claim.expired:
-                expired_seen.add(claim.token)
-        # A lease that vanished after its own TTL lapsed was either reaped or
-        # released too late to tell apart, so it can no longer vouch for a stop.
-        for token, expires_at in leases.items():
-            if token not in present and utcnow_naive() >= expires_at:
-                expired_seen.add(token)
-        leases = present
-
-        if not present:
-            if expired_seen:
-                return LiveSubmissionDrainResult(
-                    outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                    in_flight=0,
-                    expired_unreleased=len(expired_seen),
-                )
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.DRAINED,
-                in_flight=0,
-                expired_unreleased=0,
-            )
-        # A lease that has already outlived its TTL settles the verdict on its
-        # own: waiting cannot help, because a claimor that releases it later is
-        # still indistinguishable from the reaper deleting it. Say so now rather
-        # than holding the operator's request open for the whole budget.
-        if all(token in expired_seen for token in present):
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                in_flight=0,
-                expired_unreleased=len(expired_seen),
-            )
-        if asyncio.get_running_loop().time() >= deadline:
-            if expired_seen:
-                return LiveSubmissionDrainResult(
-                    outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                    in_flight=len([t for t in present if t not in expired_seen]),
-                    expired_unreleased=len(expired_seen),
-                )
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.IN_FLIGHT,
-                in_flight=len(present),
-                expired_unreleased=0,
-            )
-        await asyncio.sleep(0.05)
-
-
-async def _reverify_account_against_broker(account_id: str) -> bool:
-    """Ask the broker whether ``account_id`` is still a demo account.
-
-    Returns True only when discovery positively reports the account as demo and
-    the fresh verification is persisted. Any error, missing account, or non-demo
-    answer returns False so the caller fails closed.
-    """
-    try:
-        discovered = await asyncio.to_thread(_discover_live_accounts_payload)
-    except Exception as exc:
-        logger.error(
-            "Broker re-verification failed; refusing activation",
-            extra={"data": {"account_id": account_id, "error": repr(exc)}},
-        )
-        return False
-
-    for account in discovered:
-        if str(account.get("id") or "") != str(account_id):
-            continue
-        if not bool(account.get("is_demo")):
-            logger.error(
-                "Broker reports account is not a demo account; refusing activation",
-                extra={"data": {"account_id": account_id}},
-            )
-            return False
-        return True
-
-    logger.error(
-        "Broker discovery did not return the account; refusing activation",
-        extra={"data": {"account_id": account_id}},
-    )
-    return False
 
 
 @app.put(
@@ -14084,140 +13531,6 @@ async def resolve_live_deployment_broker_order_conflicts_endpoint(
 # The viewer's half of the operator halt. What it writes is the same row the CLI
 # writes and the daemon reads before every entry and on every tick, so a halt
 # from the dashboard holds across a restart exactly like one from a shell.
-
-
-class LiveKillSwitchHaltRequest(BaseModel):
-    """Halt one scope. ``scope`` is 'global' or a live account id."""
-
-    scope: str
-    #: One of the modes `live_runner.kill_switch` defines. Validated here rather
-    #: than left to the database, so a typo is a 400 the UI can show instead of a
-    #: refusal from a layer the caller cannot see.
-    mode: str
-    reason: str = ""
-    #: Required only for the modes that move money: `orders` cancels working
-    #: orders and `flatten` closes positions. A plain `entries` halt refuses new
-    #: entries and can cost nothing, so it must stay one click in an incident -
-    #: a confirmation gate on the emergency control would be the wrong trade.
-    confirmed_scope: str | None = None
-
-
-class LiveKillSwitchResumeRequest(BaseModel):
-    """Lift the halt on one scope. Confirmed, because it re-enables trading."""
-
-    scope: str
-    confirmed_scope: str | None = None
-
-
-async def _require_kill_switch_confirmation(
-    *,
-    action: str,
-    scope: str,
-    confirmed_scope: str | None,
-    request: Request | None,
-    why: str,
-) -> None:
-    """Refuse a money-moving kill-switch control that was not confirmed.
-
-    The scope is echoed back, for the same reason the deployment confirmation
-    echoes the deployment id: naming the scope proves the operator confirmed
-    *this* account, which is the mistake that happens when several accounts are
-    stacked in a list. 428 rather than 400, so a caller can tell "you did not
-    confirm this" from "your payload was malformed".
-    """
-    if confirmed_scope is None:
-        await _audit_live_control(
-            action=action,
-            target_type="live_kill_switch",
-            target_id=scope,
-            request=request,
-            succeeded=False,
-            detail={"reason": "no confirmation supplied"},
-        )
-        raise HTTPException(
-            status_code=428,
-            detail=f"'{action}' {why} Send confirmed_scope='{scope}'.",
-        )
-    if str(confirmed_scope).strip() != scope:
-        await _audit_live_control(
-            action=action,
-            target_type="live_kill_switch",
-            target_id=scope,
-            request=request,
-            succeeded=False,
-            detail={
-                "reason": "confirmation named a different scope",
-                "confirmed_scope": str(confirmed_scope),
-            },
-        )
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Confirmation does not match this scope (confirmed "
-                f"'{confirmed_scope}', requested '{scope}')."
-            ),
-        )
-
-
-async def _kill_switch_details(state: Any) -> list[dict[str, Any]]:
-    """Every halted scope with the history its row carries, for the payload.
-
-    The mode is the one the state read already captured, so the payload's two
-    views cannot describe two different observations of a halt someone escalated
-    in between. A history read that fails is marked as such rather than allowed to
-    fail the whole response: the state above it is the answer the caller asked
-    for, and "history unavailable" is distinguishable from "no history".
-    """
-    details: list[dict[str, Any]] = []
-    for scope in state.halted_scopes():
-        mode = state.halts[scope].value
-        try:
-            record = await asyncio.to_thread(get_live_kill_switch_state, scope)
-        except Exception as exc:
-            logger.warning(
-                "Could not read the halt history for scope %s",
-                scope,
-                extra={"data": {"scope": scope, "error": repr(exc)}},
-            )
-            details.append(
-                {
-                    "scope": scope,
-                    "mode": mode,
-                    "halted_at": None,
-                    "halted_by": "unknown",
-                    "reason": "",
-                    "history_available": False,
-                }
-            )
-            continue
-        details.append(
-            {
-                "scope": scope,
-                "mode": mode,
-                "halted_at": record.halted_at if record is not None else None,
-                "halted_by": record.halted_by if record is not None else "unknown",
-                "reason": record.reason if record is not None else "",
-                "history_available": True,
-            }
-        )
-    return details
-
-
-async def _live_kill_switch_state_payload(state: Any = None) -> dict[str, Any]:
-    """The halt state as the daemon enforces it, plus each scope's history.
-
-    An already-read ``state`` is reused so a caller can answer from the same
-    observation it just acted on rather than racing a second read.
-    """
-    resolved = (
-        state
-        if state is not None
-        else await asyncio.to_thread(read_kill_switch_state)
-    )
-    return {
-        **kill_switch_payload(resolved),
-        "halt_details": await _kill_switch_details(resolved),
-    }
 
 
 @app.get("/api/live/kill-switch")
