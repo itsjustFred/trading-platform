@@ -1098,20 +1098,26 @@ def test_full_refuses_rebuild_below_coverage_floor(tmp_path, monkeypatch):
         )
 
 
-def test_start_after_manifest_last_is_rejected(tmp_path):
+def test_start_after_manifest_last_extends_fetch_over_gap(tmp_path):
+    """``start`` after the last published bar no longer fails the run: the
+    candle fetch extends back to the stored end so the gap is covered
+    (#488 review)."""
     data = tmp_path / "data"
     raw = tmp_path / "raw"
-    days = _fixture_days(date(2026, 11, 16), 3)
+    days = _fixture_days(date(2026, 11, 16), 5)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
         data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
-    with pytest.raises(ValueError, match="start"):
-        pipeline.update_dataset(
-            data, symbols=["EURUSD"], start="2026-11-20", end="2026-11-22",
-            raw_dir=raw, fetcher=fetcher,
-        )
+    logs: list[str] = []
+    rep = pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-20", end="2026-11-22",
+        raw_dir=raw, fetcher=fetcher, log=logs.append,
+    )
+    assert rep.ok
+    assert any("extending the fetch back" in line for line in logs), logs
+    assert fetcher.calls[-1] == ("EURUSD", date(2026, 11, 18), date(2026, 11, 22))
 
 
 def test_stale_higher_tf_is_repaired_on_rerun(tmp_path):
@@ -2509,6 +2515,119 @@ def test_tick_scoped_run_preserves_rows_outside_fetch_window(tmp_path):
         check_dtype=False,
     )
     assert second["timestamp"].iloc[-1] >= first_last
+
+
+def test_tick_scope_allows_non_adjacent_months(tmp_path):
+    """Tick/S1 monthly segments are independent files: a later window that
+    does not overlap stored tick data fetches only itself instead of
+    failing the run on the gap (#488 review)."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    hours = {
+        **_tick_fixture(date(2026, 1, 5), 3),
+        **_tick_fixture(date(2026, 6, 1), 3),
+    }
+    tick_fetcher = FakeTickFetcher(hours)
+
+    rep1 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-05",
+        end="2026-01-08",
+        raw_dir=raw,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick"],
+    )
+    assert rep1.ok
+    jan_path = root / "EURUSD" / "EURUSD_TICK_2026_01.parquet"
+    assert jan_path.exists()
+
+    # June does not touch January's segment and must not fail on the gap.
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-06-01",
+        end="2026-06-04",
+        raw_dir=raw,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick"],
+    )
+    assert rep2.ok
+    jun_path = root / "EURUSD" / "EURUSD_TICK_2026_06.parquet"
+    assert jun_path.exists()
+
+    jan = pd.read_parquet(jan_path)
+    assert jan["timestamp"].iloc[-1] < pd.Timestamp("2026-02-01", tz="UTC")
+    assert pipeline.verify_manifest(data) == []
+
+
+def test_candle_scope_extends_fetch_to_cover_gap(tmp_path):
+    """A requested start after the last published bar used to fail the run.
+    Candle frames merge across the whole window, so the fetch now extends
+    back to the stored end — filling the gap — and logs the extension
+    (#488 review)."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+
+    # First publish: Mon 2026-01-05 .. Fri 2026-01-09.
+    days = _fixture_days(date(2026, 1, 5), 5)
+    fetcher = FakeFetcher(days)
+    rep1 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-05",
+        end="2026-01-10",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1"],
+    )
+    assert rep1.ok
+
+    # Second request starts Mon 2026-01-19 — two weekends past the stored
+    # end. The gap week (Jan 12-16) must be fetched too or the M1 frame
+    # would publish across a hole.
+    gap_days = {}
+    for chunk in (
+        _fixture_days(date(2026, 1, 9), 1),  # stored end day is refetched
+        _fixture_days(date(2026, 1, 11), 1),  # Sunday: FX opens ~22:00 UTC
+        _fixture_days(date(2026, 1, 12), 5),
+        _fixture_days(date(2026, 1, 18), 1),  # second Sunday
+        _fixture_days(date(2026, 1, 19), 3),
+    ):
+        gap_days.update(chunk)
+    fetcher2 = FakeFetcher(gap_days)
+    logs: list[str] = []
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-19",
+        end="2026-01-22",
+        raw_dir=raw,
+        fetcher=fetcher2,
+        timeframes=["m1"],
+        log=logs.append,
+    )
+    assert rep2.ok
+    assert any("extending the fetch back" in line for line in logs), logs
+    # The fetch really covered the gap: it started at the stored end
+    # (2026-01-09), not at the requested 2026-01-19.
+    assert fetcher2.calls == [("EURUSD", date(2026, 1, 9), date(2026, 1, 22))]
+
+    m1 = pd.read_parquet(root / "EURUSD" / "EURUSD_M1.parquet")
+    ts = pd.to_datetime(m1["timestamp"], utc=True)
+    assert ts.iloc[-1] >= pd.Timestamp("2026-01-21", tz="UTC")
+    # No hole: every weekday in the extended window has bars.
+    covered = set(ts.dt.date)
+    for day in (
+        date(2026, 1, 12),
+        date(2026, 1, 13),
+        date(2026, 1, 14),
+        date(2026, 1, 15),
+        date(2026, 1, 16),
+    ):
+        assert day in covered
 
 
 def test_new_registry_symbol_publishes_with_derived_asset_class(tmp_path):

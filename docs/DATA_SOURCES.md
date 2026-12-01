@@ -389,8 +389,13 @@ python -m data_tools.dukascopy update --data-dir /path/to/data [--upload] [--boo
 `--concurrency` are also supported. `--timeframes` takes genesis spellings
 (`tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1`); `tick`/`s1` scope the run to the
 hourly tick feed and the other candle timeframes to the daily bi5 feed, and
-either scope may be requested alone. The pipeline is intentionally **not** a
-scheduler job — it is run standalone (weekly, Sunday night UTC) so its
+either scope may be requested alone. `tick`/`s1` scopes require an explicit
+`--start`: without one the run would fetch every hourly tick file since the
+instrument's first tick. Tick/S1 monthly segment files are independent, so
+non-adjacent windows (e.g. January, then June) are allowed and leave the
+gap unfilled; for candle timeframes a `--start` after the last published
+bar extends the fetch back to the stored end so the gap is covered. The
+pipeline is intentionally **not** a scheduler job — it is run standalone (weekly, Sunday night UTC) so its
 multi-GB peak memory never lands in the live-trading daemon:
 
 ```cron

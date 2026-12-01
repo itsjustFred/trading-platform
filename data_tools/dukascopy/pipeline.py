@@ -520,6 +520,8 @@ def _symbol_window(
     last_ts: pd.Timestamp | None = None,
     floor: date | None = None,
     m1_fallback: bool = True,
+    allow_gap: bool = False,
+    log: Callable[[str], None] | None = None,
 ) -> tuple[date, date] | None:
     """``(fetch_start, fetch_end)`` for one symbol, or None when up-to-date.
 
@@ -530,6 +532,13 @@ def _symbol_window(
     ``m1_fallback=False`` disables the M1-based ``last`` lookup for callers
     whose dataset has never been published — a tick-first download must
     start at the floor, not at the last M1 bar.
+
+    A requested ``start`` after the last published day used to be refused
+    outright. ``allow_gap=True`` (the segmented tick/S1 store, whose monthly
+    files are independent) instead fetches only the requested window and
+    leaves the gap unfilled; the default extends the fetch back to the last
+    published day so candle frames never publish across a hole, and logs
+    the extension (#488 review).
     """
     entry = manifest.get(symbol) or {}
     if last_ts is not None:
@@ -539,13 +548,22 @@ def _symbol_window(
     else:
         last = None
     last_day = last.date() if last is not None else None
+    gap_extend_from: date | None = None
     if not full and start is not None and last_day is not None and start > last_day:
-        raise ValueError(
-            f"--start {start} is after the last published bar ({last_day}) "
-            f"for {symbol}; refusing to append past a gap"
-        )
+        if allow_gap:
+            pass
+        else:
+            gap_extend_from = last_day
     if full:
         fetch_start = start or DATASET_START
+    elif gap_extend_from is not None:
+        if log is not None:
+            log(
+                f"{symbol}: requested start {start} is after the last "
+                f"published bar ({last_day}); extending the fetch back to "
+                f"{last_day} to cover the gap"
+            )
+        fetch_start = gap_extend_from
     elif start is not None:
         fetch_start = start
     elif last_day is None:
@@ -1799,6 +1817,7 @@ def update_dataset(
                 start=fetch_start_req,
                 end=fetch_end,
                 floor=floor,
+                log=log,
             )
             if candle_tfs
             else None
@@ -1814,6 +1833,11 @@ def update_dataset(
                 last_ts=tick_last,
                 floor=floor,
                 m1_fallback=False,
+                # Monthly tick segments are independent files: a later
+                # non-adjacent window fetches only itself instead of
+                # failing on the gap (#488 review).
+                allow_gap=True,
+                log=log,
             )
             if tick_tfs
             else None
