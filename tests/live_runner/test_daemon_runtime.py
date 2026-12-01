@@ -142,6 +142,17 @@ def test_install_runtime_refuses_a_mid_run_replacement(
     install_runtime(replacement)
     assert current_runtime() is replacement
 
+    # A desynced count cannot wedge the guard: end_run clamps at zero (it
+    # runs in a finally and must never raise) and an already-active incoming
+    # runtime is refused too.
+    replacement.end_run()
+    replacement.end_run()
+    assert replacement.active_run_count == 0
+    busy = DaemonRuntime()
+    busy.begin_run()
+    with pytest.raises(RuntimeError, match="install_runtime"):
+        install_runtime(busy)
+
 
 def test_install_runtime_rejects_non_runtime(
     monkeypatch: pytest.MonkeyPatch,

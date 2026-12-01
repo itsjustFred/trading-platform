@@ -145,9 +145,14 @@ class DaemonRuntime:
             self.active_run_count += 1
 
     def end_run(self) -> None:
-        """Mark the run finished; re-allows ``install_runtime``."""
+        """Mark the run finished; re-allows ``install_runtime``.
+
+        Clamped at zero and never raises: it runs in ``run_daemon``'s exit
+        ``finally``, where an exception would mask the run's own outcome. A
+        desynced count (a second ``end_run``) must not wedge the guard.
+        """
         with self._run_count_lock:
-            self.active_run_count -= 1
+            self.active_run_count = max(0, self.active_run_count - 1)
 
     def run_is_active(self) -> bool:
         """Whether a run is live (read under the same lock as the updates)."""
@@ -182,13 +187,13 @@ def install_runtime(runtime: DaemonRuntime) -> None:
     global _RUNTIME
     with _RUNTIME_LOCK:
         existing = _RUNTIME
-        if existing is not None and existing is not runtime and (
-            existing.run_is_active()
+        if existing is not runtime and (
+            (existing is not None and existing.run_is_active())
+            or runtime.run_is_active()
         ):
             raise RuntimeError(
                 "live_runner.runtime.install_runtime() refused: a daemon run "
-                "is active on the installed runtime; install before "
-                "run_daemon starts"
+                "is active on a runtime; install before run_daemon starts"
             )
         _RUNTIME = runtime
 
