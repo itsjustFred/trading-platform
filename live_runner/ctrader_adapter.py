@@ -577,7 +577,7 @@ POSITION_ORDERS_UNREADABLE_CAUSE = LedgerReconciliationCause.POSITION_ORDERS_UNR
 #: (``no_position_id``, ``ambiguous_parent``, ``unusable_*``) cannot
 #: resolve by retrying, so their windows are not re-scanned.
 BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES = frozenset(
-    {POSITION_ORDERS_UNREADABLE_CAUSE, "record_refused", "no_opening_order"}
+    {str(POSITION_ORDERS_UNREADABLE_CAUSE), "record_refused", "no_opening_order"}
 )
 #: Consecutive deal-window failures that end the pass's scan early: a
 #: flapping broker must not turn one reconcile into a timeout per pending
