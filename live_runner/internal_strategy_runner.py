@@ -1426,10 +1426,14 @@ class InternalStrategyRunner:
                 # a market entry (the backtest engine would rest the order).
                 # Fail closed: skip the entry loudly, exits unaffected.
                 try:
+                    # Only ``order_type`` and ``level`` (indices 0-1) are
+                    # consumed below. ``expires_index`` is a relative
+                    # eval-frame index, NOT the engine's absolute bar
+                    # index — do not use it for bar arithmetic here.
                     pending_spec = bundle.engine._entry_order_spec(
                         merged_row, position
                     )
-                except Exception as exc:  # except-kind: money-decision
+                except (ValueError, TypeError, OverflowError) as exc:
                     self._report_once(
                         state_key[0],
                         f"pending_entry_invalid:{_iso(open_time)}",

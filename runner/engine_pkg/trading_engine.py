@@ -1896,8 +1896,7 @@ class TradeEngine:
         *,
         bar_time: pd.Timestamp,
         next_time: pd.Timestamp | None,
-        side_open: float,
-        fill_price: float,
+        filled_at_open: bool,
     ) -> pd.Timestamp | None:
         """Intrabar timestamp of the sub-bar that triggered a pending fill.
 
@@ -1907,8 +1906,13 @@ class TradeEngine:
         and ``None`` when no intrabar window or no triggering sub-bar can
         place the entry — the fill-bar SL/TP re-check then uses the
         documented pessimistic whole-bar fallback.
+
+        ``filled_at_open`` is computed by the caller from the order's
+        levels and the side open — never inferred from ``fill_price``
+        equality, which a level fill coincidentally equal to the open
+        would fool.
         """
-        if fill_price == side_open:
+        if filled_at_open:
             return bar_time
         window = self._intrabar_window(bar_time, next_time)
         if window is None or window.empty:
@@ -1990,6 +1994,7 @@ class TradeEngine:
                 continue
             filled = False
             fill_price = bar_open
+            fill_at_open = False
             expiry_row: pd.Series | None = None
 
             if (
@@ -2060,10 +2065,12 @@ class TradeEngine:
                     filled = i > order.created_index and buy_low <= order.limit_price
                     if filled:
                         fill_price = min(buy_open, order.limit_price)
+                        fill_at_open = buy_open <= order.limit_price
                 elif order.direction == "SHORT" and order.limit_price is not None:
                     filled = i > order.created_index and bar_high >= order.limit_price
                     if filled:
                         fill_price = max(bar_open, order.limit_price)
+                        fill_at_open = bar_open >= order.limit_price
             elif order.order_type == OrderType.STOP:
                 if order.direction == "LONG" and order.stop_price is not None:
                     filled = i > order.created_index and buy_high >= order.stop_price
@@ -2073,6 +2080,7 @@ class TradeEngine:
                             order.stop_price,
                             buy_open,
                         )
+                        fill_at_open = buy_open >= order.stop_price
                 elif order.direction == "SHORT" and order.stop_price is not None:
                     filled = i > order.created_index and bar_low <= order.stop_price
                     if filled:
@@ -2081,6 +2089,7 @@ class TradeEngine:
                             order.stop_price,
                             bar_open,
                         )
+                        fill_at_open = bar_open <= order.stop_price
             elif order.order_type == OrderType.STOP_LIMIT:
                 # The trigger is evaluated per bar, not latched: trigger and
                 # limit must both be reached on the same bar. Whether #339
@@ -2100,6 +2109,10 @@ class TradeEngine:
                             order.limit_price,
                             buy_open,
                         )
+                        fill_at_open = (
+                            buy_open >= order.stop_price
+                            and buy_open <= order.limit_price
+                        )
                 elif order.direction == "SHORT" and order.stop_price is not None:
                     trigger = trigger and bar_low <= order.stop_price
                     filled = (
@@ -2113,6 +2126,10 @@ class TradeEngine:
                             order.stop_price,
                             order.limit_price,
                             bar_open,
+                        )
+                        fill_at_open = (
+                            bar_open <= order.stop_price
+                            and bar_open >= order.limit_price
                         )
 
             if filled:
@@ -2147,12 +2164,7 @@ class TradeEngine:
                                 order,
                                 bar_time=bar_time,
                                 next_time=next_time,
-                                side_open=(
-                                    buy_open
-                                    if order.direction == "LONG"
-                                    else bar_open
-                                ),
-                                fill_price=float(fill_price),
+                                filled_at_open=fill_at_open,
                             )
                         )
                 # #130: slippage shifts the fill price adversely BEFORE any

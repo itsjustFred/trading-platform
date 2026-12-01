@@ -30,6 +30,7 @@ import pandas as pd
 import pytest
 
 from runner.engine import TradeEngine
+from runner.engines import contract
 from runner.engines.base import BacktestConfig
 from tests.helpers import with_zero_fees
 
@@ -1286,3 +1287,19 @@ def test_buy_stop_triggers_on_bid_plus_spread_price_col() -> None:
     # Buy stop fills at the level on the ask side; the bid never reached it.
     assert trade.entry_price == pytest.approx(100.6)
     assert result.stats["pending_entry_orders"]["filled"] == 1
+
+
+# ─── stats contract parity (#528) ────────────────────────────────────────────
+
+
+def test_pending_entry_stats_keys_match_contract() -> None:
+    """The engine publishes exactly ``PENDING_ENTRY_STAT_KEYS``: the
+    multi-symbol adapter sums only those keys, so a new lifecycle outcome
+    must land in the contract tuple first or it would be dropped silently
+    on multi-symbol runs."""
+    bars = [*_flat_bars(3), (100.0, 106.0, 99.8, 100.5), *_flat_bars(3)]
+    result = _run(_frame(bars), {0: _entry_stop_fields(105.0)})
+
+    assert set(result.stats["pending_entry_orders"]) == set(
+        contract.PENDING_ENTRY_STAT_KEYS
+    )
