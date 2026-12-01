@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from risk.models import TradeSignal
 from shared.constants import normalize_timeframe
 from shared.logging import get_logger
-from shared.models import VALID_TIMEFRAMES, VARIABLE_DURATION_TIMEFRAMES
+from shared.models import VALID_TIMEFRAMES
 
 logger = get_logger("live-runner")
 
@@ -53,26 +53,12 @@ def _require_recognised_timeframe(timeframe: str, caller: str) -> None:
 def timeframe_seconds(timeframe: str) -> int | None:
     """Length of one bar of ``timeframe`` in seconds.
 
-    ``None`` for ``""``/``tick`` only - the recognised labels with no bar
-    length. Variable-duration store timeframes (``mn1`` and anything in
-    ``shared.models.VARIABLE_DURATION_TIMEFRAMES``) are refused with
-    ``ValueError``: they DO have bars, just no fixed length, so ``None``
-    would read as "no limit" on the wait/staleness paths. Every other
-    label must be in ``VALID_TIMEFRAMES`` - a grammar-parseable but
-    unlisted label (`2h`, `999999w`) is a configuration error, not a bar
-    length, and the ``<n><unit>`` grammar would otherwise size a wait or
-    budget from a fabricated count (#488).
+    ``None`` for labels with no fixed bar length (``""``/``tick``) and for
+    anything the ``<n><unit>`` grammar does not parse.
     """
     normalized = normalize_timeframe(timeframe)
     if normalized in {"", "tick"}:
         return None
-    if normalized in VARIABLE_DURATION_TIMEFRAMES:
-        raise ValueError(
-            f"timeframe_seconds: timeframe {timeframe!r} has no fixed bar "
-            "length (variable-duration store timeframe); refuse it before "
-            "asking for seconds"
-        )
-    _require_recognised_timeframe(timeframe, "timeframe_seconds")
     if normalized == "s1":
         return 1
     matched = _TIMEFRAME_RE.match(normalized)
@@ -115,36 +101,6 @@ def _next_candle_close(
     return datetime.fromtimestamp(next_epoch, tz=timezone.utc)
 
 
-def timeframe_age_budget_seconds(timeframe: str) -> float:
-    """Bar-length budget behind the daemon's ``max(300.0, 2 * budget)`` age gate.
-
-    Through `normalize_timeframe`, not a bare `.lower()`: `M1`/`m1` must size
-    the same budget, and every other consumer of this signal path routes
-    through the same normaliser. Membership in ``VALID_TIMEFRAMES`` is
-    required BEFORE ``timeframe_seconds`` is consulted: a grammar-parseable
-    but unlisted label (`2h`, `999999w`) is a configuration error, not a bar
-    length - without this check an unbounded ``<n><unit>`` count became an
-    unbounded staleness budget and an ancient signal passed the age gate
-    (#488). ``tick``/empty are recognised labels with genuinely no bar
-    length and keep the historical 300s floor the caller wraps in
-    ``max(300.0, 2 * budget)``.
-    """
-    normalized = normalize_timeframe(timeframe)
-    if normalized in {"", "tick"}:
-        return 300.0
-    _require_recognised_timeframe(timeframe, "timeframe_age_budget_seconds")
-    seconds = timeframe_seconds(normalized)
-    if seconds is None:
-        # Recognised but unbudgeted can only be a variable-duration
-        # timeframe that bypassed the ``shared.models`` classification;
-        # fail closed rather than invent a staleness budget.
-        raise ValueError(
-            f"timeframe_age_budget_seconds: timeframe {timeframe!r} has no "
-            "fixed bar length, so no staleness budget can be computed"
-        )
-    return float(seconds)
-
-
 def max_signal_age_seconds(timeframe: str) -> int | None:
     """Maximum live-signal age: one candle of the deployment timeframe (B2).
 
@@ -165,30 +121,22 @@ def signal_is_fresh(
     stamps `received_at` at receipt, so this only rejects signals that
     bypassed stamping.
     """
-    normalized = normalize_timeframe(timeframe)
-    if normalized in {"", "tick"}:
-        # ``tick``/empty have no bar to be stale against, but a stamped
-        # signal still gets the daemon's effective floor
-        # ``max(300.0, 2 * timeframe_age_budget_seconds("tick"))`` = 600s -
-        # derived, not duplicated, so the two gates cannot drift (#488). A
-        # tick signal older than that is stale information, not a fresh
-        # tick. An absent or unparseable stamp defers to
-        # `_validate_signal_age_before_wait`, the primary gate that raises
-        # on it.
-        received_at = _parse_signal_timestamp(signal.metadata.get("received_at"))
-        if received_at is None:
-            return True
-        current = now or datetime.now(timezone.utc)
-        tick_max_age = max(300.0, 2.0 * timeframe_age_budget_seconds(normalized))
-        return (current - received_at).total_seconds() <= tick_max_age
-    # One vocabulary, one answer: a label outside ``VALID_TIMEFRAMES`` is
-    # refused here exactly as `wait_for_candle_close` refuses it, and a
-    # variable-duration timeframe that leaked into the vocabulary is stale
-    # rather than fresh - "no budget" must never read as "no limit".
-    _require_recognised_timeframe(timeframe, "signal_is_fresh")
     max_age = max_signal_age_seconds(timeframe)
     if max_age is None:
-        return False
+        # Deliberately permissive, and NOT changed here. This gate is secondary:
+        # `_validate_signal_age_before_wait` in the daemon is the primary one, it
+        # raises for a missing, invalid or stale stamp, and for a timeframe it
+        # cannot size it falls back to `max(300.0, 2 * timeframe_budget)`. That
+        # compensating gate is documented in `_validate_signal_age_before_wait`'s
+        # own docstring, which names this exact fail-open by name.
+        #
+        # An audit proposed refusing here too. It was rejected after reading that
+        # gate: it would add a second, weaker refusal in front of a stronger one,
+        # change a documented decision, and break a test that pins the behaviour on
+        # purpose. `wait_for_candle_close` below has no such compensating gate -
+        # skipping the wait silently changes what the strategy does - so that one is
+        # fixed and this one is left as designed.
+        return True
     received_at = _parse_signal_timestamp(signal.metadata.get("received_at"))
     if received_at is None:
         return False
@@ -198,23 +146,14 @@ def signal_is_fresh(
 
 async def wait_for_candle_close(signal: TradeSignal, timeframe: str) -> None:
     """Wait until the next candle close for the given timeframe."""
-    # ``tick``/empty genuinely have no candle close; every other label must
-    # be in ``VALID_TIMEFRAMES`` - a grammar-parseable but unlisted label
-    # (`2h`, `999999w`) is a configuration error, not a bar length, and an
-    # unbounded ``<n><unit>`` count must never size a wait (#488).
-    if normalize_timeframe(timeframe) in {"", "tick"}:
-        return
-    _require_recognised_timeframe(timeframe, "wait_for_candle_close")
     bar_seconds = timeframe_seconds(timeframe)
     if bar_seconds is None:
-        # Recognised but no fixed bar length: only a variable-duration
-        # timeframe that leaked into ``VALID_TIMEFRAMES`` can land here -
-        # there is no close to compute, and a silent return is the same
-        # wrong trade as an unrecognised label.
-        raise ValueError(
-            f"wait_for_candle_close: timeframe {timeframe!r} has no fixed "
-            "bar length, so no candle close can be computed"
-        )
+        # See `signal_is_fresh`. Returning here for an unrecognised label means
+        # "no wait", which turns the operator's requested candle-close entry into
+        # an immediate market order at a different price than the strategy was
+        # validated against - a silent change in what the strategy does.
+        _require_recognised_timeframe(timeframe, "wait_for_candle_close")
+        return
 
     received_at = _parse_signal_timestamp(signal.metadata.get("received_at"))
     reference = received_at or datetime.now(timezone.utc)

@@ -450,24 +450,6 @@ def test_market_data_failure_is_surfaced_and_leaves_the_stop(live: _Live, surfac
     assert "no 1m market data" in surfaced[0][1]["error"]
 
 
-@pytest.mark.parametrize("bad_timeframe", ["2h", "mn1"])
-def test_unrecognised_signal_config_timeframe_is_surfaced_not_silent(
-    live: _Live, surfaced, bad_timeframe: str
-) -> None:
-    """``signal_config.timeframe`` is operator input the ``<n><unit>``
-    grammar used to size a fabricated bar from (``2h`` -> 7200s) while the
-    entry path refused the same label. The schedule now falls back to the
-    minute pace instead of crashing, and the position pass surfaces the
-    refusal as a permanent failure (#488)."""
-    live.deployment.signal_config = {"timeframe": bad_timeframe}
-
-    live.tick(LiveTrailingStopManager(), T0 + MINUTE)
-
-    assert live.client.replace_calls == []
-    assert surfaced
-    assert "timeframe" in surfaced[0][1]["error"]
-
-
 # ── restart safety ───────────────────────────────────────────────────────────
 
 

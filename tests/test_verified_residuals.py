@@ -20,9 +20,7 @@ def test_replay_uses_the_declared_finest_timeframe() -> None:
         ReplaySignal(timestamp, "X", "buy", 100.0, timeframe="5m"),
         ReplaySignal(timestamp, "Y", "buy", 100.0, timeframe="1h"),
     ]
-    grid, unreplayable = SignalReplayEngine._infer_replay_timeframe(signals, "1d")
-    assert grid == "5m"
-    assert unreplayable == []
+    assert SignalReplayEngine._infer_replay_timeframe(signals, "1d") == "5m"
 
 
 def test_drawing_epoch_units_and_invalid_values() -> None:

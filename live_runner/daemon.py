@@ -155,10 +155,6 @@ from live_runner.signal_archive import (
     SignalDecisionRecorder,
     get_signal_archive,
 )
-from live_runner.signal_sources.execution_timing import (
-    _require_recognised_timeframe,
-    timeframe_age_budget_seconds,
-)
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
@@ -567,10 +563,25 @@ def _live_account_broker_login(account_id: str) -> str:
     return str(getattr(account, "broker_login", "") or getattr(account, "ctid", "") or "")
 
 
-# The budget derivation lives in `execution_timing.timeframe_age_budget_seconds`
-# so `signal_is_fresh` and this gate share one source of truth - a duplicated
-# constant here is what let the two freshness answers drift apart (#488).
-_timeframe_age_budget_seconds = timeframe_age_budget_seconds
+def _timeframe_age_budget_seconds(timeframe: str) -> float:
+    # Through `normalize_timeframe`, not a bare `.lower()`. It used to lower-case only, so `M1`/`m1`
+    # missed the `1m` entry and fell through to the 300.0 default: the same 1-minute candle got a
+    # 600s effective staleness budget under `M1` and 300s under `1m`, because the daemon's caller
+    # computes `max(300.0, 2.0 * budget)`. `normalize_timeframe` is what every other consumer uses -
+    # `execution_timing.timeframe_seconds` routes through it - so the two halves of the same signal
+    # path disagreed on what `M1` means. Two spellings of one timeframe must not buy two policies.
+    normalized = normalize_timeframe(timeframe)
+    seconds_by_timeframe = {
+        "1m": 60.0,
+        "5m": 300.0,
+        "15m": 900.0,
+        "30m": 1800.0,
+        "1h": 3600.0,
+        "4h": 14400.0,
+        "1d": 86400.0,
+        "1w": 604800.0,
+    }
+    return seconds_by_timeframe.get(normalized, 300.0)
 
 
 def _validate_signal_age_before_wait(
@@ -605,13 +616,6 @@ def _validate_signal_age_before_wait(
         raise ValueError("Signal has an invalid received_at timestamp") from exc
     if received_at.tzinfo is None:
         received_at = received_at.replace(tzinfo=timezone.utc)
-    # Vocabulary check before EITHER budget branch: an operator-pinned
-    # ``max_signal_age_seconds`` must not let an unrecognised or
-    # variable-duration timeframe skip the refusal the computed branch
-    # applies (#488). ``tick``/empty stay allowed - they are recognised
-    # labels with no bar length.
-    if normalize_timeframe(timeframe) not in {"", "tick"}:
-        _require_recognised_timeframe(timeframe, "_validate_signal_age_before_wait")
     configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
     if configured is None:
         max_age = max(300.0, 2.0 * _timeframe_age_budget_seconds(timeframe))
