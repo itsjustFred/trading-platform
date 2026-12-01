@@ -187,7 +187,9 @@ def vectorbt_only_signal_keys(path: Path) -> frozenset[str]:
 #: name here, update the matching ``pyproject.toml`` excludes (wheel packages,
 #: ruff ``extend-exclude``, mypy ``exclude``) — pinned by
 #: ``test_auxiliary_dir_exclusions_cover_ignore_set``.
-_STRATEGY_IGNORED_DIRS = frozenset({"mt5", "reference", "_template"})
+_STRATEGY_IGNORED_DIRS = frozenset(
+    {"mt5", "reference", "_template", "original_xlsx"}
+)
 
 
 def is_ignored_strategy_dir_name(name: str) -> bool:

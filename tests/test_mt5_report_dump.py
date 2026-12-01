@@ -7,13 +7,13 @@ import json
 from pathlib import Path
 
 from scripts import mt5_report_dump
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 
-FIXTURE = Path("tests/fixtures/validation/mt5_xlsx/hedged_partial_open.xlsx")
+FIXTURE = Path("tests/fixtures/validation/mt5_html/hedged_partial_open.htm")
 
 
 def test_trade_csv_has_one_row_per_exit_with_trade_totals() -> None:
-    reference = MT5XLSXImporter().load(FIXTURE)
+    reference = MT5HTMLImporter().load(FIXTURE)
 
     rows = mt5_report_dump.trade_csv_rows(reference)
 
@@ -28,7 +28,7 @@ def test_trade_csv_has_one_row_per_exit_with_trade_totals() -> None:
 
 
 def test_render_trade_csv_is_compact_and_headered() -> None:
-    reference = MT5XLSXImporter().load(FIXTURE)
+    reference = MT5HTMLImporter().load(FIXTURE)
 
     text = mt5_report_dump.render_trade_csv(reference)
     parsed = list(csv.DictReader(text.splitlines()))
@@ -41,12 +41,12 @@ def test_render_trade_csv_is_compact_and_headered() -> None:
 
 
 def test_stats_summary_contains_provenance_and_importer_stats() -> None:
-    reference = MT5XLSXImporter().load(FIXTURE)
+    reference = MT5HTMLImporter().load(FIXTURE)
 
     summary = mt5_report_dump.stats_summary(reference)
 
     assert summary["strategy_name"] == "Synthetic Hedge Partial Fixture"
-    assert summary["source_framework"] == "mt5_xlsx"
+    assert summary["source_framework"] == "mt5_html"
     assert summary["symbol"] == "EURUSD"
     assert summary["timeframe"] == "h1"
     assert summary["source_timezone"] == "UTC"
@@ -92,8 +92,8 @@ def test_main_accepts_broker_clock(tmp_path: Path) -> None:
     assert summary["source_timezone"] is None
 
 
-def test_main_rejects_non_xlsx_report(tmp_path: Path) -> None:
-    report = tmp_path / "report.html"
+def test_main_rejects_non_html_report(tmp_path: Path, capsys) -> None:
+    report = tmp_path / "report.txt"
     report.write_text("<html></html>", encoding="utf-8")
 
     rc = mt5_report_dump.main([
@@ -103,3 +103,18 @@ def test_main_rejects_non_xlsx_report(tmp_path: Path) -> None:
     ])
 
     assert rc == 2
+    assert ".html/.htm" in capsys.readouterr().err
+
+
+def test_negative_values_are_not_clamped_in_csv() -> None:
+    """Losses must render as negative numbers, not silently clamped to 0
+    (mutation survivor: a clamp would hide losing trades)."""
+    reference = MT5HTMLImporter().load(FIXTURE)
+    trade = reference.trades[0]
+    trade.net_pnl = -12.5
+    trade.exits[0].pnl = -12.5
+
+    rows = mt5_report_dump.trade_csv_rows(reference)
+
+    assert rows[0]["net_pnl"] == "-12.5"
+    assert rows[0]["exit_pnl"] == "-12.5"
