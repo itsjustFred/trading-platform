@@ -113,6 +113,46 @@ def test_viewer_main_module_class_forwards_writes():
     assert type(viewer_main).__name__ == "_ViewerMainModule"
 
 
+def test_no_from_imports_of_viewer_state_anywhere():
+    """``viewer.state`` globals must be read as attributes, never from-imported.
+
+    A ``from viewer.state import _X`` freezes rebound scalars at import
+    time; ``viewer.state`` has no public by-value API, so no first-party
+    module may from-import it at all.
+    """
+    import re
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    offenders = []
+    for path in repo_root.rglob("*.py"):
+        rel_parts = path.relative_to(repo_root).parts
+        if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if re.match(r"\s*from\s+viewer\.state\s+import\b", line):
+                offenders.append(f"{path.relative_to(repo_root)}:{lineno}")
+    assert not offenders, offenders
+
+
+def test_viewer_main_delete_of_state_name_forwards_to_state():
+    """``del viewer.main._X`` on a delegated name deletes it on ``state``."""
+    import viewer.main as viewer_main
+    import viewer.state as viewer_state
+
+    original = viewer_state._LEGACY_HOOKS_INSTALLED
+    try:
+        del viewer_main._LEGACY_HOOKS_INSTALLED
+        assert not hasattr(viewer_state, "_LEGACY_HOOKS_INSTALLED")
+        assert not hasattr(viewer_main, "_LEGACY_HOOKS_INSTALLED")
+    finally:
+        viewer_state._LEGACY_HOOKS_INSTALLED = original
+
+
 def test_state_internal_helpers_are_not_delegated():
     """``viewer.state`` helpers like ``_main`` stay internal to state."""
     import viewer.main as viewer_main

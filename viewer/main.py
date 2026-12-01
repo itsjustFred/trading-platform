@@ -312,6 +312,12 @@ class _ViewerMainModule(types.ModuleType):
             return
         super().__setattr__(name, value)
 
+    def __delattr__(self, name: str) -> None:
+        if name in _STATE_DELEGATED_NAMES:
+            delattr(_viewer_state, name)
+            return
+        super().__delattr__(name)
+
 
 # Load-bearing: replacing the module class is what installs ``__setattr__``
 # write-forwarding. Removing it silently restores shadow-on-write behaviour.
