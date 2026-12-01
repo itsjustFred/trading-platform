@@ -1533,6 +1533,11 @@ class TradeEngine:
         stop_distance = (
             float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
         )
+        if stop_distance is not None and math.isnan(stop_distance):
+            # A literal "nan" cell parses to NaN; every consumer guards on
+            # ``> 0`` so it already behaves as absent — normalise it away so
+            # it cannot leak into recorded sizing meta.
+            stop_distance = None
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
         # #525: a pending order's creation-time size is only an estimate —
         # the fill re-sizes from the actual fill price — but the estimate
@@ -3411,16 +3416,30 @@ class TradeEngine:
                 next_emit = i + step_bars
 
         # #525: pending entries still resting at end of data expire with the
-        # run — count them so the stats show every order's fate.
+        # run — count them so the stats show every order's fate. MARKET
+        # orders are not pending entries, but one created on the final bar(s)
+        # has no next open to fill at: log the drop instead of silently
+        # discarding it.
         if self.pending_orders:
             self._pending_entry_stats["expired"] += sum(
                 1 for order in self.pending_orders if order.order_type != OrderType.MARKET
             )
-            self.pending_orders = [
+            unfilled_market = [
                 order
                 for order in self.pending_orders
                 if order.order_type == OrderType.MARKET
             ]
+            if unfilled_market:
+                logger.warning(
+                    "End of data: %d MARKET order(s) never filled (created on "
+                    "the final bar(s)) and are dropped: %s",
+                    len(unfilled_market),
+                    [
+                        f"{order.symbol} {order.direction} @ {order.created_time}"
+                        for order in unfilled_market
+                    ],
+                )
+            self.pending_orders = []
 
         if self.positions:
             last_row = frame.iloc[-1]

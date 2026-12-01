@@ -778,3 +778,19 @@ def test_pending_fill_sized_to_zero_counts_as_skipped(
     assert result.trades == []
     assert result.stats["pending_entry_orders"]["skipped"] == 1
     assert result.stats["pending_entry_orders"]["filled"] == 0
+
+
+def test_market_order_on_the_final_bar_is_logged_not_counted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A MARKET order created on the last bar has no next open: it is dropped
+    with a warning, not silently and not counted as an expired pending entry."""
+    import logging
+
+    data = _frame(_flat_bars(3))
+    with caplog.at_level(logging.WARNING):
+        result = _run(data, {2: {}})
+
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["expired"] == 0
+    assert any("MARKET order(s) never filled" in r.message for r in caplog.records)

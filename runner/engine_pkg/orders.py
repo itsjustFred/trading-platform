@@ -18,6 +18,8 @@ class OrderType(Enum):
 
 @dataclass
 class Order:
+    # Construct by keyword only: the #525 lifecycle fields were inserted
+    # mid-dataclass, so positional construction can silently mis-bind.
     symbol: str
     direction: str
     order_type: OrderType

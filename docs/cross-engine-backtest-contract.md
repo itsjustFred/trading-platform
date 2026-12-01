@@ -137,7 +137,9 @@ Lifecycle:
   to the realised `entry_price`, and `result.stats["pending_entry_orders"]`
   counts `filled` / `expired` / `cancelled` / `skipped` (end-of-data
   drains still-resting orders into `expired`; `skipped` counts fills
-  consumed by the unsizeable/inverted-stop guards).
+  consumed by the unsizeable/inverted-stop guards). MARKET orders are
+  not pending entries: one created on the final bar(s) has no next open
+  to fill at and is dropped with a warning, not counted.
 
 ### Protective exits (stop-loss / take-profit)
 
