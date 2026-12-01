@@ -59,7 +59,11 @@ class LedgerReconciliationCause(StrEnum):
 
 
 def cause_value(cause: LedgerReconciliationCause | str) -> str:
-    """The stored string for ``cause`` - the enum's value, or the string itself."""
+    """The stored string for ``cause`` - the enum's value, or the string itself.
+
+    New causes belong in :class:`LedgerReconciliationCause` first; a plain
+    string is accepted only for causes stored before the enum existed.
+    """
     return cause.value if isinstance(cause, LedgerReconciliationCause) else str(cause)
 
 

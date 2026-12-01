@@ -50,7 +50,7 @@ from live_runner.base_adapter import (
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
-from live_runner.ledger.writer import LedgerReconciliationCause
+from live_runner.ledger.writer import LedgerReconciliationCause, cause_value
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -577,7 +577,12 @@ POSITION_ORDERS_UNREADABLE_CAUSE = LedgerReconciliationCause.POSITION_ORDERS_UNR
 #: (``no_position_id``, ``ambiguous_parent``, ``unusable_*``) cannot
 #: resolve by retrying, so their windows are not re-scanned.
 BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES = frozenset(
-    {str(POSITION_ORDERS_UNREADABLE_CAUSE), "record_refused", "no_opening_order"}
+    cause_value(cause)
+    for cause in (
+        LedgerReconciliationCause.POSITION_ORDERS_UNREADABLE,
+        LedgerReconciliationCause.RECORD_REFUSED,
+        LedgerReconciliationCause.NO_OPENING_ORDER,
+    )
 )
 #: Consecutive deal-window failures that end the pass's scan early: a
 #: flapping broker must not turn one reconcile into a timeout per pending
