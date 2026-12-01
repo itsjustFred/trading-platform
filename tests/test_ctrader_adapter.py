@@ -6615,22 +6615,31 @@ def _foreign_fill_errors(caplog) -> list:
 
 
 def test_a_fill_for_a_uuid_unknown_to_the_db_is_not_booked(
-    isolated_db, caplog
+    isolated_db, caplog, monkeypatch
 ) -> None:
     """#429: a well-formed UUID clientOrderId naming no signal is foreign or
     unattributed - alerted with an alert key at ERROR severity, never
     inserted."""
     import logging
 
+    import live_runner.ctrader_adapter as ctrader_module
+
     database = isolated_db[0]
     adapter = _execution_adapter()
     signal_id = "66666666-6666-4666-8666-666666666666"
     event = _order_fill_event(signal_id=signal_id, executed_volume=500_000)
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        ctrader_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
 
     with caplog.at_level(logging.ERROR):
         asyncio.run(adapter._persist_execution_event(event))
 
     assert _rows(database) == []
+    assert [flag["cause"] for flag in flagged] == ["ctrader_foreign_order_fill"]
     errors = _foreign_fill_errors(caplog)
     assert len(errors) == 1
     data = errors[0].data

@@ -75,6 +75,8 @@ def test_retired_discord_reason_names_the_retirement() -> None:
     reason = untradeable_signal_source_reason("discord")
     assert reason is not None
     assert "retired" in reason
+    assert "signal ingestion was removed" in reason
+    assert "nothing listens" in reason
 
 
 def test_internal_reason_names_the_runner_opt_in() -> None:
