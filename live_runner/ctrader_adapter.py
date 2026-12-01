@@ -7950,19 +7950,19 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # A deal the ledger already booked needs no retry window: its
             # flag is stale bookkeeping, and re-fetching it on every pass
             # (and every reconnect) is what used to rewrite resolution rows.
+            # The deal id is kept next to its key rather than parsed back out
+            # of the stored string, so a key-format change cannot misread it.
+            retry_keys = {
+                deal_id: key
+                for deal_id in retry_deal_ids
+                if (key := ledger_writer.ctrader_deal_dedupe_key(deal_id))
+                is not None
+            }
             booked_keys = await asyncio.to_thread(
-                live_execution_dedupe_keys_present,
-                {
-                    key
-                    for deal_id in retry_deal_ids
-                    if (key := ledger_writer.ctrader_deal_dedupe_key(deal_id))
-                    is not None
-                },
+                live_execution_dedupe_keys_present, set(retry_keys.values())
             )
             booked_deal_ids = {
-                int(key.rsplit(":", 1)[-1])
-                for key in booked_keys
-                if key.startswith("ctrader:deal:")
+                deal_id for deal_id, key in retry_keys.items() if key in booked_keys
             }
         for deal_id, window in flagged_windows:
             if deal_id > 0 and deal_id in booked_deal_ids:
