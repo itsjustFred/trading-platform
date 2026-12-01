@@ -29,7 +29,6 @@ if __name__ == "__main__":
     raise SystemExit(_daemon_cli_main(sys.argv[1:]))
 
 
-from live_runner import entry_gate
 from live_runner.account_order_lock import (
     AccountOrderLockTimeoutError,
     account_order_lock,
@@ -1969,6 +1968,9 @@ async def prepare_order_with_risk(
     # same order, with the same awaits. A Reject carries the exact exception
     # the inline code raised; re-raising it keeps logs, alerts and outcome
     # classification identical. Exits returned early above and never reach it.
+    # Function-local import: entry_gate imports this module.
+    from live_runner import entry_gate
+
     gate = entry_gate.EntryGate(
         adapter,
         deployment,
@@ -2034,6 +2036,9 @@ async def submit_order_with_risk(
             # being sized must still stop it. Entries only - an exit is never blocked.
             # Both post-prepare checks are the gate's post_broker phase, invoked at
             # the same points they ran before the move (G27).
+            # Function-local import: entry_gate imports this module.
+            from live_runner import entry_gate
+
             gate = entry_gate.EntryGate(adapter, deployment, signal)
             if not is_exit_order(signal.action, signal.metadata or {}):
                 halt_decision = await gate.check_halt_recheck(
@@ -2836,6 +2841,9 @@ async def _prepare_claim_and_submit_signal_locked(
     # halt is being used. Nothing has been claimed at this point, so a refusal
     # costs no submission lease. Exits skip it for the same reason they skip the
     # gate in `prepare_order_with_risk`: a halt must never trap an open position.
+    # Function-local import: entry_gate imports this module.
+    from live_runner import entry_gate
+
     if not is_exit:
         halt_decision = await entry_gate.EntryGate(
             adapter, deployment, live_signal
@@ -2977,6 +2985,9 @@ async def _claim_and_submit_prepared_signal(
     # lease is held: a refusal releases the lease (the order never reached the
     # broker, so nothing is in flight) and this is the last checkpoint before
     # `adapter.submit_order`. Exits skip it for the same reason as above.
+    # Function-local import: entry_gate imports this module.
+    from live_runner import entry_gate
+
     if not is_exit:
         halt_decision = await entry_gate.EntryGate(
             adapter, deployment, live_signal

@@ -11,9 +11,10 @@ This is a **pure move** - no reordering, no behaviour change. Each step
 delegates to the same function the daemon called, with the same arguments,
 through ``live_runner.daemon``'s own module attributes: every existing
 ``monkeypatch.setattr(daemon, ...)`` seam keeps applying, and the reads stay
-visible to the dead-patch guard. The daemon<->gate import is a module-object
-cycle resolved at call time - neither side binds a name from the other at
-import time.
+visible to the dead-patch guard. The import is one-directional at module
+level: ``daemon`` reaches this module through function-local imports at its
+call sites, while this module reads ``daemon``'s attributes at call time -
+neither side binds a name from the other during import.
 
 Phases are deliberately NOT merged. ``check()`` is the ``pre_broker`` phase:
 it produces the sized, validated order and contains the broker reads in
@@ -33,6 +34,7 @@ exit orders, and every post-broker step is invoked under the same
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -161,7 +163,7 @@ class EntryGate:
         """Run one named step; convert its refusal into ``Reject``."""
         try:
             result = step()
-            if result is not None:
+            if inspect.isawaitable(result):
                 await result
         except Exception as exc:  # except-kind: money-decision
             return Reject(reason=step.__name__.removeprefix("_step_"), exc=exc)
