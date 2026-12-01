@@ -3071,3 +3071,110 @@ def test_fallback_broker_stop_price_characterization(
     assert len(sent) == 1
     assert sent[0].stop_loss == pytest.approx(last_close * expected_multiplier)
     assert sent[0].metadata["internal_stop_source"] == "fallback_pct"
+
+
+# ── pending-entry signals fail closed until live stop/limit exists (#527) ──
+
+
+def _pending_entry_strategy(df: pd.DataFrame, params: dict[str, Any]):
+    """Entry signal carrying a resting stop-entry level (engine #525 keys)."""
+    entries = pd.Series(False, index=df.index)
+    exits = pd.Series(False, index=df.index)
+    entries.iloc[-1] = True
+    indicators = _indicators(
+        sl_price=[95.0] * 30,
+        tp_price=[110.0] * 30,
+        direction=["LONG"] * 30,
+        entry_stop=[105.0] * 30,
+    )
+    return entries, exits, indicators, []
+
+
+def test_pending_entry_signal_is_skipped_not_marketed(tmp_path: Path) -> None:
+    """#528 live safety: until #527 lands, a valued ``entry_stop`` must NOT
+    become a market entry — the signal is skipped with a warning instead."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+
+
+def test_explicit_pending_order_type_is_skipped_not_marketed(tmp_path: Path) -> None:
+    """``entry_order_type='limit'`` + ``entry_price`` is a resting order too."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            direction=["LONG"] * 30,
+            entry_order_type=["limit"] * 30,
+            entry_price=[99.0] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+
+
+def test_pending_entry_skip_does_not_block_the_exit_signal(tmp_path: Path) -> None:
+    """Exits are unaffected: a bar carrying both a pending entry and an exit
+    still emits the exit intent."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        exits.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+
+
+def test_plain_market_entry_signal_still_submits(tmp_path: Path) -> None:
+    """Non-regression: an entry bar with no pending-entry keys is unchanged."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    assert sent[0].action == "buy"

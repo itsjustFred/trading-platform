@@ -149,6 +149,7 @@ from live_runner.promotion import (
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from live_runner.symbol_class import classify_symbol
 from risk.models import TradeSignal
+from runner.engine_pkg.orders import OrderType
 from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS, TradeEngine
 from runner.engines.base import BacktestConfig, resolve_strategy_parameters
 from shared import venue_calendar
@@ -1420,6 +1421,45 @@ class InternalStrategyRunner:
             # deployment (cap or ledger unreadable): exits still flow, entries
             # do not — the fail-closed direction for new exposure.
             if max_open_per_symbol > 0 and bool(entries.iloc[position]):
+                # #528/#527: the live path cannot submit resting stop/limit
+                # entries yet, so a pending-entry signal must NOT degrade to
+                # a market entry (the backtest engine would rest the order).
+                # Fail closed: skip the entry loudly, exits unaffected.
+                try:
+                    pending_spec = bundle.engine._entry_order_spec(
+                        merged_row, position
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    self._report_once(
+                        state_key[0],
+                        f"pending_entry_invalid:{_iso(open_time)}",
+                        "Internal strategy entry carries unreadable "
+                        "pending-entry keys; the live path cannot honour "
+                        "them and the signal is skipped",
+                        deployment_id=state_key[0],
+                        symbol=symbol,
+                        bar_open=_iso(open_time),
+                        error=str(exc),
+                        level="warning",
+                    )
+                    continue
+                if pending_spec[0] is not OrderType.MARKET:
+                    self._report_once(
+                        state_key[0],
+                        f"pending_entry:{_iso(open_time)}",
+                        "Internal strategy entry asks for a resting "
+                        f"{pending_spec[0].value} order at "
+                        f"{pending_spec[1]!r}; live pending entries are not "
+                        "supported yet (#527), so the signal is skipped "
+                        "instead of entering at market",
+                        deployment_id=state_key[0],
+                        symbol=symbol,
+                        bar_open=_iso(open_time),
+                        entry_order_type=pending_spec[0].value,
+                        entry_level=pending_spec[1],
+                        level="warning",
+                    )
+                    continue
                 try:
                     direction = bundle.engine._resolve_direction(merged_row)
                 except Exception as exc:  # except-kind: money-decision
