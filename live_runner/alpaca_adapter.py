@@ -74,6 +74,7 @@ from shared.database import (
     find_latest_filled_live_entry_signals,
     flag_live_ledger_reconciliation,
     get_live_adapter_state,
+    get_live_signal_account_id,
     get_live_signal_broker_order_id,
     get_live_signal_filled_qty,
     get_live_signal_filled_qty_for_broker_order,
@@ -6530,7 +6531,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             return False
         try:
             order = await asyncio.to_thread(get_order, order_id)
-        except Exception:  # fail closed: a read that raises proves nothing  # except-kind: money-decision
+        except Exception:  # fail closed: read proves nothing  # except-kind: money-decision
             return False
         if _order_status(order) not in _GONE_WITHOUT_EXECUTING:
             return False
@@ -6879,6 +6880,24 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         try:
             signal_uuid = UUID(str(client_order_id))
         except (TypeError, ValueError, AttributeError):
+            return
+        # #524: the marker alert is account-scoped. A terminal update can name
+        # a UUID that belongs to another account's deployment (the same
+        # cross-account gap #429 closed for fills); resolve the signal's
+        # account before reading its re-protection metadata or alerting.
+        try:
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_uuid)
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.debug(
+                "Alpaca exit re-protection watchdog could not resolve the "
+                "account of signal %s: %r",
+                signal_uuid,
+                exc,
+            )
+            return
+        if signal_account_id is None or str(signal_account_id) != str(self.account_id):
             return
         try:
             metadata = await asyncio.to_thread(
