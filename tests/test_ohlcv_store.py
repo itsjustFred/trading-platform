@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from shared import ohlcv_store
+from shared.constants import STORE_TIMEFRAMES
 from shared.ohlcv_store import DatasetEntry
 
 
@@ -91,6 +92,14 @@ class TestTimeframeMapping:
             ohlcv_store.tf_token(bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError):
             ohlcv_store.platform_timeframe(str(bad))
+
+    def test_every_store_timeframe_round_trips(self) -> None:
+        """A store timeframe added without a ``tf_token`` case fails here at
+        test time rather than mid-publish (#489 pre-mortem)."""
+        for tf in STORE_TIMEFRAMES:
+            assert (
+                ohlcv_store.platform_timeframe(ohlcv_store.tf_token(tf)) == tf
+            )
 
 
 class TestPaths:
