@@ -1,0 +1,591 @@
+"""Pending entry orders (stop/limit) in the native engine (#525, #511).
+
+Contract pinned here (docs/cross-engine-backtest-contract.md §1):
+
+- Signal keys on an entry bar: ``entry_order_type`` in
+  ``{"market", "stop", "limit"}`` (default ``market``), ``entry_price`` as the
+  pending level, ``entry_stop`` as the legacy vectorbt spelling that maps to a
+  stop order, and ``entry_expiry_bars`` / ``entry_expiry_time`` as optional
+  expiry.
+- Fill sides (#483): buy stop/limit trigger and fill on the ASK, sell
+  stop/limit on the BID. On frames without ask columns the ask is
+  ``bid + spread_price_col`` when configured, else the bid.
+- A stop fills at its level, or at the bar's open on the order's side when
+  the bar opens beyond the level (gap through). A limit fills at its level,
+  or at the open when the bar opens better than the level.
+- A pending order placed on bar *t* may fill from bar *t+1* on; protective
+  SL/TP on the fill bar resolve through the existing intrabar machinery.
+- Lifecycle: expiry, cancel by an opposite entry signal, replace by a new
+  pending order for the same symbol+side (at most one pending entry per
+  side).
+- Sizing runs at the fill price; trades record the order type and the
+  requested vs filled price; expired/cancelled orders are counted in stats.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from runner.engine import TradeEngine
+from runner.engines.base import BacktestConfig
+from tests.builders import make_backtest_config
+from tests.helpers import with_zero_fees
+
+SPREAD = 0.5
+
+
+def _config(**overrides: Any) -> BacktestConfig:
+    payload: dict[str, Any] = {
+        "strategy_name": "pending_entries",
+        "symbols": ["TEST"],
+        "timeframe": "1h",
+        "start_date": "2024-01-01",
+        "end_date": "2024-01-10",
+        "initial_capital": 100_000.0,
+        "risk_per_trade_pct": 0.01,
+        "parameters": {"fees": "zero", "slippage": "none"},
+    }
+    payload.update(overrides)
+    return BacktestConfig(**with_zero_fees(payload))
+
+
+def _frame(
+    bars: list[tuple[float, float, float, float]],
+    *,
+    freq: str = "h",
+    two_sided: bool = False,
+    ask_bars: list[tuple[float, float, float, float]] | None = None,
+) -> pd.DataFrame:
+    """Bid-bar frame; ``ask_*`` columns carry ``ask_bars`` (default bid + spread)."""
+    stamps = pd.date_range("2024-01-01", periods=len(bars), freq=freq, tz="UTC")
+    data: dict[str, Any] = {
+        "timestamp": stamps,
+        "open": [bar[0] for bar in bars],
+        "high": [bar[1] for bar in bars],
+        "low": [bar[2] for bar in bars],
+        "close": [bar[3] for bar in bars],
+        "volume": [1000.0] * len(bars),
+    }
+    if two_sided:
+        source = ask_bars if ask_bars is not None else bars
+        for index, name in enumerate(("open", "high", "low", "close")):
+            if ask_bars is None:
+                data[f"ask_{name}"] = [bar[index] + SPREAD for bar in source]
+            else:
+                data[f"ask_{name}"] = [bar[index] for bar in source]
+    return pd.DataFrame(data)
+
+
+def _flat_bars(count: int, price: float = 100.0, *, wick: float = 0.2) -> list:
+    return [(price, price + wick, price - wick, price) for _ in range(count)]
+
+
+def _signal_frame(
+    df: pd.DataFrame,
+    *,
+    signal_bars: dict[int, dict[str, Any]],
+    direction: str = "LONG",
+) -> pd.DataFrame:
+    """A signals DataFrame: entries/exits False except ``signal_bars``."""
+    out = pd.DataFrame(index=df.index)
+    out["entries"] = False
+    out["exits"] = False
+    out["direction"] = direction
+    keys = sorted({key for fields in signal_bars.values() for key in fields})
+    for key in keys:
+        out[key] = pd.Series(index=df.index, dtype=object)
+    for idx, fields in signal_bars.items():
+        out.loc[idx, "entries"] = True
+        for key, value in fields.items():
+            out.loc[idx, key] = value
+    return out
+
+
+def _run(
+    data: pd.DataFrame,
+    signal_bars: dict[int, dict[str, Any]],
+    *,
+    direction: str = "LONG",
+    **config_overrides: Any,
+):
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        # DataFrame output: entries/exits plus the signal-key columns.
+        return _signal_frame(df, signal_bars=signal_bars, direction=direction)
+
+    engine = TradeEngine(_config(**config_overrides), symbol="TEST")
+    return engine.run(data, strategy_fn)
+
+
+def _entry_stop_fields(level: float, **extra: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {"entry_stop": level, "sl_price": level - 5.0}
+    fields.update(extra)
+    return fields
+
+
+# ─── Contract: entry_stop maps to a stop order ────────────────────────────────
+
+
+def test_entry_stop_maps_to_buy_stop_filling_at_level() -> None:
+    """``entry_stop`` alone implies a stop entry at that level (#525/#511)."""
+    bars = _flat_bars(3) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    data = _frame(bars)
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(105.0)
+    assert trade.entry_time == data.iloc[3]["timestamp"].isoformat()
+    fill = trade.meta["entry_fill"]
+    assert fill["order_type"] == "stop"
+    assert fill["requested_price"] == pytest.approx(105.0)
+    assert fill["price"] == pytest.approx(105.0)
+
+
+def test_entry_order_type_and_entry_price_drive_a_limit_order() -> None:
+    bars = _flat_bars(2) + [(100.0, 100.3, 94.0, 99.0)] + _flat_bars(3)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 95.0, "sl_price": 90.0}},
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(95.0)
+    assert trade.meta["entry_fill"]["order_type"] == "limit"
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(95.0)
+
+
+def test_explicit_market_order_type_keeps_next_open_fill() -> None:
+    bars = _flat_bars(6)
+    data = _frame(bars)
+    result = _run(data, {0: {"entry_order_type": "market", "entry_price": 105.0}})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.meta["entry_fill"]["order_type"] == "market"
+    # market ignores the pending level: fills at bar 1's open
+    assert trade.entry_price == pytest.approx(float(data.iloc[1]["open"]))
+    assert trade.entry_time == data.iloc[1]["timestamp"].isoformat()
+
+
+# ─── Earliest fill t+1 ────────────────────────────────────────────────────────
+
+
+def test_pending_order_cannot_fill_on_its_signal_bar() -> None:
+    """Bar 0 already trades through the level; the fill must wait for bar 1."""
+    bars = [(100.0, 106.0, 99.0, 100.5)] + _flat_bars(2) + [(100.0, 106.0, 99.0, 100.5)]
+    data = _frame(bars)
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+
+    assert len(result.trades) == 1
+    # bar 0 touched the level but is the creation bar; bar 1 does not touch,
+    # so the first eligible fill is bar 3.
+    assert result.trades[0].entry_time == data.iloc[3]["timestamp"].isoformat()
+
+
+# ─── Bid/ask fill sides (#483 table) ─────────────────────────────────────────
+
+
+def test_buy_stop_triggers_and_fills_on_the_ask() -> None:
+    """Two-sided frame: only the ASK range reaching the level triggers a buy."""
+    # Flat bars: bid_high 100.2 -> ask_high 100.7. Level 100.8 sits above
+    # every flat ask but below the touch bar's ask_high (100.4 + 0.5 = 100.9)
+    # while its bid_high (100.4) stays below — only the ask can trigger.
+    bid = _flat_bars(3) + [(100.0, 100.4, 99.8, 100.2)] + _flat_bars(2)
+    data = _frame(bid, two_sided=True)
+    result = _run(data, {0: _entry_stop_fields(100.8)})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(100.8)
+    assert trade.entry_time == data.iloc[3]["timestamp"].isoformat()
+
+
+def test_buy_limit_triggers_on_the_ask_not_the_bid() -> None:
+    """A buy limit must NOT fill on a bid-only touch of its level."""
+    fields = {0: {"entry_order_type": "limit", "entry_price": 99.6, "sl_price": 95.0}}
+    # bar 3: bid_low 99.4 <= 99.6 but ask_low 99.9 > 99.6 -> no fill.
+    bid = _flat_bars(3) + [(100.0, 100.2, 99.4, 100.0)] + _flat_bars(2)
+    assert _run(_frame(bid, two_sided=True), fields).trades == []
+
+    # bar 4: bid_low 99.0 -> ask_low 99.5 <= 99.6 -> fill at the level.
+    bid[4] = (100.0, 100.2, 99.0, 100.0)
+    result = _run(_frame(bid, two_sided=True), fields)
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_price == pytest.approx(99.6)
+
+
+def test_sell_stop_triggers_and_fills_on_the_bid() -> None:
+    """Two-sided frame: the BID range triggers a sell stop; fill is bid-side."""
+    # bar 3: bid_low 99.4 <= 99.6 triggers; ask_low 99.9 would not.
+    bid = _flat_bars(3) + [(100.0, 100.2, 99.4, 100.0)] + _flat_bars(2)
+    data = _frame(bid, two_sided=True)
+    result = _run(
+        data,
+        {
+            0: {
+                "entry_order_type": "stop",
+                "entry_price": 99.6,
+                "sl_price": 104.0,
+            }
+        },
+        direction="SHORT",
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.direction == "SHORT"
+    assert trade.entry_price == pytest.approx(99.6)
+    assert trade.entry_time == data.iloc[3]["timestamp"].isoformat()
+
+
+def test_sell_limit_fills_on_the_bid_at_level() -> None:
+    bid = _flat_bars(2) + [(100.0, 100.7, 99.8, 100.2)] + _flat_bars(2)
+    data = _frame(bid, two_sided=True)
+    result = _run(
+        data,
+        {
+            0: {
+                "entry_order_type": "limit",
+                "entry_price": 100.6,
+                "sl_price": 105.0,
+            }
+        },
+        direction="SHORT",
+    )
+
+    assert len(result.trades) == 1
+    # bid_high 100.7 >= 100.6 triggers on the bid; ask_high 101.2 also does,
+    # but the fill is the bid level itself (no spread on top).
+    assert result.trades[0].entry_price == pytest.approx(100.6)
+
+
+# ─── Gap-through and better-than-level fills ─────────────────────────────────
+
+
+def test_buy_stop_gap_through_open_fills_at_the_open() -> None:
+    bars = _flat_bars(2) + [(106.0, 107.0, 105.5, 106.5)] + _flat_bars(2)
+    data = _frame(bars)
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    # The bar opens beyond the stop: fill at the open, not the level.
+    assert trade.entry_price == pytest.approx(106.0)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(105.0)
+    assert trade.meta["entry_fill"]["price"] == pytest.approx(106.0)
+
+
+def test_sell_stop_gap_through_open_fills_at_the_open() -> None:
+    bars = _flat_bars(2) + [(94.0, 95.0, 93.0, 94.5)] + _flat_bars(2)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "stop", "entry_price": 95.0, "sl_price": 100.0}},
+        direction="SHORT",
+    )
+
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_price == pytest.approx(94.0)
+
+
+def test_buy_limit_open_better_than_level_fills_at_the_open() -> None:
+    """A buy limit is marketable at a lower open: fill at the open."""
+    bars = _flat_bars(2) + [(94.0, 94.5, 93.5, 94.2)] + _flat_bars(2)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 95.0, "sl_price": 90.0}},
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(94.0)
+    assert trade.meta["entry_fill"]["requested_price"] == pytest.approx(95.0)
+
+
+def test_sell_limit_open_better_than_level_fills_at_the_open() -> None:
+    bars = _flat_bars(2) + [(106.0, 107.0, 105.5, 106.5)] + _flat_bars(2)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 105.0, "sl_price": 110.0}},
+        direction="SHORT",
+    )
+
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_price == pytest.approx(106.0)
+
+
+def test_buy_limit_open_above_level_still_fills_at_the_level() -> None:
+    """A buy limit gapping UP through its level keeps the level fill: the
+    open is worse than the limit, so price must trade down to it."""
+    bars = _flat_bars(2) + [(97.0, 98.0, 94.0, 96.0)] + _flat_bars(2)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 95.0, "sl_price": 90.0}},
+    )
+    # bar 2 opens at 97 (above the 95 limit) but trades down to 94: the
+    # resting limit fills at 95, never at the worse open.
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_price == pytest.approx(95.0)
+
+
+def test_buy_limit_does_not_fill_when_price_never_reaches_it() -> None:
+    bars = _flat_bars(2) + [(97.0, 98.0, 96.0, 97.5)] + _flat_bars(2)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 95.0, "sl_price": 90.0}},
+    )
+    # low 96 stays above the 95 limit -> no fill
+    assert result.trades == []
+
+
+# ─── Same-bar entry + protective exits ────────────────────────────────────────
+
+
+def test_pending_entry_and_stop_loss_same_bar() -> None:
+    """The fill bar itself trades through the protective stop: the existing
+    intrabar resolution handles entry+SL on one bar (stop-first)."""
+    # bar 3: high 106 triggers the 105 stop-entry; low 99 hits sl_price 100.
+    bars = _flat_bars(3) + [(100.0, 106.0, 99.0, 102.0)] + _flat_bars(2)
+    data = _frame(bars)
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(105.0)
+    assert trade.exits[-1].reason == "stop_loss"
+    assert trade.exits[-1].time == data.iloc[3]["timestamp"].isoformat()
+
+
+def test_pending_entry_and_take_profit_same_bar() -> None:
+    bars = _flat_bars(3) + [(100.0, 106.0, 99.8, 105.5)] + _flat_bars(2)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "stop", "entry_price": 105.0, "take_profit": 106.0}},
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    # no stop published -> fallback sizing; TP at 106 reached on the fill bar
+    assert trade.exits[-1].reason in {"tp", "take_profit", "tp1"}
+
+
+# ─── Lifecycle: expiry ────────────────────────────────────────────────────────
+
+
+def test_expiry_bars_drops_an_unfilled_order() -> None:
+    bars = _flat_bars(3) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: _entry_stop_fields(105.0, entry_expiry_bars=1)},
+    )
+    # only bar 1 is eligible; the touch on bar 3 is past expiry -> no trade
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["expired"] == 1
+
+
+def test_expiry_bars_still_fills_within_window() -> None:
+    bars = _flat_bars(2) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: _entry_stop_fields(105.0, entry_expiry_bars=2)},
+    )
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_time == data.iloc[2]["timestamp"].isoformat()
+
+
+def test_expiry_time_drops_an_unfilled_order() -> None:
+    bars = _flat_bars(2) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    data = _frame(bars)
+    expiry = data.iloc[2]["timestamp"].isoformat()
+    result = _run(
+        data,
+        {0: _entry_stop_fields(105.0, entry_expiry_time=expiry)},
+    )
+    # expiry == bar2's timestamp: bar 2 is already past it, only bar 1 eligible
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["expired"] == 1
+
+
+# ─── Lifecycle: cancel and replace ────────────────────────────────────────────
+
+
+def test_opposite_entry_signal_cancels_a_pending_order() -> None:
+    bars = _flat_bars(2) + [(100.0, 106.0, 99.8, 100.5)] + _flat_bars(3)
+    data = _frame(bars)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = pd.Series(index=df.index, dtype=object)
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "direction"] = "LONG"
+        signals["entry_stop"] = pd.Series(index=df.index, dtype=float)
+        signals.loc[0, "entry_stop"] = 105.0
+        signals["sl_price"] = pd.Series(index=df.index, dtype=float)
+        signals.loc[0, "sl_price"] = 100.0
+        # bar 1: opposite (SHORT) market entry cancels the pending LONG stop
+        signals.loc[1, "entries"] = True
+        signals.loc[1, "direction"] = "SHORT"
+        return signals
+
+    result = TradeEngine(_config(), symbol="TEST").run(data, strategy_fn)
+
+    # the SHORT market order fills at bar 2's open; the LONG stop never does
+    assert len(result.trades) == 1
+    assert result.trades[0].direction == "SHORT"
+    assert result.stats["pending_entry_orders"]["cancelled"] == 1
+
+
+def test_new_pending_order_replaces_same_side_pending() -> None:
+    bars = (
+        _flat_bars(1)
+        # bar 1 stays below the 105 level so the first order survives to be
+        # replaced; the replacement signal lands on this same bar.
+        + [(100.0, 104.0, 99.8, 100.0)]
+        + _flat_bars(1)
+        + [(100.0, 111.0, 99.8, 100.5)]
+        + _flat_bars(2)
+    )
+    data = _frame(bars)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = "LONG"
+        signals["entry_order_type"] = pd.Series(index=df.index, dtype=object)
+        signals["entry_price"] = pd.Series(index=df.index, dtype=float)
+        signals["sl_price"] = pd.Series(index=df.index, dtype=float)
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "entry_order_type"] = "stop"
+        signals.loc[0, "entry_price"] = 105.0
+        signals.loc[0, "sl_price"] = 100.0
+        # bar 1: replace with a higher stop BEFORE any bar can touch 105
+        signals.loc[1, "entries"] = True
+        signals.loc[1, "entry_order_type"] = "stop"
+        signals.loc[1, "entry_price"] = 110.0
+        signals.loc[1, "sl_price"] = 100.0
+        return signals
+
+    result = TradeEngine(_config(), symbol="TEST").run(data, strategy_fn)
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    # the 105 order was replaced; the fill is the 110 level on bar 3
+    assert trade.entry_price == pytest.approx(110.0)
+    assert trade.entry_time == data.iloc[3]["timestamp"].isoformat()
+    assert result.stats["pending_entry_orders"]["cancelled"] == 1
+
+
+# ─── Sizing at fill ───────────────────────────────────────────────────────────
+
+
+def test_pending_entry_sizes_from_the_fill_price_and_stop_distance() -> None:
+    bars = _flat_bars(2) + [(106.0, 107.0, 105.5, 106.5)] + _flat_bars(3)
+    data = _frame(bars)
+    # gap-through fill at 106; sl at 101 -> distance 5 -> qty = 1000/5 = 200
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+
+    # entry_stop fields set sl_price = level - 5 = 100 -> distance |106-100| = 6
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(106.0)
+    expected_qty = (100_000 * 0.01) / abs(106.0 - 100.0)
+    assert trade.quantity == pytest.approx(expected_qty)
+
+
+def test_pending_fill_landing_on_its_stop_is_skipped_not_sized() -> None:
+    """A better-than-level fill can land exactly on the protective stop —
+    a zero risk distance. The fill is refused loudly (like the MARKET
+    path's invalid-sizing-stop skip) instead of crashing the risk engine."""
+    bars = (
+        _flat_bars(1)
+        # Bar 1 opens at 100 — below the 105 buy limit, so the limit is
+        # marketable at the open and fills at 100, exactly on sl_price.
+        + [(100.0, 106.0, 99.5, 105.0)]
+        + _flat_bars(3)
+    )
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: {"entry_order_type": "limit", "entry_price": 105.0,
+             "sl_price": 100.0}},
+    )
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["filled"] == 0
+
+
+# ─── Reporting ────────────────────────────────────────────────────────────────
+
+
+def test_pending_entry_stats_count_filled_expired_cancelled() -> None:
+    bars = (
+        _flat_bars(2)
+        # bar 2: nothing touches 105, so order A (expiry_bars=1) is already
+        # dead by now; order B rests at 110.
+        + [(100.0, 104.0, 99.8, 100.0)]
+        # bar 3: stays below 110 so B is replaced by C at 112 on this bar.
+        + [(100.0, 108.0, 99.8, 100.0)]
+        # bar 4: reaches 112 -> C fills.
+        + [(100.0, 113.0, 99.8, 100.5)]
+        + _flat_bars(1)
+    )
+    data = _frame(bars)
+
+    def stop_fields(level: float, **extra: Any) -> dict[str, Any]:
+        return {"entry_order_type": "stop", "entry_price": level,
+                "sl_price": level - 5.0, **extra}
+
+    result = _run(
+        data,
+        {
+            0: stop_fields(105.0, entry_expiry_bars=1),
+            2: stop_fields(110.0),
+            3: stop_fields(112.0),
+        },
+    )
+    stats = result.stats["pending_entry_orders"]
+    assert stats["expired"] == 1
+    assert stats["cancelled"] == 1  # the 110 order replaced by the 112 order
+    assert stats["filled"] == 1
+
+
+# ─── Validation ───────────────────────────────────────────────────────────────
+
+
+def test_unknown_entry_order_type_is_refused() -> None:
+    data = _frame(_flat_bars(4))
+    with pytest.raises(ValueError, match="entry_order_type"):
+        _run(data, {0: {"entry_order_type": "bogus"}})
+
+
+def test_pending_order_type_without_a_level_is_refused() -> None:
+    data = _frame(_flat_bars(4))
+    with pytest.raises(ValueError, match="entry_price|entry_stop|level"):
+        _run(data, {0: {"entry_order_type": "stop", "sl_price": 95.0}})
+
+
+def test_invalid_expiry_bars_is_refused() -> None:
+    data = _frame(_flat_bars(4))
+    with pytest.raises(ValueError, match="entry_expiry_bars"):
+        _run(data, {0: _entry_stop_fields(105.0, entry_expiry_bars=0)})
+
+
+def test_unfilled_pending_entries_expire_at_end_of_data() -> None:
+    data = _frame(_flat_bars(4))
+    result = _run(data, {0: _entry_stop_fields(105.0)})
+    assert result.trades == []
+    assert result.stats["pending_entry_orders"]["expired"] == 1

@@ -66,6 +66,18 @@ live/external signals — it does not serve strategy backtests. This executes
 phase M's default flips and the vectorbt half of phase L; the pynecore/LEAN
 removal and the signal-replay move remain open.
 
+## Status update (#525, maintainer decision on #511)
+
+Decision 4 above ("the stop-level fill used by `us100_scalper` does not
+survive as a native option") is **superseded for entries**: the maintainer
+decided native must support stop/limit entries for MT5 parity, and #525
+implemented them — `entry_order_type`/`entry_price`/`entry_expiry_*` signal
+keys plus the `entry_stop` → stop mapping, with the same gap-through,
+bid/ask-side and t+1 rules the removed adapter's pending orders already had
+in `_fill_pending_orders` (#288/#472). `us100_scalper` runs natively again
+and `VECTORBT_ONLY_SIGNAL_KEYS` is empty. The live runner's stop/limit
+entries remain a separate follow-up (cTrader/Alpaca paths unchanged).
+
 ## Consequences
 
 ### Phase S (this change — freeze, no behaviour changes)

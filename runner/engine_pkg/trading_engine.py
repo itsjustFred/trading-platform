@@ -285,6 +285,10 @@ class TradeEngine:
         self._trade_counter = 0
         self._signals_frame: pd.DataFrame | None = None
         self._warned_exit_order_keys: set[str] = set()
+        # Pending-entry lifecycle counters (#525): published on
+        # ``result.stats["pending_entry_orders"]`` so expired and cancelled
+        # orders are visible in the run's stats, not just silently dropped.
+        self._pending_entry_stats = {"filled": 0, "expired": 0, "cancelled": 0}
         # Owner decision 2026-11-13: signal exits fill at the NEXT bar's open
         # (``signal_exit_fill="next_open"``, default). The exit signal of bar N
         # is parked here and executed at the open of bar N+1, before that bar's
@@ -1278,8 +1282,196 @@ class TradeEngine:
             else float(entry_price) + float(distance)
         )
 
+    _ENTRY_ORDER_TYPES = {
+        "market": OrderType.MARKET,
+        "stop": OrderType.STOP,
+        "limit": OrderType.LIMIT,
+    }
+
+    @staticmethod
+    def _entry_signal_raw(row: pd.Series, key: str) -> Any:
+        try:
+            value = row.get(key)
+        except (AttributeError, KeyError):
+            return None
+        if value is None:
+            return None
+        try:
+            if bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError):
+            # Array-like or otherwise uninspectable: hand it to the typed
+            # parsers below, which fail loudly on what they cannot use.
+            pass
+        return value
+
+    @classmethod
+    def _entry_signal_price(cls, row: pd.Series, key: str) -> float | None:
+        """A usable pending-entry price level, or ``None`` when absent.
+
+        Mirrors the level discipline of ``_extract_levels``: a boolean is
+        never a price, NaN means "no level on this bar", and anything else
+        unreadable fails loudly rather than silently degrading the order.
+        """
+        value = cls._entry_signal_raw(row, key)
+        if value is None:
+            return None
+        if is_bool_value(value):
+            raise ValueError(f"{key} must be a price, got boolean {value!r}")
+        try:
+            level = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be a price, got {value!r}") from exc
+        if not math.isfinite(level) or level <= 0:
+            raise ValueError(f"{key} must be a finite price > 0, got {value!r}")
+        return level
+
+    def _entry_order_spec(
+        self, row: pd.Series, i: int
+    ) -> tuple[OrderType, float | None, int | None, Any]:
+        """Resolve the pending-entry contract keys on one signal bar (#525).
+
+        Returns ``(order_type, level, expires_index, expires_time)``:
+
+        - ``entry_order_type`` in ``{"market", "stop", "limit"}`` (case
+          insensitive, default ``market``). An explicit ``entry_stop`` level
+          with no explicit type implies ``stop`` — the vectorbt mapping.
+        - ``entry_price`` is the pending level for ``stop``/``limit``;
+          ``entry_stop`` is the stop-only legacy alias (``entry_price`` wins
+          when both are usable). A pending type without a level refuses.
+        - ``entry_expiry_bars`` (integer >= 1) bounds the fill window to the
+          next N bars; ``entry_expiry_time`` (ISO 8601) expires the order at
+          the first bar whose timestamp reaches it. Either bound may be
+          given; both apply (earliest wins). Market orders ignore expiry.
+        """
+        entry_price_level = self._entry_signal_price(row, "entry_price")
+        entry_stop_level = self._entry_signal_price(row, "entry_stop")
+
+        raw_type = self._entry_signal_raw(row, "entry_order_type")
+        if raw_type is None:
+            order_type = (
+                OrderType.STOP if entry_stop_level is not None else OrderType.MARKET
+            )
+        else:
+            if is_bool_value(raw_type):
+                raise ValueError(
+                    f"entry_order_type must be 'market', 'stop' or 'limit', "
+                    f"got boolean {raw_type!r}"
+                )
+            spelling = str(raw_type).strip().lower()
+            if spelling not in self._ENTRY_ORDER_TYPES:
+                raise ValueError(
+                    f"entry_order_type must be 'market', 'stop' or 'limit', "
+                    f"got {raw_type!r}"
+                )
+            order_type = self._ENTRY_ORDER_TYPES[spelling]
+
+        level: float | None = None
+        if order_type == OrderType.STOP:
+            level = entry_price_level if entry_price_level is not None else entry_stop_level
+            if level is None:
+                raise ValueError(
+                    "entry_order_type='stop' requires a level via 'entry_price' "
+                    "or 'entry_stop'"
+                )
+        elif order_type == OrderType.LIMIT:
+            level = entry_price_level
+            if level is None:
+                raise ValueError(
+                    "entry_order_type='limit' requires a level via 'entry_price'"
+                )
+
+        expires_index: int | None = None
+        expires_time: Any = None
+        if order_type != OrderType.MARKET:
+            expiry_bars_raw = self._entry_signal_raw(row, "entry_expiry_bars")
+            if expiry_bars_raw is not None:
+                if is_bool_value(expiry_bars_raw):
+                    raise ValueError(
+                        f"entry_expiry_bars must be a whole number >= 1, "
+                        f"got boolean {expiry_bars_raw!r}"
+                    )
+                try:
+                    expiry_bars = float(expiry_bars_raw)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"entry_expiry_bars must be a whole number >= 1, "
+                        f"got {expiry_bars_raw!r}"
+                    ) from exc
+                if (
+                    not math.isfinite(expiry_bars)
+                    or expiry_bars < 1
+                    or not expiry_bars.is_integer()
+                ):
+                    raise ValueError(
+                        f"entry_expiry_bars must be a whole number >= 1, "
+                        f"got {expiry_bars_raw!r}"
+                    )
+                expires_index = i + int(expiry_bars)
+
+            expiry_time_raw = self._entry_signal_raw(row, "entry_expiry_time")
+            if expiry_time_raw is not None:
+                try:
+                    expires_time = pd.Timestamp(
+                        pd.to_datetime(expiry_time_raw, utc=True)
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"entry_expiry_time must be an ISO 8601 timestamp, "
+                        f"got {expiry_time_raw!r}"
+                    ) from exc
+                if pd.isna(expires_time):
+                    raise ValueError(
+                        f"entry_expiry_time must be an ISO 8601 timestamp, "
+                        f"got {expiry_time_raw!r}"
+                    )
+        return order_type, level, expires_index, expires_time
+
+    def _retire_superseded_pending_entries(
+        self, direction: str, *, replace_same_side: bool
+    ) -> None:
+        """Cancel pending entry orders a new entry signal supersedes (#525).
+
+        An entry signal in the opposite direction cancels every resting
+        pending entry (``replace_same_side=False`` still drops the other
+        side). A new *pending* order additionally replaces same-side resting
+        orders, keeping at most one pending entry per symbol and side.
+        MARKET orders never replace a same-side pending order — they are not
+        "a new pending order" in the contract's sense.
+        """
+        if not self.pending_orders:
+            return
+        keep: list[Order] = []
+        for order in self.pending_orders:
+            if order.order_type == OrderType.MARKET:
+                keep.append(order)
+                continue
+            superseded = order.direction != direction or (
+                replace_same_side and order.direction == direction
+            )
+            if superseded:
+                self._pending_entry_stats["cancelled"] += 1
+            else:
+                keep.append(order)
+        self.pending_orders = keep
+
+    @staticmethod
+    def _pending_entry_expired(order: Order, bar_time: pd.Timestamp, i: int) -> bool:
+        if order.expires_index is not None and i > order.expires_index:
+            return True
+        if order.expires_time is not None and bar_time >= order.expires_time:
+            return True
+        return False
+
     def _create_order(self, row: pd.Series, i: int, direction: str) -> None:
         entry_price = float(row["close"])
+        order_type, pending_level, expires_index, expires_time = (
+            self._entry_order_spec(row, i)
+        )
+        # An entry signal in the opposite direction cancels resting pending
+        # entries before this order is even sized: the strategy changed its
+        # mind, so a stale opposite order must not fill later.
+        self._retire_superseded_pending_entries(direction, replace_same_side=False)
         stop_loss, tp_levels = self._extract_levels(row)
         # A-M3: sizing-only protective levels (e.g. mean_reversion_rsi_bb
         # ``sizing_sl_price``) size the position but must NEVER become a live
@@ -1320,6 +1512,14 @@ class TradeEngine:
             float(stop_distance_raw) if pd.notna(stop_distance_raw) else None
         )
         take_profit = float(tp_levels[0]["price"]) if tp_levels else None
+        # #525: a pending order's creation-time size is only an estimate —
+        # the fill re-sizes from the actual fill price — but the estimate
+        # must be computed against the level the order will most likely
+        # fill at, not the signal close (which can sit on the wrong side of
+        # the protective stop and produce a zero/negative risk distance).
+        sizing_entry_price = (
+            pending_level if pending_level is not None else entry_price
+        )
         size_from_stop = stop_loss if stop_loss is not None else sizing_only_stop
         # vectorbt parity (#484 follow-up): with no finite stop level and no
         # explicit ``stop_distance`` on the bar, the first published ``atr*``
@@ -1332,22 +1532,22 @@ class TradeEngine:
         sizing_stop_price = size_from_stop
         if sizing_stop_price is None and atr_distance is not None:
             sizing_stop_price = (
-                entry_price - atr_distance
+                sizing_entry_price - atr_distance
                 if direction == "LONG"
-                else entry_price + atr_distance
+                else sizing_entry_price + atr_distance
             )
         exposure_stop = size_from_stop
         if exposure_stop is None and self._risk_enabled and self.config.allow_fallback_stop:
             # One fallback-stop computation for the whole engine path (G03).
             exposure_stop = self._risk_engine.fallback_stop(
                 action=direction,
-                entry_price=entry_price,
+                entry_price=sizing_entry_price,
                 stop_distance=(
                     stop_distance if stop_distance is not None else atr_distance
                 ),
             )
         qty = self._calculate_position_size(
-            entry_price=entry_price,
+            entry_price=sizing_entry_price,
             stop_loss_price=sizing_stop_price,
             direction=direction,
             take_profit_price=take_profit,
@@ -1378,10 +1578,18 @@ class TradeEngine:
         order = Order(
             symbol=self.symbol,
             direction=direction,
-            order_type=OrderType.MARKET,
+            order_type=order_type,
             created_index=i,
             created_time=created_time,
             quantity=qty,
+            limit_price=(
+                pending_level if order_type == OrderType.LIMIT else None
+            ),
+            stop_price=(
+                pending_level if order_type == OrderType.STOP else None
+            ),
+            expires_index=expires_index,
+            expires_time=expires_time,
             stop_loss=stop_loss,
             stop_distance=stop_distance,
             take_profit_levels=tp_levels,
@@ -1396,7 +1604,7 @@ class TradeEngine:
         # declared per-unit risk rides along for the aggregate-exposure sum.
         self._record_fixed_risk_sizing(
             order,
-            entry_price=entry_price,
+            entry_price=sizing_entry_price,
             stop_loss_price=sizing_stop_price,
             stop_distance=stop_distance,
         )
@@ -1406,6 +1614,13 @@ class TradeEngine:
         # sizing fallback keeps its creation-time estimate (D4), so re-reading
         # the ledger at fill time could record a basis the quantity never saw.
         order._sizing_equity = float(self._sizing_equity)
+        if order_type != OrderType.MARKET:
+            # A new pending order replaces resting same-side pending entries
+            # (#525): at most one pending entry per symbol and side. MARKET
+            # orders skip this — they are not pending-order replacements.
+            self._retire_superseded_pending_entries(
+                direction, replace_same_side=True
+            )
         self.pending_orders.append(order)
 
     def _open_position(self, order: Order, fill_price: float, fill_time: str, i: int) -> None:
@@ -1414,6 +1629,17 @@ class TradeEngine:
         # running portfolio equity (position size is linear in equity, so the
         # per-unit coefficient quantity/equity_at_entry replays exactly).
         position_meta = dict(getattr(order, "meta", None) or {})
+        # #525: report the requested level next to the fill so a gap-through
+        # or better-than-level fill is auditable (requested vs filled).
+        requested_price = (
+            order.limit_price
+            if order.order_type == OrderType.LIMIT
+            else order.stop_price
+            if order.order_type in {OrderType.STOP, OrderType.STOP_LIMIT}
+            else None
+        )
+        if requested_price is not None:
+            position_meta["entry_requested_price"] = float(requested_price)
         # The basis is the equity the order was SIZED from (realized cash,
         # F21/D2), not the mark-to-market reporting equity: the multi-symbol
         # replay recovers the per-unit coefficient quantity / equity_at_entry
@@ -1563,8 +1789,19 @@ class TradeEngine:
         buy_low = ask_low if ask_low is not None else bar_low
         buy_open = self._buy_open(row)
         fill_time = self._to_iso(row["timestamp"])
+        bar_time = pd.Timestamp(row["timestamp"])
+        if bar_time.tzinfo is None:
+            bar_time = bar_time.tz_localize("UTC")
+        else:
+            bar_time = bar_time.tz_convert("UTC")
 
         for order in self.pending_orders:
+            # #525: an expired pending entry is dropped before its fill is
+            # even evaluated — expiry is a property of the bar, not of the
+            # order's level.
+            if self._pending_entry_expired(order, bar_time, i):
+                self._pending_entry_stats["expired"] += 1
+                continue
             filled = False
             fill_price = bar_open
 
@@ -1582,12 +1819,20 @@ class TradeEngine:
                 # #288: like MARKET, a pending order may never fill on its
                 # creation bar — the signal is computed from that bar's
                 # close, so spending its range would be lookahead.
+                # #525: a limit fills at its level, or at the bar's open on
+                # the order's side when the open is BETTER than the level
+                # (a buy limit marketable below its price, a sell limit
+                # above) — the same gap-through-open rule stops already use.
+                # ``min``/``max`` keep a NaN open propagating into the
+                # fail-closed unpriced-fill check.
                 if order.direction == "LONG" and order.limit_price is not None:
                     filled = i > order.created_index and buy_low <= order.limit_price
-                    fill_price = order.limit_price
+                    if filled:
+                        fill_price = min(buy_open, order.limit_price)
                 elif order.direction == "SHORT" and order.limit_price is not None:
                     filled = i > order.created_index and bar_high >= order.limit_price
-                    fill_price = order.limit_price
+                    if filled:
+                        fill_price = max(bar_open, order.limit_price)
             elif order.order_type == OrderType.STOP:
                 if order.direction == "LONG" and order.stop_price is not None:
                     filled = i > order.created_index and buy_high >= order.stop_price
@@ -1703,13 +1948,51 @@ class TradeEngine:
                     # A-H5 parity: forward the strategy's explicit stop_distance
                     # (e.g. ATR-based) so trigger fills size from the same
                     # distance as MARKET fills instead of |fill - stop|.
+                    sizing_stop_price = (
+                        order.stop_loss
+                        if order.stop_loss is not None
+                        else self._order_atr_sizing_stop(order, float(fill_price))
+                    )
+                    # #525: a better-than-level or gap-through fill can land
+                    # on — or beyond — the protective stop, leaving a zero or
+                    # inverted risk distance the sizing engine would refuse
+                    # with an exception. Same guard as the MARKET fill path:
+                    # skip the fill loudly instead of opening an unsizeable
+                    # position.
+                    if sizing_stop_price is not None:
+                        try:
+                            stop_value = float(sizing_stop_price)
+                        except (TypeError, ValueError):
+                            stop_value = math.nan
+                        wrong_side = (
+                            order.direction == "LONG"
+                            and stop_value >= float(fill_price)
+                        ) or (
+                            order.direction != "LONG"
+                            and stop_value <= float(fill_price)
+                        )
+                        if (
+                            not math.isfinite(stop_value)
+                            or math.isclose(
+                                stop_value, float(fill_price), abs_tol=1e-12
+                            )
+                            or wrong_side
+                        ):
+                            logger.warning(
+                                "Skipping %s %s %s fill at %s on %s: sizing "
+                                "stop %r is not on the protective side of "
+                                "the fill price",
+                                order.symbol,
+                                order.direction,
+                                order.order_type.value,
+                                fill_price,
+                                fill_time,
+                                sizing_stop_price,
+                            )
+                            continue
                     order.quantity = self._calculate_position_size(
                         entry_price=float(fill_price),
-                        stop_loss_price=(
-                            order.stop_loss
-                            if order.stop_loss is not None
-                            else self._order_atr_sizing_stop(order, float(fill_price))
-                        ),
+                        stop_loss_price=sizing_stop_price,
                         direction=order.direction,
                         take_profit_price=(
                             float(order.take_profit_levels[0]["price"])
@@ -1890,6 +2173,8 @@ class TradeEngine:
                         )
                         continue
                 self._open_position(order, float(fill_price), fill_time, i)
+                if order.order_type != OrderType.MARKET:
+                    self._pending_entry_stats["filled"] += 1
             else:
                 remaining.append(order)
 
@@ -1992,6 +2277,19 @@ class TradeEngine:
             else 0.0
         )
 
+        # #525: the requested pending level rides into entry_fill next to the
+        # actual fill so gap-through / better-than-level fills stay auditable.
+        position_meta = dict(getattr(position, "meta", {}) or {})
+        requested_price = position_meta.pop("entry_requested_price", None)
+        entry_fill: dict[str, Any] = {
+            "order_type": position.order_type,
+            "price_side": self._execution_model.entry_price_side,
+            "timestamp": position.entry_time,
+            "price": position.entry_price,
+        }
+        if requested_price is not None:
+            entry_fill["requested_price"] = float(requested_price)
+
         trade = Trade(
             id=self._trade_counter,
             symbol=position.symbol,
@@ -2013,13 +2311,8 @@ class TradeEngine:
             meta={
                 "exit_reason": last_exit.reason or "signal",
                 "execution_model": self._execution_model.to_dict(),
-                "entry_fill": {
-                    "order_type": position.order_type,
-                    "price_side": self._execution_model.entry_price_side,
-                    "timestamp": position.entry_time,
-                    "price": position.entry_price,
-                },
-                **dict(getattr(position, "meta", {}) or {}),
+                "entry_fill": entry_fill,
+                **position_meta,
             },
             tags=["native"],
         )
@@ -2826,7 +3119,7 @@ class TradeEngine:
     ) -> bool:
         """Whether a dead signal key carries executable (non-NaN) values.
 
-        Key presence alone is not enough: an all-NaN ``entry_stop`` column
+        Key presence alone is not enough: an all-NaN dead column
         executes nothing, so it is inert like any other unused series. The
         check inspects the values ``generate_signals`` actually published —
         the signals frame for Series output, the indicators dict for
@@ -2881,7 +3174,7 @@ class TradeEngine:
             f"Strategy {self.config.strategy_name} publishes signal keys no "
             "engine executes: "
             + ", ".join(violating)
-            + " — only the removed vectorbt adapter honoured them (#484)"
+            + " — no supported engine honours them"
         )
 
     def _build_indicator_series(
@@ -3074,6 +3367,18 @@ class TradeEngine:
                 )
                 next_emit = i + step_bars
 
+        # #525: pending entries still resting at end of data expire with the
+        # run — count them so the stats show every order's fate.
+        if self.pending_orders:
+            self._pending_entry_stats["expired"] += sum(
+                1 for order in self.pending_orders if order.order_type != OrderType.MARKET
+            )
+            self.pending_orders = [
+                order
+                for order in self.pending_orders
+                if order.order_type == OrderType.MARKET
+            ]
+
         if self.positions:
             last_row = frame.iloc[-1]
             if self._pending_signal_exit:
@@ -3086,4 +3391,6 @@ class TradeEngine:
             self._close_position(last_row, total_bars - 1, reason="end_of_data")
             self._update_equity(last_row, total_bars - 1)
 
-        return self._build_result()
+        result = self._build_result()
+        result.stats["pending_entry_orders"] = dict(self._pending_entry_stats)
+        return result

@@ -44,17 +44,18 @@ ONE_LOWER_SPELLINGS = contract.ONE_LOWER_SPELLINGS
 def native_unsupported_signal_key_errors(path: str) -> list[str]:
     """Signal keys no supported engine executes, detected statically (#484).
 
-    ``entry_stop`` (the D2-strict stop-entry fill) was only ever run by the
-    removed vectorbt adapter. Native ignores it, so a strategy publishing it
-    would silently produce the wrong trade set — refuse instead, mirroring
-    the matrix queue runner's exclusion. ``atr*`` keys are NOT refused: the
-    native engine sizes risk from them exactly like the removed adapter did.
+    ``entry_stop`` was refused here until #525: the native engine now honours
+    it as a pending stop-entry level, so the dead-key set
+    (``VECTORBT_ONLY_SIGNAL_KEYS``) is currently empty and this scan only
+    guards future engine-unsupported keys. ``atr*`` keys are NOT refused:
+    the native engine sizes risk from them exactly like the removed adapter
+    did.
 
     The static scan refuses on key *presence* — it cannot see values, so an
-    all-NaN ``entry_stop`` column is refused here even though the runtime
-    backstop in ``TradeEngine.run`` would treat it as inert. That
-    fail-closed asymmetry is deliberate: a strategy that publishes the key
-    at all is almost certainly relying on it.
+    all-NaN dead column is refused here even though the runtime backstop in
+    ``TradeEngine.run`` would treat it as inert. That fail-closed asymmetry
+    is deliberate: a strategy that publishes a dead key at all is almost
+    certainly relying on it.
     """
     strategy_path = Path(path)
     dead_keys = engine_dead_signal_keys_for_path(strategy_path)

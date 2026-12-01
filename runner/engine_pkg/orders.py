@@ -26,6 +26,11 @@ class Order:
     quantity: float
     limit_price: float | None = None
     stop_price: float | None = None
+    # Pending-entry lifecycle (#525): the order may fill on bars
+    # ``created_index < i <= expires_index`` and on bars whose timestamp is
+    # before ``expires_time``; either bound expiring drops the order.
+    expires_index: int | None = None
+    expires_time: Any = None
     stop_loss: float | None = None
     stop_distance: float | None = None
     take_profit: float | None = None

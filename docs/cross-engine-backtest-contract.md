@@ -79,6 +79,55 @@ parent Cleanup 16 record.
   records `signal_timestamp`, `fill_timestamp`, `fill_delay_seconds` and
   `slippage_bps` so the difference stays auditable.
 
+### Pending entry orders (stop/limit entries, #525)
+
+A native entry signal may rest as a pending order instead of filling at the
+next open. The signal contract, all optional except `entries`:
+
+- `entry_order_type`: `"market"` (default), `"stop"` or `"limit"`,
+  case-insensitive. An explicit `entry_stop` level with no explicit type
+  implies `"stop"` — the vectorbt-era spelling `entry_stop` maps to a stop
+  entry at that level (maintainer decision on #511: MT5 parity).
+- `entry_price`: the pending level for `stop`/`limit`. `entry_stop` is the
+  stop-only legacy alias; `entry_price` wins when both are usable. A pending
+  type without a usable level refuses loudly.
+- `entry_expiry_bars`: whole number ≥ 1 — the order dies after N bars.
+  `entry_expiry_time`: ISO 8601 timestamp — the order dies at the first bar
+  whose timestamp reaches it. Both may be given (earliest wins); MARKET
+  orders ignore expiry.
+
+Fill semantics:
+
+- A pending order may **never fill on its creation bar** — the earliest fill
+  is the next bar (`i > created_index`), same guard as MARKET orders.
+- A buy stop/limit triggers and fills on the **ask** side of the bar; a sell
+  on the **bid** — on a two-sided frame the ask/bid ranges, on a one-sided
+  frame the canonical range (ask = bid, or bid + `spread_price_col`).
+- STOP fills at the level on an intrabar touch, or at the bar's open on the
+  order's side when the open gaps through (`max(open_ask, stop)` LONG /
+  `min(open_bid, stop)` SHORT — the 2026-11-13 gap rule).
+- LIMIT fills at the level, or at the open when the open is **better** than
+  the level (a buy limit marketable below its price fills at the ask open;
+  symmetric for sells) — favourable price improvement, never a worse fill.
+- STOP_LIMIT keeps the existing trigger+limit same-bar rule.
+- A fill bar can also carry the position's SL/TP: the A-H1 scoped
+  `_check_stops` re-check covers positions opened by a pending fill, so
+  same-bar entry + protective exit resolves through the §3 intrabar rules.
+
+Lifecycle:
+
+- **One pending entry per symbol and side.** A new pending signal replaces
+  the resting same-side pending order (the old one counts `cancelled`); an
+  entry signal in the opposite direction cancels every resting pending
+  entry. MARKET orders never replace a same-side pending order.
+- Sizing at creation is only an estimate computed against the pending
+  level; `_fill_pending_orders` re-sizes at the actual fill price.
+- Reporting: `Position.order_type` carries `"stop"`/`"limit"`,
+  `position.meta["entry_requested_price"]` records the requested level next
+  to the realised `entry_price`, and `result.stats["pending_entry_orders"]`
+  counts `filled` / `expired` / `cancelled` (end-of-data drains still-resting
+  orders into `expired`).
+
 ### Protective exits (stop-loss / take-profit)
 
 - Trigger sides: a LONG stop triggers when `low <= stop`; a LONG take-profit
@@ -678,7 +727,7 @@ behavior**, not a bug to be fixed by silently changing one engine:
 
 | Engine | Model | Meaning |
 |---|---|---|
-| native | next-bar-open | Signal on bar *N* — entry **and** market signal exit — fills at bar *N+1* open (2026-11-13); protective exits evaluated per bar, filling at the level on a touch and at the open on a gap. `exit_order_type="level"` exits fill at their level on the signal bar (§2). |
+| native | next-bar-open | Signal on bar *N* — entry **and** market signal exit — fills at bar *N+1* open (2026-11-13); `stop`/`limit` entry signals instead rest as pending orders that fill at their level (or the open on a gap / better open) from bar *N+1* on, per the pending-entry contract (§1, #525). Protective exits evaluated per bar, filling at the level on a touch and at the open on a gap. `exit_order_type="level"` exits fill at their level on the signal bar (§2). |
 | signal-replay | same-bar-close | External signal payloads fill at the signal bar's close (entries and signal exits alike); slippage/delay recorded in `trade.meta`. Protective exits fill at the level on a touch and at the open on a gap. |
 | pynecore | post-hoc restatement | Pine execution produces exit prices that are then *recontained* to the recorded protective levels. |
 
@@ -761,6 +810,11 @@ as `sharpe_ratio_reported`, and the platform artifact's mark-to-market
 Sharpe is kept as `sharpe_ratio_mtm`. Because both sides now run the same
 formula on the same curve shape, identical trade lists give identical
 parity Sharpes; the trade list remains the primary parity evidence.
+
+Engine-specific extras ride on top of the canonical set (never replacing
+it): native additionally publishes `stats["pending_entry_orders"]` with
+`filled` / `expired` / `cancelled` counts for pending stop/limit entries
+(§1, #525).
 
 ## 7. `total_bars`
 

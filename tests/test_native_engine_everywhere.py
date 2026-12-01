@@ -208,14 +208,9 @@ def _write_strategy(path: Path, body: str) -> None:
     path.write_text(body, encoding="utf-8")
 
 
-def test_native_run_refuses_vectorbt_only_signal_keys(tmp_path: Path):
-    """A strategy emitting ``entry_stop`` has no faithful engine left (#484).
-
-    The removed vectorbt adapter was the only engine that executed the
-    D2-strict stop-entry fill; native ignores the key, so running such a
-    strategy would silently produce the wrong trade set. The adapter must
-    refuse loudly on every path that reaches it.
-    """
+def test_native_run_accepts_entry_stop_signal_key(tmp_path: Path):
+    """``entry_stop`` is honoured: the native engine maps it to a pending
+    stop entry order (#525), so the #484 refusal no longer fires."""
     from runner.engines.native_adapter import NativeAdapter
 
     strategy = tmp_path / "entry_stop_strategy.py"
@@ -228,12 +223,11 @@ def test_native_run_refuses_vectorbt_only_signal_keys(tmp_path: Path):
         "    indicators = {'entry_stop': pd.Series(0.0, index=df.index)}\n"
         "    return entries, exits, indicators, []\n",
     )
-    config = make_backtest_config(start_date="2024-01-01", end_date="2024-01-10")
     adapter = NativeAdapter()
     strategy_path = str(strategy)
 
-    with pytest.raises(ValueError, match="entry_stop"):
-        adapter.run(config, strategy_path)
+    result = adapter.run(_native_run_config(tmp_path), strategy_path)
+    assert result.trades == []
 
 
 def test_native_run_accepts_atr_sizing_keys(tmp_path: Path):
@@ -260,9 +254,9 @@ def test_native_run_accepts_atr_sizing_keys(tmp_path: Path):
     assert result.trades == []
 
 
-def test_native_run_refuses_dynamically_built_dead_signal_keys(tmp_path: Path):
-    """Runtime backstop: a computed ``entry_stop`` key bypasses the static
-    AST scan but is still refused when ``generate_signals`` returns it."""
+def test_native_run_accepts_dynamically_built_entry_stop_key(tmp_path: Path):
+    """A computed ``entry_stop`` key bypasses the static scan and is honoured
+    at runtime like any other pending-entry signal (#525)."""
     from runner.engines.native_adapter import NativeAdapter
 
     strategy = tmp_path / "dynamic_entry_stop.py"
@@ -291,8 +285,8 @@ def test_native_run_refuses_dynamically_built_dead_signal_keys(tmp_path: Path):
     adapter = NativeAdapter()
     strategy_path = str(strategy)
 
-    with pytest.raises(ValueError, match="entry_stop"):
-        adapter.run(config, strategy_path)
+    result = adapter.run(config, strategy_path)
+    assert result.trades == []
 
 
 def _native_run_config(tmp_path: Path):
@@ -310,8 +304,8 @@ def _native_run_config(tmp_path: Path):
     )
 
 
-def test_native_run_refuses_dead_keys_in_dataframe_output(tmp_path: Path):
-    """DataFrame-returning strategies get the same runtime backstop (#484)."""
+def test_native_run_accepts_entry_stop_in_dataframe_output(tmp_path: Path):
+    """DataFrame-returning strategies get the same honouring (#525)."""
     from runner.engines.native_adapter import NativeAdapter
 
     strategy = tmp_path / "df_entry_stop.py"
@@ -330,15 +324,12 @@ def test_native_run_refuses_dead_keys_in_dataframe_output(tmp_path: Path):
     config = _native_run_config(tmp_path)
     strategy_path = str(strategy)
 
-    with pytest.raises(ValueError, match="entry_stop"):
-        adapter.run(config, strategy_path)
+    result = adapter.run(config, strategy_path)
+    assert result.trades == []
 
 
-def test_native_run_static_scan_refuses_all_nan_entry_stop(tmp_path: Path):
-    """Deliberate asymmetry: the static scan refuses ``entry_stop`` on key
-    *presence* (it cannot see values), while the runtime backstop accepts an
-    all-NaN column as inert. Fail-closed — a strategy publishing the key at
-    all is almost certainly relying on it."""
+def test_native_run_accepts_all_nan_entry_stop(tmp_path: Path):
+    """An all-NaN ``entry_stop`` column is inert and runs cleanly (#525)."""
     from runner.engines.native_adapter import NativeAdapter
 
     strategy = tmp_path / "nan_entry_stop.py"
@@ -355,8 +346,8 @@ def test_native_run_static_scan_refuses_all_nan_entry_stop(tmp_path: Path):
     config = _native_run_config(tmp_path)
     strategy_path = str(strategy)
 
-    with pytest.raises(ValueError, match="entry_stop"):
-        adapter.run(config, strategy_path)
+    result = adapter.run(config, strategy_path)
+    assert result.trades == []
 
 
 def test_native_run_accepts_dynamically_built_atr_key(tmp_path: Path):
@@ -380,12 +371,11 @@ def test_native_run_accepts_dynamically_built_atr_key(tmp_path: Path):
     assert result.trades == []
 
 
-def test_native_run_refuses_dead_key_only_when_it_carries_values(tmp_path: Path):
-    """The runtime backstop checks values, not just key presence (#484).
+def test_native_run_accepts_valued_entry_stop_key(tmp_path: Path):
+    """A valued ``entry_stop`` indicator is honoured, not refused (#525).
 
-    An all-NaN ``entry_stop`` column executes nothing, so ``run`` accepts
-    it; the same key with real values is refused. (The static scan cannot
-    see values and still refuses the key up front on adapter runs.)
+    The dead-key set is now empty, so the runtime backstop never fires for
+    ``entry_stop`` — all-NaN and valued columns both run.
     """
     from runner.engine_pkg.trading_engine import TradeEngine
 
@@ -405,12 +395,24 @@ def test_native_run_refuses_dead_key_only_when_it_carries_values(tmp_path: Path)
         entries = pd.Series(False, index=df.index)
         exits = pd.Series(False, index=df.index)
         dead = "entry" + "_stop"
-        return entries, exits, {dead: pd.Series(float("nan"), index=df.index)}, []
+        return entries, exits, {dead: pd.Series(1.0, index=df.index)}, []
 
     result = engine.run(frame, strategy_fn)
     assert result.trades == []
 
-    engine2 = TradeEngine(
+
+def test_dead_key_refusal_still_fires_for_registry_keys(monkeypatch):
+    """The refusal machinery is retained for future dead keys: patching the
+    registry back to refusing ``entry_stop`` restores the ValueError."""
+    import shared.strategy_registry as registry
+    from runner.engine_pkg.trading_engine import TradeEngine
+
+    monkeypatch.setattr(
+        registry, "VECTORBT_ONLY_SIGNAL_KEYS", frozenset({"entry_stop"})
+    )
+
+    frame = _two_sided_frame()
+    engine = TradeEngine(
         make_backtest_config(
             start_date="2024-01-02",
             end_date="2024-01-05",
@@ -421,14 +423,14 @@ def test_native_run_refuses_dead_key_only_when_it_carries_values(tmp_path: Path)
         symbol="EURUSD",
     )
 
-    def valued_strategy_fn(df, params):
+    def strategy_fn(df, params):
         entries = pd.Series(False, index=df.index)
         exits = pd.Series(False, index=df.index)
         dead = "entry" + "_stop"
         return entries, exits, {dead: pd.Series(1.0, index=df.index)}, []
 
     with pytest.raises(ValueError, match="entry_stop"):
-        engine2.run(frame, valued_strategy_fn)
+        engine.run(frame, strategy_fn)
 
 
 def test_normalize_strategy_output_does_not_refuse_dead_signal_keys():
