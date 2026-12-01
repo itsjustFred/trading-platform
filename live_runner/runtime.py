@@ -193,6 +193,10 @@ def install_runtime(runtime: DaemonRuntime) -> None:
     start for its ``active_shutdown`` swap/restore while every other reader
     resolves ``current_runtime()`` at use, so a mid-run swap would split the
     submission gate across two coordinators.
+
+    Lock order: ``_RUNTIME_LOCK`` may be held while acquiring a runtime's
+    ``_run_count_lock`` (``run_is_active``, ``begin_run``), never the reverse.
+    Callers must not hold ``_run_count_lock`` while calling this.
     """
     if not isinstance(runtime, DaemonRuntime):
         raise TypeError(

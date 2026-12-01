@@ -284,7 +284,10 @@ def initialize_runtime() -> None:
     listed above, so the obligation lives here until the guard learns to
     enumerate. Keep it cheap and idempotent - do NOT add non-idempotent
     startup work (alert sink installs, DB connects, thread spawns) here;
-    that belongs in ``run_daemon``/``main``.
+    that belongs in ``run_daemon``/``main``. ``ensure_runtime`` keeps an
+    already-installed runtime, so production entry points must not
+    pre-install one - a foreign runtime's coordinator and auth-block state
+    would leak into this process (tests isolate via the conftest fixture).
     """
     # ``ensure_log_dir`` restores the fail-fast the old import-time
     # ``get_logger`` mkdir gave: a bad LOG_DIR raises here at startup rather
