@@ -584,6 +584,30 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
 
     # No live_runner module may import ``_RUNTIME`` from live_runner.runtime -
     # only that module may bind it. ``runtime.py`` itself is exempt.
+    runtime_call_names = {"current_runtime", "begin_run_current"}
+
+    def module_level_calls(node: ast.AST, names: set[str]) -> list[int]:
+        hits: list[int] = []
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name)
+                and child.func.id in names
+            ):
+                hits.append(child.lineno)
+            hits.extend(module_level_calls(child, names))
+        return hits
+
+    def value_calls_runtime(value: ast.AST | None) -> bool:
+        return value is not None and any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in runtime_call_names
+            for node in ast.walk(value)
+        )
+
     live_runner_dir = Path(daemon.__file__).resolve().parent
     for source in sorted(live_runner_dir.glob("*.py")):
         if source.name == "runtime.py":
@@ -608,24 +632,30 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
         # ``current_runtime()`` must be resolved per use, never bound at
         # module or class scope where it would cache a stale runtime after an
         # ``install_runtime`` replacement. Calls inside functions are fine.
-        def module_level_calls(node: ast.AST, names: set[str]) -> list[int]:
-            hits: list[int] = []
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    continue
-                if (
-                    isinstance(child, ast.Call)
-                    and isinstance(child.func, ast.Name)
-                    and child.func.id in names
-                ):
-                    hits.append(child.lineno)
-                hits.extend(module_level_calls(child, names))
-            return hits
-
-        cached = module_level_calls(
-            mod_tree, {"current_runtime", "begin_run_current"}
-        )
+        cached = module_level_calls(mod_tree, runtime_call_names)
         assert cached == [], f"{source.name}: module-level runtime resolve {cached}"
+
+        # Storing the resolved runtime on an attribute
+        # (``self._runtime = current_runtime()``) caches it just as badly -
+        # the reference survives an ``install_runtime`` replacement. Locals
+        # resolved per call are fine.
+        bad_attr_caches = []
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+                value = node.value
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+                value = node.value
+            else:
+                continue
+            if value_calls_runtime(value) and any(
+                isinstance(target, ast.Attribute) for target in targets
+            ):
+                bad_attr_caches.append(node.lineno)
+        assert bad_attr_caches == [], (
+            f"{source.name}: runtime cached on attribute {bad_attr_caches}"
+        )
 
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:

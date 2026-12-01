@@ -5627,7 +5627,7 @@ async def _run_daemon_locked(
     # between the resolve and the mark. The run keeps this object for its
     # whole lifetime: the ``active_shutdown`` swap and its restore in
     # ``finally`` must hit the same object.
-    runtime = begin_run_current()
+    runtime, run_token = begin_run_current()
     shutdown = shutdown if shutdown is not None else runtime.shutdown
     try:
         # The submission gate must follow the coordinator this run drains on.
@@ -5798,7 +5798,7 @@ async def _run_daemon_locked(
             # ``request`` or ``cancel`` - can leave the gate on a stale
             # injected coordinator or the run marked live (G28 pre-mortem).
             runtime.active_shutdown = runtime.shutdown
-            runtime.end_run()
+            runtime.end_run(run_token)
         logger.info(
             "Stopping live daemon",
             extra={

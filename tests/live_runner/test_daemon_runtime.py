@@ -131,23 +131,24 @@ def test_install_runtime_refuses_a_mid_run_replacement(
     monkeypatch.setattr(runtime_module, "_RUNTIME", None)
     active = DaemonRuntime()
     install_runtime(active)
-    active.begin_run()
+    token = active.begin_run()
     with pytest.raises(RuntimeError, match="install_runtime"):
         install_runtime(DaemonRuntime())
     # Re-installing the same object changes nothing and is allowed.
     install_runtime(active)
     assert current_runtime() is active
-    active.end_run()
+    active.end_run(token)
     replacement = DaemonRuntime()
     install_runtime(replacement)
     assert current_runtime() is replacement
 
-    # A desynced count cannot wedge the guard: end_run clamps at zero (it
-    # runs in a finally and must never raise) and an already-active incoming
+    # A desynced count cannot wedge the guard: end_run ignores a token that
+    # was never begun (or already ended) and an already-active incoming
     # runtime is refused too.
-    replacement.end_run()
-    replacement.end_run()
-    assert replacement.active_run_count == 0
+    active.end_run(token)  # already ended: ignored, count stays consistent
+    assert active.active_run_count == 0
+    active.end_run(object())  # foreign token: ignored
+    assert active.active_run_count == 0
     busy = DaemonRuntime()
     busy.begin_run()
     with pytest.raises(RuntimeError, match="install_runtime"):

@@ -71,9 +71,12 @@ class DaemonRuntime:
         ] = weakref.WeakKeyDictionary()
         # ``run_daemon`` brackets a run with ``begin_run``/``end_run`` so
         # ``install_runtime`` can refuse a mid-run replacement (G28). The
-        # lock makes the check in ``install_runtime`` race-free.
+        # lock makes the check in ``install_runtime`` race-free, and each
+        # ``begin_run`` returns a token only that run's ``end_run`` accepts,
+        # so a stray second ``end_run`` cannot desync the count.
         self.active_run_count = 0
         self._run_count_lock = threading.Lock()
+        self._run_tokens: set[object] = set()
 
     # -- cTrader auth block ----------------------------------------------------
 
@@ -139,20 +142,31 @@ class DaemonRuntime:
 
     # -- run bracket -------------------------------------------------------------
 
-    def begin_run(self) -> None:
-        """Mark a daemon run live; ``install_runtime`` refuses until ``end_run``."""
+    def begin_run(self) -> object:
+        """Mark a daemon run live; returns the token ``end_run`` must present.
+
+        ``install_runtime`` refuses replacements until the matching
+        ``end_run`` brings the count back to zero.
+        """
+        token = object()
         with self._run_count_lock:
             self.active_run_count += 1
+            self._run_tokens.add(token)
+        return token
 
-    def end_run(self) -> None:
-        """Mark the run finished; re-allows ``install_runtime``.
+    def end_run(self, token: object) -> None:
+        """End the run ``begin_run`` marked with ``token``.
 
-        Clamped at zero and never raises: it runs in ``run_daemon``'s exit
-        ``finally``, where an exception would mask the run's own outcome. A
-        desynced count (a second ``end_run``) must not wedge the guard.
+        A token that was never begun (or already ended) is ignored, so a
+        stray second ``end_run`` cannot drive the count negative or free the
+        guard while a run is still live. Never raises: it runs in
+        ``run_daemon``'s exit ``finally``, where an exception would mask the
+        run's own outcome.
         """
         with self._run_count_lock:
-            self.active_run_count = max(0, self.active_run_count - 1)
+            if token in self._run_tokens:
+                self._run_tokens.discard(token)
+                self.active_run_count = max(0, self.active_run_count - 1)
 
     def run_is_active(self) -> bool:
         """Whether a run is live (read under the same lock as the updates)."""
@@ -231,7 +245,7 @@ def current_runtime() -> DaemonRuntime:
     return _RUNTIME
 
 
-def begin_run_current() -> DaemonRuntime:
+def begin_run_current() -> tuple[DaemonRuntime, object]:
     """Resolve the installed runtime and mark a run live, atomically.
 
     ``run_daemon`` uses this so the resolve and ``begin_run`` cannot be split
@@ -239,7 +253,8 @@ def begin_run_current() -> DaemonRuntime:
     the same lock ``install_runtime`` holds while it checks
     ``run_is_active``. Lock order is always ``_RUNTIME_LOCK`` then the
     runtime's ``_run_count_lock`` - ``begin_run``/``end_run``/``run_is_active``
-    never take ``_RUNTIME_LOCK``, so no cycle exists.
+    never take ``_RUNTIME_LOCK``, so no cycle exists. Returns the runtime and
+    the run token ``end_run`` must present.
     """
     with _RUNTIME_LOCK:
         if _RUNTIME is None:
@@ -249,5 +264,4 @@ def begin_run_current() -> DaemonRuntime:
                 "live_runner.daemon.initialize_runtime() first"
             )
         runtime = _RUNTIME
-        runtime.begin_run()
-        return runtime
+        return runtime, runtime.begin_run()
