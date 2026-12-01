@@ -141,7 +141,18 @@ class CTraderConnectionLostError(ConnectionError):
     """
 
 
-class _PendingCloseFillRetentionError(ValueError):
+class _BudgetFreeFillRetentionError(ValueError):
+    """Base for fill retentions that must not spend the retry budget.
+
+    ``listen_executions`` parks these in ``_unresolved_execution_events`` and
+    requeues them on each paced reconciliation pass WITHOUT counting against
+    ``EXECUTION_RETRY_LIMIT``: the cause is expected to outlive the budget
+    many times over, and a budgeted requeue would crash-loop the listener -
+    delaying every other fill on the account.
+    """
+
+
+class _PendingCloseFillRetentionError(_BudgetFreeFillRetentionError):
     """A position-close fill retained while its own close submit is unresolved.
 
     Subclasses ``ValueError`` so every existing retain-for-reconciliation
@@ -151,6 +162,17 @@ class _PendingCloseFillRetentionError(ValueError):
     (an unknown-outcome submit), and a budgeted requeue would crash-loop the
     listener - delaying every other fill on the account - for that whole
     window.
+    """
+
+
+class _PositionOrdersUnreadableRetentionError(_BudgetFreeFillRetentionError):
+    """A position-close fill retained while the broker's order list is unreadable.
+
+    ``_try_record_position_close`` flags the deal ``position_orders_unreadable``
+    - a transient broker-read failure the reconcile pass already retries - and
+    raises this so the listener parks the event budget-free instead of
+    spending ``EXECUTION_RETRY_LIMIT``: every SL/TP close now reaches this
+    path (#519), and a flapping order-list read must not end the listener.
     """
 
 
@@ -241,10 +263,11 @@ UNRESOLVED_EXECUTION_EVENT_LIMIT = 1000
 #: above the reconciliation cadence so an ordinary in-flight submit cannot
 #: outlive it.
 _PENDING_CLOSE_POSITION_TTL_SECONDS = 3600.0
-#: How often a parked pending-close fill triggers a reconciliation pass while
-#: its submit's mark is still live. Budget-free parking would otherwise never
-#: re-arm the pass that can recover the close's broker order id.
-_PENDING_CLOSE_FILL_RECONCILE_SECONDS = 30.0
+#: How often a parked budget-free fill triggers a reconciliation pass while
+#: its cause is still live. Budget-free parking would otherwise never re-arm
+#: the pass that can resolve it (recover a close's broker order id, retry an
+#: unreadable position-order list).
+_BUDGET_FREE_FILL_RECONCILE_SECONDS = 30.0
 #: Sentinel queued on ``_execution_queue`` to wake ``listen_executions`` for a
 #: pending broker reconciliation instead of letting it sleep out the 30 s
 #: ``queue.get`` timeout. Never a real execution payload.
@@ -1597,7 +1620,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # requeued after a reconciliation pass WITHOUT spending the retry
         # budget: the pending mark can live up to the TTL, and a budgeted
         # requeue would crash-loop the listener for that whole window.
-        self._pending_close_fill_event_ids: set[int] = set()
+        self._budget_free_fill_event_ids: set[int] = set()
         # #80: order id -> upper symbol name (for order-only fills whose
         # payload carries no symbolId).
         self._order_id_to_symbol: dict[int, str] = {}
@@ -4040,7 +4063,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if had_pending_execution_work:
             self._reconciliation_required = True
             self._reconciliation_retry_at = 0.0
-        self._pending_close_fill_event_ids.clear()
+        self._budget_free_fill_event_ids.clear()
         self._terminal_auth_failure_reason = ""
         self._terminal_auth_failure_code = ""
         # A deliberate disconnect leaves the same in-flight requests pending
@@ -6540,10 +6563,19 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # order-id fallback and then the broker-close path, which resolves
             # the position's real opener and books the same synthetic close
             # signal the reconnect reconcile would.
-            signal_id = await self._position_close_exit_claim(
-                signal_id,
-                position_id=self._position_id_from_payload(order, deal),
-            )
+            # Order identity comes first (#519 review): on a NETTED book our
+            # own entry in the opposite direction reduces the open position,
+            # so its deal legitimately carries closePositionDetail - but the
+            # fill's order id IS that entry's own order, so it is the entry's
+            # fill, not a broker-side close to reroute.
+            position_id = self._position_id_from_payload(order, deal)
+            if not await self._resolved_signal_owns_fill_order(
+                signal_id, order_id=order_id
+            ):
+                signal_id = await self._position_close_exit_claim(
+                    signal_id,
+                    position_id=position_id,
+                )
         if signal_id is None:
             # A ClosePositionReq has no clientOrderId of ours: the fill's id
             # is SDK-assigned, so the broker order id the submit persisted is
@@ -7156,7 +7188,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
         ``True`` means the event is handled (booked or already recorded) and may
         be acknowledged; ``False`` leaves the caller's retain-for-reconciliation
-        path in charge.
+        path in charge. A ``position_orders_unreadable`` cause raises
+        ``_PositionOrdersUnreadableRetentionError`` instead: it is transient
+        and the reconcile pass already retries it, so the listener parks the
+        event budget-free rather than spending ``EXECUTION_RETRY_LIMIT`` on a
+        flapping broker read (#519 review).
         """
         if not self._event_is_position_close(order, deal):
             return False
@@ -7183,6 +7219,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             self._flag_ledger_reconciliation(
                 symbol, cause, {**base_detail, "position_id": position_id}
             )
+            if cause == "position_orders_unreadable":
+                raise _PositionOrdersUnreadableRetentionError(
+                    "cTrader position-close fill retained while the position's "
+                    "order list is unreadable; parked for reconciliation."
+                )
             return False
         dedupe_key = self._broker_close_dedupe_key(deal)
         if dedupe_key is None:
@@ -8461,6 +8502,42 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 return False
         return True
 
+    async def _resolved_signal_owns_fill_order(
+        self, signal_id: UUID, *, order_id: int | None
+    ) -> bool:
+        """Whether the fill's broker order id proves the resolved signal owns it.
+
+        Order identity, not the close marker, decides who a position-close
+        fill belongs to (#519 review): on a NETTED book our own entry in the
+        opposite direction reduces the open position, so its deal legitimately
+        carries ``closePositionDetail`` - and rerouting it to the broker-close
+        path would book that entry fill as a synthetic close of another
+        deployment's parent. The ``clientOrderId``-resolved signal stays the
+        owner whenever the fill's order id IS that signal's own order: the
+        in-memory submit map first, then the persisted ``broker_order_id`` -
+        and a persisted match only counts for a signal on THIS account,
+        because broker order ids are only unique per account. Any other
+        order id - including a broker-created SL/TP order echoing the entry's
+        ``clientOrderId`` - keeps the reroute to the exit claim and then the
+        broker-close path.
+        """
+        if order_id is None:
+            return False
+        mapped = self._order_id_to_signal_id.get(order_id)
+        if mapped is not None:
+            return mapped == str(signal_id)
+        persisted_order_id = await asyncio.to_thread(
+            get_live_signal_broker_order_id, str(signal_id)
+        )
+        if persisted_order_id != str(order_id):
+            return False
+        account_id = await asyncio.to_thread(
+            get_live_signal_account_id, str(signal_id)
+        )
+        return account_id is not None and str(account_id) == str(
+            self.account_config_id
+        )
+
     async def _position_close_exit_claim(
         self, signal_id: UUID, *, position_id: int | None
     ) -> UUID | None:
@@ -8476,6 +8553,14 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         account may claim the fill. Anything else returns ``None`` so the
         caller takes the exit order-id fallback and then the broker-close
         path, which resolves the position's real opener.
+
+        In practice the positive branch cannot trigger on cTrader today:
+        exit signals are submitted as ``ProtoOAClosePositionReq``, which
+        carries no ``clientOrderId`` of ours, so a ``clientOrderId`` never
+        resolves to one. The claim stays anyway - it is the shared predicate
+        ``_exit_signal_uuid_for_order_id`` also relies on, and a future
+        client-order-id-bearing exit path must not silently bypass the
+        account/exit/position checks.
         """
         resolved = str(signal_id)
         if not await self._exit_metadata_allows_position_close_claim(
@@ -8560,7 +8645,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if marks:
             return
         self._pending_close_positions.pop(position_id, None)
-        if self._pending_close_fill_event_ids:
+        if self._budget_free_fill_event_ids:
             self._reconciliation_required = True
             self._reconciliation_retry_at = 0.0
 
@@ -8745,54 +8830,57 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
     def _ack_execution_event(self, event: Any) -> None:
         self._execution_retry_counts.pop(id(event), None)
-        self._pending_close_fill_event_ids.discard(id(event))
+        self._budget_free_fill_event_ids.discard(id(event))
 
-    def _park_pending_close_fill(self, event: Any) -> None:
-        """Park a fill retained for an in-flight close submit, budget-free.
+    def _park_budget_free_fill(self, event: Any, *, reason: str) -> None:
+        """Park a fill retained without spending the retry budget.
 
         The event waits in ``_unresolved_execution_events`` - the same deque
         every other retained fill uses - but never spends
-        ``EXECUTION_RETRY_LIMIT``: the pending mark can live up to the TTL
-        after an unknown-outcome submit, and a budgeted requeue would
-        crash-loop the listener (and delay every other fill on the account)
-        for that whole window. Reconciliation is re-armed on a paced interval
-        instead: each pass may recover the close's broker order id, clear the
-        mark, and requeue the event for attribution.
+        ``EXECUTION_RETRY_LIMIT``: its cause (an in-flight close submit, an
+        unreadable position-order list) can outlive the budget many times
+        over, and a budgeted requeue would crash-loop the listener (and
+        delay every other fill on the account). Reconciliation is re-armed
+        on a paced interval instead: each pass may resolve the cause -
+        recover the close's broker order id, retry the order-list read -
+        and requeue the event for attribution. ``reason`` names the cause
+        in the park log.
         """
         if len(self._unresolved_execution_events) >= UNRESOLVED_EXECUTION_EVENT_LIMIT:
             # Degenerate overflow: the deque is full, so fall back to the
             # budgeted path rather than dropping the fill.
             logger.warning(
-                "cTrader pending-close fill park overflowed the unresolved "
+                "cTrader budget-free fill park overflowed the unresolved "
                 "deque; falling back to the budgeted requeue",
                 extra={"data": {"account_id": self.ctid_trader_account_id}},
             )
             if not self._requeue_execution_event(event):
                 raise RuntimeError(
                     "cTrader execution event could not be requeued after "
-                    "pending-close retention; broker reconciliation is "
+                    "budget-free retention; broker reconciliation is "
                     "required."
                 )
             return
         self._reconciliation_required = True
         self._reconciliation_retry_at = (
-            time.monotonic() + _PENDING_CLOSE_FILL_RECONCILE_SECONDS
+            time.monotonic() + _BUDGET_FREE_FILL_RECONCILE_SECONDS
         )
         self._unresolved_execution_events.append(event)
-        self._pending_close_fill_event_ids.add(id(event))
+        self._budget_free_fill_event_ids.add(id(event))
         logger.info(
-            "cTrader close fill retained while its submit is unresolved; "
+            "cTrader position-close fill retained without retry budget; "
             "parked for reconciliation",
             extra={
                 "data": {
                     "account_id": self.ctid_trader_account_id,
+                    "reason": reason,
                     "unresolved_events": len(self._unresolved_execution_events),
                 }
             },
         )
 
-    def _requeue_pending_close_fill(self, event: Any) -> bool:
-        """Return a parked pending-close fill to the queue without spending budget."""
+    def _requeue_budget_free_fill(self, event: Any) -> bool:
+        """Return a parked budget-free fill to the queue without spending budget."""
         try:
             self._execution_queue.put_nowait(event)
         except asyncio.QueueFull:
@@ -8849,12 +8937,19 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 return
             except Exception as exc:  # except-kind: money-decision
                 if event is not None and isinstance(
-                    exc, _PendingCloseFillRetentionError
+                    exc, _BudgetFreeFillRetentionError
                 ):
-                    self._park_pending_close_fill(event)
+                    self._park_budget_free_fill(
+                        event,
+                        reason=(
+                            "its close submit is still in flight"
+                            if isinstance(exc, _PendingCloseFillRetentionError)
+                            else "the position's order list is unreadable"
+                        ),
+                    )
                     continue
                 if event is not None:
-                    self._pending_close_fill_event_ids.discard(id(event))
+                    self._budget_free_fill_event_ids.discard(id(event))
                 if event is not None and not self._requeue_execution_event(event):
                     raise RuntimeError(
                         "cTrader execution event exhausted its retry budget; "
@@ -8901,11 +8996,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             self._unresolved_execution_events.clear()
             still_unresolved: list[Any] = []
             for pending_event in unresolved:
-                if id(pending_event) in self._pending_close_fill_event_ids:
-                    # Parked for an in-flight close submit: requeue WITHOUT
-                    # spending the retry budget - the mark can outlive the
-                    # whole budget many times over.
-                    requeued = self._requeue_pending_close_fill(pending_event)
+                if id(pending_event) in self._budget_free_fill_event_ids:
+                    # Parked budget-free (in-flight close submit, unreadable
+                    # order list): requeue WITHOUT spending the retry budget -
+                    # the cause can outlive the whole budget many times over.
+                    requeued = self._requeue_budget_free_fill(pending_event)
                 else:
                     requeued = self._requeue_execution_event(pending_event)
                 if not requeued or any(
@@ -8921,14 +9016,14 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 # Forget ids of events that left the deque: an id() is only
                 # meaningful while its event object is still referenced, and
                 # a stale entry would budget-free-requeue an unrelated fill.
-                self._pending_close_fill_event_ids.intersection_update(
+                self._budget_free_fill_event_ids.intersection_update(
                     id(stored_event)
                     for stored_event in self._unresolved_execution_events
                 )
                 self._reconciliation_required = True
                 self._reconciliation_retry_at = time.monotonic() + backoff_seconds
                 return
-            self._pending_close_fill_event_ids.clear()
+            self._budget_free_fill_event_ids.clear()
             self._reconciliation_required = False
             self._reconciliation_retry_at = 0.0
 

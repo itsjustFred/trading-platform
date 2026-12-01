@@ -1101,9 +1101,9 @@ def test_an_unknown_outcome_close_submit_keeps_the_mark_and_parks_budget_free(
         asyncio.run(adapter._persist_execution_event(event))
 
     # What listen_executions does with that error: park, budget-free.
-    adapter._park_pending_close_fill(event)
+    adapter._park_budget_free_fill(event, reason="test")
     assert event in adapter._unresolved_execution_events
-    assert id(event) in adapter._pending_close_fill_event_ids
+    assert id(event) in adapter._budget_free_fill_event_ids
     assert adapter._reconciliation_required is True
     assert id(event) not in adapter._execution_retry_counts
 
@@ -1117,29 +1117,43 @@ def test_an_unknown_outcome_close_submit_keeps_the_mark_and_parks_budget_free(
 
     assert adapter._execution_queue.get_nowait() is event
     assert id(event) not in adapter._execution_retry_counts
-    assert adapter._pending_close_fill_event_ids == set()
+    assert adapter._budget_free_fill_event_ids == set()
     assert adapter._reconciliation_required is False
 
     # ``_ack_execution_event`` forgets a parked id as well: the id() is only
     # meaningful while the event is referenced, and a stale entry would
     # budget-free-requeue an unrelated fill that reuses the address.
-    adapter._pending_close_fill_event_ids.add(id(event))
+    adapter._budget_free_fill_event_ids.add(id(event))
     adapter._execution_retry_counts[id(event)] = 1
     adapter._ack_execution_event(event)
-    assert id(event) not in adapter._pending_close_fill_event_ids
+    assert id(event) not in adapter._budget_free_fill_event_ids
     assert id(event) not in adapter._execution_retry_counts
 
 
-def test_the_listener_parks_a_pending_close_fill_without_spending_budget(
-    database, monkeypatch
+@pytest.mark.parametrize(
+    "retention_error_name",
+    ["_PendingCloseFillRetentionError", "_PositionOrdersUnreadableRetentionError"],
+)
+def test_the_listener_parks_a_budget_free_fill_without_spending_budget(
+    database, monkeypatch, retention_error_name
 ) -> None:
-    """Should-fix 3 pin: ``listen_executions`` must recognise
-    ``_PendingCloseFillRetentionError`` and park the fill budget-free on a
-    paced reconcile - not requeue it against ``EXECUTION_RETRY_LIMIT`` (the
-    crash loop the mark's TTL would cause) and not run a full broker
+    """Should-fix 3 pin: ``listen_executions`` must recognise the budget-free
+    retention errors and park the fill budget-free on a paced reconcile - not
+    requeue it against ``EXECUTION_RETRY_LIMIT`` (the crash loop the mark's
+    TTL, or a flapping broker read, would cause) and not run a full broker
     reconcile on every iteration."""
     from live_runner import ctrader_adapter as module
-    from live_runner.ctrader_adapter import _PendingCloseFillRetentionError
+    from live_runner.ctrader_adapter import (
+        _PendingCloseFillRetentionError,
+        _PositionOrdersUnreadableRetentionError,
+    )
+
+    retention_error = {
+        "_PendingCloseFillRetentionError": _PendingCloseFillRetentionError,
+        "_PositionOrdersUnreadableRetentionError": (
+            _PositionOrdersUnreadableRetentionError
+        ),
+    }[retention_error_name]
 
     adapter = _adapter(database)
     adapter._connected = True
@@ -1152,9 +1166,8 @@ def test_the_listener_parks_a_pending_close_fill_without_spending_budget(
         nonlocal persist_calls
         assert received is event
         persist_calls += 1
-        raise _PendingCloseFillRetentionError(
-            "cTrader fill closes a position whose own close order is "
-            "still in flight; retaining the event for reconciliation."
+        raise retention_error(
+            "cTrader fill retained for reconciliation."
         )
 
     async def _reconcile(*, max_signals: int = 200) -> int:
@@ -1184,16 +1197,16 @@ def test_the_listener_parks_a_pending_close_fill_without_spending_budget(
     # mark's whole TTL.
     assert persist_calls == 1
     assert event in adapter._unresolved_execution_events
-    assert id(event) in adapter._pending_close_fill_event_ids
+    assert id(event) in adapter._budget_free_fill_event_ids
     assert adapter._execution_retry_counts == {}
     # Paced: the next reconcile is ~30 s out, so parking does not turn the
     # listener into one full broker reconcile per iteration.
     assert reconcile_calls == 0
     assert adapter._reconciliation_required is True
     assert (
-        module._PENDING_CLOSE_FILL_RECONCILE_SECONDS - 1.0
+        module._BUDGET_FREE_FILL_RECONCILE_SECONDS - 1.0
         < adapter._reconciliation_retry_at - started
-        <= module._PENDING_CLOSE_FILL_RECONCILE_SECONDS + 1.0
+        <= module._BUDGET_FREE_FILL_RECONCILE_SECONDS + 1.0
     )
 
 
@@ -1210,7 +1223,7 @@ def test_clearing_the_last_pending_mark_expedites_parked_fill_reconciliation(
     adapter._pending_close_positions[POSITION_ID] = {exit_id: time.monotonic()}
     event = _event(_sdk_closing_order(), _close_deal())
     adapter._unresolved_execution_events.append(event)
-    adapter._pending_close_fill_event_ids.add(id(event))
+    adapter._budget_free_fill_event_ids.add(id(event))
     adapter._reconciliation_required = True
     adapter._reconciliation_retry_at = time.monotonic() + 30.0
 
@@ -1224,7 +1237,7 @@ def test_clearing_the_last_pending_mark_expedites_parked_fill_reconciliation(
 def test_reconciliation_prunes_ids_of_parked_events_that_left_the_deque(
     database,
 ) -> None:
-    """A17 pin: ``_pending_close_fill_event_ids`` must only name events still
+    """A17 pin: ``_budget_free_fill_event_ids`` must only name events still
     in ``_unresolved_execution_events`` - a stale id would budget-free-requeue
     an unrelated fill that later reuses the address."""
     adapter = _adapter(database)
@@ -1235,7 +1248,7 @@ def test_reconciliation_prunes_ids_of_parked_events_that_left_the_deque(
     adapter._execution_queue = asyncio.Queue(maxsize=2)
     adapter._execution_queue.put_nowait(object())
     adapter._unresolved_execution_events.extend([parked, stuck])
-    adapter._pending_close_fill_event_ids.add(id(parked))
+    adapter._budget_free_fill_event_ids.add(id(parked))
     adapter._reconciliation_required = True
     adapter._reconciliation_retry_at = 0.0
 
@@ -1246,7 +1259,7 @@ def test_reconciliation_prunes_ids_of_parked_events_that_left_the_deque(
     asyncio.run(adapter._run_pending_reconciliation(2))
 
     assert list(adapter._unresolved_execution_events) == [stuck]
-    assert id(parked) not in adapter._pending_close_fill_event_ids
+    assert id(parked) not in adapter._budget_free_fill_event_ids
     assert adapter._reconciliation_required is True
 
 
@@ -2214,6 +2227,266 @@ def test_a_partial_stop_loss_close_books_only_the_closed_slice(database) -> None
         "ctrader:deal:9002",
     ]
     assert _reconciliation_flags(database) == []
+
+
+# ─── #519 review: order identity, account ownership, both arrival orders ──────────────────────
+
+
+def test_a_netted_book_entry_fill_carrying_close_detail_books_to_the_entry(
+    database,
+) -> None:
+    """Review B2: on a NETTED book our own entry in the opposite direction
+    reduces the open position, so its deal legitimately carries
+    ``closePositionDetail``. Order identity - not the close marker - decides
+    ownership: the fill's order id IS the entry's own broker order id, so it
+    books on the entry signal. Rerouting it to the broker-close path would
+    book deployment B's entry fill as a synthetic close of deployment A's
+    parent and leave B's entry looking unfilled. (The SL/TP echo - a
+    DIFFERENT order id - still takes the broker-close path:
+    ``test_a_stop_loss_close_echoing_the_entry_client_order_id_books_live``.)
+    """
+    import shared.database as db
+
+    entry_id = _persist_entry(database, qty=10.0)
+    # Deployment B's opposite-direction entry on the same netted book.
+    other_id = _persist_entry(
+        database, deployment_id=DEP_OTHER, action="sell", qty=4.0, order_id=556
+    )
+    adapter = _adapter(database)
+
+    order = _entry_order(other_id, order_id=556)
+    order.positionId = POSITION_ID
+    deal = _close_deal(order_id=556, volume=4.0, deal_id=9101)
+
+    asyncio.run(adapter._persist_execution_event(_event(order, deal)))
+
+    rows = _signal_execution_rows(database, other_id)
+    assert [row.dedupe_key for row in rows] == [
+        f"ctrader:test:entry:{other_id}",
+        "ctrader:deal:9101",
+    ]
+    # No synthetic broker-close row was created for either deployment.
+    assert _signal_execution_rows(database, db.broker_close_signal_id(other_id)) == []
+    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
+    assert _ledger(database) == pytest.approx(10.0)
+    assert _ledger(database, DEP_OTHER) == pytest.approx(-8.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_position_close_order_identity_checks_map_then_persisted_id(
+    database,
+) -> None:
+    """The identity check behind B2: the in-memory submit map wins, then the
+    persisted ``broker_order_id`` - and a persisted match only counts for a
+    signal on THIS account, since broker order ids are per-account
+    sequences."""
+    entry_id = _persist_entry(database, qty=10.0)  # persisted broker_order_id "555"
+    adapter = _adapter(database)
+    signal_uuid = UUID(entry_id)
+
+    # The in-memory map proves ownership for this session's submits even
+    # when the persisted id differs.
+    adapter._order_id_to_signal_id[999] = entry_id
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=999)
+        )
+        is True
+    )
+    # The persisted broker_order_id proves it once the map is empty (restart).
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(
+                signal_uuid, order_id=ENTRY_ORDER_ID
+            )
+        )
+        is True
+    )
+    # An order id nothing ties to the signal is not proof.
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=777)
+        )
+        is False
+    )
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=None)
+        )
+        is False
+    )
+    # An order id mapped to a DIFFERENT signal is not this signal's fill.
+    adapter._order_id_to_signal_id[778] = "00000000-0000-4000-8000-000000000000"
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=778)
+        )
+        is False
+    )
+    # A persisted id match on ANOTHER account's signal is not proof either.
+    foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
+    seed_live_deployments(database, [foreign_dep], account_id="ctrader-account-other")
+    foreign_id = _persist_entry(database, deployment_id=foreign_dep, order_id=777)
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(UUID(foreign_id), order_id=777)
+        )
+        is False
+    )
+
+
+def test_an_echoed_client_order_id_naming_a_foreign_exit_is_not_claimed(
+    database,
+) -> None:
+    """Review B3: the shared exit-claim predicate enforces account ownership
+    on the ``clientOrderId`` path too. An SL/TP close echoing the id of an
+    exit-only signal on ANOTHER account must not book there: it falls
+    through to the broker-close path against this position's real opener,
+    and the foreign ledger is untouched."""
+    import shared.database as db
+
+    foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
+    seed_live_deployments(database, [foreign_dep], account_id="ctrader-account-other")
+    foreign_exit = _persist_exit_signal(
+        database, deployment_id=foreign_dep, order_id=None
+    )
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _event(_sltp_closing_order(foreign_exit), _close_deal())
+        )
+    )
+
+    assert _signal_execution_rows(database, foreign_exit) == []
+    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _ledger(database, foreign_dep) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_another_accounts_exit_is_not_claimed_via_the_order_id_map(
+    database,
+) -> None:
+    """Review B3, #441 path: ``_order_id_to_signal_id`` resolving a close
+    fill's order id to an exit signal on ANOTHER account must not claim it
+    either - the account check lives inside the shared predicate, so the
+    in-memory map cannot bypass it."""
+    import shared.database as db
+
+    foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
+    seed_live_deployments(database, [foreign_dep], account_id="ctrader-account-other")
+    foreign_exit = _persist_exit_signal(
+        database,
+        deployment_id=foreign_dep,
+        order_id=None,
+        metadata_extra={"position_id": POSITION_ID},
+    )
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    # The strongest form of the claim short of a persisted broker_order_id.
+    adapter._order_id_to_signal_id[CLOSE_ORDER_ID] = foreign_exit
+
+    asyncio.run(
+        adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal()))
+    )
+
+    assert _signal_execution_rows(database, foreign_exit) == []
+    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_reconnect_first_then_the_stream_echo_is_booked_once(database) -> None:
+    """Review N1: the OTHER arrival order - ``reconcile_executions`` books
+    the SL/TP deal first, then the stream event carrying the echoed entry id
+    arrives. The dedupe key is shared, so the stream pass sees the close
+    already recorded: one row, no flag."""
+    import shared.database as db
+
+    entry_id = _persist_entry(database, qty=10.0)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    deal = _close_deal(timestamp_ms=now_ms)
+    adapter = _reconcilable_adapter(
+        database,
+        position_orders={POSITION_ID: [_entry_order(entry_id), _protection_order()]},
+        deal_list=[deal],
+        order_details={CLOSE_ORDER_ID: _closing_order()},
+        order_details_deals={CLOSE_ORDER_ID: [deal]},
+    )
+    asyncio.run(adapter.reconcile_executions())
+    assert _ledger(database) == pytest.approx(0.0)
+
+    # The same adapter now sees the stream event with the echoed entry id.
+    asyncio.run(
+        adapter._persist_execution_event(_event(_sltp_closing_order(entry_id), deal))
+    )
+
+    with db.get_session() as session:
+        rows = session.exec(
+            db.select(db.LiveExecutionModel).where(
+                db.LiveExecutionModel.dedupe_key == "ctrader:deal:9001"
+            )
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].signal_id == db.broker_close_signal_id(entry_id)
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
+
+
+def test_an_unreadable_position_order_list_parks_the_close_fill_budget_free(
+    database,
+) -> None:
+    """Review S2: every SL/TP close now takes the broker-close path, whose
+    position-order read can fail transiently. ``position_orders_unreadable``
+    is a RETRYABLE cause - the event parks budget-free like a pending-close
+    fill instead of spending ``EXECUTION_RETRY_LIMIT`` and killing the
+    listener on a flapping broker read."""
+    from live_runner.ctrader_adapter import (
+        _BudgetFreeFillRetentionError,
+        _PositionOrdersUnreadableRetentionError,
+    )
+
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    inner_send = adapter._send_request_with_refresh_retry
+
+    async def unreadable_order_list(request: Any, **kwargs: Any) -> Any:
+        if isinstance(request, _OrderListReq):
+            return object()
+        return await inner_send(request, **kwargs)
+
+    adapter._send_request_with_refresh_retry = unreadable_order_list  # type: ignore[assignment]
+
+    event = _event(_closing_order(), _close_deal())
+    with pytest.raises(_PositionOrdersUnreadableRetentionError) as excinfo:
+        asyncio.run(adapter._persist_execution_event(event))
+    assert isinstance(excinfo.value, _BudgetFreeFillRetentionError)
+
+    # Flagged once for the operator; nothing booked.
+    assert _ledger(database) == pytest.approx(10.0)
+    flags = _reconciliation_flags(database)
+    assert len(flags) == 1
+    assert flags[0]["detail"]["cause"] == "position_orders_unreadable"
+
+    # The listener parks it budget-free; a reconcile pass requeues it
+    # without spending EXECUTION_RETRY_LIMIT.
+    adapter._park_budget_free_fill(event, reason="test")
+    assert event in adapter._unresolved_execution_events
+    assert id(event) in adapter._budget_free_fill_event_ids
+    assert id(event) not in adapter._execution_retry_counts
+
+    async def no_op_reconcile() -> int:
+        return 0
+
+    adapter.reconcile_executions = no_op_reconcile  # type: ignore[assignment]
+    adapter._reconciliation_retry_at = 0.0
+    asyncio.run(adapter._run_pending_reconciliation(2))
+    assert adapter._execution_queue.get_nowait() is event
+    assert id(event) not in adapter._execution_retry_counts
 
 
 # ─── the flag itself ──────────────────────────────────────────────────────────────────────────
@@ -3279,7 +3552,7 @@ def _run_teardown_during_inflight_close(database, *, stream_first: bool):
             # Fill streamed while the submit is in flight: retained, parked.
             with pytest.raises(_PendingCloseFillRetentionError):
                 await adapter._persist_execution_event(event)
-            adapter._park_pending_close_fill(event)
+            adapter._park_budget_free_fill(event, reason="test")
         adapter._teardown_client()  # #438: errbacks the in-flight close
         try:
             await task
@@ -3295,7 +3568,7 @@ def _run_teardown_during_inflight_close(database, *, stream_first: bool):
             # retained.
             with pytest.raises(_PendingCloseFillRetentionError):
                 await adapter._persist_execution_event(event)
-            adapter._park_pending_close_fill(event)
+            adapter._park_budget_free_fill(event, reason="test")
         # Reconnect, then the listener's reconcile pass.
         adapter._client = object()
         adapter._connected = True
