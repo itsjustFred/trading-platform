@@ -1433,7 +1433,13 @@ class InternalStrategyRunner:
                     pending_spec = bundle.engine._entry_order_spec(
                         merged_row, position
                     )
-                except (ValueError, TypeError, OverflowError) as exc:
+                except Exception as exc:  # except-kind: money-decision
+                    # Deliberately broad: any spec failure skips ONLY this
+                    # entry. A narrower catch would let an unexpected
+                    # exception escape the per-position loop and discard
+                    # the symbol's already-queued exit intents for the
+                    # tick. ``exc_type`` keeps a programming error
+                    # distinguishable from malformed signal keys.
                     self._report_once(
                         state_key[0],
                         f"pending_entry_invalid:{_iso(open_time)}",
