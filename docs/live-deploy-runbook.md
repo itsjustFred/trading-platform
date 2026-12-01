@@ -1546,6 +1546,35 @@ rather than booked as a broker-side close; the pending mark expires after
 genuine broker close forever. An order id no exit signal owns still takes
 the ordinary broker-side close path.
 
+**SL/TP closes that echo an entry's `clientOrderId` (#519).** A broker-side
+SL/TP close order can carry the *entry* order's `clientOrderId`, so its fill
+resolves to the entry signal — and before the fix the order's cumulative cap
+then swallowed the close as a "duplicate" until the next reconnect. A deal
+that closes position volume may now be booked as an ordinary fill only when
+order identity does not disprove the resolved signal — the fill's broker
+order id is not proven to be another order
+(`live_runner/ctrader_adapter.py::CTraderLiveAdapter._resolved_signal_owns_fill_order`),
+which also keeps a netted book's own opposite-direction entry fills on their
+entry signal — or when the signal is an exit-only signal of THIS account
+(`live_runner/ctrader_adapter.py::CTraderLiveAdapter._position_close_exit_claim`).
+Anything else takes the broker-close path and logs
+`Persisted cTrader broker-side position close fill` against the position's
+real opener — that log line for an SL/TP close of a platform-opened position
+is this path working, not a misattribution.
+
+**New failure surface (#519).** Every SL/TP close now runs the broker-close
+attribution inside the fill listener, which reads the position's order list
+from the broker. A transient read failure flags the deal once
+(`position_orders_unreadable`) and parks the fill for reconciliation
+budget-free — it does not spend the retry budget that would otherwise end
+the listener; other unattributable causes still retain against the retry
+budget, and exhausting it raises the usual "broker reconciliation is
+required" error.
+
+An ambiguous opener (several opening orders on a netted book) or a
+proven-foreign close flags `ledger_reconciliation_required` and is retried
+by the reconcile pass, never guessed into a ledger.
+
 **Repairing rows written before the fix.** Fills already booked as synthetic
 `broker_close` signals whose executions carry a `broker_order_id` owned by
 exactly one exit signal on the same deployment are moved onto that signal by

@@ -35,8 +35,8 @@ def _seed_benchmark_ohlcv(data_dir: Path) -> None:
     """
     import pandas as pd
 
-    from shared import ohlcv_store
     import viewer.core as viewer_core
+    from shared import ohlcv_store
 
     frame = pd.DataFrame(
         {
@@ -107,6 +107,7 @@ def isolated_viewer(monkeypatch, tmp_path):
     """
     import shared.database as database
     import viewer.main as viewer_main_module
+    import viewer.state as state_module
 
     legacy_module = viewer_main_module.legacy_viewer
 
@@ -132,12 +133,12 @@ def isolated_viewer(monkeypatch, tmp_path):
     result.save(backtests_dir / f"{SEED_BACKTEST_ID}.trades.json")
     database.save_result_to_sqlite(result)
     _seed_benchmark_ohlcv(tmp_path)
-    viewer_main_module._BACKTEST_META_CACHE.clear()
+    state_module._BACKTEST_META_CACHE.clear()
 
     yield viewer_main_module
 
     engine.dispose()
-    viewer_main_module._BACKTEST_META_CACHE.clear()
+    state_module._BACKTEST_META_CACHE.clear()
     # The seeded AAPL parquet must not leak into other test modules through
     # the legacy viewer's per-(symbol, timeframe) frame cache.
     import viewer.core as viewer_core_teardown

@@ -10,6 +10,9 @@ on that module at call time (``_main().<name>``), so monkeypatching
 ``viewer.main`` behaves exactly as it did before the move. ``_main()`` must
 only be called inside functions — never at module level, where the lazy
 import would hit a partially initialized ``viewer.main``.
+
+The routes call the ``viewer.main._x`` aliases, so patch ``viewer.main._x``,
+not ``live_control.x``, to intercept a route.
 """
 
 from __future__ import annotations
