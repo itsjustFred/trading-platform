@@ -119,9 +119,16 @@ Lifecycle:
 - **One pending entry per symbol and side.** A new pending signal replaces
   the resting same-side pending order (the old one counts `cancelled`); an
   entry signal in the opposite direction cancels every resting pending
-  entry. MARKET orders never replace a same-side pending order.
+  entry — but only once the superseding order is actually created: a signal
+  that fails validation or sizing leaves the resting orders alone.
+  MARKET orders never replace a same-side pending order, and in-flight
+  MARKET orders are not pending entries: they are exempt from retirement.
 - Sizing at creation is only an estimate computed against the pending
-  level; `_fill_pending_orders` re-sizes at the actual fill price.
+  level; `_fill_pending_orders` re-sizes at the actual fill price. A fill
+  that cannot be sized (degenerate sizing stop, non-positive quantity,
+  inverted protective stop) is skipped loudly and the order is consumed —
+  the same drop-once semantics MARKET fills already had; it does not rest
+  for a later bar.
 - Reporting: `Position.order_type` carries `"stop"`/`"limit"`,
   `position.meta["entry_requested_price"]` records the requested level next
   to the realised `entry_price`, and `result.stats["pending_entry_orders"]`

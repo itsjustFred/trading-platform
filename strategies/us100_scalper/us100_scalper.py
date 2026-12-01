@@ -50,9 +50,9 @@ STRATEGY_META = {
         "armed stop_loss plus the strategy's own exit signal; one fill per "
         "ET day; the resting order expires at 16:00 ET (entry_expiry_time) "
         "so it can never fill after the flatten. The strategy predicts the "
-        "fill with the same bar-high rule to keep its one-fill-per-day "
-        "state machine in sync — on a two-sided frame the engine triggers "
-        "on the ask, which can diverge from the bar high. 1.1.0: the EOD flatten is a market "
+        "fill with the engine's trigger side — ask_high on a two-sided "
+        "frame, the bar high otherwise — to keep its one-fill-per-day "
+        "state machine in sync. 1.1.0: the EOD flatten is a market "
         "exit without an explicit price; its signal is raised on the bar "
         "before 16:00 ET so it fills at the 16:00 open (next_open), instead "
         "of the old 'book the signal-bar close' price hack; a missing "
@@ -129,6 +129,16 @@ def generate_signals(df: pd.DataFrame, params: dict):
     stop_level = prev_h1 + entry_points
     stop_loss_level = prev_h1 - stop_points
 
+    # #525: the engine triggers a resting buy stop on the ASK side of a
+    # two-sided frame (#472), so the fill prediction below must read
+    # ``ask_high`` there or `traded` desyncs from the engine's fills.
+    # One-sided frames (no ask columns) keep the canonical ``high``.
+    if "ask_high" in df.columns:
+        _ask_high = df["ask_high"].astype(float)
+        fill_high = _ask_high.where(_ask_high.notna(), high)
+    else:
+        fill_high = high
+
     entries = pd.Series(False, index=df.index)
     exits = pd.Series(False, index=df.index)
     direction = pd.Series(index=df.index, dtype="object")
@@ -187,16 +197,17 @@ def generate_signals(df: pd.DataFrame, params: dict):
 
         # #525: the resting buy-stop fills on the first bar AFTER its signal
         # bar whose high reaches the level — never on the signal bar itself.
-        # Predict that fill here (same bar-high rule the engine applies on a
-        # one-sided frame) so `traded`/`in_trade` track the engine's position.
-        # The 16:00-ET bound mirrors entry_expiry_time: the order is dead by
-        # the flatten bar, so a late-day touch must not mark a fill.
+        # Predict that fill here (the engine's trigger side: ask_high on a
+        # two-sided frame, high otherwise) so `traded`/`in_trade` track the
+        # engine's position. The 16:00-ET bound mirrors entry_expiry_time:
+        # the order is dead by the flatten bar, so a late-day touch must not
+        # mark a fill.
         if (
             not in_trade
             and not traded
             and pd.notna(pending_level)
             and mins < _ENTRY_END
-            and float(high.iloc[i]) >= pending_level
+            and float(fill_high.iloc[i]) >= pending_level
         ):
             in_trade = True
             traded = True
