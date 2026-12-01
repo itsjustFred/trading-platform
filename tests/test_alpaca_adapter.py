@@ -5583,6 +5583,38 @@ def test_a_foreign_flagged_order_does_not_reflag_as_flatten(
     )
 
 
+def test_another_accounts_signal_fill_is_not_absorbed_by_the_flatten_marker(
+    monkeypatch, caplog
+) -> None:
+    """#429 pre-mortem: the flatten marker may only classify fills that name NO
+    signal; a client order id that exists on ANOTHER account is foreign even
+    when the marker's symbol/side match."""
+    adapter = _adapter(_FakeTradingClient(positions=[]))
+    adapter.account_id = "acc-1"
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        alpaca_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+    monkeypatch.setattr(
+        alpaca_module, "get_live_signal_account_id", lambda _sid: "other-account"
+    )
+    adapter._flatten_in_flight["AAPL"] = (time.monotonic(), "sell")
+    update = _unknown_uuid_fill("AAPL", side="sell", order_type="market")
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert [flag["cause"] for flag in flagged] == ["alpaca_foreign_order_fill"]
+    assert any(
+        record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any("flatten fill" in record.getMessage() for record in caplog.records)
+
+
 def test_recovery_task_holds_account_lock_then_book_lock(monkeypatch) -> None:
     """The connect-time replay takes the account lock BEFORE the book lock.
 

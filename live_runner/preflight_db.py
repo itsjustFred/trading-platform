@@ -304,7 +304,7 @@ def _row_untradeable_reason(row: DbDeploymentRow, errors: list[str]) -> str | No
     """
     try:
         row_config = _row_as_config(row)
-    except Exception as exc:
+    except Exception as exc:  # except-kind: money-decision
         errors.append(
             f"DB deployment {row.label}: stored row cannot be rehydrated as a "
             f"live deployment ({exc}); the daemon's stored-row loader would "

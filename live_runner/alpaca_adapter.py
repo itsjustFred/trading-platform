@@ -7165,10 +7165,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 get_live_signal_account_id, str(signal_uuid)
             )
             if signal_account_id is None or str(signal_account_id) != str(self.account_id):
-                # A flatten fill can reach here before its broker order id
-                # was remembered (the stream runs on its own loop): the
-                # in-flight marker classifies it instead of the foreign fill.
-                if self._flatten_in_flight_match(order):
+                # Only a fill whose client order id names NO signal can be the
+                # flatten fill that outran its remembered broker order id; a
+                # signal that exists on another account is foreign and keeps
+                # the ERROR even when the marker's symbol/side match (#429).
+                if signal_account_id is None and self._flatten_in_flight_match(order):
                     self._record_flatten_fill(
                         order,
                         broker_order_id=broker_order_id,
