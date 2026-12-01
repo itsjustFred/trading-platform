@@ -74,6 +74,10 @@ def test_deal_on_window_boundary_booked_exactly_once(tmp_path: Path) -> None:
     assert result["ledger"] == 0.0
     assert result["windows_hit"], "boundary timestamp fell outside every window"
     assert result["flags"] == []
+    # The deal list is queried through ``now`` and the cursor claims coverage
+    # through the same instant: an off-by-one on either side shows up here.
+    assert max(w[1] for w in result["windows"]) == result["frozen_now_ms"]
+    assert result["state"]["top_ms"] == result["frozen_now_ms"]
 
 
 def test_cursor_resume_after_restart(tmp_path: Path) -> None:
@@ -86,7 +90,9 @@ def test_cursor_resume_after_restart(tmp_path: Path) -> None:
     assert result["recovered1"] >= 0
     assert result["ledger_after_pass1"] == 1.0
     assert result["pending1"], "failed pass left no pending ranges"
+    assert result["top_ms1"] == result["pass1_now_ms"]
     assert result["recovered2"] >= 1
+    assert result["top_ms2"] == result["pass2_now_ms"]
     assert result["ledger"] == 0.0
     assert result["flags"] == []
 
@@ -130,3 +136,9 @@ def test_empty_deal_page_advances_cursor(tmp_path: Path) -> None:
     assert state.get("top_ms", 0) > 0
     assert state.get("pending") == []
     assert result["windows"], "no deal-list windows were requested"
+    # ``time.time`` was frozen for the pass, so the persisted cursor top and
+    # the newest deal-list ``toTimestamp`` are both exactly ``frozen_now_ms``:
+    # a range end sent one ms short, or a cursor advanced one ms past the
+    # scan, fails here.
+    assert state["top_ms"] == result["frozen_now_ms"]
+    assert max(w[1] for w in result["windows"]) == result["frozen_now_ms"]

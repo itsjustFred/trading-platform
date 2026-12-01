@@ -285,11 +285,13 @@ def scenario_boundary_deal(root: Path) -> dict[str, Any]:
             )
             with mock.patch.object(time_mod, "time", return_value=frozen_now_ms / 1000):
                 recovered = await adapter.reconcile_executions()
+            state = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             return {
                 "recovered": recovered,
                 "ledger": _ledger(database),
                 "windows": _windows(broker),
                 "boundary_ms": boundary_ms,
+                "state": state,
                 "close_rows": len([
                     e for e in _executions(database)
                 ]),
@@ -304,6 +306,8 @@ def scenario_boundary_deal(root: Path) -> dict[str, Any]:
         ledger=out["ledger"],
         windows_hit=hits,
         windows=out["windows"],
+        state=out["state"],
+        frozen_now_ms=frozen_now_ms,
         executions=out["close_rows"],
         flags=out["flags"],
     )
@@ -312,8 +316,13 @@ def scenario_boundary_deal(root: Path) -> dict[str, Any]:
 def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
     """Pass 1 fails every deal-list window; the persisted cursor carries the
     uncovered ranges to a NEW adapter instance (restart) whose pass 2 books
-    the close."""
+    the close.
+
+    ``time.time`` is frozen per pass so the persisted ``top_ms`` values are
+    exact and the second pass's fresh gap is deterministic.
+    """
     import time as time_mod
+    from unittest import mock
 
     from live_runner.ctrader_adapter import CTraderApiError
     from tests.fakes.ctrader import fake_ctrader_transport
@@ -321,6 +330,8 @@ def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
     database = _sandbox_database(root / "db")
     _seed(database)
     now_ms = int(time_mod.time() * 1000)
+    pass1_now_ms = now_ms
+    pass2_now_ms = now_ms + 60_000
     entry_ts_ms = now_ms - 3 * MS_PER_DAY
     broker = _broker(now_ms=entry_ts_ms)
 
@@ -345,7 +356,10 @@ def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
                 return real_handle(request)
 
             broker.handle = failing_handle  # type: ignore[assignment]
-            recovered1 = await adapter.reconcile_executions()
+            with mock.patch.object(
+                time_mod, "time", return_value=pass1_now_ms / 1000
+            ):
+                recovered1 = await adapter.reconcile_executions()
             state1 = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             pending1 = state1.get("pending") or []
             ledger_after_pass1 = _ledger(database)
@@ -354,12 +368,18 @@ def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
             broker.handle = real_handle  # type: ignore[assignment]
             adapter2 = await _make_adapter(client)
             requests_before = len(broker.requests)
-            recovered2 = await adapter2.reconcile_executions()
+            with mock.patch.object(
+                time_mod, "time", return_value=pass2_now_ms / 1000
+            ):
+                recovered2 = await adapter2.reconcile_executions()
+            state2 = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             return {
                 "windows": _windows(broker),
                 "recovered1": recovered1,
                 "recovered2": recovered2,
                 "pending1": pending1,
+                "top_ms1": state1.get("top_ms"),
+                "top_ms2": state2.get("top_ms"),
                 "ledger_after_pass1": ledger_after_pass1,
                 "ledger": _ledger(database),
                 "requests_before_pass2": requests_before,
@@ -367,7 +387,11 @@ def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
                 "flags": [f.get("detail", {}).get("cause") for f in _flags(database)],
             }
 
-    return _result(**asyncio.run(main()))
+    return _result(
+        pass1_now_ms=pass1_now_ms,
+        pass2_now_ms=pass2_now_ms,
+        **asyncio.run(main()),
+    )
 
 
 def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
@@ -548,8 +572,14 @@ def scenario_unattributable_close_flagged(root: Path) -> dict[str, Any]:
 
 def scenario_empty_page(root: Path) -> dict[str, Any]:
     """A deal list that returns zero rows still advances the scan cursor:
-    recovered is 0, the state records the covered top, and nothing flags."""
+    recovered is 0, the state records the covered top, and nothing flags.
+
+    ``time.time`` is frozen for the reconcile so the persisted ``top_ms``
+    and the deal-list ``toTimestamp`` bounds are exact, not approximations
+    of wall-clock now.
+    """
     import time as time_mod
+    from unittest import mock
 
     from tests.fakes.ctrader import fake_ctrader_transport
 
@@ -561,7 +591,10 @@ def scenario_empty_page(root: Path) -> dict[str, Any]:
     async def main() -> dict[str, Any]:
         with fake_ctrader_transport(broker) as (_b, client):
             adapter = await _make_adapter(client)
-            recovered = await adapter.reconcile_executions()
+            with mock.patch.object(
+                time_mod, "time", return_value=now_ms / 1000
+            ):
+                recovered = await adapter.reconcile_executions()
             state = database.get_live_adapter_state(ACCOUNT, "ctrader_broker_close_scan") or {}
             return {
                 "recovered": recovered,
@@ -571,7 +604,7 @@ def scenario_empty_page(root: Path) -> dict[str, Any]:
                 "flags": [f.get("detail", {}).get("cause") for f in _flags(database)],
             }
 
-    return _result(**asyncio.run(main()))
+    return _result(frozen_now_ms=now_ms, **asyncio.run(main()))
 
 
 _SCENARIOS = {
