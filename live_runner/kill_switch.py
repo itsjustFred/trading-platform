@@ -61,8 +61,9 @@ KILL_SWITCH_SWEEP_INTERVAL_SECONDS = 30.0
 #: A broker-side ``pending_cancel`` order normally settles within seconds. A
 #: halted account stays unmet while one is listed (it could still fill); after
 #: this many consecutive sweep passes the WARNING becomes an ERROR so a stuck
-#: cancel reaches an operator - the same rule STOPPED enforcement applies to
-#: ``_PENDING_CANCEL_PASSES`` in the daemon, which imports this constant.
+#: cancel reaches an operator - the same escalation rule STOPPED enforcement
+#: applies to ``DaemonRuntime.pending_cancel_passes`` in the daemon; only the
+#: threshold constant is shared, the counters themselves are separate.
 PENDING_CANCEL_ESCALATION_PASSES = 6
 
 
@@ -193,9 +194,9 @@ class KillSwitchState:
     #: ``(account_id, mode)`` of the last completed sweep, by monotonic clock.
     swept_at: dict[tuple[str, KillSwitchMode], float] = field(default_factory=dict)
     #: Consecutive sweeps that ended with ids still ``pending_cancel``, by
-    #: account - the kill switch's ``_PENDING_CANCEL_PASSES``. Lives here for
-    #: the same reason the sweep ledger does: it must survive a refresh but not
-    #: a lifted halt.
+    #: account - the kill switch's counterpart of the daemon runtime's
+    #: ``pending_cancel_passes``. Lives here for the same reason the sweep
+    #: ledger does: it must survive a refresh but not a lifted halt.
     pending_cancel_passes: dict[str, int] = field(default_factory=dict)
 
     def refresh(self) -> KillSwitchState:
@@ -455,7 +456,7 @@ async def _cancel_working_orders(
         # outcome that can still open a position: the order may fill in a
         # cancel/fill race, so the sweep is not clean until the ids are gone. It
         # usually settles within seconds, so - exactly like the STOPPED
-        # machinery's ``_PENDING_CANCEL_PASSES`` - the first passes warn and only
+        # machinery's ``DaemonRuntime.pending_cancel_passes`` - the first passes warn and only
         # a stuck cancel escalates to ERROR. The flatten below still runs -
         # closing the positions is the money-safety action, and the next pass
         # re-checks what is left.

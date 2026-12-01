@@ -48,6 +48,7 @@ from live_runner.kill_switch import (
     KillSwitchState,
     enforce_live_kill_switch,
 )
+from live_runner.runtime import current_runtime
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -77,15 +78,6 @@ ACCOUNTS_ENV = Path(__file__).resolve().parents[1] / ".accounts.env"
 needs_real_signals = pytest.mark.skipif(
     sys.platform == "win32", reason="Windows cannot deliver SIGINT/SIGTERM to a process"
 )
-
-
-@pytest.fixture(autouse=True)
-def _fresh_process_wide_coordinator(monkeypatch: pytest.MonkeyPatch) -> ShutdownCoordinator:
-    """``run_daemon`` leaves the process-wide gate closed; never leak that to other tests."""
-    fresh = ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
-    monkeypatch.setattr(daemon, "_SHUTDOWN", fresh)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", fresh)
-    return fresh
 
 
 class _GateAdapter:
@@ -593,7 +585,7 @@ def test_submit_order_with_risk_counts_itself_in_flight(
     database, _, _ = isolated_db_sandbox
     deployment = _seed_deployment(database)
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _GateAdapter()
     seen: list[int] = []
     real_submit = adapter.submit_order
@@ -643,7 +635,7 @@ def test_submit_order_with_risk_is_refused_on_shutdown(
     database, _, _ = isolated_db_sandbox
     deployment = _seed_deployment(database)
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _GateAdapter()
     live_signal = daemon.trade_signal_to_live_signal(_trade_signal(), deployment)
     coordinator.request("SIGTERM")
@@ -830,7 +822,7 @@ def test_idle_daemon_stops_after_the_signal_and_exits_zero(isolated_db_sandbox: 
     """The loops stop on the flag; no new cycle starts after the request."""
     database, _, _ = isolated_db_sandbox
     database.init_db()
-    coordinator = daemon._SHUTDOWN
+    coordinator = current_runtime().shutdown
     seen: dict[str, Any] = {}
 
     async def _probe() -> int:
@@ -857,7 +849,7 @@ def test_idle_daemon_stops_after_the_signal_and_exits_zero(isolated_db_sandbox: 
     assert seen["loops"] == [], "no loop may outlive the daemon (it would start a new cycle)"
     # The gate closed behind the run: nothing may start an order any more.
     assert daemon._begin_submission() is False
-    assert daemon._SHUTDOWN.requested is True
+    assert current_runtime().shutdown.requested is True
 
 
 def test_gate_follows_an_injected_coordinator(isolated_db_sandbox: Any) -> None:
@@ -909,7 +901,7 @@ def test_the_drain_runs_before_the_listener_tasks_are_cancelled(
     deployment = _seed_deployment(database)
     coordinator = _new_coordinator()
     # The order path counts on the coordinator this shutdown drains on.
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _GateAdapter()
     events: list[str] = []
 
@@ -996,7 +988,7 @@ def test_a_kill_switch_sweep_in_flight_is_drained_not_cancelled(
     database, _, _ = isolated_db_sandbox
     database.init_db()
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _KillSwitchSweepAdapter(hold_flatten=True)
     state = KillSwitchState(
         halts={ACCOUNT_ID: KillSwitchMode.FLATTEN}, readable=True
@@ -1056,7 +1048,7 @@ def test_no_kill_switch_sweep_starts_after_the_stop_flag(
     the next readable tick, were there one) retries it.
     """
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     adapter = _KillSwitchSweepAdapter()
     state = KillSwitchState(
         halts={ACCOUNT_ID: KillSwitchMode.FLATTEN}, readable=True
@@ -1095,7 +1087,7 @@ def test_the_sync_loop_starts_no_new_work_once_shutdown_is_requested(
     database, _, _ = isolated_db_sandbox
     database.init_db()
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     calls: list[str] = []
 
     async def _spy_connect(*args: Any, **kwargs: Any) -> None:
@@ -1151,7 +1143,7 @@ def test_a_dropped_exit_is_logged_as_an_error_that_the_position_stays_open(
     database, _, _ = isolated_db_sandbox
     deployment = _seed_deployment(database)
     coordinator = _new_coordinator()
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", coordinator)
+    current_runtime().active_shutdown = coordinator
     coordinator.request("SIGTERM")
     adapter = _GateAdapter()
     live_signal = daemon.trade_signal_to_live_signal(_trade_signal(), deployment)
@@ -1394,12 +1386,12 @@ def test_process_wide_gate_is_restored_after_each_run(isolated_db_sandbox: Any) 
     async def _probe() -> None:
         task = asyncio.get_running_loop().create_task(_run_daemon(coordinator))
         await asyncio.sleep(0.2)
-        assert daemon._ACTIVE_SHUTDOWN is coordinator
+        assert current_runtime().active_shutdown is coordinator
         coordinator.request("SIGTERM")
         await asyncio.wait_for(task, timeout=30)
 
     asyncio.run(_probe())
-    assert daemon._ACTIVE_SHUTDOWN is daemon._SHUTDOWN
+    assert current_runtime().active_shutdown is current_runtime().shutdown
 
 
 @needs_real_signals
@@ -1900,8 +1892,8 @@ def test_main_forces_the_exit_when_the_reactor_release_was_abandoned(
     abandoned: list[bool] = []
 
     async def _fake_run_daemon(**_kwargs: Any) -> int:
-        daemon._SHUTDOWN.note_abandoned_reactor_release()
-        abandoned.append(daemon._SHUTDOWN.reactor_release_abandoned)
+        current_runtime().shutdown.note_abandoned_reactor_release()
+        abandoned.append(current_runtime().shutdown.reactor_release_abandoned)
         return EXIT_CLEANUP_TIMEOUT
 
     monkeypatch.setattr(daemon, "run_daemon", _fake_run_daemon)
