@@ -1756,7 +1756,7 @@ class TradeEngine:
                 stop_loss=order.stop_loss,
                 take_profit_levels=[dict(level) for level in order.take_profit_levels],
                 meta=position_meta,
-                entry_trigger_time=getattr(order, "_entry_trigger_time", None),
+                entry_trigger_time=order.entry_trigger_time,
             )
         )
         # F21 (D2): the position's entry leg is owed from this fill, so the
@@ -2155,11 +2155,11 @@ class TradeEngine:
                     # open fills, first triggering sub-bar otherwise, None
                     # when unresolvable -> pessimistic fallback).
                     if expiry_row is not None:
-                        order._entry_trigger_time = pd.Timestamp(
+                        order.entry_trigger_time = pd.Timestamp(
                             expiry_row["timestamp"]
                         )
                     else:
-                        order._entry_trigger_time = (
+                        order.entry_trigger_time = (
                             self._pending_entry_trigger_time(
                                 order,
                                 bar_time=bar_time,

@@ -37,6 +37,12 @@ class Order:
     stop_distance: float | None = None
     take_profit: float | None = None
     take_profit_levels: list[dict[str, Any]] = field(default_factory=list)
+    # #528: for a pending entry filled mid-bar, the intrabar timestamp of
+    # the sub-bar that triggered the fill (the bar open for a gap/open
+    # fill); ``None`` until the fill resolves it. A real field — not a
+    # private attribute — so copy/reconstruction cannot silently drop it
+    # and degrade the fill-bar SL/TP check to the whole-bar fallback.
+    entry_trigger_time: pd.Timestamp | None = None
 
     def __post_init__(self) -> None:
         # The engine compares ``order.order_type`` against OrderType members;
