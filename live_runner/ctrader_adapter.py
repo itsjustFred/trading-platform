@@ -9115,6 +9115,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if cumulative_volume > 0:
             return ("fill-cum", order_id, cumulative_volume)
         timestamp_ms = self._resolve_execution_timestamp_ms(order=order, deal=deal)
+        # ``<= 0``, not ``< 0``: a missing/zero timestamp means the weak
+        # identity is unproven - ``_build_dedupe_key`` raises on it too, so
+        # two such fills are NOT known to be the same event and both park
+        # (pinned by the timeless case in
+        # ``test_budget_free_parks_coalesce_deal_less_redeliveries``).
         if timestamp_ms <= 0:
             return None
         return (
