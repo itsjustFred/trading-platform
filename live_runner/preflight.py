@@ -388,6 +388,34 @@ def _account_result_is_real_money(result: LivePreflightAccountResult) -> bool:
     return is_real_money(resolved_demo)
 
 
+def _active_deployment_warning(
+    deployment: LiveDeploymentConfig,
+    label: str,
+) -> str | None:
+    if normalize_deployment_status(deployment.status) != "ACTIVE":
+        return None
+    # #242: an ACTIVE row on a signal source the daemon cannot run is a
+    # deployment that will never place an order.
+    # The reason and the source test are the daemon's own definitions, so
+    # this preflight cannot call a row clean that the daemon then ignores.
+    reason = untradeable_signal_source_reason(deployment.signal_source)
+    if reason is not None and (
+        normalize_signal_source(deployment.signal_source)
+        == DEFAULT_SIGNAL_SOURCE
+    ):
+        # #429: this preflight sees the deployment's settings, so the
+        # runner's own answer replaces the source-level one - an
+        # opted-in internal deployment is tradeable and must not be
+        # warned as never-traded.
+        reason = internal_runner_untradeable_reason(deployment)
+    if reason is None:
+        return None
+    return (
+        f"{label}: ACTIVE deployment has {reason}; the live daemon will "
+        "never trade it. Stop it or fix what the reason names."
+    )
+
+
 def _validate_deployments(
     accounts: Sequence[LiveAccountConfig],
     deployments: Sequence[LiveDeploymentConfig],
@@ -404,26 +432,9 @@ def _validate_deployments(
             errors.append(f"{label}: has no symbols configured.")
         if not str(deployment.timeframe).strip():
             errors.append(f"{label}: has no timeframe configured.")
-        if normalize_deployment_status(deployment.status) == "ACTIVE":
-            # #242: an ACTIVE row on a signal source the daemon cannot run is a
-            # deployment that will never place an order.
-            # The reason and the source test are the daemon's own definitions, so
-            # this preflight cannot call a row clean that the daemon then ignores.
-            reason = untradeable_signal_source_reason(deployment.signal_source)
-            if reason is not None and (
-                normalize_signal_source(deployment.signal_source)
-                == DEFAULT_SIGNAL_SOURCE
-            ):
-                # #429: this preflight sees the deployment's settings, so the
-                # runner's own answer replaces the source-level one - an
-                # opted-in internal deployment is tradeable and must not be
-                # warned as never-traded.
-                reason = internal_runner_untradeable_reason(deployment)
-            if reason is not None:
-                warnings.append(
-                    f"{label}: ACTIVE deployment has {reason}; the live daemon will "
-                    "never trade it. Stop it or fix what the reason names."
-                )
+        warning = _active_deployment_warning(deployment, label)
+        if warning is not None:
+            warnings.append(warning)
 
     return errors, warnings
 
