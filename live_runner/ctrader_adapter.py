@@ -148,7 +148,10 @@ class _FillOrderOwnership(Enum):
     An enum, not ``bool | None``: collapsing ``UNKNOWN`` into a falsy branch
     would silently reroute an unverifiable fill onto the broker-close path,
     and a named member makes that collapse a type error at the call site
-    (#519 pre-mortem).
+    (#519 pre-mortem). ``__bool__`` raises so truthiness cannot smuggle a
+    tri-state into a two-way branch either; both are pinned by
+    ``test_fill_order_ownership_rejects_truthiness`` and the
+    unverifiable-ownership park tests.
     """
 
     OWNS = "owns"
@@ -1293,11 +1296,8 @@ def _payload_ctid_trader_account_id(payload: Any) -> int:
     proven foreign, and treating it as a foreign account would silently drop
     (e.g.) a disconnect event that should tear the session down.
     """
-    try:
-        account_id = int(getattr(payload, "ctidTraderAccountId", 0) or 0)
-    except (TypeError, ValueError):
-        return 0
-    return account_id if account_id > 0 else 0
+    account_id = _int64_id_or_none(getattr(payload, "ctidTraderAccountId", 0))
+    return account_id if account_id is not None else 0
 
 
 def _payload_ctid_trader_account_ids(payload: Any) -> tuple[int, ...]:
@@ -1314,10 +1314,10 @@ def _payload_ctid_trader_account_ids(payload: Any) -> tuple[int, ...]:
         return tuple(
             account_id
             for account_id in (
-                int(raw_id)
+                _int64_id_or_none(raw_id)
                 for raw_id in (getattr(payload, "ctidTraderAccountIds", None) or ())
             )
-            if account_id > 0
+            if account_id is not None
         )
     except (TypeError, ValueError):
         return ()
@@ -3225,8 +3225,9 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 return int(payload.order.orderId)
             if payload.HasField("deal") and payload.deal.orderId > 0:
                 return int(payload.deal.orderId)
-        if hasattr(payload, "orderId") and int(getattr(payload, "orderId", 0)) > 0:
-            return int(payload.orderId)
+        order_id = _int64_id_or_none(getattr(payload, "orderId", 0))
+        if order_id is not None:
+            return order_id
         return None
 
     def exit_qty_step(self, symbol: str) -> float:
@@ -3783,15 +3784,15 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 order
                 for order in getattr(response, "order", [])
                 if str(getattr(order, "clientOrderId", "") or "").strip() == signal_id
-                and int(getattr(order, "orderId", 0) or 0) > 0
+                and _int64_id_or_none(getattr(order, "orderId", 0)) is not None
             ]
         else:
             matches = [
                 order
                 for order in getattr(response, "order", [])
-                if int(getattr(order, "positionId", 0) or 0) == position_id
+                if _int64_id_or_none(getattr(order, "positionId", 0)) == position_id
                 and bool(getattr(order, "closingOrder", False))
-                and int(getattr(order, "orderId", 0) or 0) > 0
+                and _int64_id_or_none(getattr(order, "orderId", 0)) is not None
             ]
         if len(matches) != 1:
             if len(matches) > 1:
@@ -5012,9 +5013,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
     def _handle_spot_event(self, payload: Any) -> None:
         """Feed a spot event to the pending :meth:`get_quote` for its symbol."""
-        try:
-            symbol_id = int(getattr(payload, "symbolId", 0) or 0)
-        except (TypeError, ValueError):
+        symbol_id = _int64_id_or_none(getattr(payload, "symbolId", 0))
+        if symbol_id is None:
             return
         waiter = self._spot_waiters.get(symbol_id)
         if waiter is None or waiter.future.done():
@@ -6602,7 +6602,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         trade_data = getattr(position, "tradeData", None)
         if trade_data is None:
             return None
-        symbol_id = int(getattr(trade_data, "symbolId", 0) or 0)
+        symbol_id = _int64_id_or_none(getattr(trade_data, "symbolId", 0)) or 0
         # #80: unmapped ids fail closed (no guessed FX scale).
         symbol = symbol_id_to_name.get(symbol_id)
         if symbol is None:
@@ -6626,7 +6626,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             if self._has_proto_field(position, "takeProfit")
             else None
         )
-        position_id = int(getattr(position, "positionId", 0) or 0)
+        position_id = _int64_id_or_none(getattr(position, "positionId", 0)) or 0
         row: dict[str, Any] = {
             "symbol": normalized_symbol,
             "qty": qty,
@@ -6770,8 +6770,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # Unit contract (#80): persist filled_qty in qty units per the fill's
         # symbol scale — deal symbolId first, then the submit-time order map.
         fill_symbol: str | None = None
-        if deal is not None and int(getattr(deal, "symbolId", 0) or 0):
-            fill_symbol = self._symbol_name_for_id(int(getattr(deal, "symbolId", 0)))
+        deal_symbol_id = (
+            _int64_id_or_none(getattr(deal, "symbolId", 0))
+            if deal is not None
+            else None
+        )
+        if deal_symbol_id is not None:
+            fill_symbol = self._symbol_name_for_id(deal_symbol_id)
         elif order_id is not None:
             fill_symbol = self._order_id_to_symbol.get(int(order_id))
         if fill_symbol is None:
