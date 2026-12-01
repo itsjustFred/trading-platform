@@ -443,6 +443,41 @@ def test_alpaca_reconciled_fill_persists_the_exact_execution_row(alpaca_db) -> N
     assert row["requested_qty"] == pytest.approx(25.0)
 
 
+def test_alpaca_reconcile_writes_nothing_when_the_broker_cumulative_does_not_grow(
+    alpaca_db,
+) -> None:
+    """A broker cumulative at or below the local fill persists no row: the
+    reconcile path can only ever reach ``record_fill`` with a positive
+    cumulative, so the plain insert is unreachable there."""
+    signal_id = _alpaca_signal(alpaca_db, qty=10.0)
+    adapter = _alpaca_adapter()
+    order = SimpleNamespace(
+        id="9e107d9d-372b-4c81-9d9f-9e107d9d372b",
+        client_order_id=signal_id,
+        status="filled",
+        symbol="AAPL",
+        order_type="market",
+        side="buy",
+        qty="10",
+        filled_qty="10",
+        filled_avg_price="101.5",
+        filled_at=T0_ISO,
+        updated_at=T0_ISO,
+        asset_class="us_equity",
+    )
+    adapter._trading_client = SimpleNamespace(
+        get_order_by_id=lambda *a, **k: order,
+        get_order_by_client_id=lambda _cid: order,
+    )
+
+    recovered = asyncio.run(adapter._reconcile_signal_fill(signal_id))
+
+    assert recovered == 0
+    rows = _execution_rows(alpaca_db)
+    assert len(rows) == 1
+    assert rows[0]["dedupe_key"] == "alpaca:test:entry"
+
+
 # ─── cTrader harness ─────────────────────────────────────────────────────────
 
 CTRADER_SYMBOL_ID = 101
@@ -1322,7 +1357,8 @@ def test_record_fill_without_require_cumulative_keeps_the_branch() -> None:
             save_live_execution_up_to_cumulative=cumulative_save,
         )
     )
-    assert calls == ["plain"] and result.stored is True
+    assert calls == ["plain"]
+    assert result.stored is True
 
     calls.clear()
     result = asyncio.run(
@@ -1333,4 +1369,5 @@ def test_record_fill_without_require_cumulative_keeps_the_branch() -> None:
             save_live_execution_up_to_cumulative=cumulative_save,
         )
     )
-    assert calls == ["cumulative"] and result.persisted_qty == 0.5
+    assert calls == ["cumulative"]
+    assert result.persisted_qty == 0.5
