@@ -1002,6 +1002,34 @@ def test_fill_bar_fallback_counted_when_intrabar_requested_but_absent() -> None:
     assert result.stats["pending_entry_fill_bar_fallback"] == 1
 
 
+def test_fill_bar_unpriced_intrabar_window_falls_back_and_counts() -> None:
+    """The entry triggers at the open (gap-through) but every eligible
+    intrabar sub-bar is unpriced: the post-entry window cannot order
+    anything, so the documented pessimistic whole-bar fallback runs —
+    counted — and the fill-bar SL still fires."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal bar
+        (106.0, 106.5, 94.0, 105.5),  # 1: gaps through 105 at the open; SL zone inside
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+    nan = float("nan")
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [(nan, nan, nan, nan)] * 4,
+    )
+    result = _run(
+        data,
+        {0: _entry_stop_fields(105.0, sl_price=95.0)},
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    assert len(result.trades) == 1
+    assert result.trades[0].meta["exit_reason"] == "stop_loss"
+    assert result.stats["pending_entry_fill_bar_fallback"] == 1
+
+
 # ─── exits signal cancels a resting entry (#528) ────────────────────────────
 
 

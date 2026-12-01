@@ -3128,7 +3128,7 @@ class TradeEngine:
             eff_high = eff_low = 0.0
             if (
                 only_entry_index is not None
-                and position.order_type != OrderType.MARKET.value
+                and OrderType(position.order_type) is not OrderType.MARKET
             ):
                 if (
                     self._execution_model.intrabar_resolution is not None
@@ -3166,6 +3166,18 @@ class TradeEngine:
                         eff_high = max(eff_high, sub_high)
                     if math.isfinite(sub_low):
                         eff_low = min(eff_low, sub_low)
+                if not (math.isfinite(eff_high) and math.isfinite(eff_low)):
+                    # Every eligible sub-bar was unpriced on at least one
+                    # side — the window cannot order anything, so take the
+                    # documented pessimistic whole-bar fallback instead of
+                    # silently skipping the fill-bar exit check.
+                    entry_window = None
+                    self._pending_entry_fill_bar_fallbacks += 1
+                    if stop_hit or tp_hit:
+                        self._flag_same_bar_fallback(
+                            position, bar_time, next_time
+                        )
+            if entry_window is not None:
                 if position.direction == "LONG":
                     stop_hit = (
                         position.stop_loss is not None
