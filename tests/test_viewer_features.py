@@ -429,6 +429,27 @@ def test_static_spa_middleware_reports_missing_frontend_build(viewer_client, mon
     assert "frontend not built" in resp.text.lower()
 
 
+def test_get_dukascopy_genesis_unparseable_claim_falls_back_to_registry_floor(
+    viewer_client, tmp_path
+):
+    """A genesis claim that is not a date cannot be ordered against the
+    registry floor; keeping it would report garbage as the coverage start.
+    The registry ``start_tick`` is the honest answer instead (#489
+    pre-mortem)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "unknown"},
+    }))
+
+    resp = viewer_client.get(
+        "/api/data/dukascopy/genesis?symbols=EURUSD&timeframes=m1"
+    )
+    assert resp.status_code == 200
+    assert resp.json()["coverage"]["EURUSD"]["m1"] == {
+        "available": True,
+        "start": "2003-05-04",
+    }
+
+
 def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
     (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
         "EURUSD": {

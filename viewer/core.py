@@ -1249,8 +1249,10 @@ def _apply_dukascopy_registry_floors(normalized: dict[str, dict[str, str]]) -> N
             existing_key = _genesis_claim_key(existing)
             # Rank-0 claims are ISO-parseable dates and order
             # chronologically; rank-1 (unparseable) claims cannot be
-            # ordered against the floor, so they are kept untouched.
-            if existing_key[0] == 0 and floor_key > existing_key:
+            # ordered against the floor — they are garbage the API would
+            # echo back verbatim, so the registry floor replaces them
+            # (#489 pre-mortem).
+            if existing_key[0] != 0 or floor_key > existing_key:
                 symbol_data[timeframe] = floor
 
 
