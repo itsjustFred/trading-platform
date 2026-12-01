@@ -1217,13 +1217,14 @@ or repointing is what you see again. The daemon does not block or stop: the oper
 
 For `internal` rows the daemon's alert reason comes from the runner itself
 (`live_runner.internal_strategy_runner.internal_runner_untradeable_reason`), so it names the actual
-blocker — the missing opt-in or the unresolvable strategy — instead of claiming no runner exists. The
-preflights keep the source-level answer (`live_runner.deployment_policy.untradeable_signal_source_reason`)
-and still warn on every ACTIVE `internal` row, opted in or not: they cannot see the per-deployment opt-in,
-so read their warning as "check the opt-in and the strategy name", not proof the row is dead.
+blocker — the missing opt-in or the unresolvable strategy — instead of claiming no runner exists.
+Both preflights apply the same refinement (#429): the YAML preflight sees the deployment's
+`settings` directly, and the `--check-db` preflight reads the stored `settings` column, so an opted-in
+`internal` row with a resolvable strategy is not warned as never-traded. What they cannot see is a
+strategy that fails to *load* (a runtime import error) — the runner's check resolves the target, it
+does not import it — so a clean preflight is still not proof the row trades.
 
-Both preflights warn for these rows using the same definition
-(`live_runner.deployment_policy.untradeable_signal_source_reason`), so a clean preflight no longer hides
+Both preflights warn for these rows, so a clean preflight no longer hides
 them, but they see different things:
 
 - **yaml preflight** (`live_runner/preflight.py`): warns for every ACTIVE deployment in the
@@ -1518,6 +1519,30 @@ so a trimming that hides an older conflict cannot happen there.
    repeat steps 3-5.
 
 `live_executions.commission` is a positive cost for every broker; a broker rebate cannot be stored as a negative cost, so the cTrader adapter stores it as `NULL` (fee unknown) and logs an ERROR — the fill is kept and net PnL stays flagged incomplete (#285). The first `init_db` of a build with this change converts existing cTrader rows once (`abs` of the stored value, recorded in `schema_data_migrations`). Stop the daemon (and any process on the same SQLite file) before starting the new build: an old build that still writes cTrader fills after the marker is recorded stores a raw negative charge that violates the positive-cost convention and is never converted (the marker is already recorded, and new-convention rebates are stored as NULL, so the stray negative is at least distinguishable). Roll out as stop, deploy, start; do not run old and new builds side by side.
+
+## Fills for signals this account does not own (#429)
+
+A fill is booked only against a signal that **exists and belongs to a
+deployment on the adapter's own account**. Both stream paths check this
+before inserting: Alpaca resolves the UUID `client_order_id` through
+`shared.database.get_live_signal_account_id`, and cTrader does the same for
+a parsed `clientOrderId` (the broker-order-id attribution path is already
+account-scoped). A second process trading the same broker account — or a
+client order id persisted under another account's deployment — produces
+fills that name a signal this daemon must never book: the
+`live_executions` foreign key only ever stopped the *unknown* case, and
+nothing stopped the *other account's* case.
+
+Such a fill is not inserted. The adapter logs one `WARNING` per broker
+order — `"fill for an unknown signal (foreign order), not booked"` with
+`alert: "foreign_order_fill_not_booked"` and a stable
+`alert_key: "foreign-fill:<account>:<order>"` in the log `data` — and flags
+the account `ledger_reconciliation_required` (`cause`
+`alpaca_foreign_order_fill` / `ctrader_foreign_order_fill`), because the
+broker position the fill created still has no ledger explanation. Repeated
+deliveries of the same order warn once per process. Investigate the other
+process or the mis-pointed client order id; the flag clears through the
+normal reconciliation flow once the position is explained.
 
 ## cTrader close fills attributed by broker order id
 

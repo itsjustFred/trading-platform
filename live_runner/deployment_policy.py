@@ -112,7 +112,8 @@ def untradeable_signal_source_reason(signal_source: object) -> str | None:
         )
     if source == DEFAULT_SIGNAL_SOURCE:
         return (
-            "signal source 'internal' is traded only by the internal strategy "
-            "runner for deployments that opted in"
+            "signal source 'internal' has no signal listener; only the "
+            "internal strategy runner trades it, and only for deployments "
+            "that opted in"
         )
     return f"signal source '{source}' is not a known signal source and has no runner"

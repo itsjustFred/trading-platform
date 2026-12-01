@@ -1635,8 +1635,9 @@ def test_an_unregistered_reprotect_leg_fill_with_a_uuid_client_order_id_is_flagg
     database,
 ) -> None:
     """When the nested re-read at placement failed, the stop leg's fill
-    arrives with a UUID client order id that names no signal: it must be
-    flagged for reconciliation, never booked against a phantom signal."""
+    arrives with a UUID client order id that names no signal on this account:
+    it must be flagged for reconciliation as a foreign order (#429), never
+    booked against a phantom signal."""
     _persist_entry(database)
     adapter = _alpaca_adapter()
 
@@ -1650,7 +1651,7 @@ def test_an_unregistered_reprotect_leg_fill_with_a_uuid_client_order_id_is_flagg
     assert _ledger(database, DEP_ENTRY) == pytest.approx(10.0)
     flags = _reconciliation_flags(database)
     assert len(flags) == 1
-    assert flags[0]["detail"]["cause"] == "alpaca_unattributed_order_fill"
+    assert flags[0]["detail"]["cause"] == "alpaca_foreign_order_fill"
 
 
 def test_the_reprotect_client_order_id_fits_alpacas_limit() -> None:
@@ -1729,3 +1730,149 @@ def test_a_leg_fill_with_an_unreadable_cumulative_persists_nothing(
     asyncio.run(adapter._on_trade_update(_leg_fill_update(execution_id="exec-after")))
 
     assert _ledger(database, DEP_ENTRY) == pytest.approx(0.0)
+
+
+# ─── foreign fills (#429) ──────────────────────────────────────────────────────────────
+#
+# A second process trading the same broker account produces fills whose
+# client order ids are UUIDs this daemon's database does not know - or knows
+# only under another account's deployment. Booking either would write an
+# execution against a signal that is not this account's (the foreign-key
+# violation used to be the only thing stopping the unknown case). The fill is
+# not booked; a WARNING with a stable alert key is the surface.
+
+FOREIGN_DEPLOYMENT = "99999999-9999-4999-8999-999999999999"
+
+
+def _signal_fill_update(
+    *,
+    client_order_id: str,
+    order_id: str,
+    side: str = "buy",
+    order_type: str = "market",
+) -> SimpleNamespace:
+    """A plain order fill trade update, as the stream delivers it."""
+    return SimpleNamespace(
+        event="fill",
+        qty=1.0,
+        price=100.0,
+        fill_price=100.0,
+        timestamp=T1,
+        execution_id="exec-foreign-1",
+        order=SimpleNamespace(
+            id=order_id,
+            client_order_id=client_order_id,
+            symbol="AAPL",
+            side=side,
+            order_type=order_type,
+            qty=1.0,
+            status="filled",
+            filled_qty=1.0,
+            filled_avg_price=100.0,
+            filled_at=T1,
+            updated_at=T1,
+            commission=None,
+        ),
+    )
+
+
+def _foreign_fill_warnings(caplog) -> list:
+    return [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and "foreign order" in record.getMessage()
+    ]
+
+
+def test_a_fill_for_a_uuid_unknown_to_the_db_is_not_booked(database, caplog) -> None:
+    """#429: a well-formed UUID client order id naming no signal is a foreign
+    order - warned once with an alert key, never inserted, never the generic
+    processing failure."""
+    adapter = _alpaca_adapter()
+    order_id = str(uuid4())
+    update = _signal_fill_update(
+        client_order_id=str(uuid4()), order_id=order_id
+    )
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(adapter._on_trade_update(update))
+        # A redelivery of the same order warns once, not per event.
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert _executions(database) == []
+    assert not any(
+        "Failed to process trade update" in record.getMessage()
+        for record in caplog.records
+    )
+    warnings = _foreign_fill_warnings(caplog)
+    assert len(warnings) == 1
+    data = warnings[0].data
+    assert data["broker_order_id"] == order_id
+    assert data["client_order_id"] == update.order.client_order_id
+    assert data["alert"] == "foreign_order_fill_not_booked"
+    assert data["alert_key"]
+
+
+def test_a_fill_for_another_accounts_signal_is_not_booked(database, caplog) -> None:
+    """#429: the signal exists, but its deployment lives on another account -
+    booking it would corrupt that account's ledger, so it is a foreign order
+    here too."""
+    seed_live_deployments(database, [FOREIGN_DEPLOYMENT], account_id="other-account")
+    foreign_signal = make_live_signal(
+        deployment_id=FOREIGN_DEPLOYMENT,
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=T0,
+        metadata={},
+    )
+    foreign_signal_id, created = database.save_live_signal(foreign_signal)
+    assert created
+    adapter = _alpaca_adapter()
+    order_id = str(uuid4())
+    update = _signal_fill_update(
+        client_order_id=foreign_signal_id, order_id=order_id
+    )
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert _executions(database) == []
+    warnings = _foreign_fill_warnings(caplog)
+    assert len(warnings) == 1
+    assert warnings[0].data["client_order_id"] == foreign_signal_id
+
+
+def test_a_fill_for_this_accounts_signal_still_books(database, caplog) -> None:
+    """The guard must not eat real fills: a signal on THIS account's
+    deployment books exactly as before."""
+    _persist_entry(database)
+    adapter = _alpaca_adapter()
+    # An exit-side fill of the same deployment's signal is the shape that
+    # reaches the booking path with a UUID client order id.
+    exit_signal = make_live_signal(
+        deployment_id=DEP_ENTRY,
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=95.0,
+        timestamp=T1,
+        metadata={"exit_only": True, "risk_sizing_mode": "exit_only"},
+    )
+    exit_signal_id, created = database.save_live_signal(exit_signal)
+    assert created
+    update = _signal_fill_update(
+        client_order_id=exit_signal_id,
+        order_id=str(uuid4()),
+        side="sell",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert _foreign_fill_warnings(caplog) == []
+    booked = [
+        row for row in _executions(database) if row[0] == exit_signal_id
+    ]
+    assert len(booked) == 1
+    assert _ledger(database, DEP_ENTRY) == pytest.approx(9.0)

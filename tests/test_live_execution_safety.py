@@ -1759,6 +1759,13 @@ def test_ctrader_fill_quantities_are_persisted_in_qty_units(monkeypatch):
         "find_live_signal_id_by_broker_order_id",
         lambda account_id, order_id: str(uuid4()),
     )
+    # The pipeline is under test, not attribution: the resolved signal id
+    # names no persisted row, so #429's account guard would flag it foreign.
+    monkeypatch.setattr(
+        module,
+        "get_live_signal_account_id",
+        lambda _sid: adapter.account_config_id,
+    )
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
 
@@ -1800,6 +1807,13 @@ def test_ctrader_sparse_deal_uses_order_executed_volume(monkeypatch):
         return execution.filled_qty
 
     monkeypatch.setattr(module, "save_live_execution_up_to_cumulative", _capture)
+    # The fill pipeline is under test, not attribution: this UUID names no
+    # persisted signal, so #429's account guard would flag it foreign.
+    monkeypatch.setattr(
+        module,
+        "get_live_signal_account_id",
+        lambda _sid: adapter.account_config_id,
+    )
 
     event = SimpleNamespace(
         executionType=1,
@@ -2902,6 +2916,9 @@ def test_alpaca_partial_fill_persists_event_qty_not_cumulative(monkeypatch):
     # The fill pipeline is under test, not attribution: this UUID names no
     # persisted signal, so the stream's unknown-signal guard would flag it.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(
+        module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
 
     signal_id = str(uuid4())
     update = SimpleNamespace(
@@ -2983,6 +3000,9 @@ def test_alpaca_delayed_stream_fill_is_reported_as_duplicate(monkeypatch):
     # The fill pipeline is under test, not attribution: this UUID names no
     # persisted signal, so the stream's unknown-signal guard would flag it.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(
+        module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
     update = SimpleNamespace(
         event="fill",
         qty="1",

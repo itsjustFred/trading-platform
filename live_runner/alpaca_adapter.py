@@ -74,6 +74,7 @@ from shared.database import (
     find_latest_filled_live_entry_signals,
     flag_live_ledger_reconciliation,
     get_live_adapter_state,
+    get_live_signal_account_id,
     get_live_signal_broker_order_id,
     get_live_signal_filled_qty,
     get_live_signal_filled_qty_for_broker_order,
@@ -1519,6 +1520,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # Broker order ids of flatten fills already flagged
         # ``ledger_reconciliation_required`` this process (dedupe).
         self._flatten_fills_flagged: set[str] = set()
+        # Broker order ids of foreign-order fills already warned this
+        # process (#429): a second process trading the same account redelivers
+        # its fills, and one WARNING per order is enough.
+        self._foreign_fill_warned_order_ids: set[str] = set()
         # The earliest crypto fill is fixed history once found: the FILL-history scan behind
         # ``backfill_commissions`` runs once and later passes answer from this cache
         # instead of re-paging up to ``MAX_ACTIVITY_PAGES`` requests every pass. Only a found
@@ -1847,6 +1852,51 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "cause": cause,
                     "client_order_id": str(client_order_id or ""),
                     "broker_order_id": broker_order_id,
+                }
+            },
+        )
+
+    def _warn_foreign_order_fill(
+        self,
+        order: Any,
+        *,
+        client_order_id: Any,
+        broker_order_id: str,
+    ) -> None:
+        """#429: a fill whose client order id names no signal on THIS account.
+
+        A second process trading the same broker account - or a client order
+        id persisted under another account's deployment - produces fills this
+        daemon must never book: the ``live_executions`` foreign key used to be
+        the only thing stopping the unknown case, and nothing stopped the
+        other-account one. The fill is not inserted; the account is flagged
+        for reconciliation (the broker position no ledger explains) and one
+        WARNING per broker order id per process carries a stable alert key.
+        """
+        if broker_order_id in self._foreign_fill_warned_order_ids:
+            return
+        self._foreign_fill_warned_order_ids.add(broker_order_id)
+        symbol = _order_symbol(order)
+        flag_live_ledger_reconciliation(
+            account_id=self.account_id,
+            symbol=symbol,
+            cause="alpaca_foreign_order_fill",
+            detail={
+                "client_order_id": str(client_order_id or ""),
+                "broker_order_id": broker_order_id,
+                "order_type": _order_type(order),
+            },
+        )
+        logger.warning(
+            "fill for an unknown signal (foreign order), not booked",
+            extra={
+                "data": {
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "broker_order_id": broker_order_id,
+                    "client_order_id": str(client_order_id or ""),
+                    "alert": "foreign_order_fill_not_booked",
+                    "alert_key": f"foreign-fill:{self.account_id}:{broker_order_id}",
                 }
             },
         )
@@ -7104,21 +7154,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 )
                 return
 
-            # A UUID client order id that names no persisted signal is not a
-            # signal fill we may book: Alpaca gives each OCO leg its own
-            # UUID-shaped client order id, so a re-placed stop leg whose id
-            # registration was lost arrives here looking exactly like a signal
-            # fill. Persisting it would write an execution against a signal
-            # that does not exist; flag the account for reconciliation instead
-            # (#277's never-guess rule).
-            signal_metadata = await asyncio.to_thread(
-                get_live_signal_metadata, str(signal_uuid)
+            # #429: a fill is booked only against a signal that exists AND
+            # belongs to a deployment on this account. Alpaca gives each OCO
+            # leg its own UUID-shaped client order id, so a re-placed stop leg
+            # whose id registration was lost - or a foreign process's order on
+            # the same account - arrives here naming a signal that is unknown
+            # or another account's. Persisting it would write an execution
+            # against a signal this account does not own; flag the account for
+            # reconciliation instead (#277's never-guess rule).
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_uuid)
             )
-            if not isinstance(signal_metadata, dict):
+            if signal_account_id is None or str(signal_account_id) != str(self.account_id):
                 # A flatten fill can reach here before its broker order id
                 # was remembered (the stream runs on its own loop): the
-                # in-flight marker classifies it instead of the unattributed
-                # ERROR (#350 review - the decision is "never ERROR").
+                # in-flight marker classifies it instead of the foreign fill.
                 if self._flatten_in_flight_match(order):
                     self._record_flatten_fill(
                         order,
@@ -7127,11 +7177,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         event=event,
                     )
                     return
-                self._flag_reprotect_fill_unattributed(
+                self._warn_foreign_order_fill(
                     order,
-                    client_order_id,
-                    broker_order_id,
-                    cause="alpaca_unattributed_order_fill",
+                    client_order_id=client_order_id,
+                    broker_order_id=broker_order_id,
                 )
                 return
 

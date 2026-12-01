@@ -412,6 +412,7 @@ def _stream_capture(monkeypatch):
     # client order ids they use name no persisted signal, so the stream's
     # unknown-signal guard would flag them instead of reaching the pipeline.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(module, "get_live_signal_account_id", lambda _sid: ACCOUNT)
     monkeypatch.setattr(
         module,
         "save_live_execution_up_to_cumulative",

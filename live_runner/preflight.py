@@ -30,9 +30,12 @@ from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credent
 from live_runner.config_parser import parse_live_deployments_config
 from live_runner.ctrader_adapter import CTraderLiveAdapter
 from live_runner.deployment_policy import (
+    DEFAULT_SIGNAL_SOURCE,
     normalize_deployment_status,
+    normalize_signal_source,
     untradeable_signal_source_reason,
 )
+from live_runner.internal_strategy_runner import internal_runner_untradeable_reason
 from live_runner.promotion import enforce_promotion_gate, is_real_money
 from live_runner.shutdown import release_twisted_reactor_threads
 from runner.promotion_gate import StrategyNotPromotedError
@@ -407,11 +410,19 @@ def _validate_deployments(
             # The reason and the source test are the daemon's own definitions, so
             # this preflight cannot call a row clean that the daemon then ignores.
             reason = untradeable_signal_source_reason(deployment.signal_source)
+            if reason is not None and (
+                normalize_signal_source(deployment.signal_source)
+                == DEFAULT_SIGNAL_SOURCE
+            ):
+                # #429: this preflight sees the deployment's settings, so the
+                # runner's own answer replaces the source-level one - an
+                # opted-in internal deployment is tradeable and must not be
+                # warned as never-traded.
+                reason = internal_runner_untradeable_reason(deployment)
             if reason is not None:
                 warnings.append(
                     f"{label}: ACTIVE deployment has {reason}; the live daemon will "
-                    "never trade it. Stop it or repoint it to a signal source the "
-                    "daemon runs."
+                    "never trade it. Stop it or fix what the reason names."
                 )
 
     return errors, warnings

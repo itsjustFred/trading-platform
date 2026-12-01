@@ -42,7 +42,10 @@ DEP_2 = "22222222-2222-4222-8222-bbbbbbbbbbbb"
 @pytest.fixture
 def database(isolated_db):
     db = isolated_db[0]
-    seed_live_deployments(db, [DEP_1, DEP_2])
+    # The cTrader adapter under test claims account_config_id "acc-1": its
+    # signals must live on a deployment of THAT account or #429's
+    # foreign-order guard refuses the fill.
+    seed_live_deployments(db, [DEP_1, DEP_2], account_id="acc-1")
     return db
 
 
@@ -250,6 +253,9 @@ def _alpaca_capture(monkeypatch):
     # order ids they use name no persisted signal, so the stream's
     # unknown-signal guard would flag them instead of reaching the pipeline.
     monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
+    monkeypatch.setattr(
+        module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
 
     def _capture_cumulative(execution: LiveExecution, cumulative_qty: float) -> float:
         saved.append((execution, cumulative_qty))

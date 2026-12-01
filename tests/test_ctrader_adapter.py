@@ -6595,3 +6595,90 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
     with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
         asyncio.run(submission)
     assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+# ── Foreign fills (#429) ──────────────────────────────────────────────────────────────
+#
+# A second process trading the same cTrader account produces fills whose
+# clientOrderId is a UUID this daemon's database does not know - or knows only
+# under another account's deployment. The clientOrderId is only a claim; the
+# fill is booked solely when the signal it names lives on THIS account.
+
+
+def _foreign_fill_warnings(caplog) -> list:
+    return [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and "foreign order" in record.getMessage()
+    ]
+
+
+def test_a_fill_for_a_uuid_unknown_to_the_db_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#429: a well-formed UUID clientOrderId naming no signal is a foreign
+    order - warned with an alert key, never inserted."""
+    import logging
+
+    database = isolated_db[0]
+    adapter = _execution_adapter()
+    signal_id = "66666666-6666-4666-8666-666666666666"
+    event = _order_fill_event(signal_id=signal_id, executed_volume=500_000)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    warnings = _foreign_fill_warnings(caplog)
+    assert len(warnings) == 1
+    data = warnings[0].data
+    assert data["client_order_id"] == signal_id
+    assert data["alert"] == "foreign_order_fill_not_booked"
+    assert data["alert_key"]
+
+
+def test_a_fill_for_another_accounts_signal_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#429: the signal exists, but its deployment lives on another account -
+    booking it would corrupt that account's ledger."""
+    import logging
+    from datetime import datetime, timezone
+
+    database = isolated_db[0]
+    with database.get_session() as session:
+        session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
+        session.add(
+            database.LiveDeploymentModel(
+                id="dep-2",
+                strategy_name="other",
+                account_id="acc-2",
+                symbols_json=["EURUSD"],
+                timeframe="1m",
+            )
+        )
+        session.add(
+            database.LiveSignalModel(
+                id="77777777-7777-4777-8777-777777777777",
+                deployment_id="dep-2",
+                symbol="EURUSD",
+                action="BUY",
+                theoretical_price=1.2,
+                source="internal",
+                broker_order_id="",
+                timestamp=datetime.now(timezone.utc),
+            )
+        )
+        session.commit()
+    adapter = _execution_adapter()
+    event = _order_fill_event(
+        signal_id="77777777-7777-4777-8777-777777777777",
+        executed_volume=500_000,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert len(_foreign_fill_warnings(caplog)) == 1

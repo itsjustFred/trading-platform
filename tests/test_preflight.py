@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -256,3 +255,53 @@ def test_non_active_non_discord_deployment_does_not_warn():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_active_opted_in_internal_deployment_does_not_warn():
+    """#429: an ACTIVE internal deployment the strategy runner covers is not
+    untradeable - the YAML preflight sees the opt-in in ``settings`` and must
+    not claim the daemon will never trade it."""
+    deployments = [
+        LiveDeploymentConfig(
+            strategy_name="example_sma",
+            account_id="acc1",
+            symbols=["AAPL"],
+            timeframe="1h",
+            status="ACTIVE",
+            signal_source="internal",
+            signal_source_type="internal",
+            settings={"internal_runner_enabled": True},
+        )
+    ]
+
+    errors, warnings = _validate_deployments(
+        [LiveAccountConfig(id="acc1", broker="alpaca")], deployments
+    )
+
+    assert errors == []
+    assert warnings == []
+
+
+def test_active_internal_deployment_without_opt_in_warns_the_runner_reason():
+    """#429: the warning names the runner's own blocker, not a blanket
+    'no runner' claim."""
+    deployments = [
+        LiveDeploymentConfig(
+            strategy_name="example_sma",
+            account_id="acc1",
+            symbols=["AAPL"],
+            timeframe="1h",
+            status="ACTIVE",
+            signal_source="internal",
+            signal_source_type="internal",
+        )
+    ]
+
+    errors, warnings = _validate_deployments(
+        [LiveAccountConfig(id="acc1", broker="alpaca")], deployments
+    )
+
+    assert errors == []
+    assert len(warnings) == 1
+    assert "internal_runner_enabled" in warnings[0]
+    assert "will never trade" in warnings[0]
