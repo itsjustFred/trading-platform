@@ -1419,7 +1419,7 @@ class TradeEngine:
                 )
             try:
                 expiry_bars = float(expiry_bars_raw)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(
                     f"entry_expiry_bars must be a whole number >= 1, "
                     f"got {expiry_bars_raw!r}"
@@ -2139,7 +2139,6 @@ class TradeEngine:
                                 order.quantity,
                                 f" ({rejection})" if rejection else "",
                             )
-                            self._pending_entry_stats["skipped"] += 1
                             continue
                         self._record_fixed_risk_sizing(
                             order,

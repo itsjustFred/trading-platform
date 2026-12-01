@@ -85,9 +85,11 @@ A native entry signal may rest as a pending order instead of filling at the
 next open. The signal contract, all optional except `entries`:
 
 - `entry_order_type`: `"market"` (default), `"stop"` or `"limit"`,
-  case-insensitive. An explicit `entry_stop` level with no explicit type
-  implies `"stop"` — the vectorbt-era spelling `entry_stop` maps to a stop
-  entry at that level (maintainer decision on #511: MT5 parity).
+  case-insensitive (`OrderType.STOP_LIMIT` exists engine-side but is not
+  requestable from a signal). An explicit `entry_stop` level with no
+  explicit type implies `"stop"` — the vectorbt-era spelling `entry_stop`
+  maps to a stop entry at that level (maintainer decision on #511: MT5
+  parity).
 - `entry_price`: the pending level for `stop`/`limit`. `entry_stop` is the
   stop-only legacy alias; `entry_price` wins when both are usable. A pending
   type without a usable level refuses loudly.

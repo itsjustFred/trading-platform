@@ -794,3 +794,11 @@ def test_market_order_on_the_final_bar_is_logged_not_counted(
     assert result.trades == []
     assert result.stats["pending_entry_orders"]["expired"] == 0
     assert any("MARKET order(s) never filled" in r.message for r in caplog.records)
+
+
+def test_huge_entry_expiry_bars_is_refused_as_a_value_error() -> None:
+    """``float(10**400)`` raises OverflowError — it must surface as the same
+    named ValueError as every other bad ``entry_expiry_bars``."""
+    data = _frame(_flat_bars(4))
+    with pytest.raises(ValueError, match="entry_expiry_bars"):
+        _run(data, {0: _entry_stop_fields(105.0, entry_expiry_bars=10**400)})
