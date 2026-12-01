@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -142,21 +142,24 @@ def test_get_dukascopy_genesis(viewer_client, tmp_path):
     assert resp.status_code == 200
     data = resp.json()
     assert data["source"] == "dukascopy"
+    # The registry's ``start_tick`` floor bounds every timeframe the
+    # pipeline can serve, so claims earlier than it clamp up and symbols
+    # missing from the file resolve from the registry (#489).
     assert data["coverage"] == {
         "EURUSD": {
-            "d1": {"available": True, "start": "1999-01-01"},
+            "d1": {"available": True, "start": "2003-05-04"},
             "s1": {"available": True, "start": "2003-05-04"},
             "h4": {"available": True, "start": "2003-05-04"},
         },
         "XAUUSD": {
-            "d1": {"available": True, "start": "1999-01-01"},
-            "s1": {"available": True, "start": "2003-05-04"},
-            "h4": {"available": True, "start": "2003-05-04"},
+            "d1": {"available": True, "start": "2003-05-05"},
+            "s1": {"available": True, "start": "2003-05-05"},
+            "h4": {"available": True, "start": "2003-05-05"},
         },
         "GBPUSD": {
-            "d1": {"available": False, "start": None},
-            "s1": {"available": False, "start": None},
-            "h4": {"available": False, "start": None},
+            "d1": {"available": True, "start": "2003-05-04"},
+            "s1": {"available": True, "start": "2003-05-04"},
+            "h4": {"available": True, "start": "2003-05-04"},
         },
     }
 
@@ -296,8 +299,45 @@ def test_get_dukascopy_genesis_returns_missing_timeframes_as_unavailable(
 
     coverage = resp.json()["coverage"]["EURUSD"]
     assert coverage["tick"] == {"available": True, "start": "2003-05-04"}
-    assert coverage["h4"] == {"available": False, "start": None}
-    assert coverage["m1"] == {"available": False, "start": None}
+    # h4/m1 are not in the runtime genesis file, but the instrument
+    # registry knows the feed floor, so coverage resolves from it (#489).
+    assert coverage["h4"] == {"available": True, "start": "2003-05-04"}
+    assert coverage["m1"] == {"available": True, "start": "2003-05-04"}
+
+
+def test_get_dukascopy_genesis_uses_full_instrument_registry(
+    viewer_client, tmp_path
+):
+    """Instruments absent from the genesis file still report coverage from
+    the registry's ``start_tick`` floor: the feed serves ~1600 instruments,
+    so "Not found" must mean unserved, not merely unlisted (#489)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "2003-05-04"},
+    }))
+
+    resp = viewer_client.get(
+        "/api/data/dukascopy/genesis"
+        "?symbols=EURGBP,BTCUSD,NOTASERVEDSYM&timeframes=m1,mn1,w1"
+    )
+    assert resp.status_code == 200
+    coverage = resp.json()["coverage"]
+
+    # EURGBP feed inception is 2003-08-03; BTCUSD's is 2017-05-07 — both
+    # come from the registry, not the three-symbol genesis file.
+    for timeframe in ("m1", "mn1", "w1"):
+        assert coverage["EURGBP"][timeframe] == {
+            "available": True,
+            "start": "2003-08-03",
+        }
+        assert coverage["BTCUSD"][timeframe] == {
+            "available": True,
+            "start": "2017-05-07",
+        }
+    # A spelling the registry does not serve stays honestly unavailable.
+    assert coverage["NOTASERVEDSYM"]["m1"] == {
+        "available": False,
+        "start": None,
+    }
 
 
 def test_data_check_endpoint_reports_availability_from_catalog(viewer_client, monkeypatch):
@@ -389,15 +429,36 @@ def test_static_spa_middleware_reports_missing_frontend_build(viewer_client, mon
     assert "frontend not built" in resp.text.lower()
 
 
+def test_get_dukascopy_genesis_unparseable_claim_falls_back_to_registry_floor(
+    viewer_client, tmp_path
+):
+    """A genesis claim that is not a date cannot be ordered against the
+    registry floor; keeping it would report garbage as the coverage start.
+    The registry ``start_tick`` is the honest answer instead (#489
+    pre-mortem)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "unknown"},
+    }))
+
+    resp = viewer_client.get(
+        "/api/data/dukascopy/genesis?symbols=EURUSD&timeframes=m1"
+    )
+    assert resp.status_code == 200
+    assert resp.json()["coverage"]["EURUSD"]["m1"] == {
+        "available": True,
+        "start": "2003-05-04",
+    }
+
+
 def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
     (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
         "EURUSD": {
             "d1": "1999-01-01",
-            "s1": "2003-05-04",
+            "m1": "2005-01-01",
         },
         "XAUUSD": {
             "d1": "1999-01-01",
-            "s1": "2003-05-04",
+            "m1": "2005-01-01",
         },
     }))
 
@@ -406,7 +467,7 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
         json={
             "source": "dukascopy",
             "symbols": "EURUSD,XAUUSD",
-            "timeframes": "d1,sec",
+            "timeframes": "d1,m1",
             "start": "2000-01-01",
             "end": "2000-01-02",
             "price_type": "bid",
@@ -417,8 +478,62 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
     payload = resp.json()
     message = payload.get("error") or payload.get("detail", "")
     assert "precedes Dukascopy genesis" in message
-    assert "EURUSD/s1 >= 2003-05-04" in message
-    assert "XAUUSD/s1 >= 2003-05-04" in message
+    assert "EURUSD/m1 >= 2005-01-01" in message
+    assert "XAUUSD/m1 >= 2005-01-01" in message
+
+
+def test_data_download_rejects_dates_before_genesis_for_alias(viewer_client, tmp_path):
+    """Legacy spellings resolve to canonical names before the genesis lookup;
+    without that the start-date guard is skipped (#488)."""
+    # The file may still carry the legacy spelling; the index normalizes it
+    # to the canonical name the pipeline publishes.
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "US100": {
+            "m1": "2015-01-01",
+        },
+    }))
+
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "US100",
+            "timeframes": "m1",
+            "start": "2010-01-01",
+            "end": "2010-01-02",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("error") or resp.json().get("detail", "")
+    assert "precedes Dukascopy genesis" in message
+
+
+def test_data_download_genesis_guard_uses_utc_day_for_aware_datetimes(
+    viewer_client, tmp_path
+):
+    """An offset-bearing start must be compared on its UTC day, matching
+    ``pipeline._parse_date`` — otherwise the genesis guard and the fetch
+    window disagree by a day (#488)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "2005-01-01"},
+    }))
+
+    # 2005-01-01T00:30+02:00 is 2004-12-31 22:30 UTC — before genesis.
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "m1",
+            "start": "2005-01-01T00:30:00+02:00",
+            "end": "2005-01-02",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("error") or resp.json().get("detail", "")
+    assert "precedes Dukascopy genesis" in message
 
 
 def test_trade_detail_includes_meta(viewer_client, tmp_path):
@@ -875,6 +990,9 @@ def test_data_endpoints_read_fast_date_ranges_without_catalog(viewer_client, tmp
             "file_count": 1,
             "files": [str(parquet_path)],
             "sources": ["test_source"],
+            "asset_class": "equity",
+            "asset_classes": ["equity"],
+            "columns": ["close", "high", "low", "open", "timestamp", "volume"],
             "start": "2024-03-01",
             "end": "2024-03-03",
             "source": "test_source",
@@ -1334,6 +1452,47 @@ def test_data_endpoints_group_symbol_prefixed_segmented_files(viewer_client, tmp
     assert [segment["segment"] for segment in symbols[0]["segments"]] == ["2024_01", "2024_02"]
 
 
+def test_data_category_lists_manifest_two_sided_dukascopy_layout(
+    viewer_client, tmp_path
+):
+    """The Data page payload exposes the pipeline layout: manifest sources,
+    asset class, row counts and the two-sided bid_/ask_ columns (#488)."""
+    side_cols = [
+        f"{side}_{c}"
+        for side in ("bid", "ask")
+        for c in ("open", "high", "low", "close", "volume")
+    ]
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2024-01-02T00:00:00Z", "2024-01-02T00:01:00Z"], utc=True
+            ),
+            **{col: [1.0, 2.0] for col in side_cols},
+        }
+    )
+    path = ohlcv_store.data_path(tmp_path, "dukascopy", "EURUSD", "1m")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(path, index=False)
+    ohlcv_store.register_file(
+        tmp_path, "dukascopy", "EURUSD", "1m", path, asset_class="forex"
+    )
+
+    resp = viewer_client.get("/api/data/category/Forex")
+
+    assert resp.status_code == 200
+    symbols = resp.json()["symbols"]
+    assert len(symbols) == 1
+    entry = symbols[0]
+    assert entry["symbol"] == "EURUSD"
+    assert entry["timeframe"] == "1m"
+    assert entry["source"] == "dukascopy"
+    assert entry["sources"] == ["dukascopy"]
+    assert entry["asset_class"] == "forex"
+    assert entry["asset_classes"] == ["forex"]
+    assert entry["row_count"] == 2
+    assert {"bid_open", "ask_open", "bid_close", "ask_close"} <= set(entry["columns"])
+
+
 def test_data_category_includes_warning_message_from_catalog(viewer_client, tmp_path):
     catalog = {
         "ohlcv": [
@@ -1417,6 +1576,9 @@ def test_dolthub_exports_appear_as_equities(viewer_client, tmp_path):
             "file_count": 1,
             "files": [str(parquet_path)],
             "sources": ["dolthub"],
+            "asset_class": "equity",
+            "asset_classes": ["equity"],
+            "columns": ["close", "high", "low", "open", "timestamp", "volume"],
             "start": "2024-04-01",
             "end": "2024-04-02",
             "source": "dolthub",
@@ -1447,7 +1609,8 @@ def test_dolthub_repo_entries_are_marked_ok(viewer_client, tmp_path):
     assert symbols[0]["validation_message"] == ""
 
 
-def test_data_download_passes_price_type_and_merge_flags(viewer_client, monkeypatch):
+def test_data_download_routes_dukascopy_through_pipeline(viewer_client, monkeypatch):
+    """Manual Dukascopy downloads run the in-repo pipeline without --upload (#488)."""
     import viewer.main as viewer_app_module
 
     captured: dict[str, object] = {}
@@ -1458,34 +1621,200 @@ def test_data_download_passes_price_type_and_merge_flags(viewer_client, monkeypa
         captured.update(kwargs)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
         json={
             "source": "dukascopy",
             "symbols": "EURUSD",
-            "timeframes": "tick,sec,m1",
+            "timeframes": "m1,h1,d1",
+            "start": "2026-01-01",
+            "end": "2026-01-02",
             "price_type": "ask",
             "merge_tick": True,
-            "merge_s1": True,
             "batch_size": 7,
             "pause_ms": 2500,
         },
     )
 
     assert resp.status_code == 200
-    assert captured["cmd"].count("--price-type") == 1
-    assert "data_tools.downloaders.jforex_dl" in captured["cmd"]
-    assert "ask" in captured["cmd"]
-    assert "--query-timeout-seconds" in captured["cmd"]
-    assert captured["source_label"] == "dukascopy"
-    assert captured["allow_native_fallback"] is True
-    assert captured["total_items"] == 3
-    assert captured["symbols"] == ["EURUSD"]
-    assert captured["timeframes"] == ["tick", "s1", "m1"]
-    assert captured["batch_size"] == 7
-    assert captured["pause_ms"] == 2500
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-m") + 1] == "data_tools.dukascopy"
+    assert "update" in cmd
+    assert "--upload" not in cmd
+    assert "data_tools.downloaders.jforex_dl" not in cmd
+    assert "data_tools.dukascopy.native" not in cmd
+    assert cmd[cmd.index("--data-dir") + 1] == str(viewer_app_module.DATA_DIR)
+    assert cmd[cmd.index("--symbols") + 1] == "EURUSD"
+    assert cmd[cmd.index("--start") + 1] == "2026-01-01"
+    # The UI end date is inclusive; the pipeline fetch window is exclusive.
+    assert cmd[cmd.index("--end") + 1] == "2026-01-03"
+    assert "--price-type" not in cmd
+    assert captured["source"] == "dukascopy"
+
+
+def test_data_download_rejects_unsupported_dukascopy_timeframe(viewer_client):
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "2h,sec",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "Dukascopy pipeline downloads support timeframes" in message
+    assert "2h" in message
+
+
+def test_data_download_accepts_full_dukascopy_timeframe_set(viewer_client, monkeypatch):
+    """Every timeframe the pipeline serves — including tick/s1/m30/mn1 — must
+    pass request validation and reach the pipeline command (#488 scope
+    extension)."""
+    import viewer.main as viewer_app_module
+
+    captured: dict[str, object] = {}
+
+    def fake_start(task_id: str, cmd: list[str], **kwargs) -> dict:
+        captured["cmd"] = cmd
+        return {"task_id": task_id, "status": "starting"}
+
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD,AAPLUSUSD",
+            "timeframes": "tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1",
+            "start": "2026-01-01",
+            "end": "2026-01-02",
+        },
+    )
+
+    assert resp.status_code == 200
+    cmd = captured["cmd"]
+    assert "--timeframes" in cmd
+    assert cmd[cmd.index("--timeframes") + 1] == (
+        "tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1"
+    )
+    assert cmd[cmd.index("--symbols") + 1] == "EURUSD,AAPLUSUSD"
+
+
+def test_data_download_rejects_tick_scope_without_start(viewer_client, monkeypatch):
+    """tick/s1 requests must carry an explicit start date: without one the
+    pipeline would fetch every hourly tick file since the instrument's
+    first tick (#488 review)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_LEGACY_START_DATA_TASK",
+        lambda task_id, cmd, **kwargs: {"task_id": task_id, "status": "starting"},
+    )
+    for timeframes in ("tick", "s1", "tick,s1,m1"):
+        resp = viewer_client.post(
+            "/api/data/download",
+            json={
+                "source": "dukascopy",
+                "symbols": "EURUSD",
+                "timeframes": timeframes,
+            },
+        )
+        assert resp.status_code == 400, timeframes
+        assert "explicit start date" in resp.json().get("detail", "")
+
+    # Candle scopes keep the incremental default — no start required.
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "m1,h1",
+        },
+    )
+    assert resp.status_code == 200
+
+
+def test_data_download_rejects_unserved_dukascopy_symbol(viewer_client):
+    """Symbols the pipeline cannot fetch fail at the API boundary (#488)."""
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD,NOTASYMBOL",
+            "timeframes": "h1",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "does not serve symbol(s): NOTASYMBOL" in message
+
+
+def test_data_download_rejects_malformed_dukascopy_dates(viewer_client):
+    """Non-ISO start/end values fail with 400 before reaching the pipeline (#488)."""
+    for field, bad in (("start", "not-a-date"), ("end", "2026-13-99")):
+        payload = {
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "h1",
+            field: bad,
+        }
+        if field == "start":
+            payload["end"] = "2026-01-31"
+        else:
+            payload["start"] = "2026-01-01"
+        resp = viewer_client.post("/api/data/download", json=payload)
+        assert resp.status_code == 400
+        assert field in resp.json().get("detail", "")
+
+
+def test_dukascopy_pipeline_timeframes_cover_whitelist(viewer_client):
+    """Every pipeline-published timeframe must stay requestable through the
+    viewer; the whitelist check compares platform tokens, so a new
+    TIMEFRAMES entry without a spelling alias would 400 (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import platform_timeframe_spelling
+
+    # The spellings the DownloadModal offers must all be servable.
+    for modal_spelling in (
+        "tick", "s1", "m1", "m5", "m15", "m30", "h1", "h4", "d1", "w1", "mn1"
+    ):
+        assert platform_timeframe_spelling(modal_spelling) in (
+            dukascopy_pipeline.TIMEFRAME_WHITELIST
+        )
+    for timeframe in dukascopy_pipeline.TIMEFRAME_WHITELIST:
+        genesis = viewer_app_module._normalize_dukascopy_genesis_timeframe(timeframe)
+        # Whatever genesis spelling a request carries must map back to the
+        # whitelisted platform token, or the API would refuse a served tf.
+        assert platform_timeframe_spelling(genesis) == timeframe
+
+
+def test_dukascopy_modal_instruments_resolve_to_canonical_symbols():
+    """Every spelling the DownloadModal offers must resolve through the
+    pipeline's canonical_symbol(), or the API would 400 it (#488)."""
+    import re
+
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    modal_path = (
+        Path(__file__).resolve().parent.parent
+        / "frontend"
+        / "src"
+        / "components"
+        / "DownloadModal.tsx"
+    )
+    modal_source = modal_path.read_text()
+    block = modal_source.split("const DUKASCOPY_INSTRUMENTS = [", 1)[1].split("];", 1)[0]
+    spellings = re.findall(r'"([A-Z0-9]+)"', block)
+    assert spellings, "DUKASCOPY_INSTRUMENTS array not found in DownloadModal.tsx"
+    unresolved = [symbol for symbol in spellings if canonical_symbol(symbol) is None]
+    assert unresolved == []
 
 
 def test_data_download_coalesces_identical_active_request(viewer_client, monkeypatch):
@@ -1576,6 +1905,89 @@ def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registratio
     assert second.json()["coalesced"] is True
     assert second.json()["task_id"] == first.json()["task_id"]
     assert recovery_task_ids == [first.json()["task_id"]]
+
+
+def test_data_download_scopes_dukascopy_requests_the_pipeline_serves(
+    viewer_client, monkeypatch
+):
+    """The pipeline honours timeframe/side/merge scope now, so differently
+    scoped requests get their own single-flight keys; only pacing options
+    the pipeline ignores still coalesce (#488)."""
+    import viewer.main as viewer_app_module
+
+    starts = 0
+
+    class _NoStartThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+
+    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    payload = {
+        "source": "dukascopy",
+        "symbols": "EURUSD",
+        "timeframes": "m1",
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    first = viewer_client.post("/api/data/download", json=payload)
+    scoped = viewer_client.post(
+        "/api/data/download",
+        json={**payload, "timeframes": "h1,d1", "offer_side": "ask"},
+    )
+    paced = viewer_client.post(
+        "/api/data/download",
+        json={**payload, "batch_size": 50, "pause_ms": 250},
+    )
+
+    assert first.status_code == scoped.status_code == paced.status_code == 200
+    # Different fetch scope -> separate downloads.
+    assert scoped.json()["task_id"] != first.json()["task_id"]
+    assert "coalesced" not in scoped.json()
+    # Pacing-only differences still collapse into the running download.
+    assert paced.json()["task_id"] == first.json()["task_id"]
+    assert paced.json()["coalesced"] is True
+    assert starts == 2
+
+
+def test_data_download_coalesces_dukascopy_symbol_aliases(viewer_client, monkeypatch):
+    """A legacy spelling and its canonical name fetch the same dataset, so
+    they must share the single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+
+    starts = 0
+
+    class _NoStartThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+
+    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    payload = {
+        "source": "dukascopy",
+        "timeframes": "m1",
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    first = viewer_client.post(
+        "/api/data/download", json={**payload, "symbols": "US100"}
+    )
+    second = viewer_client.post(
+        "/api/data/download", json={**payload, "symbols": "NAS100"}
+    )
+
+    assert first.status_code == second.status_code == 200
+    assert starts == 1
+    assert second.json()["task_id"] == first.json()["task_id"]
+    assert second.json()["coalesced"] is True
 
 
 def test_data_download_coalesces_equivalent_timeframe_aliases(
@@ -1725,7 +2137,7 @@ def test_data_download_does_not_coalesce_different_options_or_finished_task(
 
     first = viewer_client.post("/api/data/download", json=payload)
     different = viewer_client.post(
-        "/api/data/download", json={**payload, "price_type": "ask"}
+        "/api/data/download", json={**payload, "end": "2026-01-03"}
     )
     viewer_app_module._mark_task_finished(
         first.json()["task_id"], status="completed", returncode=0
@@ -1792,21 +2204,22 @@ def test_data_download_coalesces_options_irrelevant_to_source(
 
 
 @pytest.mark.parametrize(
-    ("option", "different_value"),
+    "overrides",
     [
-        ("offer_side", "ask"),
-        ("merge_tick", True),
-        ("merge_s1", True),
-        ("batch_size", 23),
-        ("pause_ms", 4000),
-        ("query_timeout_seconds", 1200),
+        {"batch_size": 23},
+        {"pause_ms": 4000},
+        {"query_timeout_seconds": 1200},
     ],
 )
-def test_jforex_request_key_includes_execution_options(option, different_value):
+def test_dukascopy_request_key_ignores_pipeline_irrelevant_options(overrides):
+    """The pipeline manages its own pacing, so batch/pause/timeout cannot
+    change the outcome and must not split the single-flight key. Fetch
+    scope (timeframes, price side, merge flags) is honoured by the pipeline
+    and stays in the key (#488)."""
     import viewer.main as viewer_app_module
 
     identity = {
-        "source": "jforex",
+        "source": "dukascopy",
         "symbols": ["EURUSD"],
         "timeframes": ["m1"],
         "start": "2026-01-01",
@@ -1821,10 +2234,198 @@ def test_jforex_request_key_includes_execution_options(option, different_value):
 
     baseline_key = viewer_app_module._download_request_key_for_source(identity)
     different_key = viewer_app_module._download_request_key_for_source(
-        {**identity, option: different_value}
+        {**identity, **overrides}
     )
 
-    assert different_key != baseline_key
+    assert different_key == baseline_key
+
+
+def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch):
+    """If ``update_dataset`` ever honours scoped fetching,
+    ``supports_scoped_fetch()`` flips and differently scoped requests must
+    not share a single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    monkeypatch.setattr(dukascopy_pipeline, "supports_scoped_fetch", lambda: True)
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+        "offer_side": "bid",
+        "merge_tick": False,
+        "merge_s1": False,
+        "batch_size": 10,
+        "pause_ms": 1000,
+        "options": {},
+    }
+
+    baseline = viewer_app_module._download_request_key_for_source(identity)
+    # ``timeframes`` is real fetch scope and must split the key; the
+    # side/merge fields are ignored by ``update_dataset`` (the pipeline
+    # always publishes two-sided), so they collapse — keying on them would
+    # run redundant identical downloads (#488 review).
+    assert (
+        viewer_app_module._download_request_key_for_source(
+            {**identity, "timeframes": ["h1"]}
+        )
+        != baseline
+    )
+    for override in (
+        {"offer_side": "ask"},
+        {"merge_tick": True},
+        {"merge_s1": True},
+    ):
+        assert (
+            viewer_app_module._download_request_key_for_source(
+                {**identity, **override}
+            )
+            == baseline
+        )
+    # Pacing and validation-only options are not fetch scope — they stay
+    # collapsed even when the pipeline honours SCOPED_FETCH_PARAMS (#488).
+    for override in (
+        {"batch_size": 25},
+        {"pause_ms": 5000},
+        {"options": {"foo": "bar"}},
+    ):
+        assert (
+            viewer_app_module._download_request_key_for_source(
+                {**identity, **override}
+            )
+            == baseline
+        )
+
+
+def test_dukascopy_request_identity_covers_every_scoped_fetch_param():
+    """The single-flight scope is derived from ``SCOPED_FETCH_PARAMS``, so a
+    new scoped ``update_dataset`` field joins the key automatically; this
+    pins that derivation — a hard-coded field list must fail here (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    identity = viewer_app_module._dukascopy_request_identity(
+        {
+            "source": "dukascopy",
+            "symbols": ["EURUSD"],
+            "timeframes": ["m1"],
+            "price_type": "bid",
+            "merge_tick": False,
+            "merge_s1": False,
+        }
+    )
+    covered = set(identity["scope"]) | {"timeframes"}
+    assert set(dukascopy_pipeline.SCOPED_FETCH_PARAMS) <= covered
+    # Ignored compatibility fields must NOT split the key: ``merge_tick``
+    # cannot change what ``update_dataset`` fetches or publishes, so two
+    # requests differing only in it share one single-flight slot (#488
+    # review — keying on them ran redundant identical downloads).
+    base = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+        "merge_tick": False,
+    }
+    assert viewer_app_module._download_request_key_for_source(
+        base
+    ) == viewer_app_module._download_request_key_for_source(
+        {**base, "merge_tick": True}
+    )
+
+
+def test_dukascopy_request_key_normalizes_timeframe_spellings_when_scoped(
+    monkeypatch,
+):
+    """Under scoped fetch the key uses genesis spellings, so a bypass
+    caller passing platform spellings cannot split the single-flight key
+    (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    monkeypatch.setattr(dukascopy_pipeline, "supports_scoped_fetch", lambda: True)
+    base = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+    assert viewer_app_module._download_request_key_for_source(
+        {**base, "timeframes": ["m1", "h1"]}
+    ) == viewer_app_module._download_request_key_for_source(
+        {**base, "timeframes": ["1m", "1h"]}
+    )
+
+
+def test_dukascopy_request_key_distinguishes_date_ranges():
+    """The scope collapse drops timeframe/side/pacing fields only — start
+    and end always stay in the single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    assert viewer_app_module._download_request_key_for_source(
+        identity
+    ) != viewer_app_module._download_request_key_for_source(
+        {**identity, "end": "2026-01-03"}
+    )
+    assert viewer_app_module._download_request_key_for_source(
+        identity
+    ) != viewer_app_module._download_request_key_for_source(
+        {**identity, "start": "2025-12-01"}
+    )
+
+
+def test_dukascopy_request_key_clamps_end_to_last_complete_day():
+    """Ends beyond the last complete UTC day all clamp to the same fetch
+    bound in ``_dukascopy_download_command``, so they must share the
+    single-flight key instead of running duplicate pipeline updates
+    (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": last_complete.isoformat(),
+    }
+    base_key = viewer_app_module._download_request_key_for_source(identity)
+    for days_ahead in (1, 30):
+        end = (last_complete + timedelta(days=days_ahead)).isoformat()
+        assert viewer_app_module._download_request_key_for_source(
+            {**identity, "end": end}
+        ) == base_key
+
+
+def test_download_request_key_collapses_jforex_alias():
+    """A "jforex" identity that bypasses _prepare_download_request must still
+    share the dukascopy single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+    jforex_identity = {**identity, "source": "jforex"}
+
+    assert viewer_app_module._download_request_key_for_source(
+        jforex_identity
+    ) == viewer_app_module._download_request_key_for_source(identity)
 
 
 def test_data_download_coalesces_dolthub_requests_with_unused_fields(
@@ -2481,7 +3082,8 @@ def test_task_snapshot_hides_cached_task_when_cleanup_marker_appears(
     assert task_id not in viewer_app_module.DATA_TASKS
 
 
-def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
+def test_data_download_accepts_jforex_source_as_pipeline_alias(viewer_client, monkeypatch):
+    """The retired "jforex" source spelling routes to the same pipeline command (#488)."""
     import viewer.main as viewer_app_module
 
     captured: dict[str, object] = {}
@@ -2492,7 +3094,7 @@ def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
         captured.update(kwargs)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
@@ -2506,11 +3108,11 @@ def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
     )
 
     assert resp.status_code == 200
-    assert "data_tools.downloaders.jforex_dl" in captured["cmd"]
-    assert "--query-timeout-seconds" in captured["cmd"]
-    assert "1200" in captured["cmd"]
-    assert captured["source_label"] == "jforex"
-    assert captured["allow_native_fallback"] is False
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-m") + 1] == "data_tools.dukascopy"
+    assert "update" in cmd
+    assert "data_tools.downloaders.jforex_dl" not in cmd
+    assert captured["source"] == "dukascopy"
 
 
 def test_data_download_rejects_invalid_query_timeout_for_jforex(viewer_client):
@@ -2538,7 +3140,9 @@ def test_data_download_rejects_invalid_query_timeout_for_jforex(viewer_client):
     assert "query_timeout_seconds" in message
 
 
-def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch):
+def test_data_download_dukascopy_and_jforex_alias_share_pipeline_command(
+    viewer_client, monkeypatch
+):
     import viewer.main as viewer_app_module
 
     captured: list[dict[str, object]] = []
@@ -2549,7 +3153,7 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
         captured.append(payload)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     dukascopy_resp = viewer_client.post(
         "/api/data/download",
@@ -2566,7 +3170,7 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
         "/api/data/download",
         json={
             "source": "jforex",
-            "symbols": "EURUSD",
+            "symbols": "GBPUSD",
             "timeframes": "h1",
             "price_type": "bid",
         },
@@ -2574,10 +3178,13 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
     assert jforex_resp.status_code == 200
 
     assert len(captured) == 2
-    assert captured[0]["source_label"] == "dukascopy"
-    assert captured[0]["allow_native_fallback"] is True
-    assert captured[1]["source_label"] == "jforex"
-    assert captured[1]["allow_native_fallback"] is False
+    assert all("data_tools.dukascopy" in str(payload["cmd"]) for payload in captured)
+    assert all(
+        "data_tools.downloaders.jforex_dl" not in str(payload["cmd"])
+        for payload in captured
+    )
+    assert captured[0]["source"] == "dukascopy"
+    assert captured[1]["source"] == "dukascopy"
 
 
 def test_data_download_builds_yfinance_command_with_timeframes_and_dates(viewer_client, monkeypatch):
@@ -2674,8 +3281,21 @@ def test_data_download_builds_huggingface_and_alpaca_commands(viewer_client, mon
 
 
 def test_auto_download_source_prefers_yfinance_for_non_forex_symbols():
+    import viewer.main as viewer_app_module
     from data_tools.auto_download import auto_download_source
 
+    assert viewer_app_module._auto_download_source("AAPL", "1d") == "yfinance"
+    assert viewer_app_module._auto_download_source("AAPL", "1h") == "huggingface"
+    assert viewer_app_module._auto_download_source("SP500", "1m") == "dukascopy"
+    assert viewer_app_module._auto_download_source("NAS100", "15m") == "dukascopy"
+    assert viewer_app_module._auto_download_source("US100", "15m") == "dukascopy"
+    # The registry now covers the full Dukascopy instrument set, so forex
+    # crosses and crypto CFDs route to the pipeline too (#488).
+    assert viewer_app_module._auto_download_source("BTC/USD", "1h") == "dukascopy"
+    assert viewer_app_module._auto_download_source("EURGBP", "1h") == "dukascopy"
+    # Symbols outside the registry still fall through to the generic vendors.
+    assert viewer_app_module._auto_download_source("SOLUSD", "1h") == "yfinance"
+    assert viewer_app_module._auto_download_source("EURUSD", "1h") == "dukascopy"
     assert auto_download_source("AAPL", "1d") == "yfinance"
     assert auto_download_source("AAPL", "1h") == "huggingface"
     assert auto_download_source("SP500", "1m") == "dukascopy"
@@ -7899,6 +8519,163 @@ def test_verify_missing_download_coverage_uses_given_timeframe(monkeypatch):
     assert checked == ["1m"]
 
 
+def test_availability_index_resolves_legacy_symbol_spellings(monkeypatch):
+    """Catalog entries stored under legacy spellings still satisfy canonical
+    requests, and the widest entry wins the canonical key (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2020-12-31",
+            },
+            {
+                "symbol": "NAS100",
+                "timeframe": "1h",
+                "start": "2021-01-01",
+                "end": "2024-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    assert index[("NAS100", "1h")]["start"] == "2021-01-01"
+    for spelling in ("US100", "NAS100"):
+        result = viewer_app_module._data_check_result(
+            symbol=spelling, timeframe="1h", availability_index=index
+        )
+        assert result["available"] is True
+
+
+def test_availability_index_prefers_widest_alias_coverage(monkeypatch):
+    """Two legacy spellings for one canonical symbol must not let a
+    short-range alias hide the longer dataset (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2024-01-01",
+                "end": "2024-01-31",
+            },
+            {
+                "symbol": "USTEC",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2024-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    entry = index[("NAS100", "1h")]
+    assert entry["symbol"] == "USTEC"
+    assert entry["start"] == "2020-01-01"
+
+
+def test_availability_index_canonical_wins_span_ties(monkeypatch):
+    """Equal-coverage alias and canonical entries must resolve to the
+    canonical spelling regardless of catalog order (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2021-12-31",
+            },
+            {
+                "symbol": "NAS100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2021-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    assert index[("NAS100", "1h")]["symbol"] == "NAS100"
+
+
+def test_verify_missing_download_coverage_resolves_alias_symbols(monkeypatch):
+    """The boundary-gap tolerance lookup must hit the canonical index key
+    even when the caller passes a legacy spelling (#488)."""
+    import viewer.main as viewer_app_module
+
+    index = {
+        ("NAS100", "1h"): {
+            "start": "2020-01-01",
+            "end": "2024-12-31",
+        }
+    }
+    monkeypatch.setattr(
+        viewer_app_module, "_build_ohlcv_availability_index", lambda: index
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_data_check_result",
+        lambda **kwargs: {"available": False},
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_allow_small_backtest_boundary_gap",
+        lambda **kwargs: (True, "within tolerance"),
+    )
+
+    viewer_app_module._verify_missing_download_coverage(
+        symbol="US100",
+        timeframe="1h",
+        start="2019-12-30",
+        end="2025-01-02",
+    )
+
+
+def test_ensure_backtest_data_availability_canonicalizes_dukascopy_aliases(monkeypatch):
+    """Availability, download and verify must all key on the canonical
+    pipeline symbol, not the legacy spelling the caller passed (#488)."""
+    import viewer.main as viewer_app_module
+
+    seen: dict[str, object] = {}
+
+    def _fake_collect(**kwargs):
+        seen["symbol_list"] = list(kwargs["symbol_list"])
+        return []
+
+    monkeypatch.setattr(
+        viewer_app_module, "_collect_missing_backtest_data", _fake_collect
+    )
+
+    result = viewer_app_module._ensure_backtest_data_availability(
+        symbols=["US100", "NAS100", "AAPL"],
+        timeframe="1h",
+    )
+
+    assert result == []
+    assert seen["symbol_list"] == ["NAS100", "AAPL"]
+
+
 def test_resume_dispatches_backtest_recovery_to_bound_helper(monkeypatch):
     import viewer.main as viewer_app_module
     import viewer.state as viewer_state_module
@@ -9188,6 +9965,137 @@ def test_backtest_run_accepts_position_pct_above_one(viewer_client, monkeypatch,
     assert "5.0" in captured_cmd[captured_cmd.index("--max-position-pct") + 1]
     assert "--max-leverage" in captured_cmd
     assert "3.0" in captured_cmd[captured_cmd.index("--max-leverage") + 1]
+
+
+def test_data_download_rejects_start_after_last_complete_day(viewer_client):
+    """A Dukascopy start beyond the last complete UTC day can never be
+    served; the API refuses it with a clear 400 (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    future_start = (
+        dukascopy_pipeline.last_complete_utc_day() + timedelta(days=2)
+    ).isoformat()
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "h1",
+            "start": future_start,
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "last complete UTC day" in message
+
+
+def test_data_download_clamps_end_to_last_complete_day(viewer_client, monkeypatch):
+    """An end at today or later is clamped to the last complete UTC day in
+    the spawned pipeline command instead of failing the run on unpublished
+    bars (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    captured: dict[str, object] = {}
+
+    def fake_start(task_id: str, cmd: list[str], **kwargs) -> dict:
+        captured["cmd"] = cmd
+        return {"task_id": task_id, "status": "starting"}
+
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    today = last_complete + timedelta(days=1)
+    for end in (today.isoformat(), (today + timedelta(days=30)).isoformat()):
+        resp = viewer_client.post(
+            "/api/data/download",
+            json={
+                "source": "dukascopy",
+                "symbols": "EURUSD",
+                "timeframes": "h1",
+                "start": "2026-01-01",
+                "end": end,
+            },
+        )
+        assert resp.status_code == 200
+        cmd = captured["cmd"]
+        # Inclusive last-complete day -> exclusive bound is the next day.
+        expected_exclusive = (
+            last_complete + timedelta(days=1)
+        ).isoformat()
+        assert cmd[cmd.index("--end") + 1] == expected_exclusive
+
+
+def test_collect_dukascopy_genesis_resolves_alias_symbols():
+    """``_collect_dukascopy_genesis`` must resolve legacy spellings against
+    the canonical-keyed index or coverage silently reports unavailable
+    (#488)."""
+    import viewer.main as viewer_app_module
+
+    genesis_index = {
+        "NAS100": {"h1": "2015-01-01", "d1": "2015-01-01"},
+        "EURUSD": {"h1": "2003-05-04"},
+    }
+    coverage = viewer_app_module._collect_dukascopy_genesis(
+        genesis_index, symbols=["US100", "EURUSD"], timeframes=["h1"]
+    )
+
+    assert coverage["US100"]["h1"]["available"] is True
+    assert coverage["US100"]["h1"]["start"] == "2015-01-01"
+    assert coverage["EURUSD"]["h1"]["available"] is True
+
+
+def test_run_backtest_canonicalizes_alias_symbols(viewer_client, monkeypatch, tmp_path):
+    """``/api/backtests/run`` must canonicalize Dukascopy alias spellings so
+    ``["US100", "NAS100"]`` runs once on the NAS100 dataset, not twice
+    (#488)."""
+    import viewer.main as viewer_app_module
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "demo_strategy.py").write_text(
+        "class DemoStrategy:\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(
+        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
+    )
+
+    captured_cmd: list[str] = []
+    saved_line = json.dumps({"message": f"Saved to: {tmp_path}/out.trades.json"}) + "\n"
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
+        return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
+
+    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy.py",
+            "engine": "native",
+            "symbols": ["US100", "NAS100"],
+            "timeframe": "1d",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    symbols_idx = captured_cmd.index("--symbols")
+    # Everything after --symbols up to the next flag is the symbol list.
+    symbol_args = []
+    for arg in captured_cmd[symbols_idx + 1 :]:
+        if arg.startswith("--"):
+            break
+        symbol_args.append(arg)
+    assert symbol_args == ["NAS100"]
 
 
 def test_recovery_engine_set_excludes_removed_vectorbt():

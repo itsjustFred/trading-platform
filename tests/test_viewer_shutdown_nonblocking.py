@@ -58,7 +58,6 @@ def test_lifespan_shutdown_does_not_block_on_inflight_prewarm(monkeypatch):
         "_prewarm_backtest_metadata_background",
         "_prewarm_portfolio_metadata_background",
         "_prewarm_tasks_cache_background",
-        "_prewarm_jforex_jvm_background",
         "_sync_live_market_data_stream_background",
     ):
         monkeypatch.setattr(viewer_main, name, _noop_async)

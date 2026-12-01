@@ -5,7 +5,6 @@ from __future__ import annotations
 import tempfile
 import time
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -65,14 +64,14 @@ def test_parse_csv_list():
 def test_valid_timeframes():
     """Test the timeframe set this tool actually serves.
 
-    The name moved. `VALID_TIMEFRAMES` is now the canonical set imported from
+    The name moved. `STORE_TIMEFRAMES` is now the canonical set imported from
     `shared.constants`, and what this downloader can serve is that set minus the
     timeframes it cannot produce - see `UNSUPPORTED_TIMEFRAMES` in the module. The
-    assertion is unchanged in strength: still the exact seven.
+    assertion is unchanged in strength: still the exact served set.
     """
     from data_tools.download_grid_market_data import SUPPORTED_TIMEFRAMES
 
-    expected = {"1m", "5m", "15m", "30m", "1h", "4h", "1d"}
+    expected = {"1m", "5m", "15m", "30m", "1h", "4h", "1d", "mn1"}
     assert SUPPORTED_TIMEFRAMES == expected
 
 
@@ -85,37 +84,212 @@ def test_symbol_asset_class():
     assert symbol_asset_class("USTEC") == "indices"
     assert symbol_asset_class("USOIL") == "energy"
     assert symbol_asset_class("UKOIL") == "energy"
+    # Dukascopy-pipeline canonical spellings classify the same (#488).
+    assert symbol_asset_class("SP500") == "indices"
+    assert symbol_asset_class("NAS100") == "indices"
+    assert symbol_asset_class("CRUDE") == "energy"
+    assert symbol_asset_class("BRENT") == "energy"
     assert symbol_asset_class("EURUSD") == "forex"
     assert symbol_asset_class("UNKNOWN") == "forex"
 
 
-def test_download_symbol_invalid_timeframes(monkeypatch):
+def test_download_symbol_invalid_timeframes(monkeypatch, tmp_path):
     """Invalid timeframes are isolated per timeframe and never abort the batch."""
     import data_tools.download_grid_market_data as dl
     from data_tools.download_grid_market_data import download_symbol
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        output_dir = Path(tmpdir)
-        # monkeypatch restores the production module attribute when the test ends;
-        # a bare assignment here leaks the mock for the rest of the pytest session.
-        monkeypatch.setattr(dl, "DukascopyDownloader", MagicMock())
-        result = download_symbol(
-            requested_symbol="EURUSD",
-            canonical_symbol="EURUSD",
-            timeframes=["1m", "invalid_tf", "5m"],
-            output_dir=output_dir,
-            start="2024-01-01",
-            end="2024-01-02",
-            price_type="bid",
-            batch_size=10,
-            pipeline_batches=1,
-            pause_ms=100,
-            force=False,
-        )
+    calls: list[dict] = []
 
-    assert result["status"] == "failed"
+    def fake_update_dataset(data_root, **kwargs):
+        calls.append(kwargs)
+        from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+        return dukascopy_pipeline.UpdateReport(root=data_root)
+
+    monkeypatch.setattr(
+        "data_tools.dukascopy.pipeline.update_dataset", fake_update_dataset
+    )
+    monkeypatch.setattr(
+        dl,
+        "_materialize_timeframe",
+        lambda *args, **kwargs: tmp_path / "dummy.parquet",
+    )
+    result = download_symbol(
+        requested_symbol="EURUSD",
+        canonical_symbol="EURUSD",
+        timeframes=["1m", "invalid_tf", "5m"],
+        output_dir=tmp_path,
+        start="2024-01-01",
+        end="2024-01-02",
+        force=False,
+    )
+
+    assert result["status"] == "partial"
     assert "invalid_tf" in result["timeframe_errors"]
     assert result["timeframe_errors"]["invalid_tf"]
+    # The fetch went through the pipeline, scoped to this symbol, range
+    # and the servable timeframes only.
+    assert calls == [
+        {
+            "symbols": ["EURUSD"],
+            "timeframes": ["1m", "5m"],
+            "start": "2024-01-01",
+            "end": "2024-01-03",
+            "full": False,
+        }
+    ]
+
+
+def test_download_symbol_serves_mn1_through_pipeline(monkeypatch, tmp_path):
+    """``mn1`` is served: the request reaches ``update_dataset`` unchanged and
+    the pipeline-published MN1 file is materialized like any other timeframe
+    (#489 — the pipeline resamples MN1 from M1 itself)."""
+    import data_tools.download_grid_market_data as dl
+    from data_tools.download_grid_market_data import download_symbol
+
+    calls: list[dict] = []
+
+    def fake_update_dataset(data_root, **kwargs):
+        calls.append(kwargs)
+        from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+        return dukascopy_pipeline.UpdateReport(root=data_root)
+
+    monkeypatch.setattr(
+        "data_tools.dukascopy.pipeline.update_dataset", fake_update_dataset
+    )
+    materialized: list[dict] = []
+
+    def fake_materialize(output_dir, **kwargs):
+        materialized.append(kwargs)
+        return tmp_path / f"{kwargs['requested_symbol']}_MN1.parquet"
+
+    monkeypatch.setattr(dl, "_materialize_timeframe", fake_materialize)
+
+    result = download_symbol(
+        requested_symbol="EURUSD",
+        canonical_symbol="EURUSD",
+        timeframes=["mn1"],
+        output_dir=tmp_path,
+        start="2024-01-01",
+        end="2024-12-31",
+        force=False,
+    )
+
+    assert result["status"] == "ok"
+    assert calls == [
+        {
+            "symbols": ["EURUSD"],
+            "timeframes": ["mn1"],
+            "start": "2024-01-01",
+            "end": "2025-01-01",
+            "full": False,
+        }
+    ]
+    assert [m["timeframe"] for m in materialized] == ["mn1"]
+
+
+def test_download_symbol_routes_fetch_through_pipeline(monkeypatch, tmp_path):
+    """The Dukascopy pipeline is the only fetch path: update_dataset is
+    called scoped to the canonical symbol with an exclusive end and no
+    upload, and pipeline-published files are used directly when the
+    requested spelling is already canonical (#488)."""
+    import data_tools.download_grid_market_data as dl
+    from data_tools.download_grid_market_data import download_symbol
+
+    calls: list[dict] = []
+
+    def fake_update_dataset(data_root, **kwargs):
+        calls.append(kwargs)
+        from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+        report = dukascopy_pipeline.UpdateReport(root=data_root)
+        report.symbols.append(
+            dukascopy_pipeline.SymbolReport(
+                symbol="SP500", dukascopy_symbol="USA500IDXUSD", status="updated"
+            )
+        )
+        return report
+
+    monkeypatch.setattr(
+        "data_tools.dukascopy.pipeline.update_dataset", fake_update_dataset
+    )
+    materialized: list[dict] = []
+
+    def fake_materialize(output_dir, **kwargs):
+        materialized.append(kwargs)
+        return tmp_path / f"{kwargs['requested_symbol']}_{kwargs['timeframe']}.parquet"
+
+    monkeypatch.setattr(dl, "_materialize_timeframe", fake_materialize)
+
+    result = download_symbol(
+        requested_symbol="SP500",
+        canonical_symbol="US500",
+        timeframes=["1h", "4h"],
+        output_dir=tmp_path,
+        start="2024-01-01",
+        end="2024-01-31",
+        force=False,
+    )
+
+    assert result["status"] == "ok"
+    assert result["pipeline_symbol"] == "SP500"
+    assert calls[0]["symbols"] == ["SP500"]
+    assert calls[0]["timeframes"] == ["1h", "4h"]
+    assert calls[0]["end"] == "2024-02-01"  # inclusive end -> exclusive bound
+    assert "upload" not in calls[0]
+    assert {m["pipeline_symbol"] for m in materialized} == {"SP500"}
+
+
+def test_download_symbol_rejects_unserved_symbol(tmp_path):
+    from data_tools.download_grid_market_data import download_symbol
+
+    result = download_symbol(
+        requested_symbol="FOO",
+        canonical_symbol="FOO",
+        timeframes=["1h"],
+        output_dir=tmp_path,
+        start="2024-01-01",
+        end=None,
+        force=False,
+    )
+
+    assert result["status"] == "failed"
+    assert "does not serve" in result["error"]
+
+
+def test_symbol_asset_class_canonicalizes_aliases():
+    """Alias spellings the store table does not list must still classify via
+    the pipeline's canonical_symbol() (#488)."""
+    from data_tools.download_grid_market_data import symbol_asset_class
+
+    assert symbol_asset_class("US100") == "indices"
+    assert symbol_asset_class("USTEC") == "indices"
+    assert symbol_asset_class("US500") == "indices"
+    assert symbol_asset_class("USOIL") == "energy"
+    assert symbol_asset_class("UKOIL") == "energy"
+    assert symbol_asset_class("USATECHIDXUSD") == "indices"
+
+
+def test_only_pipeline_writes_dukascopy_store():
+    """Sole-writer guard (#488): no module outside ``data_tools/dukascopy``
+    may drive ``DukascopyDownloader`` — the store-writing downloader — into
+    ``ohlcv/dukascopy``. Fetches must go through ``pipeline.update_dataset``.
+    """
+    import re
+
+    repo_root = Path(__file__).resolve().parent.parent
+    offenders = []
+    for path in repo_root.rglob("*.py"):
+        rel = path.relative_to(repo_root)
+        if rel.parts[0] in {"tests", ".git", ".venv", "node_modules"}:
+            continue
+        if rel == Path("data_tools/dukascopy/native.py"):
+            continue  # the downloader's own module/CLI
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if re.search(r"\bDukascopyDownloader\b", text):
+            offenders.append(str(rel))
+    assert offenders == []
 
 
 def test_download_symbol_skip_balance_rows():
@@ -297,3 +471,46 @@ def test_normalize_bid_priority_with_provenance():
         assert result["open"].isna().iloc[2]  # both sides missing stays NA
         assert OHLCV_SOURCE_COLUMN in result.columns
         assert result[OHLCV_SOURCE_COLUMN].tolist() == ["bid", "ask", "unresolved"]
+
+
+def test_materialize_timeframe_uses_pipeline_published_m30(tmp_path):
+    """30m is pipeline-published like every other timeframe: the scoped
+    fetch asks ``update_dataset`` for it and ``_materialize_timeframe``
+    returns the canonical M30 file — no derived single-side rewrite may
+    touch ``ohlcv/dukascopy`` (#488)."""
+    import pandas as pd
+
+    from data_tools import download_grid_market_data as dl
+    from shared import ohlcv_store
+
+    idx = pd.date_range("2024-01-02 00:00", periods=30, freq="min", tz="UTC")
+    m30 = pd.DataFrame(
+        {
+            "timestamp": [idx[0]],
+            "bid_open": [1.0],
+            "bid_high": [1.1],
+            "bid_low": [0.9],
+            "bid_close": [1.05],
+            "bid_volume": [10.0],
+            "ask_open": [1.01],
+            "ask_high": [1.11],
+            "ask_low": [0.91],
+            "ask_close": [1.06],
+            "ask_volume": [11.0],
+        }
+    )
+    ohlcv_store.write_frame(
+        tmp_path, "dukascopy", "SP500", "30m", m30, asset_class="indices"
+    )
+
+    out = dl._materialize_timeframe(
+        tmp_path,
+        requested_symbol="US500",
+        pipeline_symbol="SP500",
+        timeframe="30m",
+        asset_class="indices",
+    )
+
+    # US500 is an alias spelling: the canonical file is copied, not derived.
+    assert out == ohlcv_store.data_path(tmp_path, "dukascopy", "US500", "30m")
+    assert out.exists()

@@ -7,20 +7,20 @@ from datetime import datetime, timedelta, timezone
 from risk.models import TradeSignal
 from shared.constants import normalize_timeframe
 from shared.logging import get_logger
-from shared.models import VALID_TIMEFRAMES
+from shared.models import VALID_TIMEFRAMES, VARIABLE_DURATION_TIMEFRAMES
 
 logger = get_logger("live-runner")
 
 # Variable-duration store timeframes have bars but no fixed length, so
 # ``None`` from ``timeframe_seconds`` would read as "no limit" on the
-# wait/staleness paths - they are refused outright. ``mn1`` is already
-# outside ``VALID_TIMEFRAMES`` (and so already refused by
+# wait/staleness paths - they are refused outright via the shared
+# ``VARIABLE_DURATION_TIMEFRAMES`` set (#488). ``mn1`` is already outside
+# ``VALID_TIMEFRAMES`` (and so already refused by
 # ``_require_recognised_timeframe``); the named set exists so the refusal
 # survives the day the store vocabulary and the execution vocabulary are
 # split and a variable-duration token could otherwise be admitted
-# silently (#488). When ``shared.models`` grows a public
-# ``VARIABLE_DURATION_TIMEFRAMES`` this should import it instead.
-_VARIABLE_DURATION_TIMEFRAMES = frozenset({"mn1"})
+# silently (#488).
+_VARIABLE_DURATION_TIMEFRAMES = VARIABLE_DURATION_TIMEFRAMES
 
 _TIMEFRAME_RE = re.compile(r"^(?P<count>\d+)(?P<unit>[smhdw])$")
 

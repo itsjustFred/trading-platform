@@ -59,7 +59,7 @@ def old_tree(tmp_path: Path) -> Path:
     # Flat {symbol}.parquet variant → implicit 1d.
     _write_old(src, "dolthub", "equity", "MSFT.parquet", frame=_frame(freq="D"))
     # Unmappable stem → skipped.
-    _write_old(src, "dukascopy", "forex", "EURUSD", "mn1.parquet")
+    _write_old(src, "dukascopy", "forex", "EURUSD", "m7.parquet")
     # Collision: same symbol under two asset classes.
     _write_old(src, "testsrc", "forex", "COLL", "1h.parquet")
     _write_old(src, "testsrc", "metals", "COLL", "1h.parquet")
@@ -484,7 +484,7 @@ def test_collisions_and_skips_reported(old_tree: Path, tmp_path: Path) -> None:
     dst = tmp_path / "new" / "ohlcv"
     report = migrate(old_tree, dst)
     assert any("COLL" in item and "multiple layouts" in item for item in report.collisions)
-    assert any("mn1" in item for item in report.skipped)
+    assert any("m7" in item for item in report.skipped)
     assert report.per_source["testsrc"]["collisions"] == 1
 
 

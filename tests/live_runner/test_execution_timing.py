@@ -548,10 +548,46 @@ def test_timeframe_seconds_refuses_variable_duration_store_timeframes():
     for tf in ("mn1", "MN1"):
         with pytest.raises(ValueError, match="variable-duration"):
             timeframe_seconds(tf)
-    # ``monthly`` is an unrecognised label on this branch - the
-    # ``monthly`` -> ``mn1`` alias lands with the store-vocabulary split.
-    with pytest.raises(ValueError, match="unrecognised live timeframe"):
+    # ``monthly`` normalises to ``mn1`` via the store-vocabulary alias, so
+    # it is refused as variable-duration rather than unrecognised.
+    with pytest.raises(ValueError, match="variable-duration"):
         timeframe_seconds("monthly")
     with pytest.raises(ValueError, match="unrecognised live timeframe"):
         timeframe_seconds("M15")
     assert timeframe_seconds("tick") is None
+
+
+def test_every_execution_vocabulary_timeframe_has_a_fixed_bar_length():
+    """``shared.models`` and ``execution_timing`` are two grammars answering
+    the same question. If they drift - say the models grammar gains a unit
+    the timing parser does not know - a store timeframe can enter
+    ``VALID_TIMEFRAMES`` while ``timeframe_seconds`` returns ``None``,
+    which every consumer reads as "no limit" on staleness and candle-close
+    waits (#488 pre-mortem). ``tick`` is the single deliberate exception:
+    a recognised label with no fixed bar. Since #522 unrecognised and
+    variable-duration labels raise ``ValueError`` instead of returning
+    ``None``, so the remaining contract is that every vocabulary member
+    resolves to real seconds."""
+    from live_runner.signal_sources.execution_timing import timeframe_seconds
+    from shared import models
+
+    unsized = {
+        tf
+        for tf in models.VALID_TIMEFRAMES
+        if tf != "tick" and timeframe_seconds(tf) is None
+    }
+    assert unsized == set()
+
+
+def test_variable_duration_set_is_the_shared_models_one():
+    """``execution_timing`` must refuse exactly the tokens
+    ``shared.models`` classifies as variable-duration - a private copy
+    would drift the day a second variable-duration store timeframe lands
+    (#489 pre-mortem)."""
+    from live_runner.signal_sources import execution_timing
+    from shared import models
+
+    assert (
+        execution_timing._VARIABLE_DURATION_TIMEFRAMES
+        is models.VARIABLE_DURATION_TIMEFRAMES
+    )

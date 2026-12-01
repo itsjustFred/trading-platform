@@ -67,13 +67,13 @@ import import_origin as _guard
 _guard.ensure_own_checkout("migrate_ohlcv_layout")
 # --- end import-origin guard ---
 from shared import ohlcv_store
-from shared.constants import GRID_TIMEFRAME_ALIASES, VALID_TIMEFRAMES, normalize_timeframe
+from shared.constants import GRID_TIMEFRAME_ALIASES, STORE_TIMEFRAMES, normalize_timeframe
 
 _OHLCV_COLUMNS = ("open", "high", "low", "close", "volume")
 _PARQUET_SUFFIX = ".parquet"
 
 #: Old on-disk timeframe spellings → platform timeframe. Covers the canonical
-#: VALID_TIMEFRAMES stems plus every alias the downloaders ever wrote
+#: STORE_TIMEFRAMES stems plus every alias the downloaders ever wrote
 #: (JForex ``m1``/``h1``/``d1``/``w1`` stems, grid CLI spellings).
 _OLD_TF_ALIASES: dict[str, str] = {
     **GRID_TIMEFRAME_ALIASES,
@@ -147,9 +147,9 @@ def _old_timeframe(stem: str) -> tuple[str, str] | None:
         text = segment_match.group("tf")
         segment = segment_match.group("segment")
     normalized = normalize_timeframe(text)
-    if normalized not in VALID_TIMEFRAMES:
+    if normalized not in STORE_TIMEFRAMES:
         normalized = _OLD_TF_ALIASES.get(text, "")
-    if normalized not in VALID_TIMEFRAMES:
+    if normalized not in STORE_TIMEFRAMES:
         return None
     return normalized, segment
 
