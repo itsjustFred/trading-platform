@@ -239,7 +239,7 @@ class TestFailedDownloadVisibility:
 
         monkeypatch.setattr(
             auto_download,
-            "_download_missing_ohlcv_data",
+            "download_missing_ohlcv_data",
             lambda **kwargs: failing_download(**kwargs),
         )
 
@@ -869,7 +869,7 @@ class TestEnsureBacktestDataGapGate:
         )
         monkeypatch.setattr(
             auto_download,
-            "_download_missing_ohlcv_data",
+            "download_missing_ohlcv_data",
             lambda **kwargs: None,
         )
         with pytest.raises(RuntimeError, match="internal gaps"):

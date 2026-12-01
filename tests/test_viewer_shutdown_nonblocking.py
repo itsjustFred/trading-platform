@@ -77,14 +77,14 @@ def test_lifespan_shutdown_does_not_block_on_inflight_prewarm(monkeypatch):
 
 def test_prewarm_workers_are_daemon_threads():
     """The prewarm pool must use daemon workers so teardown never joins them."""
-    from viewer import main as viewer_main
+    from viewer import state as state_module
 
     loop_ran = threading.Event()
 
     def _probe() -> None:
         loop_ran.set()
 
-    future = viewer_main._BACKGROUND_PREWARM_EXECUTOR.submit(_probe)
+    future = state_module._BACKGROUND_PREWARM_EXECUTOR.submit(_probe)
     assert loop_ran.wait(timeout=10), "prewarm worker never ran"
     future.result(timeout=10)
 
@@ -104,6 +104,7 @@ def test_interpreter_exit_is_not_pinned_by_inflight_prewarm():
         import asyncio, sys, threading, time
         sys.path.insert(0, {repo!r})
         from viewer import main as viewer_main
+        from viewer import state as state_module
 
         async def main():
             loop = asyncio.get_running_loop()
@@ -114,7 +115,7 @@ def test_interpreter_exit_is_not_pinned_by_inflight_prewarm():
                 time.sleep(60)
 
             future = loop.run_in_executor(
-                viewer_main._BACKGROUND_PREWARM_EXECUTOR, blocking_prewarm
+                state_module._BACKGROUND_PREWARM_EXECUTOR, blocking_prewarm
             )
             if not await asyncio.to_thread(started.wait, 5):
                 raise RuntimeError("prewarm did not start")
