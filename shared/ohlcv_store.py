@@ -574,6 +574,22 @@ def _dataset_entries_for_symbol(
     return entries
 
 
+def _segment_file_stats(
+    file_meta: Any,
+) -> tuple[int, str, str, tuple[str, ...] | None]:
+    """Row count, first/last timestamps and declared columns for one file."""
+    file_rows, file_first, file_last = _file_stat(file_meta)
+    declared_columns = (
+        file_meta.get("columns") if isinstance(file_meta, Mapping) else None
+    )
+    columns = (
+        tuple(str(c) for c in declared_columns)
+        if isinstance(declared_columns, (list, tuple))
+        else None
+    )
+    return file_rows, file_first, file_last, columns
+
+
 def _dataset_entry_for_timeframe(
     src: str,
     symbol: str,
@@ -594,15 +610,13 @@ def _dataset_entry_for_timeframe(
     preferred: Path | None = None
     paths: list[Path] = []
     for filename in sorted(names):
-        file_meta = files[filename]
-        file_rows, file_first, file_last = _file_stat(file_meta)
+        file_rows, file_first, file_last, columns = _segment_file_stats(
+            files[filename]
+        )
         rows += file_rows
         file_stats[filename] = (file_rows, file_first, file_last)
-        declared_columns = (
-            file_meta.get("columns") if isinstance(file_meta, Mapping) else None
-        )
-        if isinstance(declared_columns, (list, tuple)):
-            file_columns[filename] = tuple(str(c) for c in declared_columns)
+        if columns is not None:
+            file_columns[filename] = columns
         path = Path(f"{path_prefix}{filename}")
         paths.append(path)
         if filename == canonical_name:

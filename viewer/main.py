@@ -4450,24 +4450,31 @@ def _dukascopy_scope_identity(
             continue
         default = params[param_name].default if param_name in params else None
         if not dukascopy_scoped:
-            scope[param_name] = (
-                False
-                if isinstance(default, bool)
-                else ""
-                if isinstance(default, str) or default is None
-                else None
-            )
+            scope[param_name] = _dukascopy_scope_default(default)
             continue
-        value = identity.get(param_name)
-        if param_name == "price_type":
-            value = value or identity.get("offer_side")
-        if isinstance(default, bool):
-            scope[param_name] = bool(value)
-        elif isinstance(default, str) or default is None:
-            scope[param_name] = str(value or "")
-        else:
-            scope[param_name] = value
+        scope[param_name] = _dukascopy_scope_value(identity, param_name, default)
     return scope
+
+
+def _dukascopy_scope_default(default: Any) -> Any:
+    """Type-empty scope value used when scoped fetching is unsupported."""
+    if isinstance(default, bool):
+        return False
+    if isinstance(default, str) or default is None:
+        return ""
+    return None
+
+
+def _dukascopy_scope_value(identity: dict[str, Any], param_name: str, default: Any) -> Any:
+    """Normalise one request field the way ``update_dataset`` declares it."""
+    value = identity.get(param_name)
+    if param_name == "price_type":
+        value = value or identity.get("offer_side")
+    if isinstance(default, bool):
+        return bool(value)
+    if isinstance(default, str) or default is None:
+        return str(value or "")
+    return value
 
 
 def _dukascopy_request_identity(identity: dict[str, Any]) -> dict[str, Any]:

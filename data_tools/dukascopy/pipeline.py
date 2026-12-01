@@ -510,6 +510,20 @@ def _higher_tf_frame(
     return out
 
 
+def _published_last_ts(
+    entry: dict,
+    symbol: str,
+    last_ts: pd.Timestamp | None,
+    m1_fallback: bool,
+) -> pd.Timestamp | None:
+    """Newest published timestamp for the dataset ``_symbol_window`` extends."""
+    if last_ts is not None:
+        return last_ts
+    if m1_fallback:
+        return _m1_last_ts(entry, symbol)
+    return None
+
+
 def _symbol_window(
     manifest: dict,
     symbol: str,
@@ -541,19 +555,17 @@ def _symbol_window(
     the extension (#488 review).
     """
     entry = manifest.get(symbol) or {}
-    if last_ts is not None:
-        last = last_ts
-    elif m1_fallback:
-        last = _m1_last_ts(entry, symbol)
-    else:
-        last = None
+    last = _published_last_ts(entry, symbol, last_ts, m1_fallback)
     last_day = last.date() if last is not None else None
     gap_extend_from: date | None = None
-    if not full and start is not None and last_day is not None and start > last_day:
-        if allow_gap:
-            pass
-        else:
-            gap_extend_from = last_day
+    if (
+        not full
+        and start is not None
+        and last_day is not None
+        and start > last_day
+        and not allow_gap
+    ):
+        gap_extend_from = last_day
     if full:
         fetch_start = start or DATASET_START
     elif gap_extend_from is not None:
