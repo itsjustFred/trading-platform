@@ -621,11 +621,12 @@ export function DownloadModal({
   // Tick/s1 scopes require an explicit start date; default it to 7 days
   // before the end (or today when no end is set) so the field shows a
   // valid value instead of the provider's entire history (#488 review).
-  useEffect(() => {
-    if (requestsTickScope && !startDate) {
-      setStartDate(defaultTickStartDate(endDate));
-    }
-  }, [requestsTickScope, startDate, endDate]);
+  // Render-time adjustment — the same pattern as the reopen reset below —
+  // avoids a setState-in-effect cascade; it settles after one render
+  // because `startDate` is then non-empty.
+  if (requestsTickScope && !startDate) {
+    setStartDate(defaultTickStartDate(endDate));
+  }
 
   const debouncedCoverageSymbols = useDebouncedValue(parsedSymbols, COVERAGE_DEBOUNCE_MS);
   // The key names the debounced list, so it must be gated on that list too. The
@@ -888,11 +889,15 @@ export function DownloadModal({
         end: endDate || undefined,
       });
       onTaskStarted?.(res.task_id);
+      // Keep the dialog open on the task stream: the form promises inline
+      // logs, so the started job's LiveTerminal stays visible until it
+      // reaches a terminal status (#489).
+      setJobId(res.task_id);
+      setJobStatus("running");
       showToast(
-        "Download started. Check Task Manager in the top right.",
+        "Download started — tailing the task log below.",
         "success",
       );
-      onClose();
     } catch (err: unknown) {
       setError(
         err instanceof Error && err.message

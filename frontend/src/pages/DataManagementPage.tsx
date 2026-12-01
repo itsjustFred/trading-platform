@@ -742,6 +742,18 @@ export function DataManagementPage() {
     }
   };
 
+  // Top-level action: opens the download dialog with an empty instrument
+  // field so instruments with no stored data (and therefore no tree row)
+  // are reachable (#489).
+  const openBlankDownload = () => {
+    setDownloadDefaults({
+      source: "dukascopy",
+      symbols: "",
+      timeframes: ["d1"],
+    });
+    setDownloadModalOpen(true);
+  };
+
   const openDownloadForCurrent = () => {
     if (selection?.kind === "symbol" && selectedGroup) {
       setDownloadDefaults({
@@ -890,6 +902,27 @@ export function DataManagementPage() {
             flex: "0 1 320px",
           }}
         >
+          <button
+            type="button"
+            onClick={openBlankDownload}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "8px",
+              padding: "11px 14px",
+              borderRadius: "12px",
+              border: "1px solid rgba(96, 165, 250, 0.35)",
+              background:
+                "linear-gradient(135deg, rgba(37, 99, 235, 0.22), rgba(14, 165, 233, 0.12))",
+              color: "#dbeafe",
+              cursor: "pointer",
+              fontWeight: 700,
+              fontSize: "0.86rem",
+            }}
+          >
+            <Download size={15} /> Download data
+          </button>
           <MetricTile
             label="Categories"
             value={String(categories.length)}

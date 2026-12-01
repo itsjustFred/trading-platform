@@ -94,3 +94,36 @@ test("download modal defaults and requires a start date for tick/s1 scopes", asy
   assert.match(modal, /defaultTickStartDate/);
   assert.match(modal, /Tick and 1-second downloads require an explicit start date/);
 });
+
+test("data page has a top-level download action for unlisted instruments", async () => {
+  const page = stripComments(await read("../src/pages/DataManagementPage.tsx"));
+
+  // Instruments with no stored data have no tree row, so the download
+  // dialog must also be reachable from a page-level action that opens it
+  // with an empty, searchable instrument field (#489).
+  assert.match(page, /openBlankDownload/);
+  assert.match(page, />\s*Download data\s*</);
+  const blank = page.match(/openBlankDownload = \(\) => \{([\s\S]*?)\};/);
+  assert.ok(blank, "openBlankDownload handler not found");
+  assert.match(blank[1], /symbols:\s*""/);
+  assert.match(blank[1], /setDownloadModalOpen\(true\)/);
+});
+
+test("download modal stays open on the started task's live log", async () => {
+  const modal = stripComments(await read("../src/components/DownloadModal.tsx"));
+
+  // The form promises inline logs: submitting must keep the dialog open on
+  // the LiveTerminal stream instead of closing it (#489).
+  const submit = modal.match(/handleSubmit = async \(\) => \{([\s\S]*?)\n {2}\};/);
+  assert.ok(submit, "handleSubmit not found");
+  assert.match(submit[1], /setJobId\(res\.task_id\)/);
+  assert.doesNotMatch(submit[1], /onClose\(\)/);
+});
+
+test("/logs redirects to the canonical /logging route", async () => {
+  const app = stripComments(await read("../src/App.tsx"));
+
+  // "/logs" is the backend API prefix; the page route is /logging. The
+  // obvious guess must redirect instead of rendering an empty shell (#489).
+  assert.match(app, /path="\/logs"[^>]*element=\{<Navigate to="\/logging"/);
+});
