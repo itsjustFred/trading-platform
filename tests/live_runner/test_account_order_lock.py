@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -27,6 +27,7 @@ import live_runner.kill_switch as kill_switch
 from live_runner.base_adapter import ControlOutcome, LivePipValue, LiveQuote
 from live_runner.daemon import (
     SUBMIT_OUTCOME_REFUSED,
+    SUBMIT_OUTCOME_SUBMITTED,
     AccountOrderLockTimeoutError,
     _account_order_lock,
     _account_order_placement,
@@ -67,14 +68,14 @@ def _entry_signal(deployment: LiveDeploymentConfig, *, symbol: str = "EURUSD") -
     )
 
 
-def _exit_trade_signal(symbol: str) -> TradeSignal:
+def _exit_trade_signal(symbol: str, *, timeframe: str = "1h") -> TradeSignal:
     return TradeSignal(
         action="sell",
         symbol=symbol,
         entry_price=100.0,
         stop_loss=None,
         take_profit=None,
-        timeframe="1h",
+        timeframe=timeframe,
         metadata={
             "source": "discord",
             "signal_intent": "exit",
@@ -667,6 +668,240 @@ def test_signal_age_is_rechecked_after_acquiring_the_lock(monkeypatch) -> None:
     assert len(archive.records) == 1
     assert archive.records[0]["outcome"] == "refused"
     assert archive.records[0]["reason"] == "signal_aged_out_during_lock_wait"
+
+
+# ── Signal timeframe vocabulary on the after-lock age check (#522) ───────────
+#
+# Maintainer decisions (2026-12-01): an unknown timeframe label is refused on
+# ENTRIES only - a refused exit leaves the position open, so an exit keeps the
+# budget it had before the vocabulary check existed. An operator-pinned
+# ``max_signal_age_seconds`` wins over the vocabulary check entirely: with it
+# set, an unknown label is not refused and the pinned budget applies.
+
+
+def _aged_trade_signal(timeframe: str, age_seconds: float) -> TradeSignal:
+    return TradeSignal(
+        action="sell",
+        symbol="EURUSD",
+        entry_price=100.0,
+        stop_loss=None,
+        take_profit=None,
+        timeframe=timeframe,
+        metadata={
+            "received_at": (
+                datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+            ).isoformat()
+        },
+    )
+
+
+def _check_signal_age(
+    signal: TradeSignal,
+    deployment: LiveDeploymentConfig,
+    *,
+    timeframe: str,
+    is_exit: bool,
+) -> None:
+    daemon._validate_signal_age_before_wait(
+        signal,
+        deployment,
+        timeframe=timeframe,
+        require_producer_timestamp=False,
+        is_exit=is_exit,
+    )
+
+
+@pytest.mark.parametrize("timeframe", ["2h", "M15"])
+def test_entry_with_an_unknown_signal_timeframe_is_refused(timeframe: str) -> None:
+    """Grammar-parseable but unlisted labels (`2h`) and broker spellings
+    (`M15`) are configuration errors on the entry path: the vocabulary check
+    refuses them at any age when no budget is pinned (#522)."""
+    deployment = _deployment()
+    fresh = _aged_trade_signal(timeframe, 10.0)
+
+    with pytest.raises(ValueError, match="unrecognised live timeframe"):
+        _check_signal_age(fresh, deployment, timeframe=timeframe, is_exit=False)
+
+
+@pytest.mark.parametrize("timeframe", ["2h", "M15"])
+def test_unstamped_entry_with_an_unknown_signal_timeframe_is_refused(
+    timeframe: str,
+) -> None:
+    """The vocabulary refusal is about the label, not the stamp: a signal
+    with no ``received_at`` skips the age comparison, and an entry carrying
+    an unrecognised timeframe must not slip through that skip (#522)."""
+    deployment = _deployment()
+    unstamped = TradeSignal(
+        action="buy",
+        symbol="EURUSD",
+        entry_price=100.0,
+        stop_loss=None,
+        take_profit=None,
+        timeframe=timeframe,
+        metadata={},
+    )
+
+    with pytest.raises(ValueError, match="unrecognised live timeframe"):
+        _check_signal_age(unstamped, deployment, timeframe=timeframe, is_exit=False)
+    # The same unstamped signal on the exit path is never refused.
+    _check_signal_age(unstamped, deployment, timeframe=timeframe, is_exit=True)
+
+
+@pytest.mark.parametrize("timeframe", ["2h", "M15"])
+def test_exit_with_an_unknown_signal_timeframe_keeps_the_default_budget(
+    timeframe: str,
+) -> None:
+    """An exit is never refused on the vocabulary check: a refused exit
+    leaves risk open. The label keeps the 300s budget the pre-#488 table
+    gave every unlisted label, i.e. the same ``max(300, 2*300)`` = 600s
+    effective gate it had on main - not "no limit" (#522)."""
+    deployment = _deployment()
+
+    _check_signal_age(
+        _aged_trade_signal(timeframe, 500.0),
+        deployment,
+        timeframe=timeframe,
+        is_exit=True,
+    )
+    stale = _aged_trade_signal(timeframe, 700.0)
+    with pytest.raises(ValueError, match="stale"):
+        _check_signal_age(stale, deployment, timeframe=timeframe, is_exit=True)
+
+
+@pytest.mark.parametrize("is_exit", [False, True])
+@pytest.mark.parametrize("timeframe", ["2h", "M15"])
+def test_pinned_max_signal_age_seconds_wins_over_the_vocabulary_check(
+    timeframe: str, is_exit: bool
+) -> None:
+    """An operator-pinned ``max_signal_age_seconds`` answers the staleness
+    question the label cannot, so the vocabulary check does not refuse -
+    on entries or exits - and the pinned budget is what applies (#522)."""
+    deployment = _deployment()
+    deployment.signal_config = {
+        **(deployment.signal_config or {}),
+        "max_signal_age_seconds": 1000.0,
+    }
+
+    # 700s is past the 600s vocabulary default but inside the pinned
+    # 1000s: passing proves the pinned budget applied, not the default.
+    _check_signal_age(
+        _aged_trade_signal(timeframe, 700.0),
+        deployment,
+        timeframe=timeframe,
+        is_exit=is_exit,
+    )
+    stale = _aged_trade_signal(timeframe, 1500.0)
+    with pytest.raises(ValueError, match="stale"):
+        _check_signal_age(stale, deployment, timeframe=timeframe, is_exit=is_exit)
+
+
+def test_s1_keeps_the_300_second_effective_age_budget() -> None:
+    """``s1`` resolves to a 1s bar, so ``max(300.0, 2*1)`` floors the gate
+    at 300s - the halving from the old 600s default is the accepted #522
+    decision, pinned here so it cannot drift back silently."""
+    deployment = _deployment()
+
+    _check_signal_age(
+        _aged_trade_signal("s1", 250.0), deployment, timeframe="s1", is_exit=False
+    )
+    stale = _aged_trade_signal("s1", 350.0)
+    with pytest.raises(ValueError, match="stale"):
+        _check_signal_age(stale, deployment, timeframe="s1", is_exit=False)
+
+
+def test_exit_with_unknown_signal_timeframe_reaches_the_broker(monkeypatch) -> None:
+    """End-to-end: the after-lock age check must not refuse an exit whose
+    signal carries an unrecognised timeframe - the position has to be
+    allowed to close (#522)."""
+    _patch_claims(monkeypatch)
+    deployment = _deployment(account_id="acc-exit-unknown-tf")
+    _patch_exit_ledgers(
+        monkeypatch,
+        deployment.account_id,
+        {"AAPL": {str(deployment.id): 10.0}},
+    )
+    adapter = _BlockingAdapter(positions=[{"symbol": "AAPL", "qty": 10.0}])
+    adapter.release.set()
+    normalized = _exit_trade_signal("AAPL", timeframe="2h")
+    live_signal = LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata=dict(normalized.metadata),
+    )
+
+    outcome = asyncio.run(
+        _prepare_claim_and_submit_signal(
+            deployment.account_id,
+            adapter,
+            deployment,
+            normalized,
+            live_signal,
+            is_exit=True,
+        )
+    )
+
+    assert outcome == SUBMIT_OUTCOME_SUBMITTED
+    assert len(adapter.submitted) == 1
+
+
+def test_entry_with_unknown_signal_timeframe_is_refused_after_the_lock(
+    monkeypatch,
+) -> None:
+    """End-to-end counterpart: the same label on an entry is refused before
+    any broker read or submit, with the aged-out reason (#522). The signal
+    deliberately carries no ``received_at``: the age comparison is a no-op
+    without a stamp, but the vocabulary refusal must still run."""
+    _patch_claims(monkeypatch)
+    deployment = _deployment(account_id="acc-entry-unknown-tf")
+    adapter = _BlockingAdapter(positions=[])
+    normalized = TradeSignal(
+        action="buy",
+        symbol="EURUSD",
+        entry_price=100.0,
+        stop_loss=95.0,
+        take_profit=110.0,
+        timeframe="2h",
+        metadata={},
+    )
+    live_signal = LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"stop_loss": 95.0, "take_profit": 110.0},
+    )
+    persisted_stages: list[str] = []
+
+    async def _persist(
+        _deployment: LiveDeploymentConfig,
+        _signal: LiveSignal,
+        *,
+        stage: str,
+        exc: BaseException,
+    ) -> None:
+        persisted_stages.append(stage)
+
+    monkeypatch.setattr(daemon, "_persist_submission_rejection", _persist)
+
+    outcome = asyncio.run(
+        _prepare_claim_and_submit_signal(
+            deployment.account_id,
+            adapter,
+            deployment,
+            normalized,
+            live_signal,
+            is_exit=False,
+        )
+    )
+
+    assert outcome == SUBMIT_OUTCOME_REFUSED
+    assert adapter.events == []
+    assert adapter.submitted == []
+    assert persisted_stages == ["prepare"]
 
 
 # ── STOPPED and kill-switch flattens share the account lock ──────────────────

@@ -214,6 +214,16 @@ class SignalReplayAdapter:
         self._max_leverage = max_leverage
         self.initial_capital = float(initial_capital)
         self.default_timeframe = normalize_timeframe(default_timeframe) or default_timeframe
+        # The fallback grid must honour the same execution vocabulary the
+        # explicit ``timeframe`` argument and the engine contract validate
+        # against - ``mn1`` or any unlisted label would otherwise run a
+        # backtest on a bar grid live execution refuses (#488).
+        if self.default_timeframe and self.default_timeframe not in VALID_TIMEFRAMES:
+            raise ValueError(
+                f"Invalid default_timeframe {default_timeframe!r} "
+                f"(normalised {self.default_timeframe!r}); expected one of "
+                f"{', '.join(VALID_TIMEFRAMES)}"
+            )
         # #84: explicit fee model (no silent gross); resolved at run() so
         # per-run metadata can also declare costs.
         self._fee_model = fee_model
@@ -1114,6 +1124,15 @@ class SignalReplayEngine:
         self.data_dir = Path(data_dir or DATA_DIR).expanduser().resolve()
         self.risk_config = risk_config or RiskConfig()
         self.default_timeframe = normalize_timeframe(default_timeframe) or "1h"
+        # Same execution-vocabulary refusal as the inner adapter's
+        # constructor: a variable-duration or unlisted fallback would run a
+        # backtest on a bar grid live execution refuses (#488).
+        if self.default_timeframe not in VALID_TIMEFRAMES:
+            raise ValueError(
+                f"Invalid default_timeframe {default_timeframe!r} "
+                f"(normalised {self.default_timeframe!r}); expected one of "
+                f"{', '.join(VALID_TIMEFRAMES)}"
+            )
         self.signal_processor_name = str(signal_processor_name or "").strip().lower()
         # #240: declared broker maximum leverage, forwarded to the adapter.
         self._max_leverage = max_leverage
@@ -1130,35 +1149,47 @@ class SignalReplayEngine:
     def _infer_replay_timeframe(
         signals: list[ReplaySignal],
         fallback: str,
-    ) -> str:
-        declared = [
-            normalized
+    ) -> tuple[str, list[str]]:
+        """Return ``(grid, unreplayable_declared)``.
+
+        ``unreplayable_declared`` lists the distinct declared signal
+        timeframes the execution vocabulary filtered out (e.g. ``mn1`` -
+        monthly replay is unsupported because the engine contract validates
+        against the same set). The caller records them in the result
+        metadata so a substituted bar grid is never silent (#488).
+        """
+        declared_raw = [
+            normalize_timeframe(signal.timeframe)
             for signal in signals
-            if (normalized := normalize_timeframe(signal.timeframe)) in VALID_TIMEFRAMES
+            if str(getattr(signal, "timeframe", "") or "").strip()
         ]
+        declared = [tf for tf in declared_raw if tf in VALID_TIMEFRAMES]
+        unreplayable = sorted(set(declared_raw) - set(declared))
+        if not declared and declared_raw:
+            logger.warning(
+                "signal_replay: no declared signal timeframe is replayable "
+                "(%s); falling back to timestamp-shape inference",
+                unreplayable,
+            )
         if declared:
-            order = {
-                "tick": 0,
-                "s1": 1,
-                "1m": 2,
-                "5m": 3,
-                "15m": 4,
-                "30m": 5,
-                "1h": 6,
-                "4h": 7,
-                "1d": 8,
-                "1w": 9,
-            }
-            return min(declared, key=lambda value: order.get(value, len(order)))
+            # Rank by position in the execution vocabulary itself: the store
+            # set is declared finest-to-coarsest, so a timeframe added there
+            # gets a sensible rank automatically instead of silently sorting
+            # last via the ``len(order)`` fallback (#488).
+            order = {tf: i for i, tf in enumerate(VALID_TIMEFRAMES)}
+            return (
+                min(declared, key=lambda value: order.get(value, len(order))),
+                unreplayable,
+            )
         has_intraday = any(
             any((signal.timestamp.hour, signal.timestamp.minute, signal.timestamp.second))
             for signal in signals
         )
         if has_intraday:
-            return "1m"
+            return "1m", unreplayable
         if signals:
-            return "1d"
-        return fallback
+            return "1d", unreplayable
+        return fallback, unreplayable
 
     def _load_ohlcv(
         self,
@@ -1256,10 +1287,25 @@ class SignalReplayEngine:
             ReplaySignal.from_payload(signal, default_timeframe=self.default_timeframe)
             for signal in signals
         ]
-        resolved_timeframe = normalize_timeframe(timeframe or "") or self._infer_replay_timeframe(
-            replay_signals,
-            self.default_timeframe,
-        )
+        explicit_timeframe = normalize_timeframe(timeframe or "")
+        if explicit_timeframe:
+            # The explicit grid must honour the same execution vocabulary the
+            # engine contract validates against - ``mn1`` or any unlisted label
+            # would otherwise run a backtest on a bar grid live execution
+            # refuses (#488).
+            if explicit_timeframe not in VALID_TIMEFRAMES:
+                raise ValueError(
+                    f"Invalid replay timeframe {timeframe!r} "
+                    f"(normalised {explicit_timeframe!r}); expected one of "
+                    f"{', '.join(VALID_TIMEFRAMES)}"
+                )
+            resolved_timeframe = explicit_timeframe
+            unreplayable_timeframes: list[str] = []
+        else:
+            resolved_timeframe, unreplayable_timeframes = self._infer_replay_timeframe(
+                replay_signals,
+                self.default_timeframe,
+            )
         selected_symbols = sorted(
             {
                 str(symbol or "").strip().upper()
@@ -1325,6 +1371,14 @@ class SignalReplayEngine:
             metadata={
                 "signal_source": "signal_replay",
                 "signal_processor": processor_name or None,
+                # Declared signal timeframes the replay grid could not honour
+                # (e.g. mn1 - unsupported by the engine contract): recorded so
+                # a substituted bar grid is visible in the result, not silent.
+                **(
+                    {"unreplayable_signal_timeframes": unreplayable_timeframes}
+                    if unreplayable_timeframes
+                    else {}
+                ),
             },
             progress_callback=progress_callback,
         )

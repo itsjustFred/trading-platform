@@ -189,9 +189,11 @@ def _frame_for_signal(
     try:
         bar_seconds = timeframe_seconds(timeframe)
     except ValueError:
-        # Unrecognised or variable-duration label: same skip as a label
-        # with no bar length - never a fabricated lookback (#488).
-        bar_seconds = None
+        # ``timeframe_seconds`` refuses labels outside the execution
+        # vocabulary; that is the same "no usable timeframe" answer the
+        # old ``None`` result produced, so it gets the same skip reason
+        # rather than aborting the whole archive pass (#488).
+        return None, None, "unknown_timeframe"
     if bar_seconds is None:
         return None, None, "unknown_timeframe"
     entry = ohlcv_store.find_dataset(
