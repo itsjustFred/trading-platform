@@ -469,7 +469,7 @@ def ensure_backtest_data(
                 f"Downloading data for {requirement.symbol} {requirement.timeframe}...",
             )
 
-        source_plan = _auto_download_source_plan(
+        source_plan = auto_download_source_plan(
             symbol=requirement.symbol,
             timeframe=requirement.timeframe,
             start=requirement.start or None,
@@ -491,7 +491,7 @@ def ensure_backtest_data(
                     f"via {source} ({step_start or 'auto'} -> {step_end or 'latest'})"
                     f"{coverage_note}"
                 )
-            _download_missing_ohlcv_data(
+            download_missing_ohlcv_data(
                 data_root=data_root,
                 symbol=requirement.symbol,
                 timeframe=requirement.timeframe,
@@ -1008,7 +1008,7 @@ def _uses_us_equity_calendar(
     if asset_classes:
         return False
     normalized = str(symbol or "").strip().upper()
-    if _is_forex_symbol(normalized) or _is_dukascopy_symbol(normalized):
+    if is_forex_symbol(normalized) or is_dukascopy_symbol(normalized):
         return False
     crypto_bases = {"BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LTC", "AVAX"}
     base = normalized.split("-", 1)[0].removesuffix("USD")
@@ -1715,10 +1715,10 @@ def _normalize_coverage_date(value: str | None) -> str | None:
     return pd.Timestamp(parsed).date().isoformat()
 
 
-def _is_forex_symbol(symbol: str) -> bool:
+def is_forex_symbol(symbol: str) -> bool:
     # Calendar heuristic only — it decides whether the US equity calendar
     # applies, not which vendor serves the symbol. Routing is decided by
-    # ``_dukascopy_canonical_symbol``/``_is_dukascopy_symbol`` (#488).
+    # ``_dukascopy_canonical_symbol``/``is_dukascopy_symbol`` (#488).
     normalized = str(symbol or "").strip().upper()
     if venue_calendar.is_fx_pair(normalized):
         return True
@@ -1733,7 +1733,7 @@ def _is_forex_symbol(symbol: str) -> bool:
             or normalized[3:] in venue_calendar.FX_CURRENCY_CODES
         )
     # Metals (XAUUSD/XAGUSD) are Dukascopy instruments and are excluded by
-    # the ``_is_dukascopy_symbol`` checks at both call sites.
+    # the ``is_dukascopy_symbol`` checks at both call sites.
     return False
 
 
@@ -1744,16 +1744,16 @@ def _dukascopy_canonical_symbol(symbol: str) -> str | None:
     return canonical_symbol(symbol)
 
 
-def _is_dukascopy_symbol(symbol: str) -> bool:
+def is_dukascopy_symbol(symbol: str) -> bool:
     return _dukascopy_canonical_symbol(symbol) is not None
 
 
-def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
+def is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
     if normalized_timeframe not in US_INTRADAY_TIMEFRAMES:
         return False
-    if _is_forex_symbol(normalized_symbol) or _is_dukascopy_symbol(normalized_symbol):
+    if is_forex_symbol(normalized_symbol) or is_dukascopy_symbol(normalized_symbol):
         return False
     if not _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized_symbol):
         return False
@@ -1762,19 +1762,19 @@ def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
     return True
 
 
-def _auto_download_source(symbol: str, timeframe: str) -> str:
+def auto_download_source(symbol: str, timeframe: str) -> str:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
     # Only symbols the Dukascopy pipeline can fetch route there; other
     # forex-looking pairs fall through to the generic vendors (#488).
     if _dukascopy_canonical_symbol(normalized_symbol) is not None:
         return "dukascopy"
-    if _is_us_intraday_stock(normalized_symbol, normalized_timeframe):
+    if is_us_intraday_stock(normalized_symbol, normalized_timeframe):
         return "huggingface"
     return "yfinance"
 
 
-def _auto_download_source_plan(
+def auto_download_source_plan(
     *,
     symbol: str,
     timeframe: str,
@@ -1783,7 +1783,7 @@ def _auto_download_source_plan(
 ) -> list[dict[str, str | None]]:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    default_source = _auto_download_source(normalized_symbol, normalized_timeframe)
+    default_source = auto_download_source(normalized_symbol, normalized_timeframe)
     if default_source != "huggingface":
         return [{"source": default_source, "start": start, "end": end}]
 
@@ -1835,7 +1835,7 @@ def _auto_download_source_plan(
     return plan
 
 
-def _download_missing_ohlcv_data(
+def download_missing_ohlcv_data(
     *,
     data_root: Path,
     symbol: str,
@@ -1912,7 +1912,7 @@ def _download_missing_ohlcv_data(
         )
         return
 
-    if selected_source == "dukascopy":
+    if selected_source in {"dukascopy", "jforex"}:
         _download_dukascopy_pipeline_missing(
             data_root=data_root,
             symbol=normalized_symbol,

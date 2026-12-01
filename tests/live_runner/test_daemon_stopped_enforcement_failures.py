@@ -23,6 +23,7 @@ import asyncio
 import pytest
 
 from live_runner import daemon
+from live_runner.runtime import current_runtime
 from shared.database import list_stopped_enforced_deployment_ids
 from shared.models import LiveAccountConfig
 from tests.test_daemon_control_plane import (
@@ -42,9 +43,9 @@ _KNOWN_ACCOUNT = {ACCOUNT_ID: LiveAccountConfig(id=ACCOUNT_ID, broker="ctrader")
 @pytest.fixture(autouse=True)
 def _clear_pending_cancel_passes():
     """The pending_cancel escalation counter is process state, not test state."""
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
     yield
-    daemon._PENDING_CANCEL_PASSES.clear()
+    current_runtime().pending_cancel_passes.clear()
 
 
 def _enforce(

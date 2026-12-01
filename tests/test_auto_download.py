@@ -1,21 +1,23 @@
 import pytest
 
 from data_tools.auto_download import (
-    _auto_download_source,
     _build_requirements,
     _download_dukascopy_pipeline_missing,
     _uses_us_equity_calendar,
+    auto_download_source,
+    is_forex_symbol,
+    is_us_intraday_stock,
 )
 
 
 def test_index_cfd_aliases_use_dukascopy_source():
-    assert _auto_download_source("SP500", "1m") == "dukascopy"
-    assert _auto_download_source("NAS100", "15m") == "dukascopy"
-    assert _auto_download_source("US100", "15m") == "dukascopy"
+    assert auto_download_source("SP500", "1m") == "dukascopy"
+    assert auto_download_source("NAS100", "15m") == "dukascopy"
+    assert auto_download_source("US100", "15m") == "dukascopy"
 
 
 def test_us_stock_intraday_still_uses_intraday_stock_plan():
-    assert _auto_download_source("AAPL", "1h") == "huggingface"
+    assert auto_download_source("AAPL", "1h") == "huggingface"
 
 
 def test_build_requirements_canonicalizes_dukascopy_aliases():
@@ -36,10 +38,10 @@ def test_unserved_forex_pair_does_not_route_to_dukascopy():
     """Forex pairs outside the pipeline's instrument set must not route to
     Dukascopy; they fall through to the generic vendors (#488). EURRUB is a
     real pair the feed no longer lists, so it exercises the unserved path."""
-    assert _auto_download_source("EURRUB", "1h") == "yfinance"
+    assert auto_download_source("EURRUB", "1h") == "yfinance"
     # Served crosses route to the pipeline now that the registry covers the
     # full instrument set (#488).
-    assert _auto_download_source("EURGBP", "1h") == "dukascopy"
+    assert auto_download_source("EURGBP", "1h") == "dukascopy"
 
 
 def test_us_equity_calendar_rejects_dukascopy_aliases(tmp_path):
@@ -54,15 +56,15 @@ def test_exotic_currency_pairs_stay_forex_not_us_equity(tmp_path):
     still forex. The strict both-halves ISO check must not re-admit them as
     US-equity tickers: the stock pattern accepts any 6-letter symbol, so a
     False here silently applies the US calendar to forex coverage (#488)."""
-    from data_tools.auto_download import _is_forex_symbol, _is_us_intraday_stock
+    from data_tools.auto_download import is_forex_symbol, is_us_intraday_stock
 
     for pair in ("USDBDT", "EURXOF"):
-        assert _is_forex_symbol(pair) is True
+        assert is_forex_symbol(pair) is True
         assert _uses_us_equity_calendar(pair, "1h", data_dir=tmp_path) is False
-        assert _is_us_intraday_stock(pair, "1h") is False
+        assert is_us_intraday_stock(pair, "1h") is False
     # A six-letter equity ticker with no currency-code half stays out of the
     # forex bucket - that strictness is what keeps NVIDIA/GOLD out.
-    assert _is_forex_symbol("NVIDIA") is False
+    assert is_forex_symbol("NVIDIA") is False
 
 
 def test_download_dukascopy_pipeline_missing_rejects_unsupported_timeframe(tmp_path):

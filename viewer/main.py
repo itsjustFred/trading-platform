@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures.thread
 import copy
 import errno
 import json
@@ -18,13 +17,10 @@ import threading
 import time
 import traceback
 import uuid
-import weakref
-from collections.abc import Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Awaitable, BinaryIO, Callable, Literal, NamedTuple
@@ -44,8 +40,8 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ValidationError
 from pydantic import Field as PydanticField
+from pydantic import ValidationError
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlmodel import SQLModel
@@ -85,22 +81,28 @@ from live_runner.broker_reconciliation import load_reconciliation_report
 from live_runner.ctrader_deployment import build_ctrader_deployment_plan
 from live_runner.kill_switch import (
     KillSwitchMode,
-    kill_switch_payload,
+    kill_switch_payload,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     read_kill_switch_state,
 )
-from live_runner.promotion import enforce_promotion_gate, is_real_money
-from live_runner.stockkit_routing import validate_stockkit_deployment_route
+from live_runner.promotion import (
+    enforce_promotion_gate,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+    is_real_money,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
+from live_runner.stockkit_routing import (
+    validate_stockkit_deployment_route,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
 from risk.config import RiskConfig
 from risk.live import entry_gate_settings
 from runner.agent_process import build_backtest_child_env
 from runner.engines.base import native_strategy_parameter_errors
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from runner.grid_identity import data_staleness_reason, read_identity
-from runner.promotion_gate import StrategyNotPromotedError
+from runner.promotion_gate import (
+    StrategyNotPromotedError,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
 from shared.database import (
     BROKER_CLOSE_SIGNAL_SOURCE,
-    ENTRIES_HALT_SETTINGS_KEY,
-    LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
+    ENTRIES_HALT_SETTINGS_KEY,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     LiveDeploymentInUseError,
     LiveDeploymentSubmissionClaim,
     clear_live_kill_switch,
@@ -111,13 +113,13 @@ from shared.database import (
     delete_live_deployment,
     delete_service,
     deployments_with_broker_order_conflicts,
-    ensure_live_account,
-    entries_halt_marker_is_halted,
+    ensure_live_account,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+    entries_halt_marker_is_halted,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     get_background_task_record,
     get_latest_live_balances,
     get_live_account,
     get_live_deployment,
-    get_live_kill_switch_state,
+    get_live_kill_switch_state,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     get_service,
     init_db,
     list_background_task_records,
@@ -143,7 +145,7 @@ from shared.database import (
     mark_background_tasks_interrupted,
     migrate_json_to_sqlite,
     normalize_task_status,
-    record_live_control_audit,
+    record_live_control_audit,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     save_result_to_sqlite,
     set_live_kill_switch,
     update_live_deployment_account,
@@ -152,7 +154,7 @@ from shared.database import (
     upsert_background_task_record,
     upsert_live_accounts,
     upsert_verification_evidence,
-    utcnow_naive,
+    utcnow_naive,  # noqa: F401 - resolved via viewer.main by viewer.live_control
 )
 from shared.database import (
     DB_PATH as BACKTEST_DB_PATH,
@@ -224,7 +226,11 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
 )
 from viewer import core as legacy_viewer
-from viewer import live_stats  # module attribute: tests patch viewer.main.live_stats.<name>
+from viewer import (
+    live_control,
+    live_stats,  # module attribute: tests patch viewer.main.live_stats.<name>
+)
+from viewer import state as _viewer_state
 from viewer.tasks import recovery as _task_recovery
 from viewer.utils import safe_float as _safe_float
 from viewer.utils import serialize_live_timestamp as _serialize_live_timestamp
@@ -460,89 +466,6 @@ _LEGACY_SNAPSHOT_TASK = _snapshot_task
 _LEGACY_GET_TASK = _get_task
 _LEGACY_SERIALIZE_TASK = _serialize_task
 
-_JSON_MIGRATION_STATUS_LOCK = threading.Lock()
-_JSON_MIGRATION_STATUS = "pending"
-
-
-class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
-    """``ThreadPoolExecutor`` whose workers do not pin interpreter shutdown.
-
-    ``concurrent.futures.ThreadPoolExecutor`` hardcodes non-daemon workers and,
-    in ``_adjust_thread_count``, registers each one in the module-level
-    ``_threads_queues`` map. Two independent joins then wait on those workers:
-
-    * ``threading._shutdown`` joins every **non-daemon** thread via
-      ``_shutdown_locks``, and
-    * ``concurrent.futures.thread._python_exit`` walks ``_threads_queues`` and
-      calls ``t.join()`` on every entry — *regardless of the daemon flag*.
-
-    So neither mechanism alone is sufficient, and both deviations below are
-    load-bearing:
-
-    1. ``daemon=True`` keeps the worker out of ``threading._shutdown``'s
-       non-daemon join.
-    2. This override deliberately **does not** populate ``_threads_queues``, so
-       ``_python_exit`` never sees the worker. ``daemon`` alone would not be
-       enough — ``_python_exit`` joins daemon and non-daemon entries alike.
-
-    **Do not "restore" the missing ``_threads_queues[t] = self._work_queue``
-    line.** Copying it back from CPython would re-arm ``_python_exit`` and
-    re-introduce the very interpreter-exit hang this class exists to remove.
-
-    Startup prewarms fan out into blocking database scans; a worker that is cut
-    off at teardown is the intended trade-off — shutdown must never wait on
-    them.
-
-    The override mirrors CPython's private ``ThreadPoolExecutor`` internals
-    (``_worker``, ``_idle_semaphore``, ``_threads`` and the weakref callback)
-    and is validated against CPython 3.12, the interpreter this project pins
-    (``requires-python``, the CI matrix and ``sonar.python.version`` all set
-    3.12). ``_adjust_thread_count`` therefore fails fast on any other minor
-    version rather than silently mis-mirroring the internals; widen the guard
-    only after re-checking the upstream source against the new interpreter.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        if sys.version_info[:2] != (3, 12):
-            raise RuntimeError(
-                "_DaemonThreadPoolExecutor mirrors CPython 3.12 private "
-                "ThreadPoolExecutor internals; revalidate against "
-                f"{sys.version_info.major}.{sys.version_info.minor} before use"
-            )
-        super().__init__(*args, **kwargs)
-
-    def _adjust_thread_count(self) -> None:
-        if self._idle_semaphore.acquire(timeout=0):
-            return
-
-        def weakref_cb(_, q=self._work_queue):
-            q.put(None)
-
-        num_threads = len(self._threads)
-        if num_threads < self._max_workers:
-            thread_name = "%s_%d" % (self._thread_name_prefix or self, num_threads)
-            thread = threading.Thread(
-                name=thread_name,
-                target=concurrent.futures.thread._worker,
-                args=(
-                    weakref.ref(self, weakref_cb),
-                    self._work_queue,
-                    self._initializer,
-                    self._initargs,
-                ),
-                daemon=True,
-            )
-            thread.start()
-            self._threads.add(thread)
-
-
-# Dedicated daemon-thread pool for fire-and-forget startup cache prewarms.
-# Daemon threading (see above) keeps the event loop's default-executor join and
-# the interpreter-exit thread join from waiting on in-flight blocking scans.
-_BACKGROUND_PREWARM_EXECUTOR = _DaemonThreadPoolExecutor(
-    max_workers=4, thread_name_prefix="viewer-prewarm"
-)
-
 
 def _run_background_job(job):
     """Schedule the blocking callable ``job`` on the daemon-thread prewarm pool.
@@ -553,7 +476,7 @@ def _run_background_job(job):
     ``wait=True`` — so an event-loop shutdown (e.g. a ``TestClient`` lifespan
     exit, or uvicorn draining) blocks until every in-flight blocking scan
     finishes, which can be unbounded on a populated database. Routing these
-    fire-and-forget cache warmers at :class:`_DaemonThreadPoolExecutor` decouples
+    fire-and-forget cache warmers at ``viewer.state._DaemonThreadPoolExecutor`` decouples
     shutdown from both the loop's default executor and the interpreter-exit
     thread join.
 
@@ -567,7 +490,7 @@ def _run_background_job(job):
     reconcile.
     """
     return asyncio.get_running_loop().run_in_executor(
-        _BACKGROUND_PREWARM_EXECUTOR, job
+        _viewer_state._BACKGROUND_PREWARM_EXECUTOR, job
     )
 
 
@@ -576,22 +499,21 @@ async def _run_background_job_async(job):
 
 
 def _run_json_to_sqlite_migration() -> None:
-    global _JSON_MIGRATION_STATUS
-    with _JSON_MIGRATION_STATUS_LOCK:
-        if _JSON_MIGRATION_STATUS in {"running", "completed"}:
+    with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+        if _viewer_state._JSON_MIGRATION_STATUS in {"running", "completed"}:
             return
-        _JSON_MIGRATION_STATUS = "running"
+        _viewer_state._JSON_MIGRATION_STATUS = "running"
     try:
         summary = migrate_json_to_sqlite()
         logger.info(
             "Startup JSON→SQLite migration finished",
             extra={"data": {"summary": summary}},
         )
-        with _JSON_MIGRATION_STATUS_LOCK:
-            _JSON_MIGRATION_STATUS = "completed"
+        with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+            _viewer_state._JSON_MIGRATION_STATUS = "completed"
     except Exception as exc:
-        with _JSON_MIGRATION_STATUS_LOCK:
-            _JSON_MIGRATION_STATUS = "failed"
+        with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+            _viewer_state._JSON_MIGRATION_STATUS = "failed"
         logger.warning("Startup JSON→SQLite migration failed: %s", exc)
 
 async def _prewarm_data_views_background() -> None:
@@ -710,6 +632,29 @@ _resume_interrupted_data_task = _task_recovery.resume_interrupted_data_task
 _resume_interrupted_downloader_task = _task_recovery.resume_interrupted_downloader_task
 _download_task_spec = _task_recovery.download_task_spec
 
+_live_control_actor = live_control.live_control_actor
+_require_live_control_confirmation = live_control.require_live_control_confirmation
+_audit_live_control = live_control.audit_live_control
+_log_live_endpoint_request = live_control.log_live_endpoint_request
+_ensure_live_account_for_deployment = live_control.ensure_live_account_for_deployment
+_serialize_live_deployment_payload = live_control.serialize_live_deployment_payload
+_resolve_live_deployment_signal_source = live_control.resolve_live_deployment_signal_source
+_PAUSE_REASON_LIVE = live_control._PAUSE_REASON_LIVE
+_PAUSE_REASON_UNKNOWN = live_control._PAUSE_REASON_UNKNOWN
+_pause_non_demo_deployments = live_control.pause_non_demo_deployments
+_broker_reported_demo_flag = live_control.broker_reported_demo_flag
+_promotion_gate_refusal = live_control.promotion_gate_refusal
+_require_promotion_gate = live_control.require_promotion_gate
+_validate_live_deployment_route = live_control.validate_live_deployment_route
+LiveSubmissionDrainOutcome = live_control.LiveSubmissionDrainOutcome
+LiveSubmissionDrainResult = live_control.LiveSubmissionDrainResult
+_drain_live_deployment_submissions = live_control.drain_live_deployment_submissions
+_reverify_account_against_broker = live_control.reverify_account_against_broker
+LiveKillSwitchHaltRequest = live_control.LiveKillSwitchHaltRequest
+LiveKillSwitchResumeRequest = live_control.LiveKillSwitchResumeRequest
+_require_kill_switch_confirmation = live_control.require_kill_switch_confirmation
+_kill_switch_details = live_control.kill_switch_details
+_live_kill_switch_state_payload = live_control.live_kill_switch_state_payload
 
 
 @asynccontextmanager
@@ -778,7 +723,7 @@ async def lifespan(app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await task
         with suppress(Exception):
-            await _LIVE_STREAM_BROKER.shutdown()
+            await _viewer_state._LIVE_STREAM_BROKER.shutdown()
         with suppress(Exception):
             await _live_market_data_service.stop()
 
@@ -1574,21 +1519,6 @@ def _restart_interrupted_task(task_id: str) -> dict[str, Any]:
     raise HTTPException(status_code=409, detail=f"Task type '{task_type}' does not support restart")
 
 
-_DATA_VIEWS_CACHE_LOCK = threading.RLock()
-_DATA_VIEWS_CACHE: dict[str, Any] = {
-    "key": None,
-    "overview_categories": [],
-    "category_symbols": {},
-    "symbols_payload": {"symbols": [], "categories": {}},
-}
-_DATA_VIEWS_PREWARM_DONE = False
-_LIVE_ACCOUNTS_CACHE_LOCK = threading.RLock()
-_LIVE_ACCOUNTS_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": [], "provider_marker": None}
-_LIVE_ACCOUNTS_CACHE_TTL_SECONDS = 30.0
-_STRATEGIES_CACHE_LOCK = threading.RLock()
-_STRATEGIES_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": []}
-_STRATEGIES_CACHE_TTL_SECONDS = 60.0
-_LIVE_WS_QUEUE_MAX_SIZE = 64
 _LIVE_WS_HEARTBEAT_SECONDS = 15.0
 # Live streams refresh every few seconds (not 1 Hz): each poll fans out DB
 # and broker requests, and the previous 1 Hz default rate-limited brokers.
@@ -1596,158 +1526,7 @@ _LIVE_WS_ACCOUNTS_POLL_SECONDS = 5.0
 _LIVE_WS_SIGNALS_POLL_SECONDS = 3.0
 _LIVE_WS_EXECUTIONS_POLL_SECONDS = 3.0
 _LIVE_WS_POSITIONS_POLL_SECONDS = 3.0
-_BACKTEST_META_CACHE_LOCK = threading.RLock()
-_BACKTEST_META_CACHE: dict[str, dict[str, Any]] = {}
-_BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
-_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK = threading.RLock()
-_BACKTEST_EQUITY_PREVIEW_CACHE: dict[tuple[str, int], list[float]] = {}
-_PORTFOLIO_META_CACHE_LOCK = threading.RLock()
-_PORTFOLIO_META_CACHE: dict[str, dict[str, Any]] = {}
-_PORTFOLIO_META_CACHE_WARMED = False
-_TASK_CACHE_HYDRATION_LOCK = threading.RLock()
-_TASK_CACHE_HYDRATED = False
-_TASK_STATUS_WEIGHTS: dict[str, float] = {
-    "queued": 5.0,
-    "starting": 10.0,
-    "running": 50.0,
-    "paused": 50.0,
-    "completed": 100.0,
-    "failed": 100.0,
-    "cancelled": 100.0,
-    "interrupted": 100.0,
-    "partial": 100.0,
-    "skipped": 100.0,
-    "manual_required": 100.0,
-    "cleanup_pending": 100.0,
-    "cleanup_exhausted": 100.0,
-}
 
-
-@dataclass
-class _LiveStreamTopicState:
-    topic: str
-    fetch_payload: Callable[[], Awaitable[dict[str, Any]]]
-    poll_seconds: float
-    subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
-    last_signature: str | None = None
-    last_payload: dict[str, Any] | None = None
-    producer_task: asyncio.Task[None] | None = None
-
-
-class _LiveStreamBroker:
-    def __init__(self) -> None:
-        self._topics: dict[str, _LiveStreamTopicState] = {}
-        self._lock = asyncio.Lock()
-
-    async def subscribe(
-        self,
-        *,
-        topic: str,
-        fetch_payload: Callable[[], Awaitable[dict[str, Any]]],
-        poll_seconds: float,
-        seed_payload: dict[str, Any] | None = None,
-    ) -> asyncio.Queue[dict[str, Any]]:
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_LIVE_WS_QUEUE_MAX_SIZE)
-        async with self._lock:
-            state = self._topics.get(topic)
-            if state is None:
-                state = _LiveStreamTopicState(
-                    topic=topic,
-                    fetch_payload=fetch_payload,
-                    poll_seconds=poll_seconds,
-                )
-                self._topics[topic] = state
-            else:
-                state.fetch_payload = fetch_payload
-                state.poll_seconds = poll_seconds
-
-            if seed_payload is not None and state.last_signature is None:
-                state.last_payload = seed_payload
-                state.last_signature = _stable_payload_signature(seed_payload)
-
-            state.subscribers.add(queue)
-            if state.producer_task is None or state.producer_task.done():
-                state.producer_task = asyncio.create_task(
-                    self._run_topic(state),
-                    name=f"ws-live-topic-{topic}",
-                )
-        return queue
-
-    async def unsubscribe(self, topic: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
-        producer_task: asyncio.Task[None] | None = None
-        async with self._lock:
-            state = self._topics.get(topic)
-            if state is None:
-                return
-            state.subscribers.discard(queue)
-            if state.subscribers:
-                return
-            producer_task = state.producer_task
-            state.producer_task = None
-            self._topics.pop(topic, None)
-        if producer_task is not None and not producer_task.done():
-            producer_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await producer_task
-
-    async def _broadcast(
-        self,
-        state: _LiveStreamTopicState,
-        payload: dict[str, Any],
-    ) -> None:
-        subscribers = tuple(state.subscribers)
-        for queue in subscribers:
-            await _queue_live_ws_message(queue, payload)
-
-    async def _run_topic(self, state: _LiveStreamTopicState) -> None:
-        while True:
-            await asyncio.sleep(max(0.1, state.poll_seconds))
-            try:
-                payload = await state.fetch_payload()
-            except Exception as exc:
-                await self._broadcast(
-                    state,
-                    {
-                        "type": "error",
-                        "topic": state.topic,
-                        "error": _live_ws_error_detail(exc),
-                        "ts": time.time(),
-                    },
-                )
-                continue
-
-            signature = _stable_payload_signature(payload)
-            is_initial = state.last_signature is None
-            if signature == state.last_signature:
-                continue
-            state.last_signature = signature
-            state.last_payload = payload
-            if is_initial:
-                continue
-            await self._broadcast(
-                state,
-                {
-                    "type": "update",
-                    "topic": state.topic,
-                    "data": payload,
-                    "ts": time.time(),
-                },
-            )
-
-    async def shutdown(self) -> None:
-        states: list[_LiveStreamTopicState]
-        async with self._lock:
-            states = list(self._topics.values())
-            self._topics.clear()
-        for state in states:
-            task = state.producer_task
-            if task is not None and not task.done():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-
-
-_LIVE_STREAM_BROKER = _LiveStreamBroker()
 
 _DATA_SYMBOL_METADATA_KEYS = {
     "symbol",
@@ -1890,7 +1669,7 @@ def _task_status_or_manual(value: object) -> str:
 
 
 def _task_status_weight(value: object) -> float:
-    return _TASK_STATUS_WEIGHTS.get(_task_status_or_manual(value), 100.0)
+    return _viewer_state._TASK_STATUS_WEIGHTS.get(_task_status_or_manual(value), 100.0)
 
 
 def _ensure_task_runtime_metadata(task: dict[str, Any]) -> None:
@@ -2259,25 +2038,24 @@ def _refresh_portfolio_meta_cache() -> int:
         if not portfolio_id:
             continue
         next_cache[portfolio_id] = _portfolio_summary_from_payload(payload)
-    global _PORTFOLIO_META_CACHE_WARMED
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE.clear()
-        _PORTFOLIO_META_CACHE.update(next_cache)
-        _PORTFOLIO_META_CACHE_WARMED = True
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE.clear()
+        _viewer_state._PORTFOLIO_META_CACHE.update(next_cache)
+        _viewer_state._PORTFOLIO_META_CACHE_WARMED = True
     return len(next_cache)
 
 
 def _ensure_portfolio_meta_cache() -> None:
-    with _PORTFOLIO_META_CACHE_LOCK:
-        if _PORTFOLIO_META_CACHE_WARMED:
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        if _viewer_state._PORTFOLIO_META_CACHE_WARMED:
             return
     _refresh_portfolio_meta_cache()
 
 
 def _snapshot_portfolio_meta_cache() -> list[dict[str, Any]]:
     _ensure_portfolio_meta_cache()
-    with _PORTFOLIO_META_CACHE_LOCK:
-        return [dict(item) for item in _PORTFOLIO_META_CACHE.values()]
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        return [dict(item) for item in _viewer_state._PORTFOLIO_META_CACHE.values()]
 
 
 def _upsert_portfolio_meta_cache_from_payload(payload: dict[str, Any]) -> None:
@@ -2285,10 +2063,9 @@ def _upsert_portfolio_meta_cache_from_payload(payload: dict[str, Any]) -> None:
     if not portfolio_id:
         return
     summary = _portfolio_summary_from_payload(payload)
-    global _PORTFOLIO_META_CACHE_WARMED
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE[portfolio_id] = summary
-        _PORTFOLIO_META_CACHE_WARMED = True
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE[portfolio_id] = summary
+        _viewer_state._PORTFOLIO_META_CACHE_WARMED = True
 
 
 def _upsert_portfolio_meta_cache(portfolio_id: str) -> None:
@@ -2303,8 +2080,8 @@ def _remove_portfolio_meta_cache(portfolio_id: str) -> None:
     normalized_id = str(portfolio_id or "").strip()
     if not normalized_id:
         return
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE.pop(normalized_id, None)
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE.pop(normalized_id, None)
 
 
 def _sanitize_portfolio_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -3018,23 +2795,22 @@ def _refresh_backtest_meta_cache() -> int:
         (backtest_id, 50): list(preview_map.get(backtest_id, []))
         for backtest_id in backtest_ids
     }
-    global _BACKTEST_META_CACHE_SOURCE_MTIME_NS
-    with _BACKTEST_META_CACHE_LOCK:
-        _BACKTEST_META_CACHE.clear()
-        _BACKTEST_META_CACHE.update(next_cache)
-        _BACKTEST_META_CACHE_SOURCE_MTIME_NS = source_mtime_ns
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        _BACKTEST_EQUITY_PREVIEW_CACHE.clear()
-        _BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        _viewer_state._BACKTEST_META_CACHE.clear()
+        _viewer_state._BACKTEST_META_CACHE.update(next_cache)
+        _viewer_state._BACKTEST_META_CACHE_SOURCE_MTIME_NS = source_mtime_ns
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
     return len(next_cache)
 
 
 def _ensure_backtest_meta_cache() -> None:
     source_mtime_ns = _current_backtest_store_mtime_ns()
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         if (
-            _BACKTEST_META_CACHE
-            and _BACKTEST_META_CACHE_SOURCE_MTIME_NS >= source_mtime_ns
+            _viewer_state._BACKTEST_META_CACHE
+            and _viewer_state._BACKTEST_META_CACHE_SOURCE_MTIME_NS >= source_mtime_ns
         ):
             return
     _refresh_backtest_meta_cache()
@@ -3097,43 +2873,51 @@ def _upsert_backtest_meta_cache(backtest_id: str) -> None:
             except (TypeError, ValueError):
                 continue
 
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         if row is None:
-            _BACKTEST_META_CACHE.pop(normalized_id, None)
+            _viewer_state._BACKTEST_META_CACHE.pop(normalized_id, None)
         else:
-            _BACKTEST_META_CACHE[normalized_id] = dict(row)
+            _viewer_state._BACKTEST_META_CACHE[normalized_id] = dict(row)
 
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        stale_keys = [key for key in _BACKTEST_EQUITY_PREVIEW_CACHE if key[0] == normalized_id]
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        stale_keys = [
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+            if key[0] == normalized_id
+        ]
         for key in stale_keys:
-            _BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
         if row is not None:
-            _BACKTEST_EQUITY_PREVIEW_CACHE[(normalized_id, 50)] = list(preview_values)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[(normalized_id, 50)] = list(preview_values)
 
 
 def _remove_backtest_meta_cache(backtest_id: str) -> None:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
         return
-    with _BACKTEST_META_CACHE_LOCK:
-        _BACKTEST_META_CACHE.pop(normalized_id, None)
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        _viewer_state._BACKTEST_META_CACHE.pop(normalized_id, None)
     _remove_backtest_equity_preview_cache(normalized_id)
 
 
 def _snapshot_backtest_meta_cache() -> list[dict[str, Any]]:
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
-        return [dict(item) for item in _BACKTEST_META_CACHE.values()]
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        return [dict(item) for item in _viewer_state._BACKTEST_META_CACHE.values()]
 
 
 def _remove_backtest_equity_preview_cache(backtest_id: str) -> None:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
         return
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        stale_keys = [key for key in _BACKTEST_EQUITY_PREVIEW_CACHE if key[0] == normalized_id]
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        stale_keys = [
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+            if key[0] == normalized_id
+        ]
         for key in stale_keys:
-            _BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
 
 
 def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> list[float]:
@@ -3148,8 +2932,8 @@ def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> lis
     normalized_limit = max(1, min(normalized_limit, 200))
 
     cache_key = (normalized_id, normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        cached = _BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        cached = _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
         if cached is not None:
             return list(cached)
 
@@ -3161,8 +2945,8 @@ def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> lis
         except (TypeError, ValueError):
             continue
 
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        _BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
     return values
 
 
@@ -3178,18 +2962,20 @@ def _cached_backtest_equity_preview_only(backtest_id: str, *, limit: int = 50) -
     normalized_limit = max(1, min(normalized_limit, 200))
 
     cache_key = (normalized_id, normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        cached = _BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        cached = _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
         if cached is not None:
             return list(cached)
 
         fallback_keys = [
-            key for key in _BACKTEST_EQUITY_PREVIEW_CACHE.keys() if key[0] == normalized_id
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.keys()
+            if key[0] == normalized_id
         ]
         if not fallback_keys:
             return []
         fallback_keys.sort(key=lambda key: key[1], reverse=True)
-        return list(_BACKTEST_EQUITY_PREVIEW_CACHE.get(fallback_keys[0], []))
+        return list(_viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(fallback_keys[0], []))
 
 
 def _bulk_warm_backtest_equity_preview(backtest_ids: list[str], *, limit: int = 50) -> None:
@@ -3204,20 +2990,20 @@ def _bulk_warm_backtest_equity_preview(backtest_ids: list[str], *, limit: int = 
     normalized_limit = max(1, min(normalized_limit, 200))
 
     missing_ids: list[str] = []
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         for backtest_id in normalized_ids:
             cache_key = (backtest_id, normalized_limit)
-            if cache_key not in _BACKTEST_EQUITY_PREVIEW_CACHE:
+            if cache_key not in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE:
                 missing_ids.append(backtest_id)
     if not missing_ids:
         return
 
     preview_map = load_backtest_equity_preview_map(missing_ids, limit=normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         for backtest_id in missing_ids:
             cache_key = (backtest_id, normalized_limit)
             values = preview_map.get(backtest_id, [])
-            _BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
 
 
 def _warm_backtest_equity_preview_cache(limit: int = 50) -> None:
@@ -3947,7 +3733,7 @@ def _coalesced_cleanup_state_path() -> Path:
 
 
 def _load_coalesced_cleanup_state() -> dict[str, dict[str, Any]]:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         try:
             payload = json.loads(_coalesced_cleanup_state_path().read_text(encoding="utf-8"))
         except (OSError, TypeError, ValueError):
@@ -3967,13 +3753,13 @@ def _load_coalesced_cleanup_state() -> dict[str, dict[str, Any]]:
                 "attempts": attempts,
                 "exhausted": bool(entry.get("exhausted")),
             }
-            if len(state) >= _COALESCED_CLEANUP_MAX_ENTRIES:
+            if len(state) >= _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES:
                 break
         return state
 
 
 def _write_coalesced_cleanup_state(state: dict[str, dict[str, Any]]) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         path = _coalesced_cleanup_state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomically(path, json.dumps(state, sort_keys=True))
@@ -3982,19 +3768,19 @@ def _write_coalesced_cleanup_state(state: dict[str, dict[str, Any]]) -> None:
 def _update_coalesced_cleanup_state(
     task_id: str, *, attempts: int, exhausted: bool
 ) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         state = _load_coalesced_cleanup_state()
         state[task_id] = {
             "attempts": max(0, int(attempts)),
             "exhausted": bool(exhausted),
         }
-        while len(state) > _COALESCED_CLEANUP_MAX_ENTRIES:
+        while len(state) > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES:
             state.pop(next(iter(state)))
         _write_coalesced_cleanup_state(state)
 
 
 def _clear_coalesced_cleanup_state(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         state = _load_coalesced_cleanup_state()
         if task_id not in state:
             return
@@ -4061,41 +3847,39 @@ def _coalesced_cleanup_attempts(
             )
         except (TypeError, ValueError):
             config_attempts = 0
-    return max(persisted, config_attempts, _COALESCED_CLEANUP_ATTEMPTS.get(task_id, 0))
-
-
-_COALESCED_CLEANUP_PENDING: set[str] = set()
-_COALESCED_CLEANUP_ORDER: list[str] = []
-_COALESCED_CLEANUP_ATTEMPTS: dict[str, int] = {}
-_COALESCED_CLEANUP_EXHAUSTED: set[str] = set()
-_COALESCED_CLEANUP_MAX_ENTRIES = 1024
-_COALESCED_CLEANUP_MAX_ATTEMPTS = 5
-_COALESCED_CLEANUP_STATE_LOCK = threading.RLock()
+    return max(
+        persisted,
+        config_attempts,
+        _viewer_state._COALESCED_CLEANUP_ATTEMPTS.get(task_id, 0),
+    )
 
 
 def _remember_coalesced_cleanup(task_id: str) -> tuple[str, ...]:
     evicted: list[str] = []
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        if task_id not in _COALESCED_CLEANUP_PENDING:
-            _COALESCED_CLEANUP_PENDING.add(task_id)
-            while task_id in _COALESCED_CLEANUP_ORDER:
-                _COALESCED_CLEANUP_ORDER.remove(task_id)
-            _COALESCED_CLEANUP_ORDER.append(task_id)
-        while len(_COALESCED_CLEANUP_ORDER) > _COALESCED_CLEANUP_MAX_ENTRIES:
-            oldest = _COALESCED_CLEANUP_ORDER.pop(0)
-            _COALESCED_CLEANUP_PENDING.discard(oldest)
-            _COALESCED_CLEANUP_ATTEMPTS.pop(oldest, None)
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        if task_id not in _viewer_state._COALESCED_CLEANUP_PENDING:
+            _viewer_state._COALESCED_CLEANUP_PENDING.add(task_id)
+            while task_id in _viewer_state._COALESCED_CLEANUP_ORDER:
+                _viewer_state._COALESCED_CLEANUP_ORDER.remove(task_id)
+            _viewer_state._COALESCED_CLEANUP_ORDER.append(task_id)
+        while (
+            len(_viewer_state._COALESCED_CLEANUP_ORDER)
+            > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES
+        ):
+            oldest = _viewer_state._COALESCED_CLEANUP_ORDER.pop(0)
+            _viewer_state._COALESCED_CLEANUP_PENDING.discard(oldest)
+            _viewer_state._COALESCED_CLEANUP_ATTEMPTS.pop(oldest, None)
             evicted.append(oldest)
     return tuple(evicted)
 
 
 def _forget_coalesced_cleanup(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        _COALESCED_CLEANUP_PENDING.discard(task_id)
-        _COALESCED_CLEANUP_ATTEMPTS.pop(task_id, None)
-        _COALESCED_CLEANUP_EXHAUSTED.discard(task_id)
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        _viewer_state._COALESCED_CLEANUP_PENDING.discard(task_id)
+        _viewer_state._COALESCED_CLEANUP_ATTEMPTS.pop(task_id, None)
+        _viewer_state._COALESCED_CLEANUP_EXHAUSTED.discard(task_id)
         try:
-            _COALESCED_CLEANUP_ORDER.remove(task_id)
+            _viewer_state._COALESCED_CLEANUP_ORDER.remove(task_id)
         except ValueError:
             pass
 
@@ -4150,14 +3934,17 @@ def _persist_coalesced_cleanup_state(
 
 
 def _remember_coalesced_cleanup_exhausted(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        _COALESCED_CLEANUP_EXHAUSTED.add(task_id)
-        while len(_COALESCED_CLEANUP_EXHAUSTED) > _COALESCED_CLEANUP_MAX_ENTRIES:
-            _COALESCED_CLEANUP_EXHAUSTED.pop()
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        _viewer_state._COALESCED_CLEANUP_EXHAUSTED.add(task_id)
+        while (
+            len(_viewer_state._COALESCED_CLEANUP_EXHAUSTED)
+            > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES
+        ):
+            _viewer_state._COALESCED_CLEANUP_EXHAUSTED.pop()
 
 
 def _exhaust_coalesced_cleanup(task_id: str, attempts: int) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         _forget_coalesced_cleanup(task_id)
     _remember_coalesced_cleanup_exhausted(task_id)
     _persist_coalesced_cleanup_state(task_id, attempts=attempts, exhausted=True)
@@ -4168,10 +3955,10 @@ def _retry_coalesced_cleanup(task_id: str) -> bool:
         delete_background_task_record(task_id)
     except Exception as exc:
         attempts = _coalesced_cleanup_attempts(task_id) + 1
-        with _COALESCED_CLEANUP_STATE_LOCK:
-            _COALESCED_CLEANUP_ATTEMPTS[task_id] = attempts
+        with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+            _viewer_state._COALESCED_CLEANUP_ATTEMPTS[task_id] = attempts
             _remember_coalesced_cleanup(task_id)
-        if attempts >= _COALESCED_CLEANUP_MAX_ATTEMPTS:
+        if attempts >= _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS:
             _exhaust_coalesced_cleanup(task_id, attempts)
         else:
             _persist_coalesced_cleanup_state(
@@ -4183,7 +3970,7 @@ def _retry_coalesced_cleanup(task_id: str) -> bool:
             exc,
         )
         return False
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         _forget_coalesced_cleanup(task_id)
     try:
         _clear_coalesced_cleanup_state(task_id)
@@ -4198,8 +3985,8 @@ def _get_task(task_id: str) -> dict[str, Any] | None:
         return None
     task_id = normalized
     with DATA_TASKS_LOCK:
-        cleanup_pending = task_id in _COALESCED_CLEANUP_PENDING
-        cleanup_exhausted = task_id in _COALESCED_CLEANUP_EXHAUSTED
+        cleanup_pending = task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+        cleanup_exhausted = task_id in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
         if cleanup_pending or cleanup_exhausted:
             DATA_TASKS.pop(task_id, None)
     if cleanup_exhausted:
@@ -4254,10 +4041,10 @@ def _evict_coalesced_cleanup_tasks() -> tuple[set[str], int]:
     with DATA_TASKS_LOCK:
         cleanup_ids = {
             task_id
-            for task_id in _COALESCED_CLEANUP_PENDING
-            if task_id not in _COALESCED_CLEANUP_EXHAUSTED
+            for task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+            if task_id not in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
         }
-        for task_id in set(_COALESCED_CLEANUP_PENDING):
+        for task_id in set(_viewer_state._COALESCED_CLEANUP_PENDING):
             DATA_TASKS.pop(task_id, None)
         return cleanup_ids, len(DATA_TASKS)
 
@@ -4267,12 +4054,15 @@ def _hydrate_background_task_records(
 ) -> tuple[set[str], int]:
     cleanup_ids: set[str] = {
         task_id
-        for task_id in _COALESCED_CLEANUP_PENDING
-        if task_id not in _COALESCED_CLEANUP_EXHAUSTED
+        for task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+        if task_id not in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
     }
     exhausted_ids: set[str] = set()
     with DATA_TASKS_LOCK:
-        for task_id in set(_COALESCED_CLEANUP_PENDING) | _COALESCED_CLEANUP_EXHAUSTED:
+        for task_id in (
+            set(_viewer_state._COALESCED_CLEANUP_PENDING)
+            | _viewer_state._COALESCED_CLEANUP_EXHAUSTED
+        ):
             DATA_TASKS.pop(task_id, None)
         for record in records:
             task_id = str(record.get("id") or "").strip()
@@ -4284,7 +4074,10 @@ def _hydrate_background_task_records(
                 continue
             if _is_coalesced_cleanup_pending(record):
                 DATA_TASKS.pop(task_id, None)
-                if _coalesced_cleanup_attempts(task_id, record) >= _COALESCED_CLEANUP_MAX_ATTEMPTS:
+                if (
+                    _coalesced_cleanup_attempts(task_id, record)
+                    >= _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS
+                ):
                     exhausted_ids.add(task_id)
                 else:
                     _remember_coalesced_cleanup(task_id)
@@ -4308,15 +4101,18 @@ def _hydrate_background_task_records(
                 DATA_TASKS.pop(task_id, None)
     for task_id in exhausted_ids:
         _exhaust_coalesced_cleanup(
-            task_id, max(_COALESCED_CLEANUP_MAX_ATTEMPTS, _coalesced_cleanup_attempts(task_id))
+            task_id,
+            max(
+                _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS,
+                _coalesced_cleanup_attempts(task_id),
+            ),
         )
     return cleanup_ids, len(DATA_TASKS)
 
 
 def _hydrate_task_cache_once(force: bool = False) -> int:
-    global _TASK_CACHE_HYDRATED
-    with _TASK_CACHE_HYDRATION_LOCK:
-        if _TASK_CACHE_HYDRATED and not force:
+    with _viewer_state._TASK_CACHE_HYDRATION_LOCK:
+        if _viewer_state._TASK_CACHE_HYDRATED and not force:
             cleanup_ids, size = _evict_coalesced_cleanup_tasks()
             for task_id in cleanup_ids:
                 _retry_coalesced_cleanup(task_id)
@@ -4325,7 +4121,7 @@ def _hydrate_task_cache_once(force: bool = False) -> int:
         cleanup_ids, size = _hydrate_background_task_records(records)
         for task_id in cleanup_ids:
             _retry_coalesced_cleanup(task_id)
-        _TASK_CACHE_HYDRATED = True
+        _viewer_state._TASK_CACHE_HYDRATED = True
         return size
 
 
@@ -4680,9 +4476,6 @@ def _serialize_task(
     return safe_payload if isinstance(safe_payload, dict) else {}
 
 
-_LEGACY_HOOKS_INSTALLED = False
-
-
 def install_legacy_task_hooks() -> None:
     """Wire the persistence-aware task wrappers into the legacy core module.
 
@@ -4694,8 +4487,7 @@ def install_legacy_task_hooks() -> None:
     ``_resume_interrupted_tasks`` enforces this with a RuntimeError; the other
     helpers rely on the lifespan calling this first.
     """
-    global _LEGACY_HOOKS_INSTALLED
-    if _LEGACY_HOOKS_INSTALLED:
+    if _viewer_state._LEGACY_HOOKS_INSTALLED:
         return
     legacy_viewer._create_task_record = _create_task_record
     legacy_viewer._get_task = _get_task
@@ -4705,15 +4497,7 @@ def install_legacy_task_hooks() -> None:
     legacy_viewer._update_task_progress = _update_task_progress
     legacy_viewer._mark_task_finished = _mark_task_finished
     legacy_viewer._serialize_task = _serialize_task
-    _LEGACY_HOOKS_INSTALLED = True
-
-
-def _stable_payload_signature(payload: Any) -> str:
-    try:
-        safe_payload = redact_value(payload)
-        return json.dumps(safe_payload, sort_keys=True, default=str, separators=(",", ":"))
-    except Exception:
-        return redact_text(repr(payload))
+    _viewer_state._LEGACY_HOOKS_INSTALLED = True
 
 
 def _redact_ws_message(message: Any) -> dict[str, Any]:
@@ -4810,7 +4594,7 @@ async def _stream_live_payload(
         )
     )
 
-    queue = await _LIVE_STREAM_BROKER.subscribe(
+    queue = await _viewer_state._LIVE_STREAM_BROKER.subscribe(
         topic=topic,
         fetch_payload=fetch_payload,
         poll_seconds=poll_seconds,
@@ -4839,7 +4623,7 @@ async def _stream_live_payload(
             with suppress(asyncio.CancelledError):
                 await consumer_task
         if queue is not None:
-            await _LIVE_STREAM_BROKER.unsubscribe(topic, queue)
+            await _viewer_state._LIVE_STREAM_BROKER.unsubscribe(topic, queue)
 
 
 def _serialize_live_account_payload(account: Any) -> dict[str, Any]:
@@ -4884,96 +4668,6 @@ def _broker_order_conflict_health(
         "conflicts": conflicts[:MAX_BROKER_ORDER_CONFLICT_ROWS],
         "truncated": len(conflicts) > MAX_BROKER_ORDER_CONFLICT_ROWS,
     }
-
-
-def _serialize_live_deployment_payload(
-    deployment: LiveDeploymentConfig,
-    broker_order_conflicts: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Serialize one deployment for the API.
-
-    ``broker_order_conflicts`` are this deployment's unresolved broker order id
-    conflicts (#126), already grouped for it by the caller, or ``None`` when the
-    caller did not read them. A deployment that is not ACTIVE *and* carries a
-    conflict is reported as ``halted_for_broker_order_conflict``: that is the
-    answer to "why is this paused" for a pause the operator did not set, and it
-    is what the operator needs to see before they resume anything. Callers that
-    did not read the conflicts pass the rows as an empty list rather than
-    ``None`` when they want the key to be decisive.
-    """
-    # STOPPED is a request, not a fact. The daemon marks
-    # `stopped_enforced_at` only after a *complete* cancel-and-flatten sweep, so
-    # a STOPPED row without that stamp still has exposure at the broker. The
-    # payload says so explicitly; a bare `status: STOPPED` is what let the
-    # dashboard report a stop that had only partially happened.
-    stopped_enforced_at = deployment.stopped_enforced_at
-    exposure_may_be_open = (
-        str(deployment.status or "").strip().upper() == "STOPPED"
-        and stopped_enforced_at is None
-    )
-    entries_halt_marker = (deployment.settings or {}).get(ENTRIES_HALT_SETTINGS_KEY)
-    entries_halt_details = (
-        entries_halt_marker if isinstance(entries_halt_marker, dict) else {}
-    )
-    # None means "this response did not read the conflict ledger", which is a different
-    # statement from "there is none" - the same distinction that makes
-    # `exposure_may_be_open` worth reporting. A create, update or re-point response never
-    # reads conflicts, so it must not answer for them.
-    read_conflicts = None if broker_order_conflicts is None else list(broker_order_conflicts)
-    conflicts = None
-    conflicts_truncated = False
-    if read_conflicts is not None:
-        # An HTTP payload has to be bounded, and a deployment with a pathological
-        # conflict backlog must not drag the whole deployments list with it. So the
-        # list is cut at the cap the dashboard already uses and the cut is *said*: a
-        # silently shortened list would read as "these are all of them" to the operator
-        # deciding whether to resolve, and the halt itself is unaffected - it is decided
-        # by the presence of any conflict, never by the count.
-        conflicts = read_conflicts[:MAX_BROKER_ORDER_CONFLICT_ROWS]
-        conflicts_truncated = len(read_conflicts) > MAX_BROKER_ORDER_CONFLICT_ROWS
-    halted_for_conflict = bool(read_conflicts) and (
-        str(deployment.status or "").strip().upper() != "ACTIVE"
-    )
-    payload = {
-        "id": str(deployment.id),
-        "strategy_name": deployment.strategy_name,
-        "account_id": deployment.account_id,
-        "symbols": deployment.symbols,
-        "timeframe": deployment.timeframe,
-        "status": deployment.status,
-        "stopped_enforced_at": (
-            stopped_enforced_at.isoformat() if stopped_enforced_at is not None else None
-        ),
-        "exposure_may_be_open": exposure_may_be_open,
-        # (#126) broker order ids recorded as conflicting for this deployment's
-        # signals: a broker order may exist that the ledger does not track. None when
-        # this response did not read them (see above).
-        "broker_order_conflicts": conflicts,
-        "broker_order_conflicts_truncated": conflicts_truncated,
-        "halted_for_broker_order_conflict": halted_for_conflict,
-        "signal_source_type": deployment.signal_source_type,
-        "signal_source_id": deployment.signal_source_id,
-        "symbol_filter": deployment.symbol_filter,
-        "signal_source": deployment.signal_source,
-        "signal_config": deployment.signal_config,
-        "settings": deployment.settings,
-        # The broker-reconciliation entry halt lives in ``settings``; surface
-        # it as a first-class flag so a deployment that is ACTIVE-but-not-
-        # trading-entries is visible without reading the settings blob (#303).
-        "entries_halted": entries_halt_marker_is_halted(entries_halt_marker),
-        "entries_halted_at": (
-            entries_halt_details.get("at")
-            if isinstance(entries_halt_details.get("at"), str)
-            else None
-        ),
-        "entries_halted_by": (
-            entries_halt_details.get("by")
-            if isinstance(entries_halt_details.get("by"), str)
-            else None
-        ),
-    }
-    safe_payload = redact_value(payload)
-    return safe_payload if isinstance(safe_payload, dict) else {}
 
 
 #: A service that has not reported activity for this long is reported stale. The
@@ -5090,21 +4784,23 @@ def _discover_live_accounts_payload() -> list[dict[str, Any]]:
 def _cached_live_accounts_payload(*, force_refresh: bool = False) -> list[dict[str, Any]]:
     now = time.monotonic()
     provider_marker = id(discover_configured_accounts)
-    with _LIVE_ACCOUNTS_CACHE_LOCK:
+    with _viewer_state._LIVE_ACCOUNTS_CACHE_LOCK:
         if (
             not force_refresh
-            and now < float(_LIVE_ACCOUNTS_CACHE.get("expires_at", 0.0))
-            and _LIVE_ACCOUNTS_CACHE.get("provider_marker") == provider_marker
+            and now < float(_viewer_state._LIVE_ACCOUNTS_CACHE.get("expires_at", 0.0))
+            and _viewer_state._LIVE_ACCOUNTS_CACHE.get("provider_marker") == provider_marker
         ):
-            cached = _LIVE_ACCOUNTS_CACHE.get("payload", [])
+            cached = _viewer_state._LIVE_ACCOUNTS_CACHE.get("payload", [])
             if isinstance(cached, list):
                 return [dict(item) for item in cached if isinstance(item, dict)]
 
     payload = _discover_live_accounts_payload()
-    with _LIVE_ACCOUNTS_CACHE_LOCK:
-        _LIVE_ACCOUNTS_CACHE["payload"] = [dict(item) for item in payload]
-        _LIVE_ACCOUNTS_CACHE["expires_at"] = time.monotonic() + _LIVE_ACCOUNTS_CACHE_TTL_SECONDS
-        _LIVE_ACCOUNTS_CACHE["provider_marker"] = provider_marker
+    with _viewer_state._LIVE_ACCOUNTS_CACHE_LOCK:
+        _viewer_state._LIVE_ACCOUNTS_CACHE["payload"] = [dict(item) for item in payload]
+        _viewer_state._LIVE_ACCOUNTS_CACHE["expires_at"] = (
+            time.monotonic() + _viewer_state._LIVE_ACCOUNTS_CACHE_TTL_SECONDS
+        )
+        _viewer_state._LIVE_ACCOUNTS_CACHE["provider_marker"] = provider_marker
         return [dict(item) for item in payload]
 
 
@@ -5170,16 +4866,20 @@ def _list_strategies_payload() -> list[dict[str, Any]]:
 
 def _cached_strategies_payload(*, force_refresh: bool = False) -> list[dict[str, Any]]:
     now = time.monotonic()
-    with _STRATEGIES_CACHE_LOCK:
-        if not force_refresh and now < float(_STRATEGIES_CACHE.get("expires_at", 0.0)):
-            cached = _STRATEGIES_CACHE.get("payload", [])
+    with _viewer_state._STRATEGIES_CACHE_LOCK:
+        if not force_refresh and now < float(
+            _viewer_state._STRATEGIES_CACHE.get("expires_at", 0.0)
+        ):
+            cached = _viewer_state._STRATEGIES_CACHE.get("payload", [])
             if isinstance(cached, list):
                 return [dict(item) for item in cached if isinstance(item, dict)]
 
     payload = _list_strategies_payload()
-    with _STRATEGIES_CACHE_LOCK:
-        _STRATEGIES_CACHE["payload"] = [dict(item) for item in payload]
-        _STRATEGIES_CACHE["expires_at"] = time.monotonic() + _STRATEGIES_CACHE_TTL_SECONDS
+    with _viewer_state._STRATEGIES_CACHE_LOCK:
+        _viewer_state._STRATEGIES_CACHE["payload"] = [dict(item) for item in payload]
+        _viewer_state._STRATEGIES_CACHE["expires_at"] = (
+            time.monotonic() + _viewer_state._STRATEGIES_CACHE_TTL_SECONDS
+        )
         return [dict(item) for item in payload]
 
 
@@ -5329,176 +5029,6 @@ def _waiting_countdown(signal_metadata: dict[str, Any], signal_time_unix: float)
     close_unix = ((int(signal_reference) // timeframe_seconds) + 1) * timeframe_seconds
     remaining = int(max(0, math.ceil(close_unix - now)))
     return remaining
-
-
-def _live_control_actor(request: Request | None = None) -> str:
-    """Who to attribute a live control to.
-
-    There is no authentication on this platform, so this is attribution by
-    claim, not proof. It is recorded rather than left blank because an
-    unattributed change to a live deployment is worse than a self-declared one:
-    "who did this" is answerable, and a wrong answer is visible.
-    """
-    header = None
-    if request is not None:
-        try:
-            header = request.headers.get("X-Operator")
-        except Exception:  # pragma: no cover - defensive
-            header = None
-    return str(header or "local-operator").strip() or "local-operator"
-
-
-async def _require_live_control_confirmation(
-    *,
-    action: str,
-    deployment_id: str,
-    confirmation: LiveControlConfirmation | None,
-    request: Request | None,
-) -> None:
-    """Refuse a state-changing live control that was not explicitly confirmed.
-
-    A confirmation dialog in the UI is not a control. The API is directly
-    callable, by a script, a stale tab, or anything that can reach the port - so
-    the constraint has to live here, on the server, or it constrains nothing but
-    the UI's own politeness.
-
-    Two things are checked, and the second is the one that matters. Presence
-    alone is satisfied by a client that always sends the field; echoing the
-    deployment id back proves the operator confirmed *this* row, which is the
-    mistake that actually happens when several similar deployments are stacked
-    in a list and the wrong one is deleted or re-pointed.
-
-    A missing confirmation is reported as 428 Precondition Required rather than
-    400, so a caller can tell "you did not confirm this" apart from "your
-    payload was malformed" - the first is a deliberate step, not a bug.
-    """
-    if confirmation is None:
-        await _audit_live_control(
-            action=action,
-            target_type="live_deployment",
-            target_id=deployment_id,
-            request=request,
-            succeeded=False,
-            detail={"reason": "no confirmation supplied"},
-        )
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                f"'{action}' changes live trading state and must be confirmed. "
-                f"Send confirmation.confirmed_deployment_id='{deployment_id}'."
-            ),
-        )
-    confirmed = str(confirmation.confirmed_deployment_id or "").strip()
-    if confirmed != str(deployment_id).strip():
-        await _audit_live_control(
-            action=action,
-            target_type="live_deployment",
-            target_id=deployment_id,
-            request=request,
-            succeeded=False,
-            detail={
-                "reason": "confirmation named a different deployment",
-                "confirmed_deployment_id": confirmed,
-            },
-        )
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Confirmation does not match this deployment "
-                f"(confirmed '{confirmed}', requested '{deployment_id}')."
-            ),
-        )
-
-
-async def _audit_live_control(
-    *,
-    action: str,
-    target_type: str,
-    target_id: str,
-    request: Request | None = None,
-    succeeded: bool = True,
-    detail: dict[str, Any] | None = None,
-) -> None:
-    """Record one state-changing live control, success or refusal alike.
-
-    A refused attempt is the more interesting half: it is how you find out that
-    something was trying to arm a deployment it should not have been able to.
-
-    Never raises. An audit write that could abort the operation it is recording
-    would be a worse failure than the missing record, and
-    ``record_live_control_audit`` already swallows its own database errors; this
-    is the belt to that braces.
-    """
-    try:
-        await asyncio.to_thread(
-            record_live_control_audit,
-            action=action,
-            target_type=target_type,
-            target_id=target_id,
-            actor=_live_control_actor(request),
-            succeeded=succeeded,
-            detail=detail or {},
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("Could not audit a live control: %r", exc)
-
-
-def _log_live_endpoint_request(endpoint: str, **params: Any) -> None:
-    logger.debug(
-        "Live API request params",
-        extra={"data": {"endpoint": endpoint, "params": params}},
-    )
-
-
-def _ensure_live_account_for_deployment(account_id: str) -> dict[str, Any]:
-    existing_accounts = {account.id: account for account in list_live_accounts()}
-    current = existing_accounts.get(account_id)
-    if current is not None:
-        return _serialize_live_account_payload(current)
-
-    try:
-        discovered_payload = _cached_live_accounts_payload(force_refresh=True)
-    except Exception as exc:
-        logger.warning(
-            "Could not discover broker accounts while creating deployment",
-            extra={"data": {"account_id": account_id, "error": str(exc)}},
-        )
-        discovered_payload = []
-
-    discovered = next(
-        (
-            item
-            for item in discovered_payload
-            if str(item.get("id") or "").strip() == account_id
-        ),
-        None,
-    )
-    if isinstance(discovered, dict):
-        broker = str(discovered.get("broker") or "").strip().lower() or "unknown"
-        name = str(discovered.get("name") or "").strip() or account_id
-        ctid = str(discovered.get("ctid") or "").strip() or None
-        broker_login = (
-            str(discovered.get("broker_login") or discovered.get("login") or "").strip() or None
-        )
-        account = ensure_live_account(
-            account_id,
-            broker,
-            name=name,
-            ctid=ctid,
-            broker_login=broker_login,
-        )
-        return _serialize_live_account_payload(account)
-
-    persisted = get_live_account(account_id)
-    if persisted is not None:
-        return _serialize_live_account_payload(persisted)
-
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            f"Unknown live account '{account_id}'. Select an account from /api/live/accounts."
-        ),
-    )
 
 
 def _ensure_equity_curve(result: BacktestResult, initial_capital: float) -> list[EquityPoint]:
@@ -7665,18 +7195,18 @@ def _build_symbols_payload(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _invalidate_data_views_cache() -> None:
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_CACHE["key"] = None
-        _DATA_VIEWS_CACHE["overview_categories"] = []
-        _DATA_VIEWS_CACHE["category_symbols"] = {}
-        _DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_CACHE["key"] = None
+        _viewer_state._DATA_VIEWS_CACHE["overview_categories"] = []
+        _viewer_state._DATA_VIEWS_CACHE["category_symbols"] = {}
+        _viewer_state._DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
 
 
 def _get_data_views() -> dict[str, Any]:
     key = _data_views_cache_key()
-    with _DATA_VIEWS_CACHE_LOCK:
-        if _DATA_VIEWS_CACHE.get("key") == key:
-            return _DATA_VIEWS_CACHE
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        if _viewer_state._DATA_VIEWS_CACHE.get("key") == key:
+            return _viewer_state._DATA_VIEWS_CACHE
 
     entries = _cached_catalog_ohlcv_entries()
     logical_entries = _aggregate_symbol_timeframe_entries(
@@ -7700,9 +7230,9 @@ def _get_data_views() -> dict[str, Any]:
         "symbols_payload": _build_symbols_payload(logical_entries),
     }
 
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_CACHE.update(computed)
-        return _DATA_VIEWS_CACHE
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_CACHE.update(computed)
+        return _viewer_state._DATA_VIEWS_CACHE
 
 
 def _normalize_coverage_date(value: str | None) -> str | None:
@@ -7893,7 +7423,8 @@ def _data_check_result(
 
 def _auto_download_source(symbol: str, timeframe: str) -> str:
     """Vendor plan source; the routing rules live in data_tools.auto_download."""
-    return _auto_download_config._auto_download_source(symbol, timeframe)
+    return _auto_download_config.auto_download_source(symbol, timeframe)
+
 
 
 def _auto_download_source_plan(
@@ -7905,7 +7436,7 @@ def _auto_download_source_plan(
 ) -> list[dict[str, str | None]]:
     """Shared vendor plan from data_tools.auto_download (env-configurable)."""
     reload_coverage_windows()
-    return _auto_download_config._auto_download_source_plan(
+    return _auto_download_config.auto_download_source_plan(
         symbol=symbol,
         timeframe=timeframe,
         start=start or None,
@@ -7921,102 +7452,19 @@ def _download_missing_ohlcv_data(
     end: str | None,
     source: str,
 ) -> None:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(timeframe) or "1d"
-    selected_source = str(source or "").strip().lower() or "dukascopy"
+    """Dispatch through the shared ``data_tools.auto_download`` implementation.
 
-    if selected_source == "huggingface":
-        from data_tools.downloaders.huggingface_dl import HuggingFaceDownloader
-
-        downloader = HuggingFaceDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if selected_source == "alpaca":
-        from data_tools.downloaders.alpaca_dl import AlpacaDownloader
-
-        try:
-            downloader = AlpacaDownloader()
-            downloader.download(
-                symbol=normalized_symbol,
-                timeframe=normalized_timeframe,
-                output_dir=DATA_DIR,
-                start=start or None,
-                end=end or None,
-            )
-        except RuntimeError as exc:
-            message = str(exc)
-            if "Missing Alpaca credentials" not in message:
-                raise
-            logger.warning(
-                "Alpaca credentials missing for auto-download; falling back to yfinance",
-                extra={
-                    "data": {
-                        "symbol": normalized_symbol,
-                        "timeframe": normalized_timeframe,
-                        "start": start,
-                        "end": end,
-                    }
-                },
-            )
-            from data_tools.downloaders.yfinance_dl import YFinanceDownloader
-
-            fallback = YFinanceDownloader()
-            fallback.download(
-                symbol=normalized_symbol,
-                timeframe=normalized_timeframe,
-                output_dir=DATA_DIR,
-                start=start or None,
-                end=end or None,
-            )
-        return
-
-    if selected_source == "yfinance":
-        from data_tools.downloaders.yfinance_dl import YFinanceDownloader
-
-        downloader = YFinanceDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if selected_source == "dolthub":
-        from data_tools.downloaders.dolthub_dl import DolthubDownloader
-
-        downloader = DolthubDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if _normalize_download_source(selected_source) == "dukascopy":
-        # The pipeline is the only writer of ohlcv/dukascopy; the shared
-        # helper validates the timeframe/symbol and runs update_dataset
-        # without upload (#488).
-        _auto_download_config._download_dukascopy_pipeline_missing(
-            data_root=DATA_DIR,
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            start=start,
-            end=end,
-        )
-        return
-
-    raise ValueError(f"Unsupported auto-download source '{selected_source}' for {normalized_symbol}")
+    The viewer roots downloads at ``DATA_DIR``; vendor selection and the
+    Alpaca→yfinance credential fallback live in ``download_missing_ohlcv_data``.
+    """
+    _auto_download_config.download_missing_ohlcv_data(
+        data_root=DATA_DIR,
+        symbol=symbol,
+        timeframe=timeframe,
+        start=start or None,
+        end=end or None,
+        source=source,
+    )
 
 
 def _collect_missing_backtest_data(
@@ -8044,7 +7492,7 @@ def _collect_missing_backtest_data(
                 "symbol": symbol,
                 "timeframe": timeframe,
                 "missing_range": availability.get("missing_range"),
-                "source": _auto_download_source(symbol, timeframe),
+                "source": _auto_download_config.auto_download_source(symbol, timeframe),
             }
         )
     return missing_items
@@ -8222,9 +7670,8 @@ def _ensure_backtest_data_availability(
 
 
 def _prewarm_data_views_once() -> None:
-    global _DATA_VIEWS_PREWARM_DONE
-    with _DATA_VIEWS_CACHE_LOCK:
-        if _DATA_VIEWS_PREWARM_DONE:
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        if _viewer_state._DATA_VIEWS_PREWARM_DONE:
             return
 
     try:
@@ -8233,8 +7680,8 @@ def _prewarm_data_views_once() -> None:
         logger.warning("Data views prewarm failed: %s", exc)
         return
 
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_PREWARM_DONE = True
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_PREWARM_DONE = True
 
 
 def _needs_data_views_cache(path: str) -> bool:
@@ -8252,7 +7699,7 @@ async def data_views_prewarm_middleware(request: Request, call_next):
         if isinstance(prewarm_task, asyncio.Task) and not prewarm_task.done():
             with suppress(asyncio.CancelledError):
                 await asyncio.shield(prewarm_task)
-        elif not _DATA_VIEWS_PREWARM_DONE:
+        elif not _viewer_state._DATA_VIEWS_PREWARM_DONE:
             await asyncio.to_thread(_prewarm_data_views_once)
     return await call_next(request)
 
@@ -9544,8 +8991,8 @@ async def get_backtest_equity_preview(
         raise HTTPException(status_code=400, detail="Backtest id is required")
 
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
-        exists = normalized_id in _BACKTEST_META_CACHE
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        exists = normalized_id in _viewer_state._BACKTEST_META_CACHE
     if not exists:
         raise HTTPException(status_code=404, detail=f"Backtest '{normalized_id}' not found")
     return _cached_backtest_equity_preview(normalized_id, limit=limit)
@@ -9569,9 +9016,11 @@ async def get_backtest_equity_preview_batch(
     requested_ids = requested_ids[:100]
 
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         existing_ids = [
-            backtest_id for backtest_id in requested_ids if backtest_id in _BACKTEST_META_CACHE
+            backtest_id
+            for backtest_id in requested_ids
+            if backtest_id in _viewer_state._BACKTEST_META_CACHE
         ]
     if not existing_ids:
         return {}
@@ -13112,26 +12561,6 @@ async def create_verification_evidence(
         raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
 
 
-def _resolve_live_deployment_signal_source(
-    *,
-    strategy_name: str,
-    symbols: list[str],
-    signal_config_payload: dict[str, Any],
-) -> tuple[str, list[str], str, list[str], dict[str, Any]]:
-    """Validate/normalize the signal-source inputs for a live deployment.
-
-    Only ``internal`` remains: Discord signal ingestion was removed
-    (maintainer decision 2026-11-26) and the endpoint refuses ``discord``
-    before this runs. ``signal_source_id`` and ``symbol_filter`` come back
-    empty: they belonged to the retired Discord routing inputs.
-    """
-    if not strategy_name:
-        raise HTTPException(status_code=400, detail="strategy_name is required for internal signal source")
-    if not symbols:
-        raise HTTPException(status_code=400, detail="At least one symbol is required")
-    return "", [], strategy_name, symbols, signal_config_payload
-
-
 @app.get(LIVE_DEPLOYMENTS_PATH)
 async def get_live_deployments() -> list[dict[str, Any]]:
     _log_live_endpoint_request(LIVE_DEPLOYMENTS_PATH)
@@ -13324,160 +12753,6 @@ async def deploy_top_ctrader_strategies(payload: CTraderTopDeployRequest) -> dic
     }
 
 
-#: Why a top-N deployment was created PAUSED instead of ACTIVE (#261). Two texts
-#: because they ask different things of the operator: a broker-reported live
-#: account is a decision to accept, an unanswered question is a check to make.
-_PAUSE_REASON_LIVE = "the broker reports this account as live (non-demo)"
-_PAUSE_REASON_UNKNOWN = "the broker could not assert that this account is demo"
-
-
-def _pause_non_demo_deployments(
-    plan: Sequence[LiveDeploymentConfig],
-    demo_flags: Mapping[str, bool | None],
-) -> tuple[list[LiveDeploymentConfig], list[dict[str, Any]]]:
-    """Create the non-demo rows of a top-N plan PAUSED instead of ACTIVE (#261).
-
-    A bulk deploy is a one-shot action: it arms what it creates without the fresh
-    broker re-verification the single-deployment activate path performs, so
-    `activate` used to be the only route that could put an armed deployment on an
-    account the broker does not report as demo. Only the daemon's demo-only block
-    then stood between those rows and real money, and a single safeguard must not
-    be what protects a live account. A maintainer activates the rows by hand
-    instead, through the status endpoint, which re-verifies the account first.
-
-    The account classification is the shared one: :func:`is_real_money` over the
-    broker-reported flag, the same verdict the daemon's demo-only guard reaches
-    for its adapter. An account the broker did not assert as demo - including one
-    it could not answer for - is real money here too, so it fails closed. Demo
-    accounts keep the ACTIVE status they were given, and a row that was requested
-    PAUSED is never touched.
-
-    Returns the plan as it will be created, and one entry per deployment paused
-    here naming it and the reason, for the response and the log below.
-    """
-    deployments: list[LiveDeploymentConfig] = []
-    paused: list[dict[str, Any]] = []
-    labels: list[str] = []
-    for deployment in plan:
-        demo_flag = demo_flags.get(deployment.account_id)
-        if deployment.status == "ACTIVE" and is_real_money(demo_flag):
-            reason = _PAUSE_REASON_LIVE if demo_flag is False else _PAUSE_REASON_UNKNOWN
-            strategy_name = deployment.strategy_name
-            account_id = str(deployment.account_id)
-            paused.append(
-                {
-                    "strategy_name": strategy_name,
-                    "account_id": account_id,
-                    "reason": reason,
-                }
-            )
-            labels.append(f"'{strategy_name}' on account '{account_id}' ({reason})")
-            deployment = deployment.model_copy(update={"status": "PAUSED"})
-        deployments.append(deployment)
-    if paused:
-        logger.warning(
-            "cTrader top-N deploy created %d deployment(s) PAUSED instead of "
-            "ACTIVE, because a non-demo account is never armed by a bulk deploy "
-            "(#261): %s. Activate them by hand once reviewed.",
-            len(paused),
-            "; ".join(labels),
-            extra={"data": {"paused": paused}},
-        )
-    return deployments, paused
-
-
-async def _broker_reported_demo_flag(account_id: str) -> bool | None:
-    """What broker discovery says about ``account_id``: demo, not demo, or unknown.
-
-    The promotion gate's real-money verdict for deployment create and the
-    cTrader top-N deploy (#165), and the account classification that decides
-    whether that deploy may arm its rows (#261). It asks broker discovery
-    directly, bypassing the 30 s discovery cache, so a broker that reclassifies
-    the account is seen at once, as activation's re-verification sees it. It never
-    reads the stored account row. ``None`` means discovery failed, did not return
-    the account, or did not assert the flag; the gate treats that as real money.
-    """
-    try:
-        discovered = await asyncio.to_thread(
-            _cached_live_accounts_payload, force_refresh=True
-        )
-    except Exception as exc:
-        logger.warning(
-            "Broker discovery failed; the promotion gate treats the account as real money",
-            extra={"data": {"account_id": account_id, "error": repr(exc)}},
-        )
-        return None
-    for account in discovered:
-        if str(account.get("id") or "") != str(account_id):
-            continue
-        if account.get("is_demo_asserted") is not True:
-            return None
-        return account.get("is_demo") is True
-    return None
-
-
-def _promotion_gate_refusal(
-    deployment: LiveDeploymentConfig, *, demo_flag: bool | None
-) -> str | None:
-    """The promotion gate's refusal for ``deployment``, or None when it passes.
-
-    The single viewer-side call into :func:`enforce_promotion_gate`; create,
-    activate and the cTrader top-N deploy all go through here.
-    """
-    try:
-        enforce_promotion_gate(deployment, real_money=is_real_money(demo_flag))
-    except StrategyNotPromotedError as exc:
-        return str(exc)
-    return None
-
-
-def _require_promotion_gate(
-    deployment: LiveDeploymentConfig, *, demo_flag: bool | None
-) -> None:
-    refusal = _promotion_gate_refusal(deployment, demo_flag=demo_flag)
-    if refusal is not None:
-        raise HTTPException(status_code=409, detail=refusal)
-
-
-def _validate_live_deployment_route(
-    deployment: LiveDeploymentConfig, account_payload: dict[str, Any]
-) -> None:
-    """Run the shared routing check, mapping its refusal onto a 400.
-
-    The accounts-env values are loaded here rather than left to the shared
-    resolver's ``os.environ`` fallback: ``.accounts.env`` is never installed into
-    the environment, so without them the per-route account number resolves empty
-    and the check cannot run at all. ``account_broker_login`` is the
-    *broker-reported* number, not the local account id - they are different
-    identifier spaces, and comparing the local id would reject every correctly
-    routed deployment.
-    """
-    from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
-    from live_runner.accounts_env import load as load_accounts_env_values
-
-    try:
-        accounts_env_values = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
-    except Exception as exc:
-        # Same fallback the database layer uses: validation still runs and fails
-        # closed for a route it can no longer resolve, but it is not silent.
-        logger.warning(
-            "Could not load the accounts env for StockKit route validation: %s", exc
-        )
-        accounts_env_values = {}
-    try:
-        validate_stockkit_deployment_route(
-            deployment,
-            account_broker_login=str(
-                account_payload.get("broker_login") or account_payload.get("ctid") or ""
-            ),
-            accounts_env_values=accounts_env_values,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400, detail=_public_value_error_detail(exc)
-        ) from exc
-
-
 @app.post(
     LIVE_DEPLOYMENTS_PATH,
     status_code=201,
@@ -13581,156 +12856,6 @@ async def create_live_deployment_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
     return _serialize_live_deployment_payload(created)
-
-
-class LiveSubmissionDrainOutcome(str, Enum):
-    """What a PAUSE can honestly claim about orders that were already at the broker."""
-
-    #: Every lease held when the status changed was released before its TTL.
-    DRAINED = "DRAINED"
-    #: A dispatcher still holds a live lease, so an order may still be in flight.
-    IN_FLIGHT = "IN_FLIGHT"
-    #: A lease expired without being released, so whether its order landed is
-    #: unknown. Never reported as a clean drain.
-    INDETERMINATE = "INDETERMINATE"
-
-
-@dataclass(frozen=True)
-class LiveSubmissionDrainResult:
-    outcome: LiveSubmissionDrainOutcome
-    in_flight: int
-    expired_unreleased: int
-
-    @property
-    def complete(self) -> bool:
-        return self.outcome is LiveSubmissionDrainOutcome.DRAINED
-
-
-async def _drain_live_deployment_submissions(
-    deployment_id: str,
-    *,
-    timeout_seconds: float = LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
-    initial_claims: Sequence[LiveDeploymentSubmissionClaim] | None = None,
-) -> LiveSubmissionDrainResult:
-    """Wait out the submission leases held when a status change was applied.
-
-    The budget defaults to :data:`LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS`, which is
-    derived from the claim TTL so the drain can always outlast the lease it is
-    waiting on. A drain that gave up before the lease expired would report "in
-    flight" for perfectly healthy submissions.
-
-    ``initial_claims`` is the inventory taken *before* the status write and seeds
-    the ledger. Without it there is a window in which a lease could expire and be
-    reaped by a later claim attempt before the first poll ever saw it, and the
-    drain would then report a clean stop for a submission nobody observed. Seeds
-    and observations together cover every lease: a lease taken after the snapshot
-    is seen by the poll loop, and one that existed at the snapshot is accounted
-    for by the ledger.
-
-    The verdict is deliberately one-directional. ``DRAINED`` is returned only
-    when every lease seen during the drain was still within its TTL at the
-    moment it disappeared, i.e. it was released by a live claimor. A lease that
-    was ever observed expired, or that vanished only after its TTL had passed, is
-    reported as ``INDETERMINATE`` instead: the row disappearing proves nothing,
-    because the reaper in ``claim_live_deployment_submission`` deletes exactly the
-    same rows. Under-reporting progress is safe here; under-reporting the doubt
-    is not, so an ambiguous end state can never be reported as a clean stop.
-    Exactly one lease can exist per deployment (``UNIQUE(deployment_id)`` on the
-    claim table), so a lease that is still live is the only thing worth waiting
-    for.
-    """
-    deadline = asyncio.get_running_loop().time() + max(float(timeout_seconds), 0.0)
-    expired_seen: set[str] = set()
-    leases: dict[str, datetime] = {}
-    for claim in initial_claims or ():
-        leases[claim.token] = claim.expires_at
-        if claim.expired:
-            expired_seen.add(claim.token)
-    while True:
-        observed = await asyncio.to_thread(
-            list_live_deployment_submission_claims, deployment_id
-        )
-        present: dict[str, datetime] = {}
-        for claim in observed:
-            present[claim.token] = claim.expires_at
-            if claim.expired:
-                expired_seen.add(claim.token)
-        # A lease that vanished after its own TTL lapsed was either reaped or
-        # released too late to tell apart, so it can no longer vouch for a stop.
-        for token, expires_at in leases.items():
-            if token not in present and utcnow_naive() >= expires_at:
-                expired_seen.add(token)
-        leases = present
-
-        if not present:
-            if expired_seen:
-                return LiveSubmissionDrainResult(
-                    outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                    in_flight=0,
-                    expired_unreleased=len(expired_seen),
-                )
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.DRAINED,
-                in_flight=0,
-                expired_unreleased=0,
-            )
-        # A lease that has already outlived its TTL settles the verdict on its
-        # own: waiting cannot help, because a claimor that releases it later is
-        # still indistinguishable from the reaper deleting it. Say so now rather
-        # than holding the operator's request open for the whole budget.
-        if all(token in expired_seen for token in present):
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                in_flight=0,
-                expired_unreleased=len(expired_seen),
-            )
-        if asyncio.get_running_loop().time() >= deadline:
-            if expired_seen:
-                return LiveSubmissionDrainResult(
-                    outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                    in_flight=len([t for t in present if t not in expired_seen]),
-                    expired_unreleased=len(expired_seen),
-                )
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.IN_FLIGHT,
-                in_flight=len(present),
-                expired_unreleased=0,
-            )
-        await asyncio.sleep(0.05)
-
-
-async def _reverify_account_against_broker(account_id: str) -> bool:
-    """Ask the broker whether ``account_id`` is still a demo account.
-
-    Returns True only when discovery positively reports the account as demo and
-    the fresh verification is persisted. Any error, missing account, or non-demo
-    answer returns False so the caller fails closed.
-    """
-    try:
-        discovered = await asyncio.to_thread(_discover_live_accounts_payload)
-    except Exception as exc:
-        logger.error(
-            "Broker re-verification failed; refusing activation",
-            extra={"data": {"account_id": account_id, "error": repr(exc)}},
-        )
-        return False
-
-    for account in discovered:
-        if str(account.get("id") or "") != str(account_id):
-            continue
-        if not bool(account.get("is_demo")):
-            logger.error(
-                "Broker reports account is not a demo account; refusing activation",
-                extra={"data": {"account_id": account_id}},
-            )
-            return False
-        return True
-
-    logger.error(
-        "Broker discovery did not return the account; refusing activation",
-        extra={"data": {"account_id": account_id}},
-    )
-    return False
 
 
 @app.put(
@@ -14147,140 +13272,6 @@ async def resolve_live_deployment_broker_order_conflicts_endpoint(
 # The viewer's half of the operator halt. What it writes is the same row the CLI
 # writes and the daemon reads before every entry and on every tick, so a halt
 # from the dashboard holds across a restart exactly like one from a shell.
-
-
-class LiveKillSwitchHaltRequest(BaseModel):
-    """Halt one scope. ``scope`` is 'global' or a live account id."""
-
-    scope: str
-    #: One of the modes `live_runner.kill_switch` defines. Validated here rather
-    #: than left to the database, so a typo is a 400 the UI can show instead of a
-    #: refusal from a layer the caller cannot see.
-    mode: str
-    reason: str = ""
-    #: Required only for the modes that move money: `orders` cancels working
-    #: orders and `flatten` closes positions. A plain `entries` halt refuses new
-    #: entries and can cost nothing, so it must stay one click in an incident -
-    #: a confirmation gate on the emergency control would be the wrong trade.
-    confirmed_scope: str | None = None
-
-
-class LiveKillSwitchResumeRequest(BaseModel):
-    """Lift the halt on one scope. Confirmed, because it re-enables trading."""
-
-    scope: str
-    confirmed_scope: str | None = None
-
-
-async def _require_kill_switch_confirmation(
-    *,
-    action: str,
-    scope: str,
-    confirmed_scope: str | None,
-    request: Request | None,
-    why: str,
-) -> None:
-    """Refuse a money-moving kill-switch control that was not confirmed.
-
-    The scope is echoed back, for the same reason the deployment confirmation
-    echoes the deployment id: naming the scope proves the operator confirmed
-    *this* account, which is the mistake that happens when several accounts are
-    stacked in a list. 428 rather than 400, so a caller can tell "you did not
-    confirm this" from "your payload was malformed".
-    """
-    if confirmed_scope is None:
-        await _audit_live_control(
-            action=action,
-            target_type="live_kill_switch",
-            target_id=scope,
-            request=request,
-            succeeded=False,
-            detail={"reason": "no confirmation supplied"},
-        )
-        raise HTTPException(
-            status_code=428,
-            detail=f"'{action}' {why} Send confirmed_scope='{scope}'.",
-        )
-    if str(confirmed_scope).strip() != scope:
-        await _audit_live_control(
-            action=action,
-            target_type="live_kill_switch",
-            target_id=scope,
-            request=request,
-            succeeded=False,
-            detail={
-                "reason": "confirmation named a different scope",
-                "confirmed_scope": str(confirmed_scope),
-            },
-        )
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Confirmation does not match this scope (confirmed "
-                f"'{confirmed_scope}', requested '{scope}')."
-            ),
-        )
-
-
-async def _kill_switch_details(state: Any) -> list[dict[str, Any]]:
-    """Every halted scope with the history its row carries, for the payload.
-
-    The mode is the one the state read already captured, so the payload's two
-    views cannot describe two different observations of a halt someone escalated
-    in between. A history read that fails is marked as such rather than allowed to
-    fail the whole response: the state above it is the answer the caller asked
-    for, and "history unavailable" is distinguishable from "no history".
-    """
-    details: list[dict[str, Any]] = []
-    for scope in state.halted_scopes():
-        mode = state.halts[scope].value
-        try:
-            record = await asyncio.to_thread(get_live_kill_switch_state, scope)
-        except Exception as exc:
-            logger.warning(
-                "Could not read the halt history for scope %s",
-                scope,
-                extra={"data": {"scope": scope, "error": repr(exc)}},
-            )
-            details.append(
-                {
-                    "scope": scope,
-                    "mode": mode,
-                    "halted_at": None,
-                    "halted_by": "unknown",
-                    "reason": "",
-                    "history_available": False,
-                }
-            )
-            continue
-        details.append(
-            {
-                "scope": scope,
-                "mode": mode,
-                "halted_at": record.halted_at if record is not None else None,
-                "halted_by": record.halted_by if record is not None else "unknown",
-                "reason": record.reason if record is not None else "",
-                "history_available": True,
-            }
-        )
-    return details
-
-
-async def _live_kill_switch_state_payload(state: Any = None) -> dict[str, Any]:
-    """The halt state as the daemon enforces it, plus each scope's history.
-
-    An already-read ``state`` is reused so a caller can answer from the same
-    observation it just acted on rather than racing a second read.
-    """
-    resolved = (
-        state
-        if state is not None
-        else await asyncio.to_thread(read_kill_switch_state)
-    )
-    return {
-        **kill_switch_payload(resolved),
-        "halt_details": await _kill_switch_details(resolved),
-    }
 
 
 @app.get("/api/live/kill-switch")
