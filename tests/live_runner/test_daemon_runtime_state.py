@@ -26,6 +26,7 @@ import pytest
 import live_runner.daemon as daemon
 from live_runner.base_adapter import ControlOutcome
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
+from live_runner.runtime import current_runtime
 from live_runner.shutdown import ShutdownCoordinator
 from shared.database import get_live_deployment, update_live_deployment_status
 from shared.models import LiveAccountConfig
@@ -251,6 +252,28 @@ def test_pending_cancel_passes_warn_then_escalate_without_stamping(
     assert not _stamped(database)
 
 
+def test_pending_cancel_counter_clears_once_cancels_settle(
+    isolated_db_sandbox: Any,
+) -> None:
+    """A clean enforcement pass drops the deployment's pending-cancel count.
+
+    The count belongs to one stuck-cancel episode: once the cancels settle the
+    deployment is stamped enforced, and a later STOPPED episode must start at
+    pass 1 rather than inheriting the old count.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed_stopped(database)
+    adapter = _PendingCancelAdapter()
+    _run_enforcement_passes(database, adapter, 3)
+    assert current_runtime().pending_cancel_passes.get(DEPLOYMENT_ID) == 3
+
+    adapter.cancel_outcome = ControlOutcome(completed=1)
+    _enforce(database, adapter)
+
+    assert _stamped(database), "the clean pass must complete enforcement"
+    assert DEPLOYMENT_ID not in current_runtime().pending_cancel_passes
+
+
 def test_pending_cancel_counter_resets_when_deployment_leaves_stopped(
     isolated_db_sandbox: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -267,18 +290,24 @@ def test_pending_cancel_counter_resets_when_deployment_leaves_stopped(
         _enforce(database, adapter)
         update_live_deployment_status(DEPLOYMENT_ID, "STOPPED")
         caplog.clear()
-        _run_enforcement_passes(database, adapter, 1)
+        # A full fresh escalation: the first ``limit - 1`` passes warn and
+        # only the last errors. If the old count of 3 were kept, the third
+        # pass here would already be an ERROR.
+        _run_enforcement_passes(
+            database, adapter, daemon.PENDING_CANCEL_ESCALATION_PASSES
+        )
     finally:
         live_logger.removeHandler(caplog.handler)
         asyncio.run(
             daemon._enforce_stopped_deployments([], {}, already_enforced=set())
         )
 
-    # A later STOPPED episode starts from pass 1: WARNING, not an ERROR carried
-    # over from the previous episode's count.
+    # A later STOPPED episode starts from pass 1 and escalates only after a
+    # full count of fresh passes.
     records = _pending_cancel_records(caplog)
-    assert len(records) == 1
-    assert records[0].levelname == "WARNING"
+    assert len(records) == daemon.PENDING_CANCEL_ESCALATION_PASSES
+    assert all(r.levelname == "WARNING" for r in records[:-1])
+    assert records[-1].levelname == "ERROR"
     assert not _stamped(database)
 
 
@@ -336,5 +365,7 @@ def test_run_daemon_gates_submissions_on_the_injected_coordinator(
 
     assert asyncio.run(_probe()) == daemon.EXIT_OK
     assert coordinator.requested is True
-    # The process-wide gate was restored - and closed by this run's exit.
+    # The gate is back on the process-wide coordinator, which this run's exit
+    # also marked ``run_daemon_exit`` - so it stays closed.
+    assert current_runtime().active_shutdown is current_runtime().shutdown
     assert _gate_open() is False

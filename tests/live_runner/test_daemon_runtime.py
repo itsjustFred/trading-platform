@@ -10,12 +10,14 @@ raises rather than silently inventing state.
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
 import live_runner.runtime as runtime_module
 from live_runner.runtime import (
     DaemonRuntime,
+    begin_run_current,
     current_runtime,
     ensure_runtime,
     install_runtime,
@@ -153,6 +155,44 @@ def test_install_runtime_refuses_a_mid_run_replacement(
     busy.begin_run()
     with pytest.raises(RuntimeError, match="install_runtime"):
         install_runtime(busy)
+
+
+def test_begin_run_current_resolves_and_marks_under_the_install_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``begin_run_current`` holds ``_RUNTIME_LOCK`` across resolve+``begin_run``.
+
+    ``install_runtime`` checks ``run_is_active`` under the same lock; without
+    it an install could land between the resolve and the run mark and the run
+    would count against the replaced runtime. The lock is observed through a
+    recording wrapper so the test fails if the ``with`` is dropped.
+    """
+    monkeypatch.setattr(runtime_module, "_RUNTIME", None)
+    runtime = ensure_runtime()
+    acquisitions = 0
+
+    class _RecordingLock:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+
+        def __enter__(self) -> "_RecordingLock":
+            nonlocal acquisitions
+            acquisitions += 1
+            self._inner.acquire()
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._inner.release()
+
+    monkeypatch.setattr(runtime_module, "_RUNTIME_LOCK", _RecordingLock())
+    resolved, token = begin_run_current()
+    try:
+        assert resolved is runtime
+        assert acquisitions == 1
+        assert runtime.run_is_active() is True
+    finally:
+        runtime.end_run(token)
+    assert runtime.run_is_active() is False
 
 
 def test_install_runtime_rejects_non_runtime(
