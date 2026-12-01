@@ -293,12 +293,9 @@ class TradeEngine:
         # Pending-entry lifecycle counters (#525): published on
         # ``result.stats["pending_entry_orders"]`` so expired and cancelled
         # orders are visible in the run's stats, not just silently dropped.
-        self._pending_entry_stats = {
-            "filled": 0,
-            "expired": 0,
-            "cancelled": 0,
-            "skipped": 0,
-        }
+        self._pending_entry_stats = dict.fromkeys(
+            contract.PENDING_ENTRY_STAT_KEYS, 0
+        )
         # #528: pending-entry trades whose fill-bar SL/TP check ran on the
         # pessimistic whole-bar fallback because no intrabar chronology was
         # available. Published as
@@ -1504,10 +1501,7 @@ class TradeEngine:
             return
         keep: list[Order] = []
         for order in self.pending_orders:
-            if (
-                order.order_type != OrderType.MARKET
-                and order.created_index < before_index
-            ):
+            if is_pending_entry(order) and order.created_index < before_index:
                 self._pending_entry_stats["cancelled"] += 1
             else:
                 keep.append(order)
@@ -3567,10 +3561,12 @@ class TradeEngine:
         )
         # #525: pending-entry stats exist on every path, including the
         # empty-data early return in run().
-        result.stats["pending_entry_orders"] = dict(self._pending_entry_stats)
+        result.stats[contract.PENDING_ENTRY_ORDERS_KEY] = dict(
+            self._pending_entry_stats
+        )
         # #528: pending-entry trades whose fill-bar SL/TP check ran on the
         # pessimistic whole-bar fallback (no intrabar chronology available).
-        result.stats["pending_entry_fill_bar_fallback"] = (
+        result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             self._pending_entry_fill_bar_fallbacks
         )
         return result

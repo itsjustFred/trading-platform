@@ -46,14 +46,21 @@ class Order:
             self.order_type = OrderType(str(self.order_type).lower())
 
 
+_PENDING_ENTRY_TYPES = frozenset(
+    {OrderType.LIMIT, OrderType.STOP, OrderType.STOP_LIMIT}
+)
+
+
 def is_pending_entry(order: Order) -> bool:
     """True for resting entry orders (LIMIT/STOP/STOP_LIMIT), False for MARKET.
 
     The single predicate behind ``stats["pending_entry_orders"]`` — every
     filled/expired/cancelled/skipped count goes through here so the stat
-    scope cannot drift between call sites.
+    scope cannot drift between call sites. The resting types are enumerated
+    explicitly: a future ``OrderType`` member is NOT a pending entry until
+    it is added here on purpose.
     """
-    return order.order_type is not OrderType.MARKET
+    return order.order_type in _PENDING_ENTRY_TYPES
 
 
 @dataclass

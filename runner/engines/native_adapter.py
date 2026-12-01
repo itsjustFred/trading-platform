@@ -192,12 +192,9 @@ class NativeAdapter(EngineAdapter):
         # #528: per-symbol pending-entry lifecycle counters, summed across
         # symbols so ``result.stats`` carries them to the CLI/persisted JSON
         # exactly like the per-engine ``TradeEngine`` result does.
-        pending_entry_orders = {
-            "filled": 0,
-            "expired": 0,
-            "cancelled": 0,
-            "skipped": 0,
-        }
+        pending_entry_orders = dict.fromkeys(
+            contract.PENDING_ENTRY_STAT_KEYS, 0
+        )
         pending_entry_fill_bar_fallback = 0
 
         for symbol_index, symbol in enumerate(config.symbols):
@@ -277,11 +274,16 @@ class NativeAdapter(EngineAdapter):
             }
 
             symbol_stats = symbol_result.stats or {}
-            symbol_pending = symbol_stats.get("pending_entry_orders") or {}
+            symbol_pending = (
+                symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
+            )
             for key in pending_entry_orders:
                 pending_entry_orders[key] += int(symbol_pending.get(key, 0) or 0)
             pending_entry_fill_bar_fallback += int(
-                symbol_stats.get("pending_entry_fill_bar_fallback", 0) or 0
+                symbol_stats.get(
+                    contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY, 0
+                )
+                or 0
             )
 
             all_trades.extend(symbol_result.trades)
@@ -393,8 +395,8 @@ class NativeAdapter(EngineAdapter):
         # ``result.stats`` — the per-symbol engines compute them, the
         # adapter sums them here so grid/matrix/optimizer/CLI consumers see
         # the same keys a direct ``TradeEngine`` run reports.
-        result.stats["pending_entry_orders"] = pending_entry_orders
-        result.stats["pending_entry_fill_bar_fallback"] = (
+        result.stats[contract.PENDING_ENTRY_ORDERS_KEY] = pending_entry_orders
+        result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             pending_entry_fill_bar_fallback
         )
         return result
