@@ -588,15 +588,26 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
 
     def module_level_calls(node: ast.AST, names: set[str]) -> list[int]:
         hits: list[int] = []
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in names
+        ):
+            hits.append(node.lineno)
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Only the parts evaluated at def time cache a runtime:
+                # decorators and argument defaults. The body resolves per
+                # call and lambdas defer evaluation, so both are skipped.
+                for part in (
+                    *child.decorator_list,
+                    *child.args.defaults,
+                    *(d for d in child.args.kw_defaults if d is not None),
+                ):
+                    hits.extend(module_level_calls(part, names))
                 continue
-            if (
-                isinstance(child, ast.Call)
-                and isinstance(child.func, ast.Name)
-                and child.func.id in names
-            ):
-                hits.append(child.lineno)
+            if isinstance(child, ast.Lambda):
+                continue
             hits.extend(module_level_calls(child, names))
         return hits
 
@@ -656,6 +667,50 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
         assert bad_attr_caches == [], (
             f"{source.name}: runtime cached on attribute {bad_attr_caches}"
         )
+
+        # The same trap through a ``global``/``nonlocal`` binding: a function
+        # that assigns the resolved runtime to a declared non-local name
+        # caches it past an ``install_runtime`` replacement.
+        bad_scoped_caches = []
+        for fn in ast.walk(mod_tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            bound = {
+                name
+                for node in ast.walk(fn)
+                if isinstance(node, (ast.Global, ast.Nonlocal))
+                for name in node.names
+            }
+            if not bound:
+                continue
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Assign):
+                    targets, value = node.targets, node.value
+                elif isinstance(node, ast.AnnAssign):
+                    targets, value = [node.target], node.value
+                else:
+                    continue
+                if value_calls_runtime(value) and any(
+                    isinstance(target, ast.Name) and target.id in bound
+                    for target in targets
+                ):
+                    bad_scoped_caches.append(node.lineno)
+        assert bad_scoped_caches == [], (
+            f"{source.name}: runtime cached via global/nonlocal {bad_scoped_caches}"
+        )
+
+        # ``begin_run`` must only be called inside ``begin_run_current`` - a
+        # direct ``runtime.begin_run()`` splits the atomic resolve+mark that
+        # keeps ``install_runtime`` from slipping in mid-run. ``end_run`` stays
+        # callable: ``run_daemon``'s exit ``finally`` must present the token.
+        bad_begins = [
+            node.lineno
+            for node in ast.walk(mod_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "begin_run"
+        ]
+        assert bad_begins == [], f"{source.name}: direct begin_run {bad_begins}"
 
 
 def _named_call_lines(tree: ast.AST, func_name: str) -> list[int]:
