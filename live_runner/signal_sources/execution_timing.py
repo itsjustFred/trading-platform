@@ -53,14 +53,15 @@ def _require_recognised_timeframe(timeframe: str, caller: str) -> None:
 def timeframe_seconds(timeframe: str) -> int | None:
     """Length of one bar of ``timeframe`` in seconds.
 
-    ``None`` for labels with no fixed bar length (``""``/``tick``) and for
-    anything the ``<n><unit>`` grammar does not parse. Variable-duration
-    store timeframes (``mn1`` and anything in
+    ``None`` for ``""``/``tick`` only - the recognised labels with no bar
+    length. Variable-duration store timeframes (``mn1`` and anything in
     ``shared.models.VARIABLE_DURATION_TIMEFRAMES``) are refused with
-    ``ValueError`` instead: they DO have bars, just no fixed length, so
-    ``None`` would read as "no limit" on the wait/staleness paths (#488).
-    Callers handling arbitrary labels must run
-    ``_require_recognised_timeframe`` first either way.
+    ``ValueError``: they DO have bars, just no fixed length, so ``None``
+    would read as "no limit" on the wait/staleness paths. Every other
+    label must be in ``VALID_TIMEFRAMES`` - a grammar-parseable but
+    unlisted label (`2h`, `999999w`) is a configuration error, not a bar
+    length, and the ``<n><unit>`` grammar would otherwise size a wait or
+    budget from a fabricated count (#488).
     """
     normalized = normalize_timeframe(timeframe)
     if normalized in {"", "tick"}:
@@ -71,6 +72,7 @@ def timeframe_seconds(timeframe: str) -> int | None:
             "length (variable-duration store timeframe); refuse it before "
             "asking for seconds"
         )
+    _require_recognised_timeframe(timeframe, "timeframe_seconds")
     if normalized == "s1":
         return 1
     matched = _TIMEFRAME_RE.match(normalized)

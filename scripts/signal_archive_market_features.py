@@ -186,7 +186,12 @@ def _frame_for_signal(
     data_source: str = "",
 ) -> tuple[pd.DataFrame | None, Path | None, str | None]:
     """The lookback window of bars closed at signal time, or a skip reason."""
-    bar_seconds = timeframe_seconds(timeframe)
+    try:
+        bar_seconds = timeframe_seconds(timeframe)
+    except ValueError:
+        # Unrecognised or variable-duration label: same skip as a label
+        # with no bar length - never a fabricated lookback (#488).
+        bar_seconds = None
     if bar_seconds is None:
         return None, None, "unknown_timeframe"
     entry = ohlcv_store.find_dataset(

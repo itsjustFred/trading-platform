@@ -65,10 +65,17 @@ def test_an_unrecognised_live_timeframe_is_refused_rather_than_silently_skipped(
         assert timeframe_seconds(good) is not None, (
             f"{good} is a valid timeframe and must still resolve to a budget"
         )
-    for bad in ("M15", "D", "5min", "m5", "daily", "", "1x", "15"):
-        assert timeframe_seconds(bad) is None, (
-            f"{bad!r} unexpectedly resolved to a budget, so the refusal above is "
-            f"not the only thing distinguishing it from a valid timeframe"
+    # ``timeframe_seconds`` itself refuses unrecognised labels now - the
+    # ``<n><unit>`` grammar must not size a wait/budget from a fabricated
+    # count (`2h` used to parse to 7200s) (#488). Only the no-bar labels
+    # still return ``None``.
+    for bad in ("M15", "D", "5min", "m5", "daily", "1x", "15", "2h", "999999w"):
+        with pytest.raises(ValueError):
+            timeframe_seconds(bad)
+    for empty in ("", "tick"):
+        assert timeframe_seconds(empty) is None, (
+            f"{empty!r} is a recognised no-bar label and must still resolve "
+            "to no budget"
         )
 
 
@@ -535,12 +542,12 @@ def test_signal_is_fresh_bounds_stamped_tick_signals():
 def test_timeframe_seconds_refuses_variable_duration_store_timeframes():
     """``mn1`` has bars but no fixed length: ``None`` would read as "no
     limit" on the wait/staleness paths, so the helper refuses it instead
-    (#488). Unrecognised labels still return ``None`` - only store
-    vocabulary outside the execution set raises."""
+    (#488). Unrecognised labels are refused by the vocabulary check."""
     from live_runner.signal_sources.execution_timing import timeframe_seconds
 
     for tf in ("mn1", "monthly", "MN1"):
         with pytest.raises(ValueError, match="variable-duration"):
             timeframe_seconds(tf)
-    assert timeframe_seconds("M15") is None
+    with pytest.raises(ValueError, match="unrecognised live timeframe"):
+        timeframe_seconds("M15")
     assert timeframe_seconds("tick") is None
