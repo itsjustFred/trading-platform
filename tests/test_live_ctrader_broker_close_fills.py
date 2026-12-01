@@ -2347,13 +2347,14 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         )
         is False
     )
-    # A non-UUID value in the map can never equal the resolved signal's UUID.
+    # A non-UUID value in the map cannot be compared at all - UNKNOWN, so
+    # the fill parks rather than taking the reroute.
     adapter._order_id_to_signal_id[779] = "not-a-uuid"
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=779)
         )
-        is False
+        is None
     )
     # A persisted id match on ANOTHER account's signal is not proof either.
     foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
@@ -2747,6 +2748,17 @@ def test_extract_order_and_client_ids_keeps_full_int64_order_ids(database) -> No
     order_id, _ = adapter._extract_order_and_client_ids(None, deal.__class__(orderId=big_order_id))
     assert order_id == big_order_id
 
+    # A non-integral float orderId is malformed payload, not id 1.
+    order_id, _ = adapter._extract_order_and_client_ids(
+        SimpleNamespace(orderId=1.9, clientOrderId=""), None
+    )
+    assert order_id is None
+    # An integral float still parses.
+    order_id, _ = adapter._extract_order_and_client_ids(
+        SimpleNamespace(orderId=555.0, clientOrderId=""), None
+    )
+    assert order_id == 555
+
 
 def test_budget_free_parks_coalesce_redeliveries_of_the_same_deal(database) -> None:
     """Pre-mortem: a flapping broker read re-parks the same deal's fill on
@@ -2763,6 +2775,29 @@ def test_budget_free_parks_coalesce_redeliveries_of_the_same_deal(database) -> N
     adapter._park_budget_free_fill(other_deal, reason="test")
 
     assert list(adapter._unresolved_execution_events) == [first, other_deal]
+    assert id(redelivery) not in adapter._budget_free_fill_event_ids
+
+
+def test_budget_free_parks_coalesce_deal_less_redeliveries(database) -> None:
+    """Pre-mortem: a deal-less position-close fill has no ``dealId`` to
+    coalesce on, but a flapping read still re-parks it every pass. The
+    fallback key (order + position + timestamp + volume) matches a
+    redelivery exactly while leaving a distinct partial fill parked."""
+    adapter = _adapter(database)
+
+    def deal_less_event(*, volume: float) -> Any:
+        deal = _close_deal(deal_id=0, volume=volume)
+        return _event(_closing_order(volume=volume), deal)
+
+    first = deal_less_event(volume=10.0)
+    redelivery = deal_less_event(volume=10.0)
+    partial = deal_less_event(volume=4.0)
+
+    adapter._park_budget_free_fill(first, reason="test")
+    adapter._park_budget_free_fill(redelivery, reason="test")
+    adapter._park_budget_free_fill(partial, reason="test")
+
+    assert list(adapter._unresolved_execution_events) == [first, partial]
     assert id(redelivery) not in adapter._budget_free_fill_event_ids
 
 

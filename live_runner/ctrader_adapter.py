@@ -5806,6 +5806,26 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             return None
         return parsed if parsed > 0 else None
 
+    @staticmethod
+    def _broker_int64_id(value: Any) -> int | None:
+        """``_positive_int`` for int64 id fields, rejecting truncated floats.
+
+        ``orderId`` arrives as an integer; a float like ``1.9`` is malformed
+        payload, and truncating it to ``1`` would compare a different order
+        in the identity check. Integral floats (``555.0``) still parse.
+        """
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, float):
+            if not value.is_integer():
+                return None
+            value = int(value)
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return parsed if parsed > 0 else None
+
     def _raise_for_refused_control_response(self, response: Any) -> None:
         """Turn a control-path trading refusal into a `CTraderApiError`.
 
@@ -8470,16 +8490,16 @@ class CTraderLiveAdapter(BaseLiveAdapter):
     def _extract_order_and_client_ids(
         self, order: Any | None, deal: Any | None
     ) -> tuple[int | None, str]:
-        # ``orderId`` is int64: ``_positive_int`` keeps the full precision -
+        # ``orderId`` is int64: ``_broker_int64_id`` keeps the full precision -
         # routing it through ``float`` would truncate ids above 2^53 and the
         # order-identity check would compare a different order.
         order_id: int | None = None
         client_order_id = ""
         if order is not None:
-            order_id = self._positive_int(getattr(order, "orderId", 0))
+            order_id = self._broker_int64_id(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "")
         if order_id is None and deal is not None:
-            order_id = self._positive_int(getattr(deal, "orderId", 0))
+            order_id = self._broker_int64_id(getattr(deal, "orderId", 0))
         if not client_order_id and order_id is not None:
             client_order_id = self._order_id_to_signal_id.get(order_id, "")
         return order_id, client_order_id
@@ -8649,10 +8669,12 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # Compare as UUIDs, not strings: the map and ``signal_id`` are
             # both canonical today, but a casing/hyphenation drift must not
             # silently reroute our own entry fills onto the broker-close path.
+            # A value that does not parse cannot be compared at all - that is
+            # UNKNOWN, not a proven mismatch, so it parks rather than reroutes.
             try:
                 return UUID(str(mapped)) == signal_id
             except (ValueError, AttributeError, TypeError):
-                return False
+                return None
         account_id = await asyncio.to_thread(
             get_live_signal_account_id, str(signal_id)
         )
@@ -8965,6 +8987,39 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._execution_retry_counts.pop(id(event), None)
         self._budget_free_fill_event_ids.discard(id(event))
 
+    def _budget_free_fill_coalesce_key(self, event: Any) -> tuple[Any, ...] | None:
+        """Identity used to coalesce budget-free park redeliveries.
+
+        ``dealId`` names exactly one fill, so it is the key whenever present.
+        A fill without one falls back to the fields that distinguish a
+        redelivery from a distinct partial fill on the same order: order id,
+        position id, timestamp and volume - two different slices differ in at
+        least one of them. ``None`` means the event carries nothing stable
+        enough to dedupe on, and it is always parked.
+        """
+        order = getattr(event, "order", None)
+        deal = getattr(event, "deal", None)
+        deal_id = _deal_id_or_none(deal)
+        if deal_id is not None:
+            return ("deal", deal_id)
+        order_id: int | None = None
+        for payload in (order, deal):
+            if payload is None:
+                continue
+            order_id = self._broker_int64_id(getattr(payload, "orderId", 0))
+            if order_id is not None:
+                break
+        position_id = self._position_id_from_payload(order, deal)
+        if order_id is None and position_id is None:
+            return None
+        return (
+            "fill",
+            order_id,
+            position_id,
+            self._resolve_execution_timestamp_ms(order=order, deal=deal),
+            self._resolve_filled_volume(order=order, deal=deal),
+        )
+
     def _park_budget_free_fill(self, event: Any, *, reason: str) -> None:
         """Park a fill retained without spending the retry budget.
 
@@ -8979,25 +9034,32 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         and requeue the event for attribution. ``reason`` names the cause
         in the park log.
         """
-        deal_id = _deal_id_or_none(getattr(event, "deal", None))
-        if deal_id is not None:
-            # Coalesce redeliveries of the same deal: a flapping broker read
-            # re-parks the same fill on every reconcile pass, and without
-            # this the deque fills with duplicates until the budgeted
-            # fallback can exhaust EXECUTION_RETRY_LIMIT and end the
-            # listener. A deal id names exactly one fill, so skipping the
-            # duplicate loses nothing.
+        try:
+            coalesce_key = self._budget_free_fill_coalesce_key(event)
+        except Exception:  # except-kind: loop-survival
+            # Coalescing is best-effort: a payload this odd must not kill
+            # the listener inside the retention handler.
+            coalesce_key = None
+        if coalesce_key is not None:
+            # Coalesce redeliveries: a flapping broker read re-parks the same
+            # fill on every reconcile pass, and without this the deque fills
+            # with duplicates until the budgeted fallback can exhaust
+            # EXECUTION_RETRY_LIMIT and end the listener.
             for parked_event in self._unresolved_execution_events:
                 if id(parked_event) not in self._budget_free_fill_event_ids:
                     continue
-                if _deal_id_or_none(getattr(parked_event, "deal", None)) == deal_id:
+                try:
+                    parked_key = self._budget_free_fill_coalesce_key(parked_event)
+                except Exception:  # except-kind: loop-survival
+                    parked_key = None
+                if parked_key is not None and parked_key == coalesce_key:
                     logger.info(
-                        "cTrader budget-free fill for this deal is already "
-                        "parked; not parking the redelivery again",
+                        "cTrader budget-free fill matching this event is "
+                        "already parked; not parking the redelivery again",
                         extra={
                             "data": {
                                 "account_id": self.ctid_trader_account_id,
-                                "deal_id": deal_id,
+                                "coalesce_key": repr(coalesce_key),
                                 "reason": reason,
                             }
                         },
