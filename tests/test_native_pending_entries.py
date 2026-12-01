@@ -1178,6 +1178,31 @@ def test_entry_expiry_time_mid_bar_drops_post_expiry_intrabar_trigger() -> None:
     assert stats["filled"] == 0
 
 
+def test_entry_expiry_time_equal_to_bar_open_expires_without_fill() -> None:
+    """``entry_expiry_time`` exactly at a bar's open: the order dies AT that
+    instant, so the bar has no pre-expiry part — it expires with zero
+    fills even though the bar touches the level."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal bar (00:00-01:00)
+        (100.0, 106.0, 99.5, 105.5),  # 1: 01:00-02:00, expiry AT 01:00 open
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+    result = _run(
+        data,
+        {
+            0: _entry_stop_fields(
+                105.0, entry_expiry_time="2024-01-01T01:00:00+00:00"
+            )
+        },
+    )
+
+    assert result.trades == []
+    stats = result.stats["pending_entry_orders"]
+    assert stats["expired"] == 1
+    assert stats["filled"] == 0
+
+
 def test_entry_expiry_time_inside_last_bar_excludes_it_without_intrabar() -> None:
     """``entry_expiry_time`` inside the FINAL bar: there is no next bar to
     bound the window, but the nominal bar end (last observed spacing) still

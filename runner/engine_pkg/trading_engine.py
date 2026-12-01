@@ -1922,7 +1922,7 @@ class TradeEngine:
     def _expiry_inside_bar(
         order: Order, bar_time: pd.Timestamp, next_time: pd.Timestamp | None
     ) -> bool:
-        """True when ``expires_time`` falls strictly inside this bar's span.
+        """True when ``expires_time`` falls inside this bar's span.
 
         #528: the order dies AT ``expires_time``, so the bar containing it
         # may only fill on its pre-expiry part. ``next_time`` is the next
@@ -1930,7 +1930,7 @@ class TradeEngine:
         """
         if order.expires_time is None or next_time is None:
             return False
-        return bool(bar_time < order.expires_time < next_time)
+        return bool(bar_time <= order.expires_time < next_time)
 
     def _expiry_trigger_row(
         self,

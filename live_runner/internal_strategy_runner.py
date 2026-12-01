@@ -1440,6 +1440,7 @@ class InternalStrategyRunner:
                         symbol=symbol,
                         bar_open=_iso(open_time),
                         error=str(exc),
+                        exc_type=type(exc).__name__,
                         level="warning",
                     )
                     continue
