@@ -77,9 +77,13 @@ class Reject:
 class EntryGate:
     """Runs the entry checks in the order ``prepare_order_with_risk`` ran them.
 
-    One instance per signal: the steps carry pipeline state (the working
-    metadata dict, broker reads, sizing results) between each other exactly
-    the way the locals of the old function body did.
+    One instance per signal, used once: the steps carry pipeline state
+    (the working metadata dict, broker reads, sizing results) between each
+    other exactly the way the locals of the old function body did.
+    ``check()`` is not idempotent - a second call on the same instance
+    would resume on stale state. The post-broker methods
+    (``check_halt_recheck``/``check_pre_submit_caps``) run on gate
+    instances that never ran ``check()`` and must not read that state.
     """
 
     # The ordered entry checks, exactly as ``prepare_order_with_risk`` ran

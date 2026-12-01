@@ -1948,6 +1948,8 @@ async def prepare_order_with_risk(
     # an exit that should flatten a position. Pinned by AST test; see
     # ``initialize_runtime``'s docstring.
     metadata = dict(signal.metadata or {})
+    # Exits must return here and never reach the entry gate below: a halt
+    # or promotion refusal must never trap an open position.
     if is_exit_order(signal.action, metadata):
         # Every exit closes only this deployment's own ledger quantity (#121),
         # never the whole netted broker position: a parsed exit/close message
