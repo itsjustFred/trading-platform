@@ -2285,11 +2285,19 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
     signal_uuid = UUID(entry_id)
 
     # The in-memory map proves ownership for this session's submits even
-    # when the persisted id differs.
+    # when the persisted id differs - and the comparison is UUID-canonical,
+    # so a casing drift in the stored id cannot reroute our own fill.
     adapter._order_id_to_signal_id[999] = entry_id
+    adapter._order_id_to_signal_id[997] = entry_id.upper()
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=999)
+        )
+        is True
+    )
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=997)
         )
         is True
     )

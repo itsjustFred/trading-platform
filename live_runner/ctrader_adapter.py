@@ -8525,7 +8525,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             return False
         mapped = self._order_id_to_signal_id.get(order_id)
         if mapped is not None:
-            return mapped == str(signal_id)
+            # Compare as UUIDs, not strings: the map and ``signal_id`` are
+            # both canonical today, but a casing/hyphenation drift must not
+            # silently reroute our own entry fills onto the broker-close path.
+            try:
+                return UUID(str(mapped)) == signal_id
+            except (ValueError, AttributeError, TypeError):
+                return False
         persisted_order_id = await asyncio.to_thread(
             get_live_signal_broker_order_id, str(signal_id)
         )
