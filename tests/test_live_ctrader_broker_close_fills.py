@@ -36,7 +36,6 @@ from live_runner.ctrader_adapter import (
     CTraderApiError,
     CTraderLiveAdapter,
     SymbolScale,
-    _FillOrderOwnership,
 )
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
@@ -1145,7 +1144,6 @@ def test_an_unknown_outcome_close_submit_keeps_the_mark_and_parks_budget_free(
     [
         "_PendingCloseFillRetentionError",
         "_PositionOrdersUnreadableRetentionError",
-        "_FillOrderOwnershipUnverifiableRetentionError",
     ],
 )
 def test_the_listener_parks_a_budget_free_fill_without_spending_budget(
@@ -1158,7 +1156,6 @@ def test_the_listener_parks_a_budget_free_fill_without_spending_budget(
     reconcile on every iteration."""
     from live_runner import ctrader_adapter as module
     from live_runner.ctrader_adapter import (
-        _FillOrderOwnershipUnverifiableRetentionError,
         _PendingCloseFillRetentionError,
         _PositionOrdersUnreadableRetentionError,
     )
@@ -1167,9 +1164,6 @@ def test_the_listener_parks_a_budget_free_fill_without_spending_budget(
         "_PendingCloseFillRetentionError": _PendingCloseFillRetentionError,
         "_PositionOrdersUnreadableRetentionError": (
             _PositionOrdersUnreadableRetentionError
-        ),
-        "_FillOrderOwnershipUnverifiableRetentionError": (
-            _FillOrderOwnershipUnverifiableRetentionError
         ),
     }[retention_error_name]
 
@@ -2297,7 +2291,8 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
     """The identity check behind B2: the in-memory submit map wins, then the
     persisted ``broker_order_id`` - and a persisted match only counts for a
     signal on THIS account, since broker order ids are per-account
-    sequences."""
+    sequences. ``False`` means proven mismatch only; every unverifiable
+    case keeps the resolved signal."""
     entry_id = _persist_entry(database, qty=10.0)  # persisted broker_order_id "555"
     adapter = _adapter(database)
     signal_uuid = UUID(entry_id)
@@ -2311,13 +2306,13 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=999)
         )
-        is _FillOrderOwnership.OWNS
+        is True
     )
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=997)
         )
-        is _FillOrderOwnership.OWNS
+        is True
     )
     # The persisted broker_order_id proves it once the map is empty (restart).
     assert (
@@ -2326,21 +2321,22 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
                 signal_uuid, order_id=ENTRY_ORDER_ID
             )
         )
-        is _FillOrderOwnership.OWNS
+        is True
     )
-    # An order id nothing ties to the signal is not proof.
+    # An order id the persisted id disproves is a proven mismatch.
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=777)
         )
-        is _FillOrderOwnership.MISMATCH
+        is False
     )
-    # No broker order id to compare at all is UNKNOWN, not disproven.
+    # No broker order id to compare at all is not proof either way: the
+    # signal keeps the fill, exactly as before this check existed.
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=None)
         )
-        is _FillOrderOwnership.UNKNOWN
+        is True
     )
     # An order id mapped to a DIFFERENT signal is not this signal's fill.
     adapter._order_id_to_signal_id[778] = "00000000-0000-4000-8000-000000000000"
@@ -2348,16 +2344,16 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=778)
         )
-        is _FillOrderOwnership.MISMATCH
+        is False
     )
-    # A non-UUID value in the map cannot be compared at all - UNKNOWN, so
-    # the fill parks rather than taking the reroute.
+    # A non-UUID value in the map cannot be compared at all - not proof of
+    # mismatch, so the signal keeps the fill.
     adapter._order_id_to_signal_id[779] = "not-a-uuid"
     assert (
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(signal_uuid, order_id=779)
         )
-        is _FillOrderOwnership.UNKNOWN
+        is True
     )
     # A persisted id match on ANOTHER account's signal is not proof either.
     foreign_dep = "55555555-5555-4555-8555-eeeeeeeeeeee"
@@ -2367,8 +2363,65 @@ def test_position_close_order_identity_checks_map_then_persisted_id(
         asyncio.run(
             adapter._resolved_signal_owns_fill_order(UUID(foreign_id), order_id=777)
         )
-        is _FillOrderOwnership.MISMATCH
+        is False
     )
+
+
+def test_position_close_order_identity_without_a_persisted_id_still_owns(
+    database,
+) -> None:
+    """The crash window: a signal whose ``broker_order_id`` was never
+    persisted (submit ack landed, persist did not) can neither prove nor
+    disprove that the fill's order id is its own. That is not a mismatch -
+    the resolved signal keeps the fill, the same behaviour as before the
+    order-identity check existed."""
+    entry_id = _persist_entry(database, qty=10.0, order_id=None)
+    adapter = _adapter(database)
+    signal_uuid = UUID(entry_id)
+
+    # In-memory map miss + no persisted id -> owns, not disproven.
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(
+                signal_uuid, order_id=ENTRY_ORDER_ID
+            )
+        )
+        is True
+    )
+    # The map still proves ownership when it saw the submit.
+    adapter._order_id_to_signal_id[ENTRY_ORDER_ID] = entry_id
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(
+                signal_uuid, order_id=ENTRY_ORDER_ID
+            )
+        )
+        is True
+    )
+
+
+def test_a_close_deal_resolving_to_no_signal_row_takes_the_broker_close_path(
+    database,
+) -> None:
+    """Order identity is mismatch-only-on-proof: a ``clientOrderId`` that
+    parses to a UUID with NO signal row cannot be our own netted entry -
+    signal rows are saved before submit, so an absent row disproves
+    ownership. The fill is not kept on the phantom signal; it takes the
+    broker-close path and books against the position's real opener."""
+    import shared.database as db
+
+    entry_id = _persist_entry(database, qty=10.0)
+    phantom_id = "99999999-9999-4999-8999-999999999999"
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+
+    order = _closing_order()
+    order.clientOrderId = phantom_id
+    asyncio.run(adapter._persist_execution_event(_event(order, _close_deal())))
+
+    assert _signal_execution_rows(database, phantom_id) == []
+    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
+    assert _ledger(database) == pytest.approx(0.0)
+    assert _reconciliation_flags(database) == []
 
 
 def test_an_echoed_client_order_id_naming_a_foreign_exit_is_not_claimed(
@@ -2560,35 +2613,6 @@ def test_a_failed_position_order_read_parks_the_close_fill_budget_free(
     assert event in adapter._unresolved_execution_events
     assert id(event) in adapter._budget_free_fill_event_ids
     assert id(event) not in adapter._execution_retry_counts
-
-
-def test_a_deterministic_broker_refusal_is_not_parked_as_unreadable(
-    database,
-) -> None:
-    """Pre-mortem: a NAMED broker refusal on the order-list read - e.g.
-    ``POSITION_NOT_FOUND`` for a position that already closed - is
-    deterministic: retrying can never fix it, so it must propagate loudly
-    through the budgeted retain path, not park budget-free disguised as a
-    flapping read."""
-    entry_id = _persist_entry(database, qty=10.0)
-    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
-    inner_send = adapter._send_request_with_refresh_retry
-
-    async def refused_order_list(request: Any, **kwargs: Any) -> Any:
-        if isinstance(request, _OrderListReq):
-            raise CTraderApiError("POSITION_NOT_FOUND", "no such position")
-        return await inner_send(request, **kwargs)
-
-    adapter._send_request_with_refresh_retry = refused_order_list  # type: ignore[assignment]
-
-    with pytest.raises(CTraderApiError, match="POSITION_NOT_FOUND"):
-        asyncio.run(
-            adapter._persist_execution_event(_event(_closing_order(), _close_deal()))
-        )
-
-    assert _reconciliation_flags(database) == []
-
-
 def test_a_non_read_failure_in_close_attribution_is_not_parked_as_unreadable(
     database,
 ) -> None:
@@ -2612,169 +2636,10 @@ def test_a_non_read_failure_in_close_attribution_is_not_parked_as_unreadable(
     assert _reconciliation_flags(database) == []
 
 
-def test_fill_order_ownership_rejects_truthiness() -> None:
-    """Pre-mortem: every ``Enum`` member is truthy, so ``if owns_fill_order:``
-    would treat UNKNOWN and MISMATCH as "owns". Truthiness on the tri-state
-    is a loud TypeError - only ``is`` comparisons are possible."""
-    for member in _FillOrderOwnership:
-        with pytest.raises(TypeError, match="tri-state"):
-            bool(member)
-
-
-def test_position_close_order_identity_is_unknown_without_a_persisted_id(
-    database,
-) -> None:
-    """Pre-mortem: a signal whose ``broker_order_id`` was never persisted
-    (crash between the submit ack and the persist) can neither prove nor
-    disprove that the fill's order id is its own. ``None`` - unknown - is
-    not ``False`` - not ours: only a DIFFERENT persisted id disproves."""
-    entry_id = _persist_entry(database, qty=10.0, order_id=None)
-    adapter = _adapter(database)
-    signal_uuid = UUID(entry_id)
-
-    # In-memory map miss + no persisted id -> unknown.
-    assert (
-        asyncio.run(
-            adapter._resolved_signal_owns_fill_order(
-                signal_uuid, order_id=ENTRY_ORDER_ID
-            )
-        )
-        is _FillOrderOwnership.UNKNOWN
-    )
-    # The map still proves ownership when it saw the submit.
-    adapter._order_id_to_signal_id[ENTRY_ORDER_ID] = entry_id
-    assert (
-        asyncio.run(
-            adapter._resolved_signal_owns_fill_order(
-                signal_uuid, order_id=ENTRY_ORDER_ID
-            )
-        )
-        is _FillOrderOwnership.OWNS
-    )
-    # A signal id naming no persisted signal at all is unknown as well:
-    # nothing can disprove ownership. (Order id 999 is not in the map.)
-    assert (
-        asyncio.run(
-            adapter._resolved_signal_owns_fill_order(
-                UUID("00000000-0000-4000-8000-000000000000"),
-                order_id=999,
-            )
-        )
-        is _FillOrderOwnership.UNKNOWN
-    )
-
-
-def test_an_unverifiable_fill_order_ownership_parks_and_flags(database) -> None:
-    """Pre-mortem: a netted-book entry fill carrying ``closePositionDetail``
-    whose signal never persisted its broker order id. Ownership is UNKNOWN,
-    so the fill must NOT take the broker-close reroute - that would book
-    deployment B's entry fill as a synthetic close of deployment A's parent.
-    It is flagged ``fill_order_ownership_unverifiable`` and parks budget-free;
-    a later persist of the broker order id lets reconcile book it."""
-    import shared.database as db
-    from live_runner.ctrader_adapter import (
-        _BudgetFreeFillRetentionError,
-        _FillOrderOwnershipUnverifiableRetentionError,
-    )
-
-    entry_id = _persist_entry(database, qty=10.0)
-    other_id = _persist_entry(
-        database, deployment_id=DEP_OTHER, action="sell", qty=4.0, order_id=None
-    )
-    adapter = _adapter(database)
-
-    order = _entry_order(other_id, order_id=556)
-    order.positionId = POSITION_ID
-    deal = _close_deal(order_id=556, volume=4.0, deal_id=9102)
-
-    event = _event(order, deal)
-    persist = adapter._persist_execution_event(event)
-    with pytest.raises(_FillOrderOwnershipUnverifiableRetentionError) as excinfo:
-        asyncio.run(persist)
-    assert isinstance(excinfo.value, _BudgetFreeFillRetentionError)
-
-    # Nothing was booked anywhere: the entry keeps only its own fill, and no
-    # synthetic broker-close row exists for either deployment.
-    assert [row.dedupe_key for row in _signal_execution_rows(database, other_id)] == [
-        f"ctrader:test:entry:{other_id}"
-    ]
-    assert _signal_execution_rows(database, db.broker_close_signal_id(entry_id)) == []
-    assert _signal_execution_rows(database, db.broker_close_signal_id(other_id)) == []
-    assert _ledger(database) == pytest.approx(10.0)
-    assert _ledger(database, DEP_OTHER) == pytest.approx(-4.0)
-    flags = _reconciliation_flags(database)
-    assert len(flags) == 1
-    assert flags[0]["detail"]["cause"] == "fill_order_ownership_unverifiable"
-    assert flags[0]["detail"]["signal_id"] == other_id
-
-    # Budget-free park + paced reconcile requeue, like the other causes.
-    adapter._park_budget_free_fill(event, reason="test")
-    assert event in adapter._unresolved_execution_events
-    assert id(event) in adapter._budget_free_fill_event_ids
-    assert id(event) not in adapter._execution_retry_counts
-
-    async def no_op_reconcile() -> int:
-        return 0
-
-    adapter.reconcile_executions = no_op_reconcile  # type: ignore[assignment]
-    adapter._reconciliation_retry_at = 0.0
-    asyncio.run(adapter._run_pending_reconciliation(2))
-    assert adapter._execution_queue.get_nowait() is event
-    assert id(event) not in adapter._execution_retry_counts
-
-
-def test_an_exit_claim_without_a_fill_position_id_fails_closed(database) -> None:
-    """Pre-mortem: a position-close fill carrying NO ``positionId`` cannot run
-    the recorded-position cross-check, so no exit signal may claim it - the
-    broker-close path flags ``no_position_id`` for the operator instead."""
-    entry_id = _persist_entry(database, qty=10.0)
-    exit_id = _persist_exit_signal(database, order_id=CLOSE_ORDER_ID)
-    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
-    adapter._order_id_to_signal_id[CLOSE_ORDER_ID] = exit_id
-
-    deal = _close_deal()
-    deal.positionId = 0
-    order = _sdk_closing_order()
-    order.positionId = 0
-
-    with pytest.raises(ValueError, match="could not be mapped"):
-        asyncio.run(adapter._persist_execution_event(_event(order, deal)))
-
-    assert _signal_execution_rows(database, exit_id) == []
-    flags = _reconciliation_flags(database)
-    assert [flag["detail"]["cause"] for flag in flags] == ["no_position_id"]
-
-
-def test_an_exit_signal_with_null_position_ids_cannot_claim(database) -> None:
-    """Pre-mortem: ``position_ids=[None]`` is malformed metadata, not 'no
-    recorded position' - it must fail closed like any other corrupt exit
-    signal. The fill is not lost: the broker-close path resolves the
-    position's real opener and books it there."""
-    import shared.database as db
-
-    entry_id = _persist_entry(database, qty=10.0)
-    exit_id = _persist_exit_signal(
-        database,
-        order_id=CLOSE_ORDER_ID,
-        metadata_extra={"position_ids": [None]},
-    )
-    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
-    adapter._order_id_to_signal_id[CLOSE_ORDER_ID] = exit_id
-
-    asyncio.run(
-        adapter._persist_execution_event(_event(_sdk_closing_order(), _close_deal()))
-    )
-
-    assert _signal_execution_rows(database, exit_id) == []
-    assert len(_signal_execution_rows(database, db.broker_close_signal_id(entry_id))) == 1
-    assert _ledger(database) == pytest.approx(0.0)
-    assert _reconciliation_flags(database) == []
-
-
 def test_extract_order_and_client_ids_keeps_full_int64_order_ids(database) -> None:
-    """Pre-mortem minor: ``orderId`` is int64; routing it through ``float``
-    loses precision above 2^53, and the order-identity check would then
-    compare a truncated id and reroute our own fill."""
+    """``orderId`` is int64; routing it through ``float`` loses precision
+    above 2^53, and the order-identity check would then compare a truncated
+    id and reroute our own fill."""
     adapter = _adapter(database)
     big_order_id = 2**53 + 1
     order = SimpleNamespace(orderId=big_order_id, clientOrderId="")
@@ -2787,164 +2652,11 @@ def test_extract_order_and_client_ids_keeps_full_int64_order_ids(database) -> No
     order_id, _ = adapter._extract_order_and_client_ids(None, deal.__class__(orderId=big_order_id))
     assert order_id == big_order_id
 
-    # A non-integral float orderId is malformed payload, not id 1.
-    order_id, _ = adapter._extract_order_and_client_ids(
-        SimpleNamespace(orderId=1.9, clientOrderId=""), None
-    )
-    assert order_id is None
     # An integral float still parses.
     order_id, _ = adapter._extract_order_and_client_ids(
         SimpleNamespace(orderId=555.0, clientOrderId=""), None
     )
     assert order_id == 555
-
-    # The same strictness applies to every int64 id the attribution path
-    # reads: a fractional positionId is malformed, not position 5.
-    assert (
-        adapter._position_id_from_payload(
-            None, SimpleNamespace(positionId=5.5)
-        )
-        is None
-    )
-    assert (
-        adapter._position_id_from_payload(
-            None, SimpleNamespace(positionId=5)
-        )
-        == 5
-    )
-
-    # ``dealId`` is the same int64 id class: a fractional value must not
-    # truncate onto a different fill's dedupe key.
-    from live_runner.ctrader_adapter import _deal_id_or_none
-
-    assert _deal_id_or_none(SimpleNamespace(dealId=1.9)) is None
-    assert _deal_id_or_none(SimpleNamespace(dealId=2**53 + 1)) == 2**53 + 1
-    assert _deal_id_or_none(SimpleNamespace(dealId=0)) is None
-
-    # ``symbolId`` inside ``_fill_symbol_name`` is strict too: 101.5 must
-    # not truncate-resolve as symbol 101.
-    assert (
-        adapter._fill_symbol_name(
-            order_id=None,
-            order=SimpleNamespace(symbolId=101.5),
-            deal=None,
-        )
-        is None
-    )
-    assert (
-        adapter._fill_symbol_name(
-            order_id=None,
-            order=SimpleNamespace(symbolId=SYMBOL_ID),
-            deal=None,
-        )
-        == "AAPL"
-    )
-
-
-def test_budget_free_parks_coalesce_redeliveries_of_the_same_deal(database) -> None:
-    """Pre-mortem: a flapping broker read re-parks the same deal's fill on
-    every reconcile pass; without coalescing the unresolved deque fills with
-    duplicates until the budgeted fallback can exhaust EXECUTION_RETRY_LIMIT
-    and end the listener. Same deal id -> already parked; new deal -> parked."""
-    adapter = _adapter(database)
-    first = _event(_closing_order(), _close_deal(deal_id=9200))
-    redelivery = _event(_closing_order(), _close_deal(deal_id=9200))
-    other_deal = _event(_closing_order(), _close_deal(deal_id=9201))
-
-    adapter._park_budget_free_fill(first, reason="test")
-    adapter._park_budget_free_fill(redelivery, reason="test")
-    adapter._park_budget_free_fill(other_deal, reason="test")
-
-    assert list(adapter._unresolved_execution_events) == [first, other_deal]
-    assert id(redelivery) not in adapter._budget_free_fill_event_ids
-
-
-def test_budget_free_parks_coalesce_deal_less_redeliveries(database) -> None:
-    """Pre-mortem: a deal-less position-close fill has no ``dealId`` to
-    coalesce on, but a flapping read still re-parks it every pass. The
-    fallback key prefers the order's cumulative executed volume - which
-    strictly increases per fill - over order + timestamp + volume, so a
-    redelivery coalesces while a distinct partial fill stays parked even
-    when two partials coincidentally share timestamp and volume."""
-    adapter = _adapter(database)
-
-    def deal_less_event(*, volume: float) -> Any:
-        deal = _close_deal(deal_id=0, volume=volume)
-        return _event(_closing_order(volume=volume), deal)
-
-    first = deal_less_event(volume=10.0)
-    redelivery = deal_less_event(volume=10.0)
-    partial = deal_less_event(volume=4.0)
-
-    adapter._park_budget_free_fill(first, reason="test")
-    adapter._park_budget_free_fill(redelivery, reason="test")
-    adapter._park_budget_free_fill(partial, reason="test")
-
-    assert list(adapter._unresolved_execution_events) == [first, partial]
-    assert id(redelivery) not in adapter._budget_free_fill_event_ids
-
-    # Two sequential partials CAN share order id + timestamp + fill volume;
-    # only the cumulative executed volume separates them (#519 pre-mortem).
-    def sequential_partial(cumulative: float) -> Any:
-        order = SimpleNamespace(
-            orderId=999,
-            executedVolume=cumulative,
-            utcLastUpdateTimestamp=T1_MS,
-        )
-        deal = _close_deal(deal_id=0, order_id=999, volume=4.0)
-        return _event(order, deal)
-
-    seq_first = sequential_partial(4.0)
-    seq_second = sequential_partial(8.0)
-
-    adapter._park_budget_free_fill(seq_first, reason="test")
-    adapter._park_budget_free_fill(seq_second, reason="test")
-
-    assert list(adapter._unresolved_execution_events) == [
-        first,
-        partial,
-        seq_first,
-        seq_second,
-    ]
-
-    # No timestamp -> no stable identity -> NEVER coalesce, not even an
-    # identical redelivery: ``_build_dedupe_key`` refuses this identity at
-    # booking too, so two such fills are not proven the same event.
-    def timeless_event() -> Any:
-        order = SimpleNamespace(
-            orderId=888, executedVolume=0.0, utcLastUpdateTimestamp=0
-        )
-        deal = _close_deal(deal_id=0, order_id=888, volume=4.0, timestamp_ms=0)
-        return _event(order, deal)
-
-    timeless_first = timeless_event()
-    timeless_second = timeless_event()
-    adapter._park_budget_free_fill(timeless_first, reason="test")
-    adapter._park_budget_free_fill(timeless_second, reason="test")
-    assert timeless_first in adapter._unresolved_execution_events
-    assert timeless_second in adapter._unresolved_execution_events
-
-
-def test_budget_free_retention_subclasses_must_name_their_park_reason() -> None:
-    """Pre-mortem minor: a new budget-free retention without ``park_reason``
-    would log the class name instead of the cause - the subclass hook makes
-    that a class-definition error, not a silent mislabel."""
-    from live_runner.ctrader_adapter import (
-        _BudgetFreeFillRetentionError,
-        _PendingCloseFillRetentionError,
-    )
-
-    with pytest.raises(TypeError, match="park_reason"):
-
-        class _MissingParkReason(_BudgetFreeFillRetentionError):  # type: ignore[no-redef]
-            pass
-
-    # An INHERITED park_reason mislabels this subclass's park just as a
-    # blank one does - it must be defined on the class itself.
-    with pytest.raises(TypeError, match="park_reason"):
-
-        class _InheritedParkReason(_PendingCloseFillRetentionError):  # type: ignore[no-redef]
-            pass
 
 
 # ─── the flag itself ──────────────────────────────────────────────────────────────────────────

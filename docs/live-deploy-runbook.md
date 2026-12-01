@@ -1551,8 +1551,8 @@ SL/TP close order can carry the *entry* order's `clientOrderId`, so its fill
 resolves to the entry signal — and before the fix the order's cumulative cap
 then swallowed the close as a "duplicate" until the next reconnect. A deal
 that closes position volume may now be booked as an ordinary fill only when
-order identity proves the resolved signal owns that order — the fill's
-broker order id IS the signal's own order
+order identity does not disprove the resolved signal — the fill's broker
+order id is not proven to be another order
 (`live_runner/ctrader_adapter.py::CTraderLiveAdapter._resolved_signal_owns_fill_order`),
 which also keeps a netted book's own opposite-direction entry fills on their
 entry signal — or when the signal is an exit-only signal of THIS account
@@ -1569,22 +1569,11 @@ from the broker. A transient read failure flags the deal once
 budget-free — it does not spend the retry budget that would otherwise end
 the listener; other unattributable causes still retain against the retry
 budget, and exhausting it raises the usual "broker reconciliation is
-required" error. Budget-free parks coalesce redeliveries of the same deal so
-a flapping read cannot fill the unresolved deque with duplicates.
+required" error.
 
-Two more retains join the same budget-free park. A fill whose order
-identity is **unknown** — the `clientOrderId` resolved a signal but the
-signal's `broker_order_id` was never persisted (crash between submit ack
-and persist) and the in-memory map missed — is flagged
-`fill_order_ownership_unverifiable` and parked rather than rerouted: on a
-netted book rerouting could book another deployment's entry fill as a
-synthetic close. If the order id is persisted later the next reconcile pass
-books the fill and the flag resolves; otherwise an operator must. And an
-exit claim now requires the fill to name its `positionId`: a close fill
-without one fails closed to the broker-close path, which flags
-`no_position_id`. An ambiguous opener (several opening orders on a netted
-book) or a proven-foreign close flags `ledger_reconciliation_required` and
-is retried by the reconcile pass, never guessed into a ledger.
+An ambiguous opener (several opening orders on a netted book) or a
+proven-foreign close flags `ledger_reconciliation_required` and is retried
+by the reconcile pass, never guessed into a ledger.
 
 **Repairing rows written before the fix.** Fills already booked as synthetic
 `broker_close` signals whose executions carry a `broker_order_id` owned by
