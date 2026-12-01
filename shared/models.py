@@ -625,6 +625,12 @@ class Portfolio(BaseModel):
 # joins the exclusion by name, not by another hard-coded comparison.
 _VARIABLE_DURATION_TIMEFRAMES = frozenset({"mn1"})
 
+# Public spelling for execution-path modules that must refuse
+# variable-duration tokens BEFORE asking for a fixed bar length - e.g.
+# ``execution_timing.timeframe_seconds``, whose ``None`` means "no fixed
+# bar" and would otherwise read a monthly label as "no limit" (#488).
+VARIABLE_DURATION_TIMEFRAMES = _VARIABLE_DURATION_TIMEFRAMES
+
 # The ``<n><unit>`` grammar ``execution_timing.timeframe_seconds`` parses,
 # plus the ``s1``/``tick`` spellings it special-cases. A store timeframe that
 # matches none of these has no fixed bar length, so it MUST be named in

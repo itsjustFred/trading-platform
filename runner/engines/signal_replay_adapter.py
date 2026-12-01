@@ -214,6 +214,16 @@ class SignalReplayAdapter:
         self._max_leverage = max_leverage
         self.initial_capital = float(initial_capital)
         self.default_timeframe = normalize_timeframe(default_timeframe) or default_timeframe
+        # The fallback grid must honour the same execution vocabulary the
+        # explicit ``timeframe`` argument and the engine contract validate
+        # against - ``mn1`` or any unlisted label would otherwise run a
+        # backtest on a bar grid live execution refuses (#488).
+        if self.default_timeframe and self.default_timeframe not in VALID_TIMEFRAMES:
+            raise ValueError(
+                f"Invalid default_timeframe {default_timeframe!r} "
+                f"(normalised {self.default_timeframe!r}); expected one of "
+                f"{', '.join(VALID_TIMEFRAMES)}"
+            )
         # #84: explicit fee model (no silent gross); resolved at run() so
         # per-run metadata can also declare costs.
         self._fee_model = fee_model
@@ -1114,6 +1124,15 @@ class SignalReplayEngine:
         self.data_dir = Path(data_dir or DATA_DIR).expanduser().resolve()
         self.risk_config = risk_config or RiskConfig()
         self.default_timeframe = normalize_timeframe(default_timeframe) or "1h"
+        # Same execution-vocabulary refusal as the inner adapter's
+        # constructor: a variable-duration or unlisted fallback would run a
+        # backtest on a bar grid live execution refuses (#488).
+        if self.default_timeframe not in VALID_TIMEFRAMES:
+            raise ValueError(
+                f"Invalid default_timeframe {default_timeframe!r} "
+                f"(normalised {self.default_timeframe!r}); expected one of "
+                f"{', '.join(VALID_TIMEFRAMES)}"
+            )
         self.signal_processor_name = str(signal_processor_name or "").strip().lower()
         # #240: declared broker maximum leverage, forwarded to the adapter.
         self._max_leverage = max_leverage

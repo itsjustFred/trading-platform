@@ -443,8 +443,9 @@ def test_signal_is_fresh_fails_closed_for_unbudgeted_non_tick_timeframes(monkeyp
 
     An unrecognised label is refused outright, and a variable-duration
     timeframe that leaked into ``VALID_TIMEFRAMES`` (e.g. ``mn1`` is
-    deliberately excluded today) is treated as stale rather than fresh -
-    "no budget" must never read as "no limit" (#488)."""
+    deliberately excluded today) is refused by ``timeframe_seconds``
+    rather than silently treated as fresh - "no budget" must never read
+    as "no limit" (#488)."""
     import pytest
 
     from live_runner.signal_sources import execution_timing
@@ -465,13 +466,16 @@ def test_signal_is_fresh_fails_closed_for_unbudgeted_non_tick_timeframes(monkeyp
     with pytest.raises(ValueError, match="unrecognised live timeframe"):
         signal_is_fresh(signal, "mn1")
 
-    # If it ever leaks in, the answer is stale, not permissive.
+    # If it ever leaks in, the answer is still fail-closed - now louder:
+    # ``timeframe_seconds`` refuses variable-duration store tokens outright
+    # rather than letting "no budget" read as "no limit" (#488).
     monkeypatch.setattr(
         execution_timing,
         "VALID_TIMEFRAMES",
         (*execution_timing.VALID_TIMEFRAMES, "mn1"),
     )
-    assert signal_is_fresh(signal, "mn1") is False
+    with pytest.raises(ValueError, match="variable-duration"):
+        signal_is_fresh(signal, "mn1")
 
     # Broker-style labels keep the same refusal the candle-close wait gives.
     with pytest.raises(ValueError, match="unrecognised live timeframe"):
@@ -526,3 +530,17 @@ def test_signal_is_fresh_bounds_stamped_tick_signals():
     assert signal_is_fresh(_tick_sig(60.0), "tick") is True
     assert signal_is_fresh(_tick_sig(601.0), "tick") is False
     assert signal_is_fresh(_tick_sig(None), "tick") is True
+
+
+def test_timeframe_seconds_refuses_variable_duration_store_timeframes():
+    """``mn1`` has bars but no fixed length: ``None`` would read as "no
+    limit" on the wait/staleness paths, so the helper refuses it instead
+    (#488). Unrecognised labels still return ``None`` - only store
+    vocabulary outside the execution set raises."""
+    from live_runner.signal_sources.execution_timing import timeframe_seconds
+
+    for tf in ("mn1", "monthly", "MN1"):
+        with pytest.raises(ValueError, match="variable-duration"):
+            timeframe_seconds(tf)
+    assert timeframe_seconds("M15") is None
+    assert timeframe_seconds("tick") is None

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from risk.models import TradeSignal
 from shared.constants import normalize_timeframe
 from shared.logging import get_logger
-from shared.models import VALID_TIMEFRAMES
+from shared.models import VALID_TIMEFRAMES, VARIABLE_DURATION_TIMEFRAMES
 
 logger = get_logger("live-runner")
 
@@ -54,11 +54,23 @@ def timeframe_seconds(timeframe: str) -> int | None:
     """Length of one bar of ``timeframe`` in seconds.
 
     ``None`` for labels with no fixed bar length (``""``/``tick``) and for
-    anything the ``<n><unit>`` grammar does not parse.
+    anything the ``<n><unit>`` grammar does not parse. Variable-duration
+    store timeframes (``mn1`` and anything in
+    ``shared.models.VARIABLE_DURATION_TIMEFRAMES``) are refused with
+    ``ValueError`` instead: they DO have bars, just no fixed length, so
+    ``None`` would read as "no limit" on the wait/staleness paths (#488).
+    Callers handling arbitrary labels must run
+    ``_require_recognised_timeframe`` first either way.
     """
     normalized = normalize_timeframe(timeframe)
     if normalized in {"", "tick"}:
         return None
+    if normalized in VARIABLE_DURATION_TIMEFRAMES:
+        raise ValueError(
+            f"timeframe_seconds: timeframe {timeframe!r} has no fixed bar "
+            "length (variable-duration store timeframe); refuse it before "
+            "asking for seconds"
+        )
     if normalized == "s1":
         return 1
     matched = _TIMEFRAME_RE.match(normalized)
