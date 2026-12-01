@@ -515,11 +515,26 @@ def test_alpaca_reconcile_with_nonpositive_cumulative_stores_nothing(
         "live_runner.alpaca_adapter.get_live_signal_filled_qty",
         lambda _signal_id: -5.0,
     )
+    record_fill_calls: list[dict[str, Any]] = []
+    real_record_fill = ledger_writer.record_fill
+
+    async def spy_record_fill(execution: LiveExecution, **kwargs: Any) -> Any:
+        record_fill_calls.append(kwargs)
+        return await real_record_fill(execution, **kwargs)
+
+    monkeypatch.setattr(ledger_writer, "record_fill", spy_record_fill)
 
     recovered = asyncio.run(adapter._reconcile_signal_fill(signal_id))
 
     assert recovered == 0
     assert _execution_rows(alpaca_db) == []
+    # The write was really reached with a non-positive cumulative AND the
+    # site passed the flag: without the spy a future clamp of the local fill
+    # (or a stale monkeypatch target) could leave this test green while the
+    # ``require_cumulative`` wiring is never exercised.
+    assert len(record_fill_calls) == 1
+    assert record_fill_calls[0]["require_cumulative"] is True
+    assert record_fill_calls[0]["cumulative_filled_qty"] == 0.0
 
 
 # ─── cTrader harness ─────────────────────────────────────────────────────────
