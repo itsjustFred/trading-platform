@@ -2759,6 +2759,21 @@ def test_extract_order_and_client_ids_keeps_full_int64_order_ids(database) -> No
     )
     assert order_id == 555
 
+    # The same strictness applies to every int64 id the attribution path
+    # reads: a fractional positionId is malformed, not position 5.
+    assert (
+        adapter._position_id_from_payload(
+            None, SimpleNamespace(positionId=5.5)
+        )
+        is None
+    )
+    assert (
+        adapter._position_id_from_payload(
+            None, SimpleNamespace(positionId=5)
+        )
+        == 5
+    )
+
 
 def test_budget_free_parks_coalesce_redeliveries_of_the_same_deal(database) -> None:
     """Pre-mortem: a flapping broker read re-parks the same deal's fill on

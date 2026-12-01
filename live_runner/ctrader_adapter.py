@@ -5942,7 +5942,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         for order in getattr(reconcile_res, "order", []) or []:
             if not self._is_working_order(order):
                 continue
-            order_id = self._positive_int(getattr(order, "orderId", 0))
+            order_id = self._broker_int64_id(getattr(order, "orderId", 0))
             if order_id is not None:
                 ids.add(str(order_id))
             client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
@@ -5987,7 +5987,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 order_type = int(getattr(order, "orderType", 0) or 0)
             except (TypeError, ValueError):
                 order_type = 0
-            order_id = self._positive_int(getattr(order, "orderId", 0))
+            order_id = self._broker_int64_id(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
             key = str(order_id) if order_id is not None else client_order_id
             if not key:
@@ -6194,7 +6194,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 continue
             if not self._is_working_order(order):
                 continue
-            order_id = self._positive_int(getattr(order, "orderId", 0))
+            order_id = self._broker_int64_id(getattr(order, "orderId", 0))
             if order_id is None:
                 unidentified.append(f"order:{getattr(order, 'orderId', None)!r}")
                 continue
@@ -6270,7 +6270,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 continue
             if not self._is_working_order(order):
                 continue
-            order_id = self._positive_int(getattr(order, "orderId", 0))
+            order_id = self._broker_int64_id(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
             matched = (
                 (order_id is not None and str(order_id) in refs)
@@ -6280,7 +6280,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 continue
             trade_data = getattr(order, "tradeData", None)
             symbol_id = (
-                self._positive_int(getattr(trade_data, "symbolId", 0))
+                self._broker_int64_id(getattr(trade_data, "symbolId", 0))
                 if trade_data is not None
                 else None
             )
@@ -6361,7 +6361,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 self._ProtoOAPositionStatus.POSITION_STATUS_OPEN
             ):
                 continue
-            position_id = self._positive_int(getattr(position, "positionId", 0))
+            position_id = self._broker_int64_id(getattr(position, "positionId", 0))
             if position_id is not None:
                 open_position_ids.add(position_id)
 
@@ -6375,12 +6375,12 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 continue
             if order_type != int(self._ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT):
                 continue
-            position_id = self._positive_int(getattr(order, "positionId", 0))
+            position_id = self._broker_int64_id(getattr(order, "positionId", 0))
             if position_id is None or position_id in open_position_ids:
                 continue
             if not self._is_working_order(order):
                 continue
-            order_id = self._positive_int(getattr(order, "orderId", 0))
+            order_id = self._broker_int64_id(getattr(order, "orderId", 0))
             if order_id is None:
                 continue
             try:
@@ -6429,7 +6429,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # `positionId` and `volume` are protobuf int64 fields: the string form cannot be
             # assigned, a float raises TypeError, and an unset volume serializes as 0, which
             # cTrader rejects instead of closing.
-            position_id = self._positive_int(getattr(position, "positionId", 0))
+            position_id = self._broker_int64_id(getattr(position, "positionId", 0))
             if position_id is None:
                 unidentified.append(f"position:{getattr(position, 'positionId', None)!r}")
                 continue
@@ -6834,7 +6834,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         for payload in (deal, order):
             if payload is None:
                 continue
-            position_id = self._positive_int(getattr(payload, "positionId", 0))
+            position_id = self._broker_int64_id(getattr(payload, "positionId", 0))
             if position_id is not None:
                 return position_id
         return None
@@ -6970,7 +6970,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 ):
                     candidate = ""
         if not candidate:
-            order_id = self._positive_int(getattr(order, "orderId", 0))
+            order_id = self._broker_int64_id(getattr(order, "orderId", 0))
             if order_id is not None:
                 resolved = self._order_id_to_signal_id.get(order_id)
                 if resolved is None:
@@ -7499,7 +7499,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     persisted_qty=0.0,
                 )
             return 0
-        order_id = self._positive_int(getattr(deal, "orderId", 0))
+        order_id = self._broker_int64_id(getattr(deal, "orderId", 0))
         if order_id is not None:
             # A deal our own order made is the per-signal reconcile's job, not
             # this pass's: booking it here too would close the ledger twice.
@@ -8991,11 +8991,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         """Identity used to coalesce budget-free park redeliveries.
 
         ``dealId`` names exactly one fill, so it is the key whenever present.
-        A fill without one falls back to the fields that distinguish a
-        redelivery from a distinct partial fill on the same order: order id,
-        position id, timestamp and volume - two different slices differ in at
-        least one of them. ``None`` means the event carries nothing stable
-        enough to dedupe on, and it is always parked.
+        Without one the fallback is the SAME identity the ledger's own
+        dedupe key derives for a deal-less fill - order id, timestamp and
+        volume (``_build_dedupe_key``'s ``ctrader:order:...`` branch): two
+        fills that collide here would dedupe-merge at booking anyway, so
+        coalescing them loses nothing, while a distinct partial fill differs
+        in at least one field and still parks. ``None`` - no stable identity
+        at all - means the event is always parked.
         """
         order = getattr(event, "order", None)
         deal = getattr(event, "deal", None)
@@ -9009,13 +9011,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             order_id = self._broker_int64_id(getattr(payload, "orderId", 0))
             if order_id is not None:
                 break
-        position_id = self._position_id_from_payload(order, deal)
-        if order_id is None and position_id is None:
+        if order_id is None:
             return None
         return (
             "fill",
             order_id,
-            position_id,
             self._resolve_execution_timestamp_ms(order=order, deal=deal),
             self._resolve_filled_volume(order=order, deal=deal),
         )
