@@ -48,10 +48,26 @@ def _checkout_env_file() -> Path:
     """
     if REPO_ENV_FILE.exists():
         return REPO_ENV_FILE
-    try:
-        git_file = (PROJECT_ROOT / ".git").read_text(encoding="utf-8").strip()
-    except OSError:
+
+    def warn_fallback() -> Path:
+        # Only a worktree needs the indirection: on a plain checkout
+        # ``DATA_DIR`` defaults to ``repo/data``, which is REPO_DATA_DIR and
+        # already protected. A silent fallback here would leave the host's
+        # configured DATA_DIR unguarded (#514 pre-mortem).
+        logging.getLogger(__name__).warning(
+            "could not resolve the checkout .env for the real-DATA_DIR guard; "
+            "only %s is protected",
+            REPO_DATA_DIR,
+        )
         return REPO_ENV_FILE
+
+    git_pointer = PROJECT_ROOT / ".git"
+    try:
+        git_file = git_pointer.read_text(encoding="utf-8").strip()
+    except OSError:
+        # A ``.git`` *file* is a worktree pointer we failed to read; a
+        # ``.git`` directory (or nothing) is a normal checkout.
+        return warn_fallback() if git_pointer.is_file() else REPO_ENV_FILE
     if not git_file.startswith("gitdir:"):
         return REPO_ENV_FILE
     gitdir = Path(git_file.split(":", 1)[1].strip())
@@ -64,16 +80,11 @@ def _checkout_env_file() -> Path:
         else:
             common_git = gitdir.parent.parent
     except OSError:
-        return REPO_ENV_FILE
+        return warn_fallback()
     candidate = common_git.parent / ".env"
     if candidate.exists():
         return candidate
-    logging.getLogger(__name__).warning(
-        "could not locate a checkout .env for the real-DATA_DIR guard; "
-        "only %s is protected",
-        REPO_DATA_DIR,
-    )
-    return REPO_ENV_FILE
+    return warn_fallback()
 
 
 def _dotenv_value(env_file: Path, key: str) -> str | None:

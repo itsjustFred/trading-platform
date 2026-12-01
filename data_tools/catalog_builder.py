@@ -308,6 +308,10 @@ def _collect_text_values(
 # spanning several sources/asset classes; it is a presentation label, not a
 # real value, and must not re-enter the aggregated sets (#514).
 _MERGE_SENTINEL = "mixed"
+# Every sentinel ``_single_or_label``-style labelling can emit. Aggregation
+# ``skip`` sets use this frozenset so a future sentinel cannot leak back
+# into ``sources``/``asset_classes`` (#514 pre-mortem).
+_MERGE_SENTINELS = frozenset({_MERGE_SENTINEL})
 
 
 def _canonical_group_path(paths: set[str], timeframe: str) -> str:
@@ -561,20 +565,20 @@ def _group_ohlcv_entries(entries: list[dict]) -> list[dict]:
         aggregate = grouped.setdefault(key, _new_group_aggregate(symbol, timeframe))
 
         _collect_text_values(
-            aggregate["sources"], entry.get("source"), skip=frozenset({_MERGE_SENTINEL})
+            aggregate["sources"], entry.get("source"), skip=_MERGE_SENTINELS
         )
         _collect_text_values(
-            aggregate["sources"], entry.get("sources"), skip=frozenset({_MERGE_SENTINEL})
+            aggregate["sources"], entry.get("sources"), skip=_MERGE_SENTINELS
         )
         _collect_text_values(
             aggregate["asset_classes"],
             entry.get("asset_class"),
-            skip=frozenset({_MERGE_SENTINEL}),
+            skip=_MERGE_SENTINELS,
         )
         _collect_text_values(
             aggregate["asset_classes"],
             entry.get("asset_classes"),
-            skip=frozenset({_MERGE_SENTINEL}),
+            skip=_MERGE_SENTINELS,
         )
         _collect_text_values(aggregate["regions"], entry.get("region"))
         _collect_text_values(aggregate["regions"], entry.get("regions"))
@@ -902,7 +906,7 @@ def build_catalog(data_dir: Path | None = None, include_validation: bool = False
                     sources.add(normalized)
         else:
             normalized = str(entry.get("source") or "").strip()
-            if normalized and normalized != "mixed":
+            if normalized and normalized not in _MERGE_SENTINELS:
                 sources.add(normalized)
     timeframes = sorted(
         {str(e.get("timeframe") or "") for e in ohlcv if str(e.get("timeframe") or "").strip()}
