@@ -157,6 +157,37 @@ def test_skips_unparsed_and_unmatched_records(tmp_path: Path) -> None:
     assert all(not r["features"] for r in out)
 
 
+def test_unrecognised_signal_timeframe_is_a_skip_not_a_crash(tmp_path: Path) -> None:
+    """``timeframe_seconds`` refuses labels outside the execution vocabulary
+    now; the archive pass must degrade to the same ``unknown_timeframe``
+    skip the old ``None`` result produced, not abort the whole file (#488)."""
+    data_root = tmp_path / "data"
+    _write_ohlcv(data_root)
+    _write_archive(
+        data_root,
+        "2026-11-10",
+        [
+            _received_record("m-bad", timeframe="2h"),
+            _received_record("m-good"),
+        ],
+    )
+
+    counts = saf.process_archive_file(
+        data_root / "signal_log" / "discord_signals-2026-11-10.jsonl",
+        tmp_path / "out" / "discord_signal_features-2026-11-10.jsonl",
+        data_root=data_root,
+    )
+
+    assert counts["features"] == 1
+    assert counts["skipped"] == 1
+    reasons = {
+        r["discord_message_id"]: r["skip_reason"]
+        for r in _read_sidecar(tmp_path / "out", "2026-11-10")
+    }
+    assert reasons["m-bad"] == "unknown_timeframe"
+    assert reasons["m-good"] is None
+
+
 def test_duplicate_message_ids_keep_first_occurrence(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     _write_ohlcv(data_root)
