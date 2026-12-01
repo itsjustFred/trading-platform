@@ -71,8 +71,9 @@ INTERNAL_GAP_WARN_DAYS = 1
 #
 # Nominal spacing surrogate for ``mn1`` coverage/density math only - monthly
 # bars are 28-31 days, so this is deliberately NOT a fixed bar length and
-# must never feed candle-close, staleness or bar-duration logic (#488).
-MN1_NOMINAL_MINUTES = 43200.0
+# must never feed candle-close, staleness or bar-duration logic; it is
+# private so no other module can import it as a bar length (#488).
+_MN1_NOMINAL_MINUTES = 43200.0
 TIMEFRAME_MINUTES: dict[str, float] = {
     "1m": 1.0,
     "5m": 5.0,
@@ -83,8 +84,8 @@ TIMEFRAME_MINUTES: dict[str, float] = {
     "1d": 1440.0,
     "1w": 10080.0,
     # Nominal-only surrogate for monthly coverage/density math (bars are
-    # 28-31 days); NEVER a bar length - see MN1_NOMINAL_MINUTES (#488).
-    "mn1": MN1_NOMINAL_MINUTES,
+    # 28-31 days); NEVER a bar length - see _MN1_NOMINAL_MINUTES (#488).
+    "mn1": _MN1_NOMINAL_MINUTES,
 }
 # ``tick``/``s1`` have no fixed bar length and carry no minute step; every
 # other timeframe in ``TIMEFRAME_ORDER`` must, or coverage math silently
@@ -581,7 +582,7 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
         # numeric-prefix regex below cannot express it. Its nominal spacing
         # is the same 30-day surrogate ``TIMEFRAME_MINUTES`` uses for
         # coverage math - never a bar length, since months vary 28-31 days.
-        return MN1_NOMINAL_MINUTES / 1440.0
+        return _MN1_NOMINAL_MINUTES / 1440.0
     match = re.match(r"^(\d+(?:\.\d+)?)\s*([a-z]+)$", normalized)
     if match is None:
         return 1.0

@@ -80,6 +80,18 @@ def test_currency_half_symbol_without_metadata_is_forex_not_equity():
         assert auto_download_source(symbol, "1h") == "yfinance"
 
 
+def test_mn1_coverage_surrogate_is_not_public():
+    """The 30-day ``mn1`` spacing surrogate is coverage math only — monthly
+    bars are 28-31 days and must never act as a bar length on execution
+    paths. It stays private so no other module can import it as one (#488
+    pre-mortem)."""
+    import data_tools.auto_download as auto_download
+
+    assert not hasattr(auto_download, "MN1_NOMINAL_MINUTES")
+    # The public mapping still carries it for coverage/density callers.
+    assert auto_download.TIMEFRAME_MINUTES["mn1"] == 43200.0
+
+
 def test_download_dukascopy_pipeline_missing_rejects_unsupported_timeframe(tmp_path):
     """The auto-download route must refuse timeframes the pipeline does not
     publish instead of letting them reach ``update_dataset`` (#488)."""
