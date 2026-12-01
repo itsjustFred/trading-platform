@@ -924,3 +924,43 @@ class TestSharedManifestPayload:
         assert ohlcv_store.find_dataset(tmp_path, "TEST", "1d") is None
         manifest = ohlcv_store.read_manifest(tmp_path, "testsrc")
         assert set(manifest["TEST"]["files"]) == {"TEST_H1.parquet"}
+
+    def test_register_file_warns_when_schema_read_fails(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#514: the swallowed schema-read failure must be visible — a WARNING
+        naming the file, not a silent empty column list."""
+        _write(tmp_path)
+        target = ohlcv_store.data_path(tmp_path, "testsrc", "TEST", "1d")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _frame(freq="D").to_parquet(target, index=False)
+
+        import pyarrow.parquet as pq
+
+        real_parquet_file = pq.ParquetFile
+
+        class _SchemalessParquet:
+            def __init__(self, path: object) -> None:
+                self._inner = real_parquet_file(path)
+
+            @property
+            def schema_arrow(self) -> object:
+                raise ValueError("simulated schema read failure")
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(pq, "ParquetFile", _SchemalessParquet)
+
+        with caplog.at_level("WARNING", logger="shared.ohlcv_store"):
+            ohlcv_store.register_file(
+                tmp_path, "testsrc", "TEST", "1d", target, asset_class="equity"
+            )
+
+        assert any(
+            "could not read parquet schema" in record.getMessage()
+            and str(target) in record.getMessage()
+            for record in caplog.records
+        )
+        # The registration itself still succeeds — schema is advisory.
+        assert ohlcv_store.find_dataset(tmp_path, "TEST", "1d") is not None

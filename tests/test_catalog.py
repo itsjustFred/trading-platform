@@ -272,6 +272,39 @@ def test_build_catalog_merges_same_symbol_timeframe_across_sources(tmp_path):
     }
 
 
+def test_build_catalog_segments_carry_source_and_asset_class(tmp_path):
+    """#514: merged entries keep per-segment provenance so consumers can list
+    every source's own range/rows/path, and re-merging a built catalog must
+    not let the "mixed" sentinel back into the aggregated sets."""
+    jan = _ohlcv_segment_frame("2024-01-01T00:00:00Z", "2024-01-31T23:59:59Z", 500.1)
+    feb = _ohlcv_segment_frame("2024-02-01T00:00:00Z", "2024-02-29T23:59:59Z", 510.1)
+
+    _write_ohlcv(
+        tmp_path, "dolthub", "SPY", "1d", jan,
+        asset_class="equity", segment="2024_01",
+    )
+    _write_ohlcv(
+        tmp_path, "yfinance", "SPY", "1d", feb,
+        asset_class="etf", segment="2024_02",
+    )
+
+    catalog = build_catalog(tmp_path)
+
+    assert len(catalog["ohlcv"]) == 1
+    ds = catalog["ohlcv"][0]
+    assert ds["source"] == "mixed"
+    assert ds["asset_class"] == "mixed"
+    provenance = {(s["source"], s["asset_class"]) for s in ds["segments"]}
+    assert provenance == {("dolthub", "equity"), ("yfinance", "etf")}
+
+    remerged = catalog_builder.merge_ohlcv_entries(catalog["ohlcv"])
+    assert len(remerged) == 1
+    assert remerged[0]["sources"] == ["dolthub", "yfinance"]
+    assert remerged[0]["asset_classes"] == ["equity", "etf"]
+    assert "mixed" not in remerged[0]["sources"]
+    assert "mixed" not in remerged[0]["asset_classes"]
+
+
 def test_build_catalog_normalizes_timeframe_aliases_and_merges_duplicates(tmp_path):
     jan = _ohlcv_segment_frame("2024-01-01T00:00:00Z", "2024-01-31T23:59:59Z", 1.10)
     feb = _ohlcv_segment_frame("2024-02-01T00:00:00Z", "2024-02-29T23:59:59Z", 1.30)

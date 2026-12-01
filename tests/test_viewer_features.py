@@ -10103,3 +10103,117 @@ def test_recovery_engine_set_excludes_removed_vectorbt():
     import viewer.main as viewer_app_module
 
     assert "vectorbt" not in viewer_app_module._RECOVERY_BACKTEST_ENGINES
+
+
+def _multi_source_etf_catalog(tmp_path: Path, *, segment_provenance: bool) -> dict:
+    """SPY held as equity by dolthub and etf by yfinance at 1d (#514)."""
+    base = tmp_path / "ohlcv"
+
+    def entry(source: str, asset_class: str, start: str, end: str, rows: int) -> dict:
+        path = base / source / "SPY" / "SPY_D1.parquet"
+        segment = {
+            "path": str(path),
+            "start": start,
+            "end": end,
+            "rows": rows,
+            "size_bytes": 100,
+        }
+        if segment_provenance:
+            segment["source"] = source
+            segment["asset_class"] = asset_class
+        return {
+            "symbol": "SPY",
+            "timeframe": "1d",
+            "source": source,
+            "asset_class": asset_class,
+            "path": str(path),
+            "files": [str(path)],
+            "start": start,
+            "end": end,
+            "row_count": rows,
+            "size_bytes": 100,
+            "segments": [segment],
+        }
+
+    return {
+        "ohlcv": [
+            entry("dolthub", "equity", "2011-01-03", "2026-03-02", 3816),
+            entry("yfinance", "etf", "2016-01-04", "2024-12-30", 2263),
+        ]
+    }
+
+
+def test_data_multi_source_etf_lands_in_etfs_with_per_source_details(
+    viewer_client, tmp_path
+):
+    """#514: a symbol held as equity by one source and etf by another must
+    categorise as an ETF (asset class wins over the merged 'mixed' label)
+    and list every source with its own range/rows/path — not 'Mixed'/Other."""
+    (tmp_path / "catalog.json").write_text(
+        json.dumps(_multi_source_etf_catalog(tmp_path, segment_provenance=True))
+    )
+
+    overview_resp = viewer_client.get("/api/data/overview")
+    assert overview_resp.status_code == 200
+    categories = {
+        category["name"]: category
+        for category in overview_resp.json()["categories"]
+    }
+    assert categories["ETFs"]["symbol_count"] == 1
+    assert "Equities" not in categories
+    assert "Other" not in categories
+
+    details_resp = viewer_client.get("/api/data/category/ETFs")
+    assert details_resp.status_code == 200
+    symbols = details_resp.json()["symbols"]
+    assert len(symbols) == 1
+    entry = symbols[0]
+    assert entry["symbol"] == "SPY"
+    assert entry["asset_class"] == "etf"
+    assert entry["asset_classes"] == ["equity", "etf"]
+    assert entry["sources"] == ["dolthub", "yfinance"]
+
+    details = {d["source"]: d for d in entry["source_details"]}
+    assert set(details) == {"dolthub", "yfinance"}
+    assert details["dolthub"]["start"] == "2011-01-03"
+    assert details["dolthub"]["end"] == "2026-03-02"
+    assert details["dolthub"]["rows"] == 3816
+    assert details["dolthub"]["path"].endswith("ohlcv/dolthub/SPY/SPY_D1.parquet")
+    assert details["yfinance"]["start"] == "2016-01-04"
+    assert details["yfinance"]["end"] == "2024-12-30"
+    assert details["yfinance"]["rows"] == 2263
+
+
+def test_data_multi_source_details_resolve_source_from_store_path(
+    viewer_client, tmp_path
+):
+    """#514: catalogs written before segments carried provenance still get
+    per-source details — the store layout ``ohlcv/<source>/...`` supplies
+    the source when the segment record does not."""
+    (tmp_path / "catalog.json").write_text(
+        json.dumps(_multi_source_etf_catalog(tmp_path, segment_provenance=False))
+    )
+
+    details_resp = viewer_client.get("/api/data/category/ETFs")
+    assert details_resp.status_code == 200
+    entry = details_resp.json()["symbols"][0]
+    assert entry["asset_class"] == "etf"
+    details = {d["source"]: d for d in entry["source_details"]}
+    assert set(details) == {"dolthub", "yfinance"}
+    assert details["dolthub"]["rows"] == 3816
+    assert details["yfinance"]["rows"] == 2263
+
+
+def test_data_dolthub_repos_category_omits_pending_range(viewer_client, tmp_path):
+    """#514: Dolthub Repos carries no bar dates, so the overview must not
+    imply a pending range — start/end stay null for the UI to render '—'."""
+    (tmp_path / "dolthub" / "stocks").mkdir(parents=True)
+    payload = viewer_client.get("/api/data/overview")
+    assert payload.status_code == 200
+    categories = {
+        category["name"]: category
+        for category in payload.json()["categories"]
+    }
+    assert "Dolthub Repos" in categories
+    assert categories["Dolthub Repos"]["start"] is None
+    assert categories["Dolthub Repos"]["end"] is None

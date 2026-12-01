@@ -286,17 +286,28 @@ def _coerce_nonnegative_int(value: object) -> int:
     return max(numeric, 0)
 
 
-def _collect_text_values(target: set[str], value: object) -> None:
+def _collect_text_values(
+    target: set[str],
+    value: object,
+    *,
+    skip: frozenset[str] = frozenset(),
+) -> None:
     if isinstance(value, list):
         for item in value:
             normalized = str(item or "").strip()
-            if normalized:
+            if normalized and normalized not in skip:
                 target.add(normalized)
         return
 
     normalized = str(value or "").strip()
-    if normalized:
+    if normalized and normalized not in skip:
         target.add(normalized)
+
+
+# ``_single_or_label`` emits this sentinel when a re-merge sees an entry
+# spanning several sources/asset classes; it is a presentation label, not a
+# real value, and must not re-enter the aggregated sets (#514).
+_MERGE_SENTINEL = "mixed"
 
 
 def _canonical_group_path(paths: set[str], timeframe: str) -> str:
@@ -514,6 +525,8 @@ def _append_segment_entries(aggregate: dict, segment_candidates: list[dict]) -> 
             "validation",
             "error",
             "source_meta",
+            "source",
+            "asset_class",
         ):
             if segment.get(key_name) is not None:
                 segment_entry[key_name] = segment.get(key_name)
@@ -547,10 +560,22 @@ def _group_ohlcv_entries(entries: list[dict]) -> list[dict]:
 
         aggregate = grouped.setdefault(key, _new_group_aggregate(symbol, timeframe))
 
-        _collect_text_values(aggregate["sources"], entry.get("source"))
-        _collect_text_values(aggregate["sources"], entry.get("sources"))
-        _collect_text_values(aggregate["asset_classes"], entry.get("asset_class"))
-        _collect_text_values(aggregate["asset_classes"], entry.get("asset_classes"))
+        _collect_text_values(
+            aggregate["sources"], entry.get("source"), skip=frozenset({_MERGE_SENTINEL})
+        )
+        _collect_text_values(
+            aggregate["sources"], entry.get("sources"), skip=frozenset({_MERGE_SENTINEL})
+        )
+        _collect_text_values(
+            aggregate["asset_classes"],
+            entry.get("asset_class"),
+            skip=frozenset({_MERGE_SENTINEL}),
+        )
+        _collect_text_values(
+            aggregate["asset_classes"],
+            entry.get("asset_classes"),
+            skip=frozenset({_MERGE_SENTINEL}),
+        )
         _collect_text_values(aggregate["regions"], entry.get("region"))
         _collect_text_values(aggregate["regions"], entry.get("regions"))
 
@@ -755,6 +780,11 @@ def _dataset_catalog_entry(
         )
         for path in segment_paths
     ]
+    # Per-segment provenance lets consumers (the Data page) report each
+    # source's own range/rows/path after entries are merged (#514).
+    for segment_entry in segments:
+        segment_entry["source"] = dataset.source
+        segment_entry["asset_class"] = dataset.asset_class
 
     entry: dict[str, Any] = {
         "source": dataset.source,
