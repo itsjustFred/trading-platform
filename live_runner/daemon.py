@@ -2099,6 +2099,16 @@ async def submit_order_with_risk(
                 if isinstance(caps_decision, entry_gate.Reject):
                     raise caps_decision.exc
                 prepared_qty = caps_decision.qty
+                # The caps awaited up to PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
+                # of broker reads; a halt written inside that window must
+                # still stop the order. Entries only - an exit is never
+                # blocked. This is the last halt read before submit_order.
+                if not is_exit:
+                    halt_decision = await entry_gate.EntryGate(
+                        adapter, deployment, signal
+                    ).check_halt_recheck(deployment.account_id)
+                    if halt_decision is not None:
+                        raise halt_decision.exc
             return await adapter.submit_order(prepared_signal, qty=prepared_qty)
 
 
@@ -2964,6 +2974,49 @@ async def _prepare_claim_and_submit_signal_locked(
         _end_submission()
 
 
+async def _refuse_entry_halted_with_lease(
+    account_id: str,
+    deployment: LiveDeploymentConfig,
+    live_signal: LiveSignal,
+    *,
+    claim_token: str,
+    halt_exc: LiveHaltError,
+    decision: SignalDecisionRecorder | None,
+    checkpoint: str,
+) -> str:
+    """Release the submission lease and record a halt refusal after the claim.
+
+    The order provably never reached the broker, so the lease is released and
+    the refusal is recorded exactly like the other halt refusals on this
+    path. ``checkpoint`` names where the halt was seen for the log line.
+    """
+    try:
+        await asyncio.to_thread(release_live_deployment_submission, claim_token)
+    except Exception:  # except-kind: loop-survival
+        # The lease expires on its own; never let the cleanup turn a
+        # handled refusal into an exception that aborts the fan-out.
+        logger.exception("Could not release the submission lease")
+    logger.warning(
+        f"Entry refused by the kill switch {checkpoint}; "
+        "released the lease and nothing was sent to the broker",
+        extra={
+            "data": {
+                "account_id": account_id,
+                "deployment_id": str(deployment.id),
+                "symbol": live_signal.symbol,
+                "halt_mode": halt_exc.mode.value if halt_exc.mode is not None else None,
+                "halt_state_unreadable": halt_exc.state_unreadable,
+                "reason": str(halt_exc),
+            }
+        },
+    )
+    await _persist_submission_rejection(
+        deployment, live_signal, stage="prepare", exc=halt_exc
+    )
+    _record_halt_refusal(decision, halt_exc)
+    return SUBMIT_OUTCOME_REFUSED
+
+
 async def _claim_and_submit_prepared_signal(
     account_id: str,
     adapter: BaseLiveAdapter,
@@ -3034,33 +3087,15 @@ async def _claim_and_submit_prepared_signal(
         if halt_decision is not None:
             halt_exc = halt_decision.exc
             assert isinstance(halt_exc, LiveHaltError)
-            try:
-                await asyncio.to_thread(
-                    release_live_deployment_submission, claim_token
-                )
-            except Exception:  # except-kind: loop-survival
-                # The lease expires on its own; never let the cleanup turn a
-                # handled refusal into an exception that aborts the fan-out.
-                logger.exception("Could not release the submission lease")
-            logger.warning(
-                "Entry refused by the kill switch after the submission claim; "
-                "released the lease and nothing was sent to the broker",
-                extra={
-                    "data": {
-                        "account_id": account_id,
-                        "deployment_id": str(deployment.id),
-                        "symbol": live_signal.symbol,
-                        "halt_mode": halt_exc.mode.value if halt_exc.mode is not None else None,
-                        "halt_state_unreadable": halt_exc.state_unreadable,
-                        "reason": str(halt_exc),
-                    }
-                },
+            return await _refuse_entry_halted_with_lease(
+                account_id,
+                deployment,
+                live_signal,
+                claim_token=claim_token,
+                halt_exc=halt_exc,
+                decision=decision,
+                checkpoint="after the submission claim",
             )
-            await _persist_submission_rejection(
-                deployment, live_signal, stage="prepare", exc=halt_exc
-            )
-            _record_halt_refusal(decision, halt_exc)
-            return SUBMIT_OUTCOME_REFUSED
 
     renew_task = asyncio.create_task(
         _renew_submission_claim_until_cancelled(claim_token),
@@ -3086,6 +3121,26 @@ async def _claim_and_submit_prepared_signal(
                 if isinstance(caps_decision, entry_gate.Reject):
                     raise caps_decision.exc
                 prepared_qty = caps_decision.qty
+                # The caps awaited up to PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
+                # of broker reads; a halt written inside that window must
+                # still stop the order. Entries only - an exit is never
+                # blocked. This is the last halt read before submit_order.
+                if not is_exit:
+                    halt_decision = await entry_gate.EntryGate(
+                        adapter, deployment, live_signal
+                    ).check_halt_recheck(account_id)
+                    if halt_decision is not None:
+                        halt_exc = halt_decision.exc
+                        assert isinstance(halt_exc, LiveHaltError)
+                        return await _refuse_entry_halted_with_lease(
+                            account_id,
+                            deployment,
+                            live_signal,
+                            claim_token=claim_token,
+                            halt_exc=halt_exc,
+                            decision=decision,
+                            checkpoint="after the pre-submit caps",
+                        )
             broker_order_id = await adapter.submit_order(
                 prepared_signal, qty=prepared_qty
             )

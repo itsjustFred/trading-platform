@@ -1029,7 +1029,8 @@ _PREPARE_SEAM_ORDER = [
 
 def test_direct_submit_runs_the_gate_seams_in_order(account, monkeypatch) -> None:
     """Direct path: prepare seams, then the post-prepare halt re-check, caps,
-    submit - the exact order ``submit_order_with_risk`` ran on main."""
+    the pre-submit halt re-check, submit - the exact order
+    ``submit_order_with_risk`` runs."""
     deployment = _deployment()
     adapter = _Adapter()
     signal = _entry_signal(deployment)
@@ -1045,6 +1046,9 @@ def test_direct_submit_runs_the_gate_seams_in_order(account, monkeypatch) -> Non
         # The caps step re-reads broker facts (equity among them) before it
         # lets the order through - a fresh read at submit time, as before.
         "get_equity",
+        # The caps' broker awaits are a halt window of their own: the halt is
+        # read one last time directly before the order reaches the broker.
+        "refuse_entry_while_halted",
         "submit_order",
     ]
     assert len(adapter.submitted) == 1
@@ -1054,7 +1058,7 @@ def test_leased_submit_runs_the_gate_seams_in_order(
     isolated_db_sandbox, monkeypatch
 ) -> None:
     """Leased path: the same prepare seams, then halt re-check -> claim ->
-    halt re-check -> caps -> submit."""
+    halt re-check -> caps -> halt re-check -> submit."""
     database, _engine, _data_dir = isolated_db_sandbox
     database.init_db()
     deployment = _seed_deployment(database, status="ACTIVE")
@@ -1102,6 +1106,7 @@ def test_leased_submit_runs_the_gate_seams_in_order(
         "refuse_entry_while_halted",
         "enforce_pre_submit_caps",
         "get_equity",
+        "refuse_entry_while_halted",
         "submit_order",
     ]
     assert len(adapter.submitted) == 1

@@ -3,7 +3,8 @@
 Sizing bugs have shipped before (cTrader ~1000x too large, #146; a 100x-off
 fallback scale, #184). Every gate upstream of this point is part of, or fed by,
 the sizing path; this module is the independent check that runs after sizing,
-after the submission claim, and immediately before ``adapter.submit_order``.
+after the submission claim, and immediately before ``adapter.submit_order``
+(the entry-only halt re-check runs between the two).
 It is wired into the daemon's two submit chokepoints (``submit_order_with_risk``
 and ``_prepare_claim_and_submit_signal``); the direct ``adapter.submit_order``
 calls in ``scripts/live_smoke.py`` (:596 entry, :1481 close) and
@@ -578,8 +579,10 @@ async def enforce_pre_submit_caps(
 ) -> float:
     """Check the hard caps; return the quantity that may be submitted.
 
-    Runs after sizing and the submission claim, immediately before the
-    broker call. ``qty`` is the binding quantity the adapter will submit.
+    Runs after sizing and the submission claim, just before the broker
+    call - the entry-only halt re-check runs between this and
+    ``adapter.submit_order``. ``qty`` is the binding quantity the adapter
+    will submit.
     ``risk_config`` is the deployment's :class:`RiskConfig` — the caller
     resolves it so this module never re-reads sizing policy.
 

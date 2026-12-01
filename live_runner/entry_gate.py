@@ -25,7 +25,9 @@ checks that depend on them - and produces the sized, validated order.
 broker awaits (and, on the leased path, after the submission claim) and
 before ``adapter.submit_order``. A halt - or any other refusal - written
 while the broker was being read must still stop the order, which is only
-possible because these stay separate calls at their own await points.
+possible because these stay separate calls at their own await points. The
+halt re-check runs once more directly before ``adapter.submit_order``,
+after the caps: the caps' own broker reads are a halt window of theirs.
 
 Exits never reach this gate: ``prepare_order_with_risk`` returns early for
 exit orders, and every post-broker step is invoked under the same
@@ -576,13 +578,15 @@ class EntryGate:
     #
     # These are the same checks re-run at the points they ran before: after
     # ``check()`` returns (the broker reads inside it are the awaits a halt
-    # can be written during) and, on the leased path, again after the
-    # submission claim. They are separate calls on purpose - merging them
-    # into ``check()`` would move the re-check ahead of the awaits and
-    # reopen the TOCTOU window they exist to close.
+    # can be written during), on the leased path again after the submission
+    # claim, and once more after the pre-submit caps directly before
+    # ``adapter.submit_order`` (the caps await broker reads of their own).
+    # They are separate calls on purpose - merging them into ``check()``
+    # would move the re-checks ahead of the awaits and reopen the TOCTOU
+    # windows they exist to close.
 
     async def check_halt_recheck(self, account_id: str) -> Reject | None:
-        """Re-run the entry-only halt check after broker awaits / the claim.
+        """Re-run the entry-only halt check after broker awaits / the claim / caps.
 
         Entries only: the caller skips this for exits, because a halt must
         never trap an open position. Returns ``Reject`` carrying the
@@ -609,13 +613,14 @@ class EntryGate:
         *,
         risk_config: Any,
     ) -> Allow | Reject:
-        """The last check before the broker sees the order (#302).
+        """The cap check immediately before the broker sees the order (#302).
 
         Independent of the sizing code that produced the order. The caller
         wraps this in ``order_not_submitted()`` so a refusal is provably
-        pre-request, exactly as before. Like ``check_halt_recheck`` this
-        runs on a gate that never ran ``check()`` - do not read the
-        pre-broker pipeline attributes here.
+        pre-request, exactly as before. The entry-only halt re-check runs
+        right after it, still before ``adapter.submit_order``. Like
+        ``check_halt_recheck`` this runs on a gate that never ran ``check()``
+        - do not read the pre-broker pipeline attributes here.
         """
         try:
             qty = await daemon.enforce_pre_submit_caps(
