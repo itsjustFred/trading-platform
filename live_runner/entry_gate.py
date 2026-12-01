@@ -583,6 +583,10 @@ class EntryGate:
         Entries only: the caller skips this for exits, because a halt must
         never trap an open position. Returns ``Reject`` carrying the
         ``LiveHaltError`` the old code raised; ``None`` means proceed.
+
+        Post-broker steps must stay stateless with respect to the
+        ``check()`` pipeline: this gate instance never ran ``check()``, so
+        ``_resolved_balance``/``_sized_signal``/etc. are unset here.
         """
         try:
             await daemon.refuse_entry_while_halted(
@@ -605,7 +609,9 @@ class EntryGate:
 
         Independent of the sizing code that produced the order. The caller
         wraps this in ``order_not_submitted()`` so a refusal is provably
-        pre-request, exactly as before.
+        pre-request, exactly as before. Like ``check_halt_recheck`` this
+        runs on a gate that never ran ``check()`` - do not read the
+        pre-broker pipeline attributes here.
         """
         try:
             qty = await daemon.enforce_pre_submit_caps(
