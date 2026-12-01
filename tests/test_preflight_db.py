@@ -952,3 +952,34 @@ def test_active_internal_db_row_without_opt_in_warns_the_runner_reason(
     report = run_db_preflight([], db_path=_db_path(database))
 
     assert any("internal_runner_enabled" in w for w in report.warnings), report.warnings
+
+
+def test_db_row_that_cannot_rehydrate_is_an_error_not_a_false_untradeable_warning() -> None:
+    """#429 pre-mortem: a stored row the daemon's model rejects must fail the
+    preflight, not silently fall back to the source-level 'will never trade'."""
+    yaml_dep = _config(
+        strategy_name="example_sma",
+        account_id="alpaca-paper",
+        symbols=["AAPL"],
+        timeframe="1h",
+        signal_source="internal",
+        settings={"internal_runner_enabled": True},
+    )
+    row = preflight_db.DbDeploymentRow(
+        id="not-a-uuid",
+        strategy_name="example_sma",
+        account_id="alpaca-paper",
+        symbols=("AAPL",),
+        timeframe="1h",
+        signal_source="internal",
+        signal_source_id="",
+        signal_source_type="internal",
+        settings={"internal_runner_enabled": True},
+    )
+
+    report = preflight_db.diff_db_and_yaml(
+        [row], {"alpaca-paper"}, [yaml_dep], db_path="db"
+    )
+
+    assert any("cannot be rehydrated" in e for e in report.errors), report.errors
+    assert not any("will never trade" in w for w in report.warnings), report.warnings

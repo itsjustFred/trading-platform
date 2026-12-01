@@ -5518,6 +5518,71 @@ def test_an_unknown_order_fill_still_flags_unattributed(monkeypatch, caplog) -> 
     assert errors[0].data["alert"] == "foreign_order_fill_not_booked"
 
 
+def test_a_flatten_flagged_order_does_not_reflag_as_foreign(
+    monkeypatch, caplog
+) -> None:
+    """#429 pre-mortem: the reconciliation flag sets share one once-per-order guard.
+
+    A flatten fill flagged first must not be re-flagged ERROR foreign when a
+    redelivery arrives after the remembered broker order id is gone.
+    """
+    adapter = _adapter(_FakeTradingClient(positions=[]))
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        alpaca_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+    order_id = str(uuid4())
+    update = _unknown_uuid_fill("AAPL", side="sell", order_type="market")
+    update.order.id = order_id
+
+    adapter._flatten_order_ids[order_id] = None
+    with caplog.at_level("WARNING"):
+        asyncio.run(adapter._on_trade_update(update))
+    assert [flag["cause"] for flag in flagged] == ["alpaca_flatten_fill"]
+
+    adapter._flatten_order_ids.pop(order_id, None)
+    with caplog.at_level("WARNING"):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert [flag["cause"] for flag in flagged] == ["alpaca_flatten_fill"]
+    assert not any(
+        record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_a_foreign_flagged_order_does_not_reflag_as_flatten(
+    monkeypatch, caplog
+) -> None:
+    """The same once-per-order guard must hold in the other direction."""
+    adapter = _adapter(_FakeTradingClient(positions=[]))
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        alpaca_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+    order_id = str(uuid4())
+    update = _unknown_uuid_fill("AAPL", side="sell", order_type="market")
+    update.order.id = order_id
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(adapter._on_trade_update(update))
+    assert [flag["cause"] for flag in flagged] == ["alpaca_foreign_order_fill"]
+
+    adapter._flatten_order_ids[order_id] = None
+    with caplog.at_level("WARNING"):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert [flag["cause"] for flag in flagged] == ["alpaca_foreign_order_fill"]
+    assert not any(
+        "flatten fill" in record.getMessage() for record in caplog.records
+    )
+
+
 def test_recovery_task_holds_account_lock_then_book_lock(monkeypatch) -> None:
     """The connect-time replay takes the account lock BEFORE the book lock.
 

@@ -255,29 +255,28 @@ def _load_settings(raw: Any) -> dict[str, Any]:
     return dict(parsed) if isinstance(parsed, dict) else {}
 
 
-def _row_as_config(row: DbDeploymentRow) -> LiveDeploymentConfig | None:
-    """The ACTIVE DB row rehydrated the way the daemon reads it, or ``None``.
+def _row_as_config(row: DbDeploymentRow) -> LiveDeploymentConfig:
+    """The ACTIVE DB row rehydrated the way the daemon reads it.
 
     Built through ``LiveDeploymentModel.to_live_deployment`` so the stored-row
     normalisation (lowercased source type, ``signal_source`` fallback,
-    retired-source tolerance) cannot drift from the daemon's. ``None`` falls
-    back to the source-level reason.
+    retired-source tolerance) cannot drift from the daemon's.
+    ``ValidationError`` propagates: a row the daemon's own stored-row loader
+    rejects is a preflight error, not a reason to fall back to the source-level
+    answer.
     """
-    try:
-        return LiveDeploymentModel(
-            id=row.id,
-            strategy_name=row.strategy_name,
-            account_id=row.account_id,
-            symbols_json=list(row.symbols),
-            timeframe=row.timeframe,
-            status="ACTIVE",
-            signal_source=row.signal_source,
-            signal_source_type=row.signal_source_type,
-            signal_source_id=row.signal_source_id,
-            settings_json=dict(row.settings),
-        ).to_live_deployment()
-    except ValidationError:
-        return None
+    return LiveDeploymentModel(
+        id=row.id,
+        strategy_name=row.strategy_name,
+        account_id=row.account_id,
+        symbols_json=list(row.symbols),
+        timeframe=row.timeframe,
+        status="ACTIVE",
+        signal_source=row.signal_source,
+        signal_source_type=row.signal_source_type,
+        signal_source_id=row.signal_source_id,
+        settings_json=dict(row.settings),
+    ).to_live_deployment()
 
 
 def _untradeable_reason(deployment: LiveDeploymentConfig | None, signal_source: str) -> str | None:
@@ -347,7 +346,17 @@ def diff_db_and_yaml(
 
     for row in db_rows:
         errors.extend(_db_row_errors(row, db_account_ids))
-        reason = _untradeable_reason(_row_as_config(row), row.signal_source)
+        try:
+            row_config = _row_as_config(row)
+        except ValidationError as exc:
+            errors.append(
+                f"DB deployment {row.label}: stored row cannot be rehydrated as a "
+                f"live deployment ({exc}); the daemon's stored-row loader would "
+                "reject it."
+            )
+            reason = None
+        else:
+            reason = _untradeable_reason(row_config, row.signal_source)
         # The YAML twin already reports this row when *it* is the untradeable one
         # (`_validate_deployments` warns for every ACTIVE entry the runner does
         # not cover), so repeating it here would double-count. Silently skipping
