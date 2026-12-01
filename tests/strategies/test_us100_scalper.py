@@ -12,6 +12,7 @@ Januar = EST, d.h. NY-Mitternacht = 05:00 UTC):
 import importlib.util
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -264,3 +265,28 @@ def test_eod_flatten_signal_is_the_1559_bar_on_1m_data():
     assert ts_et.strftime("%H:%M") == "15:59"
     assert indicators["exit_reason"].loc[exit_idx] == "time_exit_eod"
     assert indicators["exit_price"].isna().all()
+
+
+def test_partial_nan_ask_high_fill_prediction_uses_bid_plus_spread():
+    """#525 review: on a two-sided frame the engine prices a missing
+    ``ask_high`` as bid high + the row's quoted spread — the strategy's
+    fill prediction must agree or `traded` desyncs from engine fills."""
+    module = _load_module()
+    df = _frame()
+    # Two-sided frame: ask = bid + 5 on every bar.
+    for col in ("open", "high", "low", "close"):
+        df[f"ask_{col}"] = df[col].astype(float) + 5.0
+    touch = df["timestamp"] == pd.Timestamp("2024-01-02 18:00", tz="UTC")
+    # The touch bar: bid high 20028 sits BELOW the 20030 level, but the
+    # engine's derived ask high (20028 + 5 = 20033) reaches it. ask_high
+    # itself is NaN while the other ask columns still quote the spread.
+    df.loc[touch, "high"] = 20028.0
+    df.loc[touch, "ask_high"] = np.nan
+
+    entries, exits, _, _ = module.generate_signals(df, {})
+    entry_idx = entries[entries].index.tolist()
+    # Predicted fill still lands on the 18:00 UTC bar -> entries stop there.
+    assert entry_idx == list(range(9, 14)), (
+        f"Ein predicted Fill auf 18:00 UTC erwartet, Entries: {entry_idx}"
+    )
+    assert len(exits[exits]) == 1

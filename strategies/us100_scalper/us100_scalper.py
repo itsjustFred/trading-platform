@@ -133,9 +133,26 @@ def generate_signals(df: pd.DataFrame, params: dict):
     # two-sided frame (#472), so the fill prediction below must read
     # ``ask_high`` there or `traded` desyncs from the engine's fills.
     # One-sided frames (no ask columns) keep the canonical ``high``.
+    # Engine parity on partial-ask rows: where ``ask_high`` is missing the
+    # engine prices the ask as bid high + the row's quoted spread (the
+    # median positive ask-minus-bid diff), NOT the bare bid high — mirror
+    # that here or the prediction desyncs on NaN-ask bars.
     if "ask_high" in df.columns:
-        _ask_high = df["ask_high"].astype(float)
-        fill_high = _ask_high.where(_ask_high.notna(), high)
+        ask_high = df["ask_high"].astype(float)
+        diffs = []
+        for field in ("open", "high", "low", "close"):
+            ask_col = f"ask_{field}"
+            if ask_col in df.columns:
+                diff = df[ask_col].astype(float) - df[field].astype(float)
+                diffs.append(diff.where(diff > 0))
+        row_spread = (
+            pd.concat(diffs, axis=1).median(axis=1)
+            if diffs
+            else pd.Series(0.0, index=df.index)
+        )
+        fill_high = ask_high.fillna(
+            df["high"].astype(float) + row_spread.fillna(0.0)
+        )
     else:
         fill_high = high
 

@@ -43,7 +43,7 @@ class Order:
         # coerce the string spelling (tests, replayed orders) so a bare
         # "market" cannot silently miss every ``== OrderType.MARKET`` check.
         if not isinstance(self.order_type, OrderType):
-            self.order_type = OrderType(self.order_type)
+            self.order_type = OrderType(str(self.order_type).lower())
 
 
 @dataclass
