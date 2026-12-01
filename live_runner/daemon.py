@@ -3131,16 +3131,20 @@ async def _claim_and_submit_prepared_signal(
                     ).check_halt_recheck(account_id)
                     if halt_decision is not None:
                         halt_exc = halt_decision.exc
-                        assert isinstance(halt_exc, LiveHaltError)
-                        return await _refuse_entry_halted_with_lease(
-                            account_id,
-                            deployment,
-                            live_signal,
-                            claim_token=claim_token,
-                            halt_exc=halt_exc,
-                            decision=decision,
-                            checkpoint="after the pre-submit caps",
-                        )
+                        if isinstance(halt_exc, LiveHaltError):
+                            return await _refuse_entry_halted_with_lease(
+                                account_id,
+                                deployment,
+                                live_signal,
+                                claim_token=claim_token,
+                                halt_exc=halt_exc,
+                                decision=decision,
+                                checkpoint="after the pre-submit caps",
+                            )
+                        # check_halt_recheck only refuses with LiveHaltError;
+                        # anything else is a bug - the generic submit-failure
+                        # path below records it like any other refusal.
+                        raise halt_exc
             broker_order_id = await adapter.submit_order(
                 prepared_signal, qty=prepared_qty
             )
