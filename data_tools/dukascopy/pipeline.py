@@ -1879,12 +1879,42 @@ def update_dataset(
         )
 
         old_entry = manifest.get(symbol) or {}
-        # New instruments carry a ``start_tick`` floor from the registry;
-        # the dataset-wide DATASET_START stays the outer bound.
+        # New instruments carry a ``start_tick`` floor from the registry.
+        # An explicit ``start`` (a scoped/manual download) may reach back to
+        # the feed inception; ``DATASET_START`` stays the floor only for
+        # open-ended runs — the weekly job and ``--bootstrap`` (#489). A
+        # requested start before inception can never be served, so the
+        # symbol fails loudly instead of reporting a silent no-op.
+        inception = resolved.start_tick
+        if (
+            fetch_start_req is not None
+            and inception is not None
+            and fetch_start_req < inception
+        ):
+            message = (
+                f"requested start {fetch_start_req} precedes {symbol} "
+                f"feed inception {inception.isoformat()}; Dukascopy serves "
+                "nothing earlier"
+            )
+            log(f"{symbol}: {message}")
+            report.symbols.append(
+                SymbolReport(
+                    symbol=symbol,
+                    dukascopy_symbol=code,
+                    status="failed",
+                    error=message,
+                )
+            )
+            failures.append(f"{symbol}: {message}")
+            continue
         floor = (
-            max(DATASET_START, resolved.start_tick)
-            if resolved.start_tick is not None
-            else DATASET_START
+            inception
+            if fetch_start_req is not None
+            else (
+                max(DATASET_START, inception)
+                if inception is not None
+                else DATASET_START
+            )
         )
         failed_check, tf_rebuild = _consistency_check(
             data_root, symbol, code, old_entry, full=full, log=log

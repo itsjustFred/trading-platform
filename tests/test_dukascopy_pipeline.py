@@ -2741,6 +2741,125 @@ def test_candle_scope_extends_fetch_forward_to_cover_gap(tmp_path):
     assert pipeline.verify_manifest(data) == []
 
 
+def test_scoped_download_reaches_back_to_feed_inception(tmp_path):
+    """A manual/scoped download honours the requested start back to the
+    instrument's feed inception: ``DATASET_START`` is only the default
+    floor for open-ended runs, so a pre-2015 request must actually fetch
+    that window instead of silently clamping to 2015-01-01 and reporting
+    ``up-to-date`` (#489)."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+
+    # Stored dataset begins 2015-01-01, like the production GBPUSD M1 file.
+    days = _fixture_days(date(2015, 1, 1), 4, duk="GBPUSD")
+    fetcher = FakeFetcher(days)
+    rep1 = pipeline.update_dataset(
+        data,
+        symbols=["GBPUSD"],
+        start="2015-01-01",
+        end="2015-01-05",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1", "h1"],
+    )
+    assert rep1.ok
+    m1_before = pd.read_parquet(root / "GBPUSD" / "GBPUSD_M1.parquet")
+    # Rows at/after the gap-fill's exclusive end are outside the refetched
+    # window, so they must survive the merge byte-identical.
+    stored_rows = m1_before[
+        pd.to_datetime(m1_before["timestamp"], utc=True)
+        >= pd.Timestamp("2015-01-02", tz="UTC")
+    ]
+
+    # Request the week before the stored data (2014-12-11 -> 12-18,
+    # exclusive end 12-19). The forward gap-fill extends the fetch through
+    # the first stored day; the requested start must NOT be clamped to
+    # DATASET_START because the feed serves GBPUSD since 2003-05-04.
+    gap_days = _fixture_days(date(2014, 12, 11), 22, duk="GBPUSD")
+    fetcher2 = FakeFetcher(gap_days)
+    logs: list[str] = []
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["GBPUSD"],
+        start="2014-12-11",
+        end="2014-12-19",
+        raw_dir=raw,
+        fetcher=fetcher2,
+        timeframes=["m1", "h1"],
+        log=logs.append,
+    )
+    assert rep2.ok
+    assert any("extending the fetch forward" in line for line in logs), logs
+    # The fetch really covered the requested window: it started at the
+    # requested 2014-12-11 (before DATASET_START) and ran through the
+    # first stored day so the merged file stays contiguous.
+    assert fetcher2.calls == [
+        ("GBPUSD", date(2014, 12, 11), date(2015, 1, 2))
+    ]
+
+    m1_after = pd.read_parquet(root / "GBPUSD" / "GBPUSD_M1.parquet")
+    ts = pd.to_datetime(m1_after["timestamp"], utc=True)
+    assert ts.iloc[0] <= pd.Timestamp("2014-12-11", tz="UTC")
+    # Stored rows are untouched: everything at/after the extended fetch
+    # window's end is byte-identical data.
+    after_tail = m1_after[ts >= pd.Timestamp("2015-01-02", tz="UTC")]
+    pd.testing.assert_frame_equal(
+        after_tail.reset_index(drop=True),
+        stored_rows.reset_index(drop=True),
+        check_dtype=False,
+    )
+    assert pipeline.verify_manifest(data) == []
+
+
+def test_scoped_download_before_feed_inception_fails(tmp_path):
+    """A requested window entirely before the instrument's feed inception
+    can never be served; the run must fail loudly instead of publishing
+    nothing and reporting ``up-to-date`` (#489)."""
+    data = tmp_path / "data"
+    raw = tmp_path / "raw"
+    fetcher = FakeFetcher(_fixture_days(date(2000, 1, 3), 5, duk="GBPUSD"))
+    with pytest.raises(pipeline.IncompleteFetchError, match="2003-05-04"):
+        pipeline.update_dataset(
+            data,
+            symbols=["GBPUSD"],
+            start="2000-01-03",
+            end="2000-01-08",
+            raw_dir=raw,
+            fetcher=fetcher,
+            timeframes=["m1"],
+        )
+    # Nothing was fetched or published for the impossible window.
+    assert fetcher.calls == []
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    assert not (root / "manifest.json").exists()
+
+
+def test_open_ended_download_still_floors_at_dataset_start(
+    tmp_path, monkeypatch
+):
+    """``DATASET_START`` remains the floor when no start is requested —
+    the weekly job's incremental default — even though the instrument's
+    feed inception is earlier (#489)."""
+    data = tmp_path / "data"
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(pipeline, "DATASET_START", date(2026, 11, 16))
+    days = _fixture_days(date(2026, 11, 16), 3, duk="GBPUSD")
+    fetcher = FakeFetcher(days)
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["GBPUSD"],
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1"],
+    )
+    assert rep.ok
+    # GBPUSD's feed inception is 2003-05-04, but an open-ended run still
+    # starts at the dataset floor, not the inception.
+    assert fetcher.calls == [("GBPUSD", date(2026, 11, 16), date(2026, 11, 19))]
+
+
 def test_new_registry_symbol_publishes_with_derived_asset_class(tmp_path):
     """A first download of a non-weekly-16 instrument creates its manifest
     entry with the registry's asset class and feed code."""
