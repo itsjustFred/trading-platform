@@ -584,7 +584,7 @@ def test_daemon_reaches_the_runtime_only_through_the_accessor() -> None:
 
     # No live_runner module may import ``_RUNTIME`` from live_runner.runtime -
     # only that module may bind it. ``runtime.py`` itself is exempt.
-    runtime_call_names = {"current_runtime", "begin_run_current"}
+    runtime_call_names = {"current_runtime", "begin_run_current", "ensure_runtime"}
 
     def module_level_calls(node: ast.AST, names: set[str]) -> list[int]:
         hits: list[int] = []

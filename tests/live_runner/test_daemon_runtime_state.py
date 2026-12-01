@@ -368,4 +368,5 @@ def test_run_daemon_gates_submissions_on_the_injected_coordinator(
     # The gate is back on the process-wide coordinator, which this run's exit
     # also marked ``run_daemon_exit`` - so it stays closed.
     assert current_runtime().active_shutdown is current_runtime().shutdown
+    assert current_runtime().active_run_count == 0
     assert _gate_open() is False
