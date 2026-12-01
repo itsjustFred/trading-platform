@@ -1,0 +1,947 @@
+"""Golden tests for the shared live-ledger writer move (improvement-run G02).
+
+Both live adapters persist fills, book broker-side closes, set
+``ledger_reconciliation_required`` flags and derive dedupe keys. G02 moves
+those writes into ``live_runner/ledger/writer.py`` as a pure move: every row
+this file pins must be byte-identical before and after the refactor.
+
+The tests drive the adapters' real seams - Alpaca's ``_on_trade_update`` and
+cTrader's ``_persist_execution_event`` - against the isolated tmp DB, never the
+live one. Each case pins the exact ``live_executions`` rows (dedupe key,
+quantity, price verdict, commission, order context) and the exact audit
+``cause`` strings, because a changed dedupe key silently detaches new fills
+from the rows already stored.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from live_runner.alpaca_adapter import AlpacaLiveAdapter
+from live_runner.ctrader_adapter import (
+    CTraderApiError,
+    CTraderLiveAdapter,
+    SymbolScale,
+    _PositionOrdersUnreadableRetentionError,
+)
+from shared.models import LiveExecution, LiveSignal
+from tests.builders import make_live_signal
+from tests.conftest import seed_live_deployments
+
+# ─── shared fixtures ─────────────────────────────────────────────────────────
+
+T0 = datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc)
+T0_ISO = "2026-07-15T10:00:00Z"
+T0_MS = int(T0.timestamp() * 1000)
+T1 = datetime(2026, 7, 15, 14, 30, 0, tzinfo=timezone.utc)
+T1_MS = int(T1.timestamp() * 1000)
+
+ALPACA_ACCOUNT = "alpaca-ledger-golden"
+ALPACA_DEP = "aaaa0000-0000-4000-8000-aaaaaaaaaaaa"
+CTRADER_ACCOUNT = "ctrader-ledger-golden"
+CTRADER_DEP = "bbbb0000-0000-4000-8000-bbbbbbbbbbbb"
+
+
+def _execution_rows(database) -> list[dict[str, Any]]:
+    """Every ``live_executions`` row as a plain dict, in insertion order."""
+    import shared.database as db
+
+    with db.get_session() as session:
+        rows = session.exec(db.select(db.LiveExecutionModel)).all()
+        return [
+            {
+                "signal_id": str(row.signal_id),
+                "actual_price": row.actual_price,
+                "actual_price_observed": row.actual_price_observed,
+                "filled_qty": row.filled_qty,
+                "commission": row.commission,
+                "timestamp": row.timestamp,
+                "broker_order_id": row.broker_order_id,
+                "dedupe_key": row.dedupe_key,
+                "broker_fill_id": row.broker_fill_id,
+                "order_type": row.order_type,
+                "requested_qty": row.requested_qty,
+            }
+            for row in rows
+        ]
+
+
+def _audit_flags(database, account_id: str) -> list[dict[str, Any]]:
+    """``ledger_reconciliation_required`` audit rows for one account."""
+    import shared.database as db
+
+    return [
+        row
+        for row in db.list_live_control_audit(limit=500)
+        if row["action"] == db.LEDGER_RECONCILIATION_AUDIT_ACTION
+        and str((row["detail"] or {}).get("account_id") or "") == account_id
+    ]
+
+
+# ─── Alpaca harness ──────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def alpaca_db(isolated_db):
+    db = isolated_db[0]
+    seed_live_deployments(db, [ALPACA_DEP], account_id=ALPACA_ACCOUNT)
+    return db
+
+
+def _alpaca_signal_only(database, *, action: str = "buy") -> str:
+    """A persisted entry signal with no recorded fill yet."""
+    signal = make_live_signal(
+        deployment_id=ALPACA_DEP,
+        symbol="AAPL",
+        action=action,
+        theoretical_price=100.0,
+        timestamp=T0,
+        metadata={"broker_order_id": "order-parent-1"},
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    return signal_id
+
+
+def _alpaca_signal(database, *, action: str = "buy", qty: float = 10.0) -> str:
+    """A persisted entry signal, filled at the broker and recorded."""
+    signal = make_live_signal(
+        deployment_id=ALPACA_DEP,
+        symbol="AAPL",
+        action=action,
+        theoretical_price=100.0,
+        timestamp=T0,
+        metadata={"broker_order_id": "order-parent-1"},
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.save_live_execution(
+        LiveExecution(
+            signal_id=UUID(signal_id),
+            actual_price=100.0,
+            actual_price_observed="observed",
+            filled_qty=qty,
+            commission=0.0,
+            timestamp=T0,
+            broker_order_id="order-parent-1",
+            dedupe_key="alpaca:test:entry",
+        )
+    )
+    return signal_id
+
+
+def _alpaca_adapter() -> AlpacaLiveAdapter:
+    adapter = AlpacaLiveAdapter(
+        api_key="key",
+        secret_key="secret",
+        paper=True,
+        account_id=ALPACA_ACCOUNT,
+    )
+    adapter._connected = True
+    adapter._trading_client = SimpleNamespace()
+    return adapter
+
+
+def _alpaca_order(
+    *,
+    order_id: str,
+    client_order_id: str,
+    status: str = "filled",
+    order_type: str = "market",
+    side: str = "buy",
+    filled_qty: float = 10.0,
+    qty: float = 10.0,
+    avg_price: float = 100.0,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=order_id,
+        client_order_id=client_order_id,
+        status=status,
+        symbol="AAPL",
+        order_type=order_type,
+        side=side,
+        qty=qty,
+        filled_qty=filled_qty,
+        filled_avg_price=avg_price,
+        filled_at=T0_ISO,
+        updated_at=T0_ISO,
+        asset_class="us_equity",
+    )
+
+
+def _alpaca_update(
+    order: SimpleNamespace,
+    *,
+    event: str = "fill",
+    qty: float = 10.0,
+    fill_price: float = 100.0,
+    execution_id: str = "",
+    timestamp: str = T0_ISO,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        event=event,
+        order=order,
+        qty=qty,
+        fill_price=fill_price,
+        execution_id=execution_id,
+        timestamp=timestamp,
+    )
+
+
+# ─── Alpaca: fills ───────────────────────────────────────────────────────────
+
+
+def test_alpaca_fill_persists_the_exact_execution_row(alpaca_db) -> None:
+    signal_id = _alpaca_signal_only(alpaca_db)
+    adapter = _alpaca_adapter()
+    order_id = "11111111-aaaa-4bbb-8ccc-000000000001"
+    update = _alpaca_update(
+        _alpaca_order(order_id=order_id, client_order_id=signal_id),
+        execution_id="exec-golden-1",
+    )
+
+    asyncio.run(adapter._on_trade_update(update))
+
+    rows = _execution_rows(alpaca_db)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["signal_id"] == signal_id
+    assert row["dedupe_key"] == "alpaca:exec:exec-golden-1"
+    assert row["broker_order_id"] == order_id
+    assert row["filled_qty"] == pytest.approx(10.0)
+    assert row["actual_price"] == pytest.approx(100.0)
+    assert row["actual_price_observed"] == "observed"
+    assert row["commission"] == pytest.approx(0.0)
+    assert row["order_type"] == "market"
+    assert row["requested_qty"] == pytest.approx(10.0)
+    assert row["broker_fill_id"] is None
+
+
+def test_alpaca_partial_fill_persists_the_event_slice(alpaca_db) -> None:
+    """A ``partial_fill`` stores the event's own qty under the cumulative key."""
+    signal_id = _alpaca_signal_only(alpaca_db)
+    adapter = _alpaca_adapter()
+    order_id = "11111111-aaaa-4bbb-8ccc-000000000002"
+    update = _alpaca_update(
+        _alpaca_order(order_id=order_id, client_order_id=signal_id, filled_qty=4.0, qty=10.0),
+        event="partial_fill",
+        qty=4.0,
+        execution_id="",
+    )
+
+    asyncio.run(adapter._on_trade_update(update))
+
+    rows = _execution_rows(alpaca_db)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["dedupe_key"] == f"alpaca:order:{order_id}:partial_fill:cum:4.00000000"
+    assert row["filled_qty"] == pytest.approx(4.0)
+
+
+def test_alpaca_two_distinct_fills_same_price_qty_time_stay_two_rows(alpaca_db) -> None:
+    """Two fills agreeing on price, qty and timestamp differ only by execution id."""
+    signal_id = _alpaca_signal_only(alpaca_db)
+    adapter = _alpaca_adapter()
+    order_id = "11111111-aaaa-4bbb-8ccc-000000000003"
+    order = _alpaca_order(order_id=order_id, client_order_id=signal_id, filled_qty=10.0)
+
+    for exec_id in ("exec-same-a", "exec-same-b"):
+        asyncio.run(
+            adapter._on_trade_update(
+                _alpaca_update(order, qty=5.0, fill_price=100.0, execution_id=exec_id)
+            )
+        )
+
+    rows = _execution_rows(alpaca_db)
+    assert sorted(row["dedupe_key"] for row in rows) == [
+        "alpaca:exec:exec-same-a",
+        "alpaca:exec:exec-same-b",
+    ]
+    assert sorted(row["filled_qty"] for row in rows) == [
+        pytest.approx(5.0),
+        pytest.approx(5.0),
+    ]
+
+
+def test_alpaca_replayed_fill_dedupes_to_one_row(alpaca_db) -> None:
+    signal_id = _alpaca_signal_only(alpaca_db)
+    adapter = _alpaca_adapter()
+    order_id = "11111111-aaaa-4bbb-8ccc-000000000004"
+    update = _alpaca_update(
+        _alpaca_order(order_id=order_id, client_order_id=signal_id),
+        execution_id="exec-replay",
+    )
+
+    asyncio.run(adapter._on_trade_update(update))
+    asyncio.run(adapter._on_trade_update(update))
+
+    rows = _execution_rows(alpaca_db)
+    assert len(rows) == 1
+    assert rows[0]["dedupe_key"] == "alpaca:exec:exec-replay"
+
+
+# ─── Alpaca: broker-side close (bracket leg) ─────────────────────────────────
+
+
+def test_alpaca_leg_close_books_the_exact_close_row(alpaca_db) -> None:
+    signal_id = _alpaca_signal(alpaca_db)
+    adapter = _alpaca_adapter()
+    leg_order_id = "11111111-aaaa-4bbb-8ccc-000000000005"
+    adapter._bracket_leg_order_id_to_signal_id[leg_order_id] = signal_id
+    update = _alpaca_update(
+        _alpaca_order(
+            order_id=leg_order_id,
+            client_order_id=signal_id,
+            order_type="stop",
+            side="sell",
+            filled_qty=6.0,
+            qty=10.0,
+            avg_price=95.0,
+        ),
+        qty=6.0,
+        fill_price=95.0,
+    )
+
+    asyncio.run(adapter._on_trade_update(update))
+
+    import shared.database as db
+
+    with db.get_session() as session:
+        close_signal = session.get(db.LiveSignalModel, db.broker_close_signal_id(signal_id))
+    assert close_signal is not None
+    rows = _execution_rows(alpaca_db)
+    leg_rows = [row for row in rows if row["signal_id"] == db.broker_close_signal_id(signal_id)]
+    assert len(leg_rows) == 1
+    row = leg_rows[0]
+    assert row["dedupe_key"] == f"alpaca:order:{leg_order_id}:leg:cum:6.00000000"
+    assert row["broker_order_id"] == leg_order_id
+    assert row["filled_qty"] == pytest.approx(6.0)
+    assert row["actual_price"] == pytest.approx(95.0)
+    assert row["order_type"] == "stop"
+
+
+# ─── Alpaca: reconciliation flag causes ──────────────────────────────────────
+
+
+def test_alpaca_unattributed_order_fill_flags_with_its_cause(alpaca_db) -> None:
+    """A UUID client order id naming no persisted signal flags, never books."""
+    _alpaca_signal(alpaca_db)
+    adapter = _alpaca_adapter()
+    unknown_signal = "99999999-9999-4999-8999-999999999999"
+    update = _alpaca_update(
+        _alpaca_order(
+            order_id="11111111-aaaa-4bbb-8ccc-000000000006",
+            client_order_id=unknown_signal,
+        )
+    )
+
+    asyncio.run(adapter._on_trade_update(update))
+
+    flags = _audit_flags(alpaca_db, ALPACA_ACCOUNT)
+    assert len(flags) == 1
+    detail = flags[0]["detail"]
+    assert detail["cause"] == "alpaca_unattributed_order_fill"
+    assert detail["symbol"] == "AAPL"
+    # Only the seeded entry row exists - the unattributed fill wrote nothing.
+    assert len(_execution_rows(alpaca_db)) == 1
+
+
+def test_alpaca_reprotect_fill_flags_with_its_cause(alpaca_db) -> None:
+    """A ``-reprotect`` client order id that verifies to no entry flags."""
+    _alpaca_signal(alpaca_db)
+    adapter = _alpaca_adapter()
+    update = _alpaca_update(
+        _alpaca_order(
+            order_id="11111111-aaaa-4bbb-8ccc-000000000007",
+            client_order_id="not-a-uuid-reprotect-marker",
+        )
+    )
+
+    asyncio.run(adapter._on_trade_update(update))
+
+    flags = _audit_flags(alpaca_db, ALPACA_ACCOUNT)
+    assert len(flags) == 1
+    assert flags[0]["detail"]["cause"] == "alpaca_reprotect_fill_unattributed"
+    assert len(_execution_rows(alpaca_db)) == 1
+
+
+def test_alpaca_flatten_fill_flags_with_its_cause(alpaca_db) -> None:
+    """A fill of a remembered flatten order flags at WARNING's audit row."""
+    _alpaca_signal(alpaca_db)
+    adapter = _alpaca_adapter()
+    flatten_order_id = "11111111-aaaa-4bbb-8ccc-000000000008"
+    adapter._flatten_order_ids[flatten_order_id] = None
+    update = _alpaca_update(
+        _alpaca_order(
+            order_id=flatten_order_id,
+            client_order_id="broker-generated-flatten-id",
+            order_type="market",
+            side="sell",
+        )
+    )
+
+    asyncio.run(adapter._on_trade_update(update))
+
+    flags = _audit_flags(alpaca_db, ALPACA_ACCOUNT)
+    assert len(flags) == 1
+    assert flags[0]["detail"]["cause"] == "alpaca_flatten_fill"
+    assert len(_execution_rows(alpaca_db)) == 1
+
+
+# ─── cTrader harness ─────────────────────────────────────────────────────────
+
+CTRADER_SYMBOL_ID = 101
+CTRADER_POSITION_ID = 4242
+CTRADER_ENTRY_ORDER_ID = 555
+CTRADER_CLOSE_ORDER_ID = 777
+
+
+@pytest.fixture
+def ctrader_db(isolated_db):
+    db = isolated_db[0]
+    seed_live_deployments(db, [CTRADER_DEP], account_id=CTRADER_ACCOUNT)
+    return db
+
+
+def _ctrader_entry(database, *, qty: float = 10.0) -> str:
+    """One persisted entry signal of the golden deployment, filled and recorded."""
+    signal = LiveSignal(
+        deployment_id=CTRADER_DEP,
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.2345,
+        timestamp=T0,
+        metadata={"broker_order_id": str(CTRADER_ENTRY_ORDER_ID)},
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.save_live_execution(
+        LiveExecution(
+            signal_id=UUID(signal_id),
+            actual_price=1.2345,
+            actual_price_observed="observed",
+            filled_qty=qty,
+            commission=0.0,
+            timestamp=T0,
+            broker_order_id=str(CTRADER_ENTRY_ORDER_ID),
+            dedupe_key=f"ctrader:test:entry:{signal_id}",
+        )
+    )
+    return signal_id
+
+
+class _OrderListReq:
+    pass
+
+
+class _OrderListRes:
+    def __init__(self, orders: list[Any]) -> None:
+        self.order = list(orders)
+
+
+class _DealListReq:
+    pass
+
+
+class _DealListRes:
+    def __init__(self, deals: list[Any]) -> None:
+        self.deal = list(deals)
+        self.hasMore = False
+
+
+class _OrderDetailsReq:
+    pass
+
+
+class _OrderDetailsRes:
+    def __init__(self, order: Any = None, deals: list[Any] | None = None) -> None:
+        self.order = order
+        self.deal = list(deals or [])
+
+
+def _ctrader_adapter(
+    database,
+    *,
+    position_orders: dict[int, list[Any]] | None = None,
+) -> CTraderLiveAdapter:
+    adapter = CTraderLiveAdapter(
+        app_id="app",
+        app_secret="secret",
+        access_token="token",
+        account_id="12345",
+        account_config_id=CTRADER_ACCOUNT,
+        demo=True,
+    )
+    adapter._symbol_name_to_id = {"EURUSD": CTRADER_SYMBOL_ID}
+    adapter._order_id_to_symbol[45678] = "EURUSD"
+    adapter._symbol_props["EURUSD"] = SymbolScale(
+        volume_per_qty=1.0, price_digits=2, min_volume=1, lot_size=100.0, source="test"
+    )
+    adapter._ProtoOAExecutionType = SimpleNamespace(ORDER_FILLED=1, ORDER_PARTIAL_FILL=2)
+    adapter._ProtoOADealStatus = SimpleNamespace(FILLED=2, PARTIALLY_FILLED=3)
+    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
+    adapter._ProtoOAOrderListByPositionIdReq = _OrderListReq
+    adapter._ProtoOAOrderListByPositionIdRes = _OrderListRes
+    adapter._ProtoOADealListReq = _DealListReq
+    adapter._ProtoOADealListRes = _DealListRes
+    adapter._ProtoOAOrderDetailsReq = _OrderDetailsReq
+    adapter._ProtoOAOrderDetailsRes = _OrderDetailsRes
+    orders_by_position = dict(position_orders or {})
+
+    async def fake_send(request: Any, *, timeout_seconds: int = 10, _depth: int = 0) -> Any:
+        if isinstance(request, _OrderListReq):
+            return _OrderListRes(orders_by_position.get(int(request.positionId), []))
+        if isinstance(request, _OrderDetailsReq):
+            return _OrderDetailsRes(order=None, deals=[])
+        raise AssertionError(f"unexpected broker request {type(request).__name__}")
+
+    adapter._send_request_with_refresh_retry = fake_send  # type: ignore[assignment]
+    adapter._broker_close_deal_list_min_interval_seconds = 0.0
+    return adapter
+
+
+def _fill_event(
+    *,
+    signal_id: str,
+    deal_id: int,
+    volume: float = 500.0,
+    timestamp_ms: int = T0_MS,
+    execution_type: int = 1,
+    price: float = 1.2345,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        executionType=execution_type,
+        order=None,
+        deal=SimpleNamespace(
+            dealId=deal_id,
+            orderId=45678,
+            symbolId=CTRADER_SYMBOL_ID,
+            filledVolume=volume,
+            volume=volume,
+            executionPrice=price,
+            executionTimestamp=timestamp_ms,
+            utcLastUpdateTimestamp=0,
+            commission=0,
+        ),
+        HasField=lambda field: field == "deal",
+    )
+
+
+def _order_fill_event(
+    *, signal_id: str, executed_volume: float, timestamp_ms: int = T0_MS
+) -> SimpleNamespace:
+    """An order-level fill: no deal, cumulative volume on the order."""
+    return SimpleNamespace(
+        executionType=2,
+        order=SimpleNamespace(
+            orderId=45678,
+            clientOrderId=signal_id,
+            executedVolume=executed_volume,
+            utcLastUpdateTimestamp=timestamp_ms,
+        ),
+        deal=None,
+        HasField=lambda field: field == "order",
+    )
+
+
+def _position_order(signal_id: str, *, order_id: int = CTRADER_ENTRY_ORDER_ID) -> SimpleNamespace:
+    return SimpleNamespace(
+        orderId=order_id,
+        clientOrderId=str(signal_id),
+        positionId=CTRADER_POSITION_ID,
+        closingOrder=False,
+        tradeSide=1,
+        orderType=1,
+        orderStatus=2,
+        symbolId=CTRADER_SYMBOL_ID,
+        executedVolume=10.0,
+        executionPrice=1.2345,
+        utcLastUpdateTimestamp=T0_MS,
+    )
+
+
+def _closing_order(
+    *, order_id: int = CTRADER_CLOSE_ORDER_ID, volume: float = 10.0
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        orderId=order_id,
+        clientOrderId="",
+        positionId=CTRADER_POSITION_ID,
+        closingOrder=True,
+        tradeSide=2,
+        orderType=1,
+        orderStatus=2,
+        symbolId=CTRADER_SYMBOL_ID,
+        executedVolume=volume,
+        executionPrice=0.95,
+        utcLastUpdateTimestamp=T1_MS,
+    )
+
+
+def _close_deal(
+    *,
+    deal_id: int = 9001,
+    order_id: int = CTRADER_CLOSE_ORDER_ID,
+    volume: float = 10.0,
+    timestamp_ms: int = T1_MS,
+    position_id: int | None = CTRADER_POSITION_ID,
+    deal_status: int = 2,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        dealId=deal_id,
+        orderId=order_id,
+        positionId=position_id,
+        symbolId=CTRADER_SYMBOL_ID,
+        volume=volume,
+        filledVolume=volume,
+        dealStatus=deal_status,
+        tradeSide=2,
+        executionPrice=0.95,
+        executionTimestamp=timestamp_ms,
+        utcLastUpdateTimestamp=0,
+        commission=0,
+        closePositionDetail=SimpleNamespace(),
+    )
+
+
+def _close_event(order: Any, deal: Any) -> SimpleNamespace:
+    return SimpleNamespace(executionType=1, order=order, deal=deal)
+
+
+# ─── cTrader: fills ──────────────────────────────────────────────────────────
+
+
+def test_ctrader_fill_persists_the_exact_execution_row(ctrader_db) -> None:
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    adapter._order_id_to_signal_id[45678] = signal_id
+
+    asyncio.run(adapter._persist_execution_event(_fill_event(signal_id=signal_id, deal_id=1001)))
+
+    rows = _execution_rows(ctrader_db)
+    assert len(rows) == 2  # seeded entry + the stream fill
+    row = next(r for r in rows if r["dedupe_key"] == "ctrader:deal:1001")
+    assert row["signal_id"] == signal_id
+    assert row["broker_fill_id"] == 1001
+    assert row["broker_order_id"] == "45678"
+    assert row["filled_qty"] == pytest.approx(500.0)
+    assert row["actual_price"] == pytest.approx(1.2345)
+    assert row["actual_price_observed"] == "observed"
+
+
+def test_ctrader_partial_fill_persists_the_event_slice(ctrader_db) -> None:
+    """ORDER_PARTIAL_FILL stores the deal's own slice under the deal key."""
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    adapter._order_id_to_signal_id[45678] = signal_id
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _fill_event(signal_id=signal_id, deal_id=1002, volume=200.0, execution_type=2)
+        )
+    )
+
+    rows = _execution_rows(ctrader_db)
+    assert len(rows) == 2
+    row = next(r for r in rows if r["dedupe_key"] == "ctrader:deal:1002")
+    assert row["filled_qty"] == pytest.approx(200.0)
+
+
+def test_ctrader_order_level_fill_uses_the_cumulative_key(ctrader_db) -> None:
+    """No deal id: the key is the order's cumulative executed volume."""
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _order_fill_event(signal_id=signal_id, executed_volume=400.0)
+        )
+    )
+
+    rows = _execution_rows(ctrader_db)
+    assert len(rows) == 2
+    row = next(r for r in rows if r["dedupe_key"] == "ctrader:order:45678:cum:400")
+    assert row["broker_fill_id"] is None
+    # The seeded entry fill already counts 10 toward the order's cumulative
+    # volume, so only the missing 390 is stored.
+    assert row["filled_qty"] == pytest.approx(390.0)
+
+
+def test_ctrader_two_distinct_fills_same_price_qty_time_stay_two_rows(ctrader_db) -> None:
+    """Equal size, same millisecond, one order: only the deal id separates them."""
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    adapter._order_id_to_signal_id[45678] = signal_id
+
+    for deal_id in (1101, 1102):
+        asyncio.run(
+            adapter._persist_execution_event(
+                _fill_event(signal_id=signal_id, deal_id=deal_id, volume=100.0)
+            )
+        )
+
+    rows = _execution_rows(ctrader_db)
+    new_rows = [r for r in rows if r["dedupe_key"].startswith("ctrader:deal:11")]
+    assert sorted(row["dedupe_key"] for row in new_rows) == [
+        "ctrader:deal:1101",
+        "ctrader:deal:1102",
+    ]
+    assert sorted(row["filled_qty"] for row in new_rows) == [
+        pytest.approx(100.0),
+        pytest.approx(100.0),
+    ]
+
+
+def test_ctrader_replayed_fill_dedupes_to_one_row(ctrader_db) -> None:
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    adapter._order_id_to_signal_id[45678] = signal_id
+    event = _fill_event(signal_id=signal_id, deal_id=1201)
+
+    asyncio.run(adapter._persist_execution_event(event))
+    asyncio.run(adapter._persist_execution_event(event))
+
+    rows = _execution_rows(ctrader_db)
+    assert len(rows) == 2
+    assert any(row["dedupe_key"] == "ctrader:deal:1201" for row in rows)
+
+
+# ─── cTrader: broker-side close ──────────────────────────────────────────────
+
+
+def test_ctrader_position_close_books_the_exact_close_row(ctrader_db) -> None:
+    signal_id = _ctrader_entry(ctrader_db, qty=10.0)
+    adapter = _ctrader_adapter(
+        ctrader_db,
+        position_orders={CTRADER_POSITION_ID: [_position_order(signal_id)]},
+    )
+
+    asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
+
+    import shared.database as db
+
+    close_signal_id = db.broker_close_signal_id(signal_id)
+    rows = _execution_rows(ctrader_db)
+    close_rows = [row for row in rows if row["signal_id"] == close_signal_id]
+    assert len(close_rows) == 1
+    row = close_rows[0]
+    assert row["dedupe_key"] == "ctrader:deal:9001"
+    assert row["broker_fill_id"] == 9001
+    assert row["broker_order_id"] == str(CTRADER_CLOSE_ORDER_ID)
+    assert row["filled_qty"] == pytest.approx(10.0)
+    assert row["actual_price"] == pytest.approx(0.95)
+
+
+def test_ctrader_redelivered_close_is_a_skip_not_a_second_row(ctrader_db) -> None:
+    signal_id = _ctrader_entry(ctrader_db, qty=10.0)
+    adapter = _ctrader_adapter(
+        ctrader_db,
+        position_orders={CTRADER_POSITION_ID: [_position_order(signal_id)]},
+    )
+    event = _close_event(_closing_order(), _close_deal())
+
+    asyncio.run(adapter._persist_execution_event(event))
+    asyncio.run(adapter._persist_execution_event(event))
+
+    import shared.database as db
+
+    close_signal_id = db.broker_close_signal_id(signal_id)
+    close_rows = [row for row in _execution_rows(ctrader_db) if row["signal_id"] == close_signal_id]
+    assert len(close_rows) == 1
+
+
+# ─── cTrader: reconciliation flag causes ─────────────────────────────────────
+
+
+def _assert_flag(ctrader_db, cause: str) -> None:
+    flags = _audit_flags(ctrader_db, CTRADER_ACCOUNT)
+    assert len(flags) == 1, flags
+    assert flags[0]["detail"]["cause"] == cause
+
+
+def test_ctrader_close_without_position_id_flags_no_position_id(ctrader_db) -> None:
+    _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    deal = _close_deal(position_id=None)
+    deal.positionId = 0
+    order = _closing_order()
+    order.positionId = 0
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_close_event(order, deal)))
+
+    _assert_flag(ctrader_db, "no_position_id")
+
+
+def test_ctrader_close_with_unreadable_order_list_flags_position_orders_unreadable(
+    ctrader_db,
+) -> None:
+    _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    original_send = adapter._send_request_with_refresh_retry
+
+    async def flaky_send(request: Any, **kwargs: Any) -> Any:
+        if isinstance(request, _OrderListReq):
+            raise CTraderApiError("TIMEOUT", "order list unreadable")
+        return await original_send(request, **kwargs)
+
+    adapter._send_request_with_refresh_retry = flaky_send  # type: ignore[assignment]
+
+    with pytest.raises(_PositionOrdersUnreadableRetentionError):
+        asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
+
+    _assert_flag(ctrader_db, "position_orders_unreadable")
+
+
+def test_ctrader_close_with_no_opening_order_flags_no_opening_order(ctrader_db) -> None:
+    _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db, position_orders={CTRADER_POSITION_ID: []})
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
+
+    _assert_flag(ctrader_db, "no_opening_order")
+
+
+def test_ctrader_close_with_two_parents_flags_ambiguous_parent(ctrader_db) -> None:
+    first = _ctrader_entry(ctrader_db)
+    second = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(
+        ctrader_db,
+        position_orders={
+            CTRADER_POSITION_ID: [
+                _position_order(first, order_id=CTRADER_ENTRY_ORDER_ID),
+                _position_order(second, order_id=CTRADER_ENTRY_ORDER_ID + 1),
+            ]
+        },
+    )
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
+
+    _assert_flag(ctrader_db, "ambiguous_parent")
+
+
+def test_ctrader_close_without_deal_id_flags_unusable_fill(ctrader_db) -> None:
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(
+        ctrader_db,
+        position_orders={CTRADER_POSITION_ID: [_position_order(signal_id)]},
+    )
+    deal = _close_deal()
+    deal.dealId = 0
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), deal)))
+
+    _assert_flag(ctrader_db, "unusable_fill")
+
+
+def test_ctrader_close_without_volume_flags_unusable_volume(ctrader_db) -> None:
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(
+        ctrader_db,
+        position_orders={CTRADER_POSITION_ID: [_position_order(signal_id)]},
+    )
+    order = _closing_order(volume=0.0)
+    order.executedVolume = 0.0
+    deal = _close_deal(volume=0.0)
+    deal.filledVolume = 0.0
+    deal.volume = 0.0
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_close_event(order, deal)))
+
+    _assert_flag(ctrader_db, "unusable_volume")
+
+
+def test_ctrader_close_with_unmapped_symbol_flags_unusable_symbol(ctrader_db) -> None:
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(
+        ctrader_db,
+        position_orders={CTRADER_POSITION_ID: [_position_order(signal_id)]},
+    )
+    adapter._symbol_name_to_id = {}  # nothing resolves; order map has no entry either
+    adapter._order_id_to_symbol.clear()
+    deal = _close_deal()
+    deal.symbolId = 999
+    order = _closing_order()
+    order.symbolId = 999
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_close_event(order, deal)))
+
+    _assert_flag(ctrader_db, "unusable_symbol")
+
+
+def test_ctrader_close_without_timestamp_flags_unusable_timestamp(ctrader_db) -> None:
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(
+        ctrader_db,
+        position_orders={CTRADER_POSITION_ID: [_position_order(signal_id)]},
+    )
+    order = _closing_order()
+    order.utcLastUpdateTimestamp = 0
+    deal = _close_deal()
+    deal.executionTimestamp = 0
+    deal.utcLastUpdateTimestamp = 0
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_close_event(order, deal)))
+
+    _assert_flag(ctrader_db, "unusable_timestamp")
+
+
+def test_ctrader_close_past_the_parent_fill_flags_record_refused(ctrader_db) -> None:
+    """A close with nothing left to book is refused, and the cause says so.
+
+    The first close books the parent's whole 10; a second, different deal then
+    finds the parent fully closed, the insert refuses it, and because its
+    dedupe key is absent the flag cause is ``record_refused`` - not a
+    deterministic ``unusable_*``.
+    """
+    signal_id = _ctrader_entry(ctrader_db, qty=10.0)
+    adapter = _ctrader_adapter(
+        ctrader_db,
+        position_orders={CTRADER_POSITION_ID: [_position_order(signal_id)]},
+    )
+    asyncio.run(adapter._persist_execution_event(_close_event(_closing_order(), _close_deal())))
+    second = _close_deal(deal_id=9100, order_id=CTRADER_CLOSE_ORDER_ID + 1, volume=5.0)
+    second_order = _closing_order(order_id=CTRADER_CLOSE_ORDER_ID + 1, volume=5.0)
+
+    with pytest.raises(ValueError, match="could not be mapped"):
+        asyncio.run(adapter._persist_execution_event(_close_event(second_order, second)))
+
+    flags = _audit_flags(ctrader_db, CTRADER_ACCOUNT)
+    assert [flag["detail"]["cause"] for flag in flags] == ["record_refused"]
+
+
+def test_ctrader_close_with_ambiguous_order_ownership_flags(ctrader_db, monkeypatch) -> None:
+    """A close deal whose order id two signals claim flags, never guesses."""
+    _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_ids_by_broker_order_id",
+        lambda *_args: ["signal-a", "signal-b"],
+    )
+    deal = _close_deal(order_id=CTRADER_CLOSE_ORDER_ID + 2)
+
+    recovered = asyncio.run(
+        adapter._reconcile_position_close_deal(
+            deal,
+            parent_cache={},
+            order_cache={},
+            own_order_cache={},
+            flagged_deal_ids=set(),
+            deferred_close_deals=[],
+        )
+    )
+
+    assert recovered == 0
+    _assert_flag(ctrader_db, "ambiguous_broker_order_id")
