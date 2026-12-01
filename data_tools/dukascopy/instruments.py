@@ -206,7 +206,9 @@ def registry() -> tuple[Instrument, ...]:
                 # floats (``999999.9999999999``) and truncation yields a
                 # non-power-of-ten that ``convert._price_decimals`` refuses,
                 # so those instruments could never download (#488 review).
-                decimal_factor=int(round(float((meta or {}).get("decimal_factor") or 1))),
+                decimal_factor=round(
+                    float((meta or {}).get("decimal_factor") or 1)
+                ),
                 start_tick=_start_tick((meta or {}).get("start_tick")),
             )
         )

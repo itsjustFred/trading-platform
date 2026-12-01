@@ -84,7 +84,7 @@ def get_decimal_factor(instrument: str) -> int:
     entry = meta.get(instrument.lower(), {})
     # ``round``, not ``int``: float factors like 999999.9999999999 truncate
     # to a non-power-of-ten (#488 review; mirrors instruments.registry()).
-    return int(round(float(entry.get("decimal_factor", 1))))
+    return round(float(entry.get("decimal_factor", 1) or 1))
 
 
 # ─── Symbol/instrument resolution ───────────────────────────────────────────
