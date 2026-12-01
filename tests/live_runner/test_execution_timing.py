@@ -406,3 +406,23 @@ class TestSignalTimestampParsingAndTimeframeRecognition:
             "the monthly spelling now resolves to something other than a minute; if that was "
             "deliberate, drop the KNOWN annotation from the daemon-side test too"
         )
+
+
+def test_every_execution_vocabulary_timeframe_has_a_fixed_bar_length():
+    """``shared.models._EXECUTION_TIMEFRAME_RE`` and
+    ``execution_timing._TIMEFRAME_RE`` are two grammars answering the same
+    question. If they drift - say the models grammar gains a unit the
+    timing parser does not know - a store timeframe can enter
+    ``VALID_TIMEFRAMES`` while ``timeframe_seconds`` returns ``None``,
+    which every consumer reads as "no limit" on staleness and candle-close
+    waits (#488 pre-mortem). ``tick`` is the single deliberate exception:
+    a recognised label with no fixed bar."""
+    from live_runner.signal_sources.execution_timing import timeframe_seconds
+    from shared import models
+
+    unsized = {
+        tf
+        for tf in models.VALID_TIMEFRAMES
+        if tf != "tick" and timeframe_seconds(tf) is None
+    }
+    assert unsized == set()
