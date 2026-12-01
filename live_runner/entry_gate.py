@@ -156,11 +156,13 @@ class EntryGate:
         )
 
     async def _guard(
-        self, step: Callable[[], Awaitable[None]]
+        self, step: Callable[[], Awaitable[None] | None]
     ) -> Reject | None:
         """Run one named step; convert its refusal into ``Reject``."""
         try:
-            await step()
+            result = step()
+            if result is not None:
+                await result
         except Exception as exc:  # except-kind: money-decision
             return Reject(reason=step.__name__.removeprefix("_step_"), exc=exc)
         return None
@@ -177,7 +179,7 @@ class EntryGate:
             symbol=self.signal.symbol,
         )
 
-    async def _step_trailing_config(self) -> None:
+    def _step_trailing_config(self) -> None:
         # #150 fail closed: an entry signal carrying a trailing config this
         # adapter cannot execute is refused, never submitted untrailed.
         daemon.validate_trailing_sl_config(
@@ -189,7 +191,7 @@ class EntryGate:
             ),
         )
 
-    async def _step_trailing_timeframe(self) -> None:
+    def _step_trailing_timeframe(self) -> None:
         daemon.validate_adapter_trailing_timeframe(
             self._metadata.get(daemon.TRAILING_SL_CONFIG_METADATA_KEY),
             daemon._deployment_signal_timeframe(self.deployment),
@@ -200,7 +202,7 @@ class EntryGate:
             ),
         )
 
-    async def _step_promotion_gate(self) -> None:
+    def _step_promotion_gate(self) -> None:
         # Promotion gate (#165): the verdict comes from the adapter - an
         # adapter that is not provably demo/paper is real money.
         daemon.enforce_promotion_gate(
@@ -245,7 +247,7 @@ class EntryGate:
             self.adapter, self.account_balance
         )
 
-    async def _step_loss_breaker_limits(self) -> None:
+    def _step_loss_breaker_limits(self) -> None:
         # Loss circuit breaker (#301): limits resolve FIRST - with both scopes
         # disabled the breaker measures nothing, so no equity read and no
         # deployment-P&L lookup happens at all. A malformed setting is a
@@ -380,7 +382,7 @@ class EntryGate:
         except TimeoutError:
             self._broker_max_leverage = None
 
-    async def _step_sizing(self) -> None:
+    def _step_sizing(self) -> None:
         self._sized_signal = daemon.size_live_signal_for_submission(
             self.signal,
             self.deployment,
@@ -413,7 +415,7 @@ class EntryGate:
         )
         self._sized_metadata = dict(self._sized_signal.metadata or {})
 
-    async def _step_levels(self) -> None:
+    def _step_levels(self) -> None:
         # One resolver for sizing and submission (#125): the broker order
         # carries exactly the entry/SL/TP precedence the size was computed
         # from. Sizing may have resolved a fallback stop; that is the only
@@ -443,7 +445,7 @@ class EntryGate:
                 "the size was not computed for."
             )
 
-    async def _step_stop_loss_take_profit_guard(self) -> None:
+    def _step_stop_loss_take_profit_guard(self) -> None:
         # Fail closed: sizing divides the risk budget by the stop distance,
         # so an order without SL/TP would be sized on an invented distance.
         # The ONLY exception is an explicit unbounded-take-profit policy flag
@@ -477,7 +479,7 @@ class EntryGate:
             take_profit=self._take_profit,
         )
 
-    async def _step_assemble_order(self) -> None:
+    def _step_assemble_order(self) -> None:
         if self._take_profit is None and self._unbounded_tp:
             logger.warning(
                 "Submitting live order with explicitly unbounded take profit "
