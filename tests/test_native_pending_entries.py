@@ -802,3 +802,12 @@ def test_huge_entry_expiry_bars_is_refused_as_a_value_error() -> None:
     data = _frame(_flat_bars(4))
     with pytest.raises(ValueError, match="entry_expiry_bars"):
         _run(data, {0: _entry_stop_fields(105.0, entry_expiry_bars=10**400)})
+
+
+def test_order_dataclass_is_keyword_only() -> None:
+    """``Order`` is ``kw_only``: a positional construction (the pre-#525
+    field order) must fail loudly instead of mis-binding lifecycle fields."""
+    from runner.engine_pkg.orders import Order, OrderType
+
+    with pytest.raises(TypeError):
+        Order("TEST", "LONG", OrderType.MARKET, 0, "2024-01-01T00:00:00+00:00", 1.0)

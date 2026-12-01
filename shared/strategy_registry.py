@@ -66,6 +66,8 @@ class StrategyEntry:
 #: (multiplier 1.0, sizing-only — see ``TradeEngine._atr_sizing_distance``),
 #: so they need no refusal group. The detection machinery stays: a future
 #: engine-unsupported key lands here and is refused on key presence.
+#: The name is historical — the set is engine-agnostic now that the native
+#: engine honours every formerly vectorbt-only key.
 VECTORBT_ONLY_SIGNAL_KEYS = frozenset()
 
 
