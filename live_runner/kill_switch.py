@@ -61,9 +61,9 @@ KILL_SWITCH_SWEEP_INTERVAL_SECONDS = 30.0
 #: A broker-side ``pending_cancel`` order normally settles within seconds. A
 #: halted account stays unmet while one is listed (it could still fill); after
 #: this many consecutive sweep passes the WARNING becomes an ERROR so a stuck
-#: cancel reaches an operator - the same rule STOPPED enforcement applies to
-#: ``DaemonRuntime.pending_cancel_passes`` in the daemon, which imports this
-#: constant.
+#: cancel reaches an operator - the same escalation rule STOPPED enforcement
+#: applies to ``DaemonRuntime.pending_cancel_passes`` in the daemon; only the
+#: threshold constant is shared, the counters themselves are separate.
 PENDING_CANCEL_ESCALATION_PASSES = 6
 
 

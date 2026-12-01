@@ -50,8 +50,9 @@ _RUNTIME_LOCK = threading.Lock()
 class DaemonRuntime:
     """One daemon process's mutable state.
 
-    ``shutdown`` defaults to a coordinator with the production ``force_exit``;
-    tests inject one whose forced exit fails the test instead of exiting.
+    ``shutdown`` is a coordinator with the production ``force_exit`` unless one
+    is injected; tests pass one whose forced exit fails the test instead of
+    exiting.
     ``active_shutdown`` starts equal to ``shutdown`` - the state
     ``_ACTIVE_SHUTDOWN`` had before ``run_daemon`` swaps in an injected
     coordinator for the duration of a run.
