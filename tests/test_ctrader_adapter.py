@@ -6605,20 +6605,21 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
 # fill is booked solely when the signal it names lives on THIS account.
 
 
-def _foreign_fill_warnings(caplog) -> list:
+def _foreign_fill_errors(caplog) -> list:
     return [
         record
         for record in caplog.records
-        if record.levelname == "WARNING"
-        and "foreign order" in record.getMessage()
+        if record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
     ]
 
 
 def test_a_fill_for_a_uuid_unknown_to_the_db_is_not_booked(
     isolated_db, caplog
 ) -> None:
-    """#429: a well-formed UUID clientOrderId naming no signal is a foreign
-    order - warned with an alert key, never inserted."""
+    """#429: a well-formed UUID clientOrderId naming no signal is foreign or
+    unattributed - alerted with an alert key at ERROR severity, never
+    inserted."""
     import logging
 
     database = isolated_db[0]
@@ -6626,13 +6627,13 @@ def test_a_fill_for_a_uuid_unknown_to_the_db_is_not_booked(
     signal_id = "66666666-6666-4666-8666-666666666666"
     event = _order_fill_event(signal_id=signal_id, executed_volume=500_000)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.ERROR):
         asyncio.run(adapter._persist_execution_event(event))
 
     assert _rows(database) == []
-    warnings = _foreign_fill_warnings(caplog)
-    assert len(warnings) == 1
-    data = warnings[0].data
+    errors = _foreign_fill_errors(caplog)
+    assert len(errors) == 1
+    data = errors[0].data
     assert data["client_order_id"] == signal_id
     assert data["alert"] == "foreign_order_fill_not_booked"
     assert data["alert_key"]
@@ -6677,8 +6678,55 @@ def test_a_fill_for_another_accounts_signal_is_not_booked(
         executed_volume=500_000,
     )
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.ERROR):
         asyncio.run(adapter._persist_execution_event(event))
 
     assert _rows(database) == []
-    assert len(_foreign_fill_warnings(caplog)) == 1
+    assert len(_foreign_fill_errors(caplog)) == 1
+
+
+def _foreign_deal_fill_event(*, signal_id: str, deal_id: int):
+    """A deal-level foreign fill: the dedupe key is the broker deal id."""
+    return SimpleNamespace(
+        executionType=1,
+        order=SimpleNamespace(
+            orderId=45678,
+            clientOrderId=signal_id,
+            executedVolume=500_000,
+            utcLastUpdateTimestamp=1_700_000_000_000,
+        ),
+        deal=SimpleNamespace(
+            dealId=deal_id,
+            orderId=45678,
+            symbolId=1,
+            filledVolume=500_000,
+            executionPrice=1.2345,
+            executionTimestamp=1_700_000_000_000,
+            commission=0.0,
+        ),
+        HasField=lambda field: field in {"order", "deal"},
+    )
+
+
+def test_a_foreign_deal_fill_redelivery_alerts_once_per_deal(
+    isolated_db, caplog
+) -> None:
+    """#429: cTrader dedupes foreign fills per deal, not per order - a
+    redelivered deal alerts once and the log carries the deal id."""
+    import logging
+
+    database = isolated_db[0]
+    adapter = _execution_adapter()
+    signal_id = "88888888-8888-4888-8888-888888888888"
+    event = _foreign_deal_fill_event(signal_id=signal_id, deal_id=9001)
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    errors = _foreign_fill_errors(caplog)
+    assert len(errors) == 1
+    data = errors[0].data
+    assert data["deal_id"] == 9001
+    assert data["alert_key"] == "foreign-fill:acc-1:deal:9001"

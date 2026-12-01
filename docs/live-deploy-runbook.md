@@ -1533,16 +1533,39 @@ fills that name a signal this daemon must never book: the
 `live_executions` foreign key only ever stopped the *unknown* case, and
 nothing stopped the *other account's* case.
 
-Such a fill is not inserted. The adapter logs one `WARNING` per broker
-order — `"fill for an unknown signal (foreign order), not booked"` with
-`alert: "foreign_order_fill_not_booked"` and a stable
-`alert_key: "foreign-fill:<account>:<order>"` in the log `data` — and flags
+Such a fill is not inserted. The adapter logs one `ERROR` per dedupe id —
+`"fill for a signal not owned by this account (foreign or unattributed order),
+not booked"` with `alert: "foreign_order_fill_not_booked"` and a stable
+`alert_key: "foreign-fill:<account>:<dedupe-id>"` in the log `data` — and flags
 the account `ledger_reconciliation_required` (`cause`
 `alpaca_foreign_order_fill` / `ctrader_foreign_order_fill`), because the
-broker position the fill created still has no ledger explanation. Repeated
-deliveries of the same order warn once per process. Investigate the other
-process or the mis-pointed client order id; the flag clears through the
-normal reconciliation flow once the position is explained.
+broker position the fill created still has no ledger explanation. Alpaca
+dedupes and keys per broker order id; cTrader dedupes and keys per deal when
+the event carries one (`deal:<id>`), otherwise per order/client id. The ERROR
+is deliberate: the stream cannot tell a foreign fill apart from an own fill
+whose registration was lost (#350 S1). Repeated deliveries of the same deal or
+order alert once per process. Investigate the other process or the mis-pointed
+client order id.
+
+The flag does **not** clear automatically: a foreign fill is never booked, so
+nothing writes `ledger_reconciliation_resolved`. After reconciling the broker
+position by hand, resolve it with
+`uv run python -m scripts.live_loss_breaker resolve-ledger-flag --account
+<account> --symbol <SYMBOL> --note "reconciled vs statement"`
+(`scripts/live_loss_breaker.py::_cmd_resolve_ledger_flag`). Until it is
+resolved, `live_runner/loss_breaker.py::account_deployment_trading_pnls`
+treats the account's deployment P&L as unmeasurable and the loss breaker fails
+closed for the account (`loss_breaker_pnl_unmeasurable`).
+
+Two own-fill cases can look unattributable here. A deployment re-pointed with
+`shared/database.py::update_live_deployment_account` while the old account
+still has an open position or resting protective legs keeps that exposure on
+the old account, but the signal row now names the new account; the old
+account's later fills are refused and flagged rather than booked into a
+deployment that lives elsewhere. Also, `live_runner/test_signal_trigger.py::_run`
+builds `AlpacaLiveAdapter` with `account_id=deployment_id`; it only submits
+today, but that is not the broker account id, so do not use it to exercise
+stream attribution.
 
 ## cTrader close fills attributed by broker order id
 

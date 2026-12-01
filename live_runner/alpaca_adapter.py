@@ -1520,10 +1520,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # Broker order ids of flatten fills already flagged
         # ``ledger_reconciliation_required`` this process (dedupe).
         self._flatten_fills_flagged: set[str] = set()
-        # Broker order ids of foreign-order fills already warned this
-        # process (#429): a second process trading the same account redelivers
-        # its fills, and one WARNING per order is enough.
-        self._foreign_fill_warned_order_ids: set[str] = set()
+        # Broker order ids of foreign-or-unattributed fills already alerted
+        # this process (#429): a second process trading the same account
+        # redelivers its fills, and one ERROR per order is enough.
+        self._foreign_fill_alerted_order_ids: set[str] = set()
         # The earliest crypto fill is fixed history once found: the FILL-history scan behind
         # ``backfill_commissions`` runs once and later passes answer from this cache
         # instead of re-paging up to ``MAX_ACTIVITY_PAGES`` requests every pass. Only a found
@@ -1856,7 +1856,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             },
         )
 
-    def _warn_foreign_order_fill(
+    def _alert_foreign_order_fill(
         self,
         order: Any,
         *,
@@ -1869,11 +1869,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         id persisted under another account's deployment - produces fills this
         daemon must never book: the ``live_executions`` foreign key used to be
         the only thing stopping the unknown case, and nothing stopped the
-        other-account one. The fill is not inserted; the account is flagged
-        for reconciliation (the broker position no ledger explains) and one
-        WARNING per broker order id per process carries a stable alert key.
+        other-account one. The stream cannot tell that apart from an own fill
+        whose registration was lost, so this keeps the unattributed ERROR
+        severity (#350 S1): the fill is not inserted, the account is flagged
+        for reconciliation (the broker position no ledger explains), and one
+        ERROR per broker order id per process carries a stable alert key.
         """
-        if broker_order_id in self._foreign_fill_warned_order_ids:
+        if broker_order_id in self._foreign_fill_alerted_order_ids:
             return
         symbol = _order_symbol(order)
         flag_live_ledger_reconciliation(
@@ -1886,11 +1888,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "order_type": _order_type(order),
             },
         )
-        # Marked only AFTER the audit write lands: a failed flag must not
-        # suppress the reconciliation alert for the rest of the process.
-        self._foreign_fill_warned_order_ids.add(broker_order_id)
-        logger.warning(
-            "fill for an unknown signal (foreign order), not booked",
+        self._foreign_fill_alerted_order_ids.add(broker_order_id)
+        logger.error(
+            "fill for a signal not owned by this account (foreign or "
+            "unattributed order), not booked",
             extra={
                 "data": {
                     "account_id": self.account_id,
@@ -6580,9 +6581,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         get_order = getattr(client, "get_order_by_id", None)
         if not callable(get_order):
             return False
+        # Fail closed: a read that raises proves nothing.
         try:
             order = await asyncio.to_thread(get_order, order_id)
-        except Exception:  # fail closed: a read that raises proves nothing  # except-kind: money-decision
+        except Exception:  # except-kind: money-decision
             return False
         if _order_status(order) not in _GONE_WITHOUT_EXECUTING:
             return False
@@ -7179,7 +7181,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         event=event,
                     )
                     return
-                self._warn_foreign_order_fill(
+                self._alert_foreign_order_fill(
                     order,
                     client_order_id=client_order_id,
                     broker_order_id=broker_order_id,

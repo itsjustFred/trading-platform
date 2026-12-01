@@ -921,6 +921,28 @@ def test_active_internal_db_row_opted_in_does_not_warn_no_runner(isolated_db) ->
     assert not any("will never trade" in w for w in report.warnings), report.warnings
 
 
+def test_uppercase_internal_signal_source_type_rehydrates_like_the_daemon(
+    isolated_db,
+) -> None:
+    """#429: ``to_live_deployment`` lowercases the stored type, so an
+    ``INTERNAL`` row is still the opted-in internal deployment the daemon
+    trades - not a validation failure that falls back to 'will never trade'."""
+    database = isolated_db[0]
+    _seed(
+        database,
+        strategy="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+    with sqlite3.connect(database.DB_PATH) as connection:
+        connection.execute(
+            "UPDATE live_deployments SET signal_source_type = 'INTERNAL'"
+        )
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
 def test_active_internal_db_row_without_opt_in_warns_the_runner_reason(
     isolated_db,
 ) -> None:

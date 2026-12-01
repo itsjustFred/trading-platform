@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from pydantic import ValidationError
+
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
     KNOWN_SIGNAL_SOURCES,
@@ -28,7 +30,7 @@ from live_runner.deployment_policy import (
     untradeable_signal_source_reason,
 )
 from shared.constants import normalize_symbols, normalize_timeframe
-from shared.database import sqlite_url_file
+from shared.database import LiveDeploymentModel, sqlite_url_file
 from shared.models import LiveDeploymentConfig
 
 #: (strategy_name, account_id): how a YAML deployment and a DB row are matched.
@@ -256,27 +258,25 @@ def _load_settings(raw: Any) -> dict[str, Any]:
 def _row_as_config(row: DbDeploymentRow) -> LiveDeploymentConfig | None:
     """The ACTIVE DB row rehydrated the way the daemon reads it, or ``None``.
 
-    Built through the stored-row context so a retired ``discord`` type still
-    validates; ``None`` falls back to the source-level reason.
+    Built through ``LiveDeploymentModel.to_live_deployment`` so the stored-row
+    normalisation (lowercased source type, ``signal_source`` fallback,
+    retired-source tolerance) cannot drift from the daemon's. ``None`` falls
+    back to the source-level reason.
     """
-    from shared.models import STORED_ROW_CONTEXT
-
     try:
-        return LiveDeploymentConfig.model_validate(
-            {
-                "id": row.id,
-                "strategy_name": row.strategy_name,
-                "account_id": row.account_id,
-                "symbols": list(row.symbols),
-                "timeframe": row.timeframe,
-                "status": "ACTIVE",
-                "signal_source": row.signal_source or "internal",
-                "signal_source_type": row.signal_source_type or "internal",
-                "settings": dict(row.settings),
-            },
-            context={STORED_ROW_CONTEXT: True},
-        )
-    except Exception:  # except-kind: money-decision
+        return LiveDeploymentModel(
+            id=row.id,
+            strategy_name=row.strategy_name,
+            account_id=row.account_id,
+            symbols_json=list(row.symbols),
+            timeframe=row.timeframe,
+            status="ACTIVE",
+            signal_source=row.signal_source,
+            signal_source_type=row.signal_source_type,
+            signal_source_id=row.signal_source_id,
+            settings_json=dict(row.settings),
+        ).to_live_deployment()
+    except ValidationError:
         return None
 
 

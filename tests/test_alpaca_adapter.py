@@ -5474,12 +5474,8 @@ def test_flatten_fill_arriving_before_the_order_id_is_remembered(
     )
 
 
-def test_an_unknown_order_fill_is_a_foreign_order_not_booked(
-    monkeypatch, caplog
-) -> None:
-    """Only remembered flatten ids are excused; anything else is a foreign
-    order (#429): warned once per broker order id, flagged for reconciliation,
-    never inserted."""
+def test_an_unknown_order_fill_still_flags_unattributed(monkeypatch, caplog) -> None:
+    """Only remembered flatten ids are excused; anything else still alerts."""
     client = _FakeTradingClient(positions=[])
     adapter = _adapter(client)
     flagged: list[dict] = []
@@ -5504,22 +5500,22 @@ def test_an_unknown_order_fill_is_a_foreign_order_not_booked(
         qty=1.0,
     )
 
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("ERROR"):
         asyncio.run(adapter._on_trade_update(update))
-        asyncio.run(adapter._on_trade_update(update))  # redelivery warns once
+        asyncio.run(adapter._on_trade_update(update))  # redelivery alerts once
 
     assert flagged
     assert flagged[0]["cause"] == "alpaca_foreign_order_fill"
-    warnings = [
+    errors = [
         record
         for record in caplog.records
-        if record.levelname == "WARNING"
-        and "foreign order" in record.message
+        if record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.message
     ]
-    assert len(warnings) == 1
-    assert warnings[0].data["broker_order_id"] == order_id
-    assert warnings[0].data["client_order_id"] == client_order_id
-    assert warnings[0].data["alert"] == "foreign_order_fill_not_booked"
+    assert len(errors) == 1
+    assert errors[0].data["broker_order_id"] == order_id
+    assert errors[0].data["client_order_id"] == client_order_id
+    assert errors[0].data["alert"] == "foreign_order_fill_not_booked"
 
 
 def test_recovery_task_holds_account_lock_then_book_lock(monkeypatch) -> None:
@@ -5916,20 +5912,20 @@ def _unknown_uuid_fill(
 def _assert_unattributed_fill(
     monkeypatch, caplog, adapter: AlpacaLiveAdapter, update: SimpleNamespace
 ) -> None:
-    """The fill must be flagged for reconciliation as a foreign order (#429),
-    not a flatten WARNING and not booked."""
+    """The fill must raise the unattributed ERROR, not a flatten WARNING."""
     flagged: list[dict] = []
     monkeypatch.setattr(
         alpaca_module,
         "flag_live_ledger_reconciliation",
         lambda **kwargs: flagged.append(kwargs) or {},
     )
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("ERROR"):
         asyncio.run(adapter._on_trade_update(update))
     assert flagged
     assert flagged[0]["cause"] == "alpaca_foreign_order_fill"
     assert any(
-        record.levelname == "WARNING" and "foreign order" in record.message
+        record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.message
         for record in caplog.records
     )
 
@@ -5941,8 +5937,7 @@ def test_in_flight_match_rejects_a_fill_on_the_wrong_side(
 
     The marker records the reducing side (``sell`` for a long position); a
     ``buy`` market fill - an operator's manual order, a lost-registration
-    entry - is not the flatten's fill and takes the foreign-order warning
-    (#350 S1, reclassified by #429).
+    entry - must keep the unattributed ERROR severity (#350 S1).
     """
     adapter = _adapter(_FakeTradingClient(positions=[]))
     adapter._flatten_in_flight["AAPL"] = (time.monotonic(), "sell")
@@ -5961,8 +5956,7 @@ def test_in_flight_match_rejects_a_non_market_fill(
     """A resting ``stop`` fill during the window is not the flatten's fill.
 
     ``close_position`` only ever submits market orders; a same-side stop
-    fill is somebody else's order and takes the foreign-order warning
-    (#350 S1, reclassified by #429).
+    fill is somebody else's order and keeps the unattributed ERROR (#350 S1).
     """
     adapter = _adapter(_FakeTradingClient(positions=[]))
     adapter._flatten_in_flight["AAPL"] = (time.monotonic(), "sell")
@@ -5981,8 +5975,7 @@ def test_in_flight_match_rejects_a_fill_past_the_ttl(
     """A marker older than the TTL no longer lends attribution (#350 S1).
 
     The window exists only to cover the submit/remember race; a same-symbol
-    market fill long after it is unrelated and takes the foreign-order
-    warning (#350 S1, reclassified by #429).
+    market fill long after it is unrelated and must stay an ERROR.
     """
     adapter = _adapter(_FakeTradingClient(positions=[]))
     adapter._flatten_in_flight["AAPL"] = (

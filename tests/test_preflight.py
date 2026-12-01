@@ -117,7 +117,9 @@ ALPACA_API_KEY=test_key
 ALPACA_SECRET_KEY=test_secret
 ALPACA_PAPER=true
 """)
-        result = run_live_preflight(config, accounts_env_path=accounts_env, check_connectivity=False)
+        result = run_live_preflight(
+            config, accounts_env_path=accounts_env, check_connectivity=False
+        )
         assert result.ok is True
         assert result.accounts[0].ok is True
         assert result.accounts[0].paper is True
@@ -253,10 +255,6 @@ def test_non_active_non_discord_deployment_does_not_warn():
     assert warnings == []
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def test_active_opted_in_internal_deployment_does_not_warn():
     """#429: an ACTIVE internal deployment the strategy runner covers is not
     untradeable - the YAML preflight sees the opt-in in ``settings`` and must
@@ -305,3 +303,7 @@ def test_active_internal_deployment_without_opt_in_warns_the_runner_reason():
     assert len(warnings) == 1
     assert "internal_runner_enabled" in warnings[0]
     assert "will never trade" in warnings[0]
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
