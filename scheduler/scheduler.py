@@ -18,7 +18,7 @@ from shared.database import (
     update_service_status,
     upsert_background_task_record,
 )
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.models import Service, ServiceStatus, ServiceType
 from shared.sentry import capture_exception
 
@@ -43,6 +43,10 @@ class ServiceScheduler:
     async def start(self) -> None:
         if self._started:
             return
+        # ``get_logger`` creates the file lazily now (G28); the scheduler runs
+        # inside the daemon today, but an embedder starting it standalone gets
+        # the same fail-fast on a bad LOG_DIR the eager handler gave.
+        ensure_log_dir()
         from apscheduler.events import EVENT_JOB_MISSED
 
         # B2: misfire alarm — a missed run logs loudly instead of vanishing
