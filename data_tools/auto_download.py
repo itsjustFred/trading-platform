@@ -576,6 +576,12 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
     # should believe.
     if normalized in _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS:
         return _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS[normalized]
+    if normalized in ("mn1", "monthly"):
+        # ``mn1`` is a unit-first store label like ``s1``/``tick``, so the
+        # numeric-prefix regex below cannot express it. Its nominal spacing
+        # is the same 30-day surrogate ``TIMEFRAME_MINUTES`` uses for
+        # coverage math - never a bar length, since months vary 28-31 days.
+        return MN1_NOMINAL_MINUTES / 1440.0
     match = re.match(r"^(\d+(?:\.\d+)?)\s*([a-z]+)$", normalized)
     if match is None:
         return 1.0

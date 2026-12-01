@@ -1137,6 +1137,11 @@ def test_nominal_days_scales_by_the_numeric_prefix():
     assert timeframe_nominal_days("5m") == pytest.approx(5 / 1440)
     assert timeframe_nominal_days("4h") == pytest.approx(4 / 24)
     assert timeframe_nominal_days("2d") == 2.0
+    # ``mn1``/``monthly`` are unit-first store labels like ``s1``/``tick``:
+    # without a branch they fell through to the 1.0-day fallback, sizing a
+    # ~30-day bar as one day so every month read as a giant hole (#488).
+    assert timeframe_nominal_days("mn1") == pytest.approx(30.0)
+    assert timeframe_nominal_days("monthly") == pytest.approx(30.0)
     # Unparseable input falls back to daily rather than raising.
     assert timeframe_nominal_days("nonsense") == 1.0
     assert timeframe_nominal_days("") == 1.0
