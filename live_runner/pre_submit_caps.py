@@ -3,12 +3,16 @@
 Sizing bugs have shipped before (cTrader ~1000x too large, #146; a 100x-off
 fallback scale, #184). Every gate upstream of this point is part of, or fed by,
 the sizing path; this module is the independent check that runs after sizing,
-after the submission claim, and immediately before ``adapter.submit_order``.
+after the submission claim, and just before ``adapter.submit_order`` - the
+entry-only halt re-check runs between the two.
 It is wired into the daemon's two submit chokepoints (``submit_order_with_risk``
-and ``_prepare_claim_and_submit_signal``); the direct ``adapter.submit_order``
-calls in ``scripts/live_smoke.py`` (:596 entry, :1481 close) and
+and ``_prepare_claim_and_submit_signal``); the direct order calls in
+``scripts/live_smoke.py`` (``_ctrader_order_worker`` entry,
+``_alpaca_roundtrip_check`` entry, ``_close_filled_alpaca_position`` close and
+the cTrader ``ProtoOAClosePositionReq`` closes) and
 ``live_runner/test_signal_trigger.py`` bypass it, while live_smoke's own
-``submit_order_with_risk`` calls (:702, :1130, :1570) do run the caps.
+``submit_order_with_risk`` call in ``_ctrader_strategy_e2e_worker`` does run
+the caps.
 
 Only the broker facts are re-derived here — the live quote (with its freshness
 checked against ``max_entry_quote_age_seconds``), the pip value and the
@@ -578,8 +582,10 @@ async def enforce_pre_submit_caps(
 ) -> float:
     """Check the hard caps; return the quantity that may be submitted.
 
-    Runs after sizing and the submission claim, immediately before the
-    broker call. ``qty`` is the binding quantity the adapter will submit.
+    Runs after sizing and the submission claim, just before the broker
+    call - the entry-only halt re-check runs between this and
+    ``adapter.submit_order``. ``qty`` is the binding quantity the adapter
+    will submit.
     ``risk_config`` is the deployment's :class:`RiskConfig` — the caller
     resolves it so this module never re-reads sizing policy.
 

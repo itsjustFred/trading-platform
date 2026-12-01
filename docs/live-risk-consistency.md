@@ -13,7 +13,7 @@ removed.
 | `risk/engine.py` | Backtest risk engine | Complete `RiskEngine` class with a configurable `RiskConfig` |
 | `risk/live.py` | Live levels and gate rules | `resolve_live_levels()` (the only entry/SL/TP resolver), `entry_gate_settings()`, `entry_deviation_sl_fraction()`; no sizing |
 | `live_runner/daemon.py` | Live sizing and submission | `size_live_signal_for_submission()` (the only live sizing entry point) / `prepare_order_with_risk()`: sizing with the deployment's `RiskConfig` through `RiskEngine`, levels from `resolve_live_levels()`, entry-deviation gate |
-| `live_runner/entry_gate.py::EntryGate` | Ordered entry gate (G27) | `check()`: the entry checks above as named steps in fixed order (`pre_broker` phase), plus `check_halt_recheck()`/`check_pre_submit_caps()` (`post_broker` phase) at their original await points; exits never reach it |
+| `live_runner/entry_gate.py::EntryGate` | Ordered entry gate (G27) | `check()`: the entry checks above as named steps in fixed order (`pre_broker` phase), plus `check_halt_recheck()`/`check_pre_submit_caps()` (`post_broker` phase) at their await points — including a halt re-check directly before `adapter.submit_order()`, after the caps; exits never reach it |
 
 ## Critical Differences
 
@@ -258,8 +258,9 @@ gedeutet.
 ## Pre-Submit-Hart-Caps (#302)
 
 `live_runner/pre_submit_caps.py::enforce_pre_submit_caps()` ist die letzte
-Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
-Submission-Claim, unmittelbar vor `adapter.submit_order()`. Sie wird an beiden
+Cap-Prüfung vor dem Broker-Submit der Daemon-Pfade — nach dem Sizing, nach dem
+Submission-Claim; danach läuft der entries-only Halt-Recheck, dann
+`adapter.submit_order()`. Sie wird an beiden
 Submit-Chokepoints aufgerufen (`submit_order_with_risk()` und der Discord-
 Dispatch in `_prepare_claim_and_submit_signal()`). Innerhalb von
 `scripts/live_smoke.py` laufen nur die direkten Order-Calls an den Caps

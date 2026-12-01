@@ -1390,6 +1390,39 @@ def test_a_halt_refusal_after_the_claim_records_a_decision(
     )
 
 
+def test_a_halt_refusal_before_submit_records_a_decision(
+    isolated_db_sandbox, account, monkeypatch, decision_archive
+) -> None:
+    """Site 4: the pre-submit halt re-check refuses and releases the lease.
+
+    The halt lands while the pre-submit caps are reading broker facts -
+    after the post-claim re-check already passed - so only the re-check
+    directly before ``adapter.submit_order`` sees it. The refusal is
+    recorded exactly like the post-claim one: lease released, rejection
+    persisted, ``halt_refused`` decision record, REFUSED outcome.
+    """
+    import live_runner.daemon as daemon
+
+    real_caps = daemon.enforce_pre_submit_caps
+
+    async def _caps(*args: Any, **kwargs: Any) -> Any:
+        set_live_kill_switch(account, "entries", actor="operator")
+        return await real_caps(*args, **kwargs)
+
+    def _arrange() -> dict:
+        monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+        return {}
+
+    _check_halt_refusal_records_decision(
+        account,
+        monkeypatch,
+        decision_archive,
+        mode="entries",
+        expected_events=["claimed", "released"],
+        arrange=_arrange,
+    )
+
+
 def test_a_loss_breaker_refusal_records_a_decision(
     isolated_db_sandbox, account, monkeypatch, decision_archive
 ) -> None:
