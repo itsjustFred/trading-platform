@@ -16,7 +16,6 @@ import tempfile
 import threading
 import time
 import traceback
-import types
 import uuid
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, suppress
@@ -235,94 +234,6 @@ from viewer import state as _viewer_state
 from viewer.tasks import recovery as _task_recovery
 from viewer.utils import safe_float as _safe_float
 from viewer.utils import serialize_live_timestamp as _serialize_live_timestamp
-
-# Names that moved to ``viewer.state`` and stay reachable as
-# ``viewer.main._X`` for reads and writes. Keep in sync with the globals
-# defined in ``viewer/state.py`` — state-internal helpers (``_main``, the
-# broker classes' collaborators) are deliberately not delegated.
-_STATE_DELEGATED_NAMES = frozenset(
-    {
-        "_JSON_MIGRATION_STATUS",
-        "_JSON_MIGRATION_STATUS_LOCK",
-        "_DaemonThreadPoolExecutor",
-        "_BACKGROUND_PREWARM_EXECUTOR",
-        "_DATA_VIEWS_CACHE",
-        "_DATA_VIEWS_CACHE_LOCK",
-        "_DATA_VIEWS_PREWARM_DONE",
-        "_LIVE_ACCOUNTS_CACHE",
-        "_LIVE_ACCOUNTS_CACHE_LOCK",
-        "_LIVE_ACCOUNTS_CACHE_TTL_SECONDS",
-        "_STRATEGIES_CACHE",
-        "_STRATEGIES_CACHE_LOCK",
-        "_STRATEGIES_CACHE_TTL_SECONDS",
-        "_LIVE_WS_QUEUE_MAX_SIZE",
-        "_BACKTEST_META_CACHE",
-        "_BACKTEST_META_CACHE_LOCK",
-        "_BACKTEST_META_CACHE_SOURCE_MTIME_NS",
-        "_BACKTEST_EQUITY_PREVIEW_CACHE",
-        "_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK",
-        "_PORTFOLIO_META_CACHE",
-        "_PORTFOLIO_META_CACHE_LOCK",
-        "_PORTFOLIO_META_CACHE_WARMED",
-        "_TASK_CACHE_HYDRATION_LOCK",
-        "_TASK_CACHE_HYDRATED",
-        "_TASK_STATUS_WEIGHTS",
-        "_LiveStreamTopicState",
-        "_stable_payload_signature",
-        "_LiveStreamBroker",
-        "_LIVE_STREAM_BROKER",
-        "_COALESCED_CLEANUP_ATTEMPTS",
-        "_COALESCED_CLEANUP_EXHAUSTED",
-        "_COALESCED_CLEANUP_MAX_ATTEMPTS",
-        "_COALESCED_CLEANUP_MAX_ENTRIES",
-        "_COALESCED_CLEANUP_ORDER",
-        "_COALESCED_CLEANUP_PENDING",
-        "_COALESCED_CLEANUP_STATE_LOCK",
-        "_LEGACY_HOOKS_INSTALLED",
-    }
-)
-
-
-def __getattr__(name: str) -> Any:
-    """Delegate moved process-state globals to ``viewer.state``.
-
-    Read-compat shim for ``viewer.main._X`` references that predate the move
-    to ``viewer/state.py`` (tests, the conftest runtime-state reset). Only
-    names in ``_STATE_DELEGATED_NAMES`` delegate; writes to those names are
-    forwarded to ``viewer.state`` by the module ``__setattr__`` installed
-    below, so ``viewer.main._X = ...`` updates the shared state instead of
-    shadowing it.
-    """
-    if name in _STATE_DELEGATED_NAMES:
-        return getattr(_viewer_state, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-class _ViewerMainModule(types.ModuleType):
-    """Module type that writes state-backed globals through to ``viewer.state``.
-
-    ``viewer.main._X = ...`` for a name in ``_STATE_DELEGATED_NAMES`` forwards
-    the write, preserving the pre-move monkeypatch semantics. Every other
-    name is set on ``viewer.main`` normally.
-    """
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in _STATE_DELEGATED_NAMES:
-            setattr(_viewer_state, name, value)
-            return
-        super().__setattr__(name, value)
-
-    def __delattr__(self, name: str) -> None:
-        if name in _STATE_DELEGATED_NAMES:
-            delattr(_viewer_state, name)
-            return
-        super().__delattr__(name)
-
-
-# Load-bearing: replacing the module class is what installs ``__setattr__``
-# write-forwarding. Removing it silently restores shadow-on-write behaviour.
-sys.modules[__name__].__class__ = _ViewerMainModule
-
 
 initialize_sentry(
     "viewer",

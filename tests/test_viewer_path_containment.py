@@ -73,6 +73,7 @@ def _write_store_ohlcv(
 def security_client(monkeypatch, tmp_path) -> TestClient:
     """Viewer client with DATA_DIR pointed at an isolated tmp tree."""
     import viewer.main as viewer_app_module
+    import viewer.state as state_module
     from viewer import core as legacy_module
 
     for module in (viewer_app_module, legacy_module):
@@ -84,7 +85,7 @@ def security_client(monkeypatch, tmp_path) -> TestClient:
         monkeypatch.setattr(module, "PORTFOLIOS_DIR", tmp_path / "portfolios")
 
     viewer_app_module.DATA_TASKS.clear()
-    viewer_app_module._COALESCED_CLEANUP_PENDING.clear()
+    state_module._COALESCED_CLEANUP_PENDING.clear()
     return TestClient(viewer_app_module.app)
 
 

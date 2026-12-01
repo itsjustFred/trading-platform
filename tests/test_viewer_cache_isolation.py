@@ -11,34 +11,34 @@ def _poison_viewer_state() -> None:
     from viewer import core as legacy
 
     far_future = time.monotonic() + 3600
-    with m._STRATEGIES_CACHE_LOCK:
-        m._STRATEGIES_CACHE["payload"] = [{"strategy": "poison"}]
-        m._STRATEGIES_CACHE["expires_at"] = far_future
-    with m._LIVE_ACCOUNTS_CACHE_LOCK:
-        m._LIVE_ACCOUNTS_CACHE["expires_at"] = far_future
-        m._LIVE_ACCOUNTS_CACHE["payload"] = [{"account": "poison"}]
-        m._LIVE_ACCOUNTS_CACHE["provider_marker"] = "poison"
-    with m._BACKTEST_META_CACHE_LOCK:
-        m._BACKTEST_META_CACHE["poison"] = {"id": "poison"}
+    with state_module._STRATEGIES_CACHE_LOCK:
+        state_module._STRATEGIES_CACHE["payload"] = [{"strategy": "poison"}]
+        state_module._STRATEGIES_CACHE["expires_at"] = far_future
+    with state_module._LIVE_ACCOUNTS_CACHE_LOCK:
+        state_module._LIVE_ACCOUNTS_CACHE["expires_at"] = far_future
+        state_module._LIVE_ACCOUNTS_CACHE["payload"] = [{"account": "poison"}]
+        state_module._LIVE_ACCOUNTS_CACHE["provider_marker"] = "poison"
+    with state_module._BACKTEST_META_CACHE_LOCK:
+        state_module._BACKTEST_META_CACHE["poison"] = {"id": "poison"}
         state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 12345
-    with m._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        m._BACKTEST_EQUITY_PREVIEW_CACHE[("poison", 50)] = [1.0, 2.0]
-    with m._PORTFOLIO_META_CACHE_LOCK:
-        m._PORTFOLIO_META_CACHE["poison"] = {"id": "poison"}
+    with state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        state_module._BACKTEST_EQUITY_PREVIEW_CACHE[("poison", 50)] = [1.0, 2.0]
+    with state_module._PORTFOLIO_META_CACHE_LOCK:
+        state_module._PORTFOLIO_META_CACHE["poison"] = {"id": "poison"}
         state_module._PORTFOLIO_META_CACHE_WARMED = True
-    with m._TASK_CACHE_HYDRATION_LOCK:
+    with state_module._TASK_CACHE_HYDRATION_LOCK:
         state_module._TASK_CACHE_HYDRATED = True
-    with m._DATA_VIEWS_CACHE_LOCK:
-        m._DATA_VIEWS_CACHE["key"] = "poison"
-        m._DATA_VIEWS_CACHE["overview_categories"] = ["poison"]
+    with state_module._DATA_VIEWS_CACHE_LOCK:
+        state_module._DATA_VIEWS_CACHE["key"] = "poison"
+        state_module._DATA_VIEWS_CACHE["overview_categories"] = ["poison"]
         state_module._DATA_VIEWS_PREWARM_DONE = True
     with m.DATA_TASKS_LOCK:
         m.DATA_TASKS["poison"] = {"status": "poison"}
-    with m._COALESCED_CLEANUP_STATE_LOCK:
-        m._COALESCED_CLEANUP_PENDING.add("poison")
-        m._COALESCED_CLEANUP_ORDER.append("poison")
-        m._COALESCED_CLEANUP_ATTEMPTS["poison"] = 3
-        m._COALESCED_CLEANUP_EXHAUSTED.add("poison")
+    with state_module._COALESCED_CLEANUP_STATE_LOCK:
+        state_module._COALESCED_CLEANUP_PENDING.add("poison")
+        state_module._COALESCED_CLEANUP_ORDER.append("poison")
+        state_module._COALESCED_CLEANUP_ATTEMPTS["poison"] = 3
+        state_module._COALESCED_CLEANUP_EXHAUSTED.add("poison")
     with legacy._OHLCV_DF_CACHE_LOCK:
         legacy._OHLCV_DF_CACHE["poison"] = (None, 0, None)
 
@@ -51,35 +51,36 @@ def _assert_viewer_state_clean() -> None:
     least not in the future).
     """
     import viewer.main as m
+    import viewer.state as state_module
     from viewer import core as legacy
 
     now = time.monotonic()
-    with m._STRATEGIES_CACHE_LOCK:
-        assert m._STRATEGIES_CACHE["payload"] == []
-        assert m._STRATEGIES_CACHE["expires_at"] <= now
-    with m._LIVE_ACCOUNTS_CACHE_LOCK:
-        assert m._LIVE_ACCOUNTS_CACHE["payload"] == []
-        assert m._LIVE_ACCOUNTS_CACHE["provider_marker"] is None
-        assert m._LIVE_ACCOUNTS_CACHE["expires_at"] <= now
-    with m._BACKTEST_META_CACHE_LOCK:
-        assert m._BACKTEST_META_CACHE == {}
-        assert m._BACKTEST_META_CACHE_SOURCE_MTIME_NS == 0
-    with m._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        assert m._BACKTEST_EQUITY_PREVIEW_CACHE == {}
-    with m._PORTFOLIO_META_CACHE_LOCK:
-        assert m._PORTFOLIO_META_CACHE == {}
-        assert m._PORTFOLIO_META_CACHE_WARMED is False
-    assert m._TASK_CACHE_HYDRATED is False
-    with m._DATA_VIEWS_CACHE_LOCK:
-        assert m._DATA_VIEWS_CACHE["key"] is None
-        assert m._DATA_VIEWS_PREWARM_DONE is False
+    with state_module._STRATEGIES_CACHE_LOCK:
+        assert state_module._STRATEGIES_CACHE["payload"] == []
+        assert state_module._STRATEGIES_CACHE["expires_at"] <= now
+    with state_module._LIVE_ACCOUNTS_CACHE_LOCK:
+        assert state_module._LIVE_ACCOUNTS_CACHE["payload"] == []
+        assert state_module._LIVE_ACCOUNTS_CACHE["provider_marker"] is None
+        assert state_module._LIVE_ACCOUNTS_CACHE["expires_at"] <= now
+    with state_module._BACKTEST_META_CACHE_LOCK:
+        assert state_module._BACKTEST_META_CACHE == {}
+        assert state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS == 0
+    with state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        assert state_module._BACKTEST_EQUITY_PREVIEW_CACHE == {}
+    with state_module._PORTFOLIO_META_CACHE_LOCK:
+        assert state_module._PORTFOLIO_META_CACHE == {}
+        assert state_module._PORTFOLIO_META_CACHE_WARMED is False
+    assert state_module._TASK_CACHE_HYDRATED is False
+    with state_module._DATA_VIEWS_CACHE_LOCK:
+        assert state_module._DATA_VIEWS_CACHE["key"] is None
+        assert state_module._DATA_VIEWS_PREWARM_DONE is False
     with m.DATA_TASKS_LOCK:
         assert m.DATA_TASKS == {}
-    with m._COALESCED_CLEANUP_STATE_LOCK:
-        assert m._COALESCED_CLEANUP_PENDING == set()
-        assert m._COALESCED_CLEANUP_ORDER == []
-        assert m._COALESCED_CLEANUP_ATTEMPTS == {}
-        assert m._COALESCED_CLEANUP_EXHAUSTED == set()
+    with state_module._COALESCED_CLEANUP_STATE_LOCK:
+        assert state_module._COALESCED_CLEANUP_PENDING == set()
+        assert state_module._COALESCED_CLEANUP_ORDER == []
+        assert state_module._COALESCED_CLEANUP_ATTEMPTS == {}
+        assert state_module._COALESCED_CLEANUP_EXHAUSTED == set()
     with legacy._OHLCV_DF_CACHE_LOCK:
         assert legacy._OHLCV_DF_CACHE == {}
 
@@ -95,9 +96,9 @@ def test_reset_viewer_runtime_state_clears_every_cache():
 
     _poison_viewer_state()
     # Sanity: the poison landed (otherwise the clean assertions prove nothing).
-    import viewer.main as m
+    import viewer.state as state_module
 
-    assert m._STRATEGIES_CACHE["payload"] == [{"strategy": "poison"}]
+    assert state_module._STRATEGIES_CACHE["payload"] == [{"strategy": "poison"}]
     _reset_viewer_runtime_state()
     _assert_viewer_state_clean()
 

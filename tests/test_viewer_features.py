@@ -2090,7 +2090,7 @@ def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
     # Spy on the state lock itself: ``second_attempted`` must fire when the
     # second thread *attempts* the acquire — proving it was actually blocked
     # on the lock while the first writer held it, not merely scheduled late.
-    real_lock = viewer_app_module._COALESCED_CLEANUP_STATE_LOCK
+    real_lock = viewer_state_module._COALESCED_CLEANUP_STATE_LOCK
     second_attempted = threading.Event()
 
     class _AcquireSpyLock:
@@ -2224,6 +2224,7 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
     viewer_client, monkeypatch
 ):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     task_id = "task-provisional"
     with viewer_app_module.DATA_TASKS_LOCK:
@@ -2254,7 +2255,7 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
 
     assert delete_attempts == [task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
-    assert task_id in viewer_app_module._COALESCED_CLEANUP_PENDING
+    assert task_id in viewer_state_module._COALESCED_CLEANUP_PENDING
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -2274,21 +2275,22 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
         "delete_background_task_record",
         lambda value: delete_attempts.append(value) or True,
     )
-    viewer_app_module._COALESCED_CLEANUP_PENDING.clear()
-    viewer_app_module._COALESCED_CLEANUP_ORDER.clear()
-    viewer_app_module._COALESCED_CLEANUP_ATTEMPTS.clear()
+    viewer_state_module._COALESCED_CLEANUP_PENDING.clear()
+    viewer_state_module._COALESCED_CLEANUP_ORDER.clear()
+    viewer_state_module._COALESCED_CLEANUP_ATTEMPTS.clear()
 
     viewer_app_module._hydrate_task_cache_once(force=True)
 
     assert delete_attempts == [task_id, task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
-    assert task_id not in viewer_app_module._COALESCED_CLEANUP_PENDING
+    assert task_id not in viewer_state_module._COALESCED_CLEANUP_PENDING
 
 
 def test_coalesced_cleanup_exhaustion_is_terminal_across_restart(
     viewer_client, monkeypatch
 ):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     task_id = "task-exhausted-cleanup"
     delete_attempts: list[str] = []
@@ -2306,20 +2308,20 @@ def test_coalesced_cleanup_exhaustion_is_terminal_across_restart(
     )
 
     viewer_app_module._discard_coalesced_download_registration(task_id)
-    for _ in range(viewer_app_module._COALESCED_CLEANUP_MAX_ATTEMPTS - 1):
+    for _ in range(viewer_state_module._COALESCED_CLEANUP_MAX_ATTEMPTS - 1):
         viewer_app_module._retry_coalesced_cleanup(task_id)
 
     terminal = [record for record in persisted if record.get("status") == "cleanup_exhausted"]
     assert terminal
     assert terminal[-1]["config_json"]["coalesced_cleanup_exhausted"] is True
-    assert task_id in viewer_app_module._COALESCED_CLEANUP_EXHAUSTED
+    assert task_id in viewer_state_module._COALESCED_CLEANUP_EXHAUSTED
 
     with viewer_app_module.DATA_TASKS_LOCK:
         viewer_app_module.DATA_TASKS.clear()
-    viewer_app_module._COALESCED_CLEANUP_PENDING.clear()
-    viewer_app_module._COALESCED_CLEANUP_ORDER.clear()
-    viewer_app_module._COALESCED_CLEANUP_ATTEMPTS.clear()
-    viewer_app_module._COALESCED_CLEANUP_EXHAUSTED.clear()
+    viewer_state_module._COALESCED_CLEANUP_PENDING.clear()
+    viewer_state_module._COALESCED_CLEANUP_ORDER.clear()
+    viewer_state_module._COALESCED_CLEANUP_ATTEMPTS.clear()
+    viewer_state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
     delete_attempts.clear()
     monkeypatch.setattr(
         viewer_app_module,
@@ -2345,12 +2347,12 @@ def test_coalesced_cleanup_exhausted_memory_is_bounded(monkeypatch):
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_state_module, "_COALESCED_CLEANUP_MAX_ENTRIES", 2)
-    viewer_app_module._COALESCED_CLEANUP_EXHAUSTED.clear()
+    viewer_state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
     for index in range(3):
         viewer_app_module._remember_coalesced_cleanup_exhausted(f"exhausted-{index}")
 
-    assert len(viewer_app_module._COALESCED_CLEANUP_EXHAUSTED) == 2
-    viewer_app_module._COALESCED_CLEANUP_EXHAUSTED.clear()
+    assert len(viewer_state_module._COALESCED_CLEANUP_EXHAUSTED) == 2
+    viewer_state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
 
 
 def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeypatch):
@@ -2365,7 +2367,7 @@ def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeyp
             "kind": "data",
             "status": "starting",
         }
-        viewer_app_module._COALESCED_CLEANUP_PENDING.add(task_id)
+        viewer_state_module._COALESCED_CLEANUP_PENDING.add(task_id)
     monkeypatch.setattr(viewer_state_module, "_TASK_CACHE_HYDRATED", True)
     monkeypatch.setattr(
         viewer_app_module,
@@ -2376,7 +2378,7 @@ def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeyp
     assert viewer_app_module._hydrate_task_cache_once() == 0
     assert deleted == [task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
-    assert task_id not in viewer_app_module._COALESCED_CLEANUP_PENDING
+    assert task_id not in viewer_state_module._COALESCED_CLEANUP_PENDING
 
 
 def test_task_lookup_retries_pending_coalesced_cleanup_without_hydrating(
@@ -4536,6 +4538,7 @@ def test_backtest_capm_endpoint_uses_first_symbol_when_benchmark_missing(viewer_
 
 def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -4560,8 +4563,8 @@ def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
             }
         ],
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
 
     resp = viewer_client.get("/api/backtests")
 
@@ -4599,6 +4602,7 @@ def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
 
 def test_backtests_list_filters_and_sorts_new_stat_fields(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -4640,8 +4644,8 @@ def test_backtests_list_filters_and_sorts_new_stat_fields(viewer_client, monkeyp
             },
         ],
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
 
     resp = viewer_client.get(
         "/api/backtests?sort=psr&order=desc&sharpe_min=-1&sharpe_max=0&psr_min=0.3&p_value_max=0.5"
@@ -4658,6 +4662,7 @@ def test_backtests_list_sorts_unmeasured_metrics_last_in_both_directions(
     """A null sharpe_ratio is 'not measured', not a measured 0: it sorts after
     every measured value ascending AND descending."""
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     def _row(row_id: str, sharpe: float | None) -> dict:
         return {
@@ -4687,8 +4692,8 @@ def test_backtests_list_sorts_unmeasured_metrics_last_in_both_directions(
             _row("bt-pos", 0.2),
         ],
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
 
     desc = viewer_client.get("/api/backtests?sort=sharpe_ratio&order=desc")
     assert desc.status_code == 200
@@ -4803,8 +4808,8 @@ def test_portfolio_list_preserves_unmeasured_metrics_as_null(
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
-        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+    with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_state_module._PORTFOLIO_META_CACHE.clear()
         viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
@@ -4921,6 +4926,7 @@ def test_backtests_run_returns_400_for_unloadable_strategy_meta(
 
 def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -4966,10 +4972,10 @@ def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatc
             },
         ],
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     resp = viewer_client.get("/api/backtests/all")
     assert resp.status_code == 200
@@ -4996,6 +5002,7 @@ def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatc
 
 def test_backtests_all_can_include_equity_preview(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -5026,10 +5033,10 @@ def test_backtests_all_can_include_equity_preview(viewer_client, monkeypatch):
         "load_backtest_equity_preview_map",
         lambda backtest_ids, limit=50: {"with-preview": [100000.0, 100120.0, 100180.0]},
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     response = viewer_client.get("/api/backtests/all?include_equity_preview=true&preview_limit=50")
     assert response.status_code == 200
@@ -5041,6 +5048,7 @@ def test_backtests_all_can_include_equity_preview(viewer_client, monkeypatch):
 
 def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -5077,10 +5085,10 @@ def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatc
 
     monkeypatch.setattr(viewer_app_module, "load_backtest_equity_preview_points", _fail_if_called)
 
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     response = viewer_client.get("/api/backtests/all?include_equity_preview=true&preview_limit=50")
     assert response.status_code == 200
@@ -5091,6 +5099,7 @@ def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatc
 
 def test_backtests_all_uses_cached_preview_fallback_limit(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -5122,10 +5131,10 @@ def test_backtests_all_uses_cached_preview_fallback_limit(viewer_client, monkeyp
         lambda backtest_ids, limit=50: {"fallback-preview": [100000.0, 100040.0, 100080.0]},
     )
 
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     response = viewer_client.get("/api/backtests/all?include_equity_preview=true&preview_limit=80")
     assert response.status_code == 200
@@ -5136,6 +5145,7 @@ def test_backtests_all_uses_cached_preview_fallback_limit(viewer_client, monkeyp
 
 def test_backtest_equity_preview_endpoint_uses_cache(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     calls = {"count": 0}
 
@@ -5175,10 +5185,10 @@ def test_backtest_equity_preview_endpoint_uses_cache(viewer_client, monkeypatch)
         ]
 
     monkeypatch.setattr(viewer_app_module, "load_backtest_equity_preview_points", _fake_preview_loader)
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     first = viewer_client.get("/api/backtests/preview-demo/equity-preview?limit=80")
     second = viewer_client.get("/api/backtests/preview-demo/equity-preview?limit=80")
@@ -5192,6 +5202,7 @@ def test_backtest_equity_preview_endpoint_uses_cache(viewer_client, monkeypatch)
 
 def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     strategy_file = tmp_path / "demo_strategy.py"
     strategy_file.write_text("STRATEGY_META = {}", encoding="utf-8")
@@ -5241,9 +5252,9 @@ def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monke
         "_cached_backtest_equity_preview_only",
         lambda backtest_id, limit=50: [100000.0, 100200.0, 100350.0] if backtest_id == "demo-latest" else [],
     )
-    with viewer_app_module._STRATEGIES_CACHE_LOCK:
-        viewer_app_module._STRATEGIES_CACHE["payload"] = []
-        viewer_app_module._STRATEGIES_CACHE["expires_at"] = 0.0
+    with viewer_state_module._STRATEGIES_CACHE_LOCK:
+        viewer_state_module._STRATEGIES_CACHE["payload"] = []
+        viewer_state_module._STRATEGIES_CACHE["expires_at"] = 0.0
 
     response = viewer_client.get("/api/strategies")
     assert response.status_code == 200
@@ -5324,11 +5335,11 @@ def test_backtests_cache_refreshes_when_sqlite_changes(viewer_client, monkeypatc
         lambda backtest_ids, limit=50: {"cache-mtime-demo": [100000.0, 100050.0]},
     )
 
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
         viewer_state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     first = viewer_client.get("/api/backtests")
     assert first.status_code == 200
@@ -5795,8 +5806,8 @@ def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, mon
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
-        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+    with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_state_module._PORTFOLIO_META_CACHE.clear()
         viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
@@ -5868,8 +5879,8 @@ def test_portfolio_contributions_keep_unmeasured_metrics_null(
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
-        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+    with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_state_module._PORTFOLIO_META_CACHE.clear()
         viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
@@ -5942,8 +5953,8 @@ def test_portfolio_contributions_without_backtest_publish_null_metrics(
     import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
-        viewer_app_module._PORTFOLIO_META_CACHE.clear()
+    with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_state_module._PORTFOLIO_META_CACHE.clear()
         viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
@@ -8498,12 +8509,12 @@ def test_singleflight_runtime_state_is_in_persisted_task_config():
 
 
 def test_task_status_evidence_mapping_is_exhaustive_and_fail_closed():
-    import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
     from shared import database
     from viewer import core
 
     assert core.TASK_STATUS_VALUES == database.TASK_STATUS_VALUES
-    assert set(viewer_app_module._TASK_STATUS_WEIGHTS) == set(database.TASK_STATUS_VALUES)
+    assert set(viewer_state_module._TASK_STATUS_WEIGHTS) == set(database.TASK_STATUS_VALUES)
     assert set(database._TASK_STATUS_TO_EVIDENCE_STATUS) == set(database.TASK_STATUS_VALUES)
     assert database._task_status_to_evidence_status("completed") == "success"
     assert database._task_status_to_evidence_status("cleanup_pending") == "partial"

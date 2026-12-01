@@ -1469,8 +1469,8 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     cache TTL (this is the #236 strategy-list leak).
     """
     module = viewer_main_module or sys.modules.get("viewer.main")
-    # Rebound scalars live in viewer.state; ``viewer.main._X`` reads delegate
-    # there but assignments would shadow the delegation, so writes target the
+    # The caches, locks and rebound scalars moved to viewer.state;
+    # viewer.main no longer carries them, so reads and writes target the
     # state module directly.
     state_module = sys.modules.get("viewer.state")
     if state_module is None and module is not None:
@@ -1485,36 +1485,44 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     if module is None and legacy_module is None:
         return
     if module is not None:
-        with _viewer_state_lock(module._STRATEGIES_CACHE_LOCK, "_STRATEGIES_CACHE_LOCK"):
-            module._STRATEGIES_CACHE["payload"] = []
-            module._STRATEGIES_CACHE["expires_at"] = 0.0
-        with _viewer_state_lock(module._LIVE_ACCOUNTS_CACHE_LOCK, "_LIVE_ACCOUNTS_CACHE_LOCK"):
-            module._LIVE_ACCOUNTS_CACHE["expires_at"] = 0.0
-            module._LIVE_ACCOUNTS_CACHE["payload"] = []
-            module._LIVE_ACCOUNTS_CACHE["provider_marker"] = None
-        with _viewer_state_lock(module._BACKTEST_META_CACHE_LOCK, "_BACKTEST_META_CACHE_LOCK"):
-            module._BACKTEST_META_CACHE.clear()
+        with _viewer_state_lock(state_module._STRATEGIES_CACHE_LOCK, "_STRATEGIES_CACHE_LOCK"):
+            state_module._STRATEGIES_CACHE["payload"] = []
+            state_module._STRATEGIES_CACHE["expires_at"] = 0.0
+        with _viewer_state_lock(
+            state_module._LIVE_ACCOUNTS_CACHE_LOCK, "_LIVE_ACCOUNTS_CACHE_LOCK"
+        ):
+            state_module._LIVE_ACCOUNTS_CACHE["expires_at"] = 0.0
+            state_module._LIVE_ACCOUNTS_CACHE["payload"] = []
+            state_module._LIVE_ACCOUNTS_CACHE["provider_marker"] = None
+        with _viewer_state_lock(
+            state_module._BACKTEST_META_CACHE_LOCK, "_BACKTEST_META_CACHE_LOCK"
+        ):
+            state_module._BACKTEST_META_CACHE.clear()
             state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
         with _viewer_state_lock(
-            module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK,
+            state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK,
             "_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK",
         ):
-            module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
-        with _viewer_state_lock(module._PORTFOLIO_META_CACHE_LOCK, "_PORTFOLIO_META_CACHE_LOCK"):
-            module._PORTFOLIO_META_CACHE.clear()
+            state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+        with _viewer_state_lock(
+            state_module._PORTFOLIO_META_CACHE_LOCK, "_PORTFOLIO_META_CACHE_LOCK"
+        ):
+            state_module._PORTFOLIO_META_CACHE.clear()
             state_module._PORTFOLIO_META_CACHE_WARMED = False
-        with _viewer_state_lock(module._TASK_CACHE_HYDRATION_LOCK, "_TASK_CACHE_HYDRATION_LOCK"):
+        with _viewer_state_lock(
+            state_module._TASK_CACHE_HYDRATION_LOCK, "_TASK_CACHE_HYDRATION_LOCK"
+        ):
             state_module._TASK_CACHE_HYDRATED = False
-        with _viewer_state_lock(module._DATA_VIEWS_CACHE_LOCK, "_DATA_VIEWS_CACHE_LOCK"):
+        with _viewer_state_lock(state_module._DATA_VIEWS_CACHE_LOCK, "_DATA_VIEWS_CACHE_LOCK"):
             module._invalidate_data_views_cache()
             state_module._DATA_VIEWS_PREWARM_DONE = False
         with _viewer_state_lock(
-            module._COALESCED_CLEANUP_STATE_LOCK, "_COALESCED_CLEANUP_STATE_LOCK"
+            state_module._COALESCED_CLEANUP_STATE_LOCK, "_COALESCED_CLEANUP_STATE_LOCK"
         ):
-            module._COALESCED_CLEANUP_PENDING.clear()
-            module._COALESCED_CLEANUP_ORDER.clear()
-            module._COALESCED_CLEANUP_ATTEMPTS.clear()
-            module._COALESCED_CLEANUP_EXHAUSTED.clear()
+            state_module._COALESCED_CLEANUP_PENDING.clear()
+            state_module._COALESCED_CLEANUP_ORDER.clear()
+            state_module._COALESCED_CLEANUP_ATTEMPTS.clear()
+            state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
     if legacy_module is not None:
         # DATA_TASKS lives in viewer.core (viewer.main re-exports it), so it
         # is cleared here to cover sessions that never import viewer.main.
