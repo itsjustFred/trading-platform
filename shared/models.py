@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from datetime import datetime, timezone
@@ -661,6 +662,24 @@ if _MISCLASSIFIED_TIMEFRAMES:
     raise ValueError(
         "timeframes classified as both fixed and variable duration: "
         f"{sorted(_MISCLASSIFIED_TIMEFRAMES)}"
+    )
+
+# Every fixed-duration token must actually parse as a ``<n><unit>`` bar (or
+# be the ``tick``/``s1`` specials): a variable-duration label added to the
+# fixed set only — never to ``_VARIABLE_DURATION_TIMEFRAMES`` — fails here
+# instead of leaking a fabricated bar length into the execution vocabulary
+# (#488 pre-mortem).
+_FIXED_BAR_RE = re.compile(r"^\d+[smhdw]$")
+_BAD_FIXED_TOKENS = tuple(
+    tf
+    for tf in _FIXED_DURATION_TIMEFRAMES
+    if tf not in {"tick", "s1"} and _FIXED_BAR_RE.match(tf) is None
+)
+if _BAD_FIXED_TOKENS:
+    raise ValueError(
+        "fixed-duration timeframes that do not parse as bar lengths: "
+        f"{_BAD_FIXED_TOKENS}; classify them in "
+        "_VARIABLE_DURATION_TIMEFRAMES instead"
     )
 
 # Execution vocabulary, deliberately narrower than the store's

@@ -433,6 +433,13 @@ def test_store_timeframes_have_explicit_execution_classification() -> None:
     fixed = set(models._FIXED_DURATION_TIMEFRAMES)  # noqa: SLF001
     assert variable.isdisjoint(fixed)
     assert variable | fixed == set(constants.STORE_TIMEFRAMES)
+    # Fixed tokens must really parse as bar lengths — a variable-duration
+    # label filed under "fixed" would otherwise fabricate a duration.
+    import re
+
+    bar_re = re.compile(r"^\d+[smhdw]$")
+    for tf in fixed - {"tick", "s1"}:
+        assert bar_re.match(tf), tf
 
 
 def test_execution_paths_import_timeframes_from_models_not_constants() -> None:

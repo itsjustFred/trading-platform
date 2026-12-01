@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 
 from data_tools.path_safety import validate_dataset_component
 from shared import market_calendar, venue_calendar
-from shared.constants import DATA_DIR, normalize_timeframe
+from shared.constants import DATA_DIR, STORE_TIMEFRAMES, normalize_timeframe
 from shared.ohlcv_store import DatasetEntry, dataset_bounds, list_datasets, read_frame
 
 logger = logging.getLogger(__name__)
@@ -27,9 +27,9 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[float, str], None]
 LogCallback = Callable[[str], None]
 
-TIMEFRAME_ORDER = [
-    "tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1",
-]
+# Derived from the store vocabulary so a new store timeframe cannot be
+# silently skipped by coverage/gap math (#488 pre-mortem).
+TIMEFRAME_ORDER = list(STORE_TIMEFRAMES)
 US_INTRADAY_TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h"}
 DEFAULT_HF_INTRADAY_COVERAGE_END = "2025-07-31"
 DEFAULT_ALPACA_INTRADAY_START = "2025-07-01"
