@@ -313,6 +313,8 @@ class _ViewerMainModule(types.ModuleType):
         super().__setattr__(name, value)
 
 
+# Load-bearing: replacing the module class is what installs ``__setattr__``
+# write-forwarding. Removing it silently restores shadow-on-write behaviour.
 sys.modules[__name__].__class__ = _ViewerMainModule
 
 

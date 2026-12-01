@@ -81,6 +81,38 @@ def test_viewer_main_does_not_shadow_state_names_in_its_dict():
         assert name not in vars(viewer_main), name
 
 
+def test_delegated_names_match_state_module_definitions():
+    """``_STATE_DELEGATED_NAMES`` must equal ``viewer.state``'s own globals.
+
+    Parsed from source so a global added to (or removed from) ``state.py``
+    without updating the allowlist fails here instead of drifting silently.
+    """
+    import ast
+    from pathlib import Path
+
+    import viewer.main as viewer_main
+    import viewer.state as viewer_state
+
+    tree = ast.parse(Path(viewer_state.__file__).read_text(encoding="utf-8"))
+    defined = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Assign):
+            defined.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defined.add(node.target.id)
+    expected = defined - {"_main"}
+    assert viewer_main._STATE_DELEGATED_NAMES == expected
+
+
+def test_viewer_main_module_class_forwards_writes():
+    """The module-class swap installing ``__setattr__`` must stay in place."""
+    import viewer.main as viewer_main
+
+    assert type(viewer_main).__name__ == "_ViewerMainModule"
+
+
 def test_state_internal_helpers_are_not_delegated():
     """``viewer.state`` helpers like ``_main`` stay internal to state."""
     import viewer.main as viewer_main
