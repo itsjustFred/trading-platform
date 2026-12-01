@@ -27,7 +27,12 @@ from risk.engine import RiskEngine
 from risk.models import SizedOrder, TradeSignal
 from runner.engine_pkg._time import to_iso_utc
 from runner.engine_pkg.execution_model import ExecutionModelSettings
-from runner.engine_pkg.orders import Order, OrderType, Position
+from runner.engine_pkg.orders import (
+    Order,
+    OrderType,
+    Position,
+    is_pending_entry,
+)
 from runner.engine_pkg.result import build_indicator_series, build_result
 from runner.engines import contract
 from runner.engines._shared import (
@@ -2216,11 +2221,11 @@ class TradeEngine:
                             float(order.stop_loss),
                             float(fill_price),
                         )
-                        if order.order_type != OrderType.MARKET:
+                        if is_pending_entry(order):
                             self._pending_entry_stats["skipped"] += 1
                         continue
                 self._open_position(order, float(fill_price), fill_time, i)
-                if order.order_type != OrderType.MARKET:
+                if is_pending_entry(order):
                     self._pending_entry_stats["filled"] += 1
             else:
                 remaining.append(order)
@@ -3425,7 +3430,7 @@ class TradeEngine:
         # discarding it.
         if self.pending_orders:
             self._pending_entry_stats["expired"] += sum(
-                1 for order in self.pending_orders if order.order_type != OrderType.MARKET
+                1 for order in self.pending_orders if is_pending_entry(order)
             )
             unfilled_market = [
                 order

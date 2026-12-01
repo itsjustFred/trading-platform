@@ -811,3 +811,48 @@ def test_order_dataclass_is_keyword_only() -> None:
 
     with pytest.raises(TypeError):
         Order("TEST", "LONG", OrderType.MARKET, 0, "2024-01-01T00:00:00+00:00", 1.0)
+
+
+def test_pending_orders_list_identity_survives_retirement() -> None:
+    """Retirement mutates ``engine.pending_orders`` in place: a held
+    reference must never keep seeing cancelled orders as still resting."""
+    bars = [
+        *_flat_bars(1),
+        *_flat_bars(1),  # bar 1: opposite-direction signal retires the LONG stop
+        *_flat_bars(3),
+        (100.0, 106.0, 99.8, 100.5),  # bar 4: would touch the 105 level
+        *_flat_bars(1),
+    ]
+    data = _frame(bars)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        signals = pd.DataFrame(index=df.index)
+        signals["entries"] = False
+        signals["exits"] = False
+        signals["direction"] = pd.Series(index=df.index, dtype=object)
+        signals["entry_stop"] = pd.Series(index=df.index, dtype=float)
+        signals["sl_price"] = pd.Series(index=df.index, dtype=float)
+        signals.loc[0, "entries"] = True
+        signals.loc[0, "direction"] = "LONG"
+        signals.loc[0, "entry_stop"] = 105.0
+        signals.loc[0, "sl_price"] = 95.0
+        signals.loc[1, "entries"] = True
+        signals.loc[1, "direction"] = "SHORT"
+        signals.loc[1, "sl_price"] = 105.0
+        return signals
+
+    engine = TradeEngine(_config(), symbol="TEST")
+    original_fill = engine._fill_pending_orders
+    seen: list[list] = []
+
+    def spy(row: pd.Series, i: int) -> None:
+        seen.append(engine.pending_orders)
+        original_fill(row, i)
+
+    engine._fill_pending_orders = spy  # type: ignore[method-assign]
+    result = engine.run(data, strategy_fn)
+
+    # every _fill_pending_orders call saw the SAME list object
+    assert seen and all(ref is seen[0] for ref in seen)
+    # the LONG stop was cancelled by the opposite-direction SHORT signal
+    assert result.stats["pending_entry_orders"]["cancelled"] == 1

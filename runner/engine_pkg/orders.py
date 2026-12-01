@@ -46,6 +46,16 @@ class Order:
             self.order_type = OrderType(str(self.order_type).lower())
 
 
+def is_pending_entry(order: Order) -> bool:
+    """True for resting entry orders (LIMIT/STOP/STOP_LIMIT), False for MARKET.
+
+    The single predicate behind ``stats["pending_entry_orders"]`` — every
+    filled/expired/cancelled/skipped count goes through here so the stat
+    scope cannot drift between call sites.
+    """
+    return order.order_type is not OrderType.MARKET
+
+
 @dataclass
 class Position:
     symbol: str
