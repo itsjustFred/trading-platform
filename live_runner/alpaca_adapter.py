@@ -1429,7 +1429,13 @@ _CANCEL_CONFIRM_INTERVAL_SECONDS = 0.5
 
 
 class AlpacaLiveAdapter(BaseLiveAdapter):
-    """Live adapter for Alpaca trading + trade update streaming."""
+    """Live adapter for Alpaca trading + trade update streaming.
+
+    ``account_id`` is mandatory for fill attribution (#429): it must be the
+    ``live_accounts.id`` this adapter trades for. The ``""`` default exists for
+    broker-mechanics tests that never stream fills; an empty value fails closed
+    (every fill is foreign and unbooked) rather than guessing an account.
+    """
 
     broker_name = "alpaca"
 

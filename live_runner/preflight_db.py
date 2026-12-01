@@ -21,8 +21,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from pydantic import ValidationError
-
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
     KNOWN_SIGNAL_SOURCES,
@@ -298,6 +296,24 @@ def _untradeable_reason(deployment: LiveDeploymentConfig | None, signal_source: 
     return internal_runner_untradeable_reason(deployment)
 
 
+def _row_untradeable_reason(row: DbDeploymentRow, errors: list[str]) -> str | None:
+    """The row's untradeable reason, or ``None`` when the row cannot be rehydrated.
+
+    A stored row the daemon's own loader rejects is a preflight error, not a
+    reason to fall back to the source-level answer.
+    """
+    try:
+        row_config = _row_as_config(row)
+    except Exception as exc:
+        errors.append(
+            f"DB deployment {row.label}: stored row cannot be rehydrated as a "
+            f"live deployment ({exc}); the daemon's stored-row loader would "
+            "reject it."
+        )
+        return None
+    return _untradeable_reason(row_config, row.signal_source)
+
+
 def _yaml_active_by_key(
     yaml_deployments: Sequence[LiveDeploymentConfig],
 ) -> tuple[dict[DeploymentKey, LiveDeploymentConfig], list[str]]:
@@ -346,17 +362,7 @@ def diff_db_and_yaml(
 
     for row in db_rows:
         errors.extend(_db_row_errors(row, db_account_ids))
-        try:
-            row_config = _row_as_config(row)
-        except ValidationError as exc:
-            errors.append(
-                f"DB deployment {row.label}: stored row cannot be rehydrated as a "
-                f"live deployment ({exc}); the daemon's stored-row loader would "
-                "reject it."
-            )
-            reason = None
-        else:
-            reason = _untradeable_reason(row_config, row.signal_source)
+        reason = _row_untradeable_reason(row, errors)
         # The YAML twin already reports this row when *it* is the untradeable one
         # (`_validate_deployments` warns for every ACTIVE entry the runner does
         # not cover), so repeating it here would double-count. Silently skipping
