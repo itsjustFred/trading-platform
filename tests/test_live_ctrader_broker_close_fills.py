@@ -2612,6 +2612,15 @@ def test_a_non_read_failure_in_close_attribution_is_not_parked_as_unreadable(
     assert _reconciliation_flags(database) == []
 
 
+def test_fill_order_ownership_rejects_truthiness() -> None:
+    """Pre-mortem: every ``Enum`` member is truthy, so ``if owns_fill_order:``
+    would treat UNKNOWN and MISMATCH as "owns". Truthiness on the tri-state
+    is a loud TypeError - only ``is`` comparisons are possible."""
+    for member in _FillOrderOwnership:
+        with pytest.raises(TypeError, match="tri-state"):
+            bool(member)
+
+
 def test_position_close_order_identity_is_unknown_without_a_persisted_id(
     database,
 ) -> None:

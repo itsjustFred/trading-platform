@@ -155,6 +155,15 @@ class _FillOrderOwnership(Enum):
     MISMATCH = "mismatch"
     UNKNOWN = "unknown"
 
+    def __bool__(self) -> bool:
+        # Every Enum member is truthy by default, so `if owns_fill_order:`
+        # would treat UNKNOWN and MISMATCH as "owns". Truthiness cannot
+        # express a tri-state - make it a loud error so only `is`
+        # comparisons against the named members are possible.
+        raise TypeError(
+            "_FillOrderOwnership is tri-state; compare with `is`, never truthiness"
+        )
+
 
 class _BudgetFreeFillRetentionError(ValueError):
     """Base for fill retentions that must not spend the retry budget.
@@ -3990,9 +3999,9 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self, deal: Any, *, broker_order_id: str, order: Any | None
     ) -> str | None:
         """The symbol a reconciled deal trades, or ``None`` when it cannot be determined."""
-        deal_symbol_id = int(getattr(deal, "symbolId", 0) or 0)
-        if not deal_symbol_id and order is not None:
-            deal_symbol_id = int(getattr(order, "symbolId", 0) or 0)
+        deal_symbol_id = _int64_id_or_none(getattr(deal, "symbolId", 0))
+        if deal_symbol_id is None and order is not None:
+            deal_symbol_id = _int64_id_or_none(getattr(order, "symbolId", 0))
         deal_symbol = self._symbol_name_for_id(deal_symbol_id) if deal_symbol_id else None
         if deal_symbol is None:
             try:
