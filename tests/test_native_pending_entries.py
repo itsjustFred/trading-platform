@@ -803,8 +803,9 @@ def test_huge_entry_expiry_bars_is_refused_as_a_value_error() -> None:
     """``float(10**400)`` raises OverflowError — it must surface as the same
     named ValueError as every other bad ``entry_expiry_bars``."""
     data = _frame(_flat_bars(4))
+    fields = _entry_stop_fields(105.0, entry_expiry_bars=10**400)
     with pytest.raises(ValueError, match="entry_expiry_bars"):
-        _run(data, {0: _entry_stop_fields(105.0, entry_expiry_bars=10**400)})
+        _run(data, {0: fields})
 
 
 def test_order_dataclass_is_keyword_only() -> None:
@@ -856,7 +857,8 @@ def test_pending_orders_list_identity_survives_retirement() -> None:
     result = engine.run(data, strategy_fn)
 
     # every _fill_pending_orders call saw the SAME list object
-    assert seen and all(ref is seen[0] for ref in seen)
+    assert seen
+    assert all(ref is seen[0] for ref in seen)
     # the LONG stop was cancelled by the opposite-direction SHORT signal
     assert result.stats["pending_entry_orders"]["cancelled"] == 1
 

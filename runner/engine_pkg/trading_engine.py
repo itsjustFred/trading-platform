@@ -1849,40 +1849,33 @@ class TradeEngine:
         trigger-time resolution.
         """
         ask_high, ask_low = self._ask_bar(sub_row)
-        sub_buy_high = ask_high if ask_high is not None else float(sub_row["high"])
-        sub_buy_low = ask_low if ask_low is not None else float(sub_row["low"])
-        sub_high = float(sub_row["high"])
-        sub_low = float(sub_row["low"])
+        buy_high = ask_high if ask_high is not None else float(sub_row["high"])
+        buy_low = ask_low if ask_low is not None else float(sub_row["low"])
+        # LONG entries trade the ask book; SHORT entries the canonical bid
+        # series. ``up``/``down`` are the sides each order type watches.
+        if order.direction == "LONG":
+            up, down = buy_high, buy_low
+        else:
+            up = float(sub_row["high"])
+            down = float(sub_row["low"])
         if order.order_type == OrderType.LIMIT:
+            if order.limit_price is None:
+                return False
             if order.direction == "LONG":
-                return (
-                    order.limit_price is not None
-                    and sub_buy_low <= order.limit_price
-                )
-            return (
-                order.limit_price is not None and sub_high >= order.limit_price
-            )
+                return down <= order.limit_price
+            return up >= order.limit_price
         if order.order_type == OrderType.STOP:
+            if order.stop_price is None:
+                return False
             if order.direction == "LONG":
-                return (
-                    order.stop_price is not None
-                    and sub_buy_high >= order.stop_price
-                )
-            return order.stop_price is not None and sub_low <= order.stop_price
+                return up >= order.stop_price
+            return down <= order.stop_price
         if order.order_type == OrderType.STOP_LIMIT:
+            if order.stop_price is None or order.limit_price is None:
+                return False
             if order.direction == "LONG":
-                return (
-                    order.stop_price is not None
-                    and order.limit_price is not None
-                    and sub_buy_high >= order.stop_price
-                    and sub_buy_low <= order.limit_price
-                )
-            return (
-                order.stop_price is not None
-                and order.limit_price is not None
-                and sub_low <= order.stop_price
-                and sub_high >= order.limit_price
-            )
+                return up >= order.stop_price and down <= order.limit_price
+            return down <= order.stop_price and up >= order.limit_price
         return False
 
     def _pending_entry_trigger_time(
@@ -2199,17 +2192,14 @@ class TradeEngine:
                     # A-H5 parity: forward the strategy's explicit stop_distance
                     # (e.g. ATR-based) so trigger fills size from the same
                     # distance as MARKET fills instead of |fill - stop|.
-                    sizing_stop_price = (
-                        order.stop_loss
-                        if order.stop_loss is not None
-                        else (
-                            getattr(order, "_sizing_stop_loss", None)
-                            if getattr(order, "_sizing_only_stop", False)
-                            else self._order_atr_sizing_stop(
-                                order, float(fill_price)
-                            )
+                    if order.stop_loss is not None:
+                        sizing_stop_price = order.stop_loss
+                    elif getattr(order, "_sizing_only_stop", False):
+                        sizing_stop_price = getattr(order, "_sizing_stop_loss", None)
+                    else:
+                        sizing_stop_price = self._order_atr_sizing_stop(
+                            order, float(fill_price)
                         )
-                    )
                     # #525: a better-than-level or gap-through fill can land
                     # on — or beyond — the protective stop, leaving a zero or
                     # inverted risk distance the sizing engine would refuse
@@ -3188,11 +3178,12 @@ class TradeEngine:
             # post-entry sub-bars for a mid-bar pending fill, the whole bar
             # otherwise.
             tp_ref_high = eff_high if entry_window is not None else bar_high
-            tp_ref_low = (
-                eff_low
-                if entry_window is not None
-                else (ask_low if ask_low is not None else bar_low)
-            )
+            if entry_window is not None:
+                tp_ref_low = eff_low
+            elif ask_low is not None:
+                tp_ref_low = ask_low
+            else:
+                tp_ref_low = bar_low
 
             first_event = None
             if entry_window is not None:
