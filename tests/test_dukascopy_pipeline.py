@@ -2214,6 +2214,32 @@ def test_normalize_timeframes_splits_candle_and_tick_scope():
         pipeline._normalize_timeframes("2h")
 
 
+def test_fingerprint_normalizes_nan_payloads():
+    """IEEE-754 NaNs carry payload bits; a foreign writer's NaN must hash the
+    same as the pipeline's canonical one or every incremental run would see a
+    spurious diff and rewrite the file (#489 review)."""
+    ts = pd.to_datetime(["2026-01-05 00:00:00"], utc=True)
+    payload_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0]
+    assert np.isnan(payload_nan)
+    base = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "open": [payload_nan],
+            "close": [1.5],
+            "low": [1.4],
+            "high": [1.6],
+            "volume": [10.0],
+        }
+    )
+    canonical = base.copy()
+    canonical["open"] = [np.nan]
+    assert pipeline._fingerprint(base) == pipeline._fingerprint(canonical)
+
+    changed = canonical.copy()
+    changed.loc[0, "close"] = 1.55
+    assert pipeline._fingerprint(changed) != pipeline._fingerprint(canonical)
+
+
 def test_decode_tick_hour_builds_two_sided_frames():
     hour = datetime(2026, 11, 16, 10, tzinfo=UTC)
     bid, ask = convert.decode_tick_hour(
@@ -2328,6 +2354,28 @@ def test_instruments_registry_decimal_factors_are_exact_powers_of_ten():
         inst = instruments.resolve(code)
         assert inst is not None, code
         assert inst.decimal_factor == 1000000, (code, inst.decimal_factor)
+
+
+def test_registry_rejects_non_power_of_ten_decimal_factor(tmp_path, monkeypatch):
+    """``convert._price_decimals`` refuses any factor that is not an exact
+    power of ten, so a registry entry like ``12345`` would build fine and
+    then fail every download for that instrument; the registry must reject
+    it at build time (#489 review)."""
+    import json
+
+    from data_tools.dukascopy import instruments
+
+    bad = tmp_path / "instruments.json"
+    bad.write_text(
+        json.dumps({"EURUSD": {"name": "Euro/US Dollar", "decimal_factor": 12345}})
+    )
+    monkeypatch.setattr(instruments, "INSTRUMENTS_JSON", bad)
+    instruments.registry.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="decimal_factor"):
+            instruments.registry()
+    finally:
+        instruments.registry.cache_clear()
 
 
 def test_registry_rejects_sub_unit_decimal_factor(tmp_path, monkeypatch):

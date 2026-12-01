@@ -198,6 +198,15 @@ def _decimal_factor(code: str, raw: Any) -> int:
             f"{raw!r} (rounded to {factor}); the raw-price divisor must "
             "be at least 1"
         )
+    probe = factor
+    while probe % 10 == 0:
+        probe //= 10
+    if probe != 1:
+        raise ValueError(
+            f"dukascopy instruments entry {code!r} has decimal_factor "
+            f"{raw!r} (rounded to {factor}); convert._price_decimals "
+            "requires an exact power of ten"
+        )
     return factor
 
 

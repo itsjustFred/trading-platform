@@ -233,6 +233,14 @@ def _fingerprint(df: pd.DataFrame) -> int:
         if c == "timestamp":
             continue
         vals = pd.to_numeric(df[c], errors="coerce").to_numpy(dtype="float64")
+        # NaN payloads differ between writers (IEEE-754 leaves payload bits
+        # unspecified); hashing raw bytes would report a spurious diff and
+        # rewrite the file on every run. Assigning np.nan writes the
+        # canonical quiet-NaN pattern regardless of the incoming payload.
+        nan_mask = np.isnan(vals)
+        if nan_mask.any():
+            vals = vals.copy()
+            vals[nan_mask] = np.nan
         h.update(np.ascontiguousarray(vals).tobytes())
     return int.from_bytes(h.digest(), "little")
 
