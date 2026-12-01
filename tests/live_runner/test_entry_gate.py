@@ -426,7 +426,9 @@ def test_direct_submit_rejections(
     assert adapter.submitted == []
 
 
-def _arrange_leased_unreadable_equity(monkeypatch: pytest.MonkeyPatch) -> None:
+def _arrange_leased_unreadable_equity(
+    monkeypatch: pytest.MonkeyPatch, *_args: Any
+) -> None:
     """Account-scope breaker enabled + ``get_equity`` fails: the breaker
     cannot measure a loss, so the entry is refused ``state_unreadable``."""
     monkeypatch.setattr(
@@ -742,6 +744,13 @@ GATE_REASON_ROWS = [
         "loss_breaker_gate",
         LossBreakerBreachError,
         id="loss-breaker",
+    ),
+    pytest.param(
+        "unreadable_equity",
+        _arrange_leased_unreadable_equity,
+        "loss_breaker_equity",
+        LossBreakerBreachError,
+        id="unreadable-equity",
     ),
     pytest.param(
         "stale_quote",
