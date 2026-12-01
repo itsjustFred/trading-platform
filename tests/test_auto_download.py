@@ -56,8 +56,6 @@ def test_exotic_currency_pairs_stay_forex_not_us_equity(tmp_path):
     still forex. The strict both-halves ISO check must not re-admit them as
     US-equity tickers: the stock pattern accepts any 6-letter symbol, so a
     False here silently applies the US calendar to forex coverage (#488)."""
-    from data_tools.auto_download import is_forex_symbol, is_us_intraday_stock
-
     for pair in ("USDBDT", "EURXOF"):
         assert is_forex_symbol(pair) is True
         assert _uses_us_equity_calendar(pair, "1h", data_dir=tmp_path) is False
@@ -65,6 +63,21 @@ def test_exotic_currency_pairs_stay_forex_not_us_equity(tmp_path):
     # A six-letter equity ticker with no currency-code half stays out of the
     # forex bucket - that strictness is what keeps NVIDIA/GOLD out.
     assert is_forex_symbol("NVIDIA") is False
+
+
+def test_currency_half_symbol_without_metadata_is_forex_not_equity():
+    """Pin the accepted ambiguity in ``is_forex_symbol``: a six-letter
+    all-alpha symbol with ONE ISO currency half and no venue metadata is
+    classed forex, because exotic pairs like ``USDBDT``/``EURXOF`` are NOT
+    in the Dukascopy registry and would otherwise be misread as US stocks.
+    A real equity in this shape is indistinguishable by symbol alone - the
+    disambiguator is ``_segment_venue_metadata``, which ``_uses_us_equity_
+    calendar`` consults BEFORE this heuristic, and the yfinance fallback in
+    ``auto_download_source`` for whatever is left (#488 pre-mortem)."""
+    for symbol in ("EURXYZ", "ABCGBP"):
+        assert is_forex_symbol(symbol) is True
+        assert is_us_intraday_stock(symbol, "1h") is False
+        assert auto_download_source(symbol, "1h") == "yfinance"
 
 
 def test_download_dukascopy_pipeline_missing_rejects_unsupported_timeframe(tmp_path):

@@ -582,6 +582,21 @@ def test_tmp_sibling_name_carries_owner_pid(tmp_path):
         tmp.unlink(missing_ok=True)
 
 
+def test_tmp_sibling_uses_the_shared_store_naming(tmp_path):
+    """``_tmp_sibling`` must name temps via ``ohlcv_store.temp_sibling`` so
+    the store and the pipeline share ONE publish-temp contract — a private
+    naming scheme is how orphan cleanup and the store's sweeps silently
+    diverge (#488 pre-mortem)."""
+    final = tmp_path / "EURUSD" / "EURUSD_M1.parquet"
+    final.parent.mkdir(parents=True)
+    tmp = pipeline._tmp_sibling(final, final.name + ".")
+    try:
+        assert tmp.name == ohlcv_store.temp_sibling(final).name
+        assert tmp.name.startswith(".")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def test_tmp_owner_pid_recognises_store_temp_names():
     """``_TMP_PID_RE`` must extract the owner pid from the temp names
     ``ohlcv_store`` actually writes, not just the pipeline's own — the

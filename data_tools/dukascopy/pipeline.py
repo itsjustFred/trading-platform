@@ -427,12 +427,23 @@ def _entry_file_problems(
 def _tmp_sibling(final: Path, prefix: str) -> Path:
     """Empty temp file next to ``final`` with mode ``0666 & ~umask``.
 
-    ``mkstemp`` hard-codes 0600, so the file is recreated exclusively through
-    ``open()`` — which lets the kernel apply the process umask — before the
-    parquet/json writers truncate it in place (the mode is preserved).
+    The name comes from ``ohlcv_store.temp_sibling`` so the store and this
+    pipeline share ONE publish-temp contract — orphan cleanup and the
+    store's own sweeps recognise the same files (#488). ``open()`` creates
+    the file exclusively so the kernel applies the process umask —
+    ``mkstemp`` hard-codes 0600, and the parquet/json writers truncate the
+    file in place, preserving the mode.
     """
     # The pid in the name lets _clean_stale_tmps tell a dead run's leftovers
     # from a concurrent live run's in-flight temps (#488).
+    tmp = ohlcv_store.temp_sibling(final)
+    try:
+        open(tmp, "xb").close()
+        return tmp
+    except FileExistsError:
+        # A same-named orphan can survive pid reuse; mkstemp gives a unique
+        # sibling the orphan regex still recognises.
+        pass
     fd, name = tempfile.mkstemp(
         prefix=prefix + f"{os.getpid()}.", suffix=".tmp", dir=str(final.parent)
     )
@@ -1612,14 +1623,14 @@ def _rebuild_manifest(
     """
     grouped: dict[str, list[tuple[str, Any]]] = {}
     for symbol, entry in manifest.items():
-        resolved = instruments.canonical_symbol(str(symbol))
-        if resolved is None:
+        canonical_symbol = instruments.canonical_symbol(str(symbol))
+        if canonical_symbol is None:
             logger.warning(
                 "dukascopy manifest key %r is not a served symbol; "
                 "keeping it unchanged",
                 symbol,
             )
-        canonical = resolved or str(symbol)
+        canonical = canonical_symbol or str(symbol)
         grouped.setdefault(canonical, []).append((str(symbol), entry))
 
     new_manifest: dict[str, dict] = {}
