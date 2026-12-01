@@ -1474,7 +1474,10 @@ class TradeEngine:
             return
         keep: list[Order] = []
         for order in self.pending_orders:
-            if order.order_type == OrderType.MARKET:
+            # ``is_pending_entry`` (not ``== OrderType.MARKET``): an order
+            # whose type escaped coercion must be KEPT, not cancelled —
+            # misclassifying it as pending would drop a live MARKET fill.
+            if not is_pending_entry(order):
                 keep.append(order)
                 continue
             superseded = order.direction != direction or (
@@ -3140,7 +3143,10 @@ class TradeEngine:
             eff_high = eff_low = 0.0
             if (
                 only_entry_index is not None
-                and OrderType(position.order_type) is not OrderType.MARKET
+                # ``strip().lower()`` tolerates ``.name``/padded spellings a
+                # future writer might store; the engine writes ``.value``.
+                and OrderType(str(position.order_type).strip().lower())
+                is not OrderType.MARKET
             ):
                 if (
                     self._execution_model.intrabar_resolution is not None
