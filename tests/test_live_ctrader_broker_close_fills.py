@@ -2907,6 +2907,23 @@ def test_budget_free_parks_coalesce_deal_less_redeliveries(database) -> None:
         seq_second,
     ]
 
+    # No timestamp -> no stable identity -> NEVER coalesce, not even an
+    # identical redelivery: ``_build_dedupe_key`` refuses this identity at
+    # booking too, so two such fills are not proven the same event.
+    def timeless_event() -> Any:
+        order = SimpleNamespace(
+            orderId=888, executedVolume=0.0, utcLastUpdateTimestamp=0
+        )
+        deal = _close_deal(deal_id=0, order_id=888, volume=4.0, timestamp_ms=0)
+        return _event(order, deal)
+
+    timeless_first = timeless_event()
+    timeless_second = timeless_event()
+    adapter._park_budget_free_fill(timeless_first, reason="test")
+    adapter._park_budget_free_fill(timeless_second, reason="test")
+    assert timeless_first in adapter._unresolved_execution_events
+    assert timeless_second in adapter._unresolved_execution_events
+
 
 def test_budget_free_retention_subclasses_must_name_their_park_reason() -> None:
     """Pre-mortem minor: a new budget-free retention without ``park_reason``

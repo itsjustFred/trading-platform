@@ -9087,6 +9087,15 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         volume, the same weaker identity the ledger would dedupe-merge on
         anyway. ``order_id`` must be present either way; ``None`` - no
         stable identity at all - means the event is always parked.
+
+        The weak fallback is only sound because it IS the identity
+        ``_build_dedupe_key`` derives for the same fill: any
+        two events that collide here collide at booking too and would
+        dedupe-merge anyway, so coalescing loses nothing. That invariant
+        is also why the fallback refuses a non-positive timestamp - the
+        dedupe key refuses that identity outright (it raises and the event
+        is retained), so two such fills are NOT proven identical and must
+        both park.
         """
         order = getattr(event, "order", None)
         deal = getattr(event, "deal", None)
@@ -9105,10 +9114,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         cumulative_volume = self._resolve_order_cumulative_volume(order)
         if cumulative_volume > 0:
             return ("fill-cum", order_id, cumulative_volume)
+        timestamp_ms = self._resolve_execution_timestamp_ms(order=order, deal=deal)
+        if timestamp_ms <= 0:
+            return None
         return (
             "fill",
             order_id,
-            self._resolve_execution_timestamp_ms(order=order, deal=deal),
+            timestamp_ms,
             self._resolve_filled_volume(order=order, deal=deal),
         )
 
