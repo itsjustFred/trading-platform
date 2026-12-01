@@ -67,6 +67,7 @@ from shared.constants import (
     LOG_DIR as RESOLVED_LOG_DIR,
 )
 from shared.constants import (
+    DATA_MERGE_SENTINEL,
     normalize_timeframe,
 )
 
@@ -7834,7 +7835,7 @@ def _entry_source_key(
     entry_source_fallback: str,
 ) -> str:
     source = str(record.get("source") or "").strip()
-    if source and source != "mixed":
+    if source and source != DATA_MERGE_SENTINEL:
         return source
     parsed = ohlcv_store.parse_dataset_path(
         DATA_DIR, str(record.get("path") or "")
@@ -7858,7 +7859,7 @@ def _entry_source_details(entry: dict[str, Any]) -> list[dict[str, Any]]:
         else []
     )
     entry_source = str(entry.get("source") or "").strip()
-    if entry_source == "mixed":
+    if entry_source == DATA_MERGE_SENTINEL:
         entry_source = ""
 
     if not records:
@@ -7915,7 +7916,7 @@ def _entry_source_details(entry: dict[str, Any]) -> list[dict[str, Any]]:
         if path_value:
             group["files"].append(path_value)
         asset_class = str(record.get("asset_class") or "").strip().lower()
-        if asset_class and asset_class != "mixed" and not group["asset_class"]:
+        if asset_class and asset_class != DATA_MERGE_SENTINEL and not group["asset_class"]:
             group["asset_class"] = asset_class
         rows_value = record.get("rows", record.get("row_count"))
         try:
@@ -7969,10 +7970,10 @@ def _aggregate_ohlcv_entry_payload(
             if isinstance(entry.get("asset_classes"), list)
             else []
         )
-        if str(item).strip()
+        if str(item).strip() and str(item).strip() != DATA_MERGE_SENTINEL
     ]
     asset_class = str(entry.get("asset_class") or "").strip().lower()
-    if asset_class == "mixed" or (not asset_class and asset_class_values):
+    if asset_class == DATA_MERGE_SENTINEL or (not asset_class and asset_class_values):
         asset_class = _preferred_asset_class(asset_class_values)
     category = (
         _ASSET_CLASS_CATEGORIES.get(asset_class) or _categorize_path(path_value)

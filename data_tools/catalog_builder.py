@@ -24,7 +24,7 @@ import pyarrow.parquet as pq
 
 from data_tools.file_fingerprint import file_fingerprint, fingerprint_to_json
 from shared.atomic_io import write_text_atomically
-from shared.constants import DATA_DIR, normalize_timeframe
+from shared.constants import DATA_DIR, DATA_MERGE_SENTINEL, normalize_timeframe
 from shared.ohlcv_store import DatasetEntry, list_datasets
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")
@@ -306,8 +306,10 @@ def _collect_text_values(
 
 # ``_single_or_label`` emits this sentinel when a re-merge sees an entry
 # spanning several sources/asset classes; it is a presentation label, not a
-# real value, and must not re-enter the aggregated sets (#514).
-_MERGE_SENTINEL = "mixed"
+# real value, and must not re-enter the aggregated sets (#514). The
+# spelling lives in ``shared.constants.DATA_MERGE_SENTINEL`` so the viewer
+# filters the same value.
+_MERGE_SENTINEL = DATA_MERGE_SENTINEL
 # Every sentinel ``_single_or_label``-style labelling can emit. Aggregation
 # ``skip`` sets use this frozenset so a future sentinel cannot leak back
 # into ``sources``/``asset_classes`` (#514 pre-mortem).

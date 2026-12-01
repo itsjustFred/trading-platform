@@ -38,38 +38,21 @@ _REPO_SECRET_FILES_FOLDED = frozenset(str(path).casefold() for path in _REPO_SEC
 _CASE_INSENSITIVE_FS = os.name == "nt" or sys.platform == "darwin"
 
 
-def _checkout_env_file() -> Path:
-    """The ``.env`` whose DATA_DIR this checkout's runs would use.
+def _main_checkout_root() -> Path | None:
+    """The main checkout a worktree's runs would use, or ``None``.
 
-    A worktree has no ``.env`` of its own: ``.git`` is a file pointing into
-    the main checkout's ``.git/worktrees/<name>``, and the ``commondir`` file
-    there names the shared ``.git`` — whose parent is the main checkout, and
-    therefore the directory holding the real ``.env`` (#514).
+    A worktree's ``.git`` is a file pointing into the main checkout's
+    ``.git/worktrees/<name>``; the ``commondir`` file there names the shared
+    ``.git`` — whose parent is the main checkout root (#514). ``None`` on a
+    plain checkout (``.git`` is a directory) or when resolution fails.
     """
-    if REPO_ENV_FILE.exists():
-        return REPO_ENV_FILE
-
-    def warn_fallback() -> Path:
-        # Only a worktree needs the indirection: on a plain checkout
-        # ``DATA_DIR`` defaults to ``repo/data``, which is REPO_DATA_DIR and
-        # already protected. A silent fallback here would leave the host's
-        # configured DATA_DIR unguarded (#514 pre-mortem).
-        logging.getLogger(__name__).warning(
-            "could not resolve the checkout .env for the real-DATA_DIR guard; "
-            "only %s is protected",
-            REPO_DATA_DIR,
-        )
-        return REPO_ENV_FILE
-
     git_pointer = PROJECT_ROOT / ".git"
     try:
         git_file = git_pointer.read_text(encoding="utf-8").strip()
     except OSError:
-        # A ``.git`` *file* is a worktree pointer we failed to read; a
-        # ``.git`` directory (or nothing) is a normal checkout.
-        return warn_fallback() if git_pointer.is_file() else REPO_ENV_FILE
+        return None
     if not git_file.startswith("gitdir:"):
-        return REPO_ENV_FILE
+        return None
     gitdir = Path(git_file.split(":", 1)[1].strip())
     if not gitdir.is_absolute():
         gitdir = (PROJECT_ROOT / gitdir).resolve()
@@ -80,11 +63,33 @@ def _checkout_env_file() -> Path:
         else:
             common_git = gitdir.parent.parent
     except OSError:
-        return warn_fallback()
-    candidate = common_git.parent / ".env"
-    if candidate.exists():
+        return None
+    return common_git.parent
+
+
+def _checkout_env_file() -> Path:
+    """The ``.env`` whose DATA_DIR this checkout's runs would use.
+
+    A worktree has no ``.env`` of its own: the main checkout's ``.env``
+    configures the ``DATA_DIR`` a run there would resolve (#514).
+    """
+    if REPO_ENV_FILE.exists():
+        return REPO_ENV_FILE
+    main_root = _main_checkout_root()
+    candidate = main_root / ".env" if main_root is not None else None
+    if candidate is not None and candidate.exists():
         return candidate
-    return warn_fallback()
+    if (PROJECT_ROOT / ".git").is_file():
+        # A worktree whose main checkout could not be resolved: warn rather
+        # than silently protect only ``repo/data`` — but do not fail the
+        # session, because ``_real_data_dirs`` still guards the main
+        # checkout's default ``data/`` dir (#514 pre-mortem).
+        logging.getLogger(__name__).warning(
+            "could not resolve the main checkout for the real-DATA_DIR guard; "
+            "only %s and the default data dir are protected",
+            REPO_DATA_DIR,
+        )
+    return REPO_ENV_FILE
 
 
 def _dotenv_value(env_file: Path, key: str) -> str | None:
@@ -107,18 +112,23 @@ def _real_data_dirs() -> frozenset[Path]:
     """Every DATA_DIR a checkout run could resolve to outside the sandbox.
 
     The configured value is authoritative (``shared.constants._resolve_data_dir``
-    uses it verbatim); unset means ``<repo>/data`` — already covered by
-    ``REPO_DATA_DIR`` but included so the guard does not depend on the env
-    file being readable (#514: a pytest artefact ``catalog.json`` was once
-    written into the host's real DATA_DIR).
+    uses it verbatim); unset means ``<repo>/data``. In a worktree the "repo"
+    is the *main* checkout — its ``data/`` is protected even when no ``.env``
+    resolves, so an unconfigured host store is covered too (#514 pre-mortem).
     """
+    main_root = _main_checkout_root()
     env_file = _checkout_env_file()
     raw = _dotenv_value(env_file, "DATA_DIR") or _dotenv_value(env_file, "TRADING_DATA_DIR")
     roots = {REPO_DATA_DIR}
+    if main_root is not None and main_root != PROJECT_ROOT:
+        try:
+            roots.add((main_root / "data").resolve())
+        except OSError:
+            roots.add((main_root / "data").absolute())
     if raw:
         configured = Path(raw).expanduser()
         if not configured.is_absolute():
-            configured = PROJECT_ROOT / configured
+            configured = (main_root or PROJECT_ROOT) / configured
         try:
             roots.add(configured.resolve())
         except OSError:

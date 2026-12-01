@@ -157,6 +157,13 @@ GRID_TIMEFRAME_ALIASES: dict[str, str] = {
     "day": "1d",
 }
 
+# The label ``data_tools.catalog_builder`` writes into ``source`` /
+# ``asset_class`` when a re-merge sees an entry spanning several values.
+# It is a presentation sentinel, not a real value: producers must not
+# re-aggregate it and consumers (``viewer.main``) must treat it as "no
+# value". One constant so the two sides cannot drift (#514 pre-mortem).
+DATA_MERGE_SENTINEL = "mixed"
+
 
 def normalize_timeframe(timeframe: str | None) -> str:
     """Normalize timeframe aliases to canonical values.
