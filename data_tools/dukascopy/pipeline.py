@@ -1907,15 +1907,12 @@ def update_dataset(
             )
             failures.append(f"{symbol}: {message}")
             continue
-        floor = (
-            inception
-            if fetch_start_req is not None
-            else (
-                max(DATASET_START, inception)
-                if inception is not None
-                else DATASET_START
-            )
-        )
+        if fetch_start_req is not None:
+            floor = inception
+        elif inception is not None:
+            floor = max(DATASET_START, inception)
+        else:
+            floor = DATASET_START
         failed_check, tf_rebuild = _consistency_check(
             data_root, symbol, code, old_entry, full=full, log=log
         )
