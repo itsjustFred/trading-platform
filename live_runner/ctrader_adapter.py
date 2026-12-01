@@ -570,7 +570,7 @@ BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS = 5 * 60 * 1000
 #: One constant for the producer (``_resolve_position_parent_signal``), the
 #: flag writer and the budget-free-park consumer so a rename cannot split
 #: them (#519 pre-mortem).
-POSITION_ORDERS_UNREADABLE_CAUSE = "position_orders_unreadable"
+POSITION_ORDERS_UNREADABLE_CAUSE = LedgerReconciliationCause.POSITION_ORDERS_UNREADABLE
 #: Flag causes worth retrying on later passes. These are the transient
 #: ones: the order list was unreadable, the record was refused, or the
 #: opener was not found inside the lookup window. Deterministic causes

@@ -27,18 +27,20 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Callable, Mapping
 
 from shared.fill_keys import canonical_utc_timestamp
 from shared.models import LiveExecution
 
 
-class LedgerReconciliationCause(str, Enum):
+class LedgerReconciliationCause(StrEnum):
     """Every ``cause`` string a live adapter has stored on a reconciliation flag.
 
     The values ARE the stored bytes - audit rows, the durable deal-id set and
     the resolve bookkeeping all key off them, so they must never change.
+    ``StrEnum`` keeps ``str()``/f-string interpolation on the stored value, so
+    a member can never leak ``LedgerReconciliationCause.X`` into an audit row.
     """
 
     ALPACA_FLATTEN_FILL = "alpaca_flatten_fill"
