@@ -86,6 +86,10 @@ TIMEFRAME_MINUTES: dict[str, float] = {
     # 28-31 days); NEVER a bar length - see MN1_NOMINAL_MINUTES (#488).
     "mn1": MN1_NOMINAL_MINUTES,
 }
+# ``tick``/``s1`` have no fixed bar length and carry no minute step; every
+# other timeframe in ``TIMEFRAME_ORDER`` must, or coverage math silently
+# skips or KeyErrors on it (#488 pre-mortem).
+assert set(TIMEFRAME_MINUTES) == set(TIMEFRAME_ORDER) - {"tick", "s1"}
 SEGMENT_MIN_DENSITY = 0.95
 SEGMENT_MAX_GAP_MULTIPLIER = 3.0
 # Canonical spellings from shared.venue_calendar: index underlyings share

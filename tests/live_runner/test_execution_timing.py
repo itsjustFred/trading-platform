@@ -426,3 +426,8 @@ def test_every_execution_vocabulary_timeframe_has_a_fixed_bar_length():
         if tf != "tick" and timeframe_seconds(tf) is None
     }
     assert unsized == set()
+    # ``mn1`` is store-only: monthly bars have no fixed length, so the
+    # timing parser must keep returning None rather than let
+    # ``TIMEFRAME_MINUTES["mn1"]``'s nominal surrogate leak into
+    # fixed-seconds consumers as a real bar length (#488).
+    assert timeframe_seconds("mn1") is None
