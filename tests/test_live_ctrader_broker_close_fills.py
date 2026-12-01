@@ -2812,6 +2812,25 @@ def test_extract_order_and_client_ids_keeps_full_int64_order_ids(database) -> No
     assert _deal_id_or_none(SimpleNamespace(dealId=2**53 + 1)) == 2**53 + 1
     assert _deal_id_or_none(SimpleNamespace(dealId=0)) is None
 
+    # ``symbolId`` inside ``_fill_symbol_name`` is strict too: 101.5 must
+    # not truncate-resolve as symbol 101.
+    assert (
+        adapter._fill_symbol_name(
+            order_id=None,
+            order=SimpleNamespace(symbolId=101.5),
+            deal=None,
+        )
+        is None
+    )
+    assert (
+        adapter._fill_symbol_name(
+            order_id=None,
+            order=SimpleNamespace(symbolId=SYMBOL_ID),
+            deal=None,
+        )
+        == "AAPL"
+    )
+
 
 def test_budget_free_parks_coalesce_redeliveries_of_the_same_deal(database) -> None:
     """Pre-mortem: a flapping broker read re-parks the same deal's fill on

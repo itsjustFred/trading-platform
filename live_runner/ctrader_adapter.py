@@ -7146,8 +7146,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         for payload in (deal, order):
             if payload is None:
                 continue
-            symbol_id = int(getattr(payload, "symbolId", 0) or 0)
-            if symbol_id:
+            symbol_id = _int64_id_or_none(getattr(payload, "symbolId", 0))
+            if symbol_id is not None:
                 try:
                     return self._symbol_name_for_id(symbol_id)
                 except ValueError:
