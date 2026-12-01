@@ -76,3 +76,10 @@ class Position:
     # signal-exit remainder path finalizes inside ``_close_at_open_for_signal``
     # and the caller's shared finalize must not book it a second time.
     finalized: bool = False
+    # #528: for a pending (stop/limit) entry that filled mid-bar, the
+    # intrabar timestamp of the sub-bar that triggered the order (the bar
+    # open for a gap/better-than-level open fill). ``None`` for MARKET
+    # fills and for pending fills the intrabar data could not place — the
+    # fill-bar SL/TP re-check treats ``None`` as the pessimistic
+    # whole-bar fallback.
+    entry_trigger_time: pd.Timestamp | None = None

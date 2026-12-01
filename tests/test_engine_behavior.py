@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -449,10 +450,12 @@ class TestSizingEquityExcludesUnrealizedPnl:
                 )
             )
 
-        def patched_fill(row: pd.Series, i: int) -> None:
+        def patched_fill(
+            row: pd.Series, i: int, next_time: Any = None
+        ) -> None:
             if i == 1:
                 create_limit(row, i)
-            original_fill(row, i)
+            original_fill(row, i, next_time)
 
         engine._fill_pending_orders = patched_fill  # type: ignore[method-assign]
         engine.run(frame, strategy)
@@ -2025,12 +2028,14 @@ class TestOrderTypeSizingSemantics:
                 )
             )
 
-        def patched_fill(row: pd.Series, i: int) -> None:
+        def patched_fill(
+            row: pd.Series, i: int, next_time: Any = None
+        ) -> None:
             if not engine.pending_orders:
                 if bool(entries.iloc[i]):
                     create_limit(row, i, "LONG")
                 return
-            original_fill(row, i)
+            original_fill(row, i, next_time)
 
         engine._fill_pending_orders = patched_fill  # type: ignore[method-assign]
         engine.run(frame, strategy)
@@ -2089,11 +2094,13 @@ class TestOrderTypeSizingSemantics:
                 )
             )
 
-        def patched_fill(row: pd.Series, i: int) -> None:
+        def patched_fill(
+            row: pd.Series, i: int, next_time: Any = None
+        ) -> None:
             if i == 1 and not engine.pending_orders:
                 create_stop(row, i)
                 return
-            original_fill(row, i)
+            original_fill(row, i, next_time)
 
         engine._fill_pending_orders = patched_fill  # type: ignore[method-assign]
         engine.run(frame, strategy)

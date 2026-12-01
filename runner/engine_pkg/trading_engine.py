@@ -299,6 +299,11 @@ class TradeEngine:
             "cancelled": 0,
             "skipped": 0,
         }
+        # #528: pending-entry trades whose fill-bar SL/TP check ran on the
+        # pessimistic whole-bar fallback because no intrabar chronology was
+        # available. Published as
+        # ``result.stats["pending_entry_fill_bar_fallback"]``.
+        self._pending_entry_fill_bar_fallbacks = 0
         # Owner decision 2026-11-13: signal exits fill at the NEXT bar's open
         # (``signal_exit_fill="next_open"``, default). The exit signal of bar N
         # is parked here and executed at the open of bar N+1, before that bar's
@@ -1486,6 +1491,28 @@ class TradeEngine:
         # seeing cancelled orders as still resting.
         self.pending_orders[:] = keep
 
+    def _cancel_resting_pending_entries(self, *, before_index: int) -> None:
+        """Cancel pending entry orders an ``exits`` signal retires (#528).
+
+        An exits signal means the strategy is done with this symbol: every
+        resting pending entry counts ``cancelled``. Orders created on THIS
+        bar (``created_index == before_index``) are not "resting" yet — the
+        live path cancels working orders before submitting the bar's entry
+        intent, so a same-bar entry+exit keeps its entry (parity).
+        """
+        if not self.pending_orders:
+            return
+        keep: list[Order] = []
+        for order in self.pending_orders:
+            if (
+                order.order_type != OrderType.MARKET
+                and order.created_index < before_index
+            ):
+                self._pending_entry_stats["cancelled"] += 1
+            else:
+                keep.append(order)
+        self.pending_orders[:] = keep
+
     @staticmethod
     def _pending_entry_expired(order: Order, bar_time: pd.Timestamp, i: int) -> bool:
         if order.expires_index is not None and i > order.expires_index:
@@ -1717,6 +1744,7 @@ class TradeEngine:
                 stop_loss=order.stop_loss,
                 take_profit_levels=[dict(level) for level in order.take_profit_levels],
                 meta=position_meta,
+                entry_trigger_time=getattr(order, "_entry_trigger_time", None),
             )
         )
         # F21 (D2): the position's entry leg is owed from this fill, so the
@@ -1812,7 +1840,121 @@ class TradeEngine:
             return float(trigger_open)
         return float(limit_price)
 
-    def _fill_pending_orders(self, row: pd.Series, i: int) -> None:
+    def _pending_order_triggered(self, order: Order, sub_row: pd.Series) -> bool:
+        """Whether one intrabar row triggers ``order`` (#528).
+
+        Mirrors the side logic of ``_fill_pending_orders`` exactly: buys
+        trigger on the ask side (``_ask_bar`` high/low), sells on the bid.
+        Used for the mid-bar ``entry_expiry_time`` clip and the fill-bar
+        trigger-time resolution.
+        """
+        ask_high, ask_low = self._ask_bar(sub_row)
+        sub_buy_high = ask_high if ask_high is not None else float(sub_row["high"])
+        sub_buy_low = ask_low if ask_low is not None else float(sub_row["low"])
+        sub_high = float(sub_row["high"])
+        sub_low = float(sub_row["low"])
+        if order.order_type == OrderType.LIMIT:
+            if order.direction == "LONG":
+                return (
+                    order.limit_price is not None
+                    and sub_buy_low <= order.limit_price
+                )
+            return (
+                order.limit_price is not None and sub_high >= order.limit_price
+            )
+        if order.order_type == OrderType.STOP:
+            if order.direction == "LONG":
+                return (
+                    order.stop_price is not None
+                    and sub_buy_high >= order.stop_price
+                )
+            return order.stop_price is not None and sub_low <= order.stop_price
+        if order.order_type == OrderType.STOP_LIMIT:
+            if order.direction == "LONG":
+                return (
+                    order.stop_price is not None
+                    and order.limit_price is not None
+                    and sub_buy_high >= order.stop_price
+                    and sub_buy_low <= order.limit_price
+                )
+            return (
+                order.stop_price is not None
+                and order.limit_price is not None
+                and sub_low <= order.stop_price
+                and sub_high >= order.limit_price
+            )
+        return False
+
+    def _pending_entry_trigger_time(
+        self,
+        order: Order,
+        *,
+        bar_time: pd.Timestamp,
+        next_time: pd.Timestamp | None,
+        side_open: float,
+        fill_price: float,
+    ) -> pd.Timestamp | None:
+        """Intrabar timestamp of the sub-bar that triggered a pending fill.
+
+        Returns ``bar_time`` for a gap-through / better-than-level open fill
+        (the position exists from the open — no intrabar needed to place
+        it), the first triggering sub-bar's timestamp for an intrabar fill,
+        and ``None`` when no intrabar window or no triggering sub-bar can
+        place the entry — the fill-bar SL/TP re-check then uses the
+        documented pessimistic whole-bar fallback.
+        """
+        if fill_price == side_open:
+            return bar_time
+        window = self._intrabar_window(bar_time, next_time)
+        if window is None or window.empty:
+            return None
+        for _, sub_row in window.iterrows():
+            if self._pending_order_triggered(order, sub_row):
+                return pd.Timestamp(sub_row["timestamp"])
+        return None
+
+    @staticmethod
+    def _expiry_inside_bar(
+        order: Order, bar_time: pd.Timestamp, next_time: pd.Timestamp | None
+    ) -> bool:
+        """True when ``expires_time`` falls strictly inside this bar's span.
+
+        #528: the order dies AT ``expires_time``, so the bar containing it
+        # may only fill on its pre-expiry part. ``next_time`` is the next
+        bar's open — the engine's bar boundary everywhere else.
+        """
+        if order.expires_time is None or next_time is None:
+            return False
+        return bool(bar_time < order.expires_time < next_time)
+
+    def _expiry_trigger_row(
+        self,
+        order: Order,
+        bar_time: pd.Timestamp,
+        next_time: pd.Timestamp | None,
+    ) -> pd.Series | None:
+        """First intrabar row before ``expires_time`` that triggers ``order``.
+
+        Returns ``None`` when there is no intrabar window or no pre-expiry
+        trigger — the caller then expires the order without a fill.
+        """
+        window = self._intrabar_window(bar_time, next_time)
+        if window is None or window.empty or order.expires_time is None:
+            return None
+        eligible = window[window["timestamp"] < order.expires_time]
+        if eligible.empty:
+            return None
+        for _, sub_row in eligible.iterrows():
+            if self._pending_order_triggered(order, sub_row):
+                return sub_row
+        return None
+
+    def _fill_pending_orders(
+        self,
+        row: pd.Series,
+        i: int,
+        next_time: pd.Timestamp | None = None,
+    ) -> None:
         if not self.pending_orders:
             return
 
@@ -1843,8 +1985,53 @@ class TradeEngine:
                 continue
             filled = False
             fill_price = bar_open
+            expiry_row: pd.Series | None = None
 
-            if order.order_type == OrderType.MARKET:
+            if (
+                i > order.created_index
+                and order.order_type != OrderType.MARKET
+                and self._expiry_inside_bar(order, bar_time, next_time)
+            ):
+                # #528: ``expires_time`` falls inside this bar, so only the
+                # pre-expiry part may fill. With intrabar data the first
+                # pre-expiry triggering sub-bar fills under the same
+                # open/level rules evaluated at sub-bar granularity; without
+                # it the bar is excluded entirely — the pre-expiry part of
+                # the bar cannot be isolated — and the order expires.
+                expiry_row = self._expiry_trigger_row(order, bar_time, next_time)
+                if expiry_row is None:
+                    self._pending_entry_stats["expired"] += 1
+                    continue
+                filled = True
+                sub_open = (
+                    self._buy_open(expiry_row)
+                    if order.direction == "LONG"
+                    else float(expiry_row["open"])
+                )
+                # ``_pending_order_triggered`` only fires when the levels the
+                # order type needs are present.
+                if order.order_type == OrderType.LIMIT:
+                    assert order.limit_price is not None
+                    fill_price = (
+                        min(sub_open, order.limit_price)
+                        if order.direction == "LONG"
+                        else max(sub_open, order.limit_price)
+                    )
+                elif order.order_type == OrderType.STOP:
+                    assert order.stop_price is not None
+                    fill_price = self._pending_stop_fill_price(
+                        order.direction, order.stop_price, sub_open
+                    )
+                elif order.order_type == OrderType.STOP_LIMIT:
+                    assert order.stop_price is not None
+                    assert order.limit_price is not None
+                    fill_price = self._pending_stop_limit_fill_price(
+                        order.direction,
+                        order.stop_price,
+                        order.limit_price,
+                        sub_open,
+                    )
+            elif order.order_type == OrderType.MARKET:
                 filled = i > order.created_index
                 # Spread-aware market fill: LONGs lift the ask, SHORTs hit the
                 # bid. On a two-sided frame the fill is the bar's own ask open
@@ -1937,6 +2124,32 @@ class TradeEngine:
                         f"{order.created_time} on bar {fill_time}: fill price "
                         f"{fill_price!r} is not finite and > 0 (unpriced bar)."
                     )
+                if order.order_type != OrderType.MARKET:
+                    # #528: record WHERE in the fill bar the entry triggered
+                    # so the scoped SL/TP re-check only sees post-entry
+                    # prices. An expiry-clipped fill triggers on its
+                    # sub-bar; a normal fill resolves through the same
+                    # intrabar scan (bar_time for gap/better-than-level
+                    # open fills, first triggering sub-bar otherwise, None
+                    # when unresolvable -> pessimistic fallback).
+                    if expiry_row is not None:
+                        order._entry_trigger_time = pd.Timestamp(
+                            expiry_row["timestamp"]
+                        )
+                    else:
+                        order._entry_trigger_time = (
+                            self._pending_entry_trigger_time(
+                                order,
+                                bar_time=bar_time,
+                                next_time=next_time,
+                                side_open=(
+                                    buy_open
+                                    if order.direction == "LONG"
+                                    else bar_open
+                                ),
+                                fill_price=float(fill_price),
+                            )
+                        )
                 # #130: slippage shifts the fill price adversely BEFORE any
                 # re-sizing, stop-side checks or position accounting, so the
                 # slipped price is the single price every consumer sees.
@@ -2341,6 +2554,10 @@ class TradeEngine:
         }
         if requested_price is not None:
             entry_fill["requested_price"] = float(requested_price)
+        if position.entry_trigger_time is not None:
+            # #528: where inside the fill bar a pending entry triggered —
+            # the fill-bar SL/TP re-check only saw prices at/after it.
+            entry_fill["trigger_time"] = self._to_iso(position.entry_trigger_time)
 
         trade = Trade(
             id=self._trade_counter,
@@ -2553,12 +2770,20 @@ class TradeEngine:
     def _intrabar_window(
         self, bar_time: pd.Timestamp, next_time: pd.Timestamp | None
     ) -> pd.DataFrame | None:
+        return self._intrabar_window_since(bar_time, next_time)
+
+    def _intrabar_window_since(
+        self, start: pd.Timestamp, next_time: pd.Timestamp | None
+    ) -> pd.DataFrame | None:
+        """Sub-bars in ``[start, next_time)`` — ``_intrabar_window`` generalized
+        to an arbitrary window start (#528: the pending-entry trigger time)."""
         if self._intrabar is None or self._intrabar.empty:
             return None
         if next_time is None:
-            return self._intrabar[self._intrabar["timestamp"] >= bar_time]
+            return self._intrabar[self._intrabar["timestamp"] >= start]
         return self._intrabar[
-            (self._intrabar["timestamp"] >= bar_time) & (self._intrabar["timestamp"] < next_time)
+            (self._intrabar["timestamp"] >= start)
+            & (self._intrabar["timestamp"] < next_time)
         ]
 
     def _intrabar_first_trigger(
@@ -2569,11 +2794,21 @@ class TradeEngine:
         bar_time: pd.Timestamp,
         next_time: pd.Timestamp | None,
     ) -> str | None:
-        if stop_price is None and tp_price is None:
-            return None
-
         window = self._intrabar_window(bar_time, next_time)
         if window is None or window.empty:
+            return None
+        return self._intrabar_first_trigger_in_window(
+            position, stop_price, tp_price, window
+        )
+
+    def _intrabar_first_trigger_in_window(
+        self,
+        position: Position,
+        stop_price: float | None,
+        tp_price: float | None,
+        window: pd.DataFrame,
+    ) -> str | None:
+        if stop_price is None and tp_price is None:
             return None
 
         for _, row in window.iterrows():
@@ -2880,8 +3115,104 @@ class TradeEngine:
                     remaining_positions.append(position)
                 continue
 
+            # #528: a pending (stop/limit) entry can fill MID-BAR, so the
+            # fill-bar re-check must only see prices AFTER the entry
+            # trigger. With intrabar chronology the eligible sub-bars start
+            # at ``position.entry_trigger_time``; without it the whole-bar
+            # check below is the documented pessimistic fallback and the
+            # trade is counted. MARKET fills open at the bar open and keep
+            # the existing whole-bar semantics.
+            entry_window: pd.DataFrame | None = None
+            eff_high = eff_low = 0.0
+            if (
+                only_entry_index is not None
+                and position.order_type != OrderType.MARKET.value
+            ):
+                if (
+                    self._execution_model.intrabar_resolution is not None
+                    and position.entry_trigger_time is not None
+                ):
+                    entry_window = self._intrabar_window_since(
+                        position.entry_trigger_time, next_time
+                    )
+                    if entry_window is not None and entry_window.empty:
+                        entry_window = None
+                if entry_window is None:
+                    self._pending_entry_fill_bar_fallbacks += 1
+                    if stop_hit or tp_hit:
+                        self._flag_same_bar_fallback(
+                            position, bar_time, next_time
+                        )
+            if entry_window is not None:
+                # Recompute the hit flags on the eligible sub-bars only —
+                # prices before the entry trigger never belonged to the
+                # position. The per-side substitution mirrors
+                # ``_intrabar_first_trigger_in_window`` (SHORT exits watch
+                # the ask side).
+                eff_high = float("-inf")
+                eff_low = float("inf")
+                for _, sub_row in entry_window.iterrows():
+                    sub_high = float(sub_row["high"])
+                    sub_low = float(sub_row["low"])
+                    if position.direction != "LONG":
+                        sub_ask_high, sub_ask_low = self._ask_bar(sub_row)
+                        if sub_ask_high is not None:
+                            sub_high = sub_ask_high
+                        if sub_ask_low is not None:
+                            sub_low = sub_ask_low
+                    if math.isfinite(sub_high):
+                        eff_high = max(eff_high, sub_high)
+                    if math.isfinite(sub_low):
+                        eff_low = min(eff_low, sub_low)
+                if position.direction == "LONG":
+                    stop_hit = (
+                        position.stop_loss is not None
+                        and eff_low <= float(position.stop_loss)
+                    )
+                    tp_hit = any(
+                        eff_high >= float(level["price"])
+                        for level in pending_tp
+                    )
+                else:
+                    stop_hit = (
+                        position.stop_loss is not None
+                        and eff_high >= float(position.stop_loss)
+                    )
+                    tp_hit = any(
+                        eff_low <= float(level["price"])
+                        for level in pending_tp
+                    )
+
+            # TP-level reach checks (excursion cap + ladder fills) must use
+            # the same eligible range the hit flags were computed on: the
+            # post-entry sub-bars for a mid-bar pending fill, the whole bar
+            # otherwise.
+            tp_ref_high = eff_high if entry_window is not None else bar_high
+            tp_ref_low = (
+                eff_low
+                if entry_window is not None
+                else (ask_low if ask_low is not None else bar_low)
+            )
+
             first_event = None
-            if gap_stop:
+            if entry_window is not None:
+                if stop_hit and tp_hit:
+                    first_event = self._intrabar_first_trigger_in_window(
+                        position,
+                        position.stop_loss,
+                        first_tp_price,
+                        entry_window,
+                    )
+                    if first_event is None:
+                        # Both extremes were touched inside the eligible
+                        # window, so the walk must have found the first
+                        # event; stop-first is the documented tie-break.
+                        first_event = "stop"
+                elif stop_hit:
+                    first_event = "stop"
+                elif tp_hit:
+                    first_event = "tp"
+            elif gap_stop:
                 first_event = "stop"
             elif gap_tp_levels:
                 first_event = "tp"
@@ -2943,9 +3274,9 @@ class TradeEngine:
                     )
                     for level in pending_tp
                     if (
-                        bar_high >= float(level["price"])
+                        tp_ref_high >= float(level["price"])
                         if position.direction == "LONG"
-                        else short_low <= float(level["price"])
+                        else tp_ref_low <= float(level["price"])
                     )
                 ]
                 if reached:
@@ -3013,12 +3344,12 @@ class TradeEngine:
                 for level in pending_tp:
                     trigger_price = float(level["price"])
                     if position.direction == "LONG":
-                        reached = bar_high >= trigger_price
+                        reached = tp_ref_high >= trigger_price
                     else:
                         # #472: the SHORT target is on the ask side — the same
                         # series the trigger above was evaluated on. Checking
                         # the bid low here left an ask-only touch unfilled.
-                        reached = short_low <= trigger_price
+                        reached = tp_ref_low <= trigger_price
                     if not reached:
                         continue
 
@@ -3246,6 +3577,11 @@ class TradeEngine:
         # #525: pending-entry stats exist on every path, including the
         # empty-data early return in run().
         result.stats["pending_entry_orders"] = dict(self._pending_entry_stats)
+        # #528: pending-entry trades whose fill-bar SL/TP check ran on the
+        # pessimistic whole-bar fallback (no intrabar chronology available).
+        result.stats["pending_entry_fill_bar_fallback"] = (
+            self._pending_entry_fill_bar_fallbacks
+        )
         return result
 
     def _resolve_two_sided_slippage(self, frame: pd.DataFrame) -> None:
@@ -3348,7 +3684,7 @@ class TradeEngine:
             self._check_stops(row, i, next_time)
             # The parked signal exit (if any) was consumed at this bar's open.
             self._pending_signal_exit = False
-            self._fill_pending_orders(row, i)
+            self._fill_pending_orders(row, i, next_time)
             # A-H1: the fill bar itself can trade through the fresh stop/TP.
             # Positions opened above fill at this bar's open and were never
             # stop-checked on it (the pre-fill _check_stops only saw older
@@ -3410,6 +3746,10 @@ class TradeEngine:
                         exit_order_type=exit_order_type,
                         exit_price=merged_row.get("exit_price"),
                     )
+                # #528: an exits signal also retires pending entries that
+                # were already resting — a stop/limit order left behind
+                # would open a position the strategy just exited.
+                self._cancel_resting_pending_entries(before_index=i)
 
             self._update_equity(row, i)
 

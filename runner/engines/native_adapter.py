@@ -189,6 +189,16 @@ class NativeAdapter(EngineAdapter):
         # #130: the slippage model each symbol's engine resolved — recorded
         # in run metadata regardless of which model won.
         slippage_models: dict[str, dict[str, Any]] = {}
+        # #528: per-symbol pending-entry lifecycle counters, summed across
+        # symbols so ``result.stats`` carries them to the CLI/persisted JSON
+        # exactly like the per-engine ``TradeEngine`` result does.
+        pending_entry_orders = {
+            "filled": 0,
+            "expired": 0,
+            "cancelled": 0,
+            "skipped": 0,
+        }
+        pending_entry_fill_bar_fallback = 0
 
         for symbol_index, symbol in enumerate(config.symbols):
             # warmup_start extends the
@@ -265,6 +275,14 @@ class NativeAdapter(EngineAdapter):
                 **engine.slippage_model.describe(),
                 "price_basis": price_basis,
             }
+
+            symbol_stats = symbol_result.stats or {}
+            symbol_pending = symbol_stats.get("pending_entry_orders") or {}
+            for key in pending_entry_orders:
+                pending_entry_orders[key] += int(symbol_pending.get(key, 0) or 0)
+            pending_entry_fill_bar_fallback += int(
+                symbol_stats.get("pending_entry_fill_bar_fallback", 0) or 0
+            )
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
@@ -365,9 +383,18 @@ class NativeAdapter(EngineAdapter):
             parameters=resolved_parameters,
         )
 
-        return BacktestResult(
+        result = BacktestResult(
             meta=meta,
             trades=all_trades,
             equity_curve=equity_curve,
             drawings=all_drawings,
         )
+        # #528: the contract publishes pending-entry lifecycle counts on
+        # ``result.stats`` — the per-symbol engines compute them, the
+        # adapter sums them here so grid/matrix/optimizer/CLI consumers see
+        # the same keys a direct ``TradeEngine`` run reports.
+        result.stats["pending_entry_orders"] = pending_entry_orders
+        result.stats["pending_entry_fill_bar_fallback"] = (
+            pending_entry_fill_bar_fallback
+        )
+        return result

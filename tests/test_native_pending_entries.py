@@ -108,13 +108,16 @@ def _run(
     signal_bars: dict[int, dict[str, Any]],
     *,
     direction: str = "LONG",
+    intrabar: pd.DataFrame | None = None,
     **config_overrides: Any,
 ):
     def strategy_fn(df: pd.DataFrame, params: dict):
         # DataFrame output: entries/exits plus the signal-key columns.
         return _signal_frame(df, signal_bars=signal_bars, direction=direction)
 
-    engine = TradeEngine(_config(**config_overrides), symbol="TEST")
+    engine = TradeEngine(
+        _config(**config_overrides), symbol="TEST", intrabar_data=intrabar
+    )
     return engine.run(data, strategy_fn)
 
 
@@ -845,9 +848,9 @@ def test_pending_orders_list_identity_survives_retirement() -> None:
     original_fill = engine._fill_pending_orders
     seen: list[list] = []
 
-    def spy(row: pd.Series, i: int) -> None:
+    def spy(row: pd.Series, i: int, next_time: Any = None) -> None:
         seen.append(engine.pending_orders)
-        original_fill(row, i)
+        original_fill(row, i, next_time)
 
     engine._fill_pending_orders = spy  # type: ignore[method-assign]
     result = engine.run(data, strategy_fn)
@@ -856,3 +859,326 @@ def test_pending_orders_list_identity_survives_retirement() -> None:
     assert seen and all(ref is seen[0] for ref in seen)
     # the LONG stop was cancelled by the opposite-direction SHORT signal
     assert result.stats["pending_entry_orders"]["cancelled"] == 1
+
+
+# ─── Fill-bar SL/TP chronology after a mid-bar pending fill (#528) ──────────
+
+
+def _m1_subbars(
+    bar_open: str,
+    specs: list[tuple[float, float, float, float]],
+    *,
+    freq: str = "15min",
+) -> pd.DataFrame:
+    """Intrabar frame covering one H1 bar; ``specs`` are (o, h, l, c)."""
+    stamps = pd.date_range(bar_open, periods=len(specs), freq=freq, tz="UTC")
+    return pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": [s[0] for s in specs],
+            "high": [s[1] for s in specs],
+            "low": [s[2] for s in specs],
+            "close": [s[3] for s in specs],
+            "volume": [100.0] * len(specs),
+        }
+    )
+
+
+def test_fill_bar_stop_touched_only_before_entry_survives_with_intrabar() -> None:
+    """Opus #528 repro (synthetic): the fill bar's low touches the SL zone
+    BEFORE the stop-entry trigger. With M1(15m) intrabar data the entry
+    chronology is known, so the position must NOT stop out on the fill bar."""
+    # Bar 1 (01:00): H1 range touches both the 105 entry and the 95 SL.
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal bar
+        (100.0, 106.0, 94.0, 105.5),  # 1: fill bar — SL zone AND trigger
+        (105.5, 105.7, 105.3, 105.5),  # 2
+        (105.5, 105.7, 105.3, 105.5),  # 3
+    ]
+    data = _frame(bars)
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            # SL zone touched first, entry level NOT yet reached.
+            (100.0, 104.0, 94.0, 100.0),
+            # Entry stop 105 triggers here.
+            (100.0, 106.0, 99.5, 105.5),
+            # After the fill: stays well above the 95 stop.
+            (105.5, 106.0, 105.0, 105.8),
+            (105.8, 106.0, 105.2, 105.6),
+        ],
+    )
+    result = _run(
+        data,
+        {0: _entry_stop_fields(105.0, sl_price=95.0)},
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.meta["entry_fill"]["order_type"] == "stop"
+    assert trade.meta["exit_reason"] == "end_of_data", (
+        "the SL touch precedes the entry trigger on the M1 path; the "
+        "pessimistic whole-bar stop-out must not fire"
+    )
+    assert result.stats["pending_entry_fill_bar_fallback"] == 0
+
+
+def test_fill_bar_stop_touched_after_entry_still_stops_with_intrabar() -> None:
+    """Same setup, but the SL zone is touched AFTER the trigger sub-bar:
+    the chronological exit is a real stop_loss on the fill bar."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (100.0, 106.0, 94.0, 95.5),
+        (95.5, 95.7, 95.3, 95.5),
+        (95.5, 95.7, 95.3, 95.5),
+    ]
+    data = _frame(bars)
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            # Entry stop 105 triggers first.
+            (100.0, 106.0, 99.5, 105.5),
+            # Then the bar trades down through the 95 stop.
+            (105.5, 105.8, 94.0, 95.0),
+            (95.0, 95.5, 94.5, 95.2),
+            (95.2, 95.5, 95.0, 95.3),
+        ],
+    )
+    result = _run(
+        data,
+        {0: _entry_stop_fields(105.0, sl_price=95.0)},
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.meta["exit_reason"] == "stop_loss"
+    assert trade.exits[-1].price == pytest.approx(95.0)
+    assert result.stats["pending_entry_fill_bar_fallback"] == 0
+
+
+def test_fill_bar_without_intrabar_keeps_pessimistic_fallback_and_counts() -> None:
+    """No intrabar data: the whole-bar check stays (documented pessimistic
+    fallback) and the trade is counted in the fallback stat."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (100.0, 106.0, 94.0, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+    ]
+    data = _frame(bars)
+    result = _run(data, {0: _entry_stop_fields(105.0, sl_price=95.0)})
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.meta["exit_reason"] == "stop_loss"
+    assert trade.exits[-1].price == pytest.approx(95.0)
+    assert result.stats["pending_entry_fill_bar_fallback"] == 1
+
+
+def test_fill_bar_fallback_counted_when_intrabar_requested_but_absent() -> None:
+    """``modeling_resolution`` set but no intrabar frame: same fallback,
+    same count, and the trade carries the same_bar_priority audit flag."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),
+        (100.0, 106.0, 99.0, 105.5),  # only SL side touched, no TP
+        (105.5, 105.7, 105.3, 105.5),
+        (105.5, 105.7, 105.3, 105.5),
+    ]
+    data = _frame(bars)
+    result = _run(
+        data,
+        {0: _entry_stop_fields(105.0, sl_price=95.0, tp_price=200.0)},
+        modeling_resolution="15m",
+        intrabar=None,
+    )
+
+    assert len(result.trades) == 1
+    assert result.stats["pending_entry_fill_bar_fallback"] == 1
+
+
+# ─── exits signal cancels a resting entry (#528) ────────────────────────────
+
+
+def test_exits_signal_cancels_a_resting_pending_entry() -> None:
+    bars = [
+        *_flat_bars(1),  # 0: entry signal, stop rests unfilled
+        *_flat_bars(2),  # 1-2: still flat
+        *_flat_bars(1, price=104.0),  # 3: exits signal bar
+        (106.0, 108.0, 105.5, 107.0),  # 4: would have filled the 105 stop
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        signals = _signal_frame(df, signal_bars={0: _entry_stop_fields(105.0)})
+        signals.loc[3, "exits"] = True
+        return signals
+
+    engine = TradeEngine(_config(), symbol="TEST")
+    result = engine.run(data, strategy_fn)
+
+    assert result.trades == []
+    stats = result.stats["pending_entry_orders"]
+    assert stats["cancelled"] == 1
+    assert stats["filled"] == 0
+
+
+def test_exits_signal_keeps_a_pending_created_on_the_same_bar() -> None:
+    """Same-bar entry+exit: the just-created pending order is not "resting"
+    yet — only orders resting from earlier bars are cancelled (parity with
+    live, which cancels working orders before submitting the bar's intents)."""
+    bars = [
+        *_flat_bars(1),  # 0: entries AND exits on the same bar
+        (106.0, 108.0, 105.5, 107.0),  # 1: would fill the 105 stop
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        signals = _signal_frame(df, signal_bars={0: _entry_stop_fields(105.0)})
+        signals.loc[0, "exits"] = True
+        return signals
+
+    engine = TradeEngine(_config(), symbol="TEST")
+    result = engine.run(data, strategy_fn)
+
+    assert len(result.trades) == 1
+    assert result.stats["pending_entry_orders"]["filled"] == 1
+    assert result.stats["pending_entry_orders"]["cancelled"] == 0
+
+
+# ─── mid-bar entry_expiry_time (#528) ───────────────────────────────────────
+
+
+def test_entry_expiry_time_inside_bar_excludes_the_bar_without_intrabar() -> None:
+    """``entry_expiry_time`` falls inside the would-be fill bar: without
+    intrabar data the bar is excluded (documented decision — the pre-expiry
+    part of the bar cannot be isolated), and the order counts as expired."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal bar (00:00-01:00)
+        (100.0, 106.0, 99.5, 105.5),  # 1: 01:00-02:00, expiry at 01:30
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+    result = _run(
+        data,
+        {
+            0: _entry_stop_fields(
+                105.0, entry_expiry_time="2024-01-01T01:30:00+00:00"
+            )
+        },
+    )
+
+    assert result.trades == []
+    stats = result.stats["pending_entry_orders"]
+    assert stats["expired"] == 1
+    assert stats["filled"] == 0
+
+
+def test_entry_expiry_time_mid_bar_fills_on_pre_expiry_intrabar_trigger() -> None:
+    """With intrabar data, a trigger strictly before ``entry_expiry_time``
+    still fills; the expiry bound clips the eligible window, not the bar."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal bar (00:00-01:00)
+        (100.0, 106.0, 99.5, 105.5),  # 1: 01:00-02:00, expiry at 01:45
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (100.0, 104.0, 99.5, 100.5),   # 01:00-01:15: no trigger
+            (100.5, 106.0, 100.0, 105.5),  # 01:15-01:30: triggers (before 01:45)
+            (105.5, 106.0, 105.0, 105.8),  # 01:30-01:45
+            (105.8, 106.0, 105.2, 105.6),  # 01:45-02:00: after expiry
+        ],
+    )
+    result = _run(
+        data,
+        {
+            0: _entry_stop_fields(
+                105.0, entry_expiry_time="2024-01-01T01:45:00+00:00"
+            )
+        },
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    assert len(result.trades) == 1
+    assert result.trades[0].meta["entry_fill"]["order_type"] == "stop"
+    assert result.stats["pending_entry_orders"]["filled"] == 1
+
+
+def test_entry_expiry_time_mid_bar_drops_post_expiry_intrabar_trigger() -> None:
+    """The trigger only exists AFTER ``entry_expiry_time``: the order must
+    expire without filling even though the H1 bar touched the level."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal bar (00:00-01:00)
+        (100.0, 106.0, 99.5, 105.5),  # 1: 01:00-02:00, expiry at 01:15
+        *_flat_bars(2),
+    ]
+    data = _frame(bars)
+    intrabar = _m1_subbars(
+        "2024-01-01 01:00",
+        [
+            (100.0, 104.0, 99.5, 100.5),   # 01:00-01:15: no trigger
+            (100.5, 106.0, 100.0, 105.5),  # 01:15-01:30: triggers AFTER expiry
+            (105.5, 106.0, 105.0, 105.8),
+            (105.8, 106.0, 105.2, 105.6),
+        ],
+    )
+    result = _run(
+        data,
+        {
+            0: _entry_stop_fields(
+                105.0, entry_expiry_time="2024-01-01T01:15:00+00:00"
+            )
+        },
+        modeling_resolution="15m",
+        intrabar=intrabar,
+    )
+
+    assert result.trades == []
+    stats = result.stats["pending_entry_orders"]
+    assert stats["expired"] == 1
+    assert stats["filled"] == 0
+
+
+# ─── one-sided spread_price_col trigger (#528) ──────────────────────────────
+
+
+def test_buy_stop_triggers_on_bid_plus_spread_price_col() -> None:
+    """One-sided frame with ``spread_price_col``: the buy stop triggers on
+    the DERIVED ask (bid + spread), not the bare bid high."""
+    bars = [
+        (100.0, 100.2, 99.8, 100.0),  # 0: signal
+        (100.0, 100.4, 99.9, 100.2),  # 1: bid high 100.4 < 100.6, ask 100.9 >= 100.6
+        *_flat_bars(2),
+    ]
+    stamps = pd.date_range("2024-01-01", periods=len(bars), freq="h", tz="UTC")
+    data = pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": [b[0] for b in bars],
+            "high": [b[1] for b in bars],
+            "low": [b[2] for b in bars],
+            "close": [b[3] for b in bars],
+            "volume": [1000.0] * len(bars),
+            "spread": [0.5] * len(bars),
+        }
+    )
+    result = _run(
+        data,
+        {0: _entry_stop_fields(100.6, sl_price=95.0)},
+        parameters={"fees": "zero", "slippage": "none", "spread_price_col": "spread"},
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    # Buy stop fills at the level on the ask side; the bid never reached it.
+    assert trade.entry_price == pytest.approx(100.6)
+    assert result.stats["pending_entry_orders"]["filled"] == 1

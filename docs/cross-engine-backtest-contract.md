@@ -94,10 +94,14 @@ next open. The signal contract, all optional except `entries`:
   stop-only legacy alias; `entry_price` wins when both are usable. A pending
   type without a usable level refuses loudly.
 - `entry_expiry_bars`: whole number ≥ 1 — the order dies after N bars.
-  `entry_expiry_time`: ISO 8601 timestamp — the order dies at the first bar
-  whose timestamp reaches it; offset-aware values keep their instant and
-  naive values are read as UTC. Both may be given (earliest wins); MARKET
-  orders ignore expiry.
+  `entry_expiry_time`: ISO 8601 timestamp — the order dies AT that instant;
+  offset-aware values keep their instant and naive values are read as UTC.
+  Both may be given (earliest wins); MARKET orders ignore expiry. When the
+  expiry instant falls strictly inside a bar, only the pre-expiry part of
+  the bar may fill: with intrabar data the first pre-expiry triggering
+  sub-bar fills under the same open/level rules; without intrabar data the
+  bar is excluded entirely (its pre-expiry part cannot be isolated) and
+  the order expires — the whole expiry bar never fills.
 
 Fill semantics:
 
@@ -114,8 +118,15 @@ Fill semantics:
   symmetric for sells) — favourable price improvement, never a worse fill.
 - STOP_LIMIT keeps the existing trigger+limit same-bar rule.
 - A fill bar can also carry the position's SL/TP: the A-H1 scoped
-  `_check_stops` re-check covers positions opened by a pending fill, so
-  same-bar entry + protective exit resolves through the §3 intrabar rules.
+  `_check_stops` re-check covers positions opened by a pending fill. A
+  pending entry can fill MID-BAR, so the re-check only sees prices AFTER
+  the entry trigger: with intrabar data the eligible sub-bars start at the
+  triggering sub-bar's timestamp (recorded as `entry_fill["trigger_time"]`;
+  an open-side gap/better-than-level fill is stamped at the bar open);
+  without intrabar data — or when no triggering sub-bar can be placed —
+  the whole-bar check is the documented pessimistic fallback and the trade
+  is counted in `result.stats["pending_entry_fill_bar_fallback"]`. MARKET
+  fills open at the bar open and keep whole-bar semantics.
 
 Lifecycle:
 
@@ -123,7 +134,10 @@ Lifecycle:
   the resting same-side pending order (the old one counts `cancelled`); an
   entry signal in the opposite direction cancels every resting pending
   entry — but only once the superseding order is actually created: a signal
-  that fails validation or sizing leaves the resting orders alone.
+  that fails validation or sizing leaves the resting orders alone. An
+  `exits` signal also retires every resting pending entry (they count
+  `cancelled`); orders created on the exits bar itself are not resting yet
+  and keep their entry.
   MARKET orders never replace a same-side pending order, and in-flight
   MARKET orders are not pending entries: they are exempt from retirement.
 - Sizing at creation is only an estimate computed against the pending
@@ -137,12 +151,18 @@ Lifecycle:
   bare (sizing-only stops stay sizing-only).
 - Reporting: `Position.order_type` carries `"stop"`/`"limit"`,
   `position.meta["entry_requested_price"]` records the requested level next
-  to the realised `entry_price`, and `result.stats["pending_entry_orders"]`
-  counts `filled` / `expired` / `cancelled` / `skipped` (end-of-data
-  drains still-resting orders into `expired`; `skipped` counts fills
-  consumed by the unsizeable/inverted-stop guards). MARKET orders are
-  not pending entries: one created on the final bar(s) has no next open
-  to fill at and is dropped with a warning, not counted.
+  to the realised `entry_price`, `entry_fill["trigger_time"]` records the
+  intrabar timestamp the pending order triggered at, and
+  `result.stats["pending_entry_orders"]` counts `filled` / `expired` /
+  `cancelled` / `skipped` (end-of-data drains still-resting orders into
+  `expired`; `skipped` counts fills consumed by the
+  unsizeable/inverted-stop guards). `NativeAdapter` sums these counters
+  across symbols onto `result.stats`, and
+  `result.stats["pending_entry_fill_bar_fallback"]` counts the pending-entry
+  trades whose fill-bar SL/TP check ran on the pessimistic whole-bar
+  fallback. MARKET orders are not pending entries: one created on the
+  final bar(s) has no next open to fill at and is dropped with a warning,
+  not counted.
 
 ### Protective exits (stop-loss / take-profit)
 
