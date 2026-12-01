@@ -154,6 +154,14 @@ class _BudgetFreeFillRetentionError(ValueError):
 
     park_reason = ""
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if not getattr(cls, "park_reason", ""):
+            raise TypeError(
+                f"{cls.__name__} must define park_reason: the park log names "
+                "the retention cause, and a blank one would mislabel it."
+            )
+
 
 class _PendingCloseFillRetentionError(_BudgetFreeFillRetentionError):
     """A position-close fill retained while its own close submit is unresolved.
@@ -8510,7 +8518,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             return None
 
     async def _exit_signal_uuid_for_order_id(
-        self, order_id: int | None, *, position_id: int | None = None
+        self, order_id: int | None, *, position_id: int | None
     ) -> UUID | None:
         """The exit signal that owns this broker order id, or ``None``.
 
@@ -8648,7 +8656,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         account_id = await asyncio.to_thread(
             get_live_signal_account_id, str(signal_id)
         )
-        if account_id is None or str(account_id) != str(self.account_config_id):
+        if account_id is None:
+            # The signal row (or its deployment) is not in the DB at all, so
+            # nothing can disprove ownership either - unknown, not disproven.
+            return None
+        if str(account_id) != str(self.account_config_id):
             # A signal on another account can never own this account's fill:
             # disproven, not unknown.
             return False

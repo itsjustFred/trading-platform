@@ -1139,7 +1139,11 @@ def test_an_unknown_outcome_close_submit_keeps_the_mark_and_parks_budget_free(
 
 @pytest.mark.parametrize(
     "retention_error_name",
-    ["_PendingCloseFillRetentionError", "_PositionOrdersUnreadableRetentionError"],
+    [
+        "_PendingCloseFillRetentionError",
+        "_PositionOrdersUnreadableRetentionError",
+        "_FillOrderOwnershipUnverifiableRetentionError",
+    ],
 )
 def test_the_listener_parks_a_budget_free_fill_without_spending_budget(
     database, monkeypatch, retention_error_name
@@ -1151,6 +1155,7 @@ def test_the_listener_parks_a_budget_free_fill_without_spending_budget(
     reconcile on every iteration."""
     from live_runner import ctrader_adapter as module
     from live_runner.ctrader_adapter import (
+        _FillOrderOwnershipUnverifiableRetentionError,
         _PendingCloseFillRetentionError,
         _PositionOrdersUnreadableRetentionError,
     )
@@ -1159,6 +1164,9 @@ def test_the_listener_parks_a_budget_free_fill_without_spending_budget(
         "_PendingCloseFillRetentionError": _PendingCloseFillRetentionError,
         "_PositionOrdersUnreadableRetentionError": (
             _PositionOrdersUnreadableRetentionError
+        ),
+        "_FillOrderOwnershipUnverifiableRetentionError": (
+            _FillOrderOwnershipUnverifiableRetentionError
         ),
     }[retention_error_name]
 
@@ -2603,6 +2611,17 @@ def test_position_close_order_identity_is_unknown_without_a_persisted_id(
         )
         is True
     )
+    # A signal id naming no persisted signal at all is unknown as well:
+    # nothing can disprove ownership. (Order id 999 is not in the map.)
+    assert (
+        asyncio.run(
+            adapter._resolved_signal_owns_fill_order(
+                UUID("00000000-0000-4000-8000-000000000000"),
+                order_id=999,
+            )
+        )
+        is None
+    )
 
 
 def test_an_unverifiable_fill_order_ownership_parks_and_flags(database) -> None:
@@ -2745,6 +2764,18 @@ def test_budget_free_parks_coalesce_redeliveries_of_the_same_deal(database) -> N
 
     assert list(adapter._unresolved_execution_events) == [first, other_deal]
     assert id(redelivery) not in adapter._budget_free_fill_event_ids
+
+
+def test_budget_free_retention_subclasses_must_name_their_park_reason() -> None:
+    """Pre-mortem minor: a new budget-free retention without ``park_reason``
+    would log the class name instead of the cause - the subclass hook makes
+    that a class-definition error, not a silent mislabel."""
+    from live_runner.ctrader_adapter import _BudgetFreeFillRetentionError
+
+    with pytest.raises(TypeError, match="park_reason"):
+
+        class _MissingParkReason(_BudgetFreeFillRetentionError):  # type: ignore[no-redef]
+            pass
 
 
 # ─── the flag itself ──────────────────────────────────────────────────────────────────────────
