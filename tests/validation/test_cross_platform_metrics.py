@@ -8,7 +8,7 @@ import pytest
 from scripts.regenerate_mt5_parity_artifacts import COMPARISON_CASES
 from scripts.regenerate_qc_risk_parity_artifact import DEFAULT_OUTPUT as QC_RISK_PARITY_OUTPUT
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
-from validation.importers.mt5_xlsx import MT5XLSXImporter
+from validation.importers.mt5_html import MT5HTMLImporter
 from validation.statistics.cross_platform import (
     _platform_realized_sharpe_ratio,
     _reference_sharpe_ratio,
@@ -37,6 +37,7 @@ def test_cross_platform_matrix_includes_reference_metrics():
         0.4492
     )
     assert rows["intraday_volatility_breakout_sp500_m1"]["reference"]["cagr"] is not None
+    assert rows["intraday_volatility_breakout_sp500_m1"]["reference_framework"] == "mt5_html"
     assert rows["intraday_volatility_breakout_sp500_m1"]["platform_path"].endswith(
         "data/backtests/intraday_volatility_breakout_sp500_m1.json"
     )
@@ -138,7 +139,7 @@ def test_cross_platform_matrix_reads_mt5_reference_timestamps_on_the_broker_cloc
     ]
 
     assert row["reference_broker_clock"] == "dukascopy_mt5_index"
-    reference = MT5XLSXImporter().load(
+    reference = MT5HTMLImporter().load(
         Path(row["reference_path"]),
         broker_clock=row["reference_broker_clock"],
     )
@@ -184,7 +185,7 @@ def test_comparison_matrix_parses_each_mt5_report_on_its_case_broker_clock(monke
     catches a regression to ``source_timezone="Europe/Athens"`` even when no
     matrix statistic moves.
     """
-    original_load = MT5XLSXImporter.load
+    original_load = MT5HTMLImporter.load
     recorded: dict[str, dict[str, object]] = {}
 
     def recording_load(self, source, *args, **kwargs):
@@ -192,7 +193,7 @@ def test_comparison_matrix_parses_each_mt5_report_on_its_case_broker_clock(monke
         recorded[Path(source).name] = kwargs
         return original_load(self, source, *args, **kwargs)
 
-    monkeypatch.setattr(MT5XLSXImporter, "load", recording_load)
+    monkeypatch.setattr(MT5HTMLImporter, "load", recording_load)
 
     build_comparison_matrix(
         strategies_dir=PROJECT_ROOT / "strategies",
@@ -200,7 +201,7 @@ def test_comparison_matrix_parses_each_mt5_report_on_its_case_broker_clock(monke
     )
 
     assert recorded == {
-        f"{case['label']}.xlsx": {"broker_clock": case["broker_clock"]} for case in COMPARISON_CASES
+        f"{case['label']}.htm": {"broker_clock": case["broker_clock"]} for case in COMPARISON_CASES
     }
 
 
@@ -471,7 +472,7 @@ def test_mt5_row_keeps_platform_mtm_sharpe_as_a_separate_field(tmp_path):
         MT5ComparisonCase(
             case_id="intraday_volatility_breakout_sp500_m1",
             reference_path=PROJECT_ROOT
-            / "strategies/intraday_volatility_breakout/reference/SP500_M1.xlsx",
+            / "strategies/intraday_volatility_breakout/reference/SP500_M1.htm",
             platform_path=platform_path,
             broker_clock="dukascopy_mt5_index",
         )
@@ -512,7 +513,7 @@ def test_mt5_row_reports_printed_sharpe_separately_from_the_comparison(matrix):
         "intraday_volatility_breakout_sp500_m1"
     ]
 
-    reference = MT5XLSXImporter().load(
+    reference = MT5HTMLImporter().load(
         Path(row["reference_path"]),
         broker_clock=row["reference_broker_clock"],
     )
@@ -639,3 +640,138 @@ def test_reference_sharpe_books_pnl_at_the_last_exit_for_partial_exits():
     pnl_by_day = {"2024-01-08": 100.0, "2024-01-05": -40.0}
     expected = _expected_parity_sharpe(trades, pnl_by_day)
     assert sharpe == pytest.approx(expected, abs=1e-4)
+
+
+class TestMetaReportPeriod:
+    """``_meta_report_period`` is the sole period source: the importer writes
+    ``parsed_meta.report_period`` and cross-platform CAGR consumes it. A
+    second HTML parser would drift silently, so none exists."""
+
+    def test_importer_parses_period_from_german_reference_report(self):
+        from validation.statistics.cross_platform import _meta_report_period
+
+        reference = MT5HTMLImporter().load(
+            PROJECT_ROOT
+            / "strategies/intraday_volatility_breakout/reference/EURUSD_H1.htm",
+            broker_clock="dukascopy_mt5_forex",
+        )
+        period = _meta_report_period(reference.raw_metadata["parsed_meta"])
+        assert period is not None
+        start, end = period
+        assert (start.year, start.month, start.day) == (2018, 1, 1)
+        assert (end.year, end.month, end.day) == (2026, 6, 23)
+
+    def test_meta_report_period_rejects_missing_or_malformed(self):
+        from validation.statistics.cross_platform import _meta_report_period
+
+        assert _meta_report_period({}) is None
+        assert _meta_report_period({"report_period": "2018-01-01"}) is None
+        assert _meta_report_period(
+            {"report_period": {"start": "not-a-date", "end": "2026-06-23"}}
+        ) is None
+        assert _meta_report_period("junk") is None
+
+    def test_meta_report_period_warns_on_missing_period(self, caplog):
+        """A missing report_period must be observable even when called
+        directly, not only through _normalize_mt5_stats (mutation
+        survivor: the warning removal went unnoticed)."""
+        import logging
+
+        from validation.statistics.cross_platform import _meta_report_period
+
+        with caplog.at_level(logging.WARNING):
+            assert _meta_report_period({}) is None
+        assert "report_period" in caplog.text
+
+    def test_missing_period_warns_when_cagr_inputs_present(self, caplog):
+        import logging
+
+        from validation.statistics.cross_platform import _normalize_mt5_stats
+
+        with caplog.at_level(logging.WARNING):
+            normalized = _normalize_mt5_stats(
+                {"net_profit": 100.0, "total_pnl": 100.0},
+                {"parsed_meta": {"initial_capital": 100000.0}},
+            )
+        assert normalized["cagr"] is None
+        assert "report_period" in caplog.text
+
+
+def test_metric_delta_zero_reference_leaves_relative_undefined():
+    """A zero reference has no proportion: relative_delta must stay None
+    rather than an invented value (mutation survivor)."""
+    from validation.statistics.cross_platform import _metric_delta
+
+    delta = _metric_delta("win_rate", 0.0, 0.5)
+    assert delta.reference == 0.0
+    assert delta.platform == 0.5
+    assert delta.absolute_delta == pytest.approx(0.5)
+    assert delta.relative_delta is None
+    assert "zero reference" in delta.note
+
+    def test_unparseable_period_values_warn(self, caplog):
+        import logging
+
+        from validation.statistics.cross_platform import _meta_report_period
+
+        with caplog.at_level(logging.WARNING):
+            assert _meta_report_period({"report_period": {"start": "junk"}}) is None
+        assert "not parseable" in caplog.text
+
+
+def test_metric_delta_relative_uses_reference_magnitude() -> None:
+    """relative_delta divides by abs(reference): a negative reference must
+    not invert the drift sign (mutation survivor on the abs() guard)."""
+    from validation.statistics.cross_platform import _metric_delta
+
+    delta = _metric_delta("net_profit", -100.0, -50.0)
+    assert delta.absolute_delta == pytest.approx(50.0)
+    assert delta.relative_delta == pytest.approx(0.5)
+
+
+def test_mt5_cagr_uses_365_25_day_count() -> None:
+    """CAGR annualisation pins the 365.25 divisor: a drift to 365.0 would
+    compound silently (mutation survivor)."""
+    from validation.statistics.cross_platform import _normalize_mt5_stats
+
+    normalized = _normalize_mt5_stats(
+        {"net_profit": 10000.0, "total_pnl": 10000.0},
+        {
+            "parsed_meta": {
+                "initial_capital": 100000.0,
+                "report_period": {
+                    "start": "2020-01-01",
+                    "end": "2021-01-01",
+                },
+            }
+        },
+    )
+    days = 366.0  # 2020 is a leap year
+    expected = (110000.0 / 100000.0) ** (365.25 / days) - 1.0
+    assert normalized["cagr"] == pytest.approx(expected, rel=1e-9)
+
+
+def test_reference_sharpe_fails_closed_on_far_future_exit():
+    """A corrupt exit timestamp >100 years out must fail closed rather
+    than loop the calendar fill unboundedly (mutation survivor on
+    ``_MAX_PARITY_CURVE_DAYS``)."""
+    reference = _mt5_like_reference(
+        [
+            _mt5_trade("2024-01-02", 100.0),
+            _mt5_trade("2125-06-15", 50.0),
+        ]
+    )
+
+    assert _reference_sharpe_ratio(reference) is None
+
+
+def test_normalize_reference_stats_prefers_net_profit_key() -> None:
+    """``net_profit`` wins over ``total_pnl`` when both are present —
+    swapping the priority would compare a stale alias (mutation
+    survivor)."""
+    from validation.statistics.cross_platform import _normalize_reference_stats
+
+    normalized = _normalize_reference_stats(
+        {"net_profit": 100.0, "total_pnl": 200.0}
+    )
+    assert normalized["net_profit"] == pytest.approx(100.0)
