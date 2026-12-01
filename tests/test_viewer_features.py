@@ -1643,6 +1643,41 @@ def test_data_download_accepts_full_dukascopy_timeframe_set(viewer_client, monke
     assert cmd[cmd.index("--symbols") + 1] == "EURUSD,AAPLUSUSD"
 
 
+def test_data_download_rejects_tick_scope_without_start(viewer_client, monkeypatch):
+    """tick/s1 requests must carry an explicit start date: without one the
+    pipeline would fetch every hourly tick file since the instrument's
+    first tick (#488 review)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_LEGACY_START_DATA_TASK",
+        lambda task_id, cmd, **kwargs: {"task_id": task_id, "status": "starting"},
+    )
+    for timeframes in ("tick", "s1", "tick,s1,m1"):
+        resp = viewer_client.post(
+            "/api/data/download",
+            json={
+                "source": "dukascopy",
+                "symbols": "EURUSD",
+                "timeframes": timeframes,
+            },
+        )
+        assert resp.status_code == 400, timeframes
+        assert "explicit start date" in resp.json().get("detail", "")
+
+    # Candle scopes keep the incremental default — no start required.
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "m1,h1",
+        },
+    )
+    assert resp.status_code == 200
+
+
 def test_data_download_rejects_unserved_dukascopy_symbol(viewer_client):
     """Symbols the pipeline cannot fetch fail at the API boundary (#488)."""
     resp = viewer_client.post(

@@ -2408,10 +2408,12 @@ def test_tick_download_publishes_monthly_segments(tmp_path):
     assert "EURUSD_S1_2026_11.parquet" in entry["files"]
     assert pipeline.verify_manifest(data) == []
 
-    # Identical rerun is a no-op.
+    # Identical rerun is a no-op. Tick scopes require an explicit start
+    # date, so the rerun repeats the same window rather than omitting it.
     rep2 = pipeline.update_dataset(
         data,
         symbols=["EURUSD"],
+        start="2026-11-16",
         end="2026-11-19",
         raw_dir=raw,
         fetcher=candle_fetcher,
@@ -2420,6 +2422,49 @@ def test_tick_download_publishes_monthly_segments(tmp_path):
     )
     (sym,) = rep2.symbols
     assert sym.status == "up-to-date"
+
+
+def test_tick_scope_requires_an_explicit_start(tmp_path):
+    """A tick/s1 request without ``start`` would fetch every hourly tick
+    file since the instrument's first tick — years of data. The pipeline
+    refuses it loudly; candle scopes keep the incremental default (#488
+    review)."""
+    data = tmp_path / "data"
+    raw = tmp_path / "raw"
+    tick_fetcher = FakeTickFetcher({})
+
+    for scope in (["tick"], ["s1"], ["tick", "s1"], "tick,s1"):
+        with pytest.raises(ValueError, match="explicit start date"):
+            pipeline.update_dataset(
+                data,
+                symbols=["EURUSD"],
+                end="2026-11-19",
+                raw_dir=raw,
+                tick_fetcher=tick_fetcher,
+                timeframes=scope,
+            )
+    assert tick_fetcher.calls == []
+
+    # Candle-only scopes are unaffected: no start still means incremental.
+    candle_fetcher = FakeFetcher(_fixture_days(date(2026, 11, 16), 3))
+    pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=candle_fetcher,
+        timeframes=["m1"],
+    )
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=candle_fetcher,
+        timeframes=["m1"],
+    )
+    assert rep.ok
 
 
 def test_tick_scoped_run_preserves_rows_outside_fetch_window(tmp_path):

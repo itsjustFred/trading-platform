@@ -34,25 +34,31 @@ test("data page lists manifest sources, asset class, rows and two-sided columns"
   assert.match(page, /ask_open/);
 });
 
-test("download modal offers only the Dukascopy pipeline contract", async () => {
+test("download modal offers the full Dukascopy pipeline timeframe set", async () => {
   const modal = stripComments(await read("../src/components/DownloadModal.tsx"));
 
   // The retired JForex source is gone from the picker; the backend still
   // accepts "jforex" as an alias for old callers.
   assert.doesNotMatch(modal, /value="jforex"/);
-  // The pipeline publishes M1-derived timeframes only: no tick, s1, m30 or
-  // mn1 buttons when Dukascopy is selected.
+  // The pipeline serves every feed timeframe: tick/s1 from the hourly tick
+  // feed, the rest resampled from M1 (#488 scope extension).
   const dukascopyOptions = modal.match(
     /DUKASCOPY_TIMEFRAME_OPTIONS = \[([^\]]*)\]/,
   );
   assert.ok(dukascopyOptions, "DUKASCOPY_TIMEFRAME_OPTIONS must exist");
-  for (const banned of ["tick", "s1", "m30", "mn1"]) {
-    assert.ok(
-      !dukascopyOptions[1].includes(`"${banned}"`),
-      `Dukascopy timeframe options must not include ${banned}`,
-    );
-  }
-  for (const required of ["m1", "m5", "m15", "h1", "h4", "d1", "w1"]) {
+  for (const required of [
+    "tick",
+    "s1",
+    "m1",
+    "m5",
+    "m15",
+    "m30",
+    "h1",
+    "h4",
+    "d1",
+    "w1",
+    "mn1",
+  ]) {
     assert.ok(
       dukascopyOptions[1].includes(`"${required}"`),
       `Dukascopy timeframe options must include ${required}`,
@@ -76,4 +82,15 @@ test("download modal offers only the Dukascopy pipeline contract", async () => {
       `downloadData must not send ${field} for the pipeline download`,
     );
   }
+});
+
+test("download modal defaults and requires a start date for tick/s1 scopes", async () => {
+  const modal = stripComments(await read("../src/components/DownloadModal.tsx"));
+
+  // The pipeline refuses tick/s1 requests without an explicit start, so
+  // the dialog fills one in (7 days before the end) and still validates it
+  // client-side (#488 review).
+  assert.match(modal, /TICK_SCOPE_TIMEFRAMES/);
+  assert.match(modal, /defaultTickStartDate/);
+  assert.match(modal, /Tick and 1-second downloads require an explicit start date/);
 });

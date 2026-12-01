@@ -49,6 +49,20 @@ const DUKASCOPY_TIMEFRAME_OPTIONS = [
 ];
 const DUKASCOPY_TIMEFRAME_SET = new Set(DUKASCOPY_TIMEFRAME_OPTIONS);
 
+// Tick and 1-second scopes fetch hourly bi5 files; the pipeline refuses
+// them without an explicit start date, so the dialog defaults one in
+// (#488 review).
+const TICK_SCOPE_TIMEFRAMES = new Set(["tick", "s1"]);
+const TICK_SCOPE_LOOKBACK_DAYS = 7;
+
+function defaultTickStartDate(endDate: string): string {
+  const end = endDate
+    ? new Date(`${endDate}T00:00:00Z`)
+    : new Date();
+  end.setUTCDate(end.getUTCDate() - TICK_SCOPE_LOOKBACK_DAYS);
+  return end.toISOString().slice(0, 10);
+}
+
 // The genesis-coverage endpoint proxies an external provider; debounced so typing
 // in the symbols field does not fire one request per keystroke.
 const COVERAGE_DEBOUNCE_MS = 400;
@@ -171,6 +185,15 @@ function validateDownloadForm(form: DownloadFormSnapshot): string | null {
     form.startDate < form.dukascopyMinStart
   ) {
     return `Explicit start date must be on or after ${form.dukascopyMinStart} for all selected instruments and timeframes with Dukascopy coverage.`;
+  }
+  if (
+    form.source === "dukascopy" &&
+    !form.startDate &&
+    form.selectedTimeframes.some((tf) =>
+      TICK_SCOPE_TIMEFRAMES.has(normalizeGenesisTimeframe(tf)),
+    )
+  ) {
+    return "Tick and 1-second downloads require an explicit start date.";
   }
   return null;
 }
@@ -592,6 +615,18 @@ export function DownloadModal({
     }
     return ordered;
   }, [selectedTimeframes]);
+  const requestsTickScope =
+    isDukascopy &&
+    requestedTimeframes.some((tf) => TICK_SCOPE_TIMEFRAMES.has(tf));
+  // Tick/s1 scopes require an explicit start date; default it to 7 days
+  // before the end (or today when no end is set) so the field shows a
+  // valid value instead of the provider's entire history (#488 review).
+  useEffect(() => {
+    if (requestsTickScope && !startDate) {
+      setStartDate(defaultTickStartDate(endDate));
+    }
+  }, [requestsTickScope, startDate, endDate]);
+
   const debouncedCoverageSymbols = useDebouncedValue(parsedSymbols, COVERAGE_DEBOUNCE_MS);
   // The key names the debounced list, so it must be gated on that list too. The
   // debounce is seeded from the value at mount (empty while the modal is shut),
@@ -1042,7 +1077,9 @@ export function DownloadModal({
               >
                 If Start Date is empty, the download will start from the
                 earliest known date for each timeframe (or provider default when
-                coverage is unknown).
+                coverage is unknown). Tick and 1-second scopes require an
+                explicit start date, so one is filled in automatically —
+                adjust it to widen or narrow the window.
               </div>
             )}
             {error && (

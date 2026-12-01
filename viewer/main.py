@@ -15121,6 +15121,7 @@ def _validate_dukascopy_download_scope(request: _PreparedDownloadRequest) -> Non
     """Pipeline-specific request checks for ``source == "dukascopy"`` (#488)."""
     from data_tools.dukascopy import pipeline as dukascopy_pipeline
     from data_tools.dukascopy.convert import (
+        TICK_TIMEFRAMES,
         canonical_symbol,
         platform_timeframe_spelling,
     )
@@ -15149,6 +15150,25 @@ def _validate_dukascopy_download_scope(request: _PreparedDownloadRequest) -> Non
                 + ", ".join(supported)
                 + "; got unsupported: "
                 + ", ".join(unsupported)
+            ),
+        )
+    # Tick/s1 scopes fetch hourly bi5 files; without an explicit start the
+    # pipeline would pull every tick hour since the instrument's first tick
+    # — years of data. Refuse at the boundary with a clear 400 (#488).
+    tick_platform_tokens = {
+        ohlcv_store.platform_timeframe(token) for token in TICK_TIMEFRAMES
+    }
+    requests_tick = any(
+        platform_timeframe_spelling(timeframe) in tick_platform_tokens
+        for timeframe in request.timeframe_list
+    )
+    if requests_tick and not str(request.start or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "tick/s1 downloads require an explicit start date; "
+                "without one the fetch covers every hourly tick file "
+                "since the instrument's first tick"
             ),
         )
     # Symbols the pipeline cannot fetch must fail at the request

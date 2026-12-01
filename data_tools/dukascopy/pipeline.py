@@ -1715,6 +1715,15 @@ def update_dataset(
             f"({last_complete_utc_day()}); Dukascopy has published no data "
             "beyond it"
         )
+    if tick_tfs and fetch_start_req is None:
+        # Without an explicit start a tick/s1 run fetches every hourly tick
+        # file since the instrument's first tick — years of data and GBs on
+        # the store volume for a single symbol (#488 review). Candle scopes
+        # keep the incremental default; tick/s1 must say where to start.
+        raise ValueError(
+            "tick/s1 downloads require an explicit start date: pass "
+            "start=YYYY-MM-DD (or --start on the CLI)"
+        )
 
     if isinstance(symbols, str):
         symbols = [symbols]
