@@ -1726,10 +1726,12 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # not clear each other's guard when the first finishes.
         self._pending_close_positions: dict[int, dict[str, float]] = {}
         # id()s of execution events parked in ``_unresolved_execution_events``
-        # because their own close submit is still in flight. These are
-        # requeued after a reconciliation pass WITHOUT spending the retry
-        # budget: the pending mark can live up to the TTL, and a budgeted
-        # requeue would crash-loop the listener for that whole window.
+        # WITHOUT spending the retry budget. Three causes share this set:
+        # the fill's own close submit still in flight (the pending mark can
+        # live up to the TTL), the position's order list unreadable, and the
+        # fill's broker order ownership unverifiable - each would otherwise
+        # crash-loop the listener on a budgeted requeue. Requeued after a
+        # reconciliation pass without counting against EXECUTION_RETRY_LIMIT.
         self._budget_free_fill_event_ids: set[int] = set()
         # #80: order id -> upper symbol name (for order-only fills whose
         # payload carries no symbolId).
@@ -6894,8 +6896,10 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         ``closePositionDetail`` is set on a deal that closed position volume -
         an SL/TP trigger, a flatten, a manual close, and this platform's own
         ``ClosePositionReq`` exits all carry it. ``closingOrder`` on the order
-        is the same fact from the order side. Our own exits never reach this
-        check: their order id resolves to the persisted exit signal first.
+        is the same fact from the order side. Our own exits are kept off
+        this path by the pending-close guard running first; in the window
+        before an exit's ``broker_order_id`` is persisted this check can
+        still see the fill, which is why the ownership check below exists.
         """
         if deal is not None and CTraderLiveAdapter._has_proto_field(
             deal, "closePositionDetail"
