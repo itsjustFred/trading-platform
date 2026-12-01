@@ -627,7 +627,8 @@ def _validate_signal_age_before_wait(
     refusal applies to entries only, because a refused exit leaves the
     position open (#522 maintainer decision).
     """
-    metadata = signal.metadata or {}
+    raw_metadata = getattr(signal, "metadata", None)
+    metadata = raw_metadata if isinstance(raw_metadata, Mapping) else {}
     configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
     if configured is None:
         _refuse_unrecognised_entry_timeframe(timeframe, is_exit=is_exit)

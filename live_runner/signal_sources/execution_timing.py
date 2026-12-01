@@ -175,6 +175,11 @@ def signal_is_fresh(
     on possibly ancient information. The Discord dispatch path always
     stamps `received_at` at receipt, so this only rejects signals that
     bypassed stamping.
+
+    Raises ``ValueError`` for a timeframe label outside ``VALID_TIMEFRAMES``
+    (and for a variable-duration timeframe that leaked into the vocabulary):
+    "no budget" is not "no limit" (#488). ``tick``/empty resolve to the
+    effective floor instead of raising.
     """
     normalized = normalize_timeframe(timeframe)
     if normalized in {"", "tick"}:
