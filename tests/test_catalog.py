@@ -367,6 +367,9 @@ def test_build_catalog_recomputes_on_content_change_same_second(
 def test_merge_sentinel_is_what_single_or_label_emits() -> None:
     """#514 pre-mortem: the skip set and the emitted label share one constant,
     so a spelling change cannot let ``"mixed"`` re-enter aggregated sets."""
+    from shared import constants as shared_constants
+
+    assert catalog_builder._MERGE_SENTINEL == shared_constants.DATA_MERGE_SENTINEL  # noqa: SLF001
     assert catalog_builder._MERGE_SENTINELS == frozenset({catalog_builder._MERGE_SENTINEL})  # noqa: SLF001
     assert catalog_builder._single_or_label(["a", "b"], "") == catalog_builder._MERGE_SENTINEL  # noqa: SLF001
     assert catalog_builder._single_or_label([], "d") == "d"  # noqa: SLF001

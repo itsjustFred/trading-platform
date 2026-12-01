@@ -10221,12 +10221,80 @@ def test_data_dolthub_repos_category_omits_pending_range(viewer_client, tmp_path
 
 def test_preferred_asset_class_demotes_generic_equity_labels() -> None:
     """#514 pre-mortem: an asset class missing from the preference list still
-    beats a generic equity label when a symbol merges across sources."""
+    beats a generic equity label when a symbol merges across sources. The
+    non-generic pick must not just be the alphabetical first — "futures"
+    sorts after "equity", so this also pins the demotion itself."""
     import viewer.main as viewer_app_module
 
     assert viewer_app_module._preferred_asset_class(["equity", "etf"]) == "etf"  # noqa: SLF001
     assert viewer_app_module._preferred_asset_class(["equity", "bond"]) == "bond"  # noqa: SLF001
+    assert viewer_app_module._preferred_asset_class(["equity", "futures"]) == "futures"  # noqa: SLF001
     assert (
         viewer_app_module._preferred_asset_class(["equity", "stock"]) == "equity"  # noqa: SLF001
     )
     assert viewer_app_module._preferred_asset_class([]) == ""  # noqa: SLF001
+
+
+def test_data_merge_sentinel_never_surfaces_in_details_or_classes(
+    viewer_client, tmp_path
+):
+    """#514 mutation gap: a catalog carrying the literal ``"mixed"`` sentinel
+    (legacy or hand-edited) must not leak it into ``sources``,
+    ``asset_classes`` or ``source_details`` — the sentinel means "several
+    values", not a value. The top-level ``source`` field keeps the sentinel
+    by contract (the frontend documents it as synthetic)."""
+    base = tmp_path / "ohlcv"
+
+    def entry(
+        source: str, asset_class: str, seg_source: str, start: str, end: str, rows: int
+    ) -> dict:
+        path = base / source / "SPY" / "SPY_D1.parquet"
+        return {
+            "symbol": "SPY",
+            "timeframe": "1d",
+            "source": "mixed",
+            "asset_class": "mixed",
+            "asset_classes": ["mixed", asset_class],
+            "sources": ["mixed", source],
+            "path": str(path),
+            "files": [str(path)],
+            "start": start,
+            "end": end,
+            "row_count": rows,
+            "size_bytes": 100,
+            "segments": [
+                {
+                    "path": str(path),
+                    "source": seg_source,
+                    "asset_class": asset_class,
+                    "start": start,
+                    "end": end,
+                    "rows": rows,
+                    "size_bytes": 100,
+                }
+            ],
+        }
+
+    catalog = {
+        "ohlcv": [
+            entry("dolthub", "equity", "dolthub", "2011-01-03", "2026-03-02", 3816),
+            # Sentinel on the segment too: the store path must supply
+            # "yfinance" via the parse fallback.
+            entry("yfinance", "etf", "mixed", "2016-01-04", "2024-12-30", 2263),
+        ]
+    }
+    (tmp_path / "catalog.json").write_text(json.dumps(catalog))
+
+    details_resp = viewer_client.get("/api/data/category/ETFs")
+    assert details_resp.status_code == 200
+    symbols = details_resp.json()["symbols"]
+    assert len(symbols) == 1
+    entry = symbols[0]
+    assert entry["asset_class"] == "etf"
+    assert entry["asset_classes"] == ["equity", "etf"]
+    assert entry["sources"] == ["dolthub", "yfinance"]
+
+    details = {d["source"]: d for d in entry["source_details"]}
+    assert set(details) == {"dolthub", "yfinance"}
+    for detail in details.values():
+        assert detail.get("asset_class") != "mixed"

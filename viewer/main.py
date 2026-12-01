@@ -8001,7 +8001,7 @@ def _aggregate_ohlcv_entry_payload(
     source_values = [
         str(item).strip()
         for item in (entry.get("sources") if isinstance(entry.get("sources"), list) else [])
-        if str(item).strip()
+        if str(item).strip() and str(item).strip() != DATA_MERGE_SENTINEL
     ]
     column_values = [
         str(item).strip()
