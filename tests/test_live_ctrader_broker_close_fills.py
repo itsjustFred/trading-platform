@@ -270,7 +270,9 @@ def _adapter(
             if failure:
                 if isinstance(failure, BaseException):
                     raise failure
-                raise CTraderApiError("TEST_FAILURE", "deal list window failed")
+                raise CTraderApiError(
+                    "TOO_MANY_REQUESTS", "deal list window failed"
+                )
 
             def _deal_ts(deal: Any) -> int:
                 for attr in ("executionTimestamp", "utcLastUpdateTimestamp", "createTimestamp"):
@@ -2539,7 +2541,7 @@ def test_a_failed_position_order_read_parks_the_close_fill_budget_free(
 
     async def failing_order_list(request: Any, **kwargs: Any) -> Any:
         if isinstance(request, _OrderListReq):
-            raise CTraderApiError("TEST_FAILURE", "position order list failed")
+            raise CTraderApiError("TOO_MANY_REQUESTS", "position order list failed")
         return await inner_send(request, **kwargs)
 
     adapter._send_request_with_refresh_retry = failing_order_list  # type: ignore[assignment]
@@ -2558,6 +2560,33 @@ def test_a_failed_position_order_read_parks_the_close_fill_budget_free(
     assert event in adapter._unresolved_execution_events
     assert id(event) in adapter._budget_free_fill_event_ids
     assert id(event) not in adapter._execution_retry_counts
+
+
+def test_a_deterministic_broker_refusal_is_not_parked_as_unreadable(
+    database,
+) -> None:
+    """Pre-mortem: a NAMED broker refusal on the order-list read - e.g.
+    ``POSITION_NOT_FOUND`` for a position that already closed - is
+    deterministic: retrying can never fix it, so it must propagate loudly
+    through the budgeted retain path, not park budget-free disguised as a
+    flapping read."""
+    entry_id = _persist_entry(database, qty=10.0)
+    adapter = _adapter(database, position_orders={POSITION_ID: [_entry_order(entry_id)]})
+    inner_send = adapter._send_request_with_refresh_retry
+
+    async def refused_order_list(request: Any, **kwargs: Any) -> Any:
+        if isinstance(request, _OrderListReq):
+            raise CTraderApiError("POSITION_NOT_FOUND", "no such position")
+        return await inner_send(request, **kwargs)
+
+    adapter._send_request_with_refresh_retry = refused_order_list  # type: ignore[assignment]
+
+    with pytest.raises(CTraderApiError, match="POSITION_NOT_FOUND"):
+        asyncio.run(
+            adapter._persist_execution_event(_event(_closing_order(), _close_deal()))
+        )
+
+    assert _reconciliation_flags(database) == []
 
 
 def test_a_non_read_failure_in_close_attribution_is_not_parked_as_unreadable(

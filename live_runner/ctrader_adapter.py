@@ -1188,6 +1188,33 @@ def _twisted_deferred_timeout_class() -> type[BaseException] | None:
     return getattr(defer, "TimeoutError", None)
 
 
+#: ``ProtoOAErrorRes`` codes that mean "try again later" on a broker READ.
+#: cTrader answers a failed request with a named error; most names are
+#: deterministic refusals (``POSITION_NOT_FOUND``, ``ORDER_NOT_FOUND``,
+#: ``MARKET_CLOSED`` ...) that retrying can never fix, so only this explicit
+#: transient set - plus a codeless error response, which is a broker
+#: malfunction rather than a named refusal - may park budget-free disguised
+#: as a flapping read (#519 pre-mortem).
+_TRANSIENT_BROKER_READ_ERROR_CODES = frozenset(
+    {
+        "TOO_MANY_REQUESTS",
+        "RATE_LIMITED",
+        "RATE_LIMIT_EXCEEDED",
+        "SERVICE_UNAVAILABLE",
+        "INTERNAL_ERROR",
+        "TEMPORARY_ERROR",
+        "TRY_AGAIN_LATER",
+        "PENDING",
+    }
+)
+
+
+def _is_transient_broker_read_error(exc: CTraderApiError) -> bool:
+    """Whether a ``CTraderApiError`` from a broker read means "retry", not "never"."""
+    code = _normalize_error_code(exc.error_code)
+    return not code or code in _TRANSIENT_BROKER_READ_ERROR_CODES
+
+
 def _classify_deferred_response_timeout(
     exc: BaseException, error_text: str
 ) -> tuple[bool, int | None]:
@@ -7345,12 +7372,18 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 or is_timeout
             ):
                 raise
-            # A FAILED order-list read (timeout, transport error, broker
-            # refusal) is the same transient cause as an unreadable one:
-            # flag it and park the fill budget-free instead of spending
-            # EXECUTION_RETRY_LIMIT on a flapping broker read (#519 review).
+            # A FAILED order-list read (timeout, transport error, or a
+            # TRANSIENT broker error) is the same transient cause as an
+            # unreadable one: flag it and park the fill budget-free instead
+            # of spending EXECUTION_RETRY_LIMIT on a flapping broker read
+            # (#519 review). A deterministic broker refusal - a named error
+            # like POSITION_NOT_FOUND that retrying can never fix - is NOT
+            # transient: it propagates loudly through the budgeted retain
+            # path (#519 pre-mortem).
             if isinstance(exc, CTraderApiError):
                 self._raise_terminal_auth_from_api_error(exc)
+                if not _is_transient_broker_read_error(exc):
+                    raise
             self._flag_ledger_reconciliation(
                 symbol,
                 POSITION_ORDERS_UNREADABLE_CAUSE,
@@ -7794,6 +7827,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             )
         except CTraderApiError as exc:
             self._raise_terminal_auth_from_api_error(exc)
+            if not _is_transient_broker_read_error(exc):
+                # A named deterministic refusal can never succeed on retry;
+                # fail loudly instead of pending the range forever (#519
+                # pre-mortem - same classification as the order-list read).
+                raise
             logger.info(
                 "cTrader deal-list fetch failed during broker-close reconcile",
                 extra={
