@@ -43,7 +43,9 @@ class Order:
         # coerce the string spelling (tests, replayed orders) so a bare
         # "market" cannot silently miss every ``== OrderType.MARKET`` check.
         if not isinstance(self.order_type, OrderType):
-            self.order_type = OrderType(str(self.order_type).lower())
+            # ``strip()`` matches the engine's ``_entry_order_type``
+            # spelling rule so " Stop " coerces the same way it parses.
+            self.order_type = OrderType(str(self.order_type).strip().lower())
 
 
 _PENDING_ENTRY_TYPES = frozenset(

@@ -818,6 +818,22 @@ def test_order_dataclass_is_keyword_only() -> None:
         Order("TEST", "LONG", OrderType.MARKET, 0, "2024-01-01T00:00:00+00:00", 1.0)
 
 
+def test_order_type_string_coercion_strips_and_lowers() -> None:
+    """``Order`` coerces padded/mixed-case spellings the same way the
+    engine's ``_entry_order_type`` parses them."""
+    from runner.engine_pkg.orders import Order, OrderType
+
+    order = Order(
+        symbol="TEST",
+        direction="LONG",
+        order_type=" Stop ",
+        created_index=0,
+        created_time="2024-01-01T00:00:00+00:00",
+        quantity=1.0,
+    )
+    assert order.order_type is OrderType.STOP
+
+
 def test_pending_orders_list_identity_survives_retirement() -> None:
     """Retirement mutates ``engine.pending_orders`` in place: a held
     reference must never keep seeing cancelled orders as still resting."""

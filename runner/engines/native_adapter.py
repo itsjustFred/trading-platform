@@ -293,13 +293,31 @@ class NativeAdapter(EngineAdapter):
                     symbol,
                 )
             for key in pending_entry_orders:
-                pending_entry_orders[key] += int(symbol_pending.get(key, 0) or 0)
-            pending_entry_fill_bar_fallback += int(
-                symbol_stats.get(
-                    contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY, 0
-                )
-                or 0
+                raw = symbol_pending.get(key, 0)
+                try:
+                    pending_entry_orders[key] += int(raw or 0)
+                except (TypeError, ValueError, OverflowError):
+                    # A non-numeric stat (NaN, mapping, …) must not crash
+                    # the multi-symbol run — count it as 0 and say so.
+                    logger.warning(
+                        "pending_entry_orders: dropping non-numeric stat "
+                        "%s=%r for %s",
+                        key,
+                        raw,
+                        symbol,
+                    )
+            raw_fallback = symbol_stats.get(
+                contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY, 0
             )
+            try:
+                pending_entry_fill_bar_fallback += int(raw_fallback or 0)
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(
+                    "pending_entry_fill_bar_fallback: dropping "
+                    "non-numeric stat %r for %s",
+                    raw_fallback,
+                    symbol,
+                )
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
