@@ -6854,6 +6854,31 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         persisted = await asyncio.to_thread(save_live_execution, execution)
         return execution.filled_qty if persisted else 0.0
 
+    async def _watchdog_signal_owned_by_this_account(self, signal_uuid: UUID) -> bool:
+        """Whether ``signal_uuid`` belongs to a deployment on this account (#524).
+
+        The stream watchdog's marker alert is account-scoped: a terminal
+        update can name a UUID that belongs to another account's deployment
+        (the same cross-account gap #429 closed for fills). An unresolvable
+        account fails closed - no alert - matching the metadata read's own
+        failure handling below.
+        """
+        try:
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_uuid)
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.debug(
+                "Alpaca exit re-protection watchdog could not resolve the "
+                "account of signal %s: %r",
+                signal_uuid,
+                exc,
+            )
+            return False
+        return signal_account_id is not None and str(signal_account_id) == str(
+            self.account_id
+        )
+
     async def _maybe_watchdog_exit_reprotection(self, data: Any) -> None:
         """Alert on a terminal update of an exit order whose marker pends.
 
@@ -6885,19 +6910,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # a UUID that belongs to another account's deployment (the same
         # cross-account gap #429 closed for fills); resolve the signal's
         # account before reading its re-protection metadata or alerting.
-        try:
-            signal_account_id = await asyncio.to_thread(
-                get_live_signal_account_id, str(signal_uuid)
-            )
-        except Exception as exc:  # except-kind: money-decision
-            logger.debug(
-                "Alpaca exit re-protection watchdog could not resolve the "
-                "account of signal %s: %r",
-                signal_uuid,
-                exc,
-            )
-            return
-        if signal_account_id is None or str(signal_account_id) != str(self.account_id):
+        if not await self._watchdog_signal_owned_by_this_account(signal_uuid):
             return
         try:
             metadata = await asyncio.to_thread(
