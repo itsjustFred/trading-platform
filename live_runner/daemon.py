@@ -3086,7 +3086,11 @@ async def _claim_and_submit_prepared_signal(
         ).check_halt_recheck(account_id)
         if halt_decision is not None:
             halt_exc = halt_decision.exc
-            assert isinstance(halt_exc, LiveHaltError)
+            if not isinstance(halt_exc, LiveHaltError):
+                # check_halt_recheck only refuses with LiveHaltError; anything
+                # else is a bug - propagate it rather than record a halt
+                # refusal that never happened.
+                raise halt_exc
             return await _refuse_entry_halted_with_lease(
                 account_id,
                 deployment,

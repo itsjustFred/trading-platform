@@ -451,6 +451,30 @@ def test_direct_submit_halt_written_during_pre_submit_caps(
     assert adapter.submitted == []
 
 
+def test_direct_submit_exit_halt_written_during_pre_submit_caps(
+    account, monkeypatch
+) -> None:
+    """The pre-submit halt re-check is entry-only on the direct path too:
+    an exit with a halt landing during the caps still reaches the broker."""
+    deployment = _deployment()
+    adapter = _Adapter(positions=[{"symbol": "AAPL", "qty": 5.0}])
+    signal = _exit_signal(deployment)
+    _patch_exit_ledger(monkeypatch, deployment, 5.0)
+    real_caps = daemon.enforce_pre_submit_caps
+
+    async def _caps(*args: Any, **kwargs: Any) -> Any:
+        set_live_kill_switch(
+            KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator"
+        )
+        return await real_caps(*args, **kwargs)
+
+    monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+
+    asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert len(adapter.submitted) == 1
+
+
 def _arrange_leased_unreadable_equity(
     monkeypatch: pytest.MonkeyPatch, *_args: Any
 ) -> None:
