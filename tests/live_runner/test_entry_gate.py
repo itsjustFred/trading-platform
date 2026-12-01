@@ -21,9 +21,11 @@ import pytest
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import LivePipValue, LiveQuote
+from live_runner.entry_gate import Allow, EntryGate, Reject
 from live_runner.kill_switch import KILL_SWITCH_GLOBAL_SCOPE, KillSwitchMode, LiveHaltError
 from live_runner.loss_breaker import LossBreakerBreachError, LossBreakerLimits
 from live_runner.pre_submit_caps import PreSubmitCapViolation
+from risk import TradeSignal
 from runner.promotion_gate import StrategyNotPromotedError
 from shared.database import (
     LiveAccountModel,
@@ -31,7 +33,6 @@ from shared.database import (
     set_live_kill_switch,
 )
 from shared.models import LiveDeploymentConfig, LiveSignal
-from risk import TradeSignal
 
 ACCOUNT = "acc-entry-gate"
 DEPLOYMENT_ID = "22222222-2222-2222-2222-222222222222"
@@ -546,3 +547,110 @@ def test_leased_entry_gate_rows(
     assert outcome == expected_outcome
     assert events == expected_events
     assert len(adapter.submitted) == submitted
+
+
+# ── Table 3: EntryGate.check() names the step that refused ────────────────────
+#
+# The daemon-level tables above pin the observable outcome; this table pins
+# the gate's own contract: ``check()`` returns ``Reject(reason, exc)`` where
+# ``reason`` is the named step that refused and ``exc`` is the exact exception
+# the pre-refactor code raised.
+
+GATE_REASON_ROWS = [
+    pytest.param(
+        "entries_halt",
+        _arrange_halt("entries"),
+        "entry_halt",
+        LiveHaltError,
+        id="entry-halt",
+    ),
+    pytest.param(
+        "orders_halt",
+        _arrange_halt("orders"),
+        "entry_halt",
+        LiveHaltError,
+        id="orders-halt",
+    ),
+    pytest.param(
+        "flatten_halt",
+        _arrange_halt("flatten"),
+        "entry_halt",
+        LiveHaltError,
+        id="flatten-halt",
+    ),
+    pytest.param(
+        "loss_breaker",
+        _arrange_loss_breaker,
+        "loss_breaker_gate",
+        LossBreakerBreachError,
+        id="loss-breaker",
+    ),
+    pytest.param(
+        "stale_quote",
+        _arrange_stale_quote,
+        "entry_deviation",
+        ValueError,
+        id="stale-quote",
+    ),
+    pytest.param(
+        "missing_quote_time",
+        _arrange_missing_quote_time,
+        "entry_deviation",
+        ValueError,
+        id="missing-quote-time",
+    ),
+    pytest.param(
+        "missing_take_profit",
+        _arrange_missing_take_profit,
+        "stop_loss_take_profit_guard",
+        ValueError,
+        id="missing-take-profit",
+    ),
+    pytest.param(
+        "bad_trailing",
+        _arrange_bad_trailing,
+        "trailing_config",
+        ValueError,
+        id="bad-trailing",
+    ),
+    pytest.param(
+        "real_money_promotion",
+        _arrange_real_money,
+        "promotion_gate",
+        StrategyNotPromotedError,
+        id="real-money-promotion",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("_name", "arrange", "reason", "exc_type"), GATE_REASON_ROWS
+)
+def test_gate_check_reject_reasons(
+    account, monkeypatch, _name, arrange, reason, exc_type
+) -> None:
+    """Each refusal surfaces as ``Reject`` naming the step that fired."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    arrange(monkeypatch, deployment, signal, adapter)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == reason
+    assert isinstance(decision.exc, exc_type)
+
+
+def test_gate_check_allows_a_clean_entry(account) -> None:
+    """A clean entry returns ``Allow`` carrying the sized order and qty."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    assert decision.qty > 0
+    assert decision.prepared_signal is not None
+    assert decision.prepared_signal.metadata["qty"] == decision.qty
