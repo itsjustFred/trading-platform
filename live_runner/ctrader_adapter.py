@@ -171,10 +171,13 @@ class _BudgetFreeFillRetentionError(ValueError):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        if not getattr(cls, "park_reason", ""):
+        # ``__dict__``, not ``getattr``: an inherited non-empty ``park_reason``
+        # would pass a blank check while mislabeling THIS subclass's park.
+        if not cls.__dict__.get("park_reason"):
             raise TypeError(
                 f"{cls.__name__} must define park_reason: the park log names "
-                "the retention cause, and a blank one would mislabel it."
+                "the retention cause, and a blank or inherited one would "
+                "mislabel it."
             )
 
 
@@ -1092,6 +1095,27 @@ def _conversion_quote_prices(quote: Any, *, symbol: str) -> tuple[float, float]:
     return validate_live_quote_prices(quote, symbol=symbol, label="cTrader conversion quote")
 
 
+def _int64_id_or_none(value: Any) -> int | None:
+    """A positive int64 broker id, or ``None`` for absent/malformed payload.
+
+    ``_positive_int`` for int64 id fields, rejecting truncated floats: a
+    ``dealId``/``orderId`` like ``1.9`` is malformed payload, and truncating
+    it to ``1`` would alias a different fill or order. Integral floats
+    (``555.0``) still parse; bools and non-positive values are rejected.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        value = int(value)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed > 0 else None
+
+
 def _deal_id_or_none(deal: Any | None) -> int | None:
     """The broker's per-fill id, or ``None`` when it did not send one.
 
@@ -1101,8 +1125,7 @@ def _deal_id_or_none(deal: Any | None) -> int | None:
     """
     if deal is None:
         return None
-    deal_id = int(getattr(deal, "dealId", 0) or 0)
-    return deal_id if deal_id > 0 else None
+    return _int64_id_or_none(getattr(deal, "dealId", 0))
 
 
 def _lot_timestamp_ms(lot: Mapping[str, Any]) -> int | None:
@@ -3992,8 +4015,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             self._ProtoOADealStatus.PARTIALLY_FILLED,
         }:
             return None
-        deal_id = int(getattr(deal, "dealId", 0) or 0)
-        if deal_id <= 0:
+        deal_id = _int64_id_or_none(getattr(deal, "dealId", 0))
+        if deal_id is None:
             return None
         filled_volume = self._resolve_filled_volume(order=order, deal=deal)
         if filled_volume <= 0:
@@ -4097,7 +4120,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                         "data": {
                             "signal_id": signal_id,
                             "broker_order_id": broker_order_id,
-                            "deal_id": int(getattr(deal, "dealId", 0) or 0),
+                            "deal_id": _deal_id_or_none(deal) or 0,
                             "filled_qty": execution.filled_qty,
                         }
                     },
@@ -5861,17 +5884,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         payload, and truncating it to ``1`` would compare a different order
         in the identity check. Integral floats (``555.0``) still parse.
         """
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, float):
-            if not value.is_integer():
-                return None
-            value = int(value)
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return parsed if parsed > 0 else None
+        return _int64_id_or_none(value)
 
     def _raise_for_refused_control_response(self, response: Any) -> None:
         """Turn a control-path trading refusal into a `CTraderApiError`.
@@ -9013,7 +9026,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         would lose a real fill, and inventing a per-event unique key would count a redelivery
         twice - both are money errors, so neither is chosen.
         """
-        deal_id = int(getattr(deal, "dealId", 0) or 0) if deal is not None else 0
+        deal_id = _deal_id_or_none(deal) or 0
         if deal_id > 0:
             return f"ctrader:deal:{deal_id}"
         if order_cumulative_volume > 0:

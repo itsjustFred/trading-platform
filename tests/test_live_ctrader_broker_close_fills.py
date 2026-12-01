@@ -2804,6 +2804,14 @@ def test_extract_order_and_client_ids_keeps_full_int64_order_ids(database) -> No
         == 5
     )
 
+    # ``dealId`` is the same int64 id class: a fractional value must not
+    # truncate onto a different fill's dedupe key.
+    from live_runner.ctrader_adapter import _deal_id_or_none
+
+    assert _deal_id_or_none(SimpleNamespace(dealId=1.9)) is None
+    assert _deal_id_or_none(SimpleNamespace(dealId=2**53 + 1)) == 2**53 + 1
+    assert _deal_id_or_none(SimpleNamespace(dealId=0)) is None
+
 
 def test_budget_free_parks_coalesce_redeliveries_of_the_same_deal(database) -> None:
     """Pre-mortem: a flapping broker read re-parks the same deal's fill on
@@ -2876,11 +2884,21 @@ def test_budget_free_retention_subclasses_must_name_their_park_reason() -> None:
     """Pre-mortem minor: a new budget-free retention without ``park_reason``
     would log the class name instead of the cause - the subclass hook makes
     that a class-definition error, not a silent mislabel."""
-    from live_runner.ctrader_adapter import _BudgetFreeFillRetentionError
+    from live_runner.ctrader_adapter import (
+        _BudgetFreeFillRetentionError,
+        _PendingCloseFillRetentionError,
+    )
 
     with pytest.raises(TypeError, match="park_reason"):
 
         class _MissingParkReason(_BudgetFreeFillRetentionError):  # type: ignore[no-redef]
+            pass
+
+    # An INHERITED park_reason mislabels this subclass's park just as a
+    # blank one does - it must be defined on the class itself.
+    with pytest.raises(TypeError, match="park_reason"):
+
+        class _InheritedParkReason(_PendingCloseFillRetentionError):  # type: ignore[no-redef]
             pass
 
 
