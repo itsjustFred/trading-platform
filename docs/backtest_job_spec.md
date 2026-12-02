@@ -128,9 +128,11 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
 
 ## Output contract
 
-Each job writes into `out_dir/<strategy>__<SYMBOL>__<TF_TOKEN>__<digest8>/`
+Each job writes into `out_dir/<strategy>__<SYMBOL>__<TF_TOKEN>__<digest16>/`
 (digest covers the full single-job spec, so different params/ranges never
-collide):
+collide). All artifacts are written atomically
+(`shared.atomic_io::write_parquet_atomically` / `write_text_atomically`),
+so a crash mid-write never leaves a partial file behind.
 
 - `trades.parquet` — one row per trade: `trade_id`, `symbol`, `direction`
   (`LONG`/`SHORT`), `entry_time`, `entry_price`, `quantity`, `exit_time`,
@@ -150,9 +152,14 @@ collide):
 - `result.json` — the full `BacktestResult` (`shared.models::BacktestResult`),
   including the mark-to-market equity curve, meta and `job_spec` echo.
 - `job.json` — the resolved single-job spec that produced the directory.
-- `summary.json` (output root only) — per-job directory, symbol, timeframe,
-  engine, fills, realized `price_basis`, trade count and stats for the
-  whole set.
+- `summary.json` (output root only) — `run_status` (`completed`/`failed`),
+  per-job directory, symbol, timeframe, engine, fills, realized
+  `price_basis`, trade count and stats for the whole set. Jobs that
+  succeeded before a failure are listed under `jobs`; the job that raised
+  is listed under `failed_jobs` with its error — the file is written even
+  when the set aborts, so a partial result tree is never left unindexed.
+  `run_jobs` deduplicates jobs on their full canonical payload across all
+  input specs: two specs expanding to an identical single job run once.
 
 ## CLI
 

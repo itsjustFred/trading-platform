@@ -79,6 +79,7 @@ from runner.universe_provenance import (
     universe_provenance,
 )
 from shared import ohlcv_store
+from shared.atomic_io import write_parquet_atomically, write_text_atomically
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.models import (
     VALID_TIMEFRAMES,
@@ -594,7 +595,7 @@ def _job_dir_name(job: JobSpec, strategy_path: Path) -> str:
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", strategy_slug_for_path(strategy_path))
     symbol = job.symbols[0]
     timeframe_token = ohlcv_store.tf_token(job.timeframes[0])
-    digest = hashlib.sha256(_canonical_job_payload(job).encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(_canonical_job_payload(job).encode("utf-8")).hexdigest()[:16]
     return f"{slug}__{symbol}__{timeframe_token}__{digest}"
 
 
@@ -733,8 +734,12 @@ def _annotate_result(
         window_end=job.range.end.isoformat(),
     )
     # ``strategy`` in the spec may be a registry slug; record the resolved
-    # file so the artifact names the exact code that ran.
+    # file so the artifact names the exact code that ran — path AND content
+    # hash, so an edited strategy cannot pass as the same pinned run.
     result.meta.data["job_spec"]["strategy_path"] = str(strategy_path)
+    result.meta.data["job_spec"]["strategy_sha256"] = hashlib.sha256(
+        strategy_path.read_bytes()
+    ).hexdigest()
 
 
 def _record_price_basis(result: BacktestResult) -> None:
@@ -884,14 +889,15 @@ def run_job(
     result_path = directory / "result.json"
     spec_path = directory / "job.json"
 
-    _trades_frame(result.trades).to_parquet(trades_path, index=False)
-    stats_path.write_text(
+    write_parquet_atomically(trades_path, _trades_frame(result.trades))
+    write_text_atomically(
+        stats_path,
         json.dumps(result.stats, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
     result.save(result_path)
-    spec_path.write_text(
-        job.model_dump_json(by_alias=True, indent=2) + "\n", encoding="utf-8"
+    write_text_atomically(
+        spec_path,
+        job.model_dump_json(by_alias=True, indent=2) + "\n",
     )
 
     return JobResult(
@@ -906,9 +912,12 @@ def run_job(
     )
 
 
-def _summary_payload(results: list[JobResult]) -> dict[str, Any]:
-    return {
+def _summary_payload(
+    results: list[JobResult], *, failure: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        "run_status": "failed" if failure is not None else "completed",
         "jobs": [
             {
                 "directory": result.directory.name,
@@ -924,6 +933,22 @@ def _summary_payload(results: list[JobResult]) -> dict[str, Any]:
             for result in results
         ],
     }
+    if failure is not None:
+        job = failure["job"]
+        error = failure["error"]
+        payload["failed_jobs"] = [
+            {
+                "status": "failed",
+                "strategy": job.strategy,
+                "symbol": job.symbols[0],
+                "timeframe": job.timeframes[0],
+                "engine": job.engine,
+                "fills": job.fills,
+                "params": job.params,
+                "error": f"{type(error).__name__}: {error}",
+            }
+        ]
+    return payload
 
 
 def run_jobs(
@@ -938,22 +963,55 @@ def run_jobs(
     This is the job-set entry point: optimization grids (``params`` lists)
     and portfolios (several specs) are just more single jobs on the same
     path. Writes ``summary.json`` into ``out_dir`` indexing every job.
+
+    Jobs are deduplicated on their full canonical payload across ALL input
+    specs: two specs expanding to an identical single job would otherwise
+    run twice into the same content-hashed output directory. The first
+    failure aborts the set (fail-fast, same as before), but ``summary.json``
+    is still written — in a ``finally`` — recording the jobs that succeeded
+    and the one that failed, so a partial result tree is never left
+    unindexed.
     """
     spec_list = [specs] if isinstance(specs, JobSpec) else list(specs)
     if not spec_list:
         raise JobSpecError("run_jobs requires at least one spec")
-    results: list[JobResult] = []
+    jobs: list[JobSpec] = []
+    seen_payloads: set[str] = set()
     for spec in spec_list:
-        results.extend(
-            run_job(job, out_dir, data_dir=data_dir, strategies_dir=strategies_dir)
-            for job in expand_jobs(spec)
+        for job in expand_jobs(spec):
+            payload_key = _canonical_job_payload(job)
+            if payload_key in seen_payloads:
+                continue
+            seen_payloads.add(payload_key)
+            jobs.append(job)
+    results: list[JobResult] = []
+    failure: dict[str, Any] | None = None
+    try:
+        for job in jobs:
+            try:
+                results.append(
+                    run_job(
+                        job,
+                        out_dir,
+                        data_dir=data_dir,
+                        strategies_dir=strategies_dir,
+                    )
+                )
+            except BaseException as exc:
+                failure = {"job": job, "error": exc}
+                raise
+    finally:
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        write_text_atomically(
+            out_path / "summary.json",
+            json.dumps(
+                _summary_payload(results, failure=failure),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
         )
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    (out_path / "summary.json").write_text(
-        json.dumps(_summary_payload(results), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
     return results
 
 

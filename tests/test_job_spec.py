@@ -743,3 +743,107 @@ def test_run_job_two_sided_run_records_price_basis(store, tmp_path):
     # attach_daily_equity / canonical stats still land alongside it.
     assert "daily_return_count" in stats
     assert stats["total_trades"] == result.trade_count
+
+
+# ─── Output integrity (code-review SHOULD-FIX round) ─────────────────────────
+
+
+def test_run_job_writes_artifacts_atomically(store, tmp_path, monkeypatch):
+    """trades.parquet, stats.json and job.json must go through the shared
+    atomic writers — a crash mid-write must never leave a partial artifact
+    a later read could misinterpret."""
+    data_root, sha = store
+    calls: list[tuple[str, str]] = []
+    real_text = rjob.write_text_atomically
+    real_parquet = rjob.write_parquet_atomically
+
+    def _spy_text(path, text):
+        calls.append(("text", Path(path).name))
+        return real_text(path, text)
+
+    def _spy_parquet(path, frame):
+        calls.append(("parquet", Path(path).name))
+        return real_parquet(path, frame)
+
+    monkeypatch.setattr(rjob, "write_text_atomically", _spy_text)
+    monkeypatch.setattr(rjob, "write_parquet_atomically", _spy_parquet)
+
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+
+    by_name = {name: kind for kind, name in calls}
+    assert by_name.get("trades.parquet") == "parquet"
+    assert by_name.get("stats.json") == "text"
+    assert by_name.get("job.json") == "text"
+    for path in (
+        result.trades_path,
+        result.stats_path,
+        result.spec_path,
+        result.result_path,
+    ):
+        assert path.is_file(), path
+
+
+def test_run_job_records_strategy_sha256(store, tmp_path):
+    """The artifact pins the strategy file's content hash next to its path,
+    so a modified strategy cannot pass as the same run."""
+    data_root, sha = store
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    full = json.loads(result.result_path.read_text(encoding="utf-8"))
+    job_meta = full["meta"]["data"]["job_spec"]
+    strategy_path = rjob.resolve_strategy_path("example_sma")
+    expected = hashlib.sha256(strategy_path.read_bytes()).hexdigest()
+    assert job_meta["strategy_sha256"] == expected
+    assert job_meta["strategy_path"] == str(strategy_path)
+
+
+def test_job_dir_name_digest_is_16_hex(store):
+    """The output-directory digest is 16 hex chars — 8 chars (32 bits) hits
+    the birthday bound around ~77k jobs, which large grids can exceed."""
+    import re
+
+    _data_root, sha = store
+    job = expand_jobs(_spec(sha))[0]
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    name = rjob._job_dir_name(job, strategy_path)
+    digest = name.rsplit("__", 1)[1]
+    assert re.fullmatch(r"[0-9a-f]{16}", digest), name
+
+
+def test_run_jobs_dedupes_identical_jobs_across_specs(store, tmp_path):
+    """Two specs that expand to the same single job must run once — the
+    second would otherwise overwrite the first's output directory while
+    both JobResults pointed at it."""
+    data_root, sha = store
+    spec_a = JobSpec.model_validate(_spec_payload(sha))
+    spec_b = JobSpec.model_validate(_spec_payload(sha))
+    results = run_jobs([spec_a, spec_b], tmp_path / "out", data_dir=data_root)
+    assert len(results) == 1
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
+    )
+    assert len(summary["jobs"]) == 1
+    assert summary["run_status"] == "completed"
+
+
+def test_run_jobs_writes_summary_on_partial_failure(store, tmp_path):
+    """A job failing mid-set must still leave a summary.json that records
+    which jobs succeeded and which failed — never a silent partial tree."""
+    data_root, sha = store
+    good = _spec(sha)
+    bad = _spec("0" * 64)  # manifest pin mismatch -> run_job raises
+
+    with pytest.raises(ManifestMismatchError):
+        run_jobs([good, bad], tmp_path / "out", data_dir=data_root)
+
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["run_status"] == "failed"
+    assert len(summary["jobs"]) == 1
+    assert summary["jobs"][0]["trade_count"] > 0
+    assert len(summary["failed_jobs"]) == 1
+    failed = summary["failed_jobs"][0]
+    assert failed["status"] == "failed"
+    assert "manifest" in failed["error"].lower() or "mismatch" in failed["error"].lower()
+    assert failed["symbol"] == "PARITY"
+    assert failed["timeframe"] == "1h"
