@@ -133,6 +133,7 @@ def test_single_job_spec_flag(store):
         {"fees": {"bogus": 1.0}},
         {"fees": {}},
         {"fees": {"rate": -0.1}},
+        {"fees": {"rate": True}},
         {"slippage": "none", "slippage_bps": 5.0},
         {"slippage": "auto", "slippage_bps": 5.0},
         {"unexpected_key": True},
