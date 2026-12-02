@@ -177,6 +177,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # engines, signal replay and the optimizer.
         r"^tests\.test_notional_cap_default",
         # Backtest runners/reporting and portfolio-level money metrics.
+        # test_job_spec drives run_job end-to-end through the native engine,
+        # so a silent skip would hide engine breakage behind spec plumbing.
+        r"^tests\.test_job_spec",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",
