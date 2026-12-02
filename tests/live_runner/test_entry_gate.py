@@ -1,0 +1,1216 @@
+"""Characterization tests for the live entry gate (G27).
+
+These tests pin the *current* behaviour of the entry-authorization path on
+main before ``live_runner/entry_gate.py`` exists: every rejection reason, its
+observable outcome (no order reaches the broker), and the two ordering
+properties that have been wrong before - an exit is never blocked by an
+entry-only halt, and a halt written during the broker awaits is re-checked
+before submit. They deliberately exercise the public daemon entry points
+(``submit_order_with_risk`` and ``_prepare_claim_and_submit_signal``) rather
+than the gate module, so they pass identically before and after the move.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+from sqlmodel import select
+
+import live_runner.daemon as daemon
+from live_runner.base_adapter import LivePipValue, LiveQuote
+from live_runner.entry_gate import Allow, EntryGate, Reject
+from live_runner.kill_switch import KILL_SWITCH_GLOBAL_SCOPE, KillSwitchMode, LiveHaltError
+from live_runner.loss_breaker import LossBreakerBreachError, LossBreakerLimits
+from live_runner.pre_submit_caps import PreSubmitCapViolation
+from risk import TradeSignal
+from runner.promotion_gate import StrategyNotPromotedError
+from shared.database import (
+    LiveAccountModel,
+    LiveSignalRejectionModel,
+    get_live_deployment,
+    set_live_kill_switch,
+)
+from shared.models import LiveDeploymentConfig, LiveSignal
+
+ACCOUNT = "acc-entry-gate"
+DEPLOYMENT_ID = "22222222-2222-2222-2222-222222222222"
+
+
+class _Adapter:
+    """Provably-demo adapter double: flat account, fresh quote, records submits."""
+
+    def __init__(
+        self,
+        *,
+        positions: list[dict[str, Any]] | None = None,
+        quote: LiveQuote | None = None,
+        demo: bool = True,
+    ) -> None:
+        self.positions = list(positions or [])
+        self.quote = quote
+        self.demo = demo
+        self.submitted: list[tuple[LiveSignal, float | None]] = []
+        self.broker_calls = {
+            "get_positions": 0,
+            "get_balance": 0,
+            "get_equity": 0,
+            "get_pip_value": 0,
+            "get_quote": 0,
+        }
+
+    async def submit_order(self, signal, *, qty=None):
+        self.submitted.append((signal, qty))
+        return "order-1"
+
+    async def get_positions(self):
+        self.broker_calls["get_positions"] += 1
+        return list(self.positions)
+
+    async def get_balance(self):
+        self.broker_calls["get_balance"] += 1
+        return 100_000.0, 100_000.0
+
+    async def get_equity(self):
+        self.broker_calls["get_equity"] += 1
+        return 100_000.0
+
+    async def get_used_margin(self):
+        return 0.0
+
+    async def get_pip_value(self, symbol):
+        self.broker_calls["get_pip_value"] += 1
+        return LivePipValue(
+            value=1.0,
+            units_per_qty=1.0,
+            conversion_rate=1.0,
+            quote_asset="USD",
+            account_asset="USD",
+            source="test",
+        )
+
+    async def get_quote(self, symbol):
+        self.broker_calls["get_quote"] += 1
+        if self.quote is not None:
+            return self.quote
+        return LiveQuote(
+            bid=100.0,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+
+
+def _stale_quote() -> LiveQuote:
+    return LiveQuote(
+        bid=100.0,
+        ask=100.0,
+        timestamp=datetime.now(timezone.utc) - timedelta(hours=1),
+        source="test",
+        timestamp_source="broker",
+    )
+
+
+def _deployment(
+    account_id: str = ACCOUNT, *, status: str = "ACTIVE", **settings: Any
+) -> LiveDeploymentConfig:
+    return LiveDeploymentConfig(
+        id=str(uuid.uuid4()),
+        strategy_name="demo",
+        account_id=account_id,
+        symbols=["AAPL"],
+        timeframe="1h",
+        status=status,
+        signal_source="internal",
+        signal_source_type="internal",
+        signal_config={"channel_id": "100000000000000999"},
+        settings=dict(settings),
+    )
+
+
+def _entry_signal(
+    deployment: LiveDeploymentConfig, metadata: dict[str, Any] | None = None
+) -> LiveSignal:
+    return LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"stop_loss": 95.0, "take_profit": 110.0, **dict(metadata or {})},
+    )
+
+
+def _exit_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
+    return LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "exit_only": True,
+            "signal_intent": "exit",
+            "risk_sizing_mode": "exit_only",
+            "exit_fraction": 1.0,
+            "qty": 5.0,
+            "explicit_qty": 5.0,
+        },
+    )
+
+
+def _trade_signal(live_signal: LiveSignal) -> TradeSignal:
+    return TradeSignal(
+        action=live_signal.action,
+        symbol=live_signal.symbol,
+        entry_price=float(live_signal.theoretical_price),
+        stop_loss=95.0,
+        take_profit=110.0,
+        timeframe="1h",
+        metadata={},
+    )
+
+
+@pytest.fixture
+def account(isolated_db_sandbox):
+    database, _engine, _data_dir = isolated_db_sandbox
+    database.init_db()
+    with database.get_session() as session:
+        session.add(LiveAccountModel(id=ACCOUNT, broker="alpaca", name=ACCOUNT))
+        session.commit()
+    return ACCOUNT
+
+
+def _seed_deployment(
+    database, *, status: str, settings: dict[str, Any] | None = None
+) -> LiveDeploymentConfig:
+    database.init_db()
+    with database.get_session() as session:
+        session.add(LiveAccountModel(id=ACCOUNT, broker="alpaca", name=ACCOUNT))
+        session.add(
+            database.LiveDeploymentModel(
+                id=DEPLOYMENT_ID,
+                strategy_name="demo",
+                account_id=ACCOUNT,
+                symbols_json=["AAPL"],
+                timeframe="1h",
+                status=status,
+                settings_json=settings or {},
+            )
+        )
+        session.commit()
+    deployment = get_live_deployment(DEPLOYMENT_ID)
+    assert deployment is not None
+    return deployment
+
+
+def _patch_exit_ledger(monkeypatch: pytest.MonkeyPatch, deployment, qty: float) -> None:
+    monkeypatch.setattr(
+        daemon,
+        "get_account_net_filled_qty_by_deployment",
+        lambda *_a, **_k: {str(deployment.id): qty},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_exit_orders",
+        lambda *_a, **_k: [],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_account_unfilled_exit_orders",
+        lambda *_a, **_k: [],
+        raising=False,
+    )
+
+
+# ── Table 1: direct submit_order_with_risk rejections ─────────────────────────
+#
+# One row per rejection reason. Each row arranges the refusal, names the
+# exception the path raises today, and asserts nothing reached the broker.
+
+
+def _arrange_halt(mode: str):
+    def arrange(_monkeypatch, _deployment, _signal, _adapter):
+        set_live_kill_switch(KILL_SWITCH_GLOBAL_SCOPE, mode, actor="operator")
+
+    return arrange
+
+
+def _arrange_loss_breaker(monkeypatch, deployment, _signal, _adapter):
+    monkeypatch.setattr(
+        daemon,
+        "account_loss_breaker_limits",
+        lambda *_a, **_k: LossBreakerLimits(
+            enabled=True, daily_loss_fraction=0.05, max_drawdown_fraction=0.10
+        ),
+    )
+
+    def _tripped(*_a: Any, **_k: Any) -> None:
+        raise LossBreakerBreachError(
+            "daily loss breaker tripped",
+            scope=f"account:{ACCOUNT}",
+            kind="daily_loss",
+            account_id=ACCOUNT,
+            deployment_id=str(deployment.id),
+            state_unreadable=False,
+        )
+
+    monkeypatch.setattr(
+        daemon, "refuse_entry_if_loss_breaker_tripped", _tripped, raising=False
+    )
+
+
+def _arrange_qty_cap(_monkeypatch, deployment, _signal, _adapter):
+    deployment.settings["pre_submit_max_qty"] = 0.5
+
+
+def _arrange_notional_cap(_monkeypatch, deployment, _signal, _adapter):
+    deployment.settings["pre_submit_max_notional_equity_fraction"] = 0.0001
+
+
+def _arrange_stale_quote(_monkeypatch, _deployment, _signal, adapter):
+    adapter.quote = _stale_quote()
+
+
+def _arrange_missing_quote_time(_monkeypatch, _deployment, _signal, adapter):
+    adapter.quote = LiveQuote(
+        bid=100.0, ask=100.0, timestamp=None, source="test"
+    )
+
+
+def _arrange_missing_take_profit(_monkeypatch, _deployment, signal, _adapter):
+    signal.metadata.pop("take_profit", None)
+
+
+def _arrange_bad_trailing(_monkeypatch, _deployment, signal, _adapter):
+    signal.metadata["trailing_sl_config"] = {"mode": "not-a-mode"}
+
+
+def _arrange_real_money(_monkeypatch, _deployment, _signal, adapter):
+    adapter.demo = False
+
+
+def _arrange_halt_during_broker_awaits(
+    monkeypatch, _deployment, _signal, _adapter
+):
+    """The first halt read (inside ``check()``) passes; the post-prepare
+    re-check sees a halt written while the broker was being read."""
+    real_refuse = daemon.refuse_entry_while_halted
+    reads = {"count": 0}
+
+    async def _refuse(*args: Any, **kwargs: Any) -> None:
+        reads["count"] += 1
+        if reads["count"] > 1:
+            raise LiveHaltError(
+                "halted during broker awaits",
+                account_id=ACCOUNT,
+                mode=KillSwitchMode.ENTRIES,
+                state_unreadable=False,
+            )
+        return await real_refuse(*args, **kwargs)
+
+    monkeypatch.setattr(daemon, "refuse_entry_while_halted", _refuse)
+
+
+DIRECT_REJECTION_ROWS = [
+    pytest.param(
+        "entries_halt",
+        _arrange_halt("entries"),
+        LiveHaltError,
+        "entries",
+        id="entries-halt",
+    ),
+    pytest.param(
+        "orders_halt",
+        _arrange_halt("orders"),
+        LiveHaltError,
+        "orders",
+        id="orders-halt",
+    ),
+    pytest.param(
+        "flatten_halt",
+        _arrange_halt("flatten"),
+        LiveHaltError,
+        "flatten",
+        id="flatten-halt",
+    ),
+    pytest.param(
+        "loss_breaker",
+        _arrange_loss_breaker,
+        LossBreakerBreachError,
+        "loss breaker",
+        id="loss-breaker",
+    ),
+    pytest.param(
+        "qty_cap",
+        _arrange_qty_cap,
+        PreSubmitCapViolation,
+        "qty_cap",
+        id="qty-cap",
+    ),
+    pytest.param(
+        "notional_cap",
+        _arrange_notional_cap,
+        PreSubmitCapViolation,
+        "notional_cap",
+        id="notional-cap",
+    ),
+    pytest.param(
+        "stale_quote",
+        _arrange_stale_quote,
+        ValueError,
+        "quote_stale",
+        id="stale-quote",
+    ),
+    pytest.param(
+        "missing_quote_time",
+        _arrange_missing_quote_time,
+        ValueError,
+        "quote_time_missing",
+        id="missing-quote-time",
+    ),
+    pytest.param(
+        "missing_take_profit",
+        _arrange_missing_take_profit,
+        ValueError,
+        "take profit",
+        id="missing-take-profit",
+    ),
+    pytest.param(
+        "bad_trailing",
+        _arrange_bad_trailing,
+        ValueError,
+        "trailing",
+        id="bad-trailing",
+    ),
+    pytest.param(
+        "real_money_promotion",
+        _arrange_real_money,
+        StrategyNotPromotedError,
+        "Promotion gate",
+        id="real-money-promotion",
+    ),
+    pytest.param(
+        "halt_during_broker_awaits",
+        _arrange_halt_during_broker_awaits,
+        LiveHaltError,
+        "halted during broker awaits",
+        id="halt-during-broker-awaits",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("_name", "arrange", "exc_type", "exc_match"), DIRECT_REJECTION_ROWS
+)
+def test_direct_submit_rejections(
+    account, monkeypatch, _name, arrange, exc_type, exc_match
+) -> None:
+    """Each entry rejection raises its domain error and submits nothing."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    arrange(monkeypatch, deployment, signal, adapter)
+
+    with pytest.raises(exc_type, match=exc_match):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.submitted == []
+
+
+def test_direct_submit_halt_written_during_pre_submit_caps(
+    account, monkeypatch
+) -> None:
+    """An entries halt landing while the pre-submit caps run still stops the
+    order: the halt is read one last time directly before
+    ``adapter.submit_order`` (G13)."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    real_caps = daemon.enforce_pre_submit_caps
+
+    async def _caps(*args: Any, **kwargs: Any) -> Any:
+        set_live_kill_switch(
+            KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator"
+        )
+        return await real_caps(*args, **kwargs)
+
+    monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+
+    with pytest.raises(LiveHaltError):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.submitted == []
+
+
+def test_direct_submit_exit_halt_written_during_pre_submit_caps(
+    account, monkeypatch
+) -> None:
+    """The pre-submit halt re-check is entry-only on the direct path too:
+    an exit with a halt landing during the caps still reaches the broker."""
+    deployment = _deployment()
+    adapter = _Adapter(positions=[{"symbol": "AAPL", "qty": 5.0}])
+    signal = _exit_signal(deployment)
+    _patch_exit_ledger(monkeypatch, deployment, 5.0)
+    real_caps = daemon.enforce_pre_submit_caps
+
+    async def _caps(*args: Any, **kwargs: Any) -> Any:
+        set_live_kill_switch(
+            KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator"
+        )
+        return await real_caps(*args, **kwargs)
+
+    monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+
+    asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert len(adapter.submitted) == 1
+
+
+def _arrange_leased_unreadable_equity(
+    monkeypatch: pytest.MonkeyPatch, *_args: Any
+) -> None:
+    """Account-scope breaker enabled + ``get_equity`` fails: the breaker
+    cannot measure a loss, so the entry is refused ``state_unreadable``."""
+    monkeypatch.setattr(
+        daemon,
+        "account_loss_breaker_limits",
+        lambda *_a, **_k: LossBreakerLimits(
+            enabled=True, daily_loss_fraction=0.05, max_drawdown_fraction=0.10
+        ),
+    )
+
+    async def _no_equity(self: _Adapter) -> float:
+        raise RuntimeError("equity endpoint down")
+
+    monkeypatch.setattr(_Adapter, "get_equity", _no_equity)
+
+
+def _arrange_leased_sized_stop_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sizing resolves stop 95; the levels step then resolves 90 - the
+    sized-stop consistency check must refuse rather than submit a bracket
+    the size was not computed for."""
+    real_resolve = daemon.resolve_live_levels
+    calls = {"count": 0}
+
+    def _resolve(signal: LiveSignal):
+        calls["count"] += 1
+        entry_price, stop_loss, take_profit = real_resolve(signal)
+        if calls["count"] > 1:
+            return entry_price, 90.0, take_profit
+        return entry_price, stop_loss, take_profit
+
+    monkeypatch.setattr(daemon, "resolve_live_levels", _resolve)
+
+
+# ── Table 2: leased _prepare_claim_and_submit_signal outcomes ─────────────────
+
+
+def _leased_run(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    deployment: LiveDeploymentConfig,
+    live_signal: LiveSignal,
+    is_exit: bool,
+    use_real_claim: bool = False,
+    on_claim=None,
+    patch_exit_ledger: bool = False,
+    adapter_positions: list[dict[str, Any]] | None = None,
+):
+    adapter = _Adapter(
+        positions=(
+            adapter_positions
+            if adapter_positions is not None
+            else ([{"symbol": "AAPL", "qty": 5.0}] if is_exit else [])
+        )
+    )
+    events: list[str] = []
+
+    if not use_real_claim:
+
+        def _claim(*_a: Any, **_k: Any) -> str:
+            if on_claim is not None:
+                on_claim()
+            events.append("claimed")
+            return "token"
+
+        monkeypatch.setattr(
+            daemon, "claim_live_deployment_submission", _claim, raising=False
+        )
+    monkeypatch.setattr(
+        daemon,
+        "release_live_deployment_submission",
+        lambda *_a, **_k: events.append("released") or True,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon, "renew_live_deployment_submission", lambda *_a, **_k: True,
+        raising=False,
+    )
+    if patch_exit_ledger:
+        _patch_exit_ledger(monkeypatch, deployment, 5.0)
+
+    outcome = asyncio.run(
+        daemon._prepare_claim_and_submit_signal(
+            ACCOUNT,
+            adapter,
+            deployment,
+            _trade_signal(live_signal),
+            live_signal,
+            is_exit=is_exit,
+        )
+    )
+    return outcome, events, adapter
+
+
+@pytest.mark.parametrize(
+    ("_name", "kwargs", "expected_outcome", "expected_events", "submitted"),
+    [
+        pytest.param(
+            "paused_entry_claim_refused",
+            {"use_real_claim": True, "is_exit": False},
+            "refused",
+            [],
+            0,
+            id="paused-entry-claim-refused",
+        ),
+        pytest.param(
+            "halt_during_broker_awaits",
+            {"is_exit": False, "halt_on_second_read": True},
+            "refused",
+            [],
+            0,
+            id="halt-during-broker-awaits",
+        ),
+        pytest.param(
+            "halt_during_claim",
+            {"is_exit": False, "halt_on_claim": True},
+            "refused",
+            ["claimed", "released"],
+            0,
+            id="halt-during-claim",
+        ),
+        pytest.param(
+            "halt_during_caps",
+            {"is_exit": False, "halt_during_caps": True},
+            "refused",
+            ["claimed", "released"],
+            0,
+            id="halt-during-caps",
+        ),
+        pytest.param(
+            "exit_halt_during_caps",
+            {
+                "is_exit": True,
+                "patch_exit_ledger": True,
+                "halt_during_caps": True,
+            },
+            "submitted",
+            ["claimed", "released"],
+            1,
+            id="exit-halt-during-caps",
+        ),
+        pytest.param(
+            "exit_not_blocked_by_entries_halt",
+            {
+                "is_exit": True,
+                "entries_halt": True,
+                "patch_exit_ledger": True,
+            },
+            "submitted",
+            ["claimed", "released"],
+            1,
+            id="exit-not-blocked-by-entries-halt",
+        ),
+        pytest.param(
+            "pre_submit_cap_refusal",
+            {"is_exit": False, "settings": {"pre_submit_max_qty": 0.5}},
+            "refused",
+            ["claimed", "released"],
+            0,
+            id="pre-submit-cap-refusal",
+        ),
+        pytest.param(
+            "unreadable_broker_qty",
+            {
+                "is_exit": False,
+                "adapter_positions": [{"symbol": "AAPL", "qty": None}],
+            },
+            "refused",
+            [],
+            0,
+            id="unreadable-broker-qty",
+        ),
+        pytest.param(
+            "unreadable_equity",
+            {"is_exit": False, "arrange": "unreadable_equity"},
+            "refused",
+            [],
+            0,
+            id="unreadable-equity",
+        ),
+        pytest.param(
+            "sized_stop_mismatch",
+            {"is_exit": False, "arrange": "sized_stop_mismatch"},
+            "refused",
+            [],
+            0,
+            id="sized-stop-mismatch",
+        ),
+        pytest.param(
+            "zero_qty",
+            {"is_exit": False, "settings": {"max_risk_per_trade": 0.0}},
+            "refused",
+            [],
+            0,
+            id="zero-qty",
+        ),
+    ],
+)
+def test_leased_entry_gate_rows(
+    isolated_db_sandbox,
+    monkeypatch,
+    caplog,
+    _name,
+    kwargs,
+    expected_outcome,
+    expected_events,
+    submitted,
+) -> None:
+    """One row per leased-path outcome: status, halt timing, caps, exits.
+
+    The deployment is seeded ACTIVE in the sandbox DB so the refusal's
+    ``live_signal_rejections`` row and its stage are part of the
+    characterization, not a silent FK failure.
+    """
+    database, _engine, _data_dir = isolated_db_sandbox
+    database.init_db()
+
+    use_real_claim = kwargs.get("use_real_claim", False)
+    is_exit = kwargs["is_exit"]
+
+    if use_real_claim:
+        deployment = _seed_deployment(database, status="PAUSED")
+    else:
+        deployment = _seed_deployment(
+            database, status="ACTIVE", settings=kwargs.get("settings")
+        )
+
+    live_signal = _exit_signal(deployment) if is_exit else _entry_signal(deployment)
+
+    if kwargs.get("entries_halt"):
+        set_live_kill_switch(KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator")
+
+    on_claim = None
+    if kwargs.get("halt_on_claim"):
+
+        def on_claim():
+            set_live_kill_switch(KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator")
+
+    if kwargs.get("halt_on_second_read"):
+        real_refuse = daemon.refuse_entry_while_halted
+        reads = {"count": 0}
+
+        async def _refuse(*args: Any, **kw: Any) -> None:
+            reads["count"] += 1
+            if reads["count"] > 1:
+                raise LiveHaltError(
+                    "halted during broker awaits",
+                    account_id=ACCOUNT,
+                    mode=KillSwitchMode.ENTRIES,
+                    state_unreadable=False,
+                )
+            return await real_refuse(*args, **kw)
+
+        monkeypatch.setattr(daemon, "refuse_entry_while_halted", _refuse)
+
+    if kwargs.get("halt_during_caps"):
+        # The halt lands while the pre-submit caps are reading broker facts -
+        # after the post-claim re-check, before ``adapter.submit_order``.
+        real_caps = daemon.enforce_pre_submit_caps
+
+        async def _caps(*args: Any, **caps_kwargs: Any) -> Any:
+            set_live_kill_switch(
+                KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator"
+            )
+            return await real_caps(*args, **caps_kwargs)
+
+        monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+
+    arrange_name = kwargs.get("arrange")
+    if arrange_name == "unreadable_equity":
+        _arrange_leased_unreadable_equity(monkeypatch)
+    elif arrange_name == "sized_stop_mismatch":
+        _arrange_leased_sized_stop_mismatch(monkeypatch)
+
+    with caplog.at_level(logging.WARNING):
+        outcome, events, adapter = _leased_run(
+            monkeypatch,
+            deployment=deployment,
+            live_signal=live_signal,
+            is_exit=is_exit,
+            use_real_claim=use_real_claim,
+            on_claim=on_claim,
+            patch_exit_ledger=kwargs.get("patch_exit_ledger", False),
+            adapter_positions=kwargs.get("adapter_positions"),
+        )
+
+    assert outcome == expected_outcome
+    assert events == expected_events
+    assert len(adapter.submitted) == submitted
+
+    with database.get_session() as session:
+        rows = list(
+            session.exec(select(LiveSignalRejectionModel)).all()
+        )
+    if expected_outcome == "submitted" or _name == "paused_entry_claim_refused":
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        expected_stage = "submit" if _name == "pre_submit_cap_refusal" else "prepare"
+        assert rows[0].stage == expected_stage
+        assert rows[0].deployment_id == DEPLOYMENT_ID
+
+    if _name in (
+        "halt_during_broker_awaits",
+        "halt_during_claim",
+        "halt_during_caps",
+    ):
+        assert any(
+            "kill switch" in record.getMessage() for record in caplog.records
+        )
+    if _name == "halt_during_caps":
+        # Same record the post-claim halt refusal writes: stage "prepare",
+        # reason naming the halt that stopped the order.
+        assert "halted in 'entries' mode" in rows[0].reason
+    if _name == "unreadable_broker_qty":
+        alerts = [
+            getattr(record, "data", {}).get("alert")
+            for record in caplog.records
+        ]
+        assert "broker_position_qty_unreadable" in alerts
+
+
+# ── Table 3: EntryGate.check() names the step that refused ────────────────────
+#
+# The daemon-level tables above pin the observable outcome; this table pins
+# the gate's own contract: ``check()`` returns ``Reject(reason, exc)`` where
+# ``reason`` is the named step that refused and ``exc`` is the exact exception
+# the pre-refactor code raised.
+
+GATE_REASON_ROWS = [
+    pytest.param(
+        "entries_halt",
+        _arrange_halt("entries"),
+        "entry_halt",
+        LiveHaltError,
+        id="entry-halt",
+    ),
+    pytest.param(
+        "orders_halt",
+        _arrange_halt("orders"),
+        "entry_halt",
+        LiveHaltError,
+        id="orders-halt",
+    ),
+    pytest.param(
+        "flatten_halt",
+        _arrange_halt("flatten"),
+        "entry_halt",
+        LiveHaltError,
+        id="flatten-halt",
+    ),
+    pytest.param(
+        "loss_breaker",
+        _arrange_loss_breaker,
+        "loss_breaker_gate",
+        LossBreakerBreachError,
+        id="loss-breaker",
+    ),
+    pytest.param(
+        "unreadable_equity",
+        _arrange_leased_unreadable_equity,
+        "loss_breaker_equity",
+        LossBreakerBreachError,
+        id="unreadable-equity",
+    ),
+    pytest.param(
+        "stale_quote",
+        _arrange_stale_quote,
+        "entry_deviation",
+        ValueError,
+        id="stale-quote",
+    ),
+    pytest.param(
+        "missing_quote_time",
+        _arrange_missing_quote_time,
+        "entry_deviation",
+        ValueError,
+        id="missing-quote-time",
+    ),
+    pytest.param(
+        "missing_take_profit",
+        _arrange_missing_take_profit,
+        "stop_loss_take_profit_guard",
+        ValueError,
+        id="missing-take-profit",
+    ),
+    pytest.param(
+        "bad_trailing",
+        _arrange_bad_trailing,
+        "trailing_config",
+        ValueError,
+        id="bad-trailing",
+    ),
+    pytest.param(
+        "real_money_promotion",
+        _arrange_real_money,
+        "promotion_gate",
+        StrategyNotPromotedError,
+        id="real-money-promotion",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("_name", "arrange", "reason", "exc_type"), GATE_REASON_ROWS
+)
+def test_gate_check_reject_reasons(
+    account, monkeypatch, _name, arrange, reason, exc_type
+) -> None:
+    """Each refusal surfaces as ``Reject`` naming the step that fired."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    arrange(monkeypatch, deployment, signal, adapter)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == reason
+    assert isinstance(decision.exc, exc_type)
+
+
+def test_gate_check_allows_a_clean_entry(account) -> None:
+    """A clean entry returns ``Allow`` carrying the sized order and qty."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    assert decision.qty > 0
+    assert decision.prepared_signal is not None
+    assert decision.prepared_signal.metadata["qty"] == decision.qty
+
+
+# ── Table 4: the gate's call ORDER is pinned, not just its refusals ───────────
+#
+# Every row above triggers exactly one refusal, so a step moved to the wrong
+# position still "passes" as long as its refusal fires. These tests record the
+# seam calls a clean entry makes and assert the exact sequence: a step swapped
+# past a broker read (or past another check) changes the recorded order and
+# fails here.
+
+_ENABLED_LIMITS = LossBreakerLimits(
+    enabled=True, daily_loss_fraction=0.05, max_drawdown_fraction=0.10
+)
+
+
+def _async_result(value: Any):
+    async def _impl(*_a: Any, **_k: Any) -> Any:
+        return value
+
+    return _impl
+
+
+def _record_seam(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+    name: str,
+    impl: Any = None,
+) -> None:
+    """Wrap ``daemon.<name>`` so each call appends ``name`` to ``events``.
+
+    ``impl`` replaces the wrapped function entirely (used for seams whose
+    real body needs infrastructure the double does not have); ``None`` wraps
+    and calls the real one, so the production path still runs.
+    """
+    target = getattr(daemon, name) if impl is None else impl
+    if inspect.iscoroutinefunction(target):
+
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            events.append(name)
+            return await target(*args, **kwargs)
+
+    else:
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            events.append(name)
+            return target(*args, **kwargs)
+
+    monkeypatch.setattr(daemon, name, wrapper)
+
+
+def _record_adapter_seam(
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: _Adapter,
+    name: str,
+    events: list[str],
+) -> None:
+    orig = getattr(adapter, name)
+    if inspect.iscoroutinefunction(orig):
+
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            events.append(name)
+            return await orig(*args, **kwargs)
+
+    else:
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            events.append(name)
+            return orig(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, name, wrapper)
+
+
+def _record_full_gate_order(
+    monkeypatch: pytest.MonkeyPatch, adapter: _Adapter, events: list[str]
+) -> None:
+    """Record every seam ``check()`` and the post-broker re-checks call.
+
+    Breaker scopes are enabled so the equity read, the deployment-P&L lookup
+    and the breaker gate all appear in the sequence; the two seams that need
+    infrastructure the double lacks (deployment P&L, the tripped-check itself)
+    are stubbed but still recorded in position.
+    """
+    for name in (
+        "refuse_entry_while_halted",
+        "validate_trailing_sl_config",
+        "validate_adapter_trailing_timeframe",
+        "enforce_promotion_gate",
+        "_broker_exposure_estimate",
+        "_resolve_account_balance",
+        "_resolve_live_pip_value",
+        "safe_max_leverage",
+        "size_live_signal_for_submission",
+        "resolve_live_levels",
+        "_check_entry_deviation",
+        "enforce_pre_submit_caps",
+    ):
+        _record_seam(monkeypatch, events, name)
+    _record_seam(
+        monkeypatch, events, "account_loss_breaker_limits",
+        lambda *_a, **_k: _ENABLED_LIMITS,
+    )
+    _record_seam(
+        monkeypatch, events, "deployment_loss_breaker_limits",
+        lambda *_a, **_k: _ENABLED_LIMITS,
+    )
+    _record_seam(
+        monkeypatch, events, "account_deployment_trading_pnls",
+        _async_result({}),
+    )
+    _record_seam(
+        monkeypatch, events, "refuse_entry_if_loss_breaker_tripped",
+        lambda *_a, **_k: None,
+    )
+    _record_adapter_seam(monkeypatch, adapter, "get_equity", events)
+    _record_adapter_seam(monkeypatch, adapter, "submit_order", events)
+
+
+_PREPARE_SEAM_ORDER = [
+    "refuse_entry_while_halted",
+    "validate_trailing_sl_config",
+    "validate_adapter_trailing_timeframe",
+    "enforce_promotion_gate",
+    "_broker_exposure_estimate",
+    "_resolve_account_balance",
+    "account_loss_breaker_limits",
+    "deployment_loss_breaker_limits",
+    "get_equity",
+    "account_deployment_trading_pnls",
+    "refuse_entry_if_loss_breaker_tripped",
+    "_resolve_live_pip_value",
+    "safe_max_leverage",
+    "size_live_signal_for_submission",
+    # Sizing resolves the levels itself (same daemon seam), then the levels
+    # step resolves them again for the sized-stop consistency check.
+    "resolve_live_levels",
+    "resolve_live_levels",
+    "_check_entry_deviation",
+]
+
+
+def test_direct_submit_runs_the_gate_seams_in_order(account, monkeypatch) -> None:
+    """Direct path: prepare seams, then the post-prepare halt re-check, caps,
+    the pre-submit halt re-check, submit - the exact order
+    ``submit_order_with_risk`` runs."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    events: list[str] = []
+    _record_full_gate_order(monkeypatch, adapter, events)
+
+    asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert events == [
+        *_PREPARE_SEAM_ORDER,
+        "refuse_entry_while_halted",
+        "enforce_pre_submit_caps",
+        # The caps step re-reads broker facts (equity among them) before it
+        # lets the order through - a fresh read at submit time, as before.
+        "get_equity",
+        # The caps' broker awaits are a halt window of their own: the halt is
+        # read one last time directly before the order reaches the broker.
+        "refuse_entry_while_halted",
+        "submit_order",
+    ]
+    assert len(adapter.submitted) == 1
+
+
+def test_leased_submit_runs_the_gate_seams_in_order(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """Leased path: the same prepare seams, then halt re-check -> claim ->
+    halt re-check -> caps -> halt re-check -> submit."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    database.init_db()
+    deployment = _seed_deployment(database, status="ACTIVE")
+    live_signal = _entry_signal(deployment)
+    adapter = _Adapter()
+    events: list[str] = []
+    _record_full_gate_order(monkeypatch, adapter, events)
+
+    def _claim(*_a: Any, **_k: Any) -> str:
+        events.append("claim_live_deployment_submission")
+        return "token"
+
+    monkeypatch.setattr(
+        daemon, "claim_live_deployment_submission", _claim, raising=False
+    )
+    monkeypatch.setattr(
+        daemon,
+        "release_live_deployment_submission",
+        lambda *_a, **_k: True,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "renew_live_deployment_submission",
+        lambda *_a, **_k: True,
+        raising=False,
+    )
+
+    outcome = asyncio.run(
+        daemon._prepare_claim_and_submit_signal(
+            ACCOUNT,
+            adapter,
+            deployment,
+            _trade_signal(live_signal),
+            live_signal,
+            is_exit=False,
+        )
+    )
+
+    assert outcome == "submitted"
+    assert events == [
+        *_PREPARE_SEAM_ORDER,
+        "refuse_entry_while_halted",
+        "claim_live_deployment_submission",
+        "refuse_entry_while_halted",
+        "enforce_pre_submit_caps",
+        "get_equity",
+        "refuse_entry_while_halted",
+        "submit_order",
+    ]
+    assert len(adapter.submitted) == 1
+
+
+def test_halted_entry_makes_no_broker_reads(account) -> None:
+    """An entries halt refuses at the first step: zero broker round-trips.
+    Moving the halt check after any broker read fails this test."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    set_live_kill_switch(KILL_SWITCH_GLOBAL_SCOPE, "entries", actor="operator")
+
+    with pytest.raises(LiveHaltError):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.broker_calls == {
+        name: 0 for name in adapter.broker_calls
+    }
+    assert adapter.submitted == []
+
+
+def test_real_money_promotion_makes_no_broker_reads(account) -> None:
+    """A non-demo adapter is refused by the promotion gate before any broker
+    state is read; moving it after the broker-read steps fails this test."""
+    deployment = _deployment()
+    adapter = _Adapter(demo=False)
+    signal = _entry_signal(deployment)
+
+    with pytest.raises(StrategyNotPromotedError):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.broker_calls == {
+        name: 0 for name in adapter.broker_calls
+    }
+    assert adapter.submitted == []
+
+
+def test_missing_take_profit_makes_no_quote_request(account) -> None:
+    """The SL/TP guard runs before the deviation check: a signal without a
+    take profit is refused without ever requesting a broker quote."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    signal.metadata.pop("take_profit", None)
+
+    with pytest.raises(ValueError, match="take profit"):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.broker_calls["get_quote"] == 0
+    assert adapter.submitted == []
+
+
+# ── Table 5: the step registry is the single source of order ─────────────────
+
+
+def test_gate_step_registry_covers_every_step_method() -> None:
+    """``_STEP_NAMES`` is the one ordered list ``check()`` runs. A ``_step_*``
+    method missing from it is dead code; one listed twice would run twice."""
+    assert EntryGate._STEP_NAMES == (
+        "_step_entry_halt",
+        "_step_trailing_config",
+        "_step_trailing_timeframe",
+        "_step_promotion_gate",
+        "_step_broker_exposure",
+        "_step_account_balance",
+        "_step_loss_breaker_limits",
+        "_step_loss_breaker_equity",
+        "_step_loss_breaker_pnl",
+        "_step_loss_breaker_gate",
+        "_step_pip_value",
+        "_step_broker_max_leverage",
+        "_step_sizing",
+        "_step_levels",
+        "_step_stop_loss_take_profit_guard",
+        "_step_entry_deviation",
+        "_step_assemble_order",
+    )
+    methods = {
+        name for name in vars(EntryGate) if name.startswith("_step_")
+    }
+    assert methods == set(EntryGate._STEP_NAMES)
+    assert len(EntryGate._STEP_NAMES) == len(set(EntryGate._STEP_NAMES))

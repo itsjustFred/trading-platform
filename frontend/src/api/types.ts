@@ -1700,6 +1700,18 @@ export interface DukascopyGenesisResponse {
   >;
 }
 
+export interface DukascopyInstrument {
+  symbol: string;
+  name: string;
+  asset_class: string;
+  start_tick: string | null;
+}
+
+export interface DukascopyInstrumentsResponse {
+  source: string;
+  instruments: DukascopyInstrument[];
+}
+
 export interface DataCategorySummary {
   name: string;
   symbol_count: number;
@@ -1717,6 +1729,16 @@ export interface DataSymbolEntry {
   start?: string | null;
   end?: string | null;
   source: string;
+  /** Every manifest source backing this (symbol, timeframe) group. */
+  sources?: string[];
+  /** Parquet column names, e.g. bid_open/ask_open for two-sided Dukascopy files. */
+  columns?: string[];
+  asset_class?: string;
+  asset_classes?: string[];
+  row_count?: number;
+  files?: string[];
+  file_count?: number;
+  segments?: Array<Record<string, unknown>>;
   repo?: boolean;
   last_updated?: string | null;
   validation?: {

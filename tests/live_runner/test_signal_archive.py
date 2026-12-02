@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pandas as pd
@@ -14,7 +14,6 @@ import pytest
 
 import live_runner.daemon as daemon
 import live_runner.signal_archive as sa
-from live_runner.shutdown import ShutdownCoordinator
 from live_runner.signal_archive import (
     SignalArchive,
     SignalDecisionRecorder,
@@ -24,15 +23,6 @@ from live_runner.signal_archive import (
 )
 from risk import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveSignal
-
-
-@pytest.fixture(autouse=True)
-def _fresh_process_wide_coordinator(monkeypatch: pytest.MonkeyPatch) -> ShutdownCoordinator:
-    """``run_daemon`` leaves the process-wide gate closed; never leak that to other tests."""
-    fresh = ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
-    monkeypatch.setattr(daemon, "_SHUTDOWN", fresh)
-    monkeypatch.setattr(daemon, "_ACTIVE_SHUTDOWN", fresh)
-    return fresh
 
 
 @pytest.fixture

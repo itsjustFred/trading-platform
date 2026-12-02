@@ -2925,6 +2925,13 @@ def _patch_marker_clears(monkeypatch) -> list[str]:
     return cleared
 
 
+def _patch_own_account(monkeypatch, adapter: AlpacaLiveAdapter) -> None:
+    """Resolve every signal to the adapter's own account (#524 ownership check)."""
+    monkeypatch.setattr(
+        alpaca_module, "get_live_signal_account_id", lambda _sid: adapter.account_id
+    )
+
+
 def test_recovery_tops_up_shares_an_underfilled_exit_left_naked(
     monkeypatch,
 ) -> None:
@@ -3915,6 +3922,7 @@ def test_stream_expired_exit_alerts_without_placing_orders(monkeypatch, caplog) 
         if str(sid) == signal_id
         else {},
     )
+    _patch_own_account(monkeypatch, adapter)
     cleared = _patch_marker_clears(monkeypatch)
     update = SimpleNamespace(
         event="expired",
@@ -3997,6 +4005,7 @@ def test_stream_filled_exit_with_full_coverage_is_quiet_for_the_stream(
         if str(sid) == signal_id
         else {},
     )
+    _patch_own_account(monkeypatch, adapter)
     cleared = _patch_marker_clears(monkeypatch)
     update = SimpleNamespace(
         event="new",
@@ -4050,6 +4059,7 @@ def test_stream_filled_exit_short_of_recorded_qty_still_alerts(
         if str(sid) == signal_id
         else {},
     )
+    _patch_own_account(monkeypatch, adapter)
     _patch_marker_clears(monkeypatch)
     update = SimpleNamespace(
         event="new",
@@ -4106,6 +4116,7 @@ def test_stream_terminal_update_on_a_non_exit_only_signal_does_not_alert(
         if str(sid) == signal_id
         else {},
     )
+    _patch_own_account(monkeypatch, adapter)
     _patch_marker_clears(monkeypatch)
     update = SimpleNamespace(
         event="new",
@@ -4124,6 +4135,152 @@ def test_stream_terminal_update_on_a_non_exit_only_signal_does_not_alert(
         asyncio.run(adapter._on_trade_update(update))
 
     assert client.submitted == []
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR" and "re-protection marker is pending" in record.message
+    ]
+
+
+def test_stream_watchdog_ignores_another_accounts_exit_signal(
+    monkeypatch, caplog
+) -> None:
+    """#524: a terminal update naming ANOTHER account's exit-only signal must
+    neither read its re-protection marker nor alert this account's operator -
+    the same cross-account attribution gap #429 closed for fills."""
+    client = _FakeTradingClient(
+        orders=[_working_oco(qty=6.0)],
+        positions=[_FakePosition("AAPL", 6.0)],
+    )
+    adapter = _adapter(client)
+    adapter.account_id = "acc-1"
+    signal_id = str(uuid4())
+    metadata_calls: list[str] = []
+
+    def _metadata(sid: object) -> dict:
+        metadata_calls.append(str(sid))
+        return {
+            "risk_sizing_mode": "exit_only",
+            "exit_reprotection": {
+                "side": "sell",
+                "stop_price": 190.0,
+                "take_profit_price": 210.0,
+                "entry_signal_id": "entry-1",
+                "exit_qty": 4.0,
+            },
+        }
+
+    monkeypatch.setattr(alpaca_module, "get_live_signal_metadata", _metadata)
+    # `get_live_signal_account_id` is imported by the fix under test; raising=False
+    # keeps this a clean assertion failure on the unfixed code.
+    monkeypatch.setattr(
+        alpaca_module,
+        "get_live_signal_account_id",
+        lambda _sid: "acc-OTHER",
+        raising=False,
+    )
+    cleared = _patch_marker_clears(monkeypatch)
+    update = SimpleNamespace(
+        event="new",
+        order=SimpleNamespace(
+            id="exit-foreign",
+            client_order_id=signal_id,
+            status="expired",
+            symbol="AAPL",
+            filled_qty=0.0,
+        ),
+        timestamp=datetime.now(timezone.utc),
+        qty=0.0,
+    )
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(adapter._on_trade_update(update))
+
+    # The foreign signal's metadata is never read, nothing is replayed or
+    # submitted, and no re-protection alert fires for a signal this account
+    # does not own.
+    assert metadata_calls == []
+    assert client.submitted == []
+    assert cleared == []
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR" and "re-protection marker is pending" in record.message
+    ]
+
+
+@pytest.mark.parametrize(
+    "account_lookup",
+    ["raises", "returns_none", "none_account_none_signal"],
+)
+def test_stream_watchdog_fails_closed_on_account_lookup_failure(
+    monkeypatch, caplog, account_lookup
+) -> None:
+    """#524 fail-closed branches of the account-ownership check.
+
+    A lookup that raises, one that returns ``None``, and a ``None`` signal
+    account on an adapter with no ``account_id`` (where ``str(None) ==
+    str(None)`` would otherwise count as owned) must all resolve to "not
+    owned": no metadata read, no alert, and no exception escaping
+    ``_on_trade_update``.
+    """
+    client = _FakeTradingClient(
+        orders=[_working_oco(qty=6.0)],
+        positions=[_FakePosition("AAPL", 6.0)],
+    )
+    adapter = _adapter(client)
+    adapter.account_id = None if account_lookup == "none_account_none_signal" else "acc-1"
+    signal_id = str(uuid4())
+    metadata_calls: list[str] = []
+
+    def _metadata(sid: object) -> dict:
+        metadata_calls.append(str(sid))
+        return {
+            "risk_sizing_mode": "exit_only",
+            "signal_intent": "exit",
+            "exit_reprotection": {
+                "side": "sell",
+                "stop_price": 190.0,
+                "take_profit_price": 210.0,
+                "entry_signal_id": "entry-1",
+                "exit_qty": 4.0,
+            },
+        }
+
+    monkeypatch.setattr(alpaca_module, "get_live_signal_metadata", _metadata)
+    if account_lookup == "raises":
+        def _lookup_raises(_sid: object) -> str:
+            raise RuntimeError("account lookup failed")
+
+        monkeypatch.setattr(
+            alpaca_module, "get_live_signal_account_id", _lookup_raises, raising=False
+        )
+    else:
+        monkeypatch.setattr(
+            alpaca_module, "get_live_signal_account_id", lambda _sid: None, raising=False
+        )
+    cleared = _patch_marker_clears(monkeypatch)
+    update = SimpleNamespace(
+        event="expired",
+        order=SimpleNamespace(
+            id="exit-1",
+            client_order_id=signal_id,
+            status="expired",
+            symbol="AAPL",
+            filled_qty=0.0,
+        ),
+        timestamp=datetime.now(timezone.utc),
+        qty=0.0,
+    )
+
+    with caplog.at_level("ERROR"):
+        # Must return normally: the lookup failure fails closed, it does not
+        # propagate into the stream handler.
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert metadata_calls == []
+    assert client.submitted == []
+    assert cleared == []
     assert not [
         record
         for record in caplog.records

@@ -637,7 +637,7 @@ _DUKASCOPY_STUB_HITS: list[str] = []
 
 
 def dukascopy_stub_hits() -> tuple[str, ...]:
-    """Every blocked Dukascopy/JForex network-edge call this session saw."""
+    """Every blocked Dukascopy network-edge call this session saw."""
     return tuple(_DUKASCOPY_STUB_HITS)
 
 
@@ -1129,7 +1129,7 @@ def _hermeticity_failure_messages(session: pytest.Session) -> list[str]:
     if stub_hits:
         shown = "\n  ".join(dict.fromkeys(stub_hits))
         failures.append(
-            "\n\nERROR: the Dukascopy/JForex network-edge stubs blocked calls that would have"
+            "\n\nERROR: the Dukascopy network-edge stubs blocked calls that would have"
             f" reached the network:\n  {shown}"
             "\nEach became an ordinary downloader error instead of a socket violation, so nothing"
             " else would have failed. A test reached a real download path: give it a fixture, a"
@@ -1262,57 +1262,21 @@ def _no_external_credentials():
 
 
 @pytest.fixture(autouse=True)
-def _no_jforex_jvm_prewarm():
-    """Keep ``TestClient(app)`` lifespans from starting the JForex JVM.
-
-    The viewer's startup prewarm resolves the JForex SDK classpath and, when no jars are found,
-    *downloads* ~35 jars from Dukascopy over the network into ``DATA_DIR/.jforex-sdk``. Any test
-    that enters the real lifespan would otherwise do that (slow, network-dependent, and into the
-    live data dir before DATA_DIR was isolated). Tests exercising the downloader call its helpers
-    directly and are unaffected.
-
-    Uses its own ``MonkeyPatch`` rather than the ``monkeypatch`` fixture: an autouse fixture that
-    requested it would instantiate it before every test's other fixtures and so delay its undo until
-    after them, which breaks fixtures that assert state restored by their own ``monkeypatch`` use.
-    """
-    from data_tools.downloaders import jforex_dl
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(jforex_dl, "prewarm_jvm", lambda: None)
-        yield
-
-
-@pytest.fixture(autouse=True)
 def _no_dukascopy_sdk_network():
-    """Keep tests off the two Dukascopy network edges: the JNLP/JAR bootstrap
-    and the native ``.bi5`` datafeed fetch.
+    """Keep tests off the Dukascopy ``.bi5`` datafeed fetch edge.
 
     Viewer download tasks run on background threads that can outlive the
-    per-test monkeypatch window (and the JVM prewarm patch above only covers
-    ``prewarm_jvm``), so under a randomized order an accidental real fetch
-    fires while an unrelated test - or no test - is current. Stubbing the
-    edges themselves turns that leak into an ordinary task failure inside the
-    downloader, which its callers already handle - and every hit is recorded
-    and fails the session at :func:`pytest_sessionfinish` like a network
-    violation, so a stub hit can never pass silently. Tests that exercise the
-    fetchers patch the same attributes themselves; a test-local
+    per-test monkeypatch window, so under a randomized order an accidental
+    real fetch fires while an unrelated test - or no test - is current.
+    Stubbing the edge itself turns that leak into an ordinary task failure
+    inside the downloader, which its callers already handle - and every hit
+    is recorded and fails the session at :func:`pytest_sessionfinish` like a
+    network violation, so a stub hit can never pass silently. Tests that
+    exercise the fetcher patch the same attribute themselves; a test-local
     ``monkeypatch.setattr`` wins for the duration of the test and this
-    fixture's undo restores the real callable afterwards. Both modules are
-    import-safe here: ``jforex_dl`` guards its ``jpype`` import and neither
-    module touches the network or starts a JVM at import time.
+    fixture's undo restores the real callable afterwards.
     """
-    from data_tools.downloaders import jforex_dl
     from data_tools.dukascopy import native as dukascopy_native
-
-    def _blocked_urlopen(*args, **kwargs):
-        _DUKASCOPY_STUB_HITS.append(
-            f"jforex_dl.urlopen during {_test_phase_label()} "
-            f"(thread {threading.current_thread().name})"
-        )
-        raise RuntimeError(
-            "the suite must not fetch JForex SDK jars over the network; "
-            "patch jforex_dl.urlopen or seed JFOREX_CLASSPATH/JFOREX_JARS"
-        )
 
     async def _blocked_fetch_one(*args, **kwargs):
         _DUKASCOPY_STUB_HITS.append(
@@ -1325,7 +1289,6 @@ def _no_dukascopy_sdk_network():
         )
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(jforex_dl, "urlopen", _blocked_urlopen)
         patch.setattr(dukascopy_native, "_fetch_one", _blocked_fetch_one)
         yield
 
@@ -1469,6 +1432,12 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     cache TTL (this is the #236 strategy-list leak).
     """
     module = viewer_main_module or sys.modules.get("viewer.main")
+    # The caches, locks and rebound scalars moved to viewer.state;
+    # viewer.main no longer carries them, so reads and writes target the
+    # state module directly.
+    state_module = sys.modules.get("viewer.state")
+    if state_module is None and module is not None:
+        import viewer.state as state_module
     # ``viewer.core`` is the legacy module ``viewer.main`` wraps; a session
     # that imported only ``viewer.core`` still needs its OHLCV cache reset.
     legacy_module = (
@@ -1479,36 +1448,44 @@ def _reset_viewer_runtime_state(viewer_main_module=None) -> None:
     if module is None and legacy_module is None:
         return
     if module is not None:
-        with _viewer_state_lock(module._STRATEGIES_CACHE_LOCK, "_STRATEGIES_CACHE_LOCK"):
-            module._STRATEGIES_CACHE["payload"] = []
-            module._STRATEGIES_CACHE["expires_at"] = 0.0
-        with _viewer_state_lock(module._LIVE_ACCOUNTS_CACHE_LOCK, "_LIVE_ACCOUNTS_CACHE_LOCK"):
-            module._LIVE_ACCOUNTS_CACHE["expires_at"] = 0.0
-            module._LIVE_ACCOUNTS_CACHE["payload"] = []
-            module._LIVE_ACCOUNTS_CACHE["provider_marker"] = None
-        with _viewer_state_lock(module._BACKTEST_META_CACHE_LOCK, "_BACKTEST_META_CACHE_LOCK"):
-            module._BACKTEST_META_CACHE.clear()
-            module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
+        with _viewer_state_lock(state_module._STRATEGIES_CACHE_LOCK, "_STRATEGIES_CACHE_LOCK"):
+            state_module._STRATEGIES_CACHE["payload"] = []
+            state_module._STRATEGIES_CACHE["expires_at"] = 0.0
         with _viewer_state_lock(
-            module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK,
+            state_module._LIVE_ACCOUNTS_CACHE_LOCK, "_LIVE_ACCOUNTS_CACHE_LOCK"
+        ):
+            state_module._LIVE_ACCOUNTS_CACHE["expires_at"] = 0.0
+            state_module._LIVE_ACCOUNTS_CACHE["payload"] = []
+            state_module._LIVE_ACCOUNTS_CACHE["provider_marker"] = None
+        with _viewer_state_lock(
+            state_module._BACKTEST_META_CACHE_LOCK, "_BACKTEST_META_CACHE_LOCK"
+        ):
+            state_module._BACKTEST_META_CACHE.clear()
+            state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
+        with _viewer_state_lock(
+            state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK,
             "_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK",
         ):
-            module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
-        with _viewer_state_lock(module._PORTFOLIO_META_CACHE_LOCK, "_PORTFOLIO_META_CACHE_LOCK"):
-            module._PORTFOLIO_META_CACHE.clear()
-            module._PORTFOLIO_META_CACHE_WARMED = False
-        with _viewer_state_lock(module._TASK_CACHE_HYDRATION_LOCK, "_TASK_CACHE_HYDRATION_LOCK"):
-            module._TASK_CACHE_HYDRATED = False
-        with _viewer_state_lock(module._DATA_VIEWS_CACHE_LOCK, "_DATA_VIEWS_CACHE_LOCK"):
-            module._invalidate_data_views_cache()
-            module._DATA_VIEWS_PREWARM_DONE = False
+            state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
         with _viewer_state_lock(
-            module._COALESCED_CLEANUP_STATE_LOCK, "_COALESCED_CLEANUP_STATE_LOCK"
+            state_module._PORTFOLIO_META_CACHE_LOCK, "_PORTFOLIO_META_CACHE_LOCK"
         ):
-            module._COALESCED_CLEANUP_PENDING.clear()
-            module._COALESCED_CLEANUP_ORDER.clear()
-            module._COALESCED_CLEANUP_ATTEMPTS.clear()
-            module._COALESCED_CLEANUP_EXHAUSTED.clear()
+            state_module._PORTFOLIO_META_CACHE.clear()
+            state_module._PORTFOLIO_META_CACHE_WARMED = False
+        with _viewer_state_lock(
+            state_module._TASK_CACHE_HYDRATION_LOCK, "_TASK_CACHE_HYDRATION_LOCK"
+        ):
+            state_module._TASK_CACHE_HYDRATED = False
+        with _viewer_state_lock(state_module._DATA_VIEWS_CACHE_LOCK, "_DATA_VIEWS_CACHE_LOCK"):
+            module._invalidate_data_views_cache()
+            state_module._DATA_VIEWS_PREWARM_DONE = False
+        with _viewer_state_lock(
+            state_module._COALESCED_CLEANUP_STATE_LOCK, "_COALESCED_CLEANUP_STATE_LOCK"
+        ):
+            state_module._COALESCED_CLEANUP_PENDING.clear()
+            state_module._COALESCED_CLEANUP_ORDER.clear()
+            state_module._COALESCED_CLEANUP_ATTEMPTS.clear()
+            state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
     if legacy_module is not None:
         # DATA_TASKS lives in viewer.core (viewer.main re-exports it), so it
         # is cleared here to cover sessions that never import viewer.main.
@@ -1806,10 +1783,9 @@ def _isolate_loss_breaker_accounts_env():
     Process-env ``LOSS_BREAKER_*`` variables still apply on top, matching
     production precedence.
 
-    Uses its own ``MonkeyPatch`` rather than the ``monkeypatch`` fixture, for
-    the same reason as ``_no_jforex_jvm_prewarm`` above: an autouse fixture
-    that requested it would instantiate it before every test's other fixtures
-    and delay its undo until after them.
+    Uses its own ``MonkeyPatch`` rather than the ``monkeypatch`` fixture: an
+    autouse fixture that requested it would instantiate it before every
+    test's other fixtures and delay its undo until after them.
     """
     import live_runner.loss_breaker as loss_breaker
 
@@ -1821,24 +1797,29 @@ def _isolate_loss_breaker_accounts_env():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_daemon_shutdown_gate():
-    """Give every test a fresh daemon shutdown coordinator.
+def _isolate_daemon_runtime():
+    """Give every test a fresh ``DaemonRuntime`` (G28).
 
-    ``run_daemon`` marks its coordinator requested on every exit path - that is
-    the submission gate doing its job - and ``_ACTIVE_SHUTDOWN`` is restored to
-    the process-wide ``_SHUTDOWN`` afterwards. Without isolation a test that ran
+    The daemon's mutable process state - the shutdown coordinators, the
+    cTrader auth-block sets, the pending-cancel pass counts, the exit locks -
+    lives on one ``DaemonRuntime`` installed process-wide. ``run_daemon``
+    marks its coordinator requested on every exit path - that is the
+    submission gate doing its job - and ``active_shutdown`` is restored to the
+    process-wide ``shutdown`` afterwards. Without isolation a test that ran
     the daemon leaves the gate closed for every later test in the same process
     (and, under xdist, the same worker), so submissions that should reach the
-    broker are refused with "daemon is shutting down".
+    broker are refused with "daemon is shutting down" - and auth-block or
+    pending-cancel state would leak between tests the same way.
 
     Uses its own ``MonkeyPatch`` rather than the ``monkeypatch`` fixture, for
     the same reason as ``_isolate_loss_breaker_accounts_env`` above.
     """
-    import live_runner.daemon as daemon
+    import live_runner.runtime as runtime_module
     from live_runner.shutdown import ShutdownCoordinator
 
-    fresh = ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
+    fresh = runtime_module.DaemonRuntime(
+        shutdown=ShutdownCoordinator(force_exit_fn=lambda code: pytest.fail("forced exit"))
+    )
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(daemon, "_SHUTDOWN", fresh)
-        patch.setattr(daemon, "_ACTIVE_SHUTDOWN", fresh)
-        yield
+        patch.setattr(runtime_module, "_RUNTIME", fresh)
+        yield fresh

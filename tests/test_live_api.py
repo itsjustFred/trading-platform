@@ -843,7 +843,7 @@ def test_resolving_keeps_both_warnings_when_nothing_resolved_and_a_drain_did_not
     )
 
     async def _indeterminate_drain(_deployment_id, **_kwargs):
-        from viewer.main import LiveSubmissionDrainOutcome, LiveSubmissionDrainResult
+        from viewer.live_control import LiveSubmissionDrainOutcome, LiveSubmissionDrainResult
 
         return LiveSubmissionDrainResult(
             outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
@@ -881,10 +881,8 @@ def test_a_long_conflict_list_is_bounded_and_says_that_it_was_cut(monkeypatch) -
     resolve. The cut is reported, and the halt flag still answers from the whole list -
     it is the presence of a conflict that halts a deployment, never the count.
     """
-    from viewer.main import (
-        MAX_BROKER_ORDER_CONFLICT_ROWS,
-        _serialize_live_deployment_payload,
-    )
+    from viewer.live_control import serialize_live_deployment_payload
+    from viewer.main import MAX_BROKER_ORDER_CONFLICT_ROWS
 
     deployment = LiveDeploymentConfig(
         id="55555555-5555-5555-5555-555555555555",
@@ -905,23 +903,23 @@ def test_a_long_conflict_list_is_bounded_and_says_that_it_was_cut(monkeypatch) -
         for index in range(MAX_BROKER_ORDER_CONFLICT_ROWS + 5)
     ]
 
-    payload = _serialize_live_deployment_payload(deployment, every_conflict)
+    payload = serialize_live_deployment_payload(deployment, every_conflict)
 
     assert len(payload["broker_order_conflicts"]) == MAX_BROKER_ORDER_CONFLICT_ROWS
     assert payload["broker_order_conflicts_truncated"] is True
     assert payload["halted_for_broker_order_conflict"] is True
 
-    short = _serialize_live_deployment_payload(deployment, every_conflict[:1])
+    short = serialize_live_deployment_payload(deployment, every_conflict[:1])
     assert short["broker_order_conflicts_truncated"] is False
     # An unread ledger is still "unknown", not "none" - and not "a truncated none".
-    unread = _serialize_live_deployment_payload(deployment)
+    unread = serialize_live_deployment_payload(deployment)
     assert unread["broker_order_conflicts"] is None
     assert unread["broker_order_conflicts_truncated"] is False
 
 
 def test_an_unread_conflict_ledger_is_not_reported_as_confirmed_empty(monkeypatch) -> None:
     """A create response never reads the ledger, so it must not answer for it."""
-    import viewer.main as viewer_main_module
+    import viewer.live_control as live_control_module
 
     deployment = LiveDeploymentConfig(
         id="55555555-5555-5555-5555-555555555555",
@@ -931,7 +929,7 @@ def test_an_unread_conflict_ledger_is_not_reported_as_confirmed_empty(monkeypatc
         timeframe="1h",
         status="ACTIVE",
     )
-    payload = viewer_main_module._serialize_live_deployment_payload(deployment)
+    payload = live_control_module.serialize_live_deployment_payload(deployment)
 
     assert payload["broker_order_conflicts"] is None
     assert payload["halted_for_broker_order_conflict"] is False
@@ -2914,6 +2912,7 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
     Driven through the real HTTP route, because the gap was in the wiring between
     the endpoint and the helper, and a helper-only test cannot see wiring.
     """
+    import viewer.live_control as live_control_module
     import viewer.main as viewer_main_module
 
     recorded: list[dict] = []
@@ -2936,7 +2935,7 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
                 "action": action,
                 "target_id": target_id,
                 "succeeded": succeeded,
-                "actor": viewer_main_module._live_control_actor(request),
+                "actor": live_control_module.live_control_actor(request),
             }
         )
 
@@ -3142,7 +3141,7 @@ def test_a_stopped_deployment_reports_open_exposure_until_enforcement_completes(
     payload must say so instead of letting the dashboard render a stop that
     partially happened.
     """
-    import viewer.main as viewer_main_module
+    import viewer.live_control as live_control_module
 
     def _deployment(status: str, enforced_at: datetime | None):
         return LiveDeploymentConfig(
@@ -3155,7 +3154,7 @@ def test_a_stopped_deployment_reports_open_exposure_until_enforcement_completes(
             stopped_enforced_at=enforced_at,
         )
 
-    pending = viewer_main_module._serialize_live_deployment_payload(
+    pending = live_control_module.serialize_live_deployment_payload(
         _deployment("STOPPED", None)
     )
     assert pending["status"] == "STOPPED"
@@ -3164,13 +3163,13 @@ def test_a_stopped_deployment_reports_open_exposure_until_enforcement_completes(
         "a STOPPED deployment with no completed sweep was reported as stopped"
     )
 
-    enforced = viewer_main_module._serialize_live_deployment_payload(
+    enforced = live_control_module.serialize_live_deployment_payload(
         _deployment("STOPPED", datetime(2026, 10, 1, 10, 0, tzinfo=timezone.utc))
     )
     assert enforced["exposure_may_be_open"] is False
     assert enforced["stopped_enforced_at"].startswith("2026-10-01T10:00")
 
-    active = viewer_main_module._serialize_live_deployment_payload(
+    active = live_control_module.serialize_live_deployment_payload(
         _deployment("ACTIVE", None)
     )
     assert active["exposure_may_be_open"] is False

@@ -364,14 +364,16 @@ def _discovery(monkeypatch: pytest.MonkeyPatch, viewer, accounts: Any) -> None:
 def test_viewer_broker_reported_demo_flag_fails_closed(
     monkeypatch: pytest.MonkeyPatch, accounts: Any, expected: bool | None
 ) -> None:
+    import viewer.live_control as live_control
     import viewer.main as viewer
 
     _discovery(monkeypatch, viewer, accounts)
-    assert asyncio.run(viewer._broker_reported_demo_flag("a")) is expected
+    assert asyncio.run(live_control.broker_reported_demo_flag("a")) is expected
 
 
 def test_viewer_broker_verdict_is_fresh_not_the_30s_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """A broker that reclassifies the account must be seen at once, not after the cache TTL."""
+    import viewer.live_control as live_control
     import viewer.main as viewer
 
     answers = [[{"id": "a", "is_demo": True, "is_demo_asserted": True}]]
@@ -380,7 +382,7 @@ def test_viewer_broker_verdict_is_fresh_not_the_30s_cache(monkeypatch: pytest.Mo
     viewer._cached_live_accounts_payload(force_refresh=True)
 
     answers[0] = [{"id": "a", "is_demo": False, "is_demo_asserted": True}]
-    assert asyncio.run(viewer._broker_reported_demo_flag("a")) is False
+    assert asyncio.run(live_control.broker_reported_demo_flag("a")) is False
 
 
 def _top_n(
@@ -761,11 +763,17 @@ def test_viewer_activation_gate_uses_the_same_function(
     strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The latent post-block check refuses real money on its own (no second copy)."""
-    import viewer.main as viewer
+    import viewer.live_control as live_control
 
     deployment = strategy_deployment()
-    assert viewer._promotion_gate_refusal(deployment, demo_flag=True) is None
-    assert "Promotion gate refused" in viewer._promotion_gate_refusal(deployment, demo_flag=None)
-    assert "Promotion gate refused" in viewer._promotion_gate_refusal(deployment, demo_flag=False)
+    assert live_control.promotion_gate_refusal(deployment, demo_flag=True) is None
+    assert (
+        "Promotion gate refused"
+        in live_control.promotion_gate_refusal(deployment, demo_flag=None)
+    )
+    assert (
+        "Promotion gate refused"
+        in live_control.promotion_gate_refusal(deployment, demo_flag=False)
+    )
     promote_strategy_file(strategies_dir)
-    assert viewer._promotion_gate_refusal(deployment, demo_flag=False) is None
+    assert live_control.promotion_gate_refusal(deployment, demo_flag=False) is None

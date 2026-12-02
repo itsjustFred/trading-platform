@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 
 from data_tools.path_safety import validate_dataset_component
 from shared import market_calendar, venue_calendar
-from shared.constants import DATA_DIR, normalize_timeframe
+from shared.constants import DATA_DIR, STORE_TIMEFRAMES, normalize_timeframe
 from shared.ohlcv_store import DatasetEntry, dataset_bounds, list_datasets, read_frame
 
 logger = logging.getLogger(__name__)
@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[float, str], None]
 LogCallback = Callable[[str], None]
 
-TIMEFRAME_ORDER = ["tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"]
+# Derived from the store vocabulary so a new store timeframe cannot be
+# silently skipped by coverage/gap math (#488 pre-mortem).
+TIMEFRAME_ORDER = list(STORE_TIMEFRAMES)
 US_INTRADAY_TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h"}
 DEFAULT_HF_INTRADAY_COVERAGE_END = "2025-07-31"
 DEFAULT_ALPACA_INTRADAY_START = "2025-07-01"
@@ -66,6 +68,12 @@ INTERNAL_GAP_WARN_DAYS = 1
 # counting would reject every multi-week segment); >=95% of expected bars
 # must be present and no single bar-to-bar gap may exceed 3x the timeframe
 # in trading minutes, regardless of density.
+#
+# Nominal spacing surrogate for ``mn1`` coverage/density math only - monthly
+# bars are 28-31 days, so this is deliberately NOT a fixed bar length and
+# must never feed candle-close, staleness or bar-duration logic; it is
+# private so no other module can import it as a bar length (#488).
+_MN1_NOMINAL_MINUTES = 43200.0
 TIMEFRAME_MINUTES: dict[str, float] = {
     "1m": 1.0,
     "5m": 5.0,
@@ -75,7 +83,14 @@ TIMEFRAME_MINUTES: dict[str, float] = {
     "4h": 240.0,
     "1d": 1440.0,
     "1w": 10080.0,
+    # Nominal-only surrogate for monthly coverage/density math (bars are
+    # 28-31 days); NEVER a bar length - see _MN1_NOMINAL_MINUTES (#488).
+    "mn1": _MN1_NOMINAL_MINUTES,
 }
+# ``tick``/``s1`` have no fixed bar length and carry no minute step; every
+# other timeframe in ``TIMEFRAME_ORDER`` must, or coverage math silently
+# skips or KeyErrors on it (#488 pre-mortem).
+assert set(TIMEFRAME_MINUTES) == set(TIMEFRAME_ORDER) - {"tick", "s1"}
 SEGMENT_MIN_DENSITY = 0.95
 SEGMENT_MAX_GAP_MULTIPLIER = 3.0
 # Canonical spellings from shared.venue_calendar: index underlyings share
@@ -455,7 +470,7 @@ def ensure_backtest_data(
                 f"Downloading data for {requirement.symbol} {requirement.timeframe}...",
             )
 
-        source_plan = _auto_download_source_plan(
+        source_plan = auto_download_source_plan(
             symbol=requirement.symbol,
             timeframe=requirement.timeframe,
             start=requirement.start or None,
@@ -477,7 +492,7 @@ def ensure_backtest_data(
                     f"via {source} ({step_start or 'auto'} -> {step_end or 'latest'})"
                     f"{coverage_note}"
                 )
-            _download_missing_ohlcv_data(
+            download_missing_ohlcv_data(
                 data_root=data_root,
                 symbol=requirement.symbol,
                 timeframe=requirement.timeframe,
@@ -553,7 +568,7 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
     # sizing `s1` and `tick` as *one day* when they are one second. That silently
     # loosened their gap threshold 3x (1.0 -> 3.0 days), so a two-day hole in tick
     # data was reported as `ok` rather than as a warning. These are real labels:
-    # `VALID_TIMEFRAMES` in shared.ohlcv_store and the viewer both spell them this
+    # `STORE_TIMEFRAMES` in shared.ohlcv_store and the viewer both spell them this
     # way, and the grid downloader lists them by name in UNSUPPORTED_TIMEFRAMES.
     #
     # Not a backtest hazard on its own - `TIMEFRAME_MINUTES` has no entry for either,
@@ -562,6 +577,12 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
     # should believe.
     if normalized in _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS:
         return _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS[normalized]
+    if normalized in ("mn1", "monthly"):
+        # ``mn1`` is a unit-first store label like ``s1``/``tick``, so the
+        # numeric-prefix regex below cannot express it. Its nominal spacing
+        # is the same 30-day surrogate ``TIMEFRAME_MINUTES`` uses for
+        # coverage math - never a bar length, since months vary 28-31 days.
+        return _MN1_NOMINAL_MINUTES / 1440.0
     match = re.match(r"^(\d+(?:\.\d+)?)\s*([a-z]+)$", normalized)
     if match is None:
         return 1.0
@@ -583,6 +604,19 @@ def timeframe_nominal_days(timeframe: str | None) -> float:
     if unit == "s":
         return count / 86_400.0
     return count
+
+
+# Every store timeframe must resolve through an explicit branch above — the
+# numeric-prefix fallback cannot express unit-first labels like ``mn1``, so
+# a new store token without a branch would silently size as 1.0 day and
+# skew gap/coverage math (#489 pre-mortem).
+_NOMINAL_DAYS_LABEL_RE = re.compile(r"^\d+(?:\.\d+)?(?:mo|[smhdw])$")
+assert all(
+    tf in _SUBD_DAILY_TIMEFRAME_NOMINAL_DAYS
+    or tf == "mn1"
+    or _NOMINAL_DAYS_LABEL_RE.match(tf) is not None
+    for tf in STORE_TIMEFRAMES
+), "store timeframe missing a timeframe_nominal_days branch"
 
 
 def scaled_gap_threshold_days(
@@ -988,7 +1022,7 @@ def _uses_us_equity_calendar(
     if asset_classes:
         return False
     normalized = str(symbol or "").strip().upper()
-    if _is_forex_symbol(normalized) or _is_dukascopy_symbol(normalized):
+    if is_forex_symbol(normalized) or is_dukascopy_symbol(normalized):
         return False
     crypto_bases = {"BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LTC", "AVAX"}
     base = normalized.split("-", 1)[0].removesuffix("USD")
@@ -1333,6 +1367,12 @@ def _build_requirements(
         symbol = str(raw_symbol or "").strip().upper()
         if not symbol:
             continue
+        # Legacy spellings (US100, US500, ...) resolve to the canonical
+        # pipeline name so coverage checks and the download target the same
+        # dataset the store actually publishes (#488).
+        dukascopy_canonical = _dukascopy_canonical_symbol(symbol)
+        if dukascopy_canonical is not None:
+            symbol = dukascopy_canonical
         validate_dataset_component(symbol, name="symbol")
         for required_timeframe in timeframes:
             validate_dataset_component(required_timeframe, name="timeframe")
@@ -1689,40 +1729,45 @@ def _normalize_coverage_date(value: str | None) -> str | None:
     return pd.Timestamp(parsed).date().isoformat()
 
 
-def _is_forex_symbol(symbol: str) -> bool:
+def is_forex_symbol(symbol: str) -> bool:
+    # Calendar heuristic only — it decides whether the US equity calendar
+    # applies, not which vendor serves the symbol. Routing is decided by
+    # ``_dukascopy_canonical_symbol``/``is_dukascopy_symbol`` (#488).
     normalized = str(symbol or "").strip().upper()
-    if "/" in normalized:
+    if venue_calendar.is_fx_pair(normalized):
         return True
+    # Exotic pairs can quote a currency outside ``FX_CURRENCY_CODES``
+    # (USDBDT, EURXOF). Requiring BOTH halves ISO would class them as US
+    # equity tickers - the stock pattern accepts any 6-letter symbol - so a
+    # single known currency half is enough. Requiring NEITHER would
+    # re-admit equity names like NVIDIA into the forex bucket.
     if len(normalized) == 6 and normalized.isalpha():
-        return True
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
-
-        return normalized in {
-            key.upper()
-            for key, value in SYMBOL_CONFIG.items()
-            if str(value.get("asset_class", "")).strip().lower() == "forex"
-        }
-    except Exception:
-        return False
+        return (
+            normalized[:3] in venue_calendar.FX_CURRENCY_CODES
+            or normalized[3:] in venue_calendar.FX_CURRENCY_CODES
+        )
+    # Metals (XAUUSD/XAGUSD) are Dukascopy instruments and are excluded by
+    # the ``is_dukascopy_symbol`` checks at both call sites.
+    return False
 
 
-def _is_dukascopy_symbol(symbol: str) -> bool:
-    normalized = str(symbol or "").strip().upper()
-    try:
-        from data_tools.dukascopy.native import SYMBOL_CONFIG
+def _dukascopy_canonical_symbol(symbol: str) -> str | None:
+    """Canonical pipeline symbol for ``symbol``, or ``None`` if unserved."""
+    from data_tools.dukascopy.convert import canonical_symbol
 
-        return normalized in {key.upper() for key in SYMBOL_CONFIG}
-    except Exception:
-        return False
+    return canonical_symbol(symbol)
 
 
-def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
+def is_dukascopy_symbol(symbol: str) -> bool:
+    return _dukascopy_canonical_symbol(symbol) is not None
+
+
+def is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
     if normalized_timeframe not in US_INTRADAY_TIMEFRAMES:
         return False
-    if _is_forex_symbol(normalized_symbol) or _is_dukascopy_symbol(normalized_symbol):
+    if is_forex_symbol(normalized_symbol) or is_dukascopy_symbol(normalized_symbol):
         return False
     if not _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized_symbol):
         return False
@@ -1731,17 +1776,19 @@ def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
     return True
 
 
-def _auto_download_source(symbol: str, timeframe: str) -> str:
+def auto_download_source(symbol: str, timeframe: str) -> str:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if _is_dukascopy_symbol(normalized_symbol) or _is_forex_symbol(normalized_symbol):
+    # Only symbols the Dukascopy pipeline can fetch route there; other
+    # forex-looking pairs fall through to the generic vendors (#488).
+    if _dukascopy_canonical_symbol(normalized_symbol) is not None:
         return "dukascopy"
-    if _is_us_intraday_stock(normalized_symbol, normalized_timeframe):
+    if is_us_intraday_stock(normalized_symbol, normalized_timeframe):
         return "huggingface"
     return "yfinance"
 
 
-def _auto_download_source_plan(
+def auto_download_source_plan(
     *,
     symbol: str,
     timeframe: str,
@@ -1750,7 +1797,7 @@ def _auto_download_source_plan(
 ) -> list[dict[str, str | None]]:
     normalized_symbol = str(symbol or "").strip().upper()
     normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    default_source = _auto_download_source(normalized_symbol, normalized_timeframe)
+    default_source = auto_download_source(normalized_symbol, normalized_timeframe)
     if default_source != "huggingface":
         return [{"source": default_source, "start": start, "end": end}]
 
@@ -1802,7 +1849,7 @@ def _auto_download_source_plan(
     return plan
 
 
-def _download_missing_ohlcv_data(
+def download_missing_ohlcv_data(
     *,
     data_root: Path,
     symbol: str,
@@ -1880,20 +1927,56 @@ def _download_missing_ohlcv_data(
         return
 
     if selected_source in {"dukascopy", "jforex"}:
-        from data_tools.dukascopy.native import DukascopyDownloader
-
-        DukascopyDownloader().download(
+        _download_dukascopy_pipeline_missing(
+            data_root=data_root,
             symbol=normalized_symbol,
             timeframe=normalized_timeframe,
-            output_dir=data_root,
             start=start,
             end=end,
-            offer_side="bid",
         )
         return
 
     raise ValueError(
         f"Unsupported auto-download source '{selected_source}' for {normalized_symbol}"
+    )
+
+
+def _download_dukascopy_pipeline_missing(
+    *,
+    data_root: Path,
+    symbol: str,
+    timeframe: str,
+    start: str | None,
+    end: str | None,
+) -> None:
+    # The Dukascopy pipeline is the only writer of ohlcv/dukascopy: it
+    # fetches bi5, stores two-sided bid/ask M1 and rebuilds every higher
+    # timeframe from M1. There is no per-timeframe or single-side mode.
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    # ``normalize_timeframe`` only knows the small alias table; genesis
+    # spellings (``m5``, ``h4``, ``w1`` …) pass through unchanged and would
+    # fail the whitelist below. ``platform_timeframe_spelling`` maps both
+    # genesis and platform spellings onto the platform tokens the pipeline
+    # serves (#488).
+    pipeline_timeframe = dukascopy_pipeline.convert.platform_timeframe_spelling(
+        normalize_timeframe(timeframe)
+    )
+    if pipeline_timeframe not in dukascopy_pipeline.TIMEFRAME_WHITELIST:
+        raise ValueError(
+            f"Dukascopy pipeline does not provide timeframe "
+            f"'{timeframe}' for {symbol} "
+            f"(supported: {', '.join(sorted(dukascopy_pipeline.TIMEFRAME_WHITELIST))})"
+        )
+    dukascopy_symbol = _dukascopy_canonical_symbol(symbol)
+    if dukascopy_symbol is None:
+        raise ValueError(f"Dukascopy pipeline does not serve symbol '{symbol}'")
+    dukascopy_pipeline.update_dataset(
+        data_root,
+        symbols=[dukascopy_symbol],
+        timeframes=[pipeline_timeframe],
+        start=start or None,
+        end=dukascopy_pipeline.exclusive_end_for_inclusive(end),
     )
 
 

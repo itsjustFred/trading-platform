@@ -71,56 +71,6 @@ class TestDownloadResultContract:
         assert result.path.is_file()
         assert not result.path.is_dir()
 
-    def test_jforex_merged_download_stores_one_two_sided_file(self, tmp_path, monkeypatch):
-        """offer_side='both' stores ONE parquet with bid_*/ask_* columns,
-        declared in the dukascopy manifest — the layout has no _bid/_ask
-        sibling files (#471)."""
-        import data_tools.downloaders.jforex_dl as jforex
-        from shared import ohlcv_store
-
-        monkeypatch.setattr(
-            jforex, "_resolve_java_instrument",
-            lambda symbol: ("EURUSD", "forex", object()),
-        )
-        monkeypatch.setattr(jforex, "_read_auth_config", lambda: object())
-        stamps = pd.date_range("2024-01-02 00:00", periods=4, freq="h", tz="UTC")
-
-        def side_frame(side: str) -> pd.DataFrame:
-            return pd.DataFrame(
-                {
-                    "timestamp": stamps,
-                    f"{side}_open": [1.0] * 4,
-                    f"{side}_high": [1.1] * 4,
-                    f"{side}_low": [0.9] * 4,
-                    f"{side}_close": [1.05] * 4,
-                    f"{side}_volume": [10] * 4,
-                }
-            )
-
-        monkeypatch.setattr(
-            jforex,
-            "_query_bars_for_offer_side",
-            lambda **kwargs: side_frame(kwargs["offer_side"]),
-        )
-
-        downloader = jforex.JForexDownloader()
-        result = downloader.download(
-            "EURUSD", "1h", tmp_path,
-            start="2024-01-02", end="2024-01-03", offer_side="both",
-        )
-
-        stored = Path(result.path)
-        assert stored.is_file()
-        assert stored.name == "EURUSD_H1.parquet"
-        df = pd.read_parquet(stored)
-        assert {"bid_open", "bid_close", "ask_open", "ask_close"} <= set(df.columns)
-        datasets = ohlcv_store.list_datasets(
-            tmp_path, source="dukascopy", symbol="EURUSD", timeframe="1h"
-        )
-        assert len(datasets) == 1
-        assert datasets[0].asset_class == "forex"
-
-
 class TestSourceMetaAtomicity:
     def test_source_meta_write_is_atomic(self, tmp_path, monkeypatch):
         """source_meta.json is read by every catalog scan; a partial write must

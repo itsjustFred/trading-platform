@@ -23,6 +23,8 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from pydantic import Field as PydanticField
 
+from viewer import state as _viewer_state
+
 if TYPE_CHECKING:
     import viewer.main as _main_types
 
@@ -349,6 +351,8 @@ def download_request_from_recovery_spec(
     source = str(spec.get("source") or "").strip().lower()
     if source not in _main()._RECOVERY_DOWNLOAD_SOURCES:
         raise ValueError("unsupported recovery download source")
+    # Retired "jforex" specs resume through the Dukascopy pipeline (#488).
+    source = _main()._normalize_download_source(source)
     symbols = _main()._recovery_symbols(spec, required=source != "dolthub")
     timeframes = _main()._recovery_timeframes(spec, required=source != "dolthub")
     offer_side = str(spec.get("offer_side") or spec.get("price_type") or "bid").strip().lower()
@@ -376,6 +380,7 @@ def download_request_from_recovery_spec(
         timeframe_list=timeframes,
     )
     _main()._validate_download_limits(request)
+    _main()._validate_download_genesis(request)
     return request
 
 
@@ -462,8 +467,10 @@ def dispatch_typed_data_recovery(
             request = _main()._download_request_from_recovery_spec(spec)
             name = str(record.get("name") or "Recovered data task")
             description = str(record.get("description") or "")
-            if request.source in {"dukascopy", "jforex"}:
-                _main()._start_jforex_download(task_id, request, name=name, description=description)
+            if request.source == "dukascopy":
+                _main()._start_dukascopy_download(
+                    task_id, request, name=name, description=description
+                )
             else:
                 _main()._start_generic_download(
                     task_id, request, name=name, description=description
@@ -508,7 +515,7 @@ def dispatch_typed_data_recovery(
 
 
 def resume_interrupted_tasks() -> None:
-    if not _main()._LEGACY_HOOKS_INSTALLED:
+    if not _viewer_state._LEGACY_HOOKS_INSTALLED:
         raise RuntimeError(
             "install_legacy_task_hooks() must run before _resume_interrupted_tasks: "
             "the resume path writes task records through the persistence-aware "
@@ -618,7 +625,9 @@ def resume_interrupted_downloader_task(
             record, task_id, raw_config, "downloader source is not allowlisted"
         )
         return
-    if requested_source != downloader:
+    if _main()._normalize_download_source(requested_source) != _main()._normalize_download_source(
+        downloader
+    ):
         _main()._mark_task_manual_required(
             record, task_id, raw_config, "downloader source mismatch"
         )

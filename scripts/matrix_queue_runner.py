@@ -62,13 +62,13 @@ def engine_excluded_strategies(
 ) -> dict[str, str]:
     """slug -> reason for strategies the configured ENGINE cannot run faithfully.
 
-    No remaining engine executes the signal-dict keys only the removed
-    vectorbt adapter understood (``entry_stop`` stop-entry fills — dropped
-    per the #318 maintainer decision). ``atr*`` sizing keys are NOT
-    excluded: the native engine sizes risk from them exactly like the
-    removed adapter did. Queueing a strategy that needs ``entry_stop``
-    would produce results dressed up as faithful, so the runner excludes
-    it loudly instead of falling back.
+    The dead-key set (``VECTORBT_ONLY_SIGNAL_KEYS``) is currently empty:
+    ``entry_stop`` stop-entry fills are honoured by the native engine since
+    #525, so every shipped strategy is queueable. ``atr*`` sizing keys are
+    NOT excluded either: the native engine sizes risk from them exactly like
+    the removed vectorbt adapter did. The exclusion machinery stays so a
+    future engine-unsupported signal key is refused loudly instead of
+    producing results dressed up as faithful.
     """
     _ensure_repo_on_path()
     from shared.strategy_registry import (
@@ -86,9 +86,8 @@ def engine_excluded_strategies(
         dead_keys = engine_dead_signal_keys_for_path(path)
         if dead_keys:
             excluded[slug] = (
-                f"emits vectorbt-only signal key(s) {sorted(dead_keys)}; engine "
-                f"{ENGINE!r} cannot execute them (stop-entry fills were dropped "
-                "per #318)"
+                f"emits engine-unsupported signal key(s) {sorted(dead_keys)}; "
+                f"engine {ENGINE!r} cannot execute them"
             )
     return excluded
 

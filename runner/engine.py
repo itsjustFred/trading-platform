@@ -15,7 +15,7 @@ The implementation is split by responsibility:
 from __future__ import annotations
 
 from runner.engine_pkg.execution_model import ExecutionModelSettings
-from runner.engine_pkg.orders import Order, OrderType, Position
+from runner.engine_pkg.orders import Order, OrderType, Position, is_pending_entry
 from runner.engine_pkg.result import build_indicator_series, build_result
 from runner.engine_pkg.trading_engine import (
     TRADE_ENGINE_MAX_POSITIONS,
@@ -31,4 +31,5 @@ __all__ = [
     "TradeEngine",
     "build_indicator_series",
     "build_result",
+    "is_pending_entry",
 ]

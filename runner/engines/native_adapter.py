@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import logging
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ from shared.strategy_registry import engine_dead_signal_keys_for_path
 
 TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
 
+logger = logging.getLogger(__name__)
+
 # Conformance (Cleanup 16-A, F8): the intrabar-resolution convention (spelling
 # table + base→intrabar mapping) lives in ONE place, contract.py, and both the
 # native and vectorbt loaders resolve through it — a private per-adapter copy
@@ -44,17 +47,18 @@ ONE_LOWER_SPELLINGS = contract.ONE_LOWER_SPELLINGS
 def native_unsupported_signal_key_errors(path: str) -> list[str]:
     """Signal keys no supported engine executes, detected statically (#484).
 
-    ``entry_stop`` (the D2-strict stop-entry fill) was only ever run by the
-    removed vectorbt adapter. Native ignores it, so a strategy publishing it
-    would silently produce the wrong trade set — refuse instead, mirroring
-    the matrix queue runner's exclusion. ``atr*`` keys are NOT refused: the
-    native engine sizes risk from them exactly like the removed adapter did.
+    ``entry_stop`` was refused here until #525: the native engine now honours
+    it as a pending stop-entry level, so the dead-key set
+    (``VECTORBT_ONLY_SIGNAL_KEYS``) is currently empty and this scan only
+    guards future engine-unsupported keys. ``atr*`` keys are NOT refused:
+    the native engine sizes risk from them exactly like the removed adapter
+    did.
 
     The static scan refuses on key *presence* — it cannot see values, so an
-    all-NaN ``entry_stop`` column is refused here even though the runtime
-    backstop in ``TradeEngine.run`` would treat it as inert. That
-    fail-closed asymmetry is deliberate: a strategy that publishes the key
-    at all is almost certainly relying on it.
+    all-NaN dead column is refused here even though the runtime backstop in
+    ``TradeEngine.run`` would treat it as inert. That fail-closed asymmetry
+    is deliberate: a strategy that publishes a dead key at all is almost
+    certainly relying on it.
     """
     strategy_path = Path(path)
     dead_keys = engine_dead_signal_keys_for_path(strategy_path)
@@ -188,6 +192,13 @@ class NativeAdapter(EngineAdapter):
         # #130: the slippage model each symbol's engine resolved — recorded
         # in run metadata regardless of which model won.
         slippage_models: dict[str, dict[str, Any]] = {}
+        # #528: per-symbol pending-entry lifecycle counters, summed across
+        # symbols so ``result.stats`` carries them to the CLI/persisted JSON
+        # exactly like the per-engine ``TradeEngine`` result does.
+        pending_entry_orders = dict.fromkeys(
+            contract.PENDING_ENTRY_STAT_KEYS, 0
+        )
+        pending_entry_fill_bar_fallback = 0
 
         for symbol_index, symbol in enumerate(config.symbols):
             # warmup_start extends the
@@ -264,6 +275,49 @@ class NativeAdapter(EngineAdapter):
                 **engine.slippage_model.describe(),
                 "price_basis": price_basis,
             }
+
+            symbol_stats = symbol_result.stats or {}
+            symbol_pending = (
+                symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
+            )
+            unexpected = set(symbol_pending) - set(pending_entry_orders)
+            if unexpected:
+                # A lifecycle outcome the summed key set does not know
+                # (e.g. a future "replaced") must not vanish silently —
+                # single-engine runs would report it, multi-symbol runs
+                # would drop it.
+                logger.warning(
+                    "pending_entry_orders: dropping unlisted stat keys %s "
+                    "for %s (add them to contract.PENDING_ENTRY_STAT_KEYS)",
+                    sorted(unexpected),
+                    symbol,
+                )
+            for key in pending_entry_orders:
+                raw = symbol_pending.get(key, 0)
+                try:
+                    pending_entry_orders[key] += int(raw or 0)
+                except (TypeError, ValueError, OverflowError):
+                    # A non-numeric stat (NaN, mapping, …) must not crash
+                    # the multi-symbol run — count it as 0 and say so.
+                    logger.warning(
+                        "pending_entry_orders: dropping non-numeric stat "
+                        "%s=%r for %s",
+                        key,
+                        raw,
+                        symbol,
+                    )
+            raw_fallback = symbol_stats.get(
+                contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY, 0
+            )
+            try:
+                pending_entry_fill_bar_fallback += int(raw_fallback or 0)
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(
+                    "pending_entry_fill_bar_fallback: dropping "
+                    "non-numeric stat %r for %s",
+                    raw_fallback,
+                    symbol,
+                )
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
@@ -364,9 +418,18 @@ class NativeAdapter(EngineAdapter):
             parameters=resolved_parameters,
         )
 
-        return BacktestResult(
+        result = BacktestResult(
             meta=meta,
             trades=all_trades,
             equity_curve=equity_curve,
             drawings=all_drawings,
         )
+        # #528: the contract publishes pending-entry lifecycle counts on
+        # ``result.stats`` — the per-symbol engines compute them, the
+        # adapter sums them here so grid/matrix/optimizer/CLI consumers see
+        # the same keys a direct ``TradeEngine`` run reports.
+        result.stats[contract.PENDING_ENTRY_ORDERS_KEY] = pending_entry_orders
+        result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
+            pending_entry_fill_bar_fallback
+        )
+        return result

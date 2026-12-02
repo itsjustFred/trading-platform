@@ -4325,7 +4325,7 @@
   "drawings": [
    {
     "type": "marker",
-    "time": "2024-03-04T13:00:00+00:00",
+    "time": "2024-03-04T13:05:00+00:00",
     "position": "belowBar",
     "shape": "arrowUp",
     "color": "#22c55e",
@@ -4333,7 +4333,7 @@
    },
    {
     "type": "marker",
-    "time": "2024-03-05T13:00:00+00:00",
+    "time": "2024-03-05T13:05:00+00:00",
     "position": "belowBar",
     "shape": "arrowUp",
     "color": "#22c55e",
@@ -4341,7 +4341,7 @@
    },
    {
     "type": "marker",
-    "time": "2024-03-06T13:00:00+00:00",
+    "time": "2024-03-06T13:05:00+00:00",
     "position": "belowBar",
     "shape": "arrowUp",
     "color": "#22c55e",

@@ -27,13 +27,13 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
   Semantics: `docs/live-risk-consistency.md`; ops:
   `docs/live-deploy-runbook.md`, `docs/live-go-live-checklist.md`.
 - `viewer/` — FastAPI backend (`main.py` + `core.py`, with focused modules
-  such as `live_stats.py`, `utils.py` and `tasks/`) serving the API,
-  WebSocket task/live streams, and the built frontend.
+  such as `live_stats.py`, `live_control.py`, `state.py`, `utils.py` and `tasks/`)
+  serving the API, WebSocket task/live streams, and the built frontend.
 - `frontend/` — React + TypeScript + Vite SPA (`src/`).
-- `validation/` — imports external backtest reports (MT5 XLSX/HTML,
+- `validation/` — imports external backtest reports (MT5 HTML,
   QuantConnect) into `ValidationReference` and compares them against
   `BacktestResult` (`importers/`, `comparison/`, `risk/`, `stats/`,
-  `readiness/`). Schemas: `docs/mt5_xlsx_schema.md`.
+  `readiness/`). Schemas: `docs/mt5_html_report.md`.
 - `signal_bots/` — Discord signal processors (`ramjet/`, `rocketfuel/`,
   `nitro/`). See `docs/signal_bots.md`.
 - `scheduler/` — APScheduler jobs (`scheduler.py`, `jobs/`).

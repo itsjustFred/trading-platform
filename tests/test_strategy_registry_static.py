@@ -414,9 +414,16 @@ def test_iter_strategy_entries_skips_dynamic_meta(tmp_path: Path) -> None:
     assert iter_strategy_entries(dynamic_dir) == []
 
 
-def test_vectorbt_only_signal_keys_detects_dict_and_subscript(tmp_path: Path) -> None:
+def test_vectorbt_only_signal_keys_detects_dict_and_subscript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``entry_stop`` counts as a dict-literal key or subscript index only."""
+    import shared.strategy_registry as registry
     from shared.strategy_registry import vectorbt_only_signal_keys
+
+    monkeypatch.setattr(
+        registry, "VECTORBT_ONLY_SIGNAL_KEYS", frozenset({"entry_stop"})
+    )
 
     strategy_dir = tmp_path / "stop_strategy"
     strategy_dir.mkdir()
@@ -434,9 +441,16 @@ def test_vectorbt_only_signal_keys_detects_dict_and_subscript(tmp_path: Path) ->
     )
 
 
-def test_vectorbt_only_signal_keys_covers_call_publication_forms(tmp_path: Path) -> None:
+def test_vectorbt_only_signal_keys_covers_call_publication_forms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``dict(entry_stop=...)`` and ``setdefault("entry_stop", ...)`` also count."""
+    import shared.strategy_registry as registry
     from shared.strategy_registry import vectorbt_only_signal_keys
+
+    monkeypatch.setattr(
+        registry, "VECTORBT_ONLY_SIGNAL_KEYS", frozenset({"entry_stop"})
+    )
 
     strategy_dir = tmp_path / "call_forms"
     strategy_dir.mkdir()
@@ -491,7 +505,10 @@ def test_vectorbt_only_signal_keys_ignores_strategy_meta_parameters(tmp_path: Pa
 
 
 def test_vectorbt_only_signal_keys_real_registry() -> None:
-    """The shipped registry: only us100_scalper emits a vectorbt-only key."""
+    """The shipped registry: no strategy emits a dead signal key (#525).
+
+    ``entry_stop`` left the dead set when the native engine learned pending
+    stop entries, so us100_scalper is honoured again."""
     from shared.strategy_registry import (
         VECTORBT_ONLY_SIGNAL_KEYS,
         iter_strategy_files,
@@ -510,7 +527,7 @@ def test_vectorbt_only_signal_keys_real_registry() -> None:
         if vectorbt_only_signal_keys(path)
     }
 
-    assert hits == {"us100_scalper"}
+    assert hits == set()
 
 
 def test_engine_dead_signal_keys_ignores_atr_keys(tmp_path: Path) -> None:
@@ -531,7 +548,7 @@ def test_engine_dead_signal_keys_ignores_atr_keys(tmp_path: Path) -> None:
 
 
 def test_engine_dead_signal_keys_real_registry() -> None:
-    """The shipped registry: only us100_scalper emits a dead signal key."""
+    """The shipped registry: no strategy emits a dead signal key (#525)."""
     from shared.strategy_registry import (
         engine_dead_signal_keys_for_path,
         iter_strategy_files,
@@ -545,7 +562,7 @@ def test_engine_dead_signal_keys_real_registry() -> None:
         if engine_dead_signal_keys_for_path(path)
     }
 
-    assert hits == {"us100_scalper"}
+    assert hits == set()
 
 
 def test_published_signal_keys_ignores_param_reads(tmp_path: Path) -> None:
@@ -569,9 +586,16 @@ def test_published_signal_keys_ignores_param_reads(tmp_path: Path) -> None:
     assert engine_dead_signal_keys_for_path(strategy_dir / "param_reads.py") == frozenset()
 
 
-def test_published_signal_keys_still_catches_subscript_writes(tmp_path: Path) -> None:
+def test_published_signal_keys_still_catches_subscript_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Store-context subscripts publish keys; Load-context reads do not."""
+    import shared.strategy_registry as registry
     from shared.strategy_registry import engine_dead_signal_keys_for_path
+
+    monkeypatch.setattr(
+        registry, "VECTORBT_ONLY_SIGNAL_KEYS", frozenset({"entry_stop"})
+    )
 
     strategy_dir = tmp_path / "subscript_writes"
     strategy_dir.mkdir()
@@ -609,10 +633,20 @@ def test_load_strategy_module_remains_explicit(tmp_path: Path) -> None:
     assert module.MARKER == "loaded"
 
 
-def test_engine_dead_signal_keys_runtime_scan() -> None:
+def test_engine_dead_signal_keys_runtime_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The runtime variant catches keys the static scan cannot see (#484).
-    ``atr*`` keys are consumed by native ATR sizing and are never dead."""
+    ``atr*`` keys are consumed by native ATR sizing and are never dead.
+
+    The shipped dead set is empty (#525), so the test pins a representative
+    key to prove the intersection still works."""
+    import shared.strategy_registry as registry
     from shared.strategy_registry import engine_dead_signal_keys
+
+    monkeypatch.setattr(
+        registry, "VECTORBT_ONLY_SIGNAL_KEYS", frozenset({"entry_stop"})
+    )
 
     assert engine_dead_signal_keys(
         {"entries", "exits", "Entry_Stop", "atr_value", "stop_loss", "sma"}
@@ -734,3 +768,20 @@ def test_lenient_and_strict_meta_readers_agree_on_valid_sources(tmp_path: Path) 
 
     assert load_strategy_meta(path, strategy_dir) == {"b": 2}
     assert load_strategy_meta_strict(path, strategy_dir) == {"b": 2}
+
+
+def test_iter_strategy_files_skips_declared_aux_dirs(tmp_path: Path) -> None:
+    """Every ``_STRATEGY_IGNORED_DIRS`` name must be excluded from
+    discovery even when it holds a matching ``<dir>/<dir>.py`` pair
+    (mutation survivor: ``is_ignored_strategy_dir_name`` always False)."""
+    from shared.strategy_registry import (
+        _STRATEGY_IGNORED_DIRS,
+        iter_strategy_files,
+    )
+
+    for name in _STRATEGY_IGNORED_DIRS:
+        aux = tmp_path / name
+        aux.mkdir()
+        (aux / f"{name}.py").write_text("X = 1\n", encoding="utf-8")
+
+    assert iter_strategy_files(tmp_path) == []

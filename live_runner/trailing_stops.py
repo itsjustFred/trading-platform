@@ -322,11 +322,19 @@ class LiveTrailingStopManager:
         deployments: list[LiveDeploymentConfig],
         moment: datetime,
     ) -> bool:
-        seconds = [
-            value
-            for value in (timeframe_seconds(_signal_timeframe(item)) for item in deployments)
-            if value
-        ]
+        seconds = []
+        for item in deployments:
+            try:
+                value = timeframe_seconds(_signal_timeframe(item))
+            except ValueError:
+                # Unrecognised or variable-duration timeframe: it
+                # contributes no bar length here, and the per-position
+                # pass reports it as a permanent failure rather than
+                # letting the ``<n><unit>`` grammar size the schedule on
+                # a fabricated bar (#488).
+                continue
+            if value:
+                seconds.append(value)
         # A deployment without a usable timeframe still has to be visited so
         # the problem is reported per position; a minute is the fallback pace.
         slot_seconds = min(seconds) if seconds else 60
@@ -640,7 +648,14 @@ class LiveTrailingStopManager:
             self._trails[key] = trail
 
         timeframe = _signal_timeframe(deployment)
-        bar_seconds = timeframe_seconds(timeframe)
+        try:
+            bar_seconds = timeframe_seconds(timeframe)
+        except ValueError as exc:
+            raise _TrailingFailure(
+                f"deployment timeframe {timeframe!r} is not a recognised "
+                "execution timeframe",
+                permanent=True,
+            ) from exc
         if not bar_seconds:
             raise _TrailingFailure(
                 f"deployment timeframe {timeframe!r} has no bar length to trail on",

@@ -10,6 +10,7 @@ import type {
   DataTaskStatusResponse,
   DataCheckResponse,
   DukascopyGenesisResponse,
+  DukascopyInstrumentsResponse,
   LiveAccount,
   LiveAccountStats,
   LiveBalancesResponse,
@@ -628,6 +629,8 @@ export const getDukascopyGenesis = (
     withQuery(`/data/dukascopy/genesis`, query),
   );
 };
+export const getDukascopyInstruments = () =>
+  fetchJSON<DukascopyInstrumentsResponse>("/data/dukascopy/instruments");
 export const downloadData = (data: DataDownloadRequest) =>
   fetchJSON<DataTaskStartResponse>("/data/download", {
     method: "POST",

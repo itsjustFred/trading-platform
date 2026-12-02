@@ -56,17 +56,19 @@ class StrategyEntry:
             return ""
 
 
-#: Signal-dict keys only the removed vectorbt adapter executed (#318, ADR
-#: 0001; adapter deleted in #484). No remaining engine runs a strategy
-#: emitting one faithfully — today that is ``entry_stop`` (the D2-strict
-#: stop-entry fill, which the maintainer decided does not survive as a native
-#: option). ``exit_reason`` is deliberately absent: it is a label the native
-#: engine replaces with its own exit reasons, not a fill-semantics input.
-#: ``atr*``-prefixed signals are NOT dead keys: the native engine sizes risk
-#: from the first ``atr*`` value on bars with no finite stop, the same rule
-#: the removed adapter applied (multiplier 1.0, sizing-only — see
-#: ``TradeEngine._atr_sizing_distance``), so they need no refusal group.
-VECTORBT_ONLY_SIGNAL_KEYS = frozenset({"entry_stop"})
+#: Signal-dict keys no supported engine executes. Empty since #525: the
+#: native engine now honours ``entry_stop`` as a pending stop-entry level
+#: (the D2-strict vectorbt fill it replaced), so no published key is dead.
+#: ``exit_reason`` is a label the native engine replaces with its own exit
+#: reasons, not a fill-semantics input. ``atr*``-prefixed signals are NOT
+#: dead keys: the native engine sizes risk from the first ``atr*`` value on
+#: bars with no finite stop, the same rule the removed adapter applied
+#: (multiplier 1.0, sizing-only — see ``TradeEngine._atr_sizing_distance``),
+#: so they need no refusal group. The detection machinery stays: a future
+#: engine-unsupported key lands here and is refused on key presence.
+#: The name is historical — the set is engine-agnostic now that the native
+#: engine honours every formerly vectorbt-only key.
+VECTORBT_ONLY_SIGNAL_KEYS = frozenset()
 
 
 def _meta_value_node_ids(tree: ast.Module) -> set[int]:
@@ -187,7 +189,9 @@ def vectorbt_only_signal_keys(path: Path) -> frozenset[str]:
 #: name here, update the matching ``pyproject.toml`` excludes (wheel packages,
 #: ruff ``extend-exclude``, mypy ``exclude``) — pinned by
 #: ``test_auxiliary_dir_exclusions_cover_ignore_set``.
-_STRATEGY_IGNORED_DIRS = frozenset({"mt5", "reference", "_template"})
+_STRATEGY_IGNORED_DIRS = frozenset(
+    {"mt5", "reference", "_template", "original_xlsx"}
+)
 
 
 def is_ignored_strategy_dir_name(name: str) -> bool:

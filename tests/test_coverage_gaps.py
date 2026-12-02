@@ -239,7 +239,7 @@ class TestFailedDownloadVisibility:
 
         monkeypatch.setattr(
             auto_download,
-            "_download_missing_ohlcv_data",
+            "download_missing_ohlcv_data",
             lambda **kwargs: failing_download(**kwargs),
         )
 
@@ -869,7 +869,7 @@ class TestEnsureBacktestDataGapGate:
         )
         monkeypatch.setattr(
             auto_download,
-            "_download_missing_ohlcv_data",
+            "download_missing_ohlcv_data",
             lambda **kwargs: None,
         )
         with pytest.raises(RuntimeError, match="internal gaps"):
@@ -1137,6 +1137,11 @@ def test_nominal_days_scales_by_the_numeric_prefix():
     assert timeframe_nominal_days("5m") == pytest.approx(5 / 1440)
     assert timeframe_nominal_days("4h") == pytest.approx(4 / 24)
     assert timeframe_nominal_days("2d") == 2.0
+    # ``mn1``/``monthly`` are unit-first store labels like ``s1``/``tick``:
+    # without a branch they fell through to the 1.0-day fallback, sizing a
+    # ~30-day bar as one day so every month read as a giant hole (#488).
+    assert timeframe_nominal_days("mn1") == pytest.approx(30.0)
+    assert timeframe_nominal_days("monthly") == pytest.approx(30.0)
     # Unparseable input falls back to daily rather than raising.
     assert timeframe_nominal_days("nonsense") == 1.0
     assert timeframe_nominal_days("") == 1.0
@@ -1610,7 +1615,7 @@ def test_unit_first_sub_daily_labels_are_not_sized_as_daily_bars():
     days, and a two-day hole in tick data was reported as `ok` instead of as a
     warning - a coverage report nobody should believe.
 
-    These are the repo's own labels, not hypotheticals: `VALID_TIMEFRAMES` in
+    These are the repo's own labels, not hypotheticals: `STORE_TIMEFRAMES` in
     `shared.ohlcv_store` and the viewer's timeframe list both spell them this
     way, and the grid downloader names them in `UNSUPPORTED_TIMEFRAMES`.
 

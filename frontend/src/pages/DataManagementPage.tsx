@@ -46,6 +46,7 @@ interface SymbolGroup {
   start: string | null;
   end: string | null;
   sources: string[];
+  assetClasses: string[];
   validation: ValidationState;
   warningMessage: string | null;
 }
@@ -56,6 +57,9 @@ interface SymbolTableRow {
   start: string | null;
   end: string | null;
   size_mb: number;
+  rows: number | null;
+  assetClass: string;
+  twoSided: boolean;
   validation: ValidationState;
   warningMessage: string | null;
   source: string;
@@ -67,6 +71,7 @@ interface CategoryInventoryRow {
   symbol: string;
   timeframes: number;
   sources: string[];
+  assetClasses: string[];
   start: string | null;
   end: string | null;
   size_mb: number;
@@ -247,6 +252,30 @@ function mergeWarningMessages(messages: Array<string | null | undefined>) {
   return unique.length > 0 ? unique.join(" | ") : null;
 }
 
+function entrySources(entry: DataSymbolEntry): string[] {
+  // Manifest-backed groups carry the full `sources` list; `source` alone can
+  // be the synthetic "mixed" value when several sources share a symbol+TF.
+  if (entry.sources && entry.sources.length > 0) {
+    return entry.sources;
+  }
+  return entry.source ? [entry.source] : [];
+}
+
+function entryAssetClasses(entry: DataSymbolEntry): string[] {
+  let values: string[] = [];
+  if (entry.asset_classes?.length) {
+    values = entry.asset_classes;
+  } else if (entry.asset_class) {
+    values = [entry.asset_class];
+  }
+  return values.map((value) => value.trim().toLowerCase()).filter(Boolean);
+}
+
+function isTwoSidedEntry(entry: DataSymbolEntry): boolean {
+  const columns = new Set(entry.columns || []);
+  return columns.has("bid_open") && columns.has("ask_open");
+}
+
 function buildSymbolGroups(entries: DataSymbolEntry[]): SymbolGroup[] {
   const groups = new Map<string, DataSymbolEntry[]>();
   for (const entry of entries) {
@@ -275,7 +304,10 @@ function buildSymbolGroups(entries: DataSymbolEntry[]): SymbolGroup[] {
         start: minDate(groupEntries.map((item) => item.start)),
         end: maxDate(groupEntries.map((item) => item.end)),
         sources: [
-          ...new Set(groupEntries.map((item) => item.source).filter(Boolean)),
+          ...new Set(groupEntries.flatMap(entrySources)),
+        ].sort((a, b) => a.localeCompare(b)),
+        assetClasses: [
+          ...new Set(groupEntries.flatMap(entryAssetClasses)),
         ].sort((a, b) => a.localeCompare(b)),
         validation,
         warningMessage: mergeWarningMessages(
@@ -306,10 +338,10 @@ function preferredTimeframes(entries: DataSymbolEntry[]) {
 }
 
 function primarySource(entries: DataSymbolEntry[], category: string) {
-  const uniqueSources = [
-    ...new Set(entries.map((entry) => entry.source).filter(Boolean)),
-  ];
-  return uniqueSources[0] || categoryDefaultSource(category);
+  const primary = [...new Set(entries.flatMap(entrySources))].find(
+    (source) => source !== "mixed",
+  );
+  return primary || categoryDefaultSource(category);
 }
 
 function backdropStyle(): CSSProperties {
@@ -607,6 +639,7 @@ export function DataManagementPage() {
         symbol: group.symbol,
         timeframes: group.entries.length,
         sources: group.sources,
+        assetClasses: group.assetClasses,
         start: group.start,
         end: group.end,
         size_mb: group.totalSizeMb,
@@ -625,6 +658,9 @@ export function DataManagementPage() {
         start: entry.start || null,
         end: entry.end || null,
         size_mb: entry.size_mb || 0,
+        rows: entry.row_count ?? null,
+        assetClass: entryAssetClasses(entry)[0] || "",
+        twoSided: isTwoSidedEntry(entry),
         validation: deriveValidation(entry),
         warningMessage:
           entry.warning_message ||
@@ -704,6 +740,18 @@ export function DataManagementPage() {
         err instanceof Error ? err.message : "Failed to delete symbol files.",
       );
     }
+  };
+
+  // Top-level action: opens the download dialog with an empty instrument
+  // field so instruments with no stored data (and therefore no tree row)
+  // are reachable (#489).
+  const openBlankDownload = () => {
+    setDownloadDefaults({
+      source: "dukascopy",
+      symbols: "",
+      timeframes: ["d1"],
+    });
+    setDownloadModalOpen(true);
   };
 
   const openDownloadForCurrent = () => {
@@ -854,6 +902,27 @@ export function DataManagementPage() {
             flex: "0 1 320px",
           }}
         >
+          <button
+            type="button"
+            onClick={openBlankDownload}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "8px",
+              padding: "11px 14px",
+              borderRadius: "12px",
+              border: "1px solid rgba(96, 165, 250, 0.35)",
+              background:
+                "linear-gradient(135deg, rgba(37, 99, 235, 0.22), rgba(14, 165, 233, 0.12))",
+              color: "#dbeafe",
+              cursor: "pointer",
+              fontWeight: 700,
+              fontSize: "0.86rem",
+            }}
+          >
+            <Download size={15} /> Download data
+          </button>
           <MetricTile
             label="Categories"
             value={String(categories.length)}
@@ -1286,6 +1355,13 @@ function CategoryDetailPanel({
           >
             {row.sources.map(humanizeSource).join(" · ")}
           </div>
+          {row.assetClasses.length > 0 && (
+            <div
+              style={{ fontSize: "0.72rem", color: "var(--color-text-muted)" }}
+            >
+              {row.assetClasses.join(" · ")}
+            </div>
+          )}
         </div>
       ),
     },
@@ -1458,7 +1534,7 @@ function SymbolDetailPanel({
     {
       key: "timeframe",
       label: "Timeframe",
-      width: "18%",
+      width: "16%",
       sortValue: (row) => timeframeRank(row.timeframe),
       render: (row) => (
         <div>
@@ -1474,28 +1550,45 @@ function SymbolDetailPanel({
             style={{ fontSize: "0.74rem", color: "var(--color-text-muted)" }}
           >
             {humanizeSource(row.source)}
+            {row.twoSided ? " · bid+ask" : ""}
           </div>
+          {row.assetClass && (
+            <div
+              style={{ fontSize: "0.72rem", color: "var(--color-text-muted)" }}
+            >
+              {row.assetClass}
+            </div>
+          )}
         </div>
       ),
     },
     {
       key: "start",
       label: "Start Date",
-      width: "16%",
+      width: "14%",
       sortValue: (row) => row.start || "",
       render: (row) => formatDateLabel(row.start),
     },
     {
       key: "end",
       label: "End Date",
-      width: "16%",
+      width: "14%",
       sortValue: (row) => row.end || "",
       render: (row) => formatDateLabel(row.end),
     },
     {
+      key: "rows",
+      label: "Rows",
+      width: "10%",
+      align: "right",
+      sortValue: (row) => row.rows ?? -1,
+      render: (row) =>
+        row.rows === null ? "—" : row.rows.toLocaleString("en-US"),
+    },
+    {
       key: "size_mb",
       label: "Size",
-      width: "16%",
+      width: "14%",
       align: "right",
       sortValue: (row) => row.size_mb,
       render: (row) => formatSizeMB(row.size_mb),
@@ -1503,7 +1596,7 @@ function SymbolDetailPanel({
     {
       key: "validation",
       label: "Validation",
-      width: "18%",
+      width: "16%",
       align: "center",
       sortValue: (row) => row.validation,
       render: (row) => (
@@ -1517,7 +1610,7 @@ function SymbolDetailPanel({
     {
       key: "actions",
       label: "Actions",
-      width: "16%",
+      width: "14%",
       align: "center",
       sortable: false,
       render: (row) =>
@@ -1603,7 +1696,7 @@ function SymbolDetailPanel({
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+          gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
           gap: "12px",
         }}
       >
@@ -1611,6 +1704,15 @@ function SymbolDetailPanel({
           label="Sources"
           value={group.sources.map(humanizeSource).join(" · ")}
           accent="#7dd3fc"
+        />
+        <MetricTile
+          label="Asset Class"
+          value={
+            group.assetClasses.length > 0
+              ? group.assetClasses.join(" · ")
+              : "—"
+          }
+          accent="#a5b4fc"
         />
         <MetricTile
           label="Timeframes"

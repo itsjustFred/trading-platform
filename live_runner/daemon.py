@@ -10,7 +10,6 @@ import os
 import sys
 import threading
 import uuid
-import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,9 +64,9 @@ from live_runner.base_adapter import (
     BrokerOrderRejectedError,
     LivePipValue,
     LiveQuote,
-    coerce_positive_live_qty,
+    coerce_positive_live_qty,  # noqa: F401 - entry gate delegates via daemon attrs
     is_order_not_submitted,
-    is_unbounded_tp,
+    is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
     live_quote_time_rule,
     order_not_submitted,
     validate_live_quote_prices,
@@ -115,30 +114,31 @@ from live_runner.kill_switch import (
     LiveHaltError,
     enforce_live_kill_switch,
     read_kill_switch_state,
-    refuse_entry_while_halted,
+    refuse_entry_while_halted,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 from live_runner.loss_breaker import (
     LossBreakerBreachError,
     account_deployment_trading_pnls,
-    account_loss_breaker_limits,
-    account_loss_breaker_scope,
-    deployment_loss_breaker_limits,
+    account_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
+    account_loss_breaker_scope,  # noqa: F401 - entry gate delegates via daemon attrs
+    deployment_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
     observe_account_loss_breaker_equity,
-    refuse_entry_if_loss_breaker_tripped,
+    refuse_entry_if_loss_breaker_tripped,  # noqa: F401 - entry gate delegates via daemon attrs
     set_accounts_env_file,
 )
 from live_runner.pre_submit_caps import (
-    PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,
-    enforce_pre_submit_caps,
-    safe_max_leverage,
+    PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,  # noqa: F401 - entry gate delegates via daemon attrs
+    enforce_pre_submit_caps,  # noqa: F401 - entry gate delegates via daemon attrs
+    safe_max_leverage,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 from live_runner.promotion import (
-    enforce_promotion_gate,
-    is_real_money,
+    enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
+    is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 from live_runner.protective_stop_maintenance import (
     run_protective_stop_maintenance_loop,
 )
+from live_runner.runtime import current_runtime, ensure_runtime
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -158,11 +158,15 @@ from live_runner.signal_archive import (
     SignalDecisionRecorder,
     get_signal_archive,
 )
+from live_runner.signal_sources.execution_timing import (
+    _require_recognised_timeframe,
+    timeframe_age_budget_seconds,
+)
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
-    adapter_live_trailing_modes,
+    adapter_live_trailing_modes,  # noqa: F401 - entry gate delegates via daemon attrs
     run_trailing_stops_loop,
-    validate_adapter_trailing_timeframe,
+    validate_adapter_trailing_timeframe,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 from risk import (
     RiskConfig,
@@ -226,9 +230,9 @@ from shared.single_instance import (
 )
 from shared.trailing import (
     ANY_BROKER,
-    TRAILING_SL_CONFIG_METADATA_KEY,
+    TRAILING_SL_CONFIG_METADATA_KEY,  # noqa: F401 - entry gate delegates via daemon attrs
     validate_live_deployment_trailing_mode,
-    validate_trailing_sl_config,
+    validate_trailing_sl_config,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 
 # No I/O at import (G28): Sentry is initialised by ``initialize_runtime`` from
@@ -260,11 +264,9 @@ DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
 # PENDING_CANCEL_ESCALATION_PASSES consecutive enforcement passes (~1 minute at the
 # poll interval) the WARNING becomes an ERROR so a stuck cancel reaches an operator.
 # The kill switch's sweep applies the same rule to its own per-account counter.
-_PENDING_CANCEL_PASSES: dict[str, int] = {}
+# The per-deployment pass counts live on the DaemonRuntime
+# (``runtime.pending_cancel_passes``), not in a module global (G28).
 SERVICE_SYNC_INTERVAL_SECONDS = 60
-_CTRADER_AUTH_BLOCKED_ACCOUNTS: set[str] = set()
-_CTRADER_AUTH_BLOCKED_REASONS: dict[str, str] = {}
-_CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES: dict[str, str] = {}
 
 
 def initialize_runtime() -> None:
@@ -291,6 +293,12 @@ def initialize_runtime() -> None:
     startup work (alert sink installs, DB connects, thread spawns) here;
     that belongs in ``run_daemon``/``main``.
     """
+    # The daemon's mutable process state (G28 part 2): built here, at the one
+    # seam every entry point already runs, so ``current_runtime()`` never has
+    # to invent one. First, before anything that can raise: a logging or
+    # Sentry problem must never leave the order path without a runtime.
+    # Idempotent - an already-installed runtime is kept.
+    ensure_runtime()
     # ``ensure_log_dir`` restores the fail-fast the old import-time
     # ``get_logger`` mkdir gave: a bad LOG_DIR raises here at startup rather
     # than silently dropping records at first emit.
@@ -507,30 +515,28 @@ def _refresh_ctrader_blocked_state_for_accounts(
     accounts: list[LiveAccountConfig],
     env_values: Mapping[str, str],
 ) -> set[str]:
+    runtime = current_runtime()
     changed_account_ids: set[str] = set()
     for account in accounts:
         if account.broker != "ctrader":
             continue
         account_id = account.id
         signature = _ctrader_credentials_signature_safe(env_values)
-        previous = _CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.get(account_id)
-        _CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES[account_id] = signature
+        previous = runtime.update_credential_signature(account_id, signature)
         if previous is None or previous == signature:
             continue
         changed_account_ids.add(account_id)
-        if account_id in _CTRADER_AUTH_BLOCKED_ACCOUNTS:
+        if account_id in runtime.ctrader_auth_blocked_accounts:
             logger.info(
                 "cTrader account credentials changed; clearing auth block",
                 extra={"data": {"account_id": account_id}},
             )
-        _CTRADER_AUTH_BLOCKED_ACCOUNTS.discard(account_id)
-        _CTRADER_AUTH_BLOCKED_REASONS.pop(account_id, None)
+        runtime.clear_ctrader_block(account_id)
     return changed_account_ids
 
 
 def _clear_ctrader_blocked_state(account_id: str) -> None:
-    _CTRADER_AUTH_BLOCKED_ACCOUNTS.discard(account_id)
-    _CTRADER_AUTH_BLOCKED_REASONS.pop(account_id, None)
+    current_runtime().clear_ctrader_block(account_id)
 
 
 def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
@@ -539,8 +545,7 @@ def _block_ctrader_account(account_id: str, exc: BaseException | str) -> None:
     ):
         return
     reason = str(exc).strip() or "cTrader authorization failed"
-    _CTRADER_AUTH_BLOCKED_ACCOUNTS.add(account_id)
-    _CTRADER_AUTH_BLOCKED_REASONS[account_id] = reason
+    current_runtime().block_ctrader_account(account_id, reason)
 
 
 def _risk_config_for_deployment(deployment: LiveDeploymentConfig) -> RiskConfig:
@@ -589,25 +594,40 @@ def _live_account_broker_login(account_id: str) -> str:
     return str(getattr(account, "broker_login", "") or getattr(account, "ctid", "") or "")
 
 
-def _timeframe_age_budget_seconds(timeframe: str) -> float:
-    # Through `normalize_timeframe`, not a bare `.lower()`. It used to lower-case only, so `M1`/`m1`
-    # missed the `1m` entry and fell through to the 300.0 default: the same 1-minute candle got a
-    # 600s effective staleness budget under `M1` and 300s under `1m`, because the daemon's caller
-    # computes `max(300.0, 2.0 * budget)`. `normalize_timeframe` is what every other consumer uses -
-    # `execution_timing.timeframe_seconds` routes through it - so the two halves of the same signal
-    # path disagreed on what `M1` means. Two spellings of one timeframe must not buy two policies.
-    normalized = normalize_timeframe(timeframe)
-    seconds_by_timeframe = {
-        "1m": 60.0,
-        "5m": 300.0,
-        "15m": 900.0,
-        "30m": 1800.0,
-        "1h": 3600.0,
-        "4h": 14400.0,
-        "1d": 86400.0,
-        "1w": 604800.0,
-    }
-    return seconds_by_timeframe.get(normalized, 300.0)
+# The budget derivation lives in `execution_timing.timeframe_age_budget_seconds`
+# so `signal_is_fresh` and this gate share one source of truth - a duplicated
+# constant here is what let the two freshness answers drift apart (#488).
+_timeframe_age_budget_seconds = timeframe_age_budget_seconds
+
+
+def _refuse_unrecognised_entry_timeframe(timeframe: str, *, is_exit: bool) -> None:
+    """Refuse an entry whose timeframe label the execution vocabulary lacks.
+
+    Runs before the stamp checks on purpose: a signal with no
+    ``received_at`` skips the age gate entirely, and an unrecognised label
+    must not slip through that skip (#522). Exits are never refused - a
+    refused exit leaves the position open - and ``tick``/empty are
+    recognised labels with no bar length.
+    """
+    if is_exit or normalize_timeframe(timeframe) in {"", "tick"}:
+        return
+    _require_recognised_timeframe(timeframe, "_validate_signal_age_before_wait")
+
+
+def _unpinned_age_budget_seconds(timeframe: str, *, is_exit: bool) -> float:
+    """Bar-length budget behind the ``max(300.0, 2 * budget)`` age gate.
+
+    ``timeframe_age_budget_seconds`` refuses labels outside
+    ``VALID_TIMEFRAMES``; on the exit path that refusal is downgraded to
+    the 300s default every unlisted label had before the vocabulary check,
+    because a refused exit leaves the position open (#522).
+    """
+    try:
+        return _timeframe_age_budget_seconds(timeframe)
+    except ValueError:
+        if not is_exit:
+            raise
+        return 300.0
 
 
 def _validate_signal_age_before_wait(
@@ -616,6 +636,7 @@ def _validate_signal_age_before_wait(
     *,
     timeframe: str,
     require_producer_timestamp: bool,
+    is_exit: bool,
 ) -> None:
     """Fail closed on a signal that is already too old to trade.
 
@@ -629,8 +650,15 @@ def _validate_signal_age_before_wait(
     new caller has to state its policy instead of inheriting one: a producer
     that always stamps ``received_at`` asks for the fail-closed branch, one
     that does not passes False and only the stale/future checks apply.
+    ``is_exit`` is required for the same reason: the timeframe-vocabulary
+    refusal applies to entries only, because a refused exit leaves the
+    position open (#522 maintainer decision).
     """
-    metadata = signal.metadata or {}
+    raw_metadata = getattr(signal, "metadata", None)
+    metadata = raw_metadata if isinstance(raw_metadata, Mapping) else {}
+    configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
+    if configured is None:
+        _refuse_unrecognised_entry_timeframe(timeframe, is_exit=is_exit)
     received_raw = str(metadata.get("received_at") or "").strip()
     if not received_raw:
         if require_producer_timestamp:
@@ -642,12 +670,17 @@ def _validate_signal_age_before_wait(
         raise ValueError("Signal has an invalid received_at timestamp") from exc
     if received_at.tzinfo is None:
         received_at = received_at.replace(tzinfo=timezone.utc)
-    configured = (deployment.signal_config or {}).get("max_signal_age_seconds")
     if configured is None:
-        max_age = max(300.0, 2.0 * _timeframe_age_budget_seconds(timeframe))
+        max_age = max(
+            300.0, 2.0 * _unpinned_age_budget_seconds(timeframe, is_exit=is_exit)
+        )
     else:
-        # Through the shared coercer: a boolean or a non-finite value is a config
-        # error, not a budget. `float(True)` silently means one second.
+        # An operator-pinned budget wins over the vocabulary check (#522):
+        # the pin already answers the staleness question the label cannot,
+        # so an unknown label is not refused and the pinned budget applies.
+        # Through the shared coercer: a boolean or a non-finite value is a
+        # config error, not a budget. `float(True)` silently means one
+        # second.
         max_age = coerce_setting_float(configured, field_name="max_signal_age_seconds")
     if max_age <= 0:
         raise ValueError("max_signal_age_seconds must be positive")
@@ -1368,12 +1401,6 @@ def _list_other_deployments_unfilled_exits(
     )
 
 
-#: Exits being prepared and submitted, per running event loop, account and symbol.
-_EXIT_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]
-] = weakref.WeakKeyDictionary()
-
-
 def _exit_lock(account_id: str, symbol: str) -> asyncio.Lock:
     """The lock serialising exits of every deployment on one account and symbol.
 
@@ -1381,10 +1408,10 @@ def _exit_lock(account_id: str, symbol: str) -> asyncio.Lock:
     exit cannot size or pass :func:`_ensure_no_exit_in_flight` in the window where
     the first has read the broker position but not yet persisted its order. The
     in-flight guard covers what is already persisted; this covers dispatchers of
-    this process racing before that.
+    this process racing before that. The locks live on the ``DaemonRuntime``
+    (``runtime.exit_locks``), one map per running event loop (G28).
     """
-    locks = _EXIT_LOCKS.setdefault(asyncio.get_running_loop(), {})
-    return locks.setdefault((str(account_id), str(symbol).upper()), asyncio.Lock())
+    return current_runtime().exit_lock(account_id, symbol)
 
 
 #: The per-account order-placement lock lives in ``live_runner.account_order_lock``
@@ -1979,6 +2006,8 @@ async def prepare_order_with_risk(
     # an exit that should flatten a position. Pinned by AST test; see
     # ``initialize_runtime``'s docstring.
     metadata = dict(signal.metadata or {})
+    # Exits must return here and never reach the entry gate below: a halt
+    # or promotion refusal must never trap an open position.
     if is_exit_order(signal.action, metadata):
         # Every exit closes only this deployment's own ledger quantity (#121),
         # never the whole netted broker position: a parsed exit/close message
@@ -1994,329 +2023,27 @@ async def prepare_order_with_risk(
             signal,
             instruction=None if is_exit_intent(metadata) else FULL_EXIT,
         )
-    # Kill switch (#300). The persisted halt is checked at the last chokepoint
-    # every entry order passes through, and it is checked *after* the exit branch
-    # above: closing a position must never be blocked by a halt, or the feature
-    # would trap an operator in the exposure it exists to stop adding to. It runs
-    # before any broker state is read, so a halted account costs no round-trip and
-    # an unreadable halt state refuses the entry instead of trading on a guess.
-    await refuse_entry_while_halted(
-        deployment.account_id,
-        deployment_id=str(deployment.id),
-        symbol=signal.symbol,
-    )
-    # #150 fail closed at the last chokepoint before the broker: an entry
-    # signal carrying a trailing config this adapter cannot execute (#167:
-    # per-broker table + the adapter's stop-amendment capability) is refused —
-    # never submitted untrailed. This gate also covers signals that reach
-    # submission without a signal processor (the processor path is gated in
-    # _apply_signal_processor).
-    validate_trailing_sl_config(
-        metadata.get(TRAILING_SL_CONFIG_METADATA_KEY),
-        supported=adapter_live_trailing_modes(adapter),
-        context=f"live deployment '{deployment.strategy_name}' ({deployment.id}) order submission",
-    )
-    validate_adapter_trailing_timeframe(
-        metadata.get(TRAILING_SL_CONFIG_METADATA_KEY),
-        _deployment_signal_timeframe(deployment),
-        adapter=adapter,
-        context=f"live deployment '{deployment.strategy_name}' ({deployment.id}) order submission",
-    )
-    # Promotion gate (#165). Every entry order of every deployment is prepared
-    # here, so this is the one place the daemon enforces it. The verdict comes
-    # from the adapter, the same source of truth as the demo-only block in
-    # `_ensure_adapter_for_active_account`: an adapter that is not provably
-    # demo/paper is real money. Exit-only orders returned
-    # above: closing a position must never be blocked by a missing promotion.
-    # Raises StrategyNotPromotedError before any broker state is read.
-    enforce_promotion_gate(
-        deployment, real_money=is_real_money(_adapter_is_demo(adapter))
-    )
-    # Feed broker truth into sizing so max_positions / max_total_exposure actually
-    # bind. Without this, every signal is sized as if the account were flat.
-    try:
-        open_positions_count, broker_exposure = await _broker_exposure_estimate(
-            adapter, deployment
-        )
-    except UnreadableBrokerPositionQtyError as exc:
-        # #263 fail closed on the money path: a broker position whose quantity
-        # cannot be read is not "no position". Taking the entry decision anyway
-        # would size it as though the account were flat, so max_positions and
-        # max_total_exposure would not bind and a new position could open on top
-        # of a cap that is already full. Nothing is submitted and an operator
-        # has to look (ERROR is a Sentry event).
-        logger.error(
-            "ALERT: broker position quantity is unreadable; refusing the entry "
-            "signal because the open-position count cannot be trusted",
-            extra={
-                "data": {
-                    "alert": "broker_position_qty_unreadable",
-                    "account_id": deployment.account_id,
-                    "deployment_id": str(deployment.id),
-                    "signal_symbol": signal.symbol,
-                    "reason": str(exc),
-                    **exc.log_data(),
-                }
-            },
-        )
-        raise
-    resolved_balance = await _resolve_account_balance(adapter, account_balance)
-    # Loss circuit breaker (#301): per-account and per-deployment daily-loss /
-    # drawdown limits, checked at the same chokepoint every entry passes
-    # through and *after* the exit branch above, so closing a position is never
-    # blocked - PAUSED semantics, exits stay allowed. The breaker observes
-    # BROKER equity through the adapter's separate equity path (``get_equity``):
-    # sizing stays on ``get_balance`` semantics (#267 decision - realized
-    # balance), and a caller-supplied ``account_balance`` must never reach the
-    # persisted equity series. An adapter without ``get_equity`` (a test
-    # double) falls back to the balance tuple's equity slot. The limits are
-    # resolved FIRST: with both scopes disabled the breaker measures nothing,
-    # so no equity read (a cTrader unrealized-P&L request per entry) and no
-    # deployment-P&L lookup happens at all. A failed equity read refuses the
-    # entry: unreadable equity is never "no loss".
-    breaker_equity: float | None = None
-    deployment_pnls: dict[str, float] | None = None
-    breaker_config_invalid = False
-    deployment_breaker_enabled = False
-    try:
-        # Both limits resolve eagerly: ``or`` would short-circuit and a
-        # malformed deployment setting would slip through as a raw ValueError
-        # instead of the gate's distinct config refusal.
-        account_breaker_enabled = account_loss_breaker_limits(
-            deployment.account_id
-        ).enabled
-        deployment_breaker_enabled = deployment_loss_breaker_limits(
-            deployment
-        ).enabled
-        breaker_scopes_enabled = account_breaker_enabled or deployment_breaker_enabled
-    except ValueError:
-        # A malformed LOSS_BREAKER_* value is a configuration error, not a
-        # breach: still call the gate so it raises the distinct "loss breaker
-        # configuration invalid" refusal instead of the generic handler. No
-        # equity or P&L read happens - the gate refuses before either matters.
-        breaker_scopes_enabled = True
-        breaker_config_invalid = True
-    if breaker_scopes_enabled and not breaker_config_invalid:
-        get_equity = getattr(adapter, "get_equity", None)
-        if get_equity is not None:
-            try:
-                breaker_equity = float(await get_equity())
-            except Exception as exc:  # except-kind: money-decision
-                raise LossBreakerBreachError(
-                    f"Refusing a live entry: account equity for "
-                    f"'{deployment.account_id}' could not be read ({exc!r}); the "
-                    "loss breaker cannot measure a loss without it.",
-                    scope=account_loss_breaker_scope(deployment.account_id),
-                    account_id=deployment.account_id,
-                    deployment_id=str(deployment.id),
-                    state_unreadable=True,
-                ) from exc
-        else:
-            _, broker_equity = await adapter.get_balance()
-            breaker_equity = float(broker_equity)
-        if deployment_breaker_enabled:
-            # The deployment scope measures the deployment's own P&L: the
-            # gate anchors the scope's synthetic equity (persisted
-            # equity_anchor + own P&L) so unattributed equity changes cannot
-            # move it. ``None`` (unmeasurable) fails closed inside the gate.
-            deployment_pnls = await account_deployment_trading_pnls(
-                adapter, deployment.account_id
-            )
-    if breaker_scopes_enabled:
-        await asyncio.to_thread(
-            refuse_entry_if_loss_breaker_tripped,
-            deployment,
-            equity=breaker_equity if breaker_equity is not None else 0.0,
-            deployment_pnls=deployment_pnls,
-            symbol=signal.symbol,
-        )
-    if pip_value is None:
-        resolved_pip, pip_metadata = await _resolve_live_pip_value(adapter, deployment, signal)
-    else:
-        resolved_pip = coerce_setting_float(pip_value, field_name="pip_value", minimum=0.0)
-        pip_metadata = _pip_value_record(resolved_pip, source="caller")
-        # The override is a trusted channel that bypasses the broker lookup and
-        # its freshness checks (#146); make every use visible in the logs.
-        logger.warning(
-            "Caller-supplied pip_value override in use; the broker pip value is NOT consulted",
-            extra={
-                "data": {
-                    "deployment_id": str(deployment.id),
-                    "account_id": deployment.account_id,
-                    "symbol": signal.symbol,
-                    "pip_value": resolved_pip,
-                }
-            },
-        )
-    # #240: the broker maximum leverage bounds max_notional_per_trade above
-    # 1x. Same fail-closed read the pre-submit caps use: an undeterminable or
-    # failing lookup degrades to None -> the 1x ceiling, never a guess. The
-    # read is bounded like the pre-submit one — a hung broker call must not
-    # stall the entry; timeout degrades to None -> 1x. This is a second
-    # round-trip for the same value the caps re-read moments later; that is
-    # deliberate — the caps need a fresh figure at submit time.
-    try:
-        broker_max_leverage = await asyncio.wait_for(
-            safe_max_leverage(adapter, signal.symbol),
-            timeout=PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,
-        )
-    except TimeoutError:
-        broker_max_leverage = None
-    sized_signal = size_live_signal_for_submission(
-        signal,
-        deployment,
-        account_balance=resolved_balance,
-        current_exposure=max(float(current_exposure), broker_exposure),
-        pip_value=resolved_pip,
-        broker_max_leverage=broker_max_leverage,
-        current_positions=open_positions_count,
-    )
-    try:
-        sized_qty = coerce_positive_live_qty(
-            (sized_signal.metadata or {}).get("qty"), field_name="live entry qty"
-        )
-    except ValueError as exc:
-        raise ValueError(
-            "Live entry quantity must be finite and positive; refusing to submit a zero-size order."
-        ) from exc
-    sized_signal = sized_signal.model_copy(
-        update={
-            "metadata": {
-                **(sized_signal.metadata or {}),
-                "qty": sized_qty,
-                "explicit_qty": sized_qty,
-            }
-        }
-    )
-    # One resolver for sizing and submission (#125): the broker order carries
-    # exactly the entry/SL/TP precedence the size was computed from.
-    # Sizing may have resolved a fallback stop (ATR/percent); that is the
-    # only level it may add, and the broker order carries it.
-    # C1 (owner decision): a missing take profit FAILS — no invented 1.0-RR
-    # bracket from theoretical_price. The guard below rejects it.
-    sized_metadata = dict(sized_signal.metadata or {})
-    entry_price, stop_loss, take_profit = resolve_live_levels(signal)
-    sized_stop_raw = sized_metadata.get("resolved_stop_loss")
-    sized_stop = (
-        None
-        if sized_stop_raw is None
-        else coerce_setting_float(sized_stop_raw, field_name="resolved_stop_loss")
-    )
-    if stop_loss is None:
-        stop_loss = sized_stop
-    elif sized_stop is not None and not math.isclose(
-        sized_stop, stop_loss, rel_tol=0.0, abs_tol=1e-12
-    ):
-        raise ValueError(
-            f"Sized stop {sized_stop!r} differs from the resolved signal stop "
-            f"{stop_loss!r} (deployment_id={deployment.id}, symbol={signal.symbol}); "
-            "refusing to submit a bracket the size was not computed for."
-        )
-    # Fail closed: sizing divides the risk budget by the stop distance, so an
-    # order without SL/TP would be sized on an invented distance and open an
-    # unbounded position. Both broker adapters enforce the same guard. The
-    # ONLY exception is an explicit unbounded-take-profit policy flag set by
-    # the originating processor (C1 owner decision: bounded TP or explicit
-    # unbounded flag — RocketFuel exits on the opposite signal).
-    unbounded_tp = is_unbounded_tp(metadata)
-    missing: list[str] = []
-    if stop_loss is None:
-        missing.append("stop loss")
-    if take_profit is None and not unbounded_tp:
-        missing.append("take profit")
-    if missing or stop_loss is None:
-        raise ValueError(
-            "Refusing to submit live order without "
-            f"{' and '.join(missing)} (deployment_id={deployment.id}, "
-            f"symbol={signal.symbol}); opening an unbounded position is "
-            "not allowed."
-        )
-    # Entry-deviation gate (#125) against the live broker quote. Runs last,
-    # after every local refusal, so a bad signal never costs a quote request.
-    quote_metadata = await _check_entry_deviation(
+    # Entry orders go through the ordered gate (G27, live_runner/entry_gate.py):
+    # every check that used to live inline here is now a named step run in the
+    # same order, with the same awaits. A Reject carries the exact exception
+    # the inline code raised; re-raising it keeps logs, alerts and outcome
+    # classification identical. Exits returned early above and never reach it.
+    # Function-local import: entry_gate imports this module.
+    from live_runner import entry_gate
+
+    gate = entry_gate.EntryGate(
         adapter,
         deployment,
         signal,
-        entry_price=entry_price,
-        stop_loss=stop_loss,
-        take_profit=take_profit,
+        current_exposure=current_exposure,
+        account_balance=account_balance,
+        pip_value=pip_value,
     )
-    if take_profit is None and unbounded_tp:
-        logger.warning(
-            "Submitting live order with explicitly unbounded take profit "
-            "(exit on opposite signal)",
-            extra={
-                "data": {
-                    "deployment_id": str(deployment.id),
-                    "symbol": signal.symbol,
-                    "take_profit_policy": metadata.get("take_profit_policy"),
-                }
-            },
-        )
-    metadata["entry_price"] = float(entry_price)
-    metadata["stop_loss"] = float(stop_loss)
-    metadata["resolved_stop_loss"] = float(stop_loss)
-    # No surviving trailing mode owns its own take-profit exits: the removed
-    # ``supertrend_flip`` workflow was the only one, and it used to strip
-    # ``take_profit`` here because a broker TP would flatten the position
-    # before its own exit logic ran. Any future mode that manages partial
-    # exits itself must restore that conditional strip (plus the unbounded-TP
-    # policy) keyed to a per-mode flag.
-    if take_profit is not None:
-        metadata["take_profit"] = float(take_profit)
-    else:
-        metadata.pop("take_profit", None)
-    for key in (*_ENTRY_QUOTE_METADATA_KEYS, *_PIP_VALUE_METADATA_KEYS):
-        metadata.pop(key, None)
-    # Overlay the resolved SL/TP onto the SIZED metadata. The sized values for
-    # qty/explicit_qty/risk_* must win: letting incoming metadata re-override
-    # them would let a signal's self-declared qty bypass the risk sizing
-    # entirely. All other (non-sizing) incoming keys are preserved.
-    sizing_keys = frozenset({
-        "qty",
-        "explicit_qty",
-        "risk_amount",
-        "risk_percent",
-        "risk_reward_ratio",
-        "risk_timeframe",
-        "current_positions",
-        # Raw broker-unit overrides from the (untrusted) payload: on entries
-        # the risk-sized 'qty' must reach the adapter unshadowed (#79).
-        "volume",
-        "ctrader_volume",
-    })
-    preserved_metadata = {
-        key: value for key, value in metadata.items() if key not in sizing_keys
-    }
-    # An entry never carries the exit markers to the adapter: a payload
-    # ``exit_only``/``risk_sizing_mode`` would flip it to a reduce-only order
-    # without SL/TP legs (and would have skipped the pre-submit caps). Real
-    # exits return early via ``prepare_exit_intent_order``, which stamps the
-    # markers itself.
-    final_metadata = {
-        key: value
-        for key, value in {**sized_metadata, **preserved_metadata}.items()
-        if key not in _ENTRY_STRIPPED_METADATA_KEYS
-    }
-    # The gate's and the pip value's figures are written last: a payload value
-    # under one of these keys can neither shadow nor survive them.
-    final_metadata.update(quote_metadata)
-    final_metadata.update(pip_metadata)
-    # ``exit_reprotection`` is adapter-owned crash-recovery state stamped only
-    # on exits (#145): a payload value on an entry must never reach
-    # persistence, or the recovery sweep would replay protection for a signal
-    # that never exited (#350 review). Both merge sources are stripped here -
-    # the incoming metadata (via ``preserved_metadata``) and the sized
-    # metadata, which the sizing engine rebuilds from the original signal.
-    final_metadata.pop(EXIT_REPROTECTION_METADATA_KEY, None)
-    # theoretical_price carries the resolved entry so an adapter that places
-    # SL/TP as distances from it (cTrader) uses the distance that was sized.
-    sized_signal = sized_signal.model_copy(
-        update={"metadata": final_metadata, "theoretical_price": float(entry_price)}
-    )
-    # C1/B2: the risk-sized qty is binding — pass it explicitly so the
-    # adapter sizes exactly zero times (never with default config).
-    return sized_signal, float(sized_signal.metadata["qty"])
+    decision = await gate.check()
+    if isinstance(decision, entry_gate.Reject):
+        raise decision.exc
+    assert decision.prepared_signal is not None
+    return decision.prepared_signal, decision.qty
 
 
 async def submit_order_with_risk(
@@ -2367,23 +2094,52 @@ async def submit_order_with_risk(
             # The same last-moment halt gate the leased submission path runs: this
             # caller has no claim to protect, but a halt written while the order was
             # being sized must still stop it. Entries only - an exit is never blocked.
-            if not is_exit_order(signal.action, signal.metadata or {}):
-                await refuse_entry_while_halted(
-                    deployment.account_id,
-                    deployment_id=str(deployment.id),
-                    symbol=signal.symbol,
+            # Both post-prepare checks are the gate's post_broker phase, invoked at
+            # the same points they ran before the move (G27).
+            is_exit = is_exit_order(signal.action, signal.metadata or {})
+            if not is_exit:
+                # Function-local import: entry_gate imports this module. Exits
+                # skip it here; the caps call below imports it for every order.
+                from live_runner import entry_gate
+
+                gate = entry_gate.EntryGate(adapter, deployment, signal)
+                halt_decision = await gate.check_halt_recheck(
+                    deployment.account_id
                 )
+                if halt_decision is not None:
+                    raise halt_decision.exc
             # #302: the last check before the broker sees the order, independent of
             # the sizing code that produced it. Inside order_not_submitted so a
             # refusal is provably pre-request.
             with order_not_submitted():
-                prepared_qty = await enforce_pre_submit_caps(
-                    adapter,
-                    deployment,
+                # Function-local import: entry_gate imports this module.
+                from live_runner import entry_gate
+
+                caps_decision = await entry_gate.EntryGate(
+                    adapter, deployment, signal
+                ).check_pre_submit_caps(
                     prepared_signal,
-                    qty=prepared_qty,
+                    prepared_qty,
                     risk_config=_risk_config_for_deployment(deployment),
                 )
+                if isinstance(caps_decision, entry_gate.Reject):
+                    raise caps_decision.exc
+                prepared_qty = caps_decision.qty
+                # The caps awaited up to PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
+                # of broker reads; a halt written inside that window must
+                # still stop the order. Entries only - an exit is never
+                # blocked. This is the last halt read before submit_order on
+                # this path (the leased path has its own, inside the lease).
+                if not is_exit:
+                    halt_decision = await entry_gate.EntryGate(
+                        adapter, deployment, signal
+                    ).check_halt_recheck(deployment.account_id)
+                    if halt_decision is not None:
+                        # check_halt_recheck only refuses with LiveHaltError;
+                        # like the post-prepare re-check above, the raw
+                        # exception propagates - this path has no lease or
+                        # refusal recording to route it through.
+                        raise halt_decision.exc
             return await adapter.submit_order(prepared_signal, qty=prepared_qty)
 
 
@@ -2572,24 +2328,21 @@ async def _renew_submission_claim_until_cancelled(token: str) -> None:
             return
 
 
-_SHUTDOWN = ShutdownCoordinator()
-# The coordinator THIS process actually runs on. It is ``_SHUTDOWN`` in
-# production, and whatever a test injects into ``run_daemon(shutdown=...)``
-# there. The gate and the drain must sit on the same object: a drain that
-# counts a different coordinator's in-flight work sees an always-zero count,
-# waits for nothing, and then cancels an order submission that was halfway to
-# the broker - the exact failure graceful shutdown exists to prevent.
-_ACTIVE_SHUTDOWN: ShutdownCoordinator = _SHUTDOWN
-
-
+# The coordinator the submission gate consults is ``runtime.active_shutdown``:
+# the process-wide ``runtime.shutdown`` in production, and whatever a test or
+# embedder injects into ``run_daemon(shutdown=...)`` for that run. The gate and
+# the drain must sit on the same object: a drain that counts a different
+# coordinator's in-flight work sees an always-zero count, waits for nothing,
+# and then cancels an order submission that was halfway to the broker - the
+# exact failure graceful shutdown exists to prevent.
 def _begin_submission() -> bool:
     """Register in-flight broker work (order submission or mutation)."""
-    return _ACTIVE_SHUTDOWN.begin_submission()
+    return current_runtime().begin_submission()
 
 
 def _end_submission() -> None:
     """Unregister it once the broker has answered."""
-    _ACTIVE_SHUTDOWN.end_submission()
+    current_runtime().end_submission()
 
 
 @contextlib.asynccontextmanager
@@ -2833,36 +2586,34 @@ async def _prepare_claim_and_submit_signal(
             # The lock wait is bounded but can still be long: re-run the age
             # gate now that the section has started, so a signal that was fresh
             # at dispatch cannot be sized and submitted after it expired (#362).
-            # ``received_at`` absent means the gate is a no-op anyway
-            # (require_producer_timestamp=False), so skip the call rather than
-            # touch attributes a minimal signal stand-in may not have.
-            normalized_metadata = getattr(normalized_signal, "metadata", None)
-            if isinstance(normalized_metadata, Mapping) and normalized_metadata.get(
-                "received_at"
-            ):
-                try:
-                    _validate_signal_age_before_wait(
-                        normalized_signal,
-                        deployment,
-                        timeframe=(
-                            getattr(normalized_signal, "timeframe", None)
-                            or str(
-                                (live_signal.metadata or {}).get("timeframe")
-                                or deployment.timeframe
-                            )
-                        ),
-                        require_producer_timestamp=False,
-                    )
-                except ValueError as exc:
-                    return await _refuse_signal_aged_out_after_lock(
-                        account_id,
-                        deployment,
-                        live_signal,
-                        is_exit=is_exit,
-                        decision=decision,
-                        exc=exc,
-                        source_label=source_label,
-                    )
+            # The call is unconditional: ``received_at`` absent makes the age
+            # comparison a no-op, but the entry timeframe-vocabulary refusal
+            # must still run - an unstamped entry with an unrecognised label
+            # cannot slip through the skip (#522).
+            try:
+                _validate_signal_age_before_wait(
+                    normalized_signal,
+                    deployment,
+                    timeframe=(
+                        getattr(normalized_signal, "timeframe", None)
+                        or str(
+                            (live_signal.metadata or {}).get("timeframe")
+                            or deployment.timeframe
+                        )
+                    ),
+                    require_producer_timestamp=False,
+                    is_exit=is_exit,
+                )
+            except ValueError as exc:
+                return await _refuse_signal_aged_out_after_lock(
+                    account_id,
+                    deployment,
+                    live_signal,
+                    is_exit=is_exit,
+                    decision=decision,
+                    exc=exc,
+                    source_label=source_label,
+                )
             return await _prepare_claim_and_submit_signal_locked(
                 account_id,
                 adapter,
@@ -3171,13 +2922,15 @@ async def _prepare_claim_and_submit_signal_locked(
     # costs no submission lease. Exits skip it for the same reason they skip the
     # gate in `prepare_order_with_risk`: a halt must never trap an open position.
     if not is_exit:
-        try:
-            await refuse_entry_while_halted(
-                account_id,
-                deployment_id=str(deployment.id),
-                symbol=live_signal.symbol,
-            )
-        except LiveHaltError as exc:
+        # Function-local import: entry_gate imports this module.
+        from live_runner import entry_gate
+
+        halt_decision = await entry_gate.EntryGate(
+            adapter, deployment, live_signal
+        ).check_halt_recheck(account_id)
+        if halt_decision is not None:
+            halt_exc = halt_decision.exc
+            assert isinstance(halt_exc, LiveHaltError)
             logger.warning(
                 "Entry refused by the kill switch at the submission gate; nothing was "
                 "sent to the broker and the submission lease was never claimed",
@@ -3186,16 +2939,16 @@ async def _prepare_claim_and_submit_signal_locked(
                         "account_id": account_id,
                         "deployment_id": str(deployment.id),
                         "symbol": live_signal.symbol,
-                        "halt_mode": exc.mode.value if exc.mode is not None else None,
-                        "halt_state_unreadable": exc.state_unreadable,
-                        "reason": str(exc),
+                        "halt_mode": halt_exc.mode.value if halt_exc.mode is not None else None,
+                        "halt_state_unreadable": halt_exc.state_unreadable,
+                        "reason": str(halt_exc),
                     }
                 },
             )
             await _persist_submission_rejection(
-                deployment, live_signal, stage="prepare", exc=exc
+                deployment, live_signal, stage="prepare", exc=halt_exc
             )
-            _record_halt_refusal(decision, exc)
+            _record_halt_refusal(decision, halt_exc)
             return SUBMIT_OUTCOME_REFUSED
 
     # Shutdown gate + in-flight registration happen in one synchronous step, so
@@ -3250,6 +3003,49 @@ async def _prepare_claim_and_submit_signal_locked(
         )
     finally:
         _end_submission()
+
+
+async def _refuse_entry_halted_with_lease(
+    account_id: str,
+    deployment: LiveDeploymentConfig,
+    live_signal: LiveSignal,
+    *,
+    claim_token: str,
+    halt_exc: LiveHaltError,
+    decision: SignalDecisionRecorder | None,
+    checkpoint: str,
+) -> str:
+    """Release the submission lease and record a halt refusal after the claim.
+
+    The order provably never reached the broker, so the lease is released and
+    the refusal is recorded exactly like the other halt refusals on this
+    path. ``checkpoint`` names where the halt was seen for the log line.
+    """
+    try:
+        await asyncio.to_thread(release_live_deployment_submission, claim_token)
+    except Exception:  # except-kind: loop-survival
+        # The lease expires on its own; never let the cleanup turn a
+        # handled refusal into an exception that aborts the fan-out.
+        logger.exception("Could not release the submission lease")
+    logger.warning(
+        f"Entry refused by the kill switch {checkpoint}; "
+        "released the lease and nothing was sent to the broker",
+        extra={
+            "data": {
+                "account_id": account_id,
+                "deployment_id": str(deployment.id),
+                "symbol": live_signal.symbol,
+                "halt_mode": halt_exc.mode.value if halt_exc.mode is not None else None,
+                "halt_state_unreadable": halt_exc.state_unreadable,
+                "reason": str(halt_exc),
+            }
+        },
+    )
+    await _persist_submission_rejection(
+        deployment, live_signal, stage="prepare", exc=halt_exc
+    )
+    _record_halt_refusal(decision, halt_exc)
+    return SUBMIT_OUTCOME_REFUSED
 
 
 async def _claim_and_submit_prepared_signal(
@@ -3313,40 +3109,28 @@ async def _claim_and_submit_prepared_signal(
     # broker, so nothing is in flight) and this is the last checkpoint before
     # `adapter.submit_order`. Exits skip it for the same reason as above.
     if not is_exit:
-        try:
-            await refuse_entry_while_halted(
+        # Function-local import: entry_gate imports this module.
+        from live_runner import entry_gate
+
+        halt_decision = await entry_gate.EntryGate(
+            adapter, deployment, live_signal
+        ).check_halt_recheck(account_id)
+        if halt_decision is not None:
+            halt_exc = halt_decision.exc
+            if not isinstance(halt_exc, LiveHaltError):
+                # check_halt_recheck only refuses with LiveHaltError; anything
+                # else is a bug - propagate it rather than record a halt
+                # refusal that never happened.
+                raise halt_exc
+            return await _refuse_entry_halted_with_lease(
                 account_id,
-                deployment_id=str(deployment.id),
-                symbol=live_signal.symbol,
+                deployment,
+                live_signal,
+                claim_token=claim_token,
+                halt_exc=halt_exc,
+                decision=decision,
+                checkpoint="after the submission claim",
             )
-        except LiveHaltError as exc:
-            try:
-                await asyncio.to_thread(
-                    release_live_deployment_submission, claim_token
-                )
-            except Exception:  # except-kind: loop-survival
-                # The lease expires on its own; never let the cleanup turn a
-                # handled refusal into an exception that aborts the fan-out.
-                logger.exception("Could not release the submission lease")
-            logger.warning(
-                "Entry refused by the kill switch after the submission claim; "
-                "released the lease and nothing was sent to the broker",
-                extra={
-                    "data": {
-                        "account_id": account_id,
-                        "deployment_id": str(deployment.id),
-                        "symbol": live_signal.symbol,
-                        "halt_mode": exc.mode.value if exc.mode is not None else None,
-                        "halt_state_unreadable": exc.state_unreadable,
-                        "reason": str(exc),
-                    }
-                },
-            )
-            await _persist_submission_rejection(
-                deployment, live_signal, stage="prepare", exc=exc
-            )
-            _record_halt_refusal(decision, exc)
-            return SUBMIT_OUTCOME_REFUSED
 
     renew_task = asyncio.create_task(
         _renew_submission_claim_until_cancelled(claim_token),
@@ -3359,13 +3143,44 @@ async def _claim_and_submit_prepared_signal(
             # order_not_submitted so a refusal is provably pre-request and
             # the submission lease is released below.
             with order_not_submitted():
-                prepared_qty = await enforce_pre_submit_caps(
-                    adapter,
-                    deployment,
+                # Function-local import: entry_gate imports this module.
+                from live_runner import entry_gate
+
+                caps_decision = await entry_gate.EntryGate(
+                    adapter, deployment, live_signal
+                ).check_pre_submit_caps(
                     prepared_signal,
-                    qty=prepared_qty,
+                    prepared_qty,
                     risk_config=_risk_config_for_deployment(deployment),
                 )
+                if isinstance(caps_decision, entry_gate.Reject):
+                    raise caps_decision.exc
+                prepared_qty = caps_decision.qty
+                # The caps awaited up to PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS
+                # of broker reads; a halt written inside that window must
+                # still stop the order. Entries only - an exit is never
+                # blocked. This is the last halt read before submit_order on
+                # this path (the direct path has its own, without a lease).
+                if not is_exit:
+                    halt_decision = await entry_gate.EntryGate(
+                        adapter, deployment, live_signal
+                    ).check_halt_recheck(account_id)
+                    if halt_decision is not None:
+                        halt_exc = halt_decision.exc
+                        if isinstance(halt_exc, LiveHaltError):
+                            return await _refuse_entry_halted_with_lease(
+                                account_id,
+                                deployment,
+                                live_signal,
+                                claim_token=claim_token,
+                                halt_exc=halt_exc,
+                                decision=decision,
+                                checkpoint="after the pre-submit caps",
+                            )
+                        # check_halt_recheck only refuses with LiveHaltError;
+                        # anything else is a bug - the generic submit-failure
+                        # path below records it like any other refusal.
+                        raise halt_exc
             broker_order_id = await adapter.submit_order(
                 prepared_signal, qty=prepared_qty
             )
@@ -4018,7 +3833,7 @@ def _start_missing_tasks(
     active_account_ids: set[str],
 ) -> None:
     for account_id in sorted(active_account_ids):
-        if account_id in _CTRADER_AUTH_BLOCKED_ACCOUNTS:
+        if account_id in current_runtime().ctrader_auth_blocked_accounts:
             continue
         running_task = active_tasks.get(account_id)
         if running_task is not None and not running_task.done():
@@ -4270,9 +4085,7 @@ async def _enforce_stopped_deployments(
     # any deployment that is no longer STOPPED or was deleted - including one that
     # never got stamped, which the ledger above does not track - so the count cannot
     # grow without bound or carry over into a later STOPPED episode.
-    for deployment_id in list(_PENDING_CANCEL_PASSES):
-        if deployment_id not in stopped_ids:
-            del _PENDING_CANCEL_PASSES[deployment_id]
+    current_runtime().drop_pending_cancel_passes_except(stopped_ids)
     # The persisted stamp is authoritative, not this process's ledger: a deployment
     # that was resumed and stopped again between two ticks was never observed
     # leaving STOPPED, so the ledger still lists it while its stamp (cleared by the
@@ -4598,8 +4411,7 @@ async def _enforce_one_stopped_deployment(
     if cancelled is None:  # pragma: no cover - defensive: cancel_ok returned above
         return False
     if cancelled.pending_cancel:
-        passes = _PENDING_CANCEL_PASSES.get(deployment_id, 0) + 1
-        _PENDING_CANCEL_PASSES[deployment_id] = passes
+        passes = current_runtime().record_pending_cancel_pass(deployment_id)
         log = (
             logger.error
             if passes >= PENDING_CANCEL_ESCALATION_PASSES
@@ -4620,7 +4432,7 @@ async def _enforce_one_stopped_deployment(
             },
         )
         return False
-    _PENDING_CANCEL_PASSES.pop(deployment_id, None)
+    current_runtime().clear_pending_cancel_pass(deployment_id)
     if not orphan_sweep_unsupported and (
         orphaned is None or not orphaned.complete
     ):
@@ -4855,7 +4667,7 @@ async def _ensure_adapter_for_active_account(
     accounts_env_values: Mapping[str, str],
     accounts_env_path: Path | str | None = None,
 ) -> None:
-    if account_id in _CTRADER_AUTH_BLOCKED_ACCOUNTS:
+    if account_id in current_runtime().ctrader_auth_blocked_accounts:
         return
     account = account_lookup.get(account_id)
     if account is None:
@@ -5111,6 +4923,9 @@ async def sync_deployments_loop(
     # outlive a tick, or a flat account would be re-flattened every 10 s.
     halt_state = read_kill_switch_state()
     while True:
+        # Resolved per tick rather than once before the loop: cheap, and it
+        # keeps the loop honest about which runtime it is reading (G28).
+        runtime = current_runtime()
         try:
             # Once the stop flag is set for this loop the shutdown drain owns
             # every broker mutation and the cleanup phases own every adapter
@@ -5122,7 +4937,7 @@ async def sync_deployments_loop(
             # the next ``bind``, so a stale flag from a finished run must not
             # idle this loop forever. Sleep through the drain instead; the
             # flag cannot be cleared, so there is nothing left to reconcile.
-            if _ACTIVE_SHUTDOWN.requested_on(asyncio.get_running_loop()):
+            if runtime.active_shutdown.requested_on(asyncio.get_running_loop()):
                 await asyncio.sleep(interval_seconds)
                 continue
             # Read credential file directly without repeatedly mutating process env.
@@ -5162,7 +4977,8 @@ async def sync_deployments_loop(
 
             dispatchable_account_ids = _deployment_dispatchable_account_ids(deployments)
             await _disconnect_blocked_adapters(
-                active_adapters, dispatchable_account_ids & _CTRADER_AUTH_BLOCKED_ACCOUNTS
+                active_adapters,
+                dispatchable_account_ids & runtime.ctrader_auth_blocked_accounts,
             )
             logger.debug(
                 "Evaluating deployment activation state",
@@ -5173,7 +4989,9 @@ async def sync_deployments_loop(
                     }
                 },
             )
-            runnable_account_ids = set(dispatchable_account_ids) - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+            runnable_account_ids = (
+                set(dispatchable_account_ids) - runtime.ctrader_auth_blocked_accounts
+            )
 
             # A STOPPED deployment can only be flattened by an adapter, and a PAUSED one
             # can only close what it holds with one, so an account whose deployments are
@@ -5185,7 +5003,7 @@ async def sync_deployments_loop(
             enforcement_account_ids = _account_ids_needing_stopped_enforcement(
                 deployments,
                 enforced_stopped_deployments,
-            ) - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+            ) - runtime.ctrader_auth_blocked_accounts
             # A halt in a mode that has to touch the broker needs an adapter for
             # the same reason (#300). Retention only: the runnable set below is
             # what may trade. The reporting set keeps the pre-block accounts:
@@ -5195,7 +5013,7 @@ async def sync_deployments_loop(
                 halt_state, deployments, (account.id for account in accounts)
             )
             halt_enforcement_account_ids = (
-                halt_reporting_account_ids - _CTRADER_AUTH_BLOCKED_ACCOUNTS
+                halt_reporting_account_ids - runtime.ctrader_auth_blocked_accounts
             )
             retained_account_ids = (
                 runnable_account_ids | enforcement_account_ids | halt_enforcement_account_ids
@@ -5236,11 +5054,11 @@ async def sync_deployments_loop(
             unavailable_account_reasons = {
                 account_id: "cTrader auth-blocked: "
                 + (
-                    (_CTRADER_AUTH_BLOCKED_REASONS.get(account_id) or "").strip()
+                    (runtime.ctrader_auth_blocked_reasons.get(account_id) or "").strip()
                     or "authorization failed"
                 )
                 for account_id in (
-                    _CTRADER_AUTH_BLOCKED_ACCOUNTS & halt_reporting_account_ids
+                    runtime.ctrader_auth_blocked_accounts & halt_reporting_account_ids
                 )
             }
             kill_switch_report = await enforce_live_kill_switch(
@@ -5645,10 +5463,10 @@ async def _run_daemon_locked(
     crash re-raises after the bounded cleanup ran.
     """
     accounts_env = _accounts_env_file(accounts_env)
-    shutdown = shutdown if shutdown is not None else _SHUTDOWN
-    global _ACTIVE_SHUTDOWN
+    runtime = current_runtime()
+    shutdown = shutdown if shutdown is not None else runtime.shutdown
     # The submission gate must follow the coordinator this run drains on.
-    _ACTIVE_SHUTDOWN = shutdown
+    runtime.active_shutdown = shutdown
     shutdown.bind(asyncio.get_running_loop())
     installed_signals: list[str] = []
     if install_signal_handlers:
@@ -5673,7 +5491,6 @@ async def _run_daemon_locked(
     stop_waiter: asyncio.Task[None] | None = None
     cleanup_ok = True
     startup_phase = True
-
     deployment_snapshot: list[LiveDeploymentConfig] = []
     try:
         # The shutdown waiter is created first so a signal that lands during
@@ -5814,15 +5631,16 @@ async def _run_daemon_locked(
     finally:
         # Refuse new submissions on every exit path (crash, cancel, signal).
         shutdown.request("run_daemon_exit")
-        if shutdown is not _SHUTDOWN:
-            # An injected coordinator gates this run, but ``_ACTIVE_SHUTDOWN``
-            # is restored to the process-wide one below - and whatever reaches
-            # the submission gate after that consults it. Without the same
-            # verdict here a signal that was already refused by this run's
-            # coordinator could slip through the process gate and reach the
-            # broker while the daemon is on its way out. ``bind`` clears the
-            # flag for the next run, so this cannot leak into one.
-            _SHUTDOWN.request("run_daemon_exit")
+        if shutdown is not runtime.shutdown:
+            # An injected coordinator gates this run, but
+            # ``runtime.active_shutdown`` is restored to the process-wide
+            # one below - and whatever reaches the submission gate after
+            # that consults it. Without the same verdict here a signal
+            # that was already refused by this run's coordinator could
+            # slip through the process gate and reach the broker while the
+            # daemon is on its way out. ``bind`` clears the flag for the
+            # next run, so this cannot leak into one.
+            runtime.shutdown.request("run_daemon_exit")
         if stop_waiter is not None and not stop_waiter.done():
             stop_waiter.cancel()
         cleanup_ok = await _shutdown_cleanup(
@@ -5838,9 +5656,7 @@ async def _run_daemon_locked(
         # Only after the cleanup has awaited every in-flight submission's
         # ``_end_submission``: the last submission of this run must still be
         # accounted on the coordinator this run used, not on the process one.
-        # (``global _ACTIVE_SHUTDOWN`` is declared once at the top of
-        # ``_run_daemon_locked``; Python forbids repeating it after an assignment.)
-        _ACTIVE_SHUTDOWN = _SHUTDOWN
+        runtime.active_shutdown = runtime.shutdown
         logger.info(
             "Stopping live daemon",
             extra={
@@ -6098,7 +5914,7 @@ def main() -> None:
     # gets one line each, because this is the end of the log an operator reads -
     # and the reactor release that timed out is one of those leftovers, recorded
     # by the phase that gave up on it.
-    if _SHUTDOWN.reactor_release_abandoned:
+    if current_runtime().shutdown.reactor_release_abandoned:
         logger.error(
             "Leaving immediately: the reactor release was abandoned, so Twisted's "
             "pool workers may still be alive",
