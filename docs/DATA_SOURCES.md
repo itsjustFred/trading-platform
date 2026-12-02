@@ -492,9 +492,12 @@ appends to the parquet files, so
 `(source, symbol, timeframe, start, end)` slice, computed by
 `shared/ohlcv_slice.py::window_slice_hash`. The canonical form is the
 `shared/ohlcv_store.py::read_frame` output (lowercase columns, UTC
-`datetime64[ns, UTC]` timestamps, bid-side canonical OHLCV filled,
-inclusive date bounds) sorted by timestamp with columns in lexicographic
-order, serialized as an Arrow IPC stream and hashed. Rows appended outside
+timestamps, bid-side canonical OHLCV filled, inclusive date bounds) sorted
+by timestamp with columns in lexicographic order, serialized to a canonical
+byte string (`shared/ohlcv_slice.py` — fixed column order, temporal columns
+as UTC int64 ns, numerics as canonical-NaN float64, strings length-prefixed;
+no parquet/Arrow writer involved, so pandas/pyarrow version bumps cannot
+move the hash) and hashed. Rows appended outside
 the window cannot move the hash; any in-window change fails
 `tests/strategies/test_ohlcv_slice_pins.py` with the pinned vs actual
 hashes. Re-pin deliberately with `shared/ohlcv_slice.py::window_slice_hash`

@@ -7,7 +7,7 @@
       "timeframe": "1h",
       "start": "2023-01-01",
       "end": "2023-04-01",
-      "sha256": "3ee83edc760482859774f981c503a73174d4b4900f596ece1073df9a39a11bee",
+      "sha256": "a70a978bd582fd23a4db58f81da86087012f81513af5c4076429dc7d64b3b0a2",
       "used_by": "tests/strategies/test_custom_swings_supertrend.py"
     },
     {
@@ -16,7 +16,7 @@
       "timeframe": "1h",
       "start": "2025-01-01",
       "end": "2025-03-31",
-      "sha256": "0404594265961f1b3ed5b608aa1f786ea2d0616a80ccfde0e8dff2a6d714a139",
+      "sha256": "32b21a9f469793804f4b9cd618f6cb062fa177bb5cfe6ee91efc1f67a34f3b7d",
       "used_by": "tests/strategies/test_pine_superosc_vumanchu.py"
     },
     {
@@ -25,7 +25,7 @@
       "timeframe": "1h",
       "start": "2025-06-02",
       "end": "2025-09-30",
-      "sha256": "282580a8e516a6a13668556ccb629b004c8639cd9614e489a6c1aae05f436eb1",
+      "sha256": "ff3a16f7dc8108fff77fb307c513f9ae9f9a3f14f00784276cffd823dbc09404",
       "used_by": "tests/strategies/test_qg_30min_es_breakout_strategy.py"
     },
     {
@@ -34,7 +34,7 @@
       "timeframe": "1h",
       "start": "2025-10-01",
       "end": "2025-12-31",
-      "sha256": "3600944e1aae26821da9eb2c5ace78860a988377245965c1dd0f40f03eed5966",
+      "sha256": "6ae55243244a03d83cf646c921fa1bd0aadea1a680d126978cc0a37e64749241",
       "used_by": "tests/strategies/test_gold_momentum.py"
     }
   ]

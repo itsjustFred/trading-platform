@@ -8,42 +8,66 @@ module defines that slice's canonical form and its SHA-256 so a dataset
 change inside the window fails loudly instead of silently re-baselining a
 golden.
 
-Canonical form (the hash input, in order):
+Canonical form (the hash input):
 
 1. ``frame`` is ``shared.ohlcv_store.read_frame(entry, start=start,
    end=end)`` for the dataset ``find_dataset`` selects — i.e. the exact
-   frame the engines consume: lowercase columns, UTC ``timestamp``
-   (``datetime64[ns, UTC]``), sorted ascending, ``open``/``high``/``low``/
-   ``close``/``volume`` filled from the ``bid_*`` side when absent, missing
-   canonical columns present as null, ``start``/``end`` applied with the
-   shared inclusive-bound convention (a date-only ``end`` covers the whole
-   day).
+   frame the engines consume: lowercase columns, UTC ``timestamp``,
+   sorted ascending, ``open``/``high``/``low``/``close``/``volume`` filled
+   from the ``bid_*`` side when absent, missing canonical columns present
+   as null, ``start``/``end`` applied with the shared inclusive-bound
+   convention (a date-only ``end`` covers the whole day).
 2. Rows are sorted by ``timestamp`` (stable sort; ``read_frame`` already
    sorts, this makes the recipe independent of caller order) and the
-   columns are reordered lexicographically, so parquet column order cannot
-   change the hash.
-3. The frame is converted with ``pyarrow.Table.from_pandas(...,
-   preserve_index=False)`` — dtypes are whatever the store read produced
-   (``float64`` prices/volume, ``timestamp[ns, UTC]``), not re-coerced —
-   and serialized as an Arrow IPC stream. Nulls (including the ``pd.NA``
-   canonical columns) serialize deterministically.
-4. ``sha256`` over the IPC bytes, lowercase hex.
+   columns are emitted in lexicographic name order, so row and column
+   order cannot change the hash.
+3. The frame is serialized to a canonical byte string built here — no
+   parquet or Arrow writer is involved, so the hash cannot drift with
+   pandas/pyarrow versions (an earlier revision hashed Arrow IPC bytes,
+   whose schema carried the writer's ``pandas``/``pyarrow`` version
+   metadata; a routine Dependabot bump would have re-pinned every slice
+   without any data change). The byte format, per column in name order:
+
+   - ``u32`` little-endian column-name length, then the UTF-8 name;
+   - one kind byte: ``T`` (temporal), ``F`` (numeric) or ``S`` (string);
+   - ``u32`` little-endian row count (same for every column);
+   - payload, ``n_rows`` entries:
+
+     * ``T`` — ``int64`` little-endian nanoseconds since the Unix epoch.
+       Any datetime64 dtype/tz is first normalized with
+       ``pd.to_datetime(..., utc=True)``; ``NaT`` encodes as the int64
+       minimum, matching numpy's ``datetime64`` cast.
+     * ``F`` — ``float64`` little-endian IEEE-754. The column is converted
+       with ``pd.to_numeric``; every missing value (``NaN``, ``pd.NA``,
+       ``None``) and every NaN bit pattern encodes as the canonical NaN
+       ``0x7FF8000000000000``. Integers are stored as float64, so an
+       int→float dtype change with equal values does not move the hash.
+     * ``S`` — per row, ``u32`` little-endian byte length followed by the
+       UTF-8 ``str(value)``, or the length ``0xFFFFFFFF`` for a missing
+       value. Used for any column that is neither temporal nor numeric.
+
+4. ``sha256`` over the concatenated column encodings, lowercase hex.
 
 Anything that changes the bytes — appended rows *inside* the window,
-corrected prices, a dtype change, a renamed column — changes the hash. Rows
-appended *outside* ``[start, end]`` do not, which is what makes the pin
-survive the weekly pipeline.
+corrected prices, a renamed column, an added/removed column — changes the
+hash. Rows appended *outside* ``[start, end]`` do not, which is what makes
+the pin survive the weekly pipeline.
 """
 
 from __future__ import annotations
 
 import hashlib
+import struct
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
-import pyarrow as pa
 
 from shared import ohlcv_store
+
+_U32 = struct.Struct("<I")
+_U8 = struct.Struct("<B")
+_NULL_STRING = 0xFFFFFFFF
 
 
 def slice_frame(
@@ -79,17 +103,58 @@ def slice_frame(
     return frame
 
 
+def _encode_temporal(column: pd.Series) -> bytes:
+    """``T`` payload: UTC int64 nanoseconds since the epoch, little-endian."""
+    utc = pd.to_datetime(column, utc=True)
+    naive_utc = utc.dt.tz_localize(None)
+    nanos = naive_utc.to_numpy(dtype="datetime64[ns]").astype("int64")
+    return np.asarray(nanos, dtype="<i8").tobytes()
+
+
+def _encode_numeric(column: pd.Series) -> bytes:
+    """``F`` payload: canonical-NaN float64 little-endian values."""
+    values = pd.to_numeric(column, errors="raise").astype("float64")
+    arr = np.asarray(values.to_numpy(dtype="float64", na_value=np.nan), dtype="<f8")
+    # One canonical NaN bit pattern so payload variants cannot split hashes.
+    arr = np.where(np.isnan(arr), np.float64(np.nan), arr)
+    return np.ascontiguousarray(arr, dtype="<f8").tobytes()
+
+
+def _encode_string(column: pd.Series) -> bytes:
+    """``S`` payload: u32 length + UTF-8 bytes per row; 0xFFFFFFFF = null."""
+    parts: list[bytes] = []
+    for value in column:
+        if pd.isna(value):
+            parts.append(_U32.pack(_NULL_STRING))
+            continue
+        encoded = str(value).encode("utf-8")
+        parts.append(_U32.pack(len(encoded)) + encoded)
+    return b"".join(parts)
+
+
+def _encode_column(name: str, column: pd.Series) -> bytes:
+    name_bytes = name.encode("utf-8")
+    head = _U32.pack(len(name_bytes)) + name_bytes
+    if pd.api.types.is_datetime64_any_dtype(column.dtype):
+        return head + _U8.pack(ord("T")) + _U32.pack(len(column)) + _encode_temporal(column)
+    try:
+        payload = _encode_numeric(column)
+        kind = "F"
+    except (TypeError, ValueError):
+        payload = _encode_string(column)
+        kind = "S"
+    return head + _U8.pack(ord(kind)) + _U32.pack(len(column)) + payload
+
+
 def canonical_slice_bytes(frame: pd.DataFrame) -> bytes:
     """Serialize ``frame`` in the canonical form documented above."""
     ordered = frame.sort_values("timestamp", kind="stable").reset_index(
         drop=True
     )
     ordered = ordered[sorted(ordered.columns)]
-    table = pa.Table.from_pandas(ordered, preserve_index=False)
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, table.schema) as writer:
-        writer.write_table(table)
-    return sink.getvalue().to_pybytes()
+    return b"".join(
+        _encode_column(str(name), ordered[name]) for name in ordered.columns
+    )
 
 
 def slice_hash(

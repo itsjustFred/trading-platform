@@ -138,3 +138,53 @@ def test_date_only_end_covers_the_whole_day(tmp_path):
         end="2025-01-03T23:59:59.999999+00:00",
     )
     assert full == eod
+
+
+def test_canonical_bytes_are_pinned_to_the_documented_format():
+    """Lock the hand-rolled byte format so a writer/metadata regression
+    cannot slip back in (#546 review: the hash must not depend on pandas
+    or pyarrow versions)."""
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2025-01-01T00:00:00Z", "2025-01-01T01:00:00Z"]
+            ),
+            "open": [1, 2],
+            "high": [3, 4],
+            "low": [0, 1],
+            "close": [2, 3],
+            "volume": [10, 20],
+        }
+    )
+    assert (
+        ohlcv_slice.slice_hash(frame)
+        == "b8b3440fc4217607616e018b80d49fb83b1b95630422653a46e08d1ecdab4518"
+    )
+
+
+def test_hash_ignores_frame_attrs_and_numeric_dtype_width():
+    """Pandas metadata (``attrs``) and int-vs-float storage of equal values
+    are not content: neither may move the pin."""
+    frame = _frame(periods=4)
+    baseline = ohlcv_slice.slice_hash(frame)
+    decorated = frame.copy()
+    decorated.attrs["pandas_version"] = "0.0.0-not-a-real-release"
+    decorated["volume"] = decorated["volume"].astype("int64")
+    assert ohlcv_slice.slice_hash(decorated) == baseline
+
+
+def test_duplicate_timestamps_keep_stable_sort_order():
+    """Equal timestamps must keep input order (``kind="stable"``): an
+    unstable sort would make the hash depend on the sort algorithm's tie
+    order rather than the data."""
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2025-01-01"] * 60),
+            "close": [float(i) for i in range(60)],
+            "open": [float(i) for i in range(60)],
+        }
+    )
+    assert (
+        ohlcv_slice.slice_hash(frame)
+        == "986cf07e13cc84c0daccd3c98a9e0925a0507b9910dd18baeaf5217585de3143"
+    )
