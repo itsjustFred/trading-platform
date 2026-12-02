@@ -82,8 +82,9 @@ def test_trades_from_rows_builds_trade_objects() -> None:
 
 
 def test_trades_from_rows_rejects_bad_direction() -> None:
+    row = _row(1, direction="SIDEWAYS")
     with pytest.raises(ValueError, match="direction"):
-        trades_from_rows([_row(1, direction="SIDEWAYS")])
+        trades_from_rows([row])
 
 
 def test_trades_from_rows_rejects_missing_pnl() -> None:

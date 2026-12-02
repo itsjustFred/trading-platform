@@ -71,17 +71,18 @@ class InjectReport:
     notes: list[str] = field(default_factory=list)
 
 
-def _code_lines(source: str) -> list[str]:
-    """Source lines with ``//`` comments blanked (string-literal ``//`` is a
-    documented limitation — see the module docstring)."""
+def _strip_block_comments(source: str) -> list[str]:
+    """Source lines with ``/* ... */`` regions removed (state carried across
+    lines). ``//`` stripping happens in :func:`_code_lines`."""
     out = []
     in_block = False
     for line in source.splitlines(keepends=True):
+        blank = "\n" if line.endswith("\n") else ""
         stripped = line.lstrip()
         if in_block:
             end = line.find("*/")
             if end == -1:
-                out.append("\n" if line.endswith("\n") else "")
+                out.append(blank)
                 continue
             line = line[end + 2 :]
             in_block = False
@@ -90,9 +91,19 @@ def _code_lines(source: str) -> list[str]:
             end = line.find("*/", 2)
             if end == -1:
                 in_block = True
-                out.append("\n" if line.endswith("\n") else "")
+                out.append(blank)
                 continue
             line = line[: line.find("/*")] + line[end + 2 :]
+        out.append(line)
+    return out
+
+
+def _code_lines(source: str) -> list[str]:
+    """Source lines with ``//`` and ``/* */`` comments blanked
+    (string-literal ``//`` is a documented limitation — see the module
+    docstring)."""
+    out = []
+    for line in _strip_block_comments(source):
         hash_pos = line.find("//")
         if hash_pos != -1:
             line = line[:hash_pos] + ("\n" if line.endswith("\n") else "")
@@ -114,57 +125,33 @@ def _find_ondeinit_body(lines: list[str]) -> tuple[int, int] | None:
     return None
 
 
-def inject(source: str) -> tuple[str, InjectReport]:
-    """Return ``(modified_source, report)`` for one .mq5 source text."""
-    report = InjectReport()
-    lines = source.splitlines(keepends=True)
-    code = _code_lines(source)
-
-    # 1. #include — skip when the EA already pulls TradeExport in.
-    already = any(MQH_NAME in line for line in code if _INCLUDE_RE.match(line))
-    if already:
+def _insert_include(lines: list[str], code: list[str], report: InjectReport) -> None:
+    """Add ``#include "TradeExport.mqh"`` after the last ``#include`` (or the
+    ``#property`` block when the EA has none). ``lines`` and ``code`` are kept
+    index-aligned — both get the same insertion."""
+    if any(MQH_NAME in line for line in code if _INCLUDE_RE.match(line)):
         report.notes.append(f"{MQH_NAME} already included; include step skipped")
-    else:
-        insert_at = None
+        return
+    insert_at = None
+    for i, line in enumerate(code):
+        if _INCLUDE_RE.match(line):
+            insert_at = i + 1
+    if insert_at is None:
         for i, line in enumerate(code):
-            if _INCLUDE_RE.match(line):
+            if _PROPERTY_RE.match(line):
                 insert_at = i + 1
-        if insert_at is None:
-            for i, line in enumerate(code):
-                if _PROPERTY_RE.match(line):
-                    insert_at = i + 1
-        if insert_at is None:
-            insert_at = 0
-        lines.insert(insert_at, INCLUDE_LINE + "\n")
-        code.insert(insert_at, INCLUDE_LINE + "\n")
-        report.include_added = True
+    if insert_at is None:
+        insert_at = 0
+    lines.insert(insert_at, INCLUDE_LINE + "\n")
+    code.insert(insert_at, INCLUDE_LINE + "\n")
+    report.include_added = True
 
-    # 2. OnDeinit hook — skipped when a previous injection already wired it.
-    if any(HOOK_CALL in line for line in code):
-        report.notes.append("TE_OnDeinit() call already present; hook step skipped")
-        return "".join(lines), report
+
+def _hook_ondeinit(lines: list[str], code: list[str], report: InjectReport) -> None:
+    """Insert ``TE_OnDeinit();`` into the EA's ``OnDeinit`` body, or append a
+    minimal ``OnDeinit`` when the EA does not define one in this file."""
     found = _find_ondeinit_body(code)
-    if found is not None:
-        _, brace_i = found
-        if brace_i == -1:
-            report.notes.append(
-                "OnDeinit signature found but no body brace within 3 lines; "
-                "hook NOT injected — inspect the source"
-            )
-        else:
-            brace_col = lines[brace_i].find("{")
-            if "}" in lines[brace_i][brace_col + 1 :]:
-                report.notes.append(
-                    "OnDeinit body opens and closes on one line; hook NOT "
-                    "injected — reformat the function first"
-                )
-            else:
-                # Indent the call one level inside the body.
-                body_line = lines[brace_i]
-                indent = re.match(r"[ \t]*", body_line).group(0) + "   "
-                lines.insert(brace_i + 1, f"{indent}{HOOK_CALL}\n")
-                report.ondeinit_hooked = True
-    else:
+    if found is None:
         tail = "".join(lines)
         if not tail.endswith("\n"):
             lines.append("\n")
@@ -176,17 +163,54 @@ def inject(source: str) -> tuple[str, InjectReport]:
             "}\n"
         )
         report.ondeinit_appended = True
+        return
+    _, brace_i = found
+    if brace_i == -1:
+        report.notes.append(
+            "OnDeinit signature found but no body brace within 3 lines; "
+            "hook NOT injected — inspect the source"
+        )
+        return
+    brace_col = lines[brace_i].find("{")
+    if "}" in lines[brace_i][brace_col + 1 :]:
+        report.notes.append(
+            "OnDeinit body opens and closes on one line; hook NOT "
+            "injected — reformat the function first"
+        )
+        return
+    # Indent the call one level inside the body.
+    body_line = lines[brace_i]
+    indent = re.match(r"[ \t]*", body_line).group(0) + "   "
+    lines.insert(brace_i + 1, f"{indent}{HOOK_CALL}\n")
+    report.ondeinit_hooked = True
+
+
+def inject(source: str) -> tuple[str, InjectReport]:
+    """Return ``(modified_source, report)`` for one .mq5 source text."""
+    report = InjectReport()
+    lines = source.splitlines(keepends=True)
+    code = _code_lines(source)
+
+    # 1. #include
+    _insert_include(lines, code, report)
+
+    # 2. OnDeinit hook — skipped when a previous injection already wired it.
+    if any(HOOK_CALL in line for line in code):
+        report.notes.append("TE_OnDeinit() call already present; hook step skipped")
+        return "".join(lines), report
+    _hook_ondeinit(lines, code, report)
 
     return "".join(lines), report
 
 
 def inject_file(input_path: Path, output_dir: Path) -> tuple[Path, Path, InjectReport]:
     """Write the injected .mq5 copy plus TradeExport.mqh; return the paths."""
-    source = input_path.read_text(encoding="utf-8-sig")
+    # Local CLI tool: input/output paths are explicit operator input.
+    source = input_path.read_text(encoding="utf-8-sig")  # NOSONAR
     modified, report = inject(source)
     output_dir.mkdir(parents=True, exist_ok=True)
     mq5_out = output_dir / input_path.name
-    mq5_out.write_text(modified, encoding="utf-8", newline="\n")
+    mq5_out.write_text(modified, encoding="utf-8", newline="\n")  # NOSONAR
     mqh_out = output_dir / MQH_NAME
     shutil.copyfile(_HERE / MQH_NAME, mqh_out)
     return mq5_out, mqh_out, report

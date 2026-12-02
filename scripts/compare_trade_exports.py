@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 
 # --- import-origin guard ---
@@ -147,8 +148,12 @@ def _to_records(rows: list[dict[str, Any]]) -> list[TradeRecord]:
                 symbol=str(row.get("symbol") or ""),
                 direction=str(row.get("direction", "")).upper(),
                 entry_time=pd.Timestamp(entry_time),
-                entry_price=float(row.get("entry_price") or 0.0),
-                quantity=float(row.get("quantity") or 0.0),
+                entry_price=_required_float(
+                    row.get("entry_price"), field_name="entry_price", index=index
+                ),
+                quantity=_required_float(
+                    row.get("quantity"), field_name="quantity", index=index
+                ),
                 exit_time=None if pd.isna(exit_time) else pd.Timestamp(exit_time),
                 exit_price=_opt_float(row.get("exit_price")),
                 pnl=_opt_float(row.get("pnl")),
@@ -167,7 +172,23 @@ def _opt_float(value: Any) -> float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number if number == number else None  # NaN -> None
+    return number if not math.isnan(number) else None
+
+
+def _required_float(value: Any, *, field_name: str, index: int) -> float:
+    """Strict float for schema-required fields: missing or non-finite is a
+    malformed trade list, not a zero."""
+    if value is None:
+        raise ValueError(f"trade row {index}: {field_name} is missing")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"trade row {index}: {field_name} is not a number: {value!r}"
+        ) from None
+    if not math.isfinite(number):
+        raise ValueError(f"trade row {index}: {field_name} is not finite: {value!r}")
+    return number
 
 
 def read_side(path: Path, source: str, *, server_offset: str = "") -> list[dict[str, Any]]:
@@ -186,6 +207,17 @@ def read_side(path: Path, source: str, *, server_offset: str = "") -> list[dict[
     if kind == "parquet":
         return read_trade_list_parquet(path)
     raise ValueError(f"unknown trade-list source {source!r}")
+
+
+@dataclass
+class TradeSide:
+    """One side of a parity comparison: the normalised rows plus where they
+    came from (display label, reader source kind, file path)."""
+
+    rows: list[dict[str, Any]]
+    label: str
+    source: str
+    path: str
 
 
 @dataclass
@@ -267,31 +299,21 @@ def _match_trades(
 
     for lrec in left_sorted:
         group = right_by_dir.get(lrec.direction)
-        if not group:
-            unmatched_left.append(lrec)
-            continue
-        times = group_times[lrec.direction]
-        # Candidates live in [entry - tol, entry + tol]; scan a small window
-        # around the insertion points on both bounds.
-        lo = bisect_left(times, lrec.entry_time - tolerance)
-        hi = bisect_left(times, lrec.entry_time + tolerance)
-        best_j: int | None = None
-        best_key: tuple[pd.Timedelta, tuple[int, Any]] | None = None
-        taken = used[lrec.direction]
-        for j in range(max(0, lo - 1), min(len(group), hi + 1)):
-            if j in taken:
-                continue
-            delta = abs(group[j].entry_time - lrec.entry_time)
-            if delta > tolerance:
-                continue
-            key = (delta, _sort_id(group[j].trade_id))
-            if best_key is None or key < best_key:
-                best_key = key
-                best_j = j
+        best_j = (
+            _best_unused_index(
+                group,
+                group_times[lrec.direction],
+                used[lrec.direction],
+                lrec.entry_time,
+                tolerance,
+            )
+            if group
+            else None
+        )
         if best_j is None:
             unmatched_left.append(lrec)
             continue
-        taken.add(best_j)
+        used[lrec.direction].add(best_j)
         matched.append(_pair(lrec, group[best_j]))
 
     unmatched_right = [
@@ -301,6 +323,34 @@ def _match_trades(
         if j not in used[direction]
     ]
     return matched, unmatched_left, unmatched_right
+
+
+def _best_unused_index(
+    group: list[TradeRecord],
+    times: list[pd.Timestamp],
+    taken: set[int],
+    entry_time: pd.Timestamp,
+    tolerance: pd.Timedelta,
+) -> int | None:
+    """Index of the unused same-direction trade nearest ``entry_time`` inside
+    the tolerance window (ties: earliest entry, then lowest trade id), or
+    ``None``. Candidates live in ``[entry - tol, entry + tol]``; the scan
+    covers a small window around the insertion points on both bounds."""
+    lo = bisect_left(times, entry_time - tolerance)
+    hi = bisect_left(times, entry_time + tolerance)
+    best_j: int | None = None
+    best_key: tuple[pd.Timedelta, tuple[int, Any]] | None = None
+    for j in range(max(0, lo - 1), min(len(group), hi + 1)):
+        if j in taken:
+            continue
+        delta = abs(group[j].entry_time - entry_time)
+        if delta > tolerance:
+            continue
+        key = (delta, _sort_id(group[j].trade_id))
+        if best_key is None or key < best_key:
+            best_key = key
+            best_j = j
+    return best_j
 
 
 def _sort_id(trade_id: Any) -> tuple[int, Any]:
@@ -486,15 +536,9 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def compare(
-    left_rows: list[dict[str, Any]],
-    right_rows: list[dict[str, Any]],
+    left: TradeSide,
+    right: TradeSide,
     *,
-    left_label: str,
-    right_label: str,
-    left_source: str,
-    right_source: str,
-    left_path: str,
-    right_path: str,
     match_tolerance_seconds: float,
     price_tolerance: float,
     pnl_tolerance: float,
@@ -502,8 +546,8 @@ def compare(
     venue: dict[str, Any],
     max_pairs: int,
 ) -> dict[str, Any]:
-    left_records = _to_records(left_rows)
-    right_records = _to_records(right_rows)
+    left_records = _to_records(left.rows)
+    right_records = _to_records(right.rows)
 
     matched, unmatched_left, unmatched_right = _match_trades(
         left_records, right_records, tolerance_seconds=match_tolerance_seconds
@@ -519,10 +563,10 @@ def compare(
         truncated = len(pair_dicts) - len(shown_pairs)
 
     left_stats = compute_trade_list_stats(
-        left_rows, initial_capital=initial_capital, **venue
+        left.rows, initial_capital=initial_capital, **venue
     )
     right_stats = compute_trade_list_stats(
-        right_rows, initial_capital=initial_capital, **venue
+        right.rows, initial_capital=initial_capital, **venue
     )
 
     divergence = _first_divergence(
@@ -536,15 +580,15 @@ def compare(
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "left": {
-            "label": left_label,
-            "source": left_source,
-            "path": left_path,
+            "label": left.label,
+            "source": left.source,
+            "path": left.path,
             "stats": left_stats,
         },
         "right": {
-            "label": right_label,
-            "source": right_source,
-            "path": right_path,
+            "label": right.label,
+            "source": right.source,
+            "path": right.path,
             "stats": right_stats,
         },
         "match": {
@@ -554,6 +598,9 @@ def compare(
             "matched_count": len(matched),
             "pairs": shown_pairs,
             "pairs_truncated": truncated,
+            # The Markdown caps the pair table; the JSON keeps every pair so
+            # the "see JSON" hint in the report resolves to real data.
+            **({"all_pairs": pair_dicts} if truncated else {}),
             "unmatched_left": [rec.summary() for rec in unmatched_left],
             "unmatched_right": [rec.summary() for rec in unmatched_right],
             "first_divergence": divergence.to_dict() if divergence else None,
@@ -597,9 +644,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
 
-    left_rows = read_side(args.left, args.left_source, server_offset=args.server_offset)
-    right_rows = read_side(args.right, args.right_source, server_offset=args.server_offset)
-
     venue = {
         "symbols": [s for s in args.symbol.split(",") if s] or None,
         "data_source": args.data_source,
@@ -607,14 +651,18 @@ def main(argv: list[str] | None = None) -> int:
         "data_dir": args.data_dir,
     }
     report = compare(
-        left_rows,
-        right_rows,
-        left_label=args.left_label,
-        right_label=args.right_label,
-        left_source=args.left_source,
-        right_source=args.right_source,
-        left_path=str(args.left),
-        right_path=str(args.right),
+        TradeSide(
+            rows=read_side(args.left, args.left_source, server_offset=args.server_offset),
+            label=args.left_label,
+            source=args.left_source,
+            path=str(args.left),
+        ),
+        TradeSide(
+            rows=read_side(args.right, args.right_source, server_offset=args.server_offset),
+            label=args.right_label,
+            source=args.right_source,
+            path=str(args.right),
+        ),
         match_tolerance_seconds=args.match_tolerance_seconds,
         price_tolerance=args.price_tolerance,
         pnl_tolerance=args.pnl_tolerance,
@@ -625,9 +673,10 @@ def main(argv: list[str] | None = None) -> int:
 
     markdown = render_markdown(report)
     if args.markdown_out:
-        args.markdown_out.write_text(markdown, encoding="utf-8")
+        # Local CLI tool: output paths are explicit operator input.
+        args.markdown_out.write_text(markdown, encoding="utf-8")  # NOSONAR
     if args.json_out:
-        args.json_out.write_text(
+        args.json_out.write_text(  # NOSONAR - local CLI tool
             json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8"
         )
 

@@ -13,6 +13,7 @@ import json
 import pytest
 
 from scripts.compare_trade_exports import (
+    TradeSide,
     _match_trades,
     _to_records,
     compare,
@@ -52,12 +53,6 @@ def _row(
 
 def _compare(left: list[dict], right: list[dict], **kwargs):
     defaults = dict(
-        left_label="native",
-        right_label="mt5",
-        left_source="parquet",
-        right_source="mt5_csv",
-        left_path="l.parquet",
-        right_path="r.csv",
         match_tolerance_seconds=60.0,
         price_tolerance=0.0,
         pnl_tolerance=0.0,
@@ -66,7 +61,11 @@ def _compare(left: list[dict], right: list[dict], **kwargs):
         max_pairs=50,
     )
     defaults.update(kwargs)
-    return compare(left, right, **defaults)
+    return compare(
+        TradeSide(rows=left, label="native", source="parquet", path="l.parquet"),
+        TradeSide(rows=right, label="mt5", source="mt5_csv", path="r.csv"),
+        **defaults,
+    )
 
 
 def test_identical_lists_match_cleanly() -> None:
@@ -101,9 +100,12 @@ def test_same_minute_entries_pair_by_id() -> None:
         _to_records(left), _to_records(right), tolerance_seconds=60.0
     )
     assert len(matched) == 2
-    assert unmatched_left == [] and unmatched_right == []
-    assert matched[0].left.trade_id == 1 and matched[0].right.trade_id == 7
-    assert matched[1].left.trade_id == 2 and matched[1].right.trade_id == 8
+    assert unmatched_left == []
+    assert unmatched_right == []
+    assert matched[0].left.trade_id == 1
+    assert matched[0].right.trade_id == 7
+    assert matched[1].left.trade_id == 2
+    assert matched[1].right.trade_id == 8
 
 
 def test_partial_mismatch_reports_both_sides() -> None:
@@ -141,7 +143,8 @@ def test_direction_must_match() -> None:
         _to_records(left), _to_records(right), tolerance_seconds=60.0
     )
     assert matched == []
-    assert len(unmatched_left) == 1 and len(unmatched_right) == 1
+    assert len(unmatched_left) == 1
+    assert len(unmatched_right) == 1
 
 
 def test_entry_outside_tolerance_is_unmatched() -> None:
@@ -151,7 +154,8 @@ def test_entry_outside_tolerance_is_unmatched() -> None:
         _to_records(left), _to_records(right), tolerance_seconds=60.0
     )
     assert matched == []
-    assert len(unmatched_left) == 1 and len(unmatched_right) == 1
+    assert len(unmatched_left) == 1
+    assert len(unmatched_right) == 1
 
 
 def test_price_delta_flags_matched_divergence() -> None:
@@ -185,3 +189,27 @@ def test_markdown_and_json_render() -> None:
     assert "unmatched_left" in markdown
     # JSON-serialisable as emitted.
     json.dumps(report)
+
+
+def test_truncated_pairs_are_kept_in_json() -> None:
+    """The Markdown pair table is capped, but the JSON the report points at
+    must still carry every matched pair."""
+    rows = [
+        _row(i, entry=f"2026-01-{5 + i // 24:02d} {10 + i % 24:02d}:00",
+             exit_=f"2026-01-{5 + i // 24:02d} 12:00")
+        for i in range(1, 6)
+    ]
+    report = _compare(rows, list(rows), max_pairs=2)
+    match = report["match"]
+    assert match["matched_count"] == 5
+    assert len(match["pairs"]) == 2
+    assert match["pairs_truncated"] == 3
+    assert len(match["all_pairs"]) == 5
+    json.dumps(report)
+
+
+def test_missing_required_price_refused() -> None:
+    row = _row(1)
+    del row["entry_price"]
+    with pytest.raises(ValueError, match="entry_price"):
+        _to_records([row])

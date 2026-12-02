@@ -35,12 +35,13 @@ from typing import Any, TypeAlias
 
 import pandas as pd
 
-from runner.stats import DEFAULT_RISK_FREE_RATE, _net_trade_pnl, compute_stats
+from runner.stats import DEFAULT_RISK_FREE_RATE, compute_stats, net_trade_pnl
 from shared.models import EquityPoint, Trade, TradeExit
 
 #: ~100 years of daily equity points is already degenerate for a parity
 #: curve; anything longer means a corrupt timestamp, not a real strategy.
-#: Same bound as ``validation.statistics.cross_platform``.
+#: Same bound ``validation.statistics.cross_platform`` applied before the
+#: curve builder moved here.
 _MAX_PARITY_CURVE_DAYS = 366 * 100
 
 TradeListInput: TypeAlias = (
@@ -83,6 +84,51 @@ def _opt_float(row: Mapping[str, Any], key: str) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _trade_from_row(row: Mapping[str, Any], index: int) -> Trade:
+    """Normalise one trade-list row into a ``Trade`` (see
+    :func:`trades_from_rows` for the accepted shapes)."""
+    direction = _DIRECTION_ALIASES.get(str(row.get("direction", "")).strip().upper())
+    if direction is None:
+        raise ValueError(
+            f"trade row {index}: direction must be LONG or SHORT, "
+            f"got {row.get('direction')!r}"
+        )
+    pnl = _finite_float(row.get("pnl"), field_name="pnl", index=index)
+    fees = _opt_float(row, "fees")
+    net_pnl = _opt_float(row, "net_pnl")
+    exit_reason = row.get("exit_reason")
+    holding = row.get("holding_bars")
+    trade_id = row.get("trade_id")
+    return Trade(
+        id=int(trade_id) if trade_id is not None else index,
+        symbol=str(row.get("symbol") or ""),
+        direction=direction,
+        entry_time=_iso_utc(row.get("entry_time"), field_name="entry_time", index=index),
+        entry_price=_finite_float(
+            row.get("entry_price"), field_name="entry_price", index=index
+        ),
+        quantity=_finite_float(row.get("quantity"), field_name="quantity", index=index),
+        exits=[
+            TradeExit(
+                time=_iso_utc(row.get("exit_time"), field_name="exit_time", index=index),
+                price=_finite_float(
+                    row.get("exit_price"), field_name="exit_price", index=index
+                ),
+                quantity=_finite_float(
+                    row.get("quantity"), field_name="quantity", index=index
+                ),
+                pnl=net_pnl if net_pnl is not None else pnl - (fees or 0.0),
+                reason=str(exit_reason) if exit_reason else None,
+            )
+        ],
+        pnl=pnl,
+        fees=fees,
+        net_pnl=net_pnl,
+        exit_reason=str(exit_reason) if exit_reason else None,
+        holding_bars=int(holding) if holding is not None else None,
+    )
+
+
 def trades_from_rows(rows: TradeListInput) -> list[Trade]:
     """Normalise trade-list rows into ``shared.models.Trade`` objects.
 
@@ -100,51 +146,7 @@ def trades_from_rows(rows: TradeListInput) -> list[Trade]:
             return items
         records = items
 
-    trades: list[Trade] = []
-    for index, row in enumerate(records):
-        direction = _DIRECTION_ALIASES.get(str(row.get("direction", "")).strip().upper())
-        if direction is None:
-            raise ValueError(
-                f"trade row {index}: direction must be LONG or SHORT, "
-                f"got {row.get('direction')!r}"
-            )
-        pnl = _finite_float(row.get("pnl"), field_name="pnl", index=index)
-        fees = _opt_float(row, "fees")
-        net_pnl = _opt_float(row, "net_pnl")
-        exit_reason = row.get("exit_reason")
-        holding = row.get("holding_bars")
-        trade_id = row.get("trade_id")
-        trades.append(
-            Trade(
-                id=int(trade_id) if trade_id is not None else index,
-                symbol=str(row.get("symbol") or ""),
-                direction=direction,
-                entry_time=_iso_utc(row.get("entry_time"), field_name="entry_time", index=index),
-                entry_price=_finite_float(
-                    row.get("entry_price"), field_name="entry_price", index=index
-                ),
-                quantity=_finite_float(row.get("quantity"), field_name="quantity", index=index),
-                exits=[
-                    TradeExit(
-                        time=_iso_utc(row.get("exit_time"), field_name="exit_time", index=index),
-                        price=_finite_float(
-                            row.get("exit_price"), field_name="exit_price", index=index
-                        ),
-                        quantity=_finite_float(
-                            row.get("quantity"), field_name="quantity", index=index
-                        ),
-                        pnl=net_pnl if net_pnl is not None else pnl - (fees or 0.0),
-                        reason=str(exit_reason) if exit_reason else None,
-                    )
-                ],
-                pnl=pnl,
-                fees=fees,
-                net_pnl=net_pnl,
-                exit_reason=str(exit_reason) if exit_reason else None,
-                holding_bars=int(holding) if holding is not None else None,
-            )
-        )
-    return trades
+    return [_trade_from_row(row, index) for index, row in enumerate(records)]
 
 
 def realized_exit_equity_curve(
@@ -170,7 +172,7 @@ def realized_exit_equity_curve(
         exit_ts = pd.to_datetime(str(trade.exits[-1].time), utc=True, errors="coerce")
         if pd.isna(exit_ts):
             return None
-        pnl = _net_trade_pnl(trade)
+        pnl = net_trade_pnl(trade)
         if not math.isfinite(pnl):
             return None
         exits.append((pd.Timestamp(exit_ts), pnl))

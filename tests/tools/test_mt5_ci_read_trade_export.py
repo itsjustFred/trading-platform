@@ -99,14 +99,16 @@ def test_server_offset_shifts_to_utc(tmp_path: Path) -> None:
 
 def test_missing_column_refused(tmp_path: Path) -> None:
     bad = HEADER.replace(",reason", "") + "\n101,EURUSD_CI,LONG,0.1,,,,,,,,,,,1,,\n"
+    path = _write(tmp_path, bad)
     with pytest.raises(ValueError, match="missing columns"):
-        reader.read_mt5_trade_export(_write(tmp_path, bad))
+        reader.read_mt5_trade_export(path)
 
 
 def test_bad_direction_refused(tmp_path: Path) -> None:
     bad = CSV.replace(",LONG,", ",HOLD,", 1)
+    path = _write(tmp_path, bad)
     with pytest.raises(ValueError, match="direction"):
-        reader.read_mt5_trade_export(_write(tmp_path, bad))
+        reader.read_mt5_trade_export(path)
 
 
 def test_write_and_read_parquet_roundtrip(tmp_path: Path) -> None:

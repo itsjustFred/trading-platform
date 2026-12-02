@@ -12,7 +12,7 @@ from the trades themselves.
 | `tools/mt5_ci/TradeExport.mqh` | MQL5 include: writes one CSV row per closed position at `OnDeinit`, plus optional `TE_Trace(name, value)` signal rows. |
 | `tools/mt5_ci/inject_trade_export.py` | Adds the `#include` and the `OnDeinit` hook to a **copy** of an `.mq5`; never edits the strategy source. |
 | `tools/mt5_ci/read_trade_export.py` | Reads the deals CSV into the normalised trade list (`trades.parquet` schema, #541). |
-| `runner/trade_stats.py::compute_trade_list_stats` | The shared stats definition: trade metrics via `runner.stats.compute_stats`, curve metrics on a realized-exit equity curve rebuilt from the trade list — the same curve shape `validation/statistics/cross_platform.py` already uses for MT5 parity Sharpes. |
+| `runner/trade_stats.py::compute_trade_list_stats` | The shared stats definition: trade metrics via `runner.stats.compute_stats`, curve metrics on a realized-exit equity curve rebuilt from the trade list — the same curve shape `validation/statistics/cross_platform.py::_realized_exit_sharpe_ratio` already uses for MT5 parity Sharpes. |
 | `scripts/compare_trade_exports.py` | Matches two trade lists (direction + entry time within tolerance), reports deltas, unmatched trades, first divergence, and both stats tables as Markdown + JSON. |
 
 ## CSV formats
