@@ -2355,6 +2355,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                         # or non-finite broker cumulative must fail closed,
                         # never fall through to a plain insert.
                         require_cumulative=True,
+                        account_id=self.account_id,
                     )
                 ).persisted_qty
                 if persisted_qty > 0.0:
@@ -9134,16 +9135,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     async def _persist_execution_fill(
         self,
         execution: LiveExecution,
-        broker_cumulative_filled_qty: float,
+        cumulative_filled_qty: float | None,
     ) -> float:
+        # ``cumulative_filled_qty`` is the broker's stated order cumulative,
+        # ``None`` when the order carried none: only absence takes the plain
+        # insert; a stated non-finite or non-positive cumulative is refused
+        # inside ``record_fill`` (fail closed, logged at ERROR).
         return (
             await ledger_writer.record_fill(
                 execution,
-                cumulative_filled_qty=broker_cumulative_filled_qty,
+                cumulative_filled_qty=cumulative_filled_qty,
                 save_live_execution=save_live_execution,
                 save_live_execution_up_to_cumulative=(
                     save_live_execution_up_to_cumulative
                 ),
+                account_id=self.account_id,
             )
         ).persisted_qty
 
@@ -9554,7 +9560,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 requested_qty=_requested_order_qty(order),
             )
             persisted_qty = await self._persist_execution_fill(
-                execution, broker_cumulative_filled_qty
+                execution, cumulative_filled_qty
             )
             logger.info(
                 (
