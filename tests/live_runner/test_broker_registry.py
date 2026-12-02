@@ -67,7 +67,10 @@ def test_brokers_without_a_timeframe_entry_trail_on_nothing(broker: object) -> N
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("resolver", [daemon._resolve_ctrader_credentials, preflight._resolve_ctrader_credentials])
+@pytest.mark.parametrize(
+    "resolver",
+    [daemon._resolve_ctrader_credentials, preflight._resolve_ctrader_credentials],
+)
 def test_ctrader_demo_flag_defaults_to_demo_and_reads_CTRADER_DEMO(
     resolver,
 ) -> None:

@@ -276,7 +276,9 @@ class LiveMarketDataStreamService:
             if str(deployment.status or "").upper() != "ACTIVE":
                 continue
             account = account_lookup.get(deployment.account_id)
-            spec = find_broker_spec(account.broker) if account is not None else None
+            if account is None:
+                continue
+            spec = find_broker_spec(account.broker)
             if spec is None or not spec.supports_market_data_stream:
                 continue
             credentials = resolve_alpaca_credentials(

@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
-    from shared.models import LiveAccountConfig
 
 #: Builds the live adapter for one account. ``env_values`` is the credential
 #: mapping (an explicitly passed mapping wins over ``os.environ``); the
