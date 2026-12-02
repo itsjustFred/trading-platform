@@ -20,6 +20,14 @@ Name resolution after the move falls into three groups:
   partially-initialised module object is safe because every access happens
   at call time, and it keeps ``monkeypatch`` targets on the adapter module
   working unchanged.
+
+Caveat: a few ``shared.database`` names are imported directly by BOTH this
+module and ``ctrader_adapter`` - ``get_live_signal_account_id``,
+``is_exit_only_signal_metadata`` and ``list_live_account_open_position_lots``.
+Each module binds its own reference, so ``monkeypatch.setattr`` on
+``live_runner.ctrader_adapter.<name>`` does NOT reach the scan code; patch
+``live_runner.reconciliation.ctrader_scan.<name>`` (or the
+``shared.database`` attribute) instead.
 """
 
 from __future__ import annotations
@@ -28,7 +36,7 @@ import asyncio
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from live_runner.ledger import writer as ledger_writer
@@ -53,6 +61,12 @@ from shared.logging import get_logger
 # The moved code logs through the adapter's logger so record metadata
 # (``name``) is unchanged by the extraction.
 logger = get_logger("live-runner")
+
+if TYPE_CHECKING:
+    # Signature types the host-provided member declarations below copy from
+    # the adapter; type-checking-only because ``ctrader_adapter`` imports
+    # this module for the mixin at runtime.
+    from live_runner.ctrader_adapter import CTraderApiError, SymbolScale
 
 #: Per-request span of the broker-close deal-list pass (#144): the pass pages
 #: backwards in windows of this size from ``now`` down to its floor (see
@@ -130,23 +144,82 @@ class CTraderBrokerCloseScan:
 
     Every method was lifted from ``CTraderLiveAdapter``; ``self`` is the
     adapter instance, so adapter attributes, helpers and the ``_ProtoOA*``
-    request/response classes resolve unchanged.
+    request/response classes resolve unchanged. The host-provided members
+    the moved code reads (adapter ``__init__`` state and shared helpers) are
+    declared below with the adapter's own types so mypy checks the accesses
+    instead of trusting ``Any``; at runtime ``CTraderLiveAdapter``'s own
+    definitions always win the MRO.
     """
 
-    # Adapter-owned state this mixin writes; declared so mypy can type the
-    # reads below (``CTraderLiveAdapter.__init__`` initialises it).
+    # ─── host-provided members (declared for typing; defined by the adapter) ──────────────
+
+    # Adapter ``__init__`` state, types copied verbatim.
+    account_config_id: str
+    ctid_trader_account_id: int
+    _flagged_broker_close_deals: set[int]
     _broker_close_coverage_alert_sent: bool
+    _broker_close_deal_list_min_interval_seconds: float
+    _position_volumes: dict[int, int]
+    _position_orders_cache: dict[int, tuple[float, Any, int | None]]
+    _order_id_to_signal_id: dict[int, str]
+    _order_id_to_symbol: dict[int, str]
+    # Dynamically loaded proto classes; the adapter annotates them ``Any``.
+    _ProtoOADealListReq: Any
+    _ProtoOADealListRes: Any
+    _ProtoOADealStatus: Any
+    _ProtoOAOrderDetailsReq: Any
+    _ProtoOAOrderDetailsRes: Any
+    _ProtoOAOrderListByPositionIdReq: Any
+    _ProtoOAOrderListByPositionIdRes: Any
+    _ProtoOATradeSide: Any
 
-    def __getattr__(self, name: str) -> Any:
-        """Typing shim: adapter-owned attributes are ``Any`` to mypy.
+    # Adapter helpers shared with the non-scan code paths. Signatures copied
+    # verbatim; bodies never run because the adapter's own definitions take
+    # precedence in the MRO.
+    def _raise_terminal_auth_from_api_error(self, exc: CTraderApiError) -> None:
+        raise NotImplementedError
 
-        Never fires at runtime - ``CTraderLiveAdapter`` defines every
-        attribute the mixin reads - and raises ``AttributeError`` for a
-        genuinely missing name exactly as before.
-        """
-        raise AttributeError(
-            f"{type(self).__name__!r} object has no attribute {name!r}"
-        )
+    async def _send_request_with_refresh_retry(
+        self, request: Any, *, timeout_seconds: int = 10, _depth: int = 0
+    ) -> Any:
+        raise NotImplementedError
+
+    def _scale_for(self, symbol: str) -> SymbolScale:
+        raise NotImplementedError
+
+    def _symbol_name_for_id(self, symbol_id: int) -> str:
+        raise NotImplementedError
+
+    def _pending_close_position_active(self, position_id: int) -> bool:
+        raise NotImplementedError
+
+    @staticmethod
+    def _oldest_open_exposure_ms(open_lots: list[dict[str, Any]]) -> int | None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _positive_int(value: Any) -> int | None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
+        raise NotImplementedError
+
+    @staticmethod
+    def _execution_price_presence(*, order: Any | None, deal: Any | None) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _resolve_filled_volume(*, order: Any | None, deal: Any | None) -> float:
+        raise NotImplementedError
+
+    @staticmethod
+    def _resolve_execution_timestamp_ms(*, order: Any | None, deal: Any | None) -> int:
+        raise NotImplementedError
+
+    @staticmethod
+    def _resolve_order_cumulative_volume(order: Any | None) -> float:
+        raise NotImplementedError
 
     # ─── broker-side position closes (#144) ────────────────────────────────────────────────
 

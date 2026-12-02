@@ -102,9 +102,11 @@ def test_cursor_resume_after_restart(tmp_path: Path) -> None:
 
 def test_order_rejected_opener_current_behaviour(tmp_path: Path) -> None:
     """Characterization: an ORDER_REJECTED order on the position currently
-    still counts as an opening-order candidate (status is never checked)."""
+    still counts as an opening-order candidate (status is never checked), so
+    the close deal is booked - ``recovered`` is 2: the entry fill via the
+    recovered-deals pass plus the mis-attributed close via the scan."""
     result = _assert_ok(_single(tmp_path, "order_rejected_opener"))
-    assert result["recovered"] >= 1
+    assert result["recovered"] == 2
     assert result["ledger"] == 0.0, json.dumps(result, indent=2, default=str)
 
 
