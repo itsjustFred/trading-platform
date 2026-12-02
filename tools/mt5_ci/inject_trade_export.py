@@ -208,11 +208,11 @@ def inject_file(input_path: Path, output_dir: Path) -> tuple[Path, Path, InjectR
     # Local CLI tool: input/output paths are explicit operator input.
     source = input_path.read_text(encoding="utf-8-sig")  # NOSONAR
     modified, report = inject(source)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
     mq5_out = output_dir / input_path.name
     mq5_out.write_text(modified, encoding="utf-8", newline="\n")  # NOSONAR
     mqh_out = output_dir / MQH_NAME
-    shutil.copyfile(_HERE / MQH_NAME, mqh_out)
+    shutil.copyfile(_HERE / MQH_NAME, mqh_out)  # NOSONAR
     return mq5_out, mqh_out, report
 
 
