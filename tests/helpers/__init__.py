@@ -9,7 +9,9 @@ tests.
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -36,8 +38,17 @@ def resolve_ohlcv_root(data_dir: Path) -> Path:
 
 #: Cached ``<tmp>/ohlcv`` symlink dirs exposing a bare OHLCV root (one that is
 #: not literally named ``ohlcv``) to the manifest store, which resolves
-#: ``<data_root>/ohlcv``.
+#: ``<data_root>/ohlcv``. The holder dirs are removed at process exit —
+#: ``rmtree`` deletes the ``ohlcv`` symlink itself, never its target.
 _STORE_ROOT_LINKS: dict[Path, Path] = {}
+
+
+def _cleanup_store_root_links() -> None:
+    for holder in _STORE_ROOT_LINKS.values():
+        shutil.rmtree(holder, ignore_errors=True)
+
+
+atexit.register(_cleanup_store_root_links)
 
 
 def resolve_store_data_root(ohlcv_root: Path) -> Path:
