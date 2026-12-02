@@ -47,7 +47,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, Final, Iterable, Literal
 
 import pandas as pd
 import yaml
@@ -62,6 +62,7 @@ from pydantic import (
 
 from runner.daily_equity import attach_daily_equity
 from runner.engines import contract as engine_contract
+from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import (
     VALID_RESOLUTIONS,
     BacktestConfig,
@@ -93,18 +94,19 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
 )
 
-SPEC_VERSION = 1
+SPEC_VERSION: Final = 1
 
 #: The only fill convention the spec currently accepts: canonical OHLC is the
-#: bid series and, on a frame carrying usable ``ask_*`` columns, the native
-#: engine fills buys at ask and sells at bid (#472). Single-price frames
-#: degrade to bid == ask; the realized per-symbol ``price_basis`` is recorded
-#: in ``result.meta.data["slippage"]["models"]`` and surfaced via stats.json's
-#: engine stats.
-FILLS_BID_ASK = "bid_ask"
+#: bid series and the native engine fills buys at ask and sells at bid (#472).
+#: ``run_job`` ENFORCES it: a job whose loaded frame carries no usable
+#: ``ask_*`` quote columns is refused before the engine runs, so a completed
+#: job's ``fills: bid_ask`` is the realized basis, never a silent degrade.
+#: The per-symbol ``price_basis`` the engine records under
+#: ``result.meta.data["slippage"]["models"]`` is copied into ``stats.json``.
+FILLS_BID_ASK: Final = "bid_ask"
 
-_ENGINE_PLATFORM = "platform"
-_ENGINE_MT5 = "mt5"
+_ENGINE_PLATFORM: Final = "platform"
+_ENGINE_MT5: Final = "mt5"
 
 #: Spec engine name -> engine-registry name. ``platform`` is the platform's
 #: single strategy engine, which the registry calls ``native`` (#490).
@@ -279,15 +281,15 @@ class JobSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    version: Literal[SPEC_VERSION]
+    version: Literal[1]
     strategy: str = Field(min_length=1)
-    engine: Literal[_ENGINE_PLATFORM, _ENGINE_MT5] = _ENGINE_PLATFORM
+    engine: Literal["platform", "mt5"] = _ENGINE_PLATFORM
     params: dict[str, Any] | list[dict[str, Any]] = Field(default_factory=dict)
     symbols: list[str] = Field(min_length=1)
     timeframes: list[str] = Field(min_length=1)
     range: JobDateRange
     data: JobData
-    fills: Literal[FILLS_BID_ASK] = FILLS_BID_ASK
+    fills: Literal["bid_ask"] = FILLS_BID_ASK
     initial_capital: float = Field(100_000.0, gt=0)
     risk_per_trade_pct: float | None = Field(None, ge=0.0, le=1.0)
     max_position_exposure_pct: float | None = Field(None, gt=0.0)
@@ -436,6 +438,15 @@ def _resolve_strategy_cached(identifier: str, strategies_dir: str) -> Path:
 
 
 def _resolve_strategy_uncached(identifier: str, strategies_dir: str) -> Path:
+    """Resolve a spec ``strategy`` to a file INSIDE the strategies tree.
+
+    Only registry-discovered strategies resolve: a registered slug/alias
+    (``find_strategy_entry``) or the ``strategies/<slug>/<slug>.py`` folder
+    convention. An arbitrary ``.py`` path is refused on purpose — spec
+    content must never name code outside the strategy tree (#541 review:
+    a path-valued ``strategy`` is arbitrary code execution once specs are
+    written by CI/dispatch inputs under #477).
+    """
     root = Path(strategies_dir)
     entry = find_strategy_entry(identifier, root)
     if entry is not None:
@@ -447,30 +458,17 @@ def _resolve_strategy_uncached(identifier: str, strategies_dir: str) -> Path:
         and "/" not in slug
         and "\\" not in slug
         and not is_ignored_strategy_dir_name(slug)
+        and _SAFE_COMPONENT_RE.fullmatch(slug)
+        and ".." not in slug
     ):
         candidate = root / slug / f"{slug}.py"
         if candidate.is_file():
             return candidate
 
-    explicit = Path(slug).expanduser()
-    if explicit.suffix == ".py" and explicit.is_file():
-        resolved = explicit.resolve()
-        try:
-            relative_parts = resolved.relative_to(root.resolve()).parts[:-1]
-        except ValueError:
-            relative_parts = ()
-        if any(is_ignored_strategy_dir_name(part) for part in relative_parts):
-            raise JobSpecError(
-                f"strategy path {resolved} lives in an ignored auxiliary "
-                "directory (mt5/reference/_template/original_xlsx); the "
-                "registry never lists those as runnable strategies"
-            )
-        return resolved
-
     raise JobSpecError(
-        f"unknown strategy {identifier!r}: not a registered strategy slug, "
-        f"a strategies/<slug>/<slug>.py folder convention file, or an "
-        "existing .py path"
+        f"unknown strategy {identifier!r}: not a registered strategy under "
+        f"{root} (registry slug/alias or strategies/<slug>/<slug>.py); "
+        "arbitrary .py paths are not accepted"
     )
 
 
@@ -487,9 +485,16 @@ def resolve_strategy_path(
 def manifest_sha256(data_root: str | Path, source: str) -> str:
     """sha256 hex digest of ``<data_root>/ohlcv/<source>/manifest.json`` bytes.
 
-    This is the value a spec's ``data.manifest_sha`` must carry: it pins the
-    manifest *content*, so any dataset addition/removal/rewrite fails loudly
-    instead of silently changing what a job reads.
+    This is the value a spec's ``data.manifest_sha`` must carry. What the
+    pin covers, precisely: the manifest records, per declared file, the row
+    count, first/last timestamps and column list — so the hash changes when
+    a dataset is added, removed, re-filed or re-declared with a different
+    shape, and when ANY file anywhere in the source changes (the digest
+    covers the whole source manifest, not just the spec's symbol and
+    timeframe — a refresh of an unrelated symbol invalidates every spec
+    pinned to that source). What it does NOT cover: file contents. An
+    in-place rewrite that keeps rows, bounds and columns identical — e.g.
+    a price correction — hashes the same and passes the pin.
     """
     path = ohlcv_store.manifest_path(data_root, source)
     try:
@@ -559,7 +564,9 @@ def _engine_parameters(job: JobSpec, strategy_path: Path) -> dict[str, Any]:
     top so a strategy parameter can never silently override a declared cost
     model.
     """
-    parameters = resolve_strategy_parameters(strategy_path, dict(job.params))
+    parameters = resolve_strategy_parameters(
+        strategy_path, dict(job.params) if isinstance(job.params, dict) else {}
+    )
     cost_params: dict[str, Any] = {}
     cost_params.update(_fee_params_from_spec(job.fees))
     if job.slippage is not None:
@@ -694,9 +701,14 @@ def _annotate_result(
         "modeling_resolution": config.modeling_resolution,
         "signal_exit_fill": config.signal_exit_fill,
         "warmup_start": config.warmup_start,
-        "max_position_exposure_semantics": (
-            "aggregate_open_risk" if engine_name == "native" else "per_position_notional"
-        ),
+        # ``max_position_exposure_pct`` is a PER-POSITION notional ceiling
+        # on every engine (docs/sizing-semantics.md; the native engine caps
+        # each order at equity x value / price and bounds it by
+        # ``max_leverage``). The aggregate open-risk ceiling is the separate
+        # ``RiskConfig.max_total_exposure``. The earlier
+        # "aggregate_open_risk" label for native was stale from before the
+        # #355/#387 leverage rework — corrected here and in ``runner.cli``.
+        "max_position_exposure_semantics": "per_position_notional",
     }
     result.meta.data["execution_context"] = {
         "engine": engine_name,
@@ -723,6 +735,27 @@ def _annotate_result(
     # ``strategy`` in the spec may be a registry slug; record the resolved
     # file so the artifact names the exact code that ran.
     result.meta.data["job_spec"]["strategy_path"] = str(strategy_path)
+
+
+def _record_price_basis(result: BacktestResult) -> None:
+    """Copy the engine's realized per-symbol ``price_basis`` into stats.json.
+
+    The engine records it under ``meta.data["slippage"]["models"]``; stats
+    consumers (and ``summary.json``, which indexes ``result.stats``) must
+    see the realized fill basis without digging through result meta. With
+    ``fills: bid_ask`` enforced upstream this is always ``"bid_ask"`` for a
+    completed job — the record exists so the claim is verifiable, not
+    assumed.
+    """
+    models = (result.meta.data.get("slippage") or {}).get("models") or {}
+    basis = {
+        str(symbol): model.get("price_basis")
+        for symbol, model in models.items()
+        if isinstance(model, dict)
+    }
+    basis = {symbol: value for symbol, value in basis.items() if value}
+    if basis:
+        result.stats["price_basis"] = basis
 
 
 def run_job(
@@ -757,17 +790,48 @@ def run_job(
     # would fail too, but with a less precise message.
     timeframe = job.timeframes[0]
     symbol = job.symbols[0]
-    if (
-        ohlcv_store.find_dataset(
-            data_root, symbol, timeframe, data_source=job.data.source
-        )
-        is None
-    ):
+    entry = ohlcv_store.find_dataset(
+        data_root, symbol, timeframe, data_source=job.data.source
+    )
+    if entry is None:
         raise JobSpecError(
             f"no {symbol}/{timeframe} dataset under source "
             f"{job.data.source!r} in {ohlcv_store.store_root(data_root)}; "
             "the spec's data pin does not cover this run"
         )
+    # ``find_dataset``'s data_source filter also matches asset class and
+    # region, not only the source name — but the manifest pin was verified
+    # against ``ohlcv/<data.source>``, so the dataset actually read must
+    # come from that same source directory or the pin proves nothing.
+    if str(entry.source).strip().lower() != job.data.source.strip().lower():
+        raise JobSpecError(
+            f"data.source {job.data.source!r} resolved to a dataset under "
+            f"source {entry.source!r} (via asset-class/region match); the "
+            "manifest pin only covers the named source — refusing to run "
+            "unpinned data"
+        )
+
+    # ``fills: bid_ask`` is a contract, not a hope: the spec declares buys
+    # fill at ask and sells at bid, which is only true when the loaded frame
+    # is two-sided. Probe the exact frame the engine will load (same store
+    # entry, same window) and refuse BEFORE engine work when it carries no
+    # usable ask_* quote columns — a silent degrade to bid == ask would
+    # publish bid_ask-labelled outputs for single-price fills.
+    if job.fills == FILLS_BID_ASK:
+        probe = ohlcv_store.read_frame(
+            entry,
+            start=job.range.start.isoformat(),
+            end=job.range.end.isoformat(),
+        )
+        if not probe.empty and not frame_has_ask_side(probe):
+            raise JobSpecError(
+                f"fills: bid_ask requires a two-sided frame for "
+                f"{symbol}/{timeframe} under source {job.data.source!r}, but "
+                "the loaded data carries no usable ask_* quote columns "
+                "(single-price feed). Point data.source at a two-sided "
+                "store or fix the dataset; run_job does not degrade fills "
+                "silently."
+            )
 
     strategy_path = resolve_strategy_path(job.strategy, strategies_dir)
     strategy_type = detect_strategy_type(strategy_path, strategy_path.parent)
@@ -811,6 +875,7 @@ def run_job(
         end=job.range.end.isoformat(),
     )
     merge_canonical_stats(result)
+    _record_price_basis(result)
 
     directory = Path(out_dir) / _job_dir_name(job, strategy_path)
     directory.mkdir(parents=True, exist_ok=True)
@@ -852,6 +917,7 @@ def _summary_payload(results: list[JobResult]) -> dict[str, Any]:
                 "timeframe": result.spec.timeframes[0],
                 "engine": result.spec.engine,
                 "fills": result.spec.fills,
+                "price_basis": result.stats.get("price_basis"),
                 "trade_count": result.trade_count,
                 "stats": result.stats,
             }

@@ -12,7 +12,7 @@ Implementation: `runner/job.py` (`JobSpec`, `expand_jobs`, `run_job`,
 
 ```yaml
 version: 1
-strategy: intraday_volatility_breakout   # registry slug, folder convention, or .py path
+strategy: intraday_volatility_breakout   # registered strategy only (see below)
 engine: platform                          # platform | mt5
 params: {lookback: 20}                    # mapping, or a LIST of mappings
 symbols: [EURUSD, XAUUSD]
@@ -28,7 +28,7 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | --- | --- |
 | `initial_capital` | starting equity (default 100000) |
 | `risk_per_trade_pct` | max loss per trade, fraction of equity |
-| `max_position_exposure_pct` | per-position notional cap, fraction of equity |
+| `max_position_exposure_pct` | per-position notional cap, fraction of equity — one position's notional may reach equity × value (values > 1 are leverage, bounded by `max_leverage`); it is NOT a cap on total open risk — the aggregate open-risk ceiling is the separate `RiskConfig.max_total_exposure` (`docs/sizing-semantics.md`) |
 | `max_leverage` | max notional/equity |
 | `modeling_resolution` | intrabar modeling (`open_close` default; see `runner.engines.base::VALID_RESOLUTIONS`) |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
@@ -40,23 +40,46 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 - `engine` accepts `platform` and `mt5`. `mt5` validates but `run_job`
   raises `NotImplementedError` pointing at #477 — only the platform engine
   (the registry's `native` adapter) runs today.
-- `fills` accepts only `bid_ask`: canonical OHLC is the bid series and, on
-  frames carrying usable `ask_*` columns, buys fill at ask and sells at bid
-  (#472). The realized per-symbol `price_basis` is recorded in the result
-  meta under `slippage.models`.
+- `fills` accepts only `bid_ask`, and `run_job` **enforces** it: canonical
+  OHLC is the bid series and buys fill at ask / sells at bid (#472), which
+  is only true on a two-sided frame. Before the engine runs, `run_job`
+  loads the job's frame through the same store path the engine uses and
+  refuses loudly (`JobSpecError`) when it carries no usable `ask_*` quote
+  columns — a single-price feed can never produce `bid_ask`-labelled
+  output. The realized per-symbol `price_basis` is recorded in the result
+  meta under `slippage.models` and copied into `stats.json` as
+  `price_basis`.
 - `symbols`/`timeframes` are non-empty lists; entries are normalized
   (symbols uppercased, timeframes resolved to the execution vocabulary —
   `M15`→`15m`, `H1`→`1h`; store-only `mn1` is refused) and deduplicated.
+- `strategy` must resolve to a **registered strategy under `strategies/`**:
+  a registry slug/alias or the `strategies/<slug>/<slug>.py` folder
+  convention. Arbitrary `.py` paths are refused — spec content must never
+  name code outside the strategy tree. `mt5`/`reference`/`_template`/
+  `original_xlsx` auxiliary dirs are refused, and `signal_processor`
+  strategies are refused at run time, same as `runner.cli run`.
 - `data.source` + `data.manifest_sha` are **required**: the spec pins the
   exact `manifest.json` content it was written against. `manifest_sha` is
   the sha256 hex digest of the manifest file's bytes — compute it with
-  `python -m runner.job manifest-sha --source dukascopy`. A mismatch fails
-  loudly (`ManifestMismatchError`) before any engine work; there is no
+  `python -m runner.job manifest-sha --source dukascopy`. The manifest
+  records rows, first/last timestamps and columns per file, so the pin
+  covers the whole source's declared shape (any dataset addition, removal
+  or re-declaration anywhere in the source changes the hash — a refresh of
+  an unrelated symbol invalidates every spec pinned to that source) but
+  NOT file contents: an in-place rewrite keeping rows, bounds and columns
+  identical passes the pin. A mismatch fails loudly
+  (`ManifestMismatchError`) before any engine work; there is no
   "unpinned" mode, because an optional hash silently loses the check that
-  makes a CI run reproducible.
+  makes a CI run reproducible. `run_job` additionally refuses when the
+  dataset `find_dataset` selects is not under the named source (the
+  `data_source` filter also matches asset class/region), so the pin can
+  never be sidestepped onto unpinned data.
 - `fees`/`slippage*` map onto the same engine params `runner.cli`'s fee and
   slippage flags produce; conflicting declarations (e.g. `slippage: none`
-  with `slippage_bps`) are rejected at load.
+  with `slippage_bps`) are rejected at load. Like the CLI flags, a declared
+  cost model is laid over strategy `STRATEGY_META.parameters` defaults, so
+  a strategy parameter can never silently override the spec's cost
+  declaration (spec wins).
 
 ## Expansion: spec → single jobs
 
@@ -86,10 +109,14 @@ exactly one job (use `run_jobs`/`expand_jobs` for sets). It:
 2. Verifies `data.manifest_sha` against
    `<data_root>/ohlcv/<source>/manifest.json` and checks the pinned source
    actually declares the symbol/timeframe dataset.
-3. Resolves `strategy` (registry slug → `strategies/<slug>/<slug>.py` →
-   explicit `.py` path; `mt5`/`reference`/`_template`/`original_xlsx`
+3. Resolves `strategy` (registry slug/alias or
+   `strategies/<slug>/<slug>.py` folder convention only — arbitrary `.py`
+   paths are refused; `mt5`/`reference`/`_template`/`original_xlsx`
    auxiliary dirs are refused) and refuses `signal_processor` strategies,
-   same as `runner.cli run`.
+   same as `runner.cli run`. Before that, `fills: bid_ask` is enforced: the
+   job's frame is loaded through `shared.ohlcv_store` and a frame without
+   usable `ask_*` quote columns fails loudly instead of degrading to
+   single-price fills.
 4. Runs the native engine through `runner.engines.registry::get_engine`
    with the same `BacktestConfig` fields and post-run meta contract as
    `runner.cli cmd_run` (`pnl_basis`, `slippage`, `risk_config`,
@@ -116,12 +143,16 @@ collide):
   `win_rate`, `profit_factor`, `total_pnl` (net of fees), `avg_winner`,
   `avg_loser`, `max_drawdown_pct`, `sharpe_ratio`, `sortino_ratio`,
   `calmar_ratio`, `cagr`, `total_return`, `psr`, `p_value`, plus
-  `undefined_metrics` naming anything unmeasurable.
+  `undefined_metrics` naming anything unmeasurable. `price_basis` records
+  the realized per-symbol fill basis (`{"<SYMBOL>": "bid_ask"}`) copied from
+  the engine's slippage-model record — with `fills: bid_ask` enforced it is
+  always `bid_ask`, and it is written so the claim is verifiable.
 - `result.json` — the full `BacktestResult` (`shared.models::BacktestResult`),
   including the mark-to-market equity curve, meta and `job_spec` echo.
 - `job.json` — the resolved single-job spec that produced the directory.
 - `summary.json` (output root only) — per-job directory, symbol, timeframe,
-  engine, fills, trade count and stats for the whole set.
+  engine, fills, realized `price_basis`, trade count and stats for the
+  whole set.
 
 ## CLI
 
