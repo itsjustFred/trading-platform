@@ -34,10 +34,7 @@ from live_runner.account_order_lock import (
     account_order_lock,
     account_order_placement,
 )
-from live_runner.account_routing import (
-    ctrader_account_identifier,
-    validate_live_account_routes,
-)
+from live_runner.account_routing import validate_live_account_routes
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
     parse_bool_env,
@@ -51,7 +48,7 @@ from live_runner.accounts_env import (
 from live_runner.accounts_env import (
     resolve_path as resolve_accounts_env_path,
 )
-from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
+from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     EXIT_REPROTECTION_METADATA_KEY,
@@ -73,6 +70,8 @@ from live_runner.base_adapter import (
 )
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
+from live_runner.brokers import find_broker_spec
+from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
 from live_runner.ctrader_adapter import CTraderAuthTerminalError, CTraderLiveAdapter
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
@@ -453,16 +452,7 @@ def _recover_failed_services() -> list[Service]:
 def _resolve_ctrader_credentials(
     env_values: Mapping[str, str],
 ) -> tuple[str, str, str, str, bool] | None:
-    app_id = str(env_values.get("CTRADER_APP_ID", "")).strip()
-    app_secret = str(env_values.get("CTRADER_APP_SECRET", "")).strip()
-    access_token = str(env_values.get("CTRADER_ACCESS_TOKEN", "")).strip()
-    refresh_token = str(env_values.get("CTRADER_REFRESH_TOKEN", "")).strip()
-    if not app_id or not app_secret or not access_token:
-        return None
-    raw_demo_value = env_values.get("CTRADER_DEMO")
-    demo_value = raw_demo_value.strip() if isinstance(raw_demo_value, str) else None
-    demo = parse_bool_env("CTRADER_DEMO", demo_value, default=True)
-    return app_id, app_secret, access_token, refresh_token, demo
+    return _resolve_ctrader_credentials_impl(env_values)
 
 
 def _ctrader_credentials_signature(env_values: Mapping[str, str]) -> str:
@@ -3329,66 +3319,18 @@ def _create_adapter_for_account(
     # C1: an explicitly passed (even empty) mapping wins over os.environ —
     # a falsy-but-present mapping must not fall through to process env.
     env_values = accounts_env_values if accounts_env_values is not None else os.environ
-    if account.broker == "alpaca":
-        credentials = resolve_alpaca_credentials(
-            account_id=account.id,
-            broker_login=account.broker_login,
-            env=env_values,
+    spec = find_broker_spec(account.broker)
+    if spec is None or spec.adapter_factory is None:
+        logger.warning(
+            "Broker not implemented in daemon",
+            extra={"data": {"account_id": account.id, "broker": account.broker}},
         )
-        if credentials is None:
-            logger.warning(
-                "Missing Alpaca credentials for account",
-                extra={"data": {"account_id": account.id}},
-            )
-            return None
-        api_key, secret_key, paper = credentials
-        try:
-            return AlpacaLiveAdapter(
-                api_key=api_key,
-                secret_key=secret_key,
-                paper=paper,
-                account_id=account.id,
-            )
-        except Exception as exc:  # except-kind: money-decision
-            logger.warning(
-                "Could not initialize alpaca adapter",
-                extra={"data": {"account_id": account.id, "error": str(exc)}},
-            )
-            return None
-    if account.broker == "ctrader":
-        ctrader_credentials = _resolve_ctrader_credentials(env_values)
-        if ctrader_credentials is None:
-            logger.warning(
-                "Missing cTrader credentials for account",
-                extra={"data": {"account_id": account.id}},
-            )
-            return None
-        app_id, app_secret, access_token, refresh_token, demo = ctrader_credentials
-        account_identifier = ctrader_account_identifier(account)
-        try:
-            return CTraderLiveAdapter(
-                app_id=app_id,
-                app_secret=app_secret,
-                access_token=access_token,
-                refresh_token=refresh_token,
-                account_id=account_identifier,
-                demo=demo,
-                account_config_id=account.id,
-                accounts_env_path=_accounts_env_file(accounts_env_path or None),
-                connect_max_attempts=1,
-            )
-        except Exception as exc:  # except-kind: money-decision
-            logger.warning(
-                "Could not initialize ctrader adapter",
-                extra={"data": {"account_id": account.id, "error": str(exc)}},
-            )
-            return None
-
-    logger.warning(
-        "Broker not implemented in daemon",
-        extra={"data": {"account_id": account.id, "broker": account.broker}},
+        return None
+    return spec.adapter_factory(
+        account,
+        env_values=env_values,
+        accounts_env_path=accounts_env_path,
     )
-    return None
 
 
 async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:

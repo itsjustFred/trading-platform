@@ -206,6 +206,7 @@ from live_runner.broker_order_conflicts import (
     CONFLICT_SCAN_LIMIT,
     resolve_broker_order_conflicts,
 )
+from live_runner.brokers import KNOWN_BROKER_NAMES
 from live_runner.market_data_stream import LiveMarketDataStreamService
 from runner.capm import align_return_series, calculate_capm
 from shared.models import (
@@ -12463,7 +12464,7 @@ async def get_live_accounts() -> list[dict[str, Any]]:
     for item in discovered:
         broker = str(item.get("broker") or "").strip().lower()
         account_id = str(item.get("id") or "").strip()
-        if broker not in {"alpaca", "ctrader"} or not account_id:
+        if broker not in KNOWN_BROKER_NAMES or not account_id:
             continue
         persisted.append(
             LiveAccountConfig(
@@ -12964,7 +12965,7 @@ async def create_live_deployment_endpoint(
 
     account_payload = await asyncio.to_thread(_ensure_live_account_for_deployment, payload.account_id)
     inferred_broker = str(account_payload.get("broker", "")).strip().lower()
-    if inferred_broker not in {"alpaca", "ctrader"}:
+    if inferred_broker not in KNOWN_BROKER_NAMES:
         raise HTTPException(status_code=400, detail="Unknown broker for account")
 
     strategy_name = str(payload.strategy_name or "").strip()

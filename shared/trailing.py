@@ -13,9 +13,11 @@ trailing mode is dropped with only a log line while the trade happens anyway.
 Live support is per broker (issue #167): trailing a live stop means amending
 the broker-side protective stop, so a mode is only supported on a broker whose
 adapter can amend a stop without ever leaving the position unprotected. The
-per-broker table lives here (``LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER``);
-the live runner additionally requires the adapter instance to declare the
-``supports_stop_amendment`` capability at signal time.
+per-broker facts (modes and timeframes) live in the broker registry
+(``live_runner/brokers/``); this module keeps the validation contract and
+resolves them lazily so ``shared`` never imports ``live_runner`` at module
+load. The live runner additionally requires the adapter instance to declare
+the ``supports_stop_amendment`` capability at signal time.
 
 ``supertrend_flip`` was removed (maintainer decision 2026-11-26): the live
 workflow and its replay half are gone, and a config that still names the mode
@@ -72,35 +74,11 @@ REPLAY_SUPPORTED_TRAILING_MODES: frozenset[str] = frozenset(
 #: fail-closed answer for an unknown broker: the explicit "no trailing" only.
 LIVE_BASELINE_TRAILING_MODES: frozenset[str] = frozenset({TRAILING_MODE_NONE})
 
-#: Modes the live path executes, per broker (``LiveAccountConfig.broker``).
-#: - ``alpaca``: ``percent`` is trailed by `live_runner/trailing_stops.py`,
-#:   which replaces the protective stop order in place (#167).
-#: - ``ctrader``: no trailable mode remains — ``supertrend_flip`` was removed
-#:   (maintainer decision 2026-11-26); ``percent`` stays unsupported because
-#:   cTrader declares no ``supports_stop_amendment``.
-LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER: dict[str, frozenset[str]] = {
-    "alpaca": frozenset({TRAILING_MODE_NONE, TRAILING_MODE_PERCENT}),
-    "ctrader": frozenset({TRAILING_MODE_NONE}),
-}
-
-#: Signal timeframes a live broker can trail on, per broker. Trailing is replayed
-#: bar by bar (a bar counts as closed at ``open + length``) and the live manager
-#: wakes at UTC-aligned bar boundaries, so only timeframes whose bars the broker
-#: stamps on UTC-aligned boundaries qualify. Alpaca stamps equity daily bars at
-#: New-York midnight (05:00Z/04:00Z), so ``1d`` would trail a session late versus
-#: replay; ``4h``/``1w`` are not served by its market-data adapter at all. Proper
-#: session-aligned daily trailing is a follow-up. A broker without an entry here
-#: trails on no timeframe.
-LIVE_TRAILING_TIMEFRAMES_BY_BROKER: dict[str, frozenset[str]] = {
-    "alpaca": frozenset({"1m", "5m", "15m", "30m", "1h"}),
-}
-
 #: Modes at least one live broker executes. This is NOT a gate for trading a
 #: signal — it only bounds what a deployment may request before its account's
 #: broker is known (model validation). Every later stage validates per broker.
-LIVE_ANY_BROKER_TRAILING_MODES: frozenset[str] = frozenset().union(
-    *LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER.values()
-)
+#: Computed lazily from the broker registry (see ``__getattr__`` below).
+LIVE_ANY_BROKER_TRAILING_MODES: frozenset[str]
 
 #: Modes ``RiskEngine.apply_trailing_stop`` can execute. This is the engine's
 #: own executable set (a backstop behind the per-path gates), not a path's.
@@ -235,6 +213,49 @@ def validate_trailing_percent(trailing_cfg: dict[str, Any], *, context: str) -> 
     return percent
 
 
+def _broker_registry():
+    """The broker registry, imported lazily to keep ``shared`` import-light."""
+    from live_runner.brokers import BROKERS, find_broker_spec
+
+    return BROKERS, find_broker_spec
+
+
+def _live_supported_trailing_modes_by_broker() -> dict[str, frozenset[str]]:
+    brokers, _find = _broker_registry()
+    return {name: spec.trailing_modes for name, spec in brokers.items()}
+
+
+def _live_trailing_timeframes_by_broker() -> dict[str, frozenset[str]]:
+    brokers, _find = _broker_registry()
+    # A broker that trails on no timeframe has no entry, as before.
+    return {
+        name: spec.trailing_timeframes
+        for name, spec in brokers.items()
+        if spec.trailing_timeframes
+    }
+
+
+def _live_any_broker_trailing_modes() -> frozenset[str]:
+    return frozenset().union(*_live_supported_trailing_modes_by_broker().values())
+
+
+def __getattr__(name: str) -> Any:
+    """Per-broker fact tables, resolved from ``live_runner.brokers`` on access.
+
+    These names used to be module constants; they are now computed from the
+    broker registry so the facts have exactly one definition. Module-level
+    ``from shared.trailing import ...`` keeps working because the import
+    system falls back to this hook.
+    """
+    if name == "LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER":
+        return _live_supported_trailing_modes_by_broker()
+    if name == "LIVE_TRAILING_TIMEFRAMES_BY_BROKER":
+        return _live_trailing_timeframes_by_broker()
+    if name == "LIVE_ANY_BROKER_TRAILING_MODES":
+        return _live_any_broker_trailing_modes()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def live_supported_trailing_modes(
     broker: Any,
     *,
@@ -250,10 +271,12 @@ def live_supported_trailing_modes(
     """
     if supports_stop_amendment is not True:
         return LIVE_BASELINE_TRAILING_MODES
+    _brokers, find_broker_spec = _broker_registry()
     normalized = str(broker or "").strip().lower()
-    return LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER.get(
-        normalized, LIVE_BASELINE_TRAILING_MODES
-    )
+    spec = find_broker_spec(normalized)
+    if spec is None:
+        return LIVE_BASELINE_TRAILING_MODES
+    return spec.trailing_modes
 
 
 class _AnyBroker:
@@ -290,7 +313,7 @@ def _validate_trailing_mode_for_stage(
     if broker is ANY_BROKER:
         mode = validate_trailing_mode(
             value,
-            supported=LIVE_ANY_BROKER_TRAILING_MODES,
+            supported=_live_any_broker_trailing_modes(),
             context=context,
         )
     else:
@@ -432,8 +455,12 @@ def validate_live_deployment_trailing_mode(
 
 def live_trailing_timeframes(broker: Any) -> frozenset[str]:
     """Signal timeframes the live path can trail on for one broker (fail closed: none)."""
+    _brokers, find_broker_spec = _broker_registry()
     normalized = str(broker or "").strip().lower()
-    return LIVE_TRAILING_TIMEFRAMES_BY_BROKER.get(normalized, frozenset())
+    spec = find_broker_spec(normalized)
+    if spec is None:
+        return frozenset()
+    return spec.trailing_timeframes
 
 
 def validate_live_trailing_timeframe(
