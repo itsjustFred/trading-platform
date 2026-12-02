@@ -329,7 +329,22 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   more than one filled lot is open the runner emits one targeted exit per
   lot (`exit_target_signal_id` names the entry it closes), so a hedging
   broker can pin each close to the position its entry opened and a netting
-  broker still nets the aggregate. Anything else — 0, negatives,
+  broker still nets the aggregate. On a *proven-hedging* cTrader account
+  (`account_type() == "hedged"` - unreadable or anything else keeps the
+  netted shape) **every** filled lot gets a targeted exit, a single lot
+  included (#422): an untargeted close on a hedging book cannot prove which
+  position is its own, so `prepare_exit_intent_order` refuses it with
+  `NothingToExitError` and writes a durable
+  `ledger_reconciliation_required` flag with cause
+  `lot_position_unresolved` rather than size off "the single row on the
+  symbol" - which on a shared hedged book can be a sibling deployment's
+  position. A targeted exit whose position cannot be resolved the same way
+  (entry's position gone or ambiguous) is refused and flagged identically;
+  a genuinely flat deployment's stray exit signal still ignores quietly.
+  A resolved pinned exit reserves quantity only against other deployments'
+  working exits pinned to the SAME broker `position_id` - a sibling's
+  working exit on its own position is irrelevant to this close - and the
+  daemon never stamps an unpinned `position_id` on a hedging book. Anything else — 0, negatives,
   non-integers, booleans, or values above 5 — fails closed: **entries are
   disabled for the deployment but exits keep flowing** — a bad cap must
   never suppress an exit on an open position. Open positions are counted
@@ -347,8 +362,14 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   capped at the engine maximum of 5. If the ledger, the broker's
   working-order list or its positions cannot be read, entries fail closed
   the same way — exits still evaluate; if the per-lot ledger cannot be
-  read, exits fall back to a single untargeted close (a hedging broker
-  then refuses the ambiguous close rather than guess).
+  read, exits fall back to a single untargeted close (on a hedging account
+  that close is then refused and flagged `lot_position_unresolved`, as
+  above, rather than guess which position it is). The #382 orphan guard —
+  every open lot of a multi-lot symbol must resolve 1:1 to its own broker
+  position before entries are allowed — extends on a proven-hedging book to
+  single-lot symbols another position-holding deployment on the same
+  account also covers (#422): a lone lot whose position vanished must not
+  go undetected just because FIFO cannot misattribute it.
   **Account-shape refusals (cap > 1):** the cap above 1 is refused —
   entries disabled, exits still evaluated — on Alpaca accounts until
   #350 lands (a netted book cannot prove a per-lot exit against

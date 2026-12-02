@@ -1265,6 +1265,260 @@ def test_untargeted_pending_exit_blocks_targeted_exit(monkeypatch):
     )
 
 
+# ── #422: on a proven-hedging book an exit is pinned or refused ─────────────
+
+
+class _HedgedAdapter:
+    """Adapter stand-in whose ``account_type`` proves a hedging book."""
+
+    def __init__(
+        self,
+        positions: list[dict[str, Any]],
+        *,
+        account_type: str | None = "hedged",
+        resolved_position_id: int | None = None,
+        working_ids: set[str] | None = None,
+    ) -> None:
+        self._positions = list(positions)
+        self._account_type = account_type
+        self._resolved = resolved_position_id
+        self._working_ids = set(working_ids or set())
+
+    async def account_type(self) -> str | None:
+        return self._account_type
+
+    async def get_positions(self) -> list[dict[str, Any]]:
+        return list(self._positions)
+
+    async def working_order_ids(self) -> set[str]:
+        return set(self._working_ids)
+
+    async def resolve_exit_position_target(self, symbol, entry_signal_id):
+        return self._resolved
+
+
+def _hedged_reconciliation_flags(monkeypatch) -> list[dict[str, Any]]:
+    """Capture ``flag_live_ledger_reconciliation`` writes on the daemon."""
+    import live_runner.daemon as daemon
+
+    flags: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        daemon,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flags.append(kwargs) or {},
+        raising=False,
+    )
+    return flags
+
+
+def _prepare_hedged_exit(
+    monkeypatch,
+    adapter: _HedgedAdapter,
+    deployment: LiveDeploymentConfig,
+    signal: LiveSignal,
+    *,
+    ledgers: dict[str, float] | None = None,
+    lots: list[dict[str, Any]] | None = None,
+    other_exits: list[dict[str, Any]] | None = None,
+):
+    """``prepare_order_with_risk`` for an exit on a hedging-book adapter."""
+    import live_runner.daemon as daemon
+    from live_runner.daemon import prepare_order_with_risk
+
+    monkeypatch.setattr(
+        daemon,
+        "get_account_net_filled_qty_by_deployment",
+        lambda _a, _s: dict(ledgers or {}),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_exit_orders",
+        lambda _d, _s: [],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_account_unfilled_exit_orders",
+        lambda _a, _s, **_k: list(other_exits or []),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_open_position_lots",
+        lambda _d, _s: list(lots or []),
+        raising=False,
+    )
+    return asyncio.run(prepare_order_with_risk(adapter, deployment, signal))
+
+
+def test_hedged_exit_whose_position_vanished_never_takes_a_siblings_row(
+    monkeypatch,
+):
+    """#422 NEW-1: A's ledger still holds the lot but its broker position is
+    gone, and B holds the only position on the symbol. The targeted exit
+    resolves to nothing, so it must be ignored and flagged - never sized
+    off B's row and never pinned to B's ``positionId``."""
+    from live_runner.exit_signals import NothingToExitError
+
+    flags = _hedged_reconciliation_flags(monkeypatch)
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}],
+        resolved_position_id=None,
+    )
+    signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
+
+    with pytest.raises(NothingToExitError):
+        _prepare_hedged_exit(
+            monkeypatch,
+            adapter,
+            deployment,
+            signal,
+            ledgers={deployment_id: 2.0, "dep-b": 3.0},
+            lots=[_lot("entry-a", qty=2.0)],
+        )
+
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+    assert flags[0]["symbol"] == "EURUSD"
+
+
+def test_hedged_untargeted_exit_never_falls_back_to_the_single_symbol_row(
+    monkeypatch,
+):
+    """#422 NEW-1: an untargeted exit on a hedging book cannot prove which
+    position is its own, so even a single broker row on the symbol is not
+    enough - it may be a sibling deployment's."""
+    from live_runner.exit_signals import NothingToExitError
+
+    flags = _hedged_reconciliation_flags(monkeypatch)
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}]
+    )
+    signal = _exit_only_sell(deployment_id)
+
+    with pytest.raises(NothingToExitError):
+        _prepare_hedged_exit(
+            monkeypatch,
+            adapter,
+            deployment,
+            signal,
+            ledgers={deployment_id: 2.0, "dep-b": 3.0},
+        )
+
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+
+
+def test_hedged_exit_with_nothing_of_its_own_is_ignored_without_a_flag(
+    monkeypatch,
+):
+    """Control: a flat deployment's exit on a hedged book is the ordinary
+    nothing-to-close ignore - no reconciliation flag for a non-event."""
+    from live_runner.exit_signals import NothingToExitError
+
+    flags = _hedged_reconciliation_flags(monkeypatch)
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}]
+    )
+    signal = _exit_only_sell(deployment_id)
+
+    with pytest.raises(NothingToExitError):
+        _prepare_hedged_exit(
+            monkeypatch,
+            adapter,
+            deployment,
+            signal,
+            ledgers={deployment_id: 0.0, "dep-b": 3.0},
+        )
+
+    assert flags == []
+
+
+def test_hedged_pinned_exit_ignores_other_positions_working_exits(monkeypatch):
+    """#422: a resolved pinned exit reserves only against working exits
+    pinned to the SAME position - a sibling's working exit on its own
+    position must neither shrink nor block this deployment's close."""
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [
+            {"symbol": "EURUSD", "qty": 2.0, "position_id": 10},
+            {"symbol": "EURUSD", "qty": 3.0, "position_id": 11},
+        ],
+        resolved_position_id=10,
+        working_ids={"exit-b"},
+    )
+    signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
+
+    prepared, qty = _prepare_hedged_exit(
+        monkeypatch,
+        adapter,
+        deployment,
+        signal,
+        ledgers={deployment_id: 2.0, "dep-b": 3.0},
+        lots=[_lot("entry-a", qty=2.0)],
+        other_exits=[
+            {
+                "signal_id": "exit-b",
+                "deployment_id": "dep-b",
+                "broker_order_id": "bo-exit-b",
+                "requested_qty": 3.0,
+                "filled_qty": 0.0,
+                "action": "sell",
+                "metadata": {"position_id": 11},
+            }
+        ],
+    )
+
+    assert qty == pytest.approx(2.0)
+    assert prepared.metadata["position_id"] == 10
+
+
+def test_hedged_pinned_exit_still_reserves_same_position_exits(monkeypatch):
+    """Control: a working exit pinned to the SAME position id still has its
+    unfilled quantity spoken for - the pin narrows the reservation, it does
+    not remove it."""
+    from live_runner.daemon import ExitInFlightError
+
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [
+            {"symbol": "EURUSD", "qty": 2.0, "position_id": 10},
+            {"symbol": "EURUSD", "qty": 3.0, "position_id": 11},
+        ],
+        resolved_position_id=10,
+        working_ids={"exit-same"},
+    )
+    signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
+
+    with pytest.raises(ExitInFlightError):
+        _prepare_hedged_exit(
+            monkeypatch,
+            adapter,
+            deployment,
+            signal,
+            ledgers={deployment_id: 2.0, "dep-b": 3.0},
+            lots=[_lot("entry-a", qty=2.0)],
+            other_exits=[
+                {
+                    "signal_id": "exit-same",
+                    "deployment_id": "dep-b",
+                    "broker_order_id": "bo-exit-same",
+                    "requested_qty": 2.0,
+                    "filled_qty": 0.0,
+                    "action": "sell",
+                    "metadata": {"position_id": 10},
+                }
+            ],
+        )
+
+
 # ── B-10: exposure fed to the risk engine is risk-at-stake in balance units ───
 
 def test_broker_exposure_estimate_is_risk_at_stake_in_balance_fraction_units():

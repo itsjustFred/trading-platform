@@ -2796,6 +2796,86 @@ def test_netted_ctrader_refusal_is_cap_scoped(tmp_path: Path) -> None:
     assert len(sent) == 1
 
 
+def test_hedged_ctrader_single_lot_exit_is_targeted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422: on a proven-hedging cTrader book EVERY strategy exit names its
+    lot - even a single open one - so the daemon can pin the close to the
+    position the entry opened instead of refusing on ambiguity or, worse,
+    sizing off a sibling deployment's row."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_entry_counts_by_symbol",
+        lambda deployment_id, working_order_ids=None, broker_held_symbols=None: {
+            "AAPL": 1
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_position_lots",
+        lambda deployment_id, symbol: _lots("entry-a"),
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _continuous_calendar_runner(
+        submit, path=path, module=_module_with(_exit_only_strategy)
+    )
+    deployment = _deployment()
+    sibling = _deployment(status="PAUSED")
+
+    asyncio.run(
+        runner.run_once(
+            [deployment, sibling],
+            {"acct-1": _CTraderFakeAdapter(acct_type="hedged")},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    assert sent[0].metadata["exit_target_signal_id"] == "entry-a"
+
+
+def test_netted_ctrader_single_lot_exit_stays_untargeted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 regression: a NETTED cTrader book keeps the untargeted single
+    exit - the per-lot pinning is hedged-only."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_entry_counts_by_symbol",
+        lambda deployment_id, working_order_ids=None, broker_held_symbols=None: {
+            "AAPL": 1
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_position_lots",
+        lambda deployment_id, symbol: _lots("entry-a"),
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _continuous_calendar_runner(
+        submit, path=path, module=_module_with(_exit_only_strategy)
+    )
+    deployment = _deployment()
+
+    asyncio.run(
+        runner.run_once(
+            [deployment],
+            {"acct-1": _CTraderFakeAdapter(acct_type="netted")},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert len(sent) == 1
+    assert "exit_target_signal_id" not in sent[0].metadata
+
+
 def test_entry_cancel_waits_on_the_account_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2853,12 +2933,19 @@ class _PositionMappingAdapter(FakeAdapter):
         *args: Any,
         mapping: dict[str, int | None] | None = None,
         resolver_error: Exception | None = None,
+        acct_type: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._mapping = dict(mapping or {})
         self._resolver_error = resolver_error
+        self._acct_type = acct_type
         self.resolver_calls: list[tuple[str, str]] = []
+
+    async def account_type(self) -> Any:
+        if isinstance(self._acct_type, Exception):
+            raise self._acct_type
+        return self._acct_type
 
     async def resolve_exit_position_target(
         self, symbol: str, entry_signal_id: str
@@ -3052,6 +3139,121 @@ def test_lot_position_map_skipped_for_single_lot_symbols(
     assert adapter.resolver_calls == []
     assert len(sent) == 1
     assert sent[0].symbol == "N2"
+
+
+def _shared_symbol_guard_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, Any]], Any, list[Any]]:
+    """Shared-symbol guard rig: one open lot on N1, counts below the cap."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    flags: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        runner_mod,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flags.append(kwargs) or {},
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_entry_counts_by_symbol",
+        lambda deployment_id, working_order_ids=None, broker_held_symbols=None: {
+            "N1": 1
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_position_lots",
+        _symbol_lots({"N1": ["entry-a"]}),
+    )
+    sent: list[Any] = []
+
+    async def submit(adapter: Any, deployment: LiveDeploymentConfig, signal: TradeSignal) -> str:
+        sent.append((deployment.id, signal))
+        return "submitted"
+
+    return flags, submit, sent
+
+
+def test_hedged_shared_symbol_single_lot_map_is_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 NEW-3: on a shared hedged symbol even ONE open lot must map onto
+    a broker position - a vanished position must not slip through just
+    because the deployment holds a single lot while a sibling also trades
+    the symbol."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    deployment_b = _deployment(symbols=["N1"], status="PAUSED")
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    # entry-a resolves to no open position: proven mismatch.
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+    assert flags[0]["symbol"] == "N1"
+    assert (str(deployment_a.id), "lot_position_map_mismatch:N1") in runner._reported
+
+
+def test_hedged_unshared_symbol_single_lot_map_is_not_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: the extended guard covers only symbols another deployment
+    also holds - a lone deployment's single lot keeps the #382 skip, so no
+    broker reads are spent proving the map."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+
+    asyncio.run(
+        runner.run_once(
+            [deployment_a],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert adapter.resolver_calls == []
+    assert flags == []
+    assert len(sent) == 1
+    assert sent[0][1].symbol == "N1"
+
+
+def test_netted_shared_symbol_single_lot_map_is_not_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: the shared-symbol extension is hedged-only - on a netted or
+    unproven book a single lot keeps the #382 skip (a netted position is
+    shared by design and resolves to no exclusive pin anyway)."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    deployment_b = _deployment(symbols=["N1"], status="PAUSED")
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="netted")
+
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert adapter.resolver_calls == []
+    assert flags == []
+    assert len(sent) == 1
+    assert sent[0][1].symbol == "N1"
 
 
 def test_retired_discord_deployments_are_never_evaluated(tmp_path: Path) -> None:
