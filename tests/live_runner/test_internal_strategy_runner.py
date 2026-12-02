@@ -231,6 +231,52 @@ def test_restart_reemits_identical_idempotency_key(tmp_path: Path) -> None:
     assert sent_a[0].metadata["idempotency_key"] == sent_b[0].metadata["idempotency_key"]
 
 
+def _run_one_entry(
+    tmp_path: Path, module: Any, deployment: LiveDeploymentConfig
+) -> list[TradeSignal]:
+    """Run the runner once over ``_entry_strategy``-shaped bars; return intents."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=module)
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+    return sent
+
+
+def test_emitted_entry_metadata_passes_the_unknown_level_keys_matcher(
+    tmp_path: Path,
+) -> None:
+    """N3: the internal runner is the only live entry producer, so its
+    ACTUAL emitted metadata - run through the real daemon conversion, not a
+    hand-built dict - must never trip the N08 matcher. Covers both emitted
+    shapes: resolved SL/TP and the fallback-stop/unbounded-TP variant."""
+    import live_runner.daemon as daemon
+    from risk.signal_levels import unknown_level_keys
+
+    deployment = _deployment()
+
+    sent = _run_one_entry(tmp_path, _module_with(_entry_strategy), deployment)
+    assert len(sent) == 1
+    live = daemon.trade_signal_to_live_signal(sent[0], deployment)
+    assert unknown_level_keys(live.metadata) == ()
+
+    def no_levels(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        return entries, exits, {}, []
+
+    sent = _run_one_entry(tmp_path, _module_with(no_levels), deployment)
+    assert len(sent) == 1
+    assert sent[0].metadata["internal_stop_source"] == "fallback_pct"
+    assert sent[0].metadata["take_profit_policy"]
+    live = daemon.trade_signal_to_live_signal(sent[0], deployment)
+    assert unknown_level_keys(live.metadata) == ()
+
+
 def test_signal_exit_becomes_reduce_only_exit_intent(tmp_path: Path) -> None:
     def strategy(df: pd.DataFrame, params: dict[str, Any]):
         entries = pd.Series(False, index=df.index)

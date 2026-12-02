@@ -46,6 +46,22 @@ The catalog builder reads the manifest store and writes `catalog.json`:
 python -m data_tools.catalog_builder -o "$TRADING_DATA_DIR/catalog.json"
 ```
 
+### Operations notes
+
+- **Rebuild the catalog after store changes.** The viewer's Data page peeks
+  `catalog.json` first and only falls back to a live manifest scan when the
+  catalog is absent or its fingerprint check fails. After bulk downloads or
+  layout migrations, rerun the builder above or the listing shows stale
+  ranges/rows. A stray `catalog.json` once landed in the host DATA_DIR from
+  a test run (#514); the pytest sandbox now refuses writes into the real
+  DATA_DIR, but if the Data page ever disagrees with `ohlcv/*/manifest.json`,
+  check the catalog's mtime first.
+- **The frontend is a built bundle.** `trading-frontend.service`
+  (`scripts/setup_services.sh`) serves `frontend/dist` statically via
+  `npx serve`. Pulling frontend changes is not enough — rebuild on deploy
+  (`cd frontend && npm ci && npm run build`) or the UI keeps serving the
+  stale bundle until the service restarts on new files.
+
 ## Universe provenance (point-in-time / survivorship bias)
 
 A symbol list resolved at run time says nothing about *when* its membership was
