@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import lzma
+import os
 import struct
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -567,6 +569,87 @@ def test_failed_validation_publishes_nothing(tmp_path):
     assert list(root.rglob("*.tmp")) == []
 
 
+def test_tmp_sibling_name_carries_owner_pid(tmp_path):
+    """``_tmp_owner_pid`` must keep recognising temps ``_tmp_sibling``
+    creates; a naming change that breaks the contract would let
+    ``_clean_stale_tmps`` delete a concurrent run's live temps (#488)."""
+    final = tmp_path / "EURUSD" / "EURUSD_M1.parquet"
+    final.parent.mkdir(parents=True)
+    tmp = pipeline._tmp_sibling(final, final.name + ".")
+    try:
+        assert pipeline._tmp_owner_pid(tmp) == os.getpid()
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_tmp_sibling_uses_the_shared_store_naming(tmp_path):
+    """``_tmp_sibling`` must name temps via ``ohlcv_store.temp_sibling`` so
+    the store and the pipeline share ONE publish-temp contract — a private
+    naming scheme is how orphan cleanup and the store's sweeps silently
+    diverge (#488 pre-mortem)."""
+    final = tmp_path / "EURUSD" / "EURUSD_M1.parquet"
+    final.parent.mkdir(parents=True)
+    tmp = pipeline._tmp_sibling(final, final.name + ".")
+    try:
+        assert tmp.name == ohlcv_store.temp_sibling(final).name
+        assert tmp.name.startswith(".")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_tmp_owner_pid_recognises_store_temp_names():
+    """``_TMP_PID_RE`` must extract the owner pid from the temp names
+    ``ohlcv_store`` actually writes, not just the pipeline's own — the
+    import-time assert and this test pin the shared naming contract so a
+    rename on either side cannot silently orphan live temps (#488)."""
+    pid = os.getpid()
+    for name in (
+        f".EURUSD_M1.parquet.{pid}.tmp",  # ohlcv_store.write_frame
+        f".manifest.json.{pid}.tmp",  # ohlcv_store.write_manifest
+    ):
+        assert pipeline._tmp_owner_pid(Path(name)) == pid
+
+
+def test_clean_stale_tmps_sweeps_dotfile_store_temps(tmp_path):
+    """``ohlcv_store`` names temps ``.<name>.<pid>.tmp`` — a leading dot.
+    ``_clean_stale_tmps`` must still match them or every orphaned store
+    temp accumulates forever (#488)."""
+    src = tmp_path / "dukascopy"
+    sym_dir = src / "EURUSD"
+    sym_dir.mkdir(parents=True)
+    store_tmp = sym_dir / ".EURUSD_M1.parquet.999999.deadbeef.tmp"
+    store_tmp.write_text("dead")
+    pipeline_tmp = sym_dir / f".EURUSD_M1.parquet.{os.getpid()}.abc.tmp"
+    pipeline_tmp.write_text("live")
+
+    removed = pipeline._clean_stale_tmps(src)
+
+    assert removed == 1
+    assert not store_tmp.exists()
+    assert pipeline_tmp.exists()
+
+
+def test_clean_stale_tmps_keeps_live_owner_temps(tmp_path):
+    """Stale-temp cleanup must not delete a concurrent run's in-flight
+    temps: names embed the owner pid and live pids are skipped (#488)."""
+    src = tmp_path / "dukascopy"
+    sym_dir = src / "EURUSD"
+    sym_dir.mkdir(parents=True)
+    live = sym_dir / f"EURUSD_M1.parquet.{os.getpid()}.abc123.tmp"
+    live.write_text("live")
+    dead = sym_dir / "EURUSD_M1.parquet.999999.deadbeef.tmp"
+    dead.write_text("dead")
+    manifest_live = src / f".manifest.json.{os.getpid()}.tmp"
+    manifest_live.write_text("live")
+
+    removed = pipeline._clean_stale_tmps(src)
+
+    assert removed == 1
+    assert live.exists()
+    assert manifest_live.exists()
+    assert not dead.exists()
+
+
 def test_incomplete_fetch_publishes_nothing(tmp_path):
     data = tmp_path / "data"
     root = ohlcv_store.source_dir(data, "dukascopy")
@@ -787,6 +870,49 @@ def test_every_canonical_symbol_has_a_store_asset_class():
         assert pipeline.asset_class_for(symbol), symbol
 
 
+def test_every_canonical_symbol_resolves_through_canonical_symbol():
+    """Each published canonical name must round-trip through the request-side
+    resolver, so the API never 400s a symbol the pipeline serves (#488)."""
+    for symbol in convert.CANONICAL_SYMBOLS:
+        assert convert.canonical_symbol(symbol) == symbol
+
+
+def test_canonical_names_map_to_unique_instrument_codes():
+    """``_resolve_symbol`` picks the first code for a canonical name, so each
+    canonical name must be served by exactly one Dukascopy instrument code —
+    otherwise a second spelling with a different price factor would silently
+    rescale bars."""
+    names = [name for name, _factor in convert.INSTRUMENTS.values()]
+    assert len(names) == len(set(names))
+    for name in names:
+        assert pipeline._resolve_symbol(name) is not None
+
+
+def test_exclusive_end_for_inclusive_bounds():
+    assert pipeline.exclusive_end_for_inclusive(None) is None
+    assert pipeline.exclusive_end_for_inclusive("") is None
+    assert pipeline.exclusive_end_for_inclusive("   ") is None
+    assert pipeline.exclusive_end_for_inclusive("2026-01-02") == "2026-01-03"
+
+
+def test_parse_date_normalizes_datetime_inputs():
+    """datetime is a date subclass; callers only ever mean the day (#488)."""
+    assert pipeline._parse_date(
+        datetime(2026, 1, 2, 13, 45, tzinfo=timezone.utc)
+    ) == date(2026, 1, 2)
+    assert pipeline._parse_date("2026-01-02T13:45:00") == date(2026, 1, 2)
+    assert pipeline.exclusive_end_for_inclusive(
+        datetime(2026, 1, 2, 13, 45, tzinfo=timezone.utc)
+    ) == "2026-01-03"
+    # Aware datetimes resolve to the UTC day, not the wall-clock day (#488).
+    assert pipeline._parse_date(
+        "2026-01-02T23:30:00+02:00"
+    ) == date(2026, 1, 2)
+    assert pipeline._parse_date(
+        "2026-01-03T00:30:00+02:00"
+    ) == date(2026, 1, 2)
+
+
 def test_index_symbol_gets_indices_asset_class(tmp_path):
     data = tmp_path / "data"
     root = ohlcv_store.source_dir(data, "dukascopy")
@@ -862,15 +988,21 @@ def test_late_arriving_day_is_picked_up_on_next_run(tmp_path):
     data = tmp_path / "data"
     root = ohlcv_store.source_dir(data, "dukascopy")
     raw = tmp_path / "raw"
-    start = date(2026, 12, 21)  # Monday; year-end window keeps empty days closed
-    days = _fixture_days(start, 7)  # Mon 21 .. Sun 27
-    sat = date(2026, 12, 26)  # Saturday: empty is acceptable
-    sun = date(2026, 12, 27)  # Sunday inside year-end: empty is acceptable
+    # Friday+Saturday window inside the served range: the pipeline refuses
+    # starts beyond the last complete UTC day (#488), so the dates are
+    # derived from it, not hardcoded. Saturday is always market-closed, so
+    # an empty Saturday is acceptable; Friday keeps the last published bar
+    # so the next run's ``[last_day, end)`` window still covers Saturday.
+    last_complete = pipeline.last_complete_utc_day()
+    sat = last_complete - timedelta(days=(last_complete.weekday() - 5) % 7)
+    fri = sat - timedelta(days=1)
+    end_exclusive = sat + timedelta(days=1)  # Sunday, exclusive
+    days = _fixture_days(fri, 2)  # Friday .. Saturday
     days[sat] = {"BID": None, "ASK": None}
-    days[sun] = {"BID": None, "ASK": None}
     fetcher = FakeFetcher(days)
     rep1 = pipeline.update_dataset(
-        data, symbols=["EURUSD"], start="2026-12-21", end="2026-12-28",
+        data, symbols=["EURUSD"], start=fri.isoformat(),
+        end=end_exclusive.isoformat(),
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep1.ok
@@ -879,7 +1011,7 @@ def test_late_arriving_day_is_picked_up_on_next_run(tmp_path):
     late = _fixture_days(sat, 1)[sat]
     days[sat] = late
     rep2 = pipeline.update_dataset(
-        data, symbols=["EURUSD"], end="2026-12-28",
+        data, symbols=["EURUSD"], end=end_exclusive.isoformat(),
         raw_dir=raw, fetcher=fetcher,
     )
     assert rep2.ok
@@ -1000,20 +1132,26 @@ def test_full_refuses_rebuild_below_coverage_floor(tmp_path, monkeypatch):
         )
 
 
-def test_start_after_manifest_last_is_rejected(tmp_path):
+def test_start_after_manifest_last_extends_fetch_over_gap(tmp_path):
+    """``start`` after the last published bar no longer fails the run: the
+    candle fetch extends back to the stored end so the gap is covered
+    (#488 review)."""
     data = tmp_path / "data"
     raw = tmp_path / "raw"
-    days = _fixture_days(date(2026, 11, 16), 3)
+    days = _fixture_days(date(2026, 11, 16), 5)
     fetcher = FakeFetcher(days)
     pipeline.update_dataset(
         data, symbols=["EURUSD"], start="2026-11-16", end="2026-11-19",
         raw_dir=raw, fetcher=fetcher,
     )
-    with pytest.raises(ValueError, match="start"):
-        pipeline.update_dataset(
-            data, symbols=["EURUSD"], start="2026-12-01", end="2026-12-05",
-            raw_dir=raw, fetcher=fetcher,
-        )
+    logs: list[str] = []
+    rep = pipeline.update_dataset(
+        data, symbols=["EURUSD"], start="2026-11-20", end="2026-11-22",
+        raw_dir=raw, fetcher=fetcher, log=logs.append,
+    )
+    assert rep.ok
+    assert any("extending the fetch back" in line for line in logs), logs
+    assert fetcher.calls[-1] == ("EURUSD", date(2026, 11, 18), date(2026, 11, 22))
 
 
 def test_stale_higher_tf_is_repaired_on_rerun(tmp_path):
@@ -1422,36 +1560,51 @@ def test_upload_never_sends_manifest_before_data(tmp_path):
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
-def test_download_subcommand_forwards_options(monkeypatch):
+def test_download_subcommand_removed():
+    """The legacy native download passthrough is gone; only ``update`` remains."""
     import data_tools.dukascopy.__main__ as cli
-    from data_tools.dukascopy import native
 
-    seen = {}
-
-    def fake_main():
-        seen["argv"] = list(__import__("sys").argv)
-
-    monkeypatch.setattr(native, "main", fake_main)
-    rc = cli.main(["download", "--symbols", "EURUSD", "--timeframes", "d1"])
-    assert rc == 0
-    assert seen["argv"] == [
-        "dukascopy-native", "--symbols", "EURUSD", "--timeframes", "d1"
-    ]
+    with pytest.raises(SystemExit):
+        cli.main(["download", "--symbols", "EURUSD"])
 
 
 def test_update_cli_failure_emits_alert(monkeypatch, tmp_path):
     import data_tools.dukascopy.__main__ as cli
+    from data_tools.dukascopy import pipeline
 
     alerts = []
     monkeypatch.setattr(cli, "_emit_alert", lambda msg, **kw: alerts.append(msg))
     monkeypatch.setattr(cli, "_alert_sink", lambda: None)
     monkeypatch.setattr(cli, "_close_alert_sink", lambda: None)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("pipeline exploded")
+
+    monkeypatch.setattr(pipeline, "update_dataset", _boom)
     # shared.constants must be imported so .env is loaded before alerts/upload.
     rc = cli.main(
-        ["update", "--data-dir", str(tmp_path / "ds2"), "--symbols", "NOTASYMBOL"]
+        ["update", "--data-dir", str(tmp_path / "ds2"), "--symbols", "EURUSD"]
     )
     assert rc == 1
     assert alerts
+
+
+def test_update_cli_rejects_unknown_symbols(tmp_path):
+    """``--symbols`` spellings the pipeline cannot serve fail at argument
+    parsing with the served list, not deep inside update_dataset (#488)."""
+    import data_tools.dukascopy.__main__ as cli
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(
+            [
+                "update",
+                "--data-dir",
+                str(tmp_path / "ds3"),
+                "--symbols",
+                "EURUSD,NOTASYMBOL",
+            ]
+        )
+    assert excinfo.value.code == 2
 
 
 # ─── foreign writers sharing the dukascopy source ────────────────────────────
@@ -1719,6 +1872,53 @@ def test_publish_keeps_foreign_symbol_entries(tmp_path):
     assert pipeline.verify_manifest(data) == []
 
 
+def test_update_dataset_scoped_fetch_params_match_viewer_key():
+    """``update_dataset`` honours the scope fields in ``SCOPED_FETCH_PARAMS``
+    (``timeframes`` selects candle/tick outputs; the side/merge fields are
+    signature-compatible no-ops and deliberately not scope), so
+    ``supports_scoped_fetch`` is True and the viewer's single-flight key
+    partitions requests by them. Removing a param here silently collapses
+    distinct scopes into one download (#488).
+    """
+    assert pipeline.supports_scoped_fetch() is True
+    params = inspect.signature(pipeline.update_dataset).parameters
+    for scoped in pipeline.SCOPED_FETCH_PARAMS:
+        assert scoped in params
+
+
+def test_rebuild_manifest_collapses_alias_keys(tmp_path):
+    """A stored manifest still keyed by a legacy alias merges into the
+    canonical symbol instead of keeping a second dataset entry (#488)."""
+    manifest = {
+        "NAS100": {
+            "files": {
+                "NAS100_M1.parquet": {"rows": 10},
+                "NAS100_H1.parquet": {"rows": 3},
+            },
+            "missing_days_bid": ["2024-01-02"],
+        },
+        "US100": {
+            "files": {
+                "US100_M1.parquet": {"rows": 5},
+                "NAS100_M1.parquet": {"rows": 999},
+            },
+            "missing_days_ask": ["2024-01-03"],
+        },
+    }
+
+    rebuilt = pipeline._rebuild_manifest(manifest, {})
+
+    assert set(rebuilt) == {"NAS100"}
+    entry = rebuilt["NAS100"]
+    assert "US100_M1.parquet" in entry["files"]
+    # The canonical entry wins on conflicting file keys; missing-day lists
+    # from both spellings are unioned.
+    assert entry["files"]["NAS100_M1.parquet"] == {"rows": 10}
+    assert entry["files"]["NAS100_H1.parquet"] == {"rows": 3}
+    assert entry["missing_days_bid"] == ["2024-01-02"]
+    assert entry["missing_days_ask"] == ["2024-01-03"]
+
+
 # ─── cutover guard ───────────────────────────────────────────────────────────
 
 
@@ -1790,3 +1990,1004 @@ def test_update_parser_accepts_bootstrap_flag():
         ["update", "--data-dir", "x", "--bootstrap"]
     )
     assert args.bootstrap is True
+
+
+# ─── symbol resolution / scoped-fetch capability ─────────────────────────────
+
+
+def _resolved(key: str):
+    inst = pipeline._resolve_symbol(key)
+    return None if inst is None else (inst.symbol, inst.code, inst.decimal_factor)
+
+
+def test_resolve_symbol_handles_aliases_and_codes():
+    """``_resolve_symbol`` must map every accepted spelling — canonical name,
+    legacy alias, feed code and registry display name — to the same
+    ``(symbol, code, factor)`` triple (#488)."""
+    assert _resolved("NAS100") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert _resolved("US100") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert _resolved("USTEC") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert _resolved("USATECHIDXUSD") == ("NAS100", "USATECHIDXUSD", 1000)
+    assert _resolved("USOIL") == ("CRUDE", "LIGHTCMDUSD", 1000)
+    assert _resolved("UKOIL") == ("BRENT", "BRENTCMDUSD", 1000)
+    assert _resolved("eurusd") == ("EURUSD", "EURUSD", 100000)
+    # The full feed registry resolves crosses the weekly-16 never served.
+    assert _resolved("EURGBP") is not None
+    assert _resolved("NOTASYMBOL") is None
+
+
+def test_supports_scoped_fetch_derives_from_update_dataset_signature():
+    """The capability must be derived from the signature, not hardcoded — a
+    constant ``False`` would silently keep collapsing scoped requests into
+    one single-flight key forever (#488)."""
+    params = inspect.signature(pipeline.update_dataset).parameters
+    expected = all(field in params for field in pipeline.SCOPED_FETCH_PARAMS)
+    assert pipeline.supports_scoped_fetch() is expected
+
+
+def test_update_dataset_kwargs_are_classified_scope_or_not():
+    """Every ``update_dataset`` kwarg must be classified: either it is in
+    ``SCOPED_FETCH_PARAMS`` (the viewer's single-flight key honours it) or
+    it is in this explicit non-scope list. A new kwarg that changes what is
+    fetched/published but is added without a decision here fails this test —
+    otherwise the viewer would coalesce requests that differ in it (#488).
+    """
+    params = set(inspect.signature(pipeline.update_dataset).parameters) - {
+        "data_root"
+    }
+    scoped = set(pipeline.SCOPED_FETCH_PARAMS)
+    non_scoped = {
+        # Identity/scope already carried by dedicated key fields.
+        "symbols", "start", "end", "timeframes",
+        # Ignored signature-compatibility fields: they cannot change what
+        # is fetched or published, so they must NOT split the
+        # single-flight key into redundant identical runs (#488 review).
+        "price_type", "merge_tick", "merge_s1",
+        # Execution controls that do not change what is fetched.
+        "full", "bootstrap", "raw_dir", "fetcher", "tick_fetcher",
+        "concurrency", "log",
+    }
+    # ``timeframes`` lives in both views: it is a SCOPED_FETCH_PARAM and a
+    # dedicated key field — counted once, as scoped.
+    assert params == scoped | non_scoped
+    assert not (scoped - {"timeframes"}) & (non_scoped - {"timeframes"})
+
+
+def test_genesis_spelling_known_rejects_passthrough_spellings():
+    """Spellings with no explicit alias-map entry are not "known": a new
+    timeframe must add both map directions or requests in the genesis
+    spelling would be refused while the pipeline serves them (#488)."""
+    assert convert.genesis_spelling_known("1h") is True
+    assert convert.genesis_spelling_known("h1") is True
+    assert convert.genesis_spelling_known("2h") is False
+    assert convert.genesis_spelling_known("mn1") is True
+    assert convert.genesis_spelling_known("tick") is True
+    assert convert.genesis_spelling_known("") is False
+
+
+# ─── end-date clamping ───────────────────────────────────────────────────────
+
+
+def test_update_dataset_clamps_end_to_last_complete_day(tmp_path):
+    """An end at or beyond today must not reach the fetch window: today's
+    bi5 files are unpublished, so the exclusive end clamps to today UTC
+    (covering through the last complete day) (#488)."""
+    data = tmp_path / "data"
+    today = datetime.now(UTC).date()
+    last_complete = today - timedelta(days=1)
+    # Fixture covers the last complete day; a clamped run fetches it, an
+    # unclamped one would also ask for today and hit a market gap.
+    days = _fixture_days(last_complete - timedelta(days=2), 3)
+    fetcher = FakeFetcher(days)
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start=(last_complete - timedelta(days=2)).isoformat(),
+        end=(today + timedelta(days=30)).isoformat(),
+        raw_dir=tmp_path / "raw",
+        fetcher=fetcher,
+    )
+    assert rep.ok
+    # The fetch window never extends past today (exclusive).
+    for _symbol, _start, end in fetcher.calls:
+        assert end <= today
+
+
+def test_update_dataset_rejects_start_after_last_complete_day(tmp_path):
+    """A start beyond the last complete UTC day can never be served; it
+    fails loudly instead of producing an empty window (#488)."""
+    data = tmp_path / "data"
+    future_start = (
+        datetime.now(UTC).date() + timedelta(days=10)
+    ).isoformat()
+    fetcher = FakeFetcher({})
+    with pytest.raises(ValueError, match="last complete UTC day"):
+        pipeline.update_dataset(
+            data,
+            symbols=["EURUSD"],
+            start=future_start,
+            raw_dir=tmp_path / "raw",
+            fetcher=fetcher,
+        )
+
+
+def test_update_dataset_clamps_end_of_today(tmp_path):
+    """``end`` equal to today (exclusive) already means "through yesterday";
+    the clamp must leave that untouched rather than shrinking it (#488)."""
+    data = tmp_path / "data"
+    today = datetime.now(UTC).date()
+    last_complete = today - timedelta(days=1)
+    days = _fixture_days(last_complete - timedelta(days=1), 2)
+    fetcher = FakeFetcher(days)
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start=(last_complete - timedelta(days=1)).isoformat(),
+        end=today.isoformat(),
+        raw_dir=tmp_path / "raw",
+        fetcher=fetcher,
+    )
+    assert rep.ok
+
+
+def test_update_dataset_dedupes_alias_spellings_of_one_symbol(tmp_path):
+    """``US100`` and ``NAS100`` name the same dataset; a request listing both
+    must fetch it once, not twice (#488)."""
+    data = tmp_path / "data"
+    raw = tmp_path / "raw"
+    days = _fixture_days(date(2026, 11, 16), 3)
+    fetcher = FakeFetcher(days)
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["NAS100", "US100"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+    )
+    assert rep.ok
+    assert len(fetcher.calls) == 1
+    assert {entry.symbol for entry in rep.symbols} == {"NAS100"}
+
+
+# ─── Scoped timeframes, tick data and the full instrument registry ──────────
+
+
+def _encode_ticks(
+    records: list[tuple[int, int, int, float, float]],
+) -> bytes:
+    """Compressed hourly tick payload: ``>3i2f`` = (ms, ask, bid, ask_vol, bid_vol)."""
+    buf = b"".join(struct.pack(">3i2f", *r) for r in records)
+    return lzma.compress(buf)
+
+
+def _tick_records(n: int = 4, *, base: int = 110000) -> list[tuple[int, int, int, float, float]]:
+    """``n`` synthetic ticks 1s apart inside the hour; ask 10 ticks above bid."""
+    return [
+        (i * 1000, base + 10 + i, base + i, 1.5, 2.5) for i in range(n)
+    ]
+
+
+def _write_tick_hour(
+    raw_dir: Path, duk: str, day: date, hour: int, payload: bytes | None
+) -> None:
+    path = (
+        raw_dir
+        / duk
+        / "ticks"
+        / f"{day.year:04d}"
+        / f"{day.month:02d}"
+        / f"{day.day:02d}"
+        / f"{hour:02d}.bi5"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload if payload is not None else b"")
+
+
+class FakeTickFetcher:
+    """Writes fixture tick hours into the raw cache like ``fetch_tick_range``."""
+
+    def __init__(self, hours: dict[tuple[date, int], bytes | None]):
+        self.hours = hours
+        self.calls: list[tuple[str, date, date]] = []
+        self.fail_urls: list[str] = []
+
+    def __call__(self, raw_dir: Path, symbol: str, start: date, end: date) -> FetchStats:
+        self.calls.append((symbol, start, end))
+        st = FetchStats()
+        day = start
+        while day < end:
+            for hour in range(24):
+                payload = self.hours.get((day, hour))
+                if payload is None and (day, hour) not in self.hours:
+                    continue
+                _write_tick_hour(raw_dir, symbol, day, hour, payload)
+                if payload:
+                    st.ok += 1
+                else:
+                    st.empty += 1
+            day += timedelta(days=1)
+        st.failed = list(self.fail_urls)
+        return st
+
+
+def _tick_fixture(start: date, ndays: int, *, duk: str = "EURUSD") -> dict:
+    """Tick payloads for a few hours of each day (the rest stay absent)."""
+    hours: dict[tuple[date, int], bytes] = {}
+    for i in range(ndays):
+        day = start + timedelta(days=i)
+        for hour in (0, 12):
+            hours[(day, hour)] = _encode_ticks(_tick_records())
+    return hours
+
+
+def test_normalize_timeframes_splits_candle_and_tick_scope():
+    candle, tick = pipeline._normalize_timeframes(None)
+    assert tick == frozenset()
+    assert candle == frozenset(convert.TIMEFRAMES)
+
+    candle, tick = pipeline._normalize_timeframes(["m1", "m30", "mn1"])
+    assert candle == frozenset({"M1", "M30", "MN1"})
+    assert tick == frozenset()
+
+    candle, tick = pipeline._normalize_timeframes("tick,s1")
+    assert candle == frozenset()
+    assert tick == frozenset({"TICK", "S1"})
+
+    # Genesis and platform spellings name the same scope.
+    assert pipeline._normalize_timeframes("w1") == (
+        frozenset({"W1"}),
+        frozenset(),
+    )
+    assert pipeline._normalize_timeframes("1w") == (
+        frozenset({"W1"}),
+        frozenset(),
+    )
+
+    with pytest.raises(ValueError, match="unknown Dukascopy timeframe"):
+        pipeline._normalize_timeframes("2h")
+
+
+def test_fingerprint_normalizes_nan_payloads():
+    """IEEE-754 NaNs carry payload bits; a foreign writer's NaN must hash the
+    same as the pipeline's canonical one or every incremental run would see a
+    spurious diff and rewrite the file (#489 review)."""
+    ts = pd.to_datetime(["2026-01-05 00:00:00"], utc=True)
+    payload_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0]
+    assert np.isnan(payload_nan)
+    base = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "open": [payload_nan],
+            "close": [1.5],
+            "low": [1.4],
+            "high": [1.6],
+            "volume": [10.0],
+        }
+    )
+    canonical = base.copy()
+    canonical["open"] = [np.nan]
+    assert pipeline._fingerprint(base) == pipeline._fingerprint(canonical)
+
+    changed = canonical.copy()
+    changed.loc[0, "close"] = 1.55
+    assert pipeline._fingerprint(changed) != pipeline._fingerprint(canonical)
+
+
+def test_decode_tick_hour_builds_two_sided_frames():
+    hour = datetime(2026, 11, 16, 10, tzinfo=UTC)
+    bid, ask = convert.decode_tick_hour(
+        lzma.decompress(_encode_ticks(_tick_records())), hour, FACTOR
+    )
+    assert len(bid) == len(ask) == 4
+    assert bid["timestamp"].iloc[0] == hour
+    # bid_raw/base prices land on the same instants for both sides.
+    pd.testing.assert_series_equal(
+        bid["timestamp"].reset_index(drop=True),
+        ask["timestamp"].reset_index(drop=True),
+        check_names=False,
+    )
+    assert bid["open"].iloc[0] == pytest.approx(1.1)
+    assert ask["open"].iloc[0] == pytest.approx(1.1001)
+
+
+def test_tick_frames_produce_tick_and_s1():
+    hour = datetime(2026, 11, 16, 10, tzinfo=UTC)
+    bid, ask = convert.decode_tick_hour(
+        lzma.decompress(_encode_ticks(_tick_records())), hour, FACTOR
+    )
+    frames = convert.tick_frames(bid, ask)
+    tick = frames["TICK"]
+    assert {"bid_open", "ask_open", "bid_volume", "ask_volume"} <= set(tick.columns)
+    assert len(tick) == 4
+    s1 = frames["S1"]
+    # Four ticks one second apart collapse into per-second bars.
+    assert len(s1) == 4
+    assert s1["timestamp"].is_monotonic_increasing
+
+
+def test_mn1_and_m30_resample_from_m1():
+    # Bars every 30 minutes across a month boundary exercise both new rules.
+    ts = pd.Timestamp("2026-01-30 00:00", tz="UTC")
+    rows = [
+        {
+            "timestamp": ts + pd.Timedelta(minutes=30 * i),
+            "open": 1.1,
+            "high": 1.2,
+            "low": 1.0,
+            "close": 1.15,
+            "volume": 1.0,
+        }
+        for i in range(96 * 3)
+    ]
+    side = pd.DataFrame(rows)
+    side["timestamp"] = pd.to_datetime(side["timestamp"], utc=True)
+    frames = convert.frames_for(side, side, tfs=("M30", "MN1"))
+    m30 = frames["M30"]
+    assert (pd.to_datetime(m30["timestamp"], utc=True).dt.minute % 30 == 0).all()
+    mn1 = frames["MN1"]
+    labels = pd.to_datetime(mn1["timestamp"], utc=True)
+    assert (labels == labels.dt.normalize()).all()
+    assert (labels.dt.day == 1).all()
+    assert labels.dt.month.tolist() == [1, 2]
+
+
+def test_store_mn1_token_roundtrip(tmp_path):
+    from shared.constants import STORE_TIMEFRAMES
+
+    assert "mn1" in STORE_TIMEFRAMES
+    assert ohlcv_store.tf_token("mn1") == "MN1"
+    assert ohlcv_store.platform_timeframe("MN1") == "mn1"
+    path = ohlcv_store.data_path(tmp_path, "dukascopy", "EURUSD", "mn1")
+    assert path.name == "EURUSD_MN1.parquet"
+
+
+def test_instruments_registry_resolves_full_feed():
+    from data_tools.dukascopy import instruments
+
+    registry = instruments.registry()
+    assert len(registry) > 1500
+    symbols = [inst.symbol for inst in registry]
+    assert len(symbols) == len(set(symbols))
+
+    eurusd = instruments.resolve("EURUSD")
+    assert eurusd is not None
+    assert eurusd.code == "EURUSD"
+    assert eurusd.asset_class == "forex"
+    assert eurusd.decimal_factor == 100000
+
+    # Weekly-16 canonical names and legacy aliases still resolve.
+    assert instruments.resolve("US100").symbol == "NAS100"  # noqa: SLF001
+    assert instruments.canonical_symbol("USOIL") == "CRUDE"
+    # Display-name and feed-code spellings resolve for non-weekly instruments.
+    aapl = instruments.resolve("AAPL.US/USD")
+    assert aapl is not None
+    assert aapl.symbol == "AAPLUSUSD"
+    assert aapl.asset_class == "equity"
+    assert instruments.resolve("NOSUCHSYM") is None
+
+
+def test_instruments_registry_decimal_factors_are_exact_powers_of_ten():
+    """``convert._price_decimals`` requires the factor to be an exact power
+    of ten; the JSON stores some as floats like ``999999.9999999999`` and an
+    ``int()`` read truncates them to a non-power-of-ten that makes every
+    download for those instruments fail (#488 review)."""
+    from data_tools.dukascopy import instruments
+
+    powers_of_ten = {10**k for k in range(10)}
+    for inst in instruments.registry():
+        factor = inst.decimal_factor
+        assert factor in powers_of_ten, (
+            f"{inst.code} ({inst.symbol}) decimal_factor {factor!r} is not an "
+            "exact power of ten"
+        )
+
+    # The five instruments whose JSON factor is 999999.9999999999 must
+    # resolve to 1000000, not the truncated 999999.
+    for code in ("AUDCNH", "CZKTHB", "CZKTRY", "MXNCZK", "MXNTHB"):
+        inst = instruments.resolve(code)
+        assert inst is not None, code
+        assert inst.decimal_factor == 1000000, (code, inst.decimal_factor)
+
+
+def test_registry_rejects_non_power_of_ten_decimal_factor(tmp_path, monkeypatch):
+    """``convert._price_decimals`` refuses any factor that is not an exact
+    power of ten, so a registry entry like ``12345`` would build fine and
+    then fail every download for that instrument; the registry must reject
+    it at build time (#489 review)."""
+    import json
+
+    from data_tools.dukascopy import instruments
+
+    bad = tmp_path / "instruments.json"
+    bad.write_text(
+        json.dumps({"EURUSD": {"name": "Euro/US Dollar", "decimal_factor": 12345}})
+    )
+    monkeypatch.setattr(instruments, "INSTRUMENTS_JSON", bad)
+    instruments.registry.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="decimal_factor"):
+            instruments.registry()
+    finally:
+        instruments.registry.cache_clear()
+
+
+def test_registry_rejects_sub_unit_decimal_factor(tmp_path, monkeypatch):
+    """A ``decimal_factor`` below 1 rounds to 0 (or a wrong power of ten)
+    and would silently rescale every raw price; the registry must refuse
+    it at build time instead (#488 pre-mortem)."""
+    import json
+
+    from data_tools.dukascopy import instruments
+
+    bad = tmp_path / "instruments.json"
+    bad.write_text(
+        json.dumps({"EURUSD": {"name": "Euro/US Dollar", "decimal_factor": 0.4}})
+    )
+    monkeypatch.setattr(instruments, "INSTRUMENTS_JSON", bad)
+    instruments.registry.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="decimal_factor"):
+            instruments.registry()
+    finally:
+        instruments.registry.cache_clear()
+
+
+def test_scoped_candle_run_publishes_only_requested_timeframes(tmp_path):
+    """``timeframes=["m1","m30"]`` writes M1+M30 and nothing else; a later
+    differently-scoped run keeps the earlier files' manifest entries."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days = _fixture_days(date(2026, 11, 16), 3)
+    fetcher = FakeFetcher(days)
+
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1", "m30"],
+    )
+    assert rep.ok
+    files = sorted(p.name for p in (root / "EURUSD").glob("*.parquet"))
+    assert files == ["EURUSD_M1.parquet", "EURUSD_M30.parquet"]
+
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert set(manifest["EURUSD"]["files"]) == {
+        "EURUSD_M1.parquet",
+        "EURUSD_M30.parquet",
+    }
+
+    # A second run scoped to m5 must not drop the M30 manifest entry.
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m5"],
+    )
+    assert rep2.ok
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert "EURUSD_M30.parquet" in manifest["EURUSD"]["files"]
+    assert "EURUSD_M5.parquet" in manifest["EURUSD"]["files"]
+    assert (root / "EURUSD" / "EURUSD_M30.parquet").exists()
+
+
+def test_tick_download_publishes_monthly_segments(tmp_path):
+    """``timeframes=["tick","s1"]`` fetches hourly tick files and writes
+    ``<SYM>_<TF>_<YYYY>_<MM>.parquet`` segments — never a candle fetch."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    start = date(2026, 11, 16)
+    tick_hours = _tick_fixture(start, 3)
+    tick_fetcher = FakeTickFetcher(tick_hours)
+    candle_fetcher = FakeFetcher({})
+
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=candle_fetcher,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick", "s1"],
+    )
+    assert rep.ok
+    # Tick scope never touches the daily candle fetcher.
+    assert candle_fetcher.calls == []
+    assert tick_fetcher.calls == [("EURUSD", start, date(2026, 11, 19))]
+
+    tick_path = root / "EURUSD" / "EURUSD_TICK_2026_11.parquet"
+    s1_path = root / "EURUSD" / "EURUSD_S1_2026_11.parquet"
+    assert tick_path.exists()
+    assert s1_path.exists()
+
+    tick = pd.read_parquet(tick_path)
+    assert {"bid_open", "ask_open", "bid_volume", "ask_volume"} <= set(tick.columns)
+    assert tick["timestamp"].is_monotonic_increasing
+    assert tick["timestamp"].iloc[0] >= pd.Timestamp("2026-11-16", tz="UTC")
+    assert tick["timestamp"].iloc[-1] < pd.Timestamp("2026-11-19", tz="UTC")
+
+    manifest = json.loads((root / "manifest.json").read_text())
+    entry = manifest["EURUSD"]
+    assert entry["asset_class"] == "forex"
+    assert entry["dukascopy_symbol"] == "EURUSD"
+    assert "EURUSD_TICK_2026_11.parquet" in entry["files"]
+    assert "EURUSD_S1_2026_11.parquet" in entry["files"]
+    assert pipeline.verify_manifest(data) == []
+
+    # Identical rerun is a no-op. Tick scopes require an explicit start
+    # date, so the rerun repeats the same window rather than omitting it.
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=candle_fetcher,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick", "s1"],
+    )
+    (sym,) = rep2.symbols
+    assert sym.status == "up-to-date"
+
+
+def test_tick_scope_requires_an_explicit_start(tmp_path):
+    """A tick/s1 request without ``start`` would fetch every hourly tick
+    file since the instrument's first tick — years of data. The pipeline
+    refuses it loudly; candle scopes keep the incremental default (#488
+    review)."""
+    data = tmp_path / "data"
+    raw = tmp_path / "raw"
+    tick_fetcher = FakeTickFetcher({})
+
+    for scope in (["tick"], ["s1"], ["tick", "s1"], "tick,s1"):
+        with pytest.raises(ValueError, match="explicit start date"):
+            pipeline.update_dataset(
+                data,
+                symbols=["EURUSD"],
+                end="2026-11-19",
+                raw_dir=raw,
+                tick_fetcher=tick_fetcher,
+                timeframes=scope,
+            )
+    assert tick_fetcher.calls == []
+
+    # Candle-only scopes are unaffected: no start still means incremental.
+    candle_fetcher = FakeFetcher(_fixture_days(date(2026, 11, 16), 3))
+    pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=candle_fetcher,
+        timeframes=["m1"],
+    )
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=candle_fetcher,
+        timeframes=["m1"],
+    )
+    assert rep.ok
+
+
+def test_tick_scoped_run_preserves_rows_outside_fetch_window(tmp_path):
+    """Extending tick coverage refetches only the requested window; rows
+    outside ``[start, end)`` in a touched month segment survive."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    tick_hours = _tick_fixture(date(2026, 11, 16), 4)
+    tick_fetcher = FakeTickFetcher(tick_hours)
+
+    pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-16",
+        end="2026-11-20",
+        raw_dir=raw,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick"],
+    )
+    first = pd.read_parquet(root / "EURUSD" / "EURUSD_TICK_2026_11.parquet")
+    first_last = first["timestamp"].iloc[-1]
+
+    # Second run only refetches the last day; earlier ticks must remain.
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-11-19",
+        end="2026-11-20",
+        raw_dir=raw,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick"],
+    )
+    assert rep.ok
+    second = pd.read_parquet(root / "EURUSD" / "EURUSD_TICK_2026_11.parquet")
+    kept = second[second["timestamp"] < pd.Timestamp("2026-11-19", tz="UTC")]
+    pd.testing.assert_frame_equal(
+        kept.reset_index(drop=True),
+        first[first["timestamp"] < pd.Timestamp("2026-11-19", tz="UTC")].reset_index(
+            drop=True
+        ),
+        check_dtype=False,
+    )
+    assert second["timestamp"].iloc[-1] >= first_last
+
+
+def test_tick_scope_allows_non_adjacent_months(tmp_path):
+    """Tick/S1 monthly segments are independent files: a later window that
+    does not overlap stored tick data fetches only itself instead of
+    failing the run on the gap (#488 review)."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    hours = {
+        **_tick_fixture(date(2026, 1, 5), 3),
+        **_tick_fixture(date(2026, 6, 1), 3),
+    }
+    tick_fetcher = FakeTickFetcher(hours)
+
+    rep1 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-05",
+        end="2026-01-08",
+        raw_dir=raw,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick"],
+    )
+    assert rep1.ok
+    jan_path = root / "EURUSD" / "EURUSD_TICK_2026_01.parquet"
+    assert jan_path.exists()
+    jan_bytes = jan_path.read_bytes()
+
+    # June does not touch January's segment and must not fail on the gap.
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-06-01",
+        end="2026-06-04",
+        raw_dir=raw,
+        tick_fetcher=tick_fetcher,
+        timeframes=["tick"],
+    )
+    assert rep2.ok
+    # "Fetches only itself" means the June run issues exactly one tick
+    # fetch for the June window — no backward extension into January, which
+    # would cost months of hourly bi5 files (#488 review).
+    assert tick_fetcher.calls == [
+        ("EURUSD", date(2026, 1, 5), date(2026, 1, 8)),
+        ("EURUSD", date(2026, 6, 1), date(2026, 6, 4)),
+    ]
+    jun_path = root / "EURUSD" / "EURUSD_TICK_2026_06.parquet"
+    assert jun_path.exists()
+
+    assert jan_path.read_bytes() == jan_bytes
+    jan = pd.read_parquet(jan_path)
+    assert jan["timestamp"].iloc[-1] < pd.Timestamp("2026-02-01", tz="UTC")
+    assert pipeline.verify_manifest(data) == []
+
+
+def test_candle_scope_extends_fetch_to_cover_gap(tmp_path):
+    """A requested start after the last published bar used to fail the run.
+    Candle frames merge across the whole window, so the fetch now extends
+    back to the stored end — filling the gap — and logs the extension
+    (#488 review)."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+
+    # First publish: Mon 2026-01-05 .. Fri 2026-01-09.
+    days = _fixture_days(date(2026, 1, 5), 5)
+    fetcher = FakeFetcher(days)
+    rep1 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-05",
+        end="2026-01-10",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1"],
+    )
+    assert rep1.ok
+
+    # Second request starts Mon 2026-01-19 — two weekends past the stored
+    # end. The gap week (Jan 12-16) must be fetched too or the M1 frame
+    # would publish across a hole.
+    gap_days = {}
+    for chunk in (
+        _fixture_days(date(2026, 1, 9), 1),  # stored end day is refetched
+        _fixture_days(date(2026, 1, 11), 1),  # Sunday: FX opens ~22:00 UTC
+        _fixture_days(date(2026, 1, 12), 5),
+        _fixture_days(date(2026, 1, 18), 1),  # second Sunday
+        _fixture_days(date(2026, 1, 19), 3),
+    ):
+        gap_days.update(chunk)
+    fetcher2 = FakeFetcher(gap_days)
+    logs: list[str] = []
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-19",
+        end="2026-01-22",
+        raw_dir=raw,
+        fetcher=fetcher2,
+        timeframes=["m1"],
+        log=logs.append,
+    )
+    assert rep2.ok
+    assert any("extending the fetch back" in line for line in logs), logs
+    # The fetch really covered the gap: it started at the stored end
+    # (2026-01-09), not at the requested 2026-01-19.
+    assert fetcher2.calls == [("EURUSD", date(2026, 1, 9), date(2026, 1, 22))]
+
+    m1 = pd.read_parquet(root / "EURUSD" / "EURUSD_M1.parquet")
+    ts = pd.to_datetime(m1["timestamp"], utc=True)
+    assert ts.iloc[-1] >= pd.Timestamp("2026-01-21", tz="UTC")
+    # No hole: every weekday in the extended window has bars.
+    covered = set(ts.dt.date)
+    for day in (
+        date(2026, 1, 12),
+        date(2026, 1, 13),
+        date(2026, 1, 14),
+        date(2026, 1, 15),
+        date(2026, 1, 16),
+    ):
+        assert day in covered
+
+
+def test_candle_scope_extends_fetch_forward_to_cover_gap(tmp_path):
+    """Mirror of the after-the-end gap-fill: a requested window that ends
+    before the stored first bar used to publish M1 and every higher
+    timeframe across a hole. The fetch now extends forward to cover the
+    gap through the first stored day (#488 review)."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+
+    # First publish: Sun 2026-01-18 .. Fri 2026-01-23.
+    days = _fixture_days(date(2026, 1, 18), 6)
+    fetcher = FakeFetcher(days)
+    rep1 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-18",
+        end="2026-01-24",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1", "h1", "d1"],
+    )
+    assert rep1.ok
+    m1_before = pd.read_parquet(root / "EURUSD" / "EURUSD_M1.parquet")
+    stored_tail = m1_before[
+        pd.to_datetime(m1_before["timestamp"], utc=True)
+        >= pd.Timestamp("2026-01-19", tz="UTC")
+    ]
+
+    # Second request ends Fri 2026-01-09 — before the stored first bar.
+    # Without the forward extension the merged M1 keeps a hole over
+    # Jan 9-17 (weekdays Jan 12-16) and every resampled TF inherits it.
+    gap_days = _fixture_days(date(2026, 1, 4), 15)  # Jan 4 .. Jan 18
+    fetcher2 = FakeFetcher(gap_days)
+    logs: list[str] = []
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["EURUSD"],
+        start="2026-01-04",
+        end="2026-01-09",
+        raw_dir=raw,
+        fetcher=fetcher2,
+        timeframes=["m1", "h1", "d1"],
+        log=logs.append,
+    )
+    assert rep2.ok
+    assert any("extending the fetch forward" in line for line in logs), logs
+    # The fetch really covered the gap: it ended on the stored first day
+    # (2026-01-19 exclusive), not on the requested 2026-01-09.
+    assert fetcher2.calls == [("EURUSD", date(2026, 1, 4), date(2026, 1, 19))]
+
+    expected_days = {
+        date(2026, 1, d)
+        for d in range(5, 24)
+        if date(2026, 1, d).weekday() < 5
+    }
+    for tf in ("M1", "H1", "D1"):
+        df = pd.read_parquet(root / "EURUSD" / f"EURUSD_{tf}.parquet")
+        covered = set(pd.to_datetime(df["timestamp"], utc=True).dt.date)
+        missing = expected_days - covered
+        assert not missing, f"{tf} has a hole on {sorted(missing)}"
+
+    # Rows stored before the run are untouched: everything at/after the
+    # first day past the extended fetch window is byte-identical data.
+    m1_after = pd.read_parquet(root / "EURUSD" / "EURUSD_M1.parquet")
+    after_tail = m1_after[
+        pd.to_datetime(m1_after["timestamp"], utc=True)
+        >= pd.Timestamp("2026-01-19", tz="UTC")
+    ]
+    pd.testing.assert_frame_equal(
+        after_tail.reset_index(drop=True),
+        stored_tail.reset_index(drop=True),
+        check_dtype=False,
+    )
+    assert pipeline.verify_manifest(data) == []
+
+
+def test_scoped_download_reaches_back_to_feed_inception(tmp_path):
+    """A manual/scoped download honours the requested start back to the
+    instrument's feed inception: ``DATASET_START`` is only the default
+    floor for open-ended runs, so a pre-2015 request must actually fetch
+    that window instead of silently clamping to 2015-01-01 and reporting
+    ``up-to-date`` (#489)."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+
+    # Stored dataset begins 2015-01-01, like the production GBPUSD M1 file.
+    days = _fixture_days(date(2015, 1, 1), 4, duk="GBPUSD")
+    fetcher = FakeFetcher(days)
+    rep1 = pipeline.update_dataset(
+        data,
+        symbols=["GBPUSD"],
+        start="2015-01-01",
+        end="2015-01-05",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1", "h1"],
+    )
+    assert rep1.ok
+    m1_before = pd.read_parquet(root / "GBPUSD" / "GBPUSD_M1.parquet")
+    # Rows at/after the gap-fill's exclusive end are outside the refetched
+    # window, so they must survive the merge byte-identical.
+    stored_rows = m1_before[
+        pd.to_datetime(m1_before["timestamp"], utc=True)
+        >= pd.Timestamp("2015-01-02", tz="UTC")
+    ]
+
+    # Request the week before the stored data (2014-12-11 -> 12-18,
+    # exclusive end 12-19). The forward gap-fill extends the fetch through
+    # the first stored day; the requested start must NOT be clamped to
+    # DATASET_START because the feed serves GBPUSD since 2003-05-04.
+    gap_days = _fixture_days(date(2014, 12, 11), 22, duk="GBPUSD")
+    fetcher2 = FakeFetcher(gap_days)
+    logs: list[str] = []
+    rep2 = pipeline.update_dataset(
+        data,
+        symbols=["GBPUSD"],
+        start="2014-12-11",
+        end="2014-12-19",
+        raw_dir=raw,
+        fetcher=fetcher2,
+        timeframes=["m1", "h1"],
+        log=logs.append,
+    )
+    assert rep2.ok
+    assert any("extending the fetch forward" in line for line in logs), logs
+    # The fetch really covered the requested window: it started at the
+    # requested 2014-12-11 (before DATASET_START) and ran through the
+    # first stored day so the merged file stays contiguous.
+    assert fetcher2.calls == [
+        ("GBPUSD", date(2014, 12, 11), date(2015, 1, 2))
+    ]
+
+    m1_after = pd.read_parquet(root / "GBPUSD" / "GBPUSD_M1.parquet")
+    ts = pd.to_datetime(m1_after["timestamp"], utc=True)
+    assert ts.iloc[0] <= pd.Timestamp("2014-12-11", tz="UTC")
+    # Stored rows are untouched: everything at/after the extended fetch
+    # window's end is byte-identical data.
+    after_tail = m1_after[ts >= pd.Timestamp("2015-01-02", tz="UTC")]
+    pd.testing.assert_frame_equal(
+        after_tail.reset_index(drop=True),
+        stored_rows.reset_index(drop=True),
+        check_dtype=False,
+    )
+    assert pipeline.verify_manifest(data) == []
+
+
+def test_scoped_download_before_feed_inception_fails(tmp_path):
+    """A requested window entirely before the instrument's feed inception
+    can never be served; the run must fail loudly instead of publishing
+    nothing and reporting ``up-to-date`` (#489)."""
+    data = tmp_path / "data"
+    raw = tmp_path / "raw"
+    fetcher = FakeFetcher(_fixture_days(date(2000, 1, 3), 5, duk="GBPUSD"))
+    with pytest.raises(pipeline.IncompleteFetchError, match="2003-05-04"):
+        pipeline.update_dataset(
+            data,
+            symbols=["GBPUSD"],
+            start="2000-01-03",
+            end="2000-01-08",
+            raw_dir=raw,
+            fetcher=fetcher,
+            timeframes=["m1"],
+        )
+    # Nothing was fetched or published for the impossible window.
+    assert fetcher.calls == []
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    assert not (root / "manifest.json").exists()
+
+
+def test_open_ended_download_still_floors_at_dataset_start(
+    tmp_path, monkeypatch
+):
+    """``DATASET_START`` remains the floor when no start is requested —
+    the weekly job's incremental default — even though the instrument's
+    feed inception is earlier (#489)."""
+    data = tmp_path / "data"
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(pipeline, "DATASET_START", date(2026, 11, 16))
+    days = _fixture_days(date(2026, 11, 16), 3, duk="GBPUSD")
+    fetcher = FakeFetcher(days)
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["GBPUSD"],
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1"],
+    )
+    assert rep.ok
+    # GBPUSD's feed inception is 2003-05-04, but an open-ended run still
+    # starts at the dataset floor, not the inception.
+    assert fetcher.calls == [("GBPUSD", date(2026, 11, 16), date(2026, 11, 19))]
+
+
+def test_new_registry_symbol_publishes_with_derived_asset_class(tmp_path):
+    """A first download of a non-weekly-16 instrument creates its manifest
+    entry with the registry's asset class and feed code."""
+    data = tmp_path / "data"
+    root = ohlcv_store.source_dir(data, "dukascopy")
+    raw = tmp_path / "raw"
+    days = _fixture_days(date(2026, 11, 16), 3, duk="AAPLUSUSD")
+    fetcher = FakeFetcher(days)
+
+    rep = pipeline.update_dataset(
+        data,
+        symbols=["AAPLUSUSD"],
+        start="2026-11-16",
+        end="2026-11-19",
+        raw_dir=raw,
+        fetcher=fetcher,
+        timeframes=["m1"],
+    )
+    assert rep.ok
+    manifest = json.loads((root / "manifest.json").read_text())
+    entry = manifest["AAPLUSUSD"]
+    assert entry["asset_class"] == "equity"
+    assert entry["dukascopy_symbol"] == "AAPLUSUSD"
+    assert "AAPLUSUSD_M1.parquet" in entry["files"]
+
+
+def test_instruments_alias_inputs_resolve_start_date_and_asset_class():
+    """``start_date_for``/``asset_class_for`` accept alias spellings: a
+    caller passing ``US100`` gets NAS100's start date and asset class
+    rather than a misleading ``None``/fallback (#488)."""
+    from data_tools.dukascopy import instruments, pipeline
+
+    nas100 = instruments.resolve("NAS100")
+    assert nas100 is not None
+    assert instruments.start_date_for("US100") == nas100.start_tick
+    assert instruments.start_date_for("NOSUCHSYM") is None
+    assert pipeline.asset_class_for("US100") == "indices"
+
+
+def test_monthly_alias_maps_onto_mn1_both_directions():
+    """``monthly`` is the constants-layer alias for mn1: it must resolve to
+    the canonical genesis spelling and back to the platform token so the
+    viewer, CLI and pipeline all serve the same dataset (#488)."""
+    from data_tools.dukascopy import convert
+
+    assert convert.genesis_timeframe_spelling("monthly") == "mn1"
+    assert convert.platform_timeframe_spelling("monthly") == "mn1"
+    assert convert.genesis_spelling_known("monthly")
+    assert convert.platform_timeframe_spelling("mn1") == "mn1"

@@ -48,6 +48,8 @@ from live_runner.base_adapter import (
     order_not_submitted,
 )
 from live_runner.exit_signals import ExitBelowStepError
+from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.writer import LedgerReconciliationCause
 from live_runner.symbol_class import (
     UnclassifiableSymbolError,
     canonical_crypto_symbol,
@@ -1196,40 +1198,6 @@ def _broker_fill_timestamp(*candidates: Any) -> datetime | None:
     return None
 
 
-def _alpaca_fill_dedupe_key(
-    *,
-    execution_id: str,
-    broker_order_id: str,
-    event: str,
-    cumulative_filled_qty: float,
-    raw_timestamp: Any,
-    filled_qty: float,
-) -> str | None:
-    """The dedupe key for one Alpaca trade-update fill, or ``None`` when none can be derived.
-
-    In order of preference:
-
-    1. ``alpaca:exec:{execution_id}`` - the broker's own per-fill id.
-    2. ``alpaca:order:{id}:{event}:cum:{cumulative}`` - the order's cumulative filled quantity
-       strictly increases per fill, so two equal-sized partial fills in the same instant still
-       get different keys, and a redelivery (same cumulative) gets the same one.
-    3. ``alpaca:order:{id}:{event}:{canonical timestamp}:{qty}`` - only when the update really
-       carries a timestamp. Spellings of one instant (naive, aware, offset, ``Z``) collapse; the
-       precision is not rounded.
-
-    ``None`` when none of the three exists. The old code substituted ``now()`` for a missing
-    timestamp, which made every redelivery a brand-new key and stored it again.
-    """
-    if execution_id:
-        return f"alpaca:exec:{execution_id}"
-    if cumulative_filled_qty > 0.0:
-        return f"alpaca:order:{broker_order_id}:{event}:cum:{cumulative_filled_qty:.8f}"
-    stamp = canonical_utc_timestamp(raw_timestamp)
-    if stamp is None:
-        return None
-    return f"alpaca:order:{broker_order_id}:{event}:{stamp}:{filled_qty}"
-
-
 def default_alpaca_credentials(values: Mapping[str, str]) -> tuple[str, str, bool] | None:
     api_key = str(values.get("ALPACA_API_KEY", "")).strip()
     secret_key = str(values.get("ALPACA_SECRET_KEY", "")).strip()
@@ -1817,7 +1785,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         client_order_id: Any,
         broker_order_id: str,
         *,
-        cause: str = "alpaca_reprotect_fill_unattributed",
+        cause: LedgerReconciliationCause = (
+            LedgerReconciliationCause.ALPACA_REPROTECT_FILL_UNATTRIBUTED
+        ),
     ) -> None:
         """Flag a fill that names no entry signal (#350 on #277).
 
@@ -1832,7 +1802,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if broker_order_id in self._reconciliation_flagged_ids:
             return
         symbol = _order_symbol(order)
-        flag_live_ledger_reconciliation(
+        cause_stored = ledger_writer.cause_value(cause)
+        ledger_writer.flag_reconciliation(
             account_id=self.account_id,
             symbol=symbol,
             cause=cause,
@@ -1841,6 +1812,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 "broker_order_id": broker_order_id,
                 "order_type": _order_type(order),
             },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
         )
         self._reconciliation_flagged_ids.add(broker_order_id)
         logger.error(
@@ -1851,7 +1823,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     "alert": "ledger_reconciliation_required",
                     "account_id": self.account_id,
                     "symbol": symbol,
-                    "cause": cause,
+                    "cause": cause_stored,
                     "client_order_id": str(client_order_id or ""),
                     "broker_order_id": broker_order_id,
                 }
@@ -1880,15 +1852,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if broker_order_id in self._reconciliation_flagged_ids:
             return
         symbol = _order_symbol(order)
-        flag_live_ledger_reconciliation(
+        ledger_writer.flag_reconciliation(
             account_id=self.account_id,
             symbol=symbol,
-            cause="alpaca_foreign_order_fill",
+            cause=LedgerReconciliationCause.ALPACA_FOREIGN_ORDER_FILL,
             detail={
                 "client_order_id": str(client_order_id or ""),
                 "broker_order_id": broker_order_id,
                 "order_type": _order_type(order),
             },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
         )
         self._reconciliation_flagged_ids.add(broker_order_id)
         logger.error(
@@ -2055,8 +2028,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             event_qty=missing_qty,
             cumulative_qty=leg_cumulative_qty,
         )
-        persisted_qty = await asyncio.to_thread(
-            record_live_broker_side_close_fill,
+        persisted_qty = await ledger_writer.record_broker_close(
+            record_live_broker_side_close_fill=record_live_broker_side_close_fill,
             parent_signal_id=parent_signal_id,
             close_reason=_bracket_leg_close_reason(leg),
             filled_qty=missing_qty,
@@ -2072,7 +2045,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             cumulative_avg_price=_positive_finite(
                 _order_attr(leg, "filled_avg_price", None)
             ),
-            dedupe_key=_alpaca_fill_dedupe_key(
+            dedupe_key=ledger_writer.alpaca_fill_dedupe_key(
                 execution_id="",
                 broker_order_id=leg_order_id,
                 event=_LEG_FILL_EVENT_LABEL,
@@ -2206,12 +2179,21 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                     order_type=_order_type(order) or None,
                     requested_qty=_requested_order_qty(order),
                 )
-                persisted_qty = await asyncio.to_thread(
-                    save_live_execution_up_to_cumulative,
-                    execution,
-                    broker_filled_qty,
-                    cumulative_avg_price=cumulative_avg_price,
-                )
+                persisted_qty = (
+                    await ledger_writer.record_fill(
+                        execution,
+                        cumulative_filled_qty=broker_filled_qty,
+                        save_live_execution=save_live_execution,
+                        save_live_execution_up_to_cumulative=(
+                            save_live_execution_up_to_cumulative
+                        ),
+                        cumulative_avg_price=cumulative_avg_price,
+                        # This site always used the cumulative save: a missing
+                        # or non-finite broker cumulative must fail closed,
+                        # never fall through to a plain insert.
+                        require_cumulative=True,
+                    )
+                ).persisted_qty
                 if persisted_qty > 0.0:
                     logger.info(
                         "Reconciled missed Alpaca fill",
@@ -6777,7 +6759,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             raw_fill_ts, getattr(order, "filled_at", None), getattr(order, "updated_at", None)
         )
         execution_id = str(getattr(data, "execution_id", "") or "")
-        dedupe_key = _alpaca_fill_dedupe_key(
+        dedupe_key = ledger_writer.alpaca_fill_dedupe_key(
             # Empty on purpose: see the docstring - the leg's id and cumulative quantity are the
             # identity a reconciliation pass can reproduce without an execution id.
             execution_id="",
@@ -6820,8 +6802,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 },
             )
             return
-        persisted_qty = await asyncio.to_thread(
-            record_live_broker_side_close_fill,
+        persisted_qty = await ledger_writer.record_broker_close(
+            record_live_broker_side_close_fill=record_live_broker_side_close_fill,
             parent_signal_id=parent_signal_id,
             close_reason=_bracket_leg_close_reason(order),
             filled_qty=filled_qty,
@@ -6900,14 +6882,41 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         execution: LiveExecution,
         broker_cumulative_filled_qty: float,
     ) -> float:
-        if broker_cumulative_filled_qty > 0.0:
-            return await asyncio.to_thread(
-                save_live_execution_up_to_cumulative,
+        return (
+            await ledger_writer.record_fill(
                 execution,
-                broker_cumulative_filled_qty,
+                cumulative_filled_qty=broker_cumulative_filled_qty,
+                save_live_execution=save_live_execution,
+                save_live_execution_up_to_cumulative=(
+                    save_live_execution_up_to_cumulative
+                ),
             )
-        persisted = await asyncio.to_thread(save_live_execution, execution)
-        return execution.filled_qty if persisted else 0.0
+        ).persisted_qty
+
+    async def _watchdog_signal_owned_by_this_account(self, signal_uuid: UUID) -> bool:
+        """Whether ``signal_uuid`` belongs to a deployment on this account (#524).
+
+        The stream watchdog's marker alert is account-scoped: a terminal
+        update can name a UUID that belongs to another account's deployment
+        (the same cross-account gap #429 closed for fills). An unresolvable
+        account fails closed - no alert - matching the metadata read's own
+        failure handling below.
+        """
+        try:
+            signal_account_id = await asyncio.to_thread(
+                get_live_signal_account_id, str(signal_uuid)
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.debug(
+                "Alpaca exit re-protection watchdog could not resolve the "
+                "account of signal %s: %r",
+                signal_uuid,
+                exc,
+            )
+            return False
+        return signal_account_id is not None and str(signal_account_id) == str(
+            self.account_id
+        )
 
     async def _maybe_watchdog_exit_reprotection(self, data: Any) -> None:
         """Alert on a terminal update of an exit order whose marker pends.
@@ -6935,6 +6944,12 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         try:
             signal_uuid = UUID(str(client_order_id))
         except (TypeError, ValueError, AttributeError):
+            return
+        # #524: the marker alert is account-scoped. A terminal update can name
+        # a UUID that belongs to another account's deployment (the same
+        # cross-account gap #429 closed for fills); resolve the signal's
+        # account before reading its re-protection metadata or alerting.
+        if not await self._watchdog_signal_owned_by_this_account(signal_uuid):
             return
         try:
             metadata = await asyncio.to_thread(
@@ -7060,16 +7075,17 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if broker_order_id in self._reconciliation_flagged_ids:
             return
         symbol = _order_symbol(order)
-        flag_live_ledger_reconciliation(
+        ledger_writer.flag_reconciliation(
             account_id=self.account_id,
             symbol=symbol,
-            cause="alpaca_flatten_fill",
+            cause=LedgerReconciliationCause.ALPACA_FLATTEN_FILL,
             detail={
                 "client_order_id": str(client_order_id or ""),
                 "broker_order_id": broker_order_id,
                 "order_type": _order_type(order),
                 "event": event,
             },
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
         )
         self._reconciliation_flagged_ids.add(broker_order_id)
         logger.warning(
@@ -7221,7 +7237,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
 
             execution_id = str(getattr(data, "execution_id", "") or "")
-            dedupe_key = _alpaca_fill_dedupe_key(
+            dedupe_key = ledger_writer.alpaca_fill_dedupe_key(
                 execution_id=execution_id,
                 broker_order_id=broker_order_id,
                 event=event,

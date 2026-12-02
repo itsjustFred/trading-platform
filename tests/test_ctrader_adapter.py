@@ -16,6 +16,7 @@ from live_runner.ctrader_adapter import (
     _is_already_logged_in_error,
     _is_terminal_auth_error,
 )
+from live_runner.ledger import writer as ledger_writer
 from shared.money import MoneyParseError
 
 
@@ -3721,7 +3722,7 @@ def test_a_fill_with_no_identity_at_all_is_refused_not_collided() -> None:
     """
     deal = SimpleNamespace(dealId=0)
     with pytest.raises(ValueError, match="no deal id, no cumulative order volume and no timestamp"):
-        CTraderLiveAdapter._build_dedupe_key(
+        ledger_writer.ctrader_fill_dedupe_key(
             deal,
             order_id=123,
             timestamp_ms=0,
@@ -3732,7 +3733,7 @@ def test_a_fill_with_no_identity_at_all_is_refused_not_collided() -> None:
 
 def test_the_fallback_key_separates_every_component_it_carries() -> None:
     """A timestamp-only fallback still has to separate two fills that differ in any component."""
-    base = CTraderLiveAdapter._build_dedupe_key(
+    base = ledger_writer.ctrader_fill_dedupe_key(
         SimpleNamespace(dealId=0),
         order_id=123,
         timestamp_ms=1000,
@@ -3740,13 +3741,13 @@ def test_the_fallback_key_separates_every_component_it_carries() -> None:
     )
     assert base == "ctrader:order:123:1000:500"
     for changed in (
-        CTraderLiveAdapter._build_dedupe_key(
+        ledger_writer.ctrader_fill_dedupe_key(
             SimpleNamespace(dealId=0), order_id=124, timestamp_ms=1000, filled_volume=500.0
         ),
-        CTraderLiveAdapter._build_dedupe_key(
+        ledger_writer.ctrader_fill_dedupe_key(
             SimpleNamespace(dealId=0), order_id=123, timestamp_ms=2000, filled_volume=500.0
         ),
-        CTraderLiveAdapter._build_dedupe_key(
+        ledger_writer.ctrader_fill_dedupe_key(
             SimpleNamespace(dealId=0), order_id=123, timestamp_ms=1000, filled_volume=501.0
         ),
     ):

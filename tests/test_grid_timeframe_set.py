@@ -2,7 +2,7 @@
 
 `data_tools/download_grid_market_data.py` carried its own copy of the canonical
 timeframe order, under a comment saying it was "every normalized timeframe we
-support" and "must stay in sync with shared.constants.VALID_TIMEFRAMES". It had
+support" and "must stay in sync with shared.constants.STORE_TIMEFRAMES". It had
 already drifted: `tick`, `s1` and `1w` were missing, so this downloader refused
 three timeframes the rest of the platform handles, and the comment claiming
 otherwise was the only thing standing between that and a reader's trust.
@@ -21,9 +21,9 @@ from __future__ import annotations
 import pytest
 
 from data_tools import download_grid_market_data as grid
-from shared.constants import VALID_TIMEFRAMES
+from shared.constants import STORE_TIMEFRAMES
 
-CANONICAL = tuple(VALID_TIMEFRAMES)
+CANONICAL = tuple(STORE_TIMEFRAMES)
 
 # The series this module builds from. Nothing can be resampled to something finer
 # than its input, which is a fact about the pipeline rather than a policy choice.
@@ -32,8 +32,11 @@ SOURCE_TIMEFRAME = "1m"
 FASTER_THAN_SOURCE = ("tick", "s1")
 
 # The order the tool actually served before it was derived, recorded so that
-# changing it is a deliberate act with a test failing, not a side effect of an edit.
-SERVED_BEFORE_DERIVATION = ("1m", "5m", "15m", "30m", "1h", "4h", "1d")
+# changing it is a deliberate act with a test failing, not a side effect of an
+# edit. ``mn1`` joined the served set once the pipeline began publishing MN1
+# itself (#489) — the downloader passes the request straight through, so no
+# local monthly resample is needed.
+SERVED_BEFORE_DERIVATION = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "mn1")
 
 
 def test_every_canonical_timeframe_is_either_served_or_explicitly_excluded() -> None:
@@ -98,16 +101,16 @@ def test_weekly_bars_are_still_excluded_and_the_question_is_left_visible() -> No
 
 
 def test_the_cli_default_is_the_served_set_and_not_a_fourth_copy() -> None:
-    """`DEFAULT_TIMEFRAMES` used to be another literal of the same seven values."""
+    """`DEFAULT_TIMEFRAMES` used to be another literal of the same served set."""
     assert tuple(grid.DEFAULT_TIMEFRAMES) == tuple(grid.TIMEFRAME_ORDER)
-    assert ",".join(grid.DEFAULT_TIMEFRAMES) == "1m,5m,15m,30m,1h,4h,1d"
+    assert ",".join(grid.DEFAULT_TIMEFRAMES) == "1m,5m,15m,30m,1h,4h,1d,mn1"
 
 
 def test_the_derived_sets_are_not_plain_copies() -> None:
     """A comprehension, not a copy: the value must track the canonical set.
 
     Belt and braces with the test above, and it fails for a subtler reason: if
-    someone "simplified" the comprehension into `[tf for tf in VALID_TIMEFRAMES]`,
+    someone "simplified" the comprehension into `[tf for tf in STORE_TIMEFRAMES]`,
     this module would start serving `tick` and `s1`, which it cannot produce.
     """
     excluded = grid.UNSUPPORTED_TIMEFRAMES
@@ -181,21 +184,21 @@ def test_the_grid_alias_map_has_exactly_one_definition() -> None:
 
 
 def test_every_cli_alias_lands_on_a_valid_timeframe() -> None:
-    """An alias that normalises to something outside VALID_TIMEFRAMES is a dead entry.
+    """An alias that normalises to something outside STORE_TIMEFRAMES is a dead entry.
 
     The CLI map is wider than the strict one on purpose, so an entry pointing at a
     non-canonical value would pass every consistency check above and still be rejected
     at the validation boundary - the operator sees "unsupported timeframe" for a spelling
     the grid advertises.
     """
-    from shared.constants import GRID_TIMEFRAME_ALIASES, TIMEFRAME_ALIASES, VALID_TIMEFRAMES
+    from shared.constants import GRID_TIMEFRAME_ALIASES, STORE_TIMEFRAMES, TIMEFRAME_ALIASES
 
     bad_targets = {
         alias: target
         for alias, target in GRID_TIMEFRAME_ALIASES.items()
-        if target not in VALID_TIMEFRAMES
+        if target not in STORE_TIMEFRAMES
     }
-    assert not bad_targets, f"CLI aliases pointing outside VALID_TIMEFRAMES: {bad_targets}"
+    assert not bad_targets, f"CLI aliases pointing outside STORE_TIMEFRAMES: {bad_targets}"
 
     # The strict map must be a subset with identical targets, or the two disagree about
     # a spelling both claim to accept.
@@ -238,8 +241,9 @@ def test_the_cli_alias_set_is_the_documented_one() -> None:
         "d1": "1d",
         "daily": "1d",
         "day": "1d",
+        "monthly": "mn1",
     }, (
-        "the CLI alias set changed. These thirteen spellings are what both grid "
-        "entry points accept, and the module comment claims thirteen. If one is "
+        "the CLI alias set changed. These fourteen spellings are what both grid "
+        "entry points accept, and the module comment claims fourteen. If one is "
         "being removed deliberately, update the comment too."
     )

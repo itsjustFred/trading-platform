@@ -993,7 +993,7 @@ def _is_crypto_symbol(symbol: str) -> bool:
     return pair is not None and pair[0] in CRYPTO_BASES
 
 
-def _is_fx_pair(symbol: str) -> bool:
+def is_fx_pair(symbol: str) -> bool:
     """Strict FX shape: ``CCYCCY`` or ``CCY/CCY`` with ISO currency codes."""
     normalized = str(symbol or "").strip().upper()
     if "/" in normalized:
@@ -1214,7 +1214,7 @@ def resolve_venue_calendar(
 
     # 3. No asset_class: Dukascopy SYMBOL_CONFIG metadata, then strict shapes.
     config_asset = _config_asset_class(normalized)
-    if config_asset in FOREX_ASSET_CLASSES or _is_fx_pair(normalized):
+    if config_asset in FOREX_ASSET_CLASSES or is_fx_pair(normalized):
         return FxWeekCalendar()
     if config_asset in CRYPTO_ASSET_CLASSES or _is_crypto_symbol(normalized):
         return ContinuousCalendar()

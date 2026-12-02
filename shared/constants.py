@@ -21,13 +21,20 @@ try:  # pragma: no cover - pwd is not available on Windows
 except ImportError:  # pragma: no cover - Windows
     pwd = None
 
-VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
+# STORE vocabulary only - includes ``mn1``, whose bars have no fixed
+# duration. Execution paths (live_runner, runner, risk, backtests) must
+# import ``VALID_TIMEFRAMES`` from ``shared.models`` instead, which
+# excludes the variable-duration tokens (#488); a test pins that split.
+# The distinct name is deliberate: ``STORE_TIMEFRAMES`` cannot be
+# mistaken for the execution vocabulary by a same-named import (#488).
+STORE_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1")
 VALID_DIRECTIONS = ("LONG", "SHORT")
 VALID_ENGINES = ("native", "lean", "pynecore")
 TIMEFRAME_ALIASES: dict[str, str] = {
     "m1": "1m",
     "h1": "1h",
     "d1": "1d",
+    "monthly": "mn1",
 }
 
 # The CLI spelling set, which is deliberately wider than TIMEFRAME_ALIASES above.
@@ -36,16 +43,16 @@ TIMEFRAME_ALIASES: dict[str, str] = {
 # strict: an alias that is not there fails validation, which is the right answer for a
 # stored artifact. A command line is the opposite case - a person typing `--timeframes
 # m15` should be understood, not rejected. Both grid entry points therefore accepted
-# these thirteen spellings.
+# these fourteen spellings.
 #
-# This lived as an identical thirteen-entry literal in `runner/backtest_grid.py` and
+# This lived as an identical fourteen-entry literal in `runner/backtest_grid.py` and
 # `data_tools/download_grid_market_data.py`, with no test relating the two copies. That
 # is the same shape as the drifted hand-copied timeframe *list* already found in the
 # grid downloader and fixed by deriving it: two copies agree until the moment one is
 # edited, and then they disagree silently, with the disagreement only observable as a
 # grid that accepts a timeframe one entry point normalises and the other does not.
 #
-# Every value must be in VALID_TIMEFRAMES, and every key in TIMEFRAME_ALIASES must be
+# Every value must be in STORE_TIMEFRAMES, and every key in TIMEFRAME_ALIASES must be
 # present here with the same target. `tests/test_grid_timeframe_set.py` asserts both.
 GRID_TIMEFRAME_ALIASES: dict[str, str] = {
     "m1": "1m",
@@ -61,6 +68,7 @@ GRID_TIMEFRAME_ALIASES: dict[str, str] = {
     "d1": "1d",
     "daily": "1d",
     "day": "1d",
+    "monthly": "mn1",
 }
 
 
