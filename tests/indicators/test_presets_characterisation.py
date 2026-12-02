@@ -31,9 +31,9 @@ from runner.strategy_ir import (
     ParameterSpec,
     ParameterValueType,
     StrategyIR,
-    generate_vectorbt_strategy_code,
 )
 from shared.indicators import core, presets
+from tests.helpers.codegen_vectorbt import generate_vectorbt_strategy_code
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TICK = 0.25
