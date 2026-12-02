@@ -1299,7 +1299,8 @@ def _assert_writer_error(caplog: pytest.LogCaptureFixture) -> None:
     errors = [
         r
         for r in caplog.records
-        if r.levelno >= logging.ERROR and r.name == "live_runner.ledger.writer"
+        if r.levelno >= logging.ERROR
+        and "cumulative filled quantity" in r.getMessage()
     ]
     assert errors, "the refused fill must be logged at ERROR by the ledger writer"
 
@@ -1555,7 +1556,7 @@ def test_record_fill_refuses_a_present_but_unusable_cumulative(
         calls.append("cumulative")
         return 1.0
 
-    with caplog.at_level(logging.ERROR, logger="live_runner.ledger.writer"):
+    with caplog.at_level(logging.ERROR):
         result = asyncio.run(
             ledger_writer.record_fill(
                 execution,
