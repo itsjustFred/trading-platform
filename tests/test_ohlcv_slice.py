@@ -10,6 +10,8 @@ appends).
 
 from __future__ import annotations
 
+import struct
+
 import pandas as pd
 import pytest
 
@@ -205,3 +207,20 @@ def test_nat_timestamp_and_nan_encode_deterministically():
         ohlcv_slice.slice_hash(frame)
         == "855af21382219b1495d116d117a8d766011474ddade5701458ce93a0c99e1a1a"
     )
+
+
+def test_nan_payload_variants_encode_identically():
+    """Any NaN bit pattern canonicalizes to ``0x7FF8000000000000``: a NaN
+    carrying payload bits must hash identically to a quiet NaN."""
+    payload_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
+    base = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2025-01-01T00:00:00Z", "2025-01-01T01:00:00Z"]
+            ),
+            "close": [1.0, float("nan")],
+        }
+    )
+    payload = base.copy()
+    payload.loc[1, "close"] = payload_nan
+    assert ohlcv_slice.slice_hash(payload) == ohlcv_slice.slice_hash(base)
