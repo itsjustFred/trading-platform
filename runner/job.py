@@ -87,6 +87,7 @@ from shared.models import (
     StrategyType,
     Trade,
 )
+from shared.paths import safe_join
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     detect_strategy_type,
@@ -672,6 +673,7 @@ def _annotate_result(
     data_root: Path,
     engine_name: str,
     strategy_path: Path,
+    strategies_dir: Path,
 ) -> None:
     """The same persisted-meta contract ``runner.cli cmd_run`` writes.
 
@@ -737,8 +739,18 @@ def _annotate_result(
     # file so the artifact names the exact code that ran — path AND content
     # hash, so an edited strategy cannot pass as the same pinned run.
     result.meta.data["job_spec"]["strategy_path"] = str(strategy_path)
+    # S8707: confine the read to the strategies tree before hashing — the
+    # resolved path already comes from registry/folder-convention lookup,
+    # and safe_join re-proves containment (and resolves symlinks) at the
+    # filesystem sink.
+    contained_strategy = safe_join(
+        strategies_dir,
+        strategy_path.resolve(),
+        allow_absolute=True,
+        allow_base=True,
+    )
     result.meta.data["job_spec"]["strategy_sha256"] = hashlib.sha256(
-        strategy_path.read_bytes()
+        contained_strategy.read_bytes()
     ).hexdigest()
 
 
@@ -873,7 +885,10 @@ def run_job(
         raise JobSpecError("; ".join(errors))
 
     result = engine.run(config, str(strategy_path))
-    _annotate_result(result, job, config, data_root, engine.name, strategy_path)
+    _annotate_result(
+        result, job, config, data_root, engine.name, strategy_path,
+        Path(strategies_dir),
+    )
     attach_daily_equity(
         result,
         start=job.range.start.isoformat(),
