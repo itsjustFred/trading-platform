@@ -49,6 +49,8 @@ from live_runner.base_adapter import (
     validate_live_quote_prices,
 )
 from live_runner.exit_signals import ExitBelowStepError
+from live_runner.ledger import writer as ledger_writer
+from live_runner.ledger.writer import LedgerReconciliationCause, cause_value
 from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
@@ -181,19 +183,6 @@ class _PositionOrdersUnreadableRetentionError(_BudgetFreeFillRetentionError):
     """
 
     park_reason = "the position's order list is unreadable"
-
-
-def _format_key_quantity(value: float) -> str:
-    """A stable text form for a quantity inside a dedupe key.
-
-    `:g` switches to exponent notation at 1e6, so two different volumes could still render
-    differently depending on magnitude and a key built yesterday would stop matching one built
-    today. Integral volumes are rendered as integers, everything else at full precision.
-    """
-    numeric = float(value)
-    if numeric.is_integer():
-        return str(int(numeric))
-    return repr(numeric)
 
 
 def _to_datetime_from_ms(timestamp_ms: int | float | None) -> datetime:
@@ -581,14 +570,19 @@ BROKER_CLOSE_FLAGGED_RETRY_MARGIN_MS = 5 * 60 * 1000
 #: One constant for the producer (``_resolve_position_parent_signal``), the
 #: flag writer and the budget-free-park consumer so a rename cannot split
 #: them (#519 pre-mortem).
-POSITION_ORDERS_UNREADABLE_CAUSE = "position_orders_unreadable"
+POSITION_ORDERS_UNREADABLE_CAUSE = LedgerReconciliationCause.POSITION_ORDERS_UNREADABLE
 #: Flag causes worth retrying on later passes. These are the transient
 #: ones: the order list was unreadable, the record was refused, or the
 #: opener was not found inside the lookup window. Deterministic causes
 #: (``no_position_id``, ``ambiguous_parent``, ``unusable_*``) cannot
 #: resolve by retrying, so their windows are not re-scanned.
 BROKER_CLOSE_FLAGGED_RETRYABLE_CAUSES = frozenset(
-    {POSITION_ORDERS_UNREADABLE_CAUSE, "record_refused", "no_opening_order"}
+    cause_value(cause)
+    for cause in (
+        LedgerReconciliationCause.POSITION_ORDERS_UNREADABLE,
+        LedgerReconciliationCause.RECORD_REFUSED,
+        LedgerReconciliationCause.NO_OPENING_ORDER,
+    )
 )
 #: Consecutive deal-window failures that end the pass's scan early: a
 #: flapping broker must not turn one reconcile into a timeout per pending
@@ -3978,7 +3972,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             ),
             timestamp=_to_datetime_from_ms(timestamp_ms),
             broker_order_id=broker_order_id,
-            dedupe_key=f"ctrader:deal:{deal_id}",
+            dedupe_key=ledger_writer.ctrader_deal_dedupe_key(deal_id),
             order_type=self._order_type_name(order),
             requested_qty=self._requested_order_qty(order, deal_symbol),
             # The deal id is positive here - this path returns early when `deal_id <= 0` - so the
@@ -4013,25 +4007,28 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # smaller volume and has since been amended upward would never grow here - and a deal
             # skipped by the stream's cumulative cap (out-of-order delivery) is healed here
             # because the order's *final* cumulative leaves room for it.
-            cumulative_qty = 0.0
-            cumulative_volume = self._resolve_order_cumulative_volume(details_order)
-            if cumulative_volume > 0:
-                deal_symbol = self._reconciled_deal_symbol(
+            stated_volume = self._stated_order_cumulative_volume(details_order)
+            deal_symbol = (
+                self._reconciled_deal_symbol(
                     deal, broker_order_id=broker_order_id, order=details_order
                 )
-                if deal_symbol is not None:
-                    cumulative_qty = _broker_volume_to_qty(
-                        cumulative_volume, self._scale_for(deal_symbol).volume_per_qty
-                    )
-            if cumulative_qty > 0:
-                persisted = (
-                    await asyncio.to_thread(
-                        save_live_execution_up_to_cumulative, execution, cumulative_qty
-                    )
-                    > 0.0
+                if stated_volume is not None
+                and math.isfinite(stated_volume)
+                and stated_volume > 0
+                else None
+            )
+            cumulative_qty = self._cumulative_qty_for_write(stated_volume, deal_symbol)
+            persisted = (
+                await ledger_writer.record_fill(
+                    execution,
+                    cumulative_filled_qty=cumulative_qty,
+                    save_live_execution=save_live_execution,
+                    save_live_execution_up_to_cumulative=(
+                        save_live_execution_up_to_cumulative
+                    ),
+                    account_id=self.account_config_id,
                 )
-            else:
-                persisted = await asyncio.to_thread(save_live_execution, execution)
+            ).stored
             if persisted:
                 recovered += 1
                 logger.info(
@@ -6659,12 +6656,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # tell a redelivery from an amendment. Converted with the same symbol scale as the fill so
         # the cap and the stored rows are in one unit.
         cumulative_volume = self._resolve_order_cumulative_volume(order)
-        cumulative_qty = (
-            _broker_volume_to_qty(
-                cumulative_volume, self._scale_for(fill_symbol).volume_per_qty
-            )
-            if cumulative_volume > 0
-            else 0.0
+        cumulative_qty = self._cumulative_qty_for_write(
+            self._stated_order_cumulative_volume(order), fill_symbol
         )
         execution = LiveExecution(
             signal_id=signal_id,
@@ -6680,7 +6673,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             ),
             timestamp=_to_datetime_from_ms(timestamp_ms),
             broker_order_id=str(order_id or ""),
-            dedupe_key=self._build_dedupe_key(
+            dedupe_key=ledger_writer.ctrader_fill_dedupe_key(
                 deal,
                 order_id=order_id,
                 timestamp_ms=timestamp_ms,
@@ -6696,18 +6689,22 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             order_type=self._order_type_name(order),
             requested_qty=self._requested_order_qty(order, fill_symbol),
         )
-        if cumulative_qty > 0:
-            # P1's amendment semantics, not a second insert: the same key with a *larger*
-            # quantity amends the stored row, the same quantity is a redelivery, and nothing is
-            # stored past the broker's own cumulative. That last part is what stops a repeated
-            # order-level snapshot - whose volume is cumulative, not incremental - from being
-            # added to the rows already stored for the signal.
-            persisted_qty = await asyncio.to_thread(
-                save_live_execution_up_to_cumulative, execution, cumulative_qty
+        # P1's amendment semantics, not a second insert: the same key with a *larger*
+        # quantity amends the stored row, the same quantity is a redelivery, and nothing is
+        # stored past the broker's own cumulative. That last part is what stops a repeated
+        # order-level snapshot - whose volume is cumulative, not incremental - from being
+        # added to the rows already stored for the signal.
+        persisted = (
+            await ledger_writer.record_fill(
+                execution,
+                cumulative_filled_qty=cumulative_qty,
+                save_live_execution=save_live_execution,
+                save_live_execution_up_to_cumulative=(
+                    save_live_execution_up_to_cumulative
+                ),
+                account_id=self.account_config_id,
             )
-            persisted = persisted_qty > 0.0
-        else:
-            persisted = await asyncio.to_thread(save_live_execution, execution)
+        ).stored
         if not persisted:
             # Either a redelivery of a fill already stored, or - when deals arrive out of order -
             # a fill the broker's cumulative cap has no room for yet (a later deal with a larger
@@ -6977,25 +6974,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if len(candidates) == 1:
             return next(iter(candidates)), "ok"
         if not candidates:
-            return None, "no_opening_order"
-        return None, "ambiguous_parent"
-
-    @staticmethod
-    def _broker_close_dedupe_key(deal: Any | None) -> str | None:
-        """The one dedupe derivation every path shares for one deal.
-
-        ``dealId`` is unique per fill by construction, and it is the SAME key
-        ``_build_dedupe_key`` derives for the normal fill path: a deal that
-        reaches both paths - booked as a broker-side close, then resolved to a
-        signal once the exit's broker order id is persisted - must collide on
-        one key, or the ledger is reduced twice. A close deal without a dealId
-        cannot be told from its own redelivery, so it is refused rather than
-        keyed on something that could count it twice.
-        """
-        deal_id = _deal_id_or_none(deal)
-        if deal_id is None:
-            return None
-        return f"ctrader:deal:{deal_id}"
+            return None, LedgerReconciliationCause.NO_OPENING_ORDER
+        return None, LedgerReconciliationCause.AMBIGUOUS_PARENT
 
     def _close_side_from_payload(self, order: Any | None, deal: Any | None) -> str | None:
         """``buy``/``sell`` of the closing deal, for the insert's side cross-check."""
@@ -7049,7 +7029,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         deal: Any | None,
         order_id: int | None,
         dedupe_key: str,
-    ) -> tuple[float, str | None]:
+    ) -> tuple[float, LedgerReconciliationCause | None]:
         """Book one broker-side close against the parent's ledger (#144).
 
         Returns ``(persisted_qty, failure_cause)``. ``failure_cause`` is ``None``
@@ -7062,25 +7042,25 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         """
         filled_volume = self._resolve_filled_volume(order=order, deal=deal)
         if filled_volume <= 0:
-            return 0.0, "unusable_volume"
+            return 0.0, LedgerReconciliationCause.UNUSABLE_VOLUME
         symbol = self._fill_symbol_name(order_id=order_id, order=order, deal=deal)
         if symbol is None:
-            return 0.0, "unusable_symbol"
+            return 0.0, LedgerReconciliationCause.UNUSABLE_SYMBOL
         scale = self._scale_for(symbol)
         filled_qty = _broker_volume_to_qty(filled_volume, scale.volume_per_qty)
         timestamp_ms = self._resolve_execution_timestamp_ms(order=order, deal=deal)
         if timestamp_ms <= 0:
             # The ledger is ordered by fill time; an invented epoch stamp could
             # not be corrected later, so the fill is refused and flagged.
-            return 0.0, "unusable_timestamp"
+            return 0.0, LedgerReconciliationCause.UNUSABLE_TIMESTAMP
         cumulative_volume = self._resolve_order_cumulative_volume(order)
         cumulative_qty = (
             _broker_volume_to_qty(cumulative_volume, scale.volume_per_qty)
             if cumulative_volume > 0
             else None
         )
-        persisted_qty = await asyncio.to_thread(
-            record_live_broker_side_close_fill,
+        persisted_qty = await ledger_writer.record_broker_close(
+            record_live_broker_side_close_fill=record_live_broker_side_close_fill,
             parent_signal_id=parent_signal_id,
             close_reason=BROKER_CLOSE_REASON_CTRADER_POSITION_CLOSE,
             filled_qty=filled_qty,
@@ -7100,12 +7080,12 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # A redelivery, or a slice the reconcile pass already booked: the
             # fill is handled, just not by this call.
             return 0.0, None
-        return 0.0, "record_refused"
+        return 0.0, LedgerReconciliationCause.RECORD_REFUSED
 
     def _flag_ledger_reconciliation(
         self,
         symbol: str,
-        cause: str,
+        cause: LedgerReconciliationCause | str,
         detail: Mapping[str, Any],
         *,
         flagged_ids: set[int] | None = None,
@@ -7124,6 +7104,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         is flagged every time. ``flagged_ids`` lets the reconcile pass pass
         the durable set it already loaded instead of re-querying per flag.
         """
+        cause_stored = ledger_writer.cause_value(cause)
         deal_id = detail.get("deal_id")
         if isinstance(deal_id, int) and deal_id > 0:
             if deal_id in self._flagged_broker_close_deals:
@@ -7134,7 +7115,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                         "data": {
                             "account_id": self.account_config_id,
                             "symbol": symbol,
-                            "cause": cause,
+                            "cause": cause_stored,
                             "deal_id": deal_id,
                         }
                     },
@@ -7157,18 +7138,19 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                         "data": {
                             "account_id": self.account_config_id,
                             "symbol": symbol,
-                            "cause": cause,
+                            "cause": cause_stored,
                             "deal_id": deal_id,
                         }
                     },
                 )
                 return
             self._flagged_broker_close_deals.add(deal_id)
-        flag_live_ledger_reconciliation(
+        ledger_writer.flag_reconciliation(
             account_id=self.account_config_id,
             symbol=symbol,
             cause=cause,
-            detail=dict(detail),
+            detail=detail,
+            flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
         )
         logger.error(
             "ALERT: cTrader broker-side position close could not be attributed "
@@ -7178,7 +7160,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     "alert": "ledger_reconciliation_required",
                     "account_id": self.account_config_id,
                     "symbol": symbol,
-                    "cause": cause,
+                    "cause": cause_stored,
                     **dict(detail),
                 }
             },
@@ -7239,7 +7221,9 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             ),
         }
         if position_id is None:
-            self._flag_ledger_reconciliation(symbol, "no_position_id", base_detail)
+            self._flag_ledger_reconciliation(
+                symbol, LedgerReconciliationCause.NO_POSITION_ID, base_detail
+            )
             return False
         order_window = await self._broker_close_order_window()
         try:
@@ -7300,11 +7284,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     "order list is unreadable; parked for reconciliation."
                 )
             return False
-        dedupe_key = self._broker_close_dedupe_key(deal)
+        dedupe_key = ledger_writer.ctrader_deal_dedupe_key(_deal_id_or_none(deal))
         if dedupe_key is None:
             self._flag_ledger_reconciliation(
                 symbol,
-                "unusable_fill",
+                LedgerReconciliationCause.UNUSABLE_FILL,
                 {**base_detail, "position_id": position_id, "missing": "deal_id"},
             )
             return False
@@ -7426,7 +7410,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         deal_id = _deal_id_or_none(deal)
         if deal_id is None:
             return 0
-        dedupe_key = self._broker_close_dedupe_key(deal)
+        dedupe_key = ledger_writer.ctrader_deal_dedupe_key(deal_id)
         if dedupe_key is not None and await asyncio.to_thread(
             live_execution_dedupe_key_exists, dedupe_key
         ):
@@ -7469,7 +7453,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                                 order_id=order_id, order=None, deal=deal
                             )
                             or "",
-                            "ambiguous_broker_order_id",
+                            LedgerReconciliationCause.AMBIGUOUS_BROKER_ORDER_ID,
                             {
                                 "position_id": position_id,
                                 "deal_id": deal_id,
@@ -7635,7 +7619,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 return
             if flagged_deal_id <= 0:
                 return
-            required_keys.add(f"ctrader:deal:{flagged_deal_id}")
+            deal_key = ledger_writer.ctrader_deal_dedupe_key(flagged_deal_id)
+            # ``flagged_deal_id > 0`` above guarantees a key; the ``None``
+            # branch only narrows the Optional return for the type checker.
+            if deal_key is not None:
+                required_keys.add(deal_key)
         present = await asyncio.to_thread(
             live_execution_dedupe_keys_present, required_keys
         )
@@ -7968,14 +7956,19 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # A deal the ledger already booked needs no retry window: its
             # flag is stale bookkeeping, and re-fetching it on every pass
             # (and every reconnect) is what used to rewrite resolution rows.
+            # The deal id is kept next to its key rather than parsed back out
+            # of the stored string, so a key-format change cannot misread it.
+            retry_keys = {
+                deal_id: key
+                for deal_id in retry_deal_ids
+                if (key := ledger_writer.ctrader_deal_dedupe_key(deal_id))
+                is not None
+            }
             booked_keys = await asyncio.to_thread(
-                live_execution_dedupe_keys_present,
-                {f"ctrader:deal:{deal_id}" for deal_id in retry_deal_ids},
+                live_execution_dedupe_keys_present, set(retry_keys.values())
             )
             booked_deal_ids = {
-                int(key.rsplit(":", 1)[-1])
-                for key in booked_keys
-                if key.startswith("ctrader:deal:")
+                deal_id for deal_id, key in retry_keys.items() if key in booked_keys
             }
         for deal_id, window in flagged_windows:
             if deal_id > 0 and deal_id in booked_deal_ids:
@@ -8856,52 +8849,43 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         return 0.0
 
     @staticmethod
-    def _build_dedupe_key(
-        deal: Any | None,
-        *,
-        order_id: int | None,
-        timestamp_ms: int,
-        filled_volume: float,
-        order_cumulative_volume: float = 0.0,
-    ) -> str:
-        """A key that separates two fills without ever counting one twice.
+    def _stated_order_cumulative_volume(order: Any | None) -> float | None:
+        """``executedVolume`` exactly as the order states it, ``None`` when absent.
 
-        The broker's `dealId` is the only identifier that is unique per fill by construction,
-        so it is used whenever it is present. When it is not, identity has to come from
-        something else, and the previous fallback - `(order, timestamp, volume)` - collided on
-        exactly the fills it existed to separate: two equal-sized fills in the same millisecond
-        on one order produced one key, and the second was logged as a duplicate and dropped.
-        The position then ends up short with a log line arguing against it.
-
-        Two stronger fallbacks, in order:
-
-        - the order's **cumulative** executed volume, which strictly increases per fill, so two
-          distinct fills always differ and a repeat of the same value is a redelivery of the
-          same order state;
-        - a millisecond timestamp plus the volume, which is adequate but not proof.
-
-        When none of the three is available the key cannot be derived at all, and this raises
-        instead of inventing one. The neighbouring checks in `_persist_execution_event` refuse
-        the same way for a non-positive volume and an unresolvable symbol; the event is then
-        retained for reconciliation, which reads deals that *do* carry ids. Silently colliding
-        would lose a real fill, and inventing a per-event unique key would count a redelivery
-        twice - both are money errors, so neither is chosen.
+        ``ProtoOAOrder.executedVolume`` is ``optional``, so ``HasField`` (or
+        attribute presence on a test double) separates "the broker sent no
+        cumulative" - the plain-insert case - from a sent ``0``, negative or
+        non-finite value, which ``record_fill`` refuses rather than storing
+        uncapped. ``_resolve_order_cumulative_volume`` keeps its sanitized
+        ``0.0`` contract for the dedupe key and the broker-close cap, where
+        "unreadable" and "absent" are the same answer.
         """
-        deal_id = int(getattr(deal, "dealId", 0) or 0) if deal is not None else 0
-        if deal_id > 0:
-            return f"ctrader:deal:{deal_id}"
-        if order_cumulative_volume > 0:
-            cumulative_text = _format_key_quantity(order_cumulative_volume)
-            return f"ctrader:order:{order_id or ''}:cum:{cumulative_text}"
-        if timestamp_ms > 0:
-            return (
-                f"ctrader:order:{order_id or ''}:{timestamp_ms}:"
-                f"{_format_key_quantity(filled_volume)}"
-            )
-        raise ValueError(
-            "cTrader fill carries no deal id, no cumulative order volume and no timestamp, so "
-            "two distinct fills on this order would be indistinguishable; retaining the event "
-            "for reconciliation rather than storing it under a key that may collide."
+        if order is None or not CTraderLiveAdapter._has_proto_field(
+            order, "executedVolume"
+        ):
+            return None
+        return _to_float(getattr(order, "executedVolume", 0.0))
+
+    def _cumulative_qty_for_write(
+        self, stated_volume: float | None, symbol: str | None
+    ) -> float | None:
+        """The stated cumulative in qty units for ``record_fill``, ``None`` when absent.
+
+        A positive finite cumulative converts with the fill symbol's scale,
+        exactly as before; ``symbol=None`` (unresolvable) degrades to ``None``
+        - no cap could be applied anyway, the same plain insert the old
+        ``0.0`` produced. A stated non-finite or non-positive value is
+        returned unconverted: units are irrelevant because the writer refuses
+        it before any save runs.
+        """
+        if stated_volume is None:
+            return None
+        if not math.isfinite(stated_volume) or stated_volume <= 0:
+            return stated_volume
+        if symbol is None:
+            return None
+        return _broker_volume_to_qty(
+            stated_volume, self._scale_for(symbol).volume_per_qty
         )
 
     def _requeue_execution_event(self, event: Any) -> bool:
