@@ -17,6 +17,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from tests.conftest import sandboxed_env
@@ -269,3 +270,72 @@ def test_empty_deal_page_advances_cursor(tmp_path: Path) -> None:
     # scan, fails here.
     assert state["top_ms"] == result["frozen_now_ms"]
     assert max(w[1] for w in result["windows"]) == result["frozen_now_ms"]
+
+
+def _status_enum() -> Any:
+    """The real ``ProtoOAOrderStatus`` enum, loaded the way the adapter
+    loads it (first use imports the open-api package)."""
+    from tests.fakes import ctrader as fakes_mod
+    from tests.fakes.ctrader import _ensure_types
+
+    _ensure_types()
+    return fakes_mod._mm.ProtoOAOrderStatus
+
+
+def _status_int(name: str) -> int:
+    return int(getattr(_status_enum(), name))
+
+
+def _never_filled(order: Any, enum: Any) -> bool:
+    """Probe the #538 skip directly: ``enum`` stands in for the adapter's
+    ``_ProtoOAOrderStatus`` (``None`` = the proto classes failed to load)."""
+    from live_runner.reconciliation.ctrader_scan import CTraderBrokerCloseScan
+
+    values = CTraderBrokerCloseScan._terminal_order_status_values(
+        SimpleNamespace(_ProtoOAOrderStatus=enum)
+    )
+    return CTraderBrokerCloseScan._position_order_never_filled(order, values)
+
+
+def test_unloadable_status_enum_fails_closed() -> None:
+    """#538: ``_ProtoOAOrderStatus`` being ``None`` (proto classes failed to
+    load) must keep every order a candidate - the pre-#538 behaviour -
+    not skip them all."""
+    rejected = SimpleNamespace(
+        orderStatus=_status_int("ORDER_STATUS_REJECTED"), executedVolume=0
+    )
+    assert not _never_filled(rejected, None)
+
+
+def test_missing_enum_member_fails_closed() -> None:
+    """#538: a proto revision that drops a member must fail closed for that
+    status only - the surviving names still skip."""
+
+    class _TwoMemberEnum:
+        ORDER_STATUS_REJECTED = _status_int("ORDER_STATUS_REJECTED")
+        ORDER_STATUS_EXPIRED = _status_int("ORDER_STATUS_EXPIRED")
+
+    cancelled = SimpleNamespace(
+        orderStatus=_status_int("ORDER_STATUS_CANCELLED"), executedVolume=0
+    )
+    rejected = SimpleNamespace(
+        orderStatus=_status_int("ORDER_STATUS_REJECTED"), executedVolume=0
+    )
+    assert not _never_filled(cancelled, _TwoMemberEnum)
+    assert _never_filled(rejected, _TwoMemberEnum)
+
+
+def test_unparseable_order_status_fails_closed() -> None:
+    """#538: a status ``int()`` cannot parse keeps the order a candidate
+    rather than skipping it."""
+    order = SimpleNamespace(orderStatus="garbage", executedVolume=0)
+    assert not _never_filled(order, _status_enum())
+
+
+def test_unparseable_executed_volume_fails_closed() -> None:
+    """#538: a volume ``int()`` cannot parse keeps the order a candidate
+    rather than skipping it."""
+    order = SimpleNamespace(
+        orderStatus=_status_int("ORDER_STATUS_REJECTED"), executedVolume="garbage"
+    )
+    assert not _never_filled(order, _status_enum())
