@@ -26,7 +26,6 @@ def test_fetch_plan_manifest_and_includes():
     assert sync.symbol == "XAUUSD"
     assert sync.token == "H1"
     assert sync.includes == ("XAUUSD_H1.parquet", "XAUUSD_H1_*.parquet")
-    assert sync.remote_prefix == "XAUUSD/"
 
 
 def test_fetch_plan_maps_platform_timeframes_to_file_tokens():

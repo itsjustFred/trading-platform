@@ -70,10 +70,6 @@ class SymbolSync:
     includes: tuple[str, ...]
 
     @property
-    def remote_prefix(self) -> str:
-        return f"{self.symbol}/"
-
-    @property
     def local_dir_name(self) -> str:
         return self.symbol
 
