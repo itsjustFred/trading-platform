@@ -100,14 +100,21 @@ def test_cursor_resume_after_restart(tmp_path: Path) -> None:
     assert result["flags"] == []
 
 
-def test_order_rejected_opener_current_behaviour(tmp_path: Path) -> None:
-    """Characterization: an ORDER_REJECTED order on the position currently
-    still counts as an opening-order candidate (status is never checked), so
-    the close deal is booked - ``recovered`` is 2: the entry fill via the
-    recovered-deals pass plus the mis-attributed close via the scan."""
+def test_rejected_order_makes_parent_ambiguous(tmp_path: Path) -> None:
+    """Characterization of the #538 bug: a REJECTED order on the position
+    still counts as an opening-order candidate (status is never checked).
+
+    The rejected order carries a SECOND persisted signal's ``clientOrderId``,
+    so today the position resolves two distinct parent signals: the close is
+    flagged ``ambiguous_parent`` and not booked (``recovered == 1`` is the
+    entry fill alone, ``ledger == 1.0`` the unoffset entry). Once order
+    status is checked the close books to the real opener - update this test
+    then."""
     result = _assert_ok(_single(tmp_path, "order_rejected_opener"))
-    assert result["recovered"] == 2
-    assert result["ledger"] == 0.0, json.dumps(result, indent=2, default=str)
+    assert result["recovered"] == 1
+    assert result["executions"] == 1
+    assert result["ledger"] == 1.0
+    assert "ambiguous_parent" in result["flags"], json.dumps(result, indent=2, default=str)
 
 
 def test_redelivered_close_is_skipped(tmp_path: Path) -> None:

@@ -395,8 +395,17 @@ def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
 
 
 def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
-    """#428 shape: an ORDER_REJECTED order on the position still counts as an
-    opening-order candidate today (order status is never checked)."""
+    """#428 shape: a REJECTED order on the position still counts as an
+    opening-order candidate today (order status is never checked).
+
+    The rejected order carries the ``clientOrderId`` of a SECOND persisted
+    signal, so it resolves to a different parent than the real filled
+    opener: today the position reports two distinct parent signals and the
+    close is flagged ``ambiguous_parent`` instead of being booked. Once
+    order status is checked (#538) the rejected order is skipped and the
+    close books to the real opener - this scenario is what goes red if that
+    check is ever lost.
+    """
     import time as time_mod
 
     from tests.fakes import ctrader as fakes_mod
@@ -415,9 +424,18 @@ def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
             signal_id, _position_id = await _entry_then_close(
                 adapter, broker, signal=signal
             )
-            # Reject the entry order AFTER the fact: status=REJECTED but the
-            # position and its close deal remain - exactly the #428 shape the
-            # scan never status-checks.
+            # A second persisted signal on the same account: the rejected
+            # order below carries ITS id, so it resolves to a different
+            # parent signal than the real filled opener.
+            other_signal = _signal(
+                timestamp=datetime.fromtimestamp(
+                    (entry_ts_ms + 3_600_000) / 1000, tz=timezone.utc
+                )
+            )
+            other_signal_id, _created = database.save_live_signal(other_signal)
+            # Reject a second order on the position AFTER the fact: status
+            # REJECTED, but ``OrderListByPositionId`` still reports it and
+            # the scan never checks status - exactly the #428 shape.
             _ensure_types()
             mm = fakes_mod._mm
             entry_proto = None
@@ -429,6 +447,7 @@ def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
             rejected = mm.ProtoOAOrder()
             rejected.CopyFrom(entry_proto)
             rejected.orderId = 424242
+            rejected.clientOrderId = str(other_signal_id)
             rejected.orderStatus = 3  # REJECTED
             rejected.executedVolume = 0
             rejected.utcLastUpdateTimestamp = broker.now_ms
