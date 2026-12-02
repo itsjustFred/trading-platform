@@ -459,6 +459,23 @@ class ProtectiveStop:
     qty: float | None = field(default=None, compare=False)
 
 
+async def adapter_account_type(adapter: object) -> str | None:
+    """The adapter's proven account type (``hedged``/``netted``/...), or ``None``.
+
+    Only adapters that expose ``account_type`` answer; every other adapter,
+    an unreadable read and a raising getter all return ``None``. Callers
+    must treat "not proven" as the unsafe case (#382 cap refusals, #422
+    hedged exit pinning) - the fail-closed direction.
+    """
+    getter = getattr(adapter, "account_type", None)
+    if not callable(getter):
+        return None
+    try:
+        return await getter()
+    except Exception:  # except-kind: money-decision
+        return None
+
+
 class BaseLiveAdapter(ABC):
     """Abstract broker adapter for live order routing and fill streaming."""
 

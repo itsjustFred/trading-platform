@@ -135,7 +135,11 @@ from typing import Any
 import pandas as pd
 
 from live_runner.account_order_lock import account_order_placement
-from live_runner.base_adapter import UNBOUNDED_TP_POLICY, BaseLiveAdapter
+from live_runner.base_adapter import (
+    UNBOUNDED_TP_POLICY,
+    BaseLiveAdapter,
+    adapter_account_type,
+)
 from live_runner.exit_signals import (
     FULL_EXIT,
     SIGNAL_INTENT_EXIT,
@@ -392,17 +396,11 @@ async def _multi_lot_cap_refusal(
 async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
     """The adapter's proven account type, or ``None`` when it cannot say.
 
-    Only ``CTraderLiveAdapter`` exposes ``account_type``; any other adapter
-    routed here by name returns ``None``, which the caller treats as "not
-    proven hedging" - the fail-closed direction.
+    Delegates to :func:`live_runner.base_adapter.adapter_account_type`;
+    kept as the runner's local name for the tri-state the cap refusal
+    message reports (``netted`` vs ``unreadable``).
     """
-    getter = getattr(adapter, "account_type", None)
-    if not callable(getter):
-        return None
-    try:
-        return await getter()
-    except Exception:  # except-kind: money-decision
-        return None
+    return await adapter_account_type(adapter)
 
 
 def _deployment_may_hold_positions(deployment: LiveDeploymentConfig) -> bool:
@@ -435,7 +433,18 @@ def _account_symbol_coverage(
             continue
         try:
             symbols = normalize_symbols(deployment.symbols)
-        except Exception:  # except-kind: money-decision
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Deployment symbols are unreadable; it cannot be counted as "
+                "a sibling for the shared-symbol guard",
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "account_id": account_id,
+                        "error": str(exc),
+                    }
+                },
+            )
             continue
         entry = coverage.setdefault(
             account_id, {"explicit": {}, "wildcard": set()}

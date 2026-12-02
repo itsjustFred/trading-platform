@@ -64,6 +64,7 @@ from live_runner.base_adapter import (
     BrokerOrderRejectedError,
     LivePipValue,
     LiveQuote,
+    adapter_account_type,
     coerce_positive_live_qty,  # noqa: F401 - entry gate delegates via daemon attrs
     is_order_not_submitted,
     is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
@@ -1354,13 +1355,7 @@ async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     unreadable read and a non-hedging account all answer ``False`` - the
     netted sizing behaviour then applies unchanged.
     """
-    getter = getattr(adapter, "account_type", None)
-    if not callable(getter):
-        return False
-    try:
-        return await getter() == "hedged"
-    except Exception:  # except-kind: money-decision
-        return False
+    return (await adapter_account_type(adapter)) == "hedged"
 
 
 def _pending_exit_position_id(row: Mapping[str, Any]) -> int | None:
