@@ -1,5 +1,5 @@
 {
-  "comment": "Pinned OHLCV window hashes for the dataset-backed strategy tests (#474). Each entry pins the content hash of one exact (source, symbol, timeframe, start, end) slice as consumed by the engines — see shared/ohlcv_slice.py for the canonical hashing recipe. The weekly Dukascopy pipeline appends data, so file hashes drift; a slice hash only moves when rows INSIDE the window change, which is exactly what must fail loudly. Regenerate with shared.ohlcv_slice.window_slice_hash against the synced dataset and update the test's expected values in the same commit.",
+  "comment": "Pinned OHLCV window hashes for the dataset-backed strategy tests (#474). Each entry pins the content hash of one exact (source, symbol, timeframe, start, end) slice as consumed by the engines — see shared/ohlcv_slice.py for the canonical hashing recipe. The weekly Dukascopy pipeline appends data, so file hashes drift; a slice hash only moves when rows INSIDE the window change, which is exactly what must fail loudly. Regenerate with shared.ohlcv_slice.window_slice_hash against the synced dataset and update the affected strategy tests' expected values in the same commit.",
   "slices": [
     {
       "source": "dukascopy",
