@@ -35,7 +35,8 @@ PINS_PATH = Path(__file__).with_name("ohlcv_slice_pins.json")
 def _load_pins() -> list[dict]:
     payload = json.loads(PINS_PATH.read_text(encoding="utf-8"))
     slices = payload.get("slices")
-    assert isinstance(slices, list) and slices, "ohlcv_slice_pins.json has no slices"
+    assert isinstance(slices, list), "ohlcv_slice_pins.json 'slices' is not a list"
+    assert slices, "ohlcv_slice_pins.json has no slices"
     for entry in slices:
         for key in ("source", "symbol", "timeframe", "start", "end", "sha256"):
             assert entry.get(key), f"pin entry missing {key!r}: {entry}"
@@ -70,10 +71,10 @@ def test_pinned_slice_hash_matches(pin):
             end=pin["end"],
         )
     except LookupError as exc:
-        pytest.fail(
+        raise AssertionError(
             f"pinned slice {pin['symbol']}/{pin['timeframe']} "
             f"{pin['start']}..{pin['end']} is not readable under {ohlcv_root}: {exc}"
-        )
+        ) from exc
     assert actual == pin["sha256"], (
         f"OHLCV slice changed: {pin['symbol']}/{pin['timeframe']} "
         f"{pin['start']}..{pin['end']} ({pin.get('used_by', 'unknown')})\n"

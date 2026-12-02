@@ -103,8 +103,11 @@ class TestStrategyRegression:
             sl = protective_stop_price(trade)
             if sl is not None:
                 stop_distance = abs(trade.entry_price - sl)
-            assert stop_distance is not None and stop_distance > 0, (
+            assert stop_distance is not None, (
                 f"Trade {trade.id}: keine Stop-Distanz recorded"
+            )
+            assert stop_distance > 0, (
+                f"Trade {trade.id}: Stop-Distanz nicht positiv: {stop_distance}"
             )
             entry_equity = trade.meta.get("equity_at_entry") or equity
             risk_pct = (stop_distance * trade.quantity) / entry_equity

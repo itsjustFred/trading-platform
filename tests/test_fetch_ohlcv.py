@@ -42,7 +42,8 @@ def test_fetch_plan_never_crosses_timeframe_tokens():
     _, syncs = fetch_ohlcv.fetch_plan("dukascopy", ["EURUSD"], ["1m"])
     (sync,) = syncs
     for pattern in sync.includes:
-        assert "M15" not in pattern and "M5" not in pattern
+        assert "M15" not in pattern, f"{pattern!r} can match M15 files"
+        assert "M5" not in pattern, f"{pattern!r} can match M5 files"
     assert sync.includes == ("EURUSD_M1.parquet", "EURUSD_M1_*.parquet")
 
 

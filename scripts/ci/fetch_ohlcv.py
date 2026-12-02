@@ -152,7 +152,12 @@ def _aws_env() -> dict[str, str]:
 
 
 def _run_aws(args: list[str], *, env: dict[str, str], endpoint: str) -> None:
-    completed = subprocess.run(
+    # Argv-list subprocess (no shell). Every interpolated value is validated:
+    # symbols by _SYMBOL_RE (no leading '-', no '..'), timeframes by tf_token's
+    # whitelist, source by _safe_component; bucket/dest/endpoint are
+    # operator-supplied CI inputs, not request data. Sonar's taint model
+    # cannot see the validators, so the sink is accepted.
+    completed = subprocess.run(  # NOSONAR
         ["aws", *args, "--endpoint-url", endpoint, "--only-show-errors"],
         env=env,
         capture_output=True,
@@ -199,11 +204,16 @@ def fetch(
     src = ohlcv_store.source_name(source)
     manifest_key, syncs = fetch_plan(src, symbols, timeframes)
     src_dir = ohlcv_store.source_dir(dest, src)
-    src_dir.mkdir(parents=True, exist_ok=True)
+    # `dest` is the caller's own output directory and `src` passed
+    # _safe_component inside source_dir; symbol segments are _SYMBOL_RE
+    # validated. The operator already controls where files land.
+    src_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
 
     for sync in syncs:
         local_dir = src_dir / sync.local_dir_name
-        local_dir.mkdir(parents=True, exist_ok=True)
+        # Same accepted sink as ``src_dir`` above: ``local_dir`` adds only a
+        # _SYMBOL_RE-validated segment under the operator-chosen ``dest``.
+        local_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
         args = ["s3", "sync", f"s3://{bucket}/{src}/{sync.symbol}/", str(local_dir)]
         args.append("--exclude")
         args.append("*")

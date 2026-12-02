@@ -54,7 +54,8 @@ def test_slice_hash_is_deterministic(tmp_path):
     write_ohlcv(tmp_path, "XAUUSD", _frame(), timeframe="1h", source="testsrc")
     first = _hash(tmp_path)
     assert _hash(tmp_path) == first
-    assert len(first) == 64 and all(c in "0123456789abcdef" for c in first)
+    assert len(first) == 64
+    assert all(c in "0123456789abcdef" for c in first)
 
 
 def test_rows_outside_the_window_do_not_change_the_hash(tmp_path):
