@@ -21,7 +21,7 @@ from runner.trade_stats import (
     realized_exit_equity_curve,
     trades_from_rows,
 )
-from shared.models import Trade
+from shared.models import Trade, TradeExit
 from validation.statistics.cross_platform import _realized_exit_sharpe_ratio
 
 
@@ -166,6 +166,27 @@ def test_realized_curve_calendar_filled() -> None:
 
 def test_realized_curve_fails_closed_on_single_exit() -> None:
     assert realized_exit_equity_curve([_trades()[0]], 100_000.0) is None
+
+
+def test_realized_curve_fails_closed_on_nonfinite_pnl() -> None:
+    """A non-finite net PnL must thin the whole curve to None — a silently
+    dropped exit would compare a different strategy."""
+    bad = Trade(
+        id=99,
+        symbol="EURUSD",
+        direction="LONG",
+        entry_time="2026-01-08T10:00:00+00:00",
+        entry_price=1.0,
+        quantity=1.0,
+        pnl=float("nan"),
+        exits=[
+            TradeExit(
+                time="2026-01-08T12:00:00+00:00", price=1.0, quantity=1.0
+            )
+        ],
+        net_pnl=float("nan"),
+    )
+    assert realized_exit_equity_curve([*_trades(), bad], 100_000.0) is None
 
 
 def test_net_pnl_falls_back_to_pnl_minus_fees() -> None:

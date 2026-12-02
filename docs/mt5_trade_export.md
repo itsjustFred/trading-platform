@@ -117,7 +117,9 @@ Matching is greedy nearest on (direction, entry time within
 `--match-tolerance-seconds`, default 60). Matched pairs report entry/exit
 time, price, quantity and PnL deltas; `--price-tolerance` /
 `--pnl-tolerance` set the identity thresholds for "first divergence" (a
-matched pair exceeding them, or any unmatched trade). Source is auto-detected
+matched pair exceeding them, or any unmatched trade). Both default to `0.0`
+— exact match — so real MT5-vs-platform runs should pass a small epsilon or
+every matched pair reports a divergence. Source is auto-detected
 from the suffix (`.parquet` → native trade list, `.csv` → MT5 export); a
 PineTS reader (#543) plugs into the same `--source` seam.
 

@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -93,17 +94,22 @@ _REQUIRED_CSV_COLUMNS = {
 }
 
 
+_SERVER_OFFSET_RE = re.compile(r"^([+-])(\d{1,2}):(\d{2})$")
+
+
 def _parse_server_offset(offset: str) -> pd.Timedelta:
-    """``+HH:MM`` / ``-HH:MM`` -> Timedelta; empty -> zero."""
+    """``+HH:MM`` / ``-HH:MM`` -> Timedelta; empty -> zero. Anything else
+    is refused — a malformed offset must not silently shift timestamps."""
     offset = offset.strip()
     if not offset:
         return pd.Timedelta(0)
-    sign = 1
-    if offset[0] in "+-":
-        sign = 1 if offset[0] == "+" else -1
-        offset = offset[1:]
-    hours, _, minutes = offset.partition(":")
-    return sign * pd.Timedelta(hours=float(hours), minutes=float(minutes or 0))
+    match = _SERVER_OFFSET_RE.match(offset)
+    if match is None:
+        raise ValueError(
+            f"server offset must look like '+HH:MM' or '-HH:MM', got {offset!r}"
+        )
+    sign = 1 if match.group(1) == "+" else -1
+    return sign * pd.Timedelta(hours=int(match.group(2)), minutes=int(match.group(3)))
 
 
 def _parse_mt5_time(value: Any, *, server_offset: str = "") -> pd.Timestamp:

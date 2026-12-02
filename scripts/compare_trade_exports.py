@@ -631,13 +631,17 @@ def main(argv: list[str] | None = None) -> int:
         "--price-tolerance",
         type=float,
         default=0.0,
-        help="absolute entry/exit price delta still counted identical",
+        help="absolute entry/exit price delta still counted identical "
+        "(default 0.0 = exact match; MT5-vs-platform fills will almost "
+        "always exceed it — set a small epsilon to absorb fill noise)",
     )
     parser.add_argument(
         "--pnl-tolerance",
         type=float,
         default=0.0,
-        help="absolute pnl/net_pnl delta still counted identical",
+        help="absolute pnl/net_pnl delta still counted identical "
+        "(default 0.0 = exact match; MT5-vs-platform fills will almost "
+        "always exceed it — set a small epsilon to absorb fill noise)",
     )
     parser.add_argument("--initial-capital", type=float, default=100_000.0)
     parser.add_argument(
