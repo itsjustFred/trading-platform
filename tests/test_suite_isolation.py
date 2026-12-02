@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import types
+import uuid
 from pathlib import Path
 
 import dotenv
@@ -582,15 +583,35 @@ def _protected_data_dir() -> Path:
     return next(iter(configured)) if configured else suite_conftest.REPO_DATA_DIR
 
 
+def _guard_probe_target() -> Path:
+    """A unique path inside the protected DATA_DIR that must never exist.
+
+    The guard tests aim at a fresh name rather than a real file: a regressed
+    hook would then create a stray probe — caught by the directory snapshot —
+    instead of overwriting live data like ``catalog.json`` or bumping the
+    mtime of a real market-data file (#514 review).
+    """
+    return _protected_data_dir() / f"pytest-guard-probe-{uuid.uuid4().hex}.json"
+
+
 def test_the_audit_hook_refuses_a_write_into_the_real_data_dir(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#514: no test may write ``catalog.json`` — or anything — into the real
-    DATA_DIR; the host once collected a pytest artefact there."""
+    """#514: no test may write — or anything — into the real DATA_DIR; the
+    host once collected a pytest artefact there."""
     monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
-    target = _protected_data_dir() / "catalog.json"
-    with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
-        target.write_text("{}")
+    target = _guard_probe_target()
+    try:
+        with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+            target.write_text("{}")
+    finally:
+        # Only reachable when the hook itself is broken; keep the real
+        # DATA_DIR clean even then. A refused unlink raises the same
+        # violation, which is fine to swallow here.
+        try:
+            target.unlink(missing_ok=True)
+        except suite_conftest.SuiteHermeticityViolation:
+            pass
     # The attempt is recorded too, so a swallowed refusal still fails the session.
     assert suite_conftest.real_data_dir_violations() != ()
 
@@ -599,7 +620,7 @@ def test_the_audit_hook_refuses_removing_from_the_real_data_dir(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
-    target = _protected_data_dir() / "definitely-not-here.tmp"
+    target = _guard_probe_target()
     with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
         os.remove(str(target))
 
@@ -610,16 +631,15 @@ def test_the_audit_hook_refuses_fd_based_mutations_of_the_real_data_dir(
     """#514 pre-mortem: ``os.chown``/``os.utime`` accept a descriptor, so the
     guard resolves fds through /proc. A *writable* fd cannot be opened here —
     the ``open`` audit refuses it first — but chown/utime fire their audit
-    event on a read-only fd too."""
+    event on a read-only fd too. The fd targets the protected root itself,
+    never a real file: a regressed hook could at most bump a directory's
+    metadata, not a catalog or market-data file."""
     monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
     root = _protected_data_dir()
     try:
-        victim = next((p for p in root.iterdir() if p.is_file()), None)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
-        victim = None  # e.g. a fresh CI checkout with no data/ dir at all
-    if victim is None:
-        pytest.skip("protected DATA_DIR has no file to hold an fd")
-    fd = os.open(victim, os.O_RDONLY)
+        pytest.skip("protected DATA_DIR does not exist or cannot be opened")
     try:
         with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
             os.utime(fd, None)
@@ -634,7 +654,7 @@ def test_the_audit_hook_refuses_chown_and_utime_on_the_real_data_dir(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
-    target = str(_protected_data_dir() / "catalog.json")
+    target = str(_guard_probe_target())
     with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
         os.utime(target, None)
     with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):

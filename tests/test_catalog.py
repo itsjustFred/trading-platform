@@ -373,3 +373,11 @@ def test_merge_sentinel_is_what_single_or_label_emits() -> None:
     assert catalog_builder._MERGE_SENTINELS == frozenset({catalog_builder._MERGE_SENTINEL})  # noqa: SLF001
     assert catalog_builder._single_or_label(["a", "b"], "") == catalog_builder._MERGE_SENTINEL  # noqa: SLF001
     assert catalog_builder._single_or_label([], "d") == "d"  # noqa: SLF001
+
+
+def test_single_or_label_reads_the_module_sentinel(monkeypatch) -> None:
+    """#514 mutation gap: the emitted label must track ``_MERGE_SENTINEL`` at
+    call time, not a hardcoded spelling — a sentinel rename that left a
+    literal behind would split producers from consumers silently."""
+    monkeypatch.setattr(catalog_builder, "_MERGE_SENTINEL", "sentinel-x")
+    assert catalog_builder._single_or_label(["a", "b"], "") == "sentinel-x"  # noqa: SLF001

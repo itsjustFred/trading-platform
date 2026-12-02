@@ -64,11 +64,11 @@ from shared.constants import (
     DATA_DIR as RESOLVED_DATA_DIR,
 )
 from shared.constants import (
-    LOG_DIR as RESOLVED_LOG_DIR,
-)
-from shared.constants import (
     DATA_MERGE_SENTINEL,
     normalize_timeframe,
+)
+from shared.constants import (
+    LOG_DIR as RESOLVED_LOG_DIR,
 )
 
 DATA_DIR = RESOLVED_DATA_DIR

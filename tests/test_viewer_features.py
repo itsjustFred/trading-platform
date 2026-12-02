@@ -10182,6 +10182,9 @@ def test_data_multi_source_etf_lands_in_etfs_with_per_source_details(
     assert details["yfinance"]["start"] == "2016-01-04"
     assert details["yfinance"]["end"] == "2024-12-30"
     assert details["yfinance"]["rows"] == 2263
+    # Per-source asset class comes from each segment's provenance (#514).
+    assert details["dolthub"]["asset_class"] == "equity"
+    assert details["yfinance"]["asset_class"] == "etf"
 
 
 def test_data_multi_source_details_resolve_source_from_store_path(
@@ -10298,3 +10301,24 @@ def test_data_merge_sentinel_never_surfaces_in_details_or_classes(
     assert set(details) == {"dolthub", "yfinance"}
     for detail in details.values():
         assert detail.get("asset_class") != "mixed"
+
+
+def test_merge_sentinel_in_asset_classes_never_becomes_the_class() -> None:
+    """#514 mutation gap: a legacy or hand-edited catalog can carry the literal
+    ``"mixed"`` sentinel inside ``asset_classes``. It must be filtered before
+    the preference vote, or ``"mixed"`` itself would surface as the entry's
+    asset class (it is neither a preferred nor a generic-equity label, so it
+    would win the non-generic fallback)."""
+    import viewer.main as viewer_app_module
+
+    payload = viewer_app_module._aggregate_ohlcv_entry_payload(  # noqa: SLF001
+        {
+            "symbol": "SPY",
+            "timeframe": "1d",
+            "source": "mixed",
+            "asset_class": "mixed",
+            "asset_classes": ["mixed"],
+            "path": "/data/ohlcv/dolthub/SPY/SPY_D1.parquet",
+        }
+    )
+    assert payload.get("asset_class") != "mixed"
