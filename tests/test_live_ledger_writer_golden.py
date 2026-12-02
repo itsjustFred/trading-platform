@@ -903,6 +903,21 @@ def _assert_flag(ctrader_db, cause: str) -> None:
     assert flags[0]["detail"]["cause"] == cause
 
 
+def test_ctrader_foreign_order_fill_flags_with_its_cause(ctrader_db) -> None:
+    """A clientOrderId naming no signal on this account flags, never books."""
+    adapter = _ctrader_adapter(ctrader_db)
+    unknown_signal = "99999999-9999-4999-8999-999999999999"
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _order_fill_event(signal_id=unknown_signal, executed_volume=500_000)
+        )
+    )
+
+    _assert_flag(ctrader_db, "ctrader_foreign_order_fill")
+    assert _execution_rows(ctrader_db) == []
+
+
 def test_ctrader_close_without_position_id_flags_no_position_id(ctrader_db) -> None:
     _ctrader_entry(ctrader_db)
     adapter = _ctrader_adapter(ctrader_db)
