@@ -1412,15 +1412,13 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         demo_configured = (env_values is not None and DEMO_ENV in env_values) or (
             DEMO_ENV in os.environ
         )
-        self.demo = (
-            parse_bool_env(
-                DEMO_ENV,
-                resolve_env_value(env_values, DEMO_ENV) if demo_configured else None,
-                default=True,
+        if demo is None:
+            demo_env_value = (
+                resolve_env_value(env_values, DEMO_ENV) if demo_configured else None
             )
-            if demo is None
-            else demo
-        )
+            self.demo = parse_bool_env(DEMO_ENV, demo_env_value, default=True)
+        else:
+            self.demo = demo
         self.account_config_id = account_config_id or raw_account_id
         self.connect_max_attempts = connect_max_attempts
         self.connect_timeout_seconds = connect_timeout_seconds
