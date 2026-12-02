@@ -45,9 +45,8 @@ class LedgerReconciliationCause(StrEnum):
 
     ALPACA_FLATTEN_FILL = "alpaca_flatten_fill"
     ALPACA_FOREIGN_ORDER_FILL = "alpaca_foreign_order_fill"
-    # Unknown-UUID fills now store ``alpaca_foreign_order_fill`` (#521); this
-    # cause is still written for fills whose signal metadata cannot be read,
-    # and kept because stored rows carry it.
+    # Legacy: no longer produced since #521 (unknown-UUID fills now store
+    # ``alpaca_foreign_order_fill``); kept because stored rows carry it.
     ALPACA_UNATTRIBUTED_ORDER_FILL = "alpaca_unattributed_order_fill"
     ALPACA_REPROTECT_FILL_UNATTRIBUTED = "alpaca_reprotect_fill_unattributed"
     CTRADER_FOREIGN_ORDER_FILL = "ctrader_foreign_order_fill"
