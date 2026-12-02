@@ -171,6 +171,7 @@ class CTraderBrokerCloseScan:
     _ProtoOAOrderDetailsRes: Any
     _ProtoOAOrderListByPositionIdReq: Any
     _ProtoOAOrderListByPositionIdRes: Any
+    _ProtoOAOrderStatus: Any
     _ProtoOATradeSide: Any
 
     # Adapter helpers shared with the non-scan code paths. Signatures copied
@@ -415,6 +416,44 @@ class CTraderBrokerCloseScan:
             return None
         return candidate
 
+    def _position_order_never_filled(self, order: Any) -> bool:
+        """Whether ``order`` provably executed nothing, so it cannot be the
+        position's opener (#538).
+
+        Only a terminal status - ``ORDER_STATUS_REJECTED``,
+        ``ORDER_STATUS_EXPIRED`` or ``ORDER_STATUS_CANCELLED`` - combined
+        with ``executedVolume`` of zero proves it: a partially filled order
+        that was later cancelled or expired DID open volume, a non-terminal
+        ``ACCEPTED`` order may still fill, and an unreadable status or
+        volume fails closed to "possible opener" so the close is flagged
+        rather than mis-attributed. ``_ProtoOAOrderStatus`` being ``None``
+        (the proto classes failed to load) likewise keeps every order a
+        candidate - the pre-#538 behaviour.
+        """
+        status_enum = self._ProtoOAOrderStatus
+        if status_enum is None:
+            return False
+        terminal_statuses = {
+            int(getattr(status_enum, name))
+            for name in (
+                "ORDER_STATUS_REJECTED",
+                "ORDER_STATUS_EXPIRED",
+                "ORDER_STATUS_CANCELLED",
+            )
+            if getattr(status_enum, name, None) is not None
+        }
+        try:
+            status = int(getattr(order, "orderStatus", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if status not in terminal_statuses:
+            return False
+        try:
+            executed_volume = float(getattr(order, "executedVolume", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        return executed_volume == 0.0
+
     async def _resolve_position_parent_signal(
         self,
         position_id: int,
@@ -450,6 +489,8 @@ class CTraderBrokerCloseScan:
         candidates: set[str] = set()
         for order in getattr(orders, "order", []) or []:
             if bool(getattr(order, "closingOrder", False)):
+                continue
+            if self._position_order_never_filled(order):
                 continue
             signal_id = await self._signal_id_for_position_order(order)
             if signal_id:
