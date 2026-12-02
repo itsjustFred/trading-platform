@@ -436,7 +436,13 @@ carrying more than one take-profit level — or a single partial (`tp_pct` /
 full-size TP and emitting only the first would silently drop the native
 partial-exit ladder. Entries carrying engine sizing-only stop fields
 (`sizing_sl_price`/`sizing_stop`/`sizing_sl`/`stop_distance`) are likewise
-skipped — the live path cannot reproduce the engine's sizing math. A
+skipped — the live path cannot reproduce the engine's sizing math. Any other
+SL/TP-shaped signal-metadata key outside the alias allowlist (`sl`,
+`stopLoss`, `take_profit_price`, `tp2`, ...) is refused by the entry gate
+with an ERROR alert naming the keys (N08) — the resolver would otherwise
+ignore it, so a missing stop would be replaced by the 2% fallback stop
+(sizing and risk on the wrong distance) and a missing TP would be refused
+by the SL/TP guard anyway. A
 `signal_processor` configuration is refused outright: processors belong to
 the retired Discord pipeline and archive replay, never the internal path. An entry with no TP
 level is emitted with the unbounded-TP policy above; an entry with no stop
