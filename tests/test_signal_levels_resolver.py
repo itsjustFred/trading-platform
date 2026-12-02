@@ -822,6 +822,8 @@ FLAGGED_LEVEL_KEYS = [
     "tp2_price",
     "target1",
     "target2",
+    "target_1",
+    "target_2",
     "takeProfit1",
     "take_profit1",
     "takeprofit2",

@@ -140,11 +140,12 @@ def resolve_signal_level(
 #: most common publisher format and the resolver reads none of them. Plain
 #: ``target`` is deliberately NOT a phrase (too generic: ``exit_target_*``,
 #: ``target`` itself stay silent), but ``target`` followed by digits is —
-#: ``target1``, ``target2`` — via the second alternative.
+#: ``target1``, ``target2`` — via the second alternative, which also takes
+#: the ``target_1`` underscore spelling.
 _LEVEL_PHRASE_RE: Final = re.compile(
     r"(?:^|_)(?:sl|tp|stop|stoploss|stop_loss|take_profit|takeprofit|"
     r"profit_target|price_target|target_price)\d*(?:_|$)"
-    r"|(?:^|_)target\d+(?:_|$)"
+    r"|(?:^|_)target_?\d+(?:_|$)"
 )
 
 #: camelCase / PascalCase word boundaries, split BEFORE lowercasing so
