@@ -449,10 +449,10 @@ class CTraderBrokerCloseScan:
         if status not in terminal_statuses:
             return False
         try:
-            executed_volume = float(getattr(order, "executedVolume", 0) or 0)
+            executed_volume = int(getattr(order, "executedVolume", 0) or 0)
         except (TypeError, ValueError):
             return False
-        return executed_volume == 0.0
+        return executed_volume == 0
 
     async def _resolve_position_parent_signal(
         self,
