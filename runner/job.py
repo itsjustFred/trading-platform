@@ -223,6 +223,50 @@ class JobData(BaseModel):
         return text.lower()
 
 
+def _fee_number(key: str, raw: Any) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"fees.{key} must be numeric, not boolean")
+    try:
+        number = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"fees.{key} must be numeric") from exc
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"fees.{key} must be finite and >= 0")
+    return number
+
+
+def _normalize_fees_declaration(fees: Any) -> Any:
+    """Canonicalize ``fees``: ``"zero"`` or ``{rate, flat_per_trade}`` floats."""
+    if fees is None:
+        return None
+    if isinstance(fees, str):
+        token = fees.strip().lower()
+        if token != "zero":
+            raise ValueError(
+                "fees must be 'zero' or a mapping like "
+                "{rate: 0.0005, flat_per_trade: 1.0}"
+            )
+        return "zero"
+    if not isinstance(fees, dict):
+        raise ValueError("fees must be 'zero' or a mapping")
+    unknown = sorted(set(fees) - set(_FEE_MAPPING_KEYS))
+    if unknown:
+        raise ValueError(
+            f"fees mapping has unknown keys {unknown}; allowed: "
+            f"{list(_FEE_MAPPING_KEYS)}"
+        )
+    normalized = {
+        key: _fee_number(key, fees[key])
+        for key in _FEE_MAPPING_KEYS
+        if fees.get(key) is not None
+    }
+    if not normalized:
+        raise ValueError(
+            "fees mapping needs at least one of rate / flat_per_trade"
+        )
+    return normalized
+
+
 class JobSpec(BaseModel):
     """A validated backtest job spec (see module docstring for the shape).
 
@@ -314,44 +358,7 @@ class JobSpec(BaseModel):
 
     @model_validator(mode="after")
     def _cost_declarations(self) -> "JobSpec":
-        fees = self.fees
-        if isinstance(fees, str):
-            token = fees.strip().lower()
-            if token != "zero":
-                raise ValueError(
-                    "fees must be 'zero' or a mapping like "
-                    "{rate: 0.0005, flat_per_trade: 1.0}"
-                )
-            self.fees = "zero"
-        elif isinstance(fees, dict):
-            unknown = sorted(set(fees) - set(_FEE_MAPPING_KEYS))
-            if unknown:
-                raise ValueError(
-                    f"fees mapping has unknown keys {unknown}; allowed: "
-                    f"{list(_FEE_MAPPING_KEYS)}"
-                )
-            normalized: dict[str, float] = {}
-            for key in _FEE_MAPPING_KEYS:
-                raw = fees.get(key)
-                if raw is None:
-                    continue
-                if isinstance(raw, bool):
-                    raise ValueError(f"fees.{key} must be numeric, not boolean")
-                try:
-                    number = float(raw)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"fees.{key} must be numeric") from exc
-                if not math.isfinite(number) or number < 0:
-                    raise ValueError(f"fees.{key} must be finite and >= 0")
-                normalized[key] = number
-            if not normalized:
-                raise ValueError(
-                    "fees mapping needs at least one of rate / flat_per_trade"
-                )
-            self.fees = normalized
-        elif fees is not None:
-            raise ValueError("fees must be 'zero' or a mapping")
-
+        self.fees = _normalize_fees_declaration(self.fees)
         if self.slippage in {"none", "zero"} and self.slippage_bps is not None:
             raise ValueError(
                 "slippage none/zero conflicts with slippage_bps: the "
@@ -1003,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
             data_root = Path(args.data_dir) if args.data_dir else DATA_DIR
             print(manifest_sha256(data_root, args.source))
             return 0
-    except (JobSpecError, ValueError, NotImplementedError) as exc:
+    except (ValueError, NotImplementedError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 2  # pragma: no cover - argparse guarantees a command

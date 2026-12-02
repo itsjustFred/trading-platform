@@ -54,7 +54,7 @@ def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def store(tmp_path: Path) -> tuple[Path, str]:
     """A tiny synthetic OHLCV store under tmp_path; returns (data_root, sha)."""
     ohlcv_store.write_frame(
