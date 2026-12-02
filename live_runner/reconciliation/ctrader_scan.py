@@ -138,6 +138,19 @@ _LEDGER_FLAG_UNRESOLVABLE_CAUSES = frozenset(
     {"ambiguous_parent", "no_position_id"}
 )
 
+#: ``ProtoOAOrderStatus`` member names for orders that can never have
+#: opened volume. Resolved through the enum at call time - never a magic
+#: number - so a proto revision renaming a member fails closed (the name
+#: simply drops out of the set) rather than silently skipping the wrong
+#: status (#538).
+_TERMINAL_ORDER_STATUS_NAMES = frozenset(
+    {
+        "ORDER_STATUS_REJECTED",
+        "ORDER_STATUS_EXPIRED",
+        "ORDER_STATUS_CANCELLED",
+    }
+)
+
 
 class CTraderBrokerCloseScan:
     """Mixin carrying the broker-side close/deal reconciliation scan.
@@ -416,32 +429,45 @@ class CTraderBrokerCloseScan:
             return None
         return candidate
 
-    def _position_order_never_filled(self, order: Any) -> bool:
+    def _terminal_order_status_values(self) -> frozenset[int]:
+        """The ``ProtoOAOrderStatus`` ints named by ``_TERMINAL_ORDER_STATUS_NAMES``.
+
+        Empty when the enum class failed to load or a member is absent -
+        both fail closed: nothing is skipped and every order stays a
+        candidate, the pre-#538 behaviour.
+        """
+        status_enum = self._ProtoOAOrderStatus
+        if status_enum is None:
+            return frozenset()
+        return frozenset(
+            int(getattr(status_enum, name))
+            for name in _TERMINAL_ORDER_STATUS_NAMES
+            if getattr(status_enum, name, None) is not None
+        )
+
+    @staticmethod
+    def _position_order_never_filled(
+        order: Any, terminal_statuses: frozenset[int]
+    ) -> bool:
         """Whether ``order`` provably executed nothing, so it cannot be the
         position's opener (#538).
 
         Only a terminal status - ``ORDER_STATUS_REJECTED``,
         ``ORDER_STATUS_EXPIRED`` or ``ORDER_STATUS_CANCELLED`` - combined
         with ``executedVolume`` of zero proves it: a partially filled order
-        that was later cancelled or expired DID open volume, a non-terminal
-        ``ACCEPTED`` order may still fill, and an unreadable status or
-        volume fails closed to "possible opener" so the close is flagged
-        rather than mis-attributed. ``_ProtoOAOrderStatus`` being ``None``
-        (the proto classes failed to load) likewise keeps every order a
-        candidate - the pre-#538 behaviour.
+        that was later cancelled or expired DID open volume, and a
+        non-terminal ``ACCEPTED``/``FILLED`` order is never skipped even at
+        zero volume.
+
+        ``executedVolume`` is proto2-optional: an unset field reads as 0,
+        which is exactly what an unfilled order's payload looks like when
+        the broker omits zero fields - so a terminal order with the field
+        absent IS skipped, deliberately. A status that cannot be parsed,
+        or a volume that is not numeric, fails closed to "possible opener"
+        so the close is flagged rather than mis-attributed.
         """
-        status_enum = self._ProtoOAOrderStatus
-        if status_enum is None:
+        if not terminal_statuses:
             return False
-        terminal_statuses = {
-            int(getattr(status_enum, name))
-            for name in (
-                "ORDER_STATUS_REJECTED",
-                "ORDER_STATUS_EXPIRED",
-                "ORDER_STATUS_CANCELLED",
-            )
-            if getattr(status_enum, name, None) is not None
-        }
         try:
             status = int(getattr(order, "orderStatus", 0) or 0)
         except (TypeError, ValueError):
@@ -487,10 +513,11 @@ class CTraderBrokerCloseScan:
         if orders is None:
             return None, POSITION_ORDERS_UNREADABLE_CAUSE
         candidates: set[str] = set()
+        terminal_statuses = self._terminal_order_status_values()
         for order in getattr(orders, "order", []) or []:
             if bool(getattr(order, "closingOrder", False)):
                 continue
-            if self._position_order_never_filled(order):
+            if self._position_order_never_filled(order, terminal_statuses):
                 continue
             signal_id = await self._signal_id_for_position_order(order)
             if signal_id:

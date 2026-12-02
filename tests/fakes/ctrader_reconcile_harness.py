@@ -630,7 +630,7 @@ def scenario_empty_page(root: Path) -> dict[str, Any]:
 
 
 def _terminal_only_opener_scenario(
-    *, status_name: str, executed_volume: int, order_id: int
+    *, status_name: str, executed_volume: int | None, order_id: int
 ) -> Any:
     """Build a scenario whose position lists exactly ONE non-closing order:
     a broker-side seeded position (no entry order of ours exists) plus one
@@ -690,12 +690,26 @@ def _terminal_only_opener_scenario(
                     )
                 )
                 signal_id, _created = database.save_live_signal(persisted)
+                # SL/TP close: mark crosses the seeded position's 1.05 stop.
+                broker.set_mark_price(SYMBOL, 1.0)
+                broker.advance(1.0)
+                close_deals = [
+                    d for d in broker.deals if d.HasField("closePositionDetail")
+                ]
+                assert close_deals, "broker produced no closing deal"
+                # Inject the order AFTER the close: an ACCEPTED order placed
+                # in ``broker.orders`` before ``advance`` would be filled by
+                # the broker's own pipeline and never reach the scan as a
+                # zero-volume candidate.
                 order = mm.ProtoOAOrder()
                 order.orderId = order_id
                 order.clientOrderId = str(signal_id)
                 order.orderType = int(mm.ProtoOAOrderType.MARKET)
                 order.orderStatus = int(getattr(mm.ProtoOAOrderStatus, status_name))
-                order.executedVolume = executed_volume
+                if executed_volume is not None:
+                    # ``None`` leaves the proto2-optional field unset, the
+                    # shape a broker payload that omits a zero field sends.
+                    order.executedVolume = executed_volume
                 order.positionId = position_id
                 order.utcLastUpdateTimestamp = broker.now_ms
                 order.tradeData.symbolId = SYMBOL_ID
@@ -708,20 +722,32 @@ def _terminal_only_opener_scenario(
                     symbol_id=SYMBOL_ID,
                     accepted_ms=broker.now_ms - 3_600_000,
                 )
-                # SL/TP close: mark crosses the seeded position's 1.05 stop.
-                broker.set_mark_price(SYMBOL, 1.0)
-                broker.advance(1.0)
-                close_deals = [
-                    d for d in broker.deals if d.HasField("closePositionDetail")
-                ]
-                assert close_deals, "broker produced no closing deal"
-                # Spy on the parent resolution itself: whether the injected
-                # order is a candidate is decided there, before the ledger
-                # ever sees the close (the per-signal reconcile path and the
-                # ledger's own caps make recovered/ledger counts an indirect
-                # - and for ACCEPTED orders, contaminated - signal).
+                # Spy on the attribution path itself: whether the injected
+                # order is a candidate is decided in parent resolution,
+                # before the ledger ever sees the close (the per-signal
+                # reconcile path and the ledger's own caps make
+                # recovered/ledger counts an indirect - and for ACCEPTED
+                # orders, contaminated - signal).
+                orig_deal = adapter._reconcile_position_close_deal
                 orig_parent = adapter._resolve_position_parent_signal
+                orig_persist = adapter._persist_position_close_fill
+                calls: list[Any] = []
                 parent_calls: list[Any] = []
+
+                async def spy_deal(deal: Any, **kw: Any) -> Any:
+                    try:
+                        result = await orig_deal(deal, **kw)
+                    except Exception as exc:
+                        calls.append({"fn": "deal", "raise": f"{type(exc).__name__}: {exc}"[:300]})
+                        raise
+                    calls.append(
+                        {
+                            "fn": "deal",
+                            "result": result,
+                            "deal_id": int(getattr(deal, "dealId", 0)),
+                        }
+                    )
+                    return result
 
                 async def spy_parent(position_id: int, **kw: Any) -> Any:
                     resolved = await orig_parent(position_id, **kw)
@@ -730,7 +756,14 @@ def _terminal_only_opener_scenario(
                     )
                     return resolved
 
+                async def spy_persist(**kw: Any) -> Any:
+                    result = await orig_persist(**kw)
+                    calls.append({"fn": "persist", "result": result})
+                    return result
+
+                adapter._reconcile_position_close_deal = spy_deal  # type: ignore[method-assign]
                 adapter._resolve_position_parent_signal = spy_parent  # type: ignore[method-assign]
+                adapter._persist_position_close_fill = spy_persist  # type: ignore[method-assign]
                 recovered = await adapter.reconcile_executions()
                 return {
                     "recovered": recovered,
@@ -744,6 +777,7 @@ def _terminal_only_opener_scenario(
                         }
                         for f in _flags(database)
                     ],
+                    "calls": calls,
                     "parent_calls": parent_calls,
                 }
 
@@ -758,11 +792,9 @@ _SCENARIOS = {
     "cursor_resume_after_restart": scenario_cursor_resume_after_restart,
     "order_rejected_opener": scenario_order_rejected_opener,
     # #538 only-opener shapes: the position's single non-closing order is
-    # terminal-and-unfilled (skipped -> ``no_opening_order``) or terminal
-    # with a partial fill (still a candidate -> the close is attributed to
-    # its signal). Non-terminal statuses are never skipped: only the three
-    # terminal ``ORDER_STATUS_*`` names are in the skip set, so an ACCEPTED
-    # order needs no scenario of its own.
+    # terminal-and-unfilled (skipped -> ``no_opening_order``), terminal
+    # with a partial fill, or non-terminal (FILLED/ACCEPTED) - the latter
+    # must stay candidates even at zero executedVolume.
     "rejected_only_opener": _terminal_only_opener_scenario(
         status_name="ORDER_STATUS_REJECTED", executed_volume=0, order_id=424242
     ),
@@ -774,6 +806,15 @@ _SCENARIOS = {
     ),
     "cancelled_partial_opener": _terminal_only_opener_scenario(
         status_name="ORDER_STATUS_CANCELLED", executed_volume=100_000, order_id=424245
+    ),
+    # #538 B1: non-terminal openers must NEVER be skipped, even at zero
+    # executedVolume - a FILLED order's payload may omit the field (proto2
+    # default 0) and an ACCEPTED order may still fill. Both stay candidates.
+    "accepted_only_opener": _terminal_only_opener_scenario(
+        status_name="ORDER_STATUS_ACCEPTED", executed_volume=0, order_id=424246
+    ),
+    "filled_zero_volume_opener": _terminal_only_opener_scenario(
+        status_name="ORDER_STATUS_FILLED", executed_volume=None, order_id=424247
     ),
     "redelivered_close_skipped": scenario_redelivered_close_skipped,
     "unattributable_close_flagged": scenario_unattributable_close_flagged,

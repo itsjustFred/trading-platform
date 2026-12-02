@@ -199,6 +199,39 @@ def test_partially_filled_cancelled_opener_still_counts(tmp_path: Path) -> None:
     assert result["ledger"] == 0.0
 
 
+def _assert_still_candidate_but_unbookable(result: dict[str, Any]) -> None:
+    """Shared tail for the stay-candidate scenarios: parent resolution
+    returns the injected order's signal, the close reaches the booking
+    path and the ledger refuses it (the signal has no fills) - nothing is
+    booked and nothing else flags."""
+    _assert_parent_resolved_to(result, result["signal_id"])
+    causes = [f["cause"] for f in result["flags"]]
+    assert "record_refused" in causes, json.dumps(result, indent=2, default=str)
+    assert result["recovered"] == 0
+    assert result["executions"] == 0
+    assert result["ledger"] == 0.0
+
+
+def test_working_accepted_opener_still_counts(tmp_path: Path) -> None:
+    """#538 B1: an ACCEPTED (non-terminal) order is never skipped, even at
+    zero executedVolume - it may still fill. Dropping the
+    ``status not in terminal_statuses`` guard would skip it and turn this
+    red."""
+    _assert_still_candidate_but_unbookable(
+        _assert_ok(_single(tmp_path, "accepted_only_opener"))
+    )
+
+
+def test_filled_opener_with_unset_volume_still_counts(tmp_path: Path) -> None:
+    """#538 B1: a FILLED order whose payload omits ``executedVolume`` (the
+    proto2 field reads as 0) is NOT skipped - non-terminal statuses are
+    never candidates for the never-filled skip, however the volume field
+    happens to serialize."""
+    _assert_still_candidate_but_unbookable(
+        _assert_ok(_single(tmp_path, "filled_zero_volume_opener"))
+    )
+
+
 def test_redelivered_close_is_skipped(tmp_path: Path) -> None:
     """Re-running reconcile over the same deal list does not double-book: the
     dedupe key check short-circuits and recovered drops to zero."""
