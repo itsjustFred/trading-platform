@@ -7,8 +7,9 @@ name: ohlcv-data-tests
 # itself (#470).
 #
 # Secrets live in the `cloudflare_r2` GitHub environment, which only
-# same-repository runs can use: fork pull requests get no secrets, so the
-# data job is skipped there (a skip is not a pass) and the notice job says so.
+# trusted same-repository runs can use: fork pull requests and Dependabot
+# runs get no secrets, so the data job is skipped there (a skip is not a
+# pass) and the notice job says so.
 
 on:
   pull_request:
@@ -24,26 +25,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  fork-notice:
-    name: Fork PR notice
+  notice:
+    name: OHLCV sync skip notice
     if: >-
       github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name != github.repository
+      (github.event.pull_request.head.repo.full_name != github.repository ||
+       github.actor == 'dependabot[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Report the skip
-        run: >-
-          echo "::notice::Fork pull request: the R2-backed OHLCV tests are
-          skipped because fork runs cannot read the cloudflare_r2
-          environment secrets. A skip is not a pass — the dataset-gated
-          tests remain uncovered for this PR."
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "$IS_FORK" = "true" ]; then
+            reason="fork pull request"
+          else
+            reason="Dependabot run"
+          fi
+          echo "::notice::${reason}: the R2-backed OHLCV tests are skipped because ${reason} cannot read the cloudflare_r2 environment secrets. A skip is not a pass — the dataset-gated tests remain uncovered for this PR."
+          {
+            echo "### OHLCV data tests: skipped"
+            echo ""
+            echo "Reason: ${reason} cannot read the \`cloudflare_r2\` environment secrets, so the R2 sync did not run. **A skip is not a pass** — the dataset-gated tests remain uncovered for this PR."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   data-tests:
     name: OHLCV data tests
     if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Composite actions cannot select an environment; the calling job must,
