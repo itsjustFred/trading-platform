@@ -878,15 +878,15 @@ def _heal_close_client_order_id(entry_signal_id: str, tag: str) -> str:
 def _bracket_leg_close_reason(leg: Any) -> str:
     """Which kind of bracket leg this is, for the close signal's audit metadata."""
     order_type = _order_type(leg)
-    if order_type == "stop":
+    if order_type in ("stop", "stop_limit"):
         return BROKER_CLOSE_REASON_ALPACA_STOP_LEG
     if order_type == "limit":
         return BROKER_CLOSE_REASON_ALPACA_TARGET_LEG
     coid = str(_order_attr(leg, "client_order_id", "") or "")
     if _REPROTECT_CLIENT_ORDER_MARKER in coid:
         # A ``-reprotect`` order that is not a stop/limit leg is the heal's
-        # market close (or a stop-limit re-place): label it as the heal's,
-        # not as a bracket leg it never was.
+        # market close: label it as the heal's, not as a bracket leg it
+        # never was.
         return BROKER_CLOSE_REASON_ALPACA_REPROTECT_CLOSE
     return BROKER_CLOSE_REASON_ALPACA_LEG
 

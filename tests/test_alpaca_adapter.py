@@ -9148,6 +9148,25 @@ def test_bracket_leg_close_reason_labels_reprotect_market_close() -> None:
     )
 
 
+def test_bracket_leg_close_reason_labels_reprotect_stop_limit() -> None:
+    """A re-placed stop-limit ``-reprotect`` leg is still a stop leg, not the
+    heal's market close."""
+    order = _FakeOrder(
+        "stop-limit-1",
+        "NVDA",
+        "sell",
+        order_type="stop_limit",
+        client_order_id=f"{uuid4()}-reprotect-close-tag",
+        stop_price=95.0,
+        limit_price=94.0,
+    )
+
+    assert (
+        alpaca_module._bracket_leg_close_reason(order)
+        == alpaca_module.BROKER_CLOSE_REASON_ALPACA_STOP_LEG
+    )
+
+
 
 # ─── Bundle-96 review pins ──────────────────────────────────────────────────
 #
