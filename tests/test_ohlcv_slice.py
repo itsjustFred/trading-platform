@@ -188,3 +188,20 @@ def test_duplicate_timestamps_keep_stable_sort_order():
         ohlcv_slice.slice_hash(frame)
         == "986cf07e13cc84c0daccd3c98a9e0925a0507b9910dd18baeaf5217585de3143"
     )
+
+
+def test_nat_timestamp_and_nan_encode_deterministically():
+    """``NaT`` encodes as int64-min and ``NaN`` as the canonical NaN bits —
+    pinned so the documented edge encoding cannot drift (#546 review)."""
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2025-01-01T00:00:00Z", None, "2025-01-01T02:00:00Z"]
+            ),
+            "close": [1.0, 2.0, float("nan")],
+        }
+    )
+    assert (
+        ohlcv_slice.slice_hash(frame)
+        == "855af21382219b1495d116d117a8d766011474ddade5701458ce93a0c99e1a1a"
+    )

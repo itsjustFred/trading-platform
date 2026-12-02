@@ -68,6 +68,8 @@ from shared import ohlcv_store
 _U32 = struct.Struct("<I")
 _U8 = struct.Struct("<B")
 _NULL_STRING = 0xFFFFFFFF
+# IEEE-754 quiet NaN, sign 0, exponent all-ones, quiet bit set, payload 0.
+_CANONICAL_NAN_BITS = np.uint64(0x7FF8000000000000)
 
 
 def slice_frame(
@@ -114,10 +116,14 @@ def _encode_temporal(column: pd.Series) -> bytes:
 def _encode_numeric(column: pd.Series) -> bytes:
     """``F`` payload: canonical-NaN float64 little-endian values."""
     values = pd.to_numeric(column, errors="raise").astype("float64")
-    arr = np.asarray(values.to_numpy(dtype="float64", na_value=np.nan), dtype="<f8")
-    # One canonical NaN bit pattern so payload variants cannot split hashes.
-    arr = np.where(np.isnan(arr), np.float64(np.nan), arr)
-    return np.ascontiguousarray(arr, dtype="<f8").tobytes()
+    floats = np.ascontiguousarray(
+        values.to_numpy(dtype="float64", na_value=np.nan), dtype="<f8"
+    )
+    # Write the NaN bit pattern explicitly: ``np.float64(np.nan)`` is not
+    # guaranteed to be 0x7FF8000000000000 on every platform/version.
+    bits = floats.view("<u8")
+    bits = np.where(np.isnan(floats), _CANONICAL_NAN_BITS, bits)
+    return np.ascontiguousarray(bits, dtype="<u8").tobytes()
 
 
 def _encode_string(column: pd.Series) -> bytes:

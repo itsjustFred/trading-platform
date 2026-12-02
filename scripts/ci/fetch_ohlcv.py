@@ -148,7 +148,7 @@ def _aws_env() -> dict[str, str]:
 
 
 def _run_aws(args: list[str], *, env: dict[str, str], endpoint: str) -> None:
-    # Argv-list subprocess (no shell). Every interpolated value is validated:
+    # Argv-list subprocess (no shell). Request-derived values are validated:
     # symbols by _SYMBOL_RE (no leading '-', no '..'), timeframes by tf_token's
     # whitelist, source by _safe_component; bucket/dest/endpoint are
     # operator-supplied CI inputs, not request data. Sonar's taint model
