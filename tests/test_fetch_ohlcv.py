@@ -179,6 +179,33 @@ def test_fetch_raises_when_manifest_download_missing(tmp_path, monkeypatch):
         fetch_ohlcv.fetch(**_fetch_kwargs(tmp_path))
 
 
+def test_aws_env_maps_credentials_and_checksum_relaxations(monkeypatch):
+    """R2 needs both checksum relaxations; without them aws-cli v2 fails
+    against Cloudflare R2 (#546 mutation survivor)."""
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "ak")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "sk")
+    monkeypatch.setenv("R2_ENDPOINT", "https://r2.example")
+    env = fetch_ohlcv._aws_env()
+    assert env["AWS_ACCESS_KEY_ID"] == "ak"
+    assert env["AWS_SECRET_ACCESS_KEY"] == "sk"
+    assert env["AWS_DEFAULT_REGION"] == "auto"
+    assert env["AWS_REQUEST_CHECKSUM_CALCULATION"] == "when_required"
+    assert env["AWS_RESPONSE_CHECKSUM_VALIDATION"] == "when_required"
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"],
+)
+def test_aws_env_rejects_missing_r2_configuration(monkeypatch, missing):
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "ak")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "sk")
+    monkeypatch.setenv("R2_ENDPOINT", "https://r2.example")
+    monkeypatch.delenv(missing)
+    with pytest.raises(RuntimeError, match="Missing R2 configuration"):
+        fetch_ohlcv._aws_env()
+
+
 def test_main_returns_2_without_aws_cli(monkeypatch, capsys):
     monkeypatch.setattr(fetch_ohlcv.shutil, "which", lambda _name: None)
     rc = fetch_ohlcv.main(

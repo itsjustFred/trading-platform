@@ -134,6 +134,14 @@ class TestPaths:
         with pytest.raises(ValueError):
             ohlcv_store.data_path(tmp_path, **args)  # type: ignore[arg-type]
 
+    def test_source_name_normalizes_and_validates(self) -> None:
+        """The public twin applies the same _safe_component rules as every
+        store path (#546 mutation survivor)."""
+        assert ohlcv_store.source_name("Dukascopy") == "dukascopy"
+        for bad in ("a/b", "..", "", "  "):
+            with pytest.raises(ValueError):
+                ohlcv_store.source_name(bad)
+
 
 class TestManifest:
     def test_write_then_read_roundtrip(self, tmp_path: Path) -> None:
@@ -586,6 +594,22 @@ class TestDateBounds:
             "2024-01-15T10:00:00+00:00", is_end=True
         )
         assert bound == pd.Timestamp("2024-01-15T10:00:00Z")
+
+    def test_apply_date_filter_end_bound_is_inclusive(self) -> None:
+        """A bar exactly at the end bound is kept: ``<=``, not ``<``
+        (#546 mutation survivor — midnight-only fixtures masked it)."""
+        frame = pd.DataFrame(
+            {
+                "timestamp": pd.to_datetime(
+                    ["2024-01-15T10:00:00Z", "2024-01-15T10:00:01Z"]
+                )
+            }
+        )
+        out = ohlcv_store.apply_date_filter(
+            frame, start=None, end="2024-01-15T10:00:00+00:00"
+        )
+        assert len(out) == 1
+        assert out["timestamp"].iloc[0] == pd.Timestamp("2024-01-15T10:00:00Z")
 
 
 class TestReadFrame:
