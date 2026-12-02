@@ -841,6 +841,42 @@ def test_a_removed_fakes_contract_module_fails_the_import(
         importlib.reload(skip_report)
 
 
+def test_an_added_fakes_contract_module_also_fails_the_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pure-addition drift: every floor module still present plus a new one.
+
+    ``_discovered_tests != _FAKES_FLOOR`` must fire on a strict superset too.
+    A check weakened to "the floor is covered" (``floor - discovered``)
+    would let a new contract module appear under ``tests/fakes`` without the
+    gate-visible ``_FAKES_FLOOR`` update the comment above it demands — the
+    new module would join ``FAKES_TEST_MODULES`` via ``_discovered_tests``
+    but the drift itself would raise nothing.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    drifted = [
+        Path("/nonexistent/test_alpaca.py"),
+        Path("/nonexistent/test_ctrader.py"),
+        Path("/nonexistent/test_ctrader_reconcile_scan.py"),
+        Path("/nonexistent/test_new_fake.py"),
+    ]
+    real_rglob = Path.rglob
+
+    def rglob(self: Path, pattern: str):
+        if self == skip_report._FAKES_TEST_DIR:
+            return iter(drifted)
+        return real_rglob(self, pattern)
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+    try:
+        with pytest.raises(RuntimeError, match="contract-module set changed"):
+            importlib.reload(skip_report)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(skip_report)
+
+
 def test_no_allowed_skip_reason_covers_a_protected_module() -> None:
     """Every protected module fails closed in ``is_allowed_skip``.
 

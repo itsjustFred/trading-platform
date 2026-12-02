@@ -1,0 +1,849 @@
+"""Tests for the backtest job spec and ``run_job`` entry point (#487)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import yaml
+from pydantic import ValidationError
+
+import runner.job as rjob
+from runner.engines.native_adapter import NativeAdapter
+from runner.job import (
+    JobSpec,
+    JobSpecError,
+    ManifestMismatchError,
+    expand_jobs,
+    load_spec,
+    manifest_sha256,
+    run_job,
+    run_jobs,
+    verify_manifest_pin,
+)
+from shared import ohlcv_store
+from shared.models import Trade, TradeExit
+
+
+def _deterministic_ohlcv(periods: int = 1500) -> pd.DataFrame:
+    """Oscillating closes -> repeated SMA crossovers (same shape as the
+    engine-contract fixture, sized for an hourly job-spec run)."""
+    closes: list[float] = []
+    price = 100.0
+    for _ in range(max(1, periods // 80)):
+        for _ in range(30):
+            price += 0.5
+            closes.append(price)
+        closes.extend(price for _ in range(20))
+        for _ in range(30):
+            price -= 0.5
+            closes.append(price)
+        closes.extend(price for _ in range(20))
+    closes = closes[:periods]
+    timestamps = pd.date_range("2024-01-01", periods=periods, freq="1h", tz="UTC")
+    return pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": closes,
+            "high": [c + 0.25 for c in closes],
+            "low": [c - 0.25 for c in closes],
+            "close": closes,
+            "volume": [1000.0] * periods,
+        }
+    )
+
+
+def _deterministic_two_sided_ohlcv(periods: int = 1500) -> pd.DataFrame:
+    """The same price path as ``_deterministic_ohlcv`` on the BID side, with
+    ``ask_*`` quotes half a spread above — the Dukascopy-style two-sided
+    layout ``fills: bid_ask`` requires."""
+    bid = _deterministic_ohlcv(periods)
+    spread = 0.02
+    frame = pd.DataFrame(
+        {
+            "timestamp": bid["timestamp"],
+            "bid_open": bid["open"],
+            "bid_high": bid["high"],
+            "bid_low": bid["low"],
+            "bid_close": bid["close"],
+            "bid_volume": bid["volume"],
+            "ask_open": bid["open"] + spread,
+            "ask_high": bid["high"] + spread,
+            "ask_low": bid["low"] + spread,
+            "ask_close": bid["close"] + spread,
+            "ask_volume": bid["volume"],
+        }
+    )
+    return frame
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> tuple[Path, str]:
+    """A tiny synthetic TWO-SIDED OHLCV store under tmp_path.
+
+    ``fills: bid_ask`` is enforced, so every spec that runs against this
+    store must find usable ``ask_*`` columns — the single-price variant is
+    the ``single_price_store`` fixture below.
+    """
+    ohlcv_store.write_frame(
+        tmp_path,
+        "testsrc",
+        "PARITY",
+        "1h",
+        _deterministic_two_sided_ohlcv(),
+        asset_class="equities",
+    )
+    return tmp_path, manifest_sha256(tmp_path, "testsrc")
+
+
+@pytest.fixture
+def single_price_store(tmp_path: Path) -> tuple[Path, str]:
+    """A single-price OHLCV store: plain OHLC, no ``ask_*`` columns."""
+    ohlcv_store.write_frame(
+        tmp_path,
+        "testsrc",
+        "PARITY",
+        "1h",
+        _deterministic_ohlcv(),
+        asset_class="equities",
+    )
+    return tmp_path, manifest_sha256(tmp_path, "testsrc")
+
+
+def _spec_payload(sha: str, **overrides) -> dict:
+    payload = {
+        "version": 1,
+        "strategy": "example_sma",
+        "engine": "platform",
+        "params": {"fast_length": 5, "slow_length": 20},
+        "symbols": ["PARITY"],
+        "timeframes": ["H1"],
+        "range": {"from": "2024-01-01", "to": "2024-12-31"},
+        "data": {"source": "testsrc", "manifest_sha": sha},
+        "fills": "bid_ask",
+        "fees": "zero",
+        "slippage": "none",
+        "risk_per_trade_pct": 0.01,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _spec(sha: str, **overrides) -> JobSpec:
+    return JobSpec.model_validate(_spec_payload(sha, **overrides))
+
+
+# ─── Spec validation ─────────────────────────────────────────────────────────
+
+
+def test_valid_spec_normalizes_symbols_and_timeframes(store):
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["parity"],
+        timeframes=["M15", "h1", "H1"],
+    )
+    # File-token and alias spellings resolve to the execution vocabulary;
+    # duplicates collapse.
+    assert spec.symbols == ["PARITY"]
+    assert spec.timeframes == ["15m", "1h"]
+    assert spec.is_single_job is False
+    assert spec.range.start.isoformat() == "2024-01-01"
+    assert spec.range.end.isoformat() == "2024-12-31"
+
+
+def test_single_job_spec_flag(store):
+    _data_root, sha = store
+    spec = _spec(sha)
+    assert spec.is_single_job is True
+    assert len(expand_jobs(spec)) == 1
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"version": 2},
+        {"engine": "vectorbt"},
+        {"fills": "mid"},
+        {"timeframes": ["MN1"]},  # store-only monthly: not executable
+        {"timeframes": ["bogus"]},
+        {"symbols": []},
+        {"symbols": ["BAD/SYMBOL"]},
+        {"params": [1, 2]},
+        {"params": "fast=5"},
+        {"fees": "lots"},
+        {"fees": {"bogus": 1.0}},
+        {"fees": {}},
+        {"fees": {"rate": -0.1}},
+        {"fees": {"rate": True}},
+        {"slippage": "none", "slippage_bps": 5.0},
+        {"slippage": "auto", "slippage_bps": 5.0},
+        {"unexpected_key": True},
+    ],
+)
+def test_bad_specs_rejected(store, overrides):
+    _data_root, sha = store
+    payload = _spec_payload(sha, **overrides)
+    # data.manifest_sha must stay a valid digest so each case fails on ITS
+    # own field, not on an earlier validation error.
+    with pytest.raises(ValidationError):
+        JobSpec.model_validate(payload)
+
+
+def test_missing_required_fields_rejected(store):
+    _data_root, sha = store
+    payload = _spec_payload(sha)
+    del payload["version"]
+    with pytest.raises(ValidationError):
+        JobSpec.model_validate(payload)
+    payload = _spec_payload(sha)
+    del payload["data"]
+    with pytest.raises(ValidationError):
+        JobSpec.model_validate(payload)
+
+
+def test_range_order_validated(store):
+    _data_root, sha = store
+    payload = _spec_payload(
+        sha, range={"from": "2024-12-31", "to": "2024-01-01"}
+    )
+    with pytest.raises(ValidationError, match="must not be after"):
+        JobSpec.model_validate(payload)
+
+
+def test_range_order_allows_single_day(store):
+    """``from == to`` is a valid one-day range — only ``from > to`` is
+    rejected. Kills the mutant that flipped the comparison to ``>=`` and
+    refused every degenerate single-day window."""
+    _data_root, sha = store
+    spec = _spec(sha, range={"from": "2024-01-10", "to": "2024-01-10"})
+    assert spec.range.start == spec.range.end
+
+
+def test_manifest_sha_must_be_hex_digest(store):
+    _data_root, _sha = store
+    payload = _spec_payload("not-a-hash")
+    with pytest.raises(ValidationError, match="manifest_sha"):
+        JobSpec.model_validate(payload)
+
+
+def test_fees_mapping_accepted(store):
+    _data_root, sha = store
+    spec = _spec(sha, fees={"rate": 0.0005, "flat_per_trade": 1.0})
+    assert spec.fees == {"rate": 0.0005, "flat_per_trade": 1.0}
+
+
+def test_load_spec_yaml_and_json(store, tmp_path):
+    _data_root, sha = store
+    yaml_path = tmp_path / "job.yaml"
+    yaml_path.write_text(yaml.safe_dump(_spec_payload(sha)), encoding="utf-8")
+    spec = load_spec(yaml_path)
+    assert spec.strategy == "example_sma"
+
+    json_path = tmp_path / "job.json"
+    json_path.write_text(json.dumps(_spec_payload(sha)), encoding="utf-8")
+    assert load_spec(json_path).data.source == "testsrc"
+
+
+def test_load_spec_rejects_garbage(tmp_path):
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("- just\n- a\n- list\n", encoding="utf-8")
+    with pytest.raises(JobSpecError):
+        load_spec(bad)
+    bad.write_text("strategy: [unclosed\n", encoding="utf-8")
+    with pytest.raises(JobSpecError):
+        load_spec(bad)
+
+
+# ─── Expansion ───────────────────────────────────────────────────────────────
+
+
+def test_expand_jobs_matrix_order_and_single_fields(store):
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["AAA", "BBB"],
+        timeframes=["M15", "H1"],
+        params=[{"p": 1}, {"p": 2}],
+    )
+    jobs = expand_jobs(spec)
+    assert len(jobs) == 8
+    # params outermost, then symbol, then timeframe
+    assert [(j.params, j.symbols[0], j.timeframes[0]) for j in jobs[:4]] == [
+        ({"p": 1}, "AAA", "15m"),
+        ({"p": 1}, "AAA", "1h"),
+        ({"p": 1}, "BBB", "15m"),
+        ({"p": 1}, "BBB", "1h"),
+    ]
+    assert jobs[4].params == {"p": 2}
+    for job in jobs:
+        assert len(job.symbols) == 1
+        assert len(job.timeframes) == 1
+        assert isinstance(job.params, dict)
+
+
+def test_expand_jobs_dedupes_identical_combinations(store):
+    _data_root, sha = store
+    spec = _spec(
+        sha,
+        symbols=["AAA", "aaa"],
+        timeframes=["H1", "1h"],
+        params=[{"p": 1}, {"p": 1}],
+    )
+    jobs = expand_jobs(spec)
+    assert len(jobs) == 1
+    assert jobs[0].symbols == ["AAA"]
+    assert jobs[0].timeframes == ["1h"]
+
+
+def test_run_job_rejects_multi_job_spec(store, tmp_path):
+    _data_root, sha = store
+    spec = _spec(sha, symbols=["AAA", "BBB"])
+    with pytest.raises(JobSpecError, match="exactly one job"):
+        run_job(spec, tmp_path / "out", data_dir=_data_root)
+    assert not (tmp_path / "out").exists()
+
+
+# ─── Manifest pinning ────────────────────────────────────────────────────────
+
+
+def test_manifest_sha256_and_verify(store):
+    data_root, sha = store
+    manifest = ohlcv_store.manifest_path(data_root, "testsrc")
+    assert sha == hashlib.sha256(manifest.read_bytes()).hexdigest()
+    verify_manifest_pin(data_root, "testsrc", sha)  # no raise
+
+
+def test_manifest_mismatch_fails_loudly(store):
+    data_root, _sha = store
+    # Rewrite the manifest with an extra declared symbol: same file, new hash.
+    manifest = ohlcv_store.read_manifest(data_root, "testsrc")
+    manifest["FAKE"] = {"files": {}}
+    ohlcv_store.write_manifest(data_root, "testsrc", manifest)
+    with pytest.raises(ManifestMismatchError, match="manifest mismatch"):
+        verify_manifest_pin(data_root, "testsrc", _sha)
+
+
+def test_run_job_manifest_mismatch_before_engine(store, tmp_path):
+    data_root, _sha = store
+    spec = _spec("0" * 64)
+    out = tmp_path / "out"
+    with pytest.raises(ManifestMismatchError):
+        run_job(spec, out, data_dir=data_root)
+    assert not out.exists()
+
+
+def test_run_job_missing_dataset_under_pinned_source(store, tmp_path):
+    data_root, sha = store
+    spec = _spec(sha, symbols=["NOTTHERE"])
+    with pytest.raises(JobSpecError, match=r"no .* dataset"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+
+
+# ─── Engine gate ─────────────────────────────────────────────────────────────
+
+
+def test_run_job_mt5_raises_not_implemented(store, tmp_path):
+    _data_root, sha = store
+    spec = _spec(sha, engine="mt5")
+    with pytest.raises(NotImplementedError, match="#477"):
+        run_job(spec, tmp_path / "out", data_dir=_data_root)
+
+
+# ─── End-to-end ──────────────────────────────────────────────────────────────
+
+
+def test_run_job_end_to_end_writes_contract_outputs(store, tmp_path):
+    data_root, sha = store
+    spec = _spec(sha)
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    assert result.trade_count > 0
+    for path in (
+        result.trades_path,
+        result.stats_path,
+        result.result_path,
+        result.spec_path,
+    ):
+        assert path.is_file(), path
+
+    frame = pd.read_parquet(result.trades_path)
+    assert len(frame) == result.trade_count
+    for column in (
+        "trade_id",
+        "symbol",
+        "direction",
+        "entry_time",
+        "entry_price",
+        "quantity",
+        "exit_time",
+        "exit_price",
+        "pnl",
+    ):
+        assert column in frame.columns
+    assert set(frame["direction"]) <= {"LONG", "SHORT"}
+    assert frame["entry_time"].dt.tz is not None
+
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    for key in ("total_trades", "win_rate", "profit_factor", "sharpe_ratio"):
+        assert key in stats
+    assert stats["total_trades"] == result.trade_count
+
+    job_doc = json.loads(result.spec_path.read_text(encoding="utf-8"))
+    assert job_doc["data"]["manifest_sha"] == sha
+    assert job_doc["fills"] == "bid_ask"
+    assert job_doc["engine"] == "platform"
+
+    full = json.loads(result.result_path.read_text(encoding="utf-8"))
+    assert full["meta"]["data"]["job_spec"]["data"]["source"] == "testsrc"
+    assert full["stats"]["total_trades"] == result.trade_count
+
+
+def test_run_job_slippage_embedded_recorded_for_native(store, tmp_path):
+    """``pnl_basis.slippage_embedded`` must reflect the engine that ran:
+    ``platform`` resolves to the native engine, which embeds its slippage
+    model in fill prices, so the persisted flag is True. Kills the mutant
+    that hard-codes it False and would misreport gross-vs-net PnL."""
+    data_root, sha = store
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    full = json.loads(result.result_path.read_text(encoding="utf-8"))
+    pnl_basis = full["meta"]["data"]["pnl_basis"]
+    assert pnl_basis["slippage_embedded"] is True
+    assert pnl_basis["pnl"] == "gross"
+    assert pnl_basis["net_pnl"] == "net_after_fees"
+
+
+def test_run_jobs_writes_summary_and_runs_matrix(store, tmp_path):
+    data_root, sha = store
+    spec = _spec(
+        sha,
+        timeframes=["H1"],
+        params=[{"fast_length": 5, "slow_length": 20}],
+    )
+    results = run_jobs([spec], tmp_path / "out", data_dir=data_root)
+    assert len(results) == 1
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
+    )
+    assert len(summary["jobs"]) == 1
+    assert summary["jobs"][0]["trade_count"] == results[0].trade_count
+
+
+def test_cli_manifest_sha_and_expand(store, tmp_path, capsys):
+    data_root, sha = store
+    spec_path = tmp_path / "job.yaml"
+    spec_path.write_text(yaml.safe_dump(_spec_payload(sha)), encoding="utf-8")
+
+    assert (
+        rjob.main(
+            ["manifest-sha", "--source", "testsrc", "--data-dir", str(data_root)]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == sha
+
+    assert rjob.main(["expand", "--spec", str(spec_path)]) == 0
+    jobs = json.loads(capsys.readouterr().out)
+    assert len(jobs) == 1
+    assert jobs[0]["data"]["manifest_sha"] == sha
+
+
+def test_cli_run_end_to_end(store, tmp_path, capsys):
+    data_root, sha = store
+    spec_path = tmp_path / "job.yaml"
+    spec_path.write_text(yaml.safe_dump(_spec_payload(sha)), encoding="utf-8")
+    out = tmp_path / "cli-out"
+    assert (
+        rjob.main(
+            [
+                "run",
+                "--spec",
+                str(spec_path),
+                "--out",
+                str(out),
+                "--data-dir",
+                str(data_root),
+            ]
+        )
+        == 0
+    )
+    printed = json.loads(capsys.readouterr().out)
+    assert printed[0]["trades"] > 0
+    assert (out / "summary.json").is_file()
+
+
+# ─── Spec → engine wiring (money path) ───────────────────────────────────────
+#
+# Every spec field that steers the native engine must reach it intact. The
+# spy captures the ``BacktestConfig`` ``engine.run`` actually receives, so a
+# field dropped or altered in ``run_job`` fails here even when the persisted
+# meta would coincidentally agree.
+
+
+def _spy_on_native_run(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Capture the ``BacktestConfig`` handed to ``NativeAdapter.run``."""
+    captured: dict = {}
+    original_run = NativeAdapter.run
+
+    def _spy(self, config, strategy_path, progress_callback=None):
+        captured["config"] = config
+        return original_run(self, config, strategy_path, progress_callback)
+
+    monkeypatch.setattr(NativeAdapter, "run", _spy)
+    return captured
+
+
+def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch):
+    data_root, sha = store
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        initial_capital=50_000.0,
+        risk_per_trade_pct=0.02,
+        max_position_exposure_pct=0.2,
+        max_leverage=3.0,
+        modeling_resolution="15m",
+        fees={"rate": 0.001, "flat_per_trade": 0.25},
+        slippage="bps",
+        slippage_bps=5.0,
+    )
+    result = run_job(spec, tmp_path / "out", data_dir=data_root)
+
+    config = captured["config"]
+    assert config.strategy_name == "example_sma"
+    assert config.symbols == ["PARITY"]
+    assert config.timeframe == "1h"
+    assert config.start_date == "2024-01-01"
+    assert config.end_date == "2024-12-31"
+    assert config.initial_capital == 50_000.0
+    assert config.risk_per_trade_pct == 0.02
+    assert config.max_position_exposure_pct == 0.2
+    assert config.max_leverage == 3.0
+    assert config.modeling_resolution == "15m"
+    # The pinned source is what the engine reads — not "every source wins".
+    assert config.data_source == "testsrc"
+    parameters = config.parameters
+    assert parameters["fee_rate"] == 0.001
+    assert parameters["fee_flat_per_trade"] == 0.25
+    assert parameters["slippage"] == "bps"
+    assert parameters["slippage_bps"] == 5.0
+    # Spec params still merge over strategy defaults.
+    assert parameters["fast_length"] == 5
+    assert parameters["slow_length"] == 20
+
+    # Trade-level effect: the declared fee rate actually costs money.
+    frame = pd.read_parquet(result.trades_path)
+    assert len(frame) > 0
+    assert frame["fees"].sum() > 0
+    assert (frame["net_pnl"] < frame["pnl"]).any()
+
+    # And the resolved slippage model is the declared fixed bps, recorded
+    # per symbol with the realized fill basis.
+    full = json.loads(result.result_path.read_text(encoding="utf-8"))
+    model = full["meta"]["data"]["slippage"]["models"]["PARITY"]
+    assert model["model"] == "fixed_bps"
+    assert model["bps"] == 5.0
+    assert model["price_basis"] == "bid_ask"
+    assert full["meta"]["data"]["execution_context"]["data_source"] == "testsrc"
+
+
+def test_run_job_spec_cost_model_beats_strategy_parameter_defaults(
+    store, tmp_path, monkeypatch
+):
+    """A strategy ``STRATEGY_META.parameters`` entry must never override the
+    spec's declared cost model — spec wins, same as ``runner.cli`` flag >
+    strategy default precedence."""
+    data_root, sha = store
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "cost_param"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "cost_param.py").write_text(
+        "STRATEGY_META = {\n"
+        '    "name": "cost_param",\n'
+        '    "parameters": {\n'
+        '        "fast_length": 5, "slow_length": 20,\n'
+        '        "slippage": "none", "slippage_bps": 50.0,\n'
+        '        "fee_rate": 0.5,\n'
+        "    },\n"
+        "}\n"
+        "import pandas as pd\n"
+        "def generate_signals(df, params):\n"
+        "    close = df['close']\n"
+        "    fast = close.ewm(span=int(params.get('fast_length', 5)), adjust=False).mean()\n"
+        "    slow = close.ewm(span=int(params.get('slow_length', 20)), adjust=False).mean()\n"
+        "    entries = (fast > slow) & (fast.shift(1) <= slow.shift(1))\n"
+        "    exits = (fast < slow) & (fast.shift(1) >= slow.shift(1))\n"
+        "    return entries, exits, {}, []\n",
+        encoding="utf-8",
+    )
+    captured = _spy_on_native_run(monkeypatch)
+    spec = _spec(
+        sha,
+        strategy="cost_param",
+        fees={"rate": 0.001},
+        slippage="bps",
+        slippage_bps=5.0,
+    )
+    run_job(
+        spec,
+        tmp_path / "out",
+        data_dir=data_root,
+        strategies_dir=strategies_dir,
+    )
+    parameters = captured["config"].parameters
+    # The spec's declared cost model wins over the strategy's defaults.
+    assert parameters["slippage"] == "bps"
+    assert parameters["slippage_bps"] == 5.0
+    assert parameters["fee_rate"] == 0.001
+    assert "fee_flat_per_trade" not in parameters
+
+
+def test_run_jobs_params_grid_gets_distinct_directories(store, tmp_path):
+    """Two param sets must never collide on one output directory — the
+    content digest in the dir name is what keeps grid jobs apart."""
+    data_root, sha = store
+    spec = _spec(
+        sha,
+        params=[
+            {"fast_length": 5, "slow_length": 20},
+            {"fast_length": 8, "slow_length": 25},
+        ],
+    )
+    results = run_jobs([spec], tmp_path / "out", data_dir=data_root)
+    assert len(results) == 2
+    assert results[0].directory != results[1].directory
+    assert results[0].directory.is_dir()
+    assert results[1].directory.is_dir()
+
+
+def test_trades_frame_partial_exit_weights_exit_price():
+    """A TP-ladder trade collapses to one row whose ``exit_price`` is the
+    quantity-weighted mean of its exit legs, not the last leg's price."""
+    trade = Trade(
+        id=7,
+        symbol="PARITY",
+        direction="LONG",
+        entry_time="2024-01-02T00:00:00+00:00",
+        entry_price=100.0,
+        quantity=10.0,
+        exits=[
+            TradeExit(
+                time="2024-01-03T00:00:00+00:00",
+                price=101.0,
+                quantity=6.0,
+                reason="tp1",
+            ),
+            TradeExit(
+                time="2024-01-05T00:00:00+00:00",
+                price=103.0,
+                quantity=4.0,
+                reason="tp2",
+            ),
+        ],
+        pnl=28.0,
+        exit_reason="tp2",
+        fees=1.5,
+        net_pnl=26.5,
+        holding_bars=3,
+    )
+    frame = rjob._trades_frame([trade])
+    assert len(frame) == 1
+    row = frame.iloc[0]
+    assert row["exit_count"] == 2
+    assert row["exit_price"] == pytest.approx((101.0 * 6.0 + 103.0 * 4.0) / 10.0)
+    assert row["exit_time"] == pd.Timestamp("2024-01-05T00:00:00+00:00")
+    assert row["exit_reason"] == "tp2"
+    assert row["fees"] == 1.5
+
+
+def test_run_job_refuses_signal_processor_strategy(store, tmp_path):
+    data_root, sha = store
+    strategies_dir = tmp_path / "strategies"
+    strategy_dir = strategies_dir / "sigproc"
+    strategy_dir.mkdir(parents=True)
+    (strategy_dir / "sigproc.py").write_text(
+        "STRATEGY_META = {\"name\": \"sigproc\", \"strategy_type\": \"signal processor\"}\n"
+        "def process_signal(signal):\n"
+        "    return signal\n",
+        encoding="utf-8",
+    )
+    spec = _spec(sha, strategy="sigproc")
+    with pytest.raises(JobSpecError, match="signal_processor"):
+        run_job(
+            spec,
+            tmp_path / "out",
+            data_dir=data_root,
+            strategies_dir=strategies_dir,
+        )
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_rejects_arbitrary_strategy_path(store, tmp_path):
+    """``strategy`` must name a registered strategy — an existing ``.py``
+    file outside the strategies tree is refused, not executed."""
+    _data_root, sha = store
+    rogue = tmp_path / "rogue.py"
+    rogue.write_text("STRATEGY_META = {}\n", encoding="utf-8")
+    spec = _spec(sha, strategy=str(rogue))
+    with pytest.raises(JobSpecError, match="not a registered strategy"):
+        run_job(spec, tmp_path / "out", data_dir=_data_root)
+
+
+def test_manifest_sha_uppercase_normalizes_to_lowercase(store):
+    _data_root, sha = store
+    spec = _spec(sha.upper())
+    assert spec.data.manifest_sha == sha
+
+
+# ─── fills: bid_ask enforcement ──────────────────────────────────────────────
+
+
+def test_run_job_refuses_single_price_frame(single_price_store, tmp_path, monkeypatch):
+    """``fills: bid_ask`` is a contract: a frame with no usable ``ask_*``
+    columns must be refused BEFORE the engine runs — never a silent
+    degrade to bid == ask under a bid_ask label."""
+    data_root, sha = single_price_store
+
+    def _engine_must_not_run(self, config, strategy_path, progress_callback=None):
+        raise AssertionError("engine.run must not be reached")
+
+    monkeypatch.setattr(NativeAdapter, "run", _engine_must_not_run)
+    spec = _spec(sha)
+    with pytest.raises(JobSpecError, match="two-sided"):
+        run_job(spec, tmp_path / "out", data_dir=data_root)
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_refuses_all_nan_ask_columns(tmp_path):
+    """Ask columns that exist but hold only NaN price exactly like a
+    single-price feed — ``frame_has_ask_side`` requires a usable value."""
+    frame = _deterministic_two_sided_ohlcv()
+    for column in ("ask_open", "ask_high", "ask_low", "ask_close"):
+        frame[column] = float("nan")
+    ohlcv_store.write_frame(
+        tmp_path, "testsrc", "PARITY", "1h", frame, asset_class="equities"
+    )
+    sha = manifest_sha256(tmp_path, "testsrc")
+    spec = _spec(sha)
+    with pytest.raises(JobSpecError, match="two-sided"):
+        run_job(spec, tmp_path / "out", data_dir=tmp_path)
+    assert not (tmp_path / "out").exists()
+
+
+def test_run_job_two_sided_run_records_price_basis(store, tmp_path):
+    """A completed job's stats.json carries the realized price basis — the
+    fills: bid_ask claim is verifiable, not just declared."""
+    data_root, sha = store
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    assert stats["price_basis"] == {"PARITY": "bid_ask"}
+    # attach_daily_equity / canonical stats still land alongside it.
+    assert "daily_return_count" in stats
+    assert stats["total_trades"] == result.trade_count
+
+
+# ─── Output integrity (code-review SHOULD-FIX round) ─────────────────────────
+
+
+def test_run_job_writes_artifacts_atomically(store, tmp_path, monkeypatch):
+    """trades.parquet, stats.json and job.json must go through the shared
+    atomic writers — a crash mid-write must never leave a partial artifact
+    a later read could misinterpret."""
+    data_root, sha = store
+    calls: list[tuple[str, str]] = []
+    real_text = rjob.write_text_atomically
+    real_parquet = rjob.write_parquet_atomically
+
+    def _spy_text(path, text):
+        calls.append(("text", Path(path).name))
+        return real_text(path, text)
+
+    def _spy_parquet(path, frame):
+        calls.append(("parquet", Path(path).name))
+        return real_parquet(path, frame)
+
+    monkeypatch.setattr(rjob, "write_text_atomically", _spy_text)
+    monkeypatch.setattr(rjob, "write_parquet_atomically", _spy_parquet)
+
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+
+    by_name = {name: kind for kind, name in calls}
+    assert by_name.get("trades.parquet") == "parquet"
+    assert by_name.get("stats.json") == "text"
+    assert by_name.get("job.json") == "text"
+    for path in (
+        result.trades_path,
+        result.stats_path,
+        result.spec_path,
+        result.result_path,
+    ):
+        assert path.is_file(), path
+
+
+def test_run_job_records_strategy_sha256(store, tmp_path):
+    """The artifact pins the strategy file's content hash next to its path,
+    so a modified strategy cannot pass as the same run."""
+    data_root, sha = store
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    full = json.loads(result.result_path.read_text(encoding="utf-8"))
+    job_meta = full["meta"]["data"]["job_spec"]
+    strategy_path = rjob.resolve_strategy_path("example_sma")
+    expected = hashlib.sha256(strategy_path.read_bytes()).hexdigest()
+    assert job_meta["strategy_sha256"] == expected
+    assert job_meta["strategy_path"] == str(strategy_path)
+
+
+def test_job_dir_name_digest_is_16_hex(store):
+    """The output-directory digest is 16 hex chars — 8 chars (32 bits) hits
+    the birthday bound around ~77k jobs, which large grids can exceed."""
+    import re
+
+    _data_root, sha = store
+    job = expand_jobs(_spec(sha))[0]
+    strategy_path = rjob.resolve_strategy_path(job.strategy)
+    name = rjob._job_dir_name(job, strategy_path)
+    digest = name.rsplit("__", 1)[1]
+    assert re.fullmatch(r"[0-9a-f]{16}", digest), name
+
+
+def test_run_jobs_dedupes_identical_jobs_across_specs(store, tmp_path):
+    """Two specs that expand to the same single job must run once — the
+    second would otherwise overwrite the first's output directory while
+    both JobResults pointed at it."""
+    data_root, sha = store
+    spec_a = JobSpec.model_validate(_spec_payload(sha))
+    spec_b = JobSpec.model_validate(_spec_payload(sha))
+    results = run_jobs([spec_a, spec_b], tmp_path / "out", data_dir=data_root)
+    assert len(results) == 1
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
+    )
+    assert len(summary["jobs"]) == 1
+    assert summary["run_status"] == "completed"
+
+
+def test_run_jobs_writes_summary_on_partial_failure(store, tmp_path):
+    """A job failing mid-set must still leave a summary.json that records
+    which jobs succeeded and which failed — never a silent partial tree."""
+    data_root, sha = store
+    good = _spec(sha)
+    bad = _spec("0" * 64)  # manifest pin mismatch -> run_job raises
+
+    with pytest.raises(ManifestMismatchError):
+        run_jobs([good, bad], tmp_path / "out", data_dir=data_root)
+
+    summary = json.loads(
+        (tmp_path / "out" / "summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["run_status"] == "failed"
+    assert len(summary["jobs"]) == 1
+    assert summary["jobs"][0]["trade_count"] > 0
+    assert len(summary["failed_jobs"]) == 1
+    failed = summary["failed_jobs"][0]
+    assert failed["status"] == "failed"
+    assert "manifest" in failed["error"].lower() or "mismatch" in failed["error"].lower()
+    assert failed["symbol"] == "PARITY"
+    assert failed["timeframe"] == "1h"
