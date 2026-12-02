@@ -164,8 +164,9 @@ def test_fetch_raises_when_sync_produces_no_files(tmp_path, monkeypatch):
         fetch_ohlcv, "_run_aws", _record_aws(calls, sync_writes=False,
                                           manifest_writes=True)
     )
+    kwargs = _fetch_kwargs(tmp_path)
     with pytest.raises(RuntimeError, match="produced no files"):
-        fetch_ohlcv.fetch(**_fetch_kwargs(tmp_path))
+        fetch_ohlcv.fetch(**kwargs)
     # The manifest is never fetched when a sync came back empty.
     assert calls == [("s3", "sync")]
 
@@ -175,8 +176,9 @@ def test_fetch_raises_when_manifest_download_missing(tmp_path, monkeypatch):
         fetch_ohlcv, "_run_aws", _record_aws([], sync_writes=True,
                                           manifest_writes=False)
     )
+    kwargs = _fetch_kwargs(tmp_path)
     with pytest.raises(RuntimeError, match="manifest download missing"):
-        fetch_ohlcv.fetch(**_fetch_kwargs(tmp_path))
+        fetch_ohlcv.fetch(**kwargs)
 
 
 def test_aws_env_maps_credentials_and_checksum_relaxations(monkeypatch):

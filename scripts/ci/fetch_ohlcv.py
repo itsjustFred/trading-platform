@@ -203,13 +203,13 @@ def fetch(
     # `dest` is the caller's own output directory and `src` passed
     # _safe_component inside source_dir; symbol segments are _SYMBOL_RE
     # validated. The operator already controls where files land.
-    src_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR: components validated above
+    src_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
 
     for sync in syncs:
         local_dir = src_dir / sync.local_dir_name
         # Same accepted sink as ``src_dir`` above: ``local_dir`` adds only a
         # _SYMBOL_RE-validated segment under the operator-chosen ``dest``.
-        local_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR: symbol validated above
+        local_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
         args = ["s3", "sync", f"s3://{bucket}/{src}/{sync.symbol}/", str(local_dir)]
         args.append("--exclude")
         args.append("*")
