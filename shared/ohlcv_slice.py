@@ -65,6 +65,13 @@ import pandas as pd
 
 from shared import ohlcv_store
 
+__all__ = [
+    "canonical_slice_bytes",
+    "slice_frame",
+    "slice_hash",
+    "window_slice_hash",
+]
+
 _U32 = struct.Struct("<I")
 _U8 = struct.Struct("<B")
 _NULL_STRING = 0xFFFFFFFF
@@ -154,6 +161,8 @@ def _encode_column(name: str, column: pd.Series) -> bytes:
 
 def canonical_slice_bytes(frame: pd.DataFrame) -> bytes:
     """Serialize ``frame`` in the canonical form documented above."""
+    if "timestamp" not in frame.columns:
+        raise ValueError("canonical_slice_bytes requires a 'timestamp' column")
     ordered = frame.sort_values("timestamp", kind="stable").reset_index(
         drop=True
     )

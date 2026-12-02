@@ -483,6 +483,19 @@ class TestListAndFind:
         assert entry.asset_class == "forex"
         assert entry.source == "aaa"
 
+    def test_find_dataset_metal_symbol_prefers_metals_asset_class(
+        self, tmp_path: Path
+    ) -> None:
+        """XAUUSD is metal-shaped: a ``metals``-classed copy must beat a
+        ``forex``-classed one — wrong class means FX margin/sizing on a
+        metal contract (#546 mutation survivor)."""
+        _write(tmp_path, source="zzz", symbol="XAUUSD", asset_class="forex")
+        _write(tmp_path, source="aaa", symbol="XAUUSD", asset_class="metals")
+        entry = ohlcv_store.find_dataset(tmp_path, "XAUUSD", "1h")
+        assert entry is not None
+        assert entry.asset_class == "metals"
+        assert entry.source == "aaa"
+
     def test_find_dataset_ranking_treats_index_spellings_as_plausible(
         self, tmp_path: Path
     ) -> None:

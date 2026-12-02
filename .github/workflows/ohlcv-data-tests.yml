@@ -98,11 +98,14 @@ jobs:
           TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
         run: >-
           uv run --no-sync --no-build pytest -q -p no:cacheprovider
+          --junitxml=ohlcv-smoke-junit.xml
           tests/test_trade_engine.py::test_example_sma_native_smoke_on_local_data
       - name: Skip report
         if: runner.os == 'Linux'
         # Same visibility contract as ci.yml: dataset-gate skips are
         # reported, and a money-path skip outside the allowed gates fails.
+        # The smoke test's JUnit feeds the same gate — tests.test_trade_engine
+        # is money-path, so a silent skip there must fail loudly.
         run: >-
           uv run --no-sync --no-build python scripts/ci/skip_report.py
-          ohlcv-strategy-junit.xml
+          ohlcv-strategy-junit.xml ohlcv-smoke-junit.xml
