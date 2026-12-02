@@ -479,6 +479,65 @@ def test_alpaca_reconcile_writes_nothing_when_the_broker_cumulative_does_not_gro
     assert rows[0]["dedupe_key"] == "alpaca:test:entry"
 
 
+def test_alpaca_reconcile_with_nonpositive_cumulative_stores_nothing(
+    alpaca_db, monkeypatch
+) -> None:
+    """The reconcile site's ``require_cumulative`` wiring, pinned end to end.
+
+    A negative local fill is impossible in production, but it forces the
+    state the flag exists for: ``missing_filled_qty`` is positive while the
+    broker cumulative is ``0``, so the write is reached with a non-positive
+    cumulative. Without ``require_cumulative=True`` at the call site the
+    plain ``save_live_execution`` stores a phantom row; with it the
+    cumulative save refuses and nothing is written.
+    """
+    signal_id = _alpaca_signal_only(alpaca_db)
+    adapter = _alpaca_adapter()
+    broker_order_id = "9e107d9d-372b-4c81-9d9f-9e107d9d372b"
+    order = SimpleNamespace(
+        id=broker_order_id,
+        client_order_id=signal_id,
+        status="filled",
+        symbol="AAPL",
+        order_type="market",
+        side="buy",
+        qty="0",
+        filled_qty="0",
+        filled_avg_price="101.5",
+        filled_at=T0_ISO,
+        updated_at=T0_ISO,
+        asset_class="us_equity",
+    )
+    adapter._trading_client = SimpleNamespace(
+        get_order_by_id=lambda *a, **k: order,
+        get_order_by_client_id=lambda _cid: order,
+    )
+    monkeypatch.setattr(
+        "live_runner.alpaca_adapter.get_live_signal_filled_qty",
+        lambda _signal_id: -5.0,
+    )
+    record_fill_calls: list[dict[str, Any]] = []
+    real_record_fill = ledger_writer.record_fill
+
+    async def spy_record_fill(execution: LiveExecution, **kwargs: Any) -> Any:
+        record_fill_calls.append(kwargs)
+        return await real_record_fill(execution, **kwargs)
+
+    monkeypatch.setattr(ledger_writer, "record_fill", spy_record_fill)
+
+    recovered = asyncio.run(adapter._reconcile_signal_fill(signal_id))
+
+    assert recovered == 0
+    assert _execution_rows(alpaca_db) == []
+    # The write was really reached with a non-positive cumulative AND the
+    # site passed the flag: without the spy a future clamp of the local fill
+    # (or a stale monkeypatch target) could leave this test green while the
+    # ``require_cumulative`` wiring is never exercised.
+    assert len(record_fill_calls) == 1
+    assert record_fill_calls[0]["require_cumulative"] is True
+    assert record_fill_calls[0]["cumulative_filled_qty"] == 0.0
+
+
 # ─── cTrader harness ─────────────────────────────────────────────────────────
 
 CTRADER_SYMBOL_ID = 101
