@@ -1369,6 +1369,7 @@ def test_hedged_exit_whose_position_vanished_never_takes_a_siblings_row(
         resolved_position_id=None,
     )
     signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
+    lots = [_lot("entry-a", qty=2.0)]
 
     with pytest.raises(NothingToExitError):
         _prepare_hedged_exit(
@@ -1377,7 +1378,7 @@ def test_hedged_exit_whose_position_vanished_never_takes_a_siblings_row(
             deployment,
             signal,
             ledgers={deployment_id: 2.0, "dep-b": 3.0},
-            lots=[_lot("entry-a", qty=2.0)],
+            lots=lots,
         )
 
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
@@ -1496,6 +1497,18 @@ def test_hedged_pinned_exit_still_reserves_same_position_exits(monkeypatch):
         working_ids={"exit-same"},
     )
     signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
+    lots = [_lot("entry-a", qty=2.0)]
+    other_exits = [
+        {
+            "signal_id": "exit-same",
+            "deployment_id": "dep-b",
+            "broker_order_id": "bo-exit-same",
+            "requested_qty": 2.0,
+            "filled_qty": 0.0,
+            "action": "sell",
+            "metadata": {"position_id": 10},
+        }
+    ]
 
     with pytest.raises(ExitInFlightError):
         _prepare_hedged_exit(
@@ -1504,18 +1517,8 @@ def test_hedged_pinned_exit_still_reserves_same_position_exits(monkeypatch):
             deployment,
             signal,
             ledgers={deployment_id: 2.0, "dep-b": 3.0},
-            lots=[_lot("entry-a", qty=2.0)],
-            other_exits=[
-                {
-                    "signal_id": "exit-same",
-                    "deployment_id": "dep-b",
-                    "broker_order_id": "bo-exit-same",
-                    "requested_qty": 2.0,
-                    "filled_qty": 0.0,
-                    "action": "sell",
-                    "metadata": {"position_id": 10},
-                }
-            ],
+            lots=lots,
+            other_exits=other_exits,
         )
 
 

@@ -1657,7 +1657,7 @@ async def prepare_exit_intent_order(
             for row in other_working
             if _pending_exit_position_id(row) == exit_position_id
         ]
-    if reservation_rows and broker_qty != 0.0:
+    if reservation_rows and broker_qty:
         reserved = _reserved_by_other_exits(
             reservation_rows,
             close_action="sell" if broker_qty > 0 else "buy",
