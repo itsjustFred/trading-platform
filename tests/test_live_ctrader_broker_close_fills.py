@@ -29,13 +29,15 @@ from uuid import UUID
 import pytest
 
 from live_runner.ctrader_adapter import (
+    CTraderApiError,
+    CTraderLiveAdapter,
+    SymbolScale,
+)
+from live_runner.reconciliation.ctrader_scan import (
     BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS,
     BROKER_CLOSE_RECONCILE_MAX_LOOKBACK_MS,
     BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
     BROKER_CLOSE_RECONCILE_WINDOW_MS,
-    CTraderApiError,
-    CTraderLiveAdapter,
-    SymbolScale,
 )
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
@@ -2896,7 +2898,7 @@ def test_reconcile_keeps_window_rows_when_the_subwindow_budget_runs_out(
     subdivision - the parent's deals are the only coverage of the half that
     could not be fetched."""
     monkeypatch.setattr(
-        "live_runner.ctrader_adapter.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
+        "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         2,
     )
     signal_id = _persist_entry(database, qty=10.0)
@@ -2955,7 +2957,7 @@ def test_reconcile_cursor_carries_coverage_forward_instead_of_rescanning(
     rather than restarting at ``now`` and starving older windows behind the
     request cap."""
     monkeypatch.setattr(
-        "live_runner.ctrader_adapter.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
+        "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         3,
     )
     _persist_entry(database, qty=10.0)
@@ -3003,7 +3005,7 @@ def test_reconcile_incomplete_coverage_alerts_once_per_process(
     import logging
 
     monkeypatch.setattr(
-        "live_runner.ctrader_adapter.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
+        "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         1,
     )
     _persist_entry(database, qty=10.0)
@@ -3261,7 +3263,7 @@ def test_reconcile_requeues_a_budget_cut_hasmore_subwindow(
     import logging
 
     monkeypatch.setattr(
-        "live_runner.ctrader_adapter.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
+        "live_runner.reconciliation.ctrader_scan.BROKER_CLOSE_RECONCILE_MAX_DEAL_LIST_REQUESTS",
         2,
     )
     signal_id = _persist_entry(database, qty=10.0)
@@ -3483,7 +3485,7 @@ def test_reconcile_scan_gap_overlaps_the_previous_covered_top(database) -> None:
     """S1: the fresh gap starts a margin BELOW the last covered top, so a
     deal the deal list had not yet shown - or one stamped before it by clock
     skew - is re-read instead of skipped forever."""
-    from live_runner.ctrader_adapter import BROKER_CLOSE_SCAN_CURSOR_OVERLAP_MS
+    from live_runner.reconciliation.ctrader_scan import BROKER_CLOSE_SCAN_CURSOR_OVERLAP_MS
 
     _persist_entry(database, qty=10.0)
     first = _reconcilable_adapter(database, deal_list=[])
