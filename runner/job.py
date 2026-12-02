@@ -1012,7 +1012,7 @@ def run_jobs(
                         strategies_dir=strategies_dir,
                     )
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # except-kind: propagate - recorded, re-raised
                 failure = {"job": job, "error": exc}
                 raise
     finally:
