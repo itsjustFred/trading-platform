@@ -100,21 +100,103 @@ def test_cursor_resume_after_restart(tmp_path: Path) -> None:
     assert result["flags"] == []
 
 
-def test_rejected_order_makes_parent_ambiguous(tmp_path: Path) -> None:
-    """Characterization of the #538 bug: a REJECTED order on the position
-    still counts as an opening-order candidate (status is never checked).
+def test_rejected_order_is_not_a_parent_candidate(tmp_path: Path) -> None:
+    """#538: a REJECTED order on the position must not count as an
+    opening-order candidate.
 
-    The rejected order carries a SECOND persisted signal's ``clientOrderId``,
-    so today the position resolves two distinct parent signals: the close is
-    flagged ``ambiguous_parent`` and not booked (``recovered == 1`` is the
-    entry fill alone, ``ledger == 1.0`` the unoffset entry). Once order
-    status is checked the close books to the real opener - update this test
-    then."""
+    The rejected order carries a SECOND persisted signal's ``clientOrderId``;
+    skipped, the position resolves exactly one parent - the real FILLED
+    opener - so the close books to it (``recovered == 2`` is entry fill plus
+    close, ``ledger == 0.0`` the fully offset book, no flags). Before the
+    fix the rejected order produced two distinct parents, the close was
+    flagged ``ambiguous_parent`` and not booked (``recovered == 1``,
+    ``ledger == 1.0``)."""
     result = _assert_ok(_single(tmp_path, "order_rejected_opener"))
-    assert result["recovered"] == 1
-    assert result["executions"] == 1
-    assert result["ledger"] == 1.0
-    assert "ambiguous_parent" in result["flags"], json.dumps(result, indent=2, default=str)
+    assert result["recovered"] == 2
+    assert result["executions"] == 2
+    assert result["ledger"] == 0.0
+    assert result["flags"] == []
+    # The close must be attributed to the REAL opener's signal, pinned via
+    # the spy on ``_resolve_position_parent_signal`` - not merely "some"
+    # booking.
+    parent_results = [
+        call["result"] for call in result["calls"] if call["fn"] == "parent"
+    ]
+    assert parent_results, "parent resolution was never invoked"
+    assert all(
+        resolved == [result["signal_id"], "ok"] for resolved in parent_results
+    ), json.dumps(result["calls"], indent=2, default=str)
+
+
+def _assert_only_opener_flagged_no_opening_order(result: dict[str, Any]) -> None:
+    assert result["ok"] is True, json.dumps(result, indent=2, default=str)[:8000]
+    assert result["recovered"] == 0
+    assert result["executions"] == 0
+    assert result["ledger"] == 0.0
+    causes = [f["cause"] for f in result["flags"]]
+    assert "no_opening_order" in causes, json.dumps(result, indent=2, default=str)
+    # The skipped order must not even reach candidacy: parent resolution
+    # reports no opening order at all.
+    parent_results = [c["result"] for c in result["parent_calls"]]
+    assert parent_results, "parent resolution was never invoked"
+    assert all(
+        resolved == [None, "no_opening_order"] for resolved in parent_results
+    ), json.dumps(result["parent_calls"], indent=2, default=str)
+
+
+def _assert_parent_resolved_to(result: dict[str, Any], signal_id: str) -> None:
+    """The injected order still counts as an opener candidate: parent
+    resolution returns its signal with ``"ok"``."""
+    parent_results = [c["result"] for c in result["parent_calls"]]
+    assert parent_results, "parent resolution was never invoked"
+    assert all(
+        resolved == [signal_id, "ok"] for resolved in parent_results
+    ), json.dumps(result["parent_calls"], indent=2, default=str)
+
+
+def test_rejected_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+    """#538: when the position's ONLY non-closing order is REJECTED, nothing
+    ever opened it for our signal - the close flags ``no_opening_order``
+    and books nothing. Before the fix the rejected order counted as the
+    opener and the close was attributed to a signal whose order never
+    filled (the ledger then refused it: ``record_refused``)."""
+    _assert_only_opener_flagged_no_opening_order(
+        _single(tmp_path, "rejected_only_opener")
+    )
+
+
+def test_expired_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+    """#538: an EXPIRED order with zero executed volume provably never
+    filled, so it is skipped like REJECTED - ``no_opening_order``, nothing
+    booked."""
+    _assert_only_opener_flagged_no_opening_order(
+        _single(tmp_path, "expired_only_opener")
+    )
+
+
+def test_cancelled_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+    """#538: a CANCELLED order with zero executed volume provably never
+    filled, so it is skipped like REJECTED - ``no_opening_order``, nothing
+    booked."""
+    _assert_only_opener_flagged_no_opening_order(
+        _single(tmp_path, "cancelled_only_opener")
+    )
+
+
+def test_partially_filled_cancelled_opener_still_counts(tmp_path: Path) -> None:
+    """#538 boundary: a CANCELLED order with ``executedVolume > 0`` DID open
+    volume before being cancelled, so it remains a parent candidate - the
+    close is still attributed to its signal (the ledger then refuses it
+    with ``record_refused`` because that signal has no fills, which is the
+    attribution reaching the booking path). Only provably-unfilled orders
+    are skipped."""
+    result = _assert_ok(_single(tmp_path, "cancelled_partial_opener"))
+    _assert_parent_resolved_to(result, result["signal_id"])
+    causes = [f["cause"] for f in result["flags"]]
+    assert "record_refused" in causes, json.dumps(result, indent=2, default=str)
+    assert result["recovered"] == 0
+    assert result["executions"] == 0
+    assert result["ledger"] == 0.0
 
 
 def test_redelivered_close_is_skipped(tmp_path: Path) -> None:
