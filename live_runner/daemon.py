@@ -179,6 +179,10 @@ from risk.live import (
     resolve_live_levels,
 )
 from risk.models import realized_risk_amount, realized_risk_percent
+from risk.signal_levels import (
+    UnknownSignalLevelKeysError,
+    unknown_level_keys,  # noqa: F401 - entry gate delegates via daemon attrs
+)
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
 from shared.constants import normalize_timeframe
@@ -2846,6 +2850,19 @@ async def _prepare_claim_and_submit_signal_locked(
             deployment, live_signal, stage="prepare", exc=exc
         )
         _record_loss_breaker_refusal(decision, exc)
+        return SUBMIT_OUTCOME_REFUSED
+    except UnknownSignalLevelKeysError as exc:
+        # N08: the entry gate refused a signal whose metadata carries
+        # SL/TP-shaped keys outside the alias allowlist. The gate already
+        # logged the ERROR alert (account, signal id, keys); here the refusal
+        # is recorded like every other pre-submission one - persisted
+        # rejection at stage "prepare" and the refused outcome. Nothing was
+        # sent to the broker.
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused("unknown_level_keys", detail=str(exc))
         return SUBMIT_OUTCOME_REFUSED
     except Exception as exc:  # except-kind: money-decision
         if is_exit:
