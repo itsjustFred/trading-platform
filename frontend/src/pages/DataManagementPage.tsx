@@ -24,7 +24,11 @@ import {
   getDataOverview,
   getDataTask,
 } from "../api/client";
-import type { DataCategorySummary, DataSymbolEntry } from "../api/types";
+import type {
+  DataCategorySummary,
+  DataSourceDetail,
+  DataSymbolEntry,
+} from "../api/types";
 import { DownloadModal } from "../components/DownloadModal";
 import { stringifyUnknownValue } from "../lib/unknownValue";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
@@ -84,6 +88,7 @@ interface TreeCategoryModel {
   category: DataCategorySummary;
   symbols: SymbolGroup[];
   visibleSymbols: SymbolGroup[];
+  hiddenSymbolCount: number;
 }
 
 interface TableColumn<T> {
@@ -96,21 +101,26 @@ interface TableColumn<T> {
   render: (row: T) => ReactNode;
 }
 
+// Store-vocabulary ordering (#514): tick/s1 then minutes through weeks,
+// then the non-bar "repo" pseudo-timeframe used by Dolthub repo rows.
 const TIMEFRAME_ORDER = [
   "tick",
   "s1",
-  "m1",
-  "m5",
-  "m15",
-  "m30",
-  "h1",
-  "h4",
+  "1m",
+  "5m",
+  "15m",
+  "30m",
+  "1h",
   "4h",
-  "d1",
-  "w1",
+  "1d",
+  "1w",
   "mn1",
   "repo",
 ];
+
+// The symbol tree renders at most this many rows per category before the
+// operator asks for more, so a ~20k-symbol category stays responsive (#514).
+const TREE_SYMBOL_PAGE_SIZE = 200;
 
 function formatSizeMB(sizeMb: number) {
   if (!Number.isFinite(sizeMb) || sizeMb <= 0) {
@@ -236,7 +246,7 @@ function rangeLabel(
   end: string | null | undefined,
 ) {
   if (!start && !end) {
-    return "Date range pending";
+    return "—";
   }
   return `${formatDateLabel(start)} → ${formatDateLabel(end)}`;
 }
@@ -365,6 +375,7 @@ export function DataManagementPage() {
   const [expandedCategories, setExpandedCategories] = useState<string[]>([]);
   const [selection, setSelection] = useState<TreeSelection | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
+  const [symbolLimits, setSymbolLimits] = useState<Record<string, number>>({});
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
   const [downloadDefaults, setDownloadDefaults] = useState<{
     source: string;
@@ -591,14 +602,25 @@ export function DataManagementPage() {
     return categories
       .map((category) => {
         const symbols = groupedByCategory[category.name] || [];
-        const visibleSymbols = searchNeedle
+        const matched = searchNeedle
           ? symbols.filter(
               (group) =>
                 group.symbol.toLowerCase().includes(searchNeedle) ||
                 category.name.toLowerCase().includes(searchNeedle),
             )
           : symbols;
-        return { category, symbols, visibleSymbols };
+        // Bound the rendered node count: large categories page in
+        // TREE_SYMBOL_PAGE_SIZE chunks behind an explicit "show more"
+        // control instead of mounting every symbol row at once (#514).
+        const limit =
+          symbolLimits[category.name] ?? TREE_SYMBOL_PAGE_SIZE;
+        const visibleSymbols = matched.slice(0, limit);
+        return {
+          category,
+          symbols,
+          visibleSymbols,
+          hiddenSymbolCount: matched.length - visibleSymbols.length,
+        };
       })
       .filter((item) => {
         if (!searchNeedle) {
@@ -609,7 +631,7 @@ export function DataManagementPage() {
           item.visibleSymbols.length > 0
         );
       });
-  }, [categories, groupedByCategory, searchNeedle]);
+  }, [categories, groupedByCategory, searchNeedle, symbolLimits]);
 
   const selectedCategoryName =
     selection?.category ?? categories[0]?.name ?? null;
@@ -650,29 +672,75 @@ export function DataManagementPage() {
     [selectedGroups],
   );
 
-  const symbolRows = useMemo<SymbolTableRow[]>(
-    () =>
-      (selectedGroup?.entries || []).map((entry) => ({
-        id: `${entry.path}:${entry.timeframe}`,
-        timeframe: entry.timeframe,
-        start: entry.start || null,
-        end: entry.end || null,
-        size_mb: entry.size_mb || 0,
-        rows: entry.row_count ?? null,
-        assetClass: entryAssetClasses(entry)[0] || "",
-        twoSided: isTwoSidedEntry(entry),
-        validation: deriveValidation(entry),
-        warningMessage:
-          entry.warning_message ||
-          entry.validation_message ||
-          entry.error ||
-          null,
-        source: entry.source,
-        path: entry.path,
-        entry,
-      })),
-    [selectedGroup],
-  );
+  const symbolRows = useMemo<SymbolTableRow[]>(() => {
+    const rows: SymbolTableRow[] = [];
+    for (const entry of selectedGroup?.entries || []) {
+      const details = (entry.source_details || []).filter(
+        (detail) => detail && detail.source,
+      );
+      // Multi-source entries list every source on its own row with that
+      // source's range/rows/path (#514); single-source entries keep the
+      // merged row unchanged.
+      const variants: Array<{
+        detail: DataSourceDetail | null;
+        source: string;
+        path: string;
+        start: string | null;
+        end: string | null;
+        rows: number | null;
+        sizeMb: number;
+        assetClass: string;
+      }> =
+        details.length > 1
+          ? details.map((detail) => ({
+              detail,
+              source: detail.source,
+              path: detail.path || entry.path,
+              start: detail.start ?? null,
+              end: detail.end ?? null,
+              rows: detail.rows ?? null,
+              sizeMb: detail.size_mb ?? 0,
+              assetClass:
+                detail.asset_class || entryAssetClasses(entry)[0] || "",
+            }))
+          : [
+              {
+                detail: null,
+                source: entry.source,
+                path: entry.path,
+                start: entry.start || null,
+                end: entry.end || null,
+                rows: entry.row_count ?? null,
+                sizeMb: entry.size_mb || 0,
+                assetClass: entryAssetClasses(entry)[0] || "",
+              },
+            ];
+      for (const variant of variants) {
+        rows.push({
+          id: `${variant.path}:${entry.timeframe}:${variant.source}`,
+          timeframe: entry.timeframe,
+          start: variant.start,
+          end: variant.end,
+          size_mb: variant.sizeMb,
+          rows: variant.rows,
+          assetClass: variant.assetClass,
+          twoSided: isTwoSidedEntry(entry),
+          validation: deriveValidation(entry),
+          warningMessage:
+            entry.warning_message ||
+            entry.validation_message ||
+            entry.error ||
+            null,
+          source: variant.source,
+          path: variant.path,
+          entry: variant.detail
+            ? { ...entry, path: variant.path, source: variant.source }
+            : entry,
+        });
+      }
+    }
+    return rows;
+  }, [selectedGroup]);
 
   const toggleCategory = (categoryName: string) => {
     setSelection({ kind: "category", category: categoryName });
@@ -1039,7 +1107,7 @@ export function DataManagementPage() {
                 No symbols matched the current filter.
               </div>
             ) : (
-              treeData.map(({ category, symbols, visibleSymbols }) => {
+              treeData.map(({ category, symbols, visibleSymbols, hiddenSymbolCount }) => {
                 const isExpanded =
                   expandedCategories.includes(category.name) ||
                   (Boolean(searchNeedle) && visibleSymbols.length > 0);
@@ -1196,6 +1264,36 @@ export function DataManagementPage() {
                               </button>
                             );
                           })}
+                        {hiddenSymbolCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSymbolLimits((prev) => ({
+                                ...prev,
+                                [category.name]:
+                                  (prev[category.name] ??
+                                    TREE_SYMBOL_PAGE_SIZE) +
+                                  TREE_SYMBOL_PAGE_SIZE,
+                              }))
+                            }
+                            style={{
+                              display: "block",
+                              width: "100%",
+                              marginTop: "4px",
+                              padding: "8px 10px",
+                              borderRadius: "8px",
+                              border: "1px dashed rgba(148, 163, 184, 0.3)",
+                              background: "transparent",
+                              color: "var(--color-text-muted)",
+                              fontSize: "0.76rem",
+                              cursor: "pointer",
+                              textAlign: "center",
+                            }}
+                          >
+                            Show {Math.min(hiddenSymbolCount, TREE_SYMBOL_PAGE_SIZE)}{" "}
+                            more ({hiddenSymbolCount} hidden)
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
