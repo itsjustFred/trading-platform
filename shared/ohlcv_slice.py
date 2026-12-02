@@ -20,7 +20,7 @@ Canonical form (the hash input, in order):
    day).
 2. Rows are sorted by ``timestamp`` (stable sort; ``read_frame`` already
    sorts, this makes the recipe independent of caller order) and the
-   columns are reordered alphabetically, so parquet column order cannot
+   columns are reordered lexicographically, so parquet column order cannot
    change the hash.
 3. The frame is converted with ``pyarrow.Table.from_pandas(...,
    preserve_index=False)`` — dtypes are whatever the store read produced

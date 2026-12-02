@@ -477,7 +477,7 @@ appends to the parquet files, so
 `shared/ohlcv_slice.py::window_slice_hash`. The canonical form is the
 `shared/ohlcv_store.py::read_frame` output (lowercase columns, UTC
 `datetime64[ns, UTC]` timestamps, bid-side canonical OHLCV filled,
-inclusive date bounds) sorted by timestamp with columns in alphabetical
+inclusive date bounds) sorted by timestamp with columns in lexicographic
 order, serialized as an Arrow IPC stream and hashed. Rows appended outside
 the window cannot move the hash; any in-window change fails
 `tests/strategies/test_ohlcv_slice_pins.py` with the pinned vs actual
