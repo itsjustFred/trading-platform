@@ -1541,7 +1541,12 @@ not booked"` with `alert: "foreign_order_fill_not_booked"` and a stable
 `alert_key: "foreign-fill:<account>:<dedupe-id>"` in the log `data` — and flags
 the account `ledger_reconciliation_required` (`cause`
 `alpaca_foreign_order_fill` / `ctrader_foreign_order_fill`), because the
-broker position the fill created still has no ledger explanation. Alpaca
+broker position the fill created still has no ledger explanation. The stored
+reconciliation cause for unknown-UUID Alpaca fills changed from
+`alpaca_unattributed_order_fill` to `alpaca_foreign_order_fill` in #521;
+reconciliation rows stored before this change keep the old cause, which is
+why `alpaca_unattributed_order_fill` remains a recognised
+`LedgerReconciliationCause`. Alpaca
 dedupes and keys per broker order id; cTrader dedupes and keys per deal when
 the event carries one (`deal:<id>`), otherwise per order/client id. The ERROR
 is deliberate: the stream cannot tell a foreign fill apart from an own fill
