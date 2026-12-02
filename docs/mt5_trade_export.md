@@ -1,0 +1,108 @@
+# MT5 trade export and parity comparison (#476)
+
+The MT5 side of a parity run (#477) produces a machine-readable trade list —
+independent of the tester report's language or format — and both sides
+compute statistics with the same code, so a stats difference can only come
+from the trades themselves.
+
+## Pieces
+
+| File | Role |
+|---|---|
+| `tools/mt5_ci/TradeExport.mqh` | MQL5 include: writes one CSV row per closed position at `OnDeinit`, plus optional `TE_Trace(name, value)` signal rows. |
+| `tools/mt5_ci/inject_trade_export.py` | Adds the `#include` and the `OnDeinit` hook to a **copy** of an `.mq5`; never edits the strategy source. |
+| `tools/mt5_ci/read_trade_export.py` | Reads the deals CSV into the normalised trade list (`trades.parquet` schema, #541). |
+| `runner/trade_stats.py::compute_trade_list_stats` | The shared stats definition: trade metrics via `runner.stats.compute_stats`, curve metrics on a realized-exit equity curve rebuilt from the trade list — the same curve shape `validation/statistics/cross_platform.py` already uses for MT5 parity Sharpes. |
+| `scripts/compare_trade_exports.py` | Matches two trade lists (direction + entry time within tolerance), reports deltas, unmatched trades, first divergence, and both stats tables as Markdown + JSON. |
+
+## CSV formats
+
+`<prefix>_trades.csv` (default prefix `te`, one row per closed position,
+deals grouped by `DEAL_POSITION_ID`):
+
+```
+position_id,symbol,direction,volume,open_time,open_price,close_time,
+close_price,sl,tp,commission,swap,profit,magic,exit_count,comment,reason
+```
+
+`<prefix>_trace.csv` (only when the EA calls `TE_Trace`):
+`time,name,value` per call.
+
+Files land in the tester agent's sandbox —
+`<terminal>\Tester\Agent-<ip>-<port>\MQL5\Files\` under `/portable` — not the
+terminal's own `MQL5\Files`. The workflow globs the agent directories.
+
+**Timestamps are server time.** On the CI custom symbol built from UTC bars
+that is UTC, which is what the reader assumes. For a broker-time symbol pass
+`--server-offset +HH:MM` to `read_mt5_trade_export` / the compare script.
+
+**PnL convention.** `pnl` is `DEAL_PROFIT` summed over the position's deals
+(gross); `fees = -(commission + swap)`; `net_pnl = profit + commission +
+swap`, matching `net_pnl == pnl - fees` on `shared.models.Trade`.
+
+## Injection
+
+`python tools/mt5_ci/inject_trade_export.py --input EA.mq5 --output-dir DIR`
+writes `DIR/EA.mq5` (modified copy) and copies `TradeExport.mqh` next to it so
+the quoted `#include "TradeExport.mqh"` resolves at compile time.
+
+- `#include` is inserted after the last existing `#include` (or after the
+  `#property` block when the EA has none); skipped when already present.
+- `TE_OnDeinit();` is inserted as the first statement of an existing
+  `OnDeinit`, or a minimal `OnDeinit` is appended when the EA has none.
+  `OnTester` needs no hook: the tester calls it immediately before
+  `OnDeinit`, so the export still runs last.
+- Re-running the injector on its own output is idempotent.
+
+### Cases the injector cannot handle
+
+- `OnDeinit` defined in an **included** file, not the `.mq5` itself — the
+  injector sees only the top-level source and appends a second `OnDeinit`;
+  the compile fails loudly on the duplicate.
+- `OnDeinit` produced by a macro — only a literal `OnDeinit(` signature is
+  recognised.
+- An `OnDeinit` whose body opens and closes on one line — the hook is
+  skipped with a note rather than injected outside the function.
+- `//` inside a string literal — the comment stripper is line-based.
+
+The compile step is the backstop for all of these: an unhandled shape fails
+compilation, never silently produces an uninstrumented run.
+
+## TradeExport.mqh limits
+
+- **SL/TP are exported empty** — deal history does not record the position's
+  stops; the `sl`/`tp` columns exist only to keep the schema stable.
+- **Position averaging is lossy** — entry time/price come from the first
+  entry deal, volume is summed; there is no per-leg detail.
+- **Reversals** (`DEAL_ENTRY_INOUT`) count as both an exit and an entry on
+  the same position id; net volume can misstate the round trip.
+- Only `DEAL_TYPE_BUY`/`SELL` deals are aggregated; balance operations are
+  ignored.
+- `TE_Trace` stamps `TimeCurrent()`; callers should invoke it once per bar.
+- The trades CSV is written once, guarded by `TE_trades_done`; the trace
+  file is flushed in batches and closed in `TE_OnDeinit`.
+
+## Comparison
+
+```bash
+python -m scripts.compare_trade_exports \
+    --left out/native__EURUSD__H1__abcd1234/trades.parquet --left-label native \
+    --right mt5/te_trades.csv --right-source mt5_csv --right-label mt5 \
+    --symbol EURUSD --markdown-out parity.md --json-out parity.json
+```
+
+Matching is greedy nearest on (direction, entry time within
+`--match-tolerance-seconds`, default 60). Matched pairs report entry/exit
+time, price, quantity and PnL deltas; `--price-tolerance` /
+`--pnl-tolerance` set the identity thresholds for "first divergence" (a
+matched pair exceeding them, or any unmatched trade). Source is auto-detected
+from the suffix (`.parquet` → native trade list, `.csv` → MT5 export); a
+PineTS reader (#543) plugs into the same `--source` seam.
+
+## Relation to #541
+
+`trades.parquet` / `stats.json` are produced by `runner.job` on
+`t3/implement-b487-subagent-task` (PR #541, open). This change aligns with
+that branch's `docs/backtest_job_spec.md` output contract; if #541's schema
+moves before merge, `tools/mt5_ci/read_trade_export.py::TRADE_LIST_COLUMNS`
+and `runner/trade_stats.py` move with it.
