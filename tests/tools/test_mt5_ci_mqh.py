@@ -82,7 +82,8 @@ def test_trade_export_exit_price_is_volume_weighted() -> None:
     """close_price must be the quantity-weighted mean of exit deals, the
     same basis runner.job uses for trades.parquet's exit_price."""
     text = (MQH_DIR / "TradeExport.mqh").read_text(encoding="utf-8")
-    assert "exit_value" in text and "exit_volume" in text
+    assert "exit_value" in text
+    assert "exit_volume" in text
     assert re.search(r"exit_value\s*/\s*\w+\.exit_volume", text), (
         "exit deals must accumulate price*volume into exit_value and the "
         "emitted close_price must be exit_value / exit_volume"

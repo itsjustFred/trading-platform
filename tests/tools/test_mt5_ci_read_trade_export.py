@@ -105,8 +105,9 @@ def test_server_offset_shifts_to_utc(tmp_path: Path) -> None:
 def test_malformed_server_offset_refused(tmp_path: Path, offset: str) -> None:
     """A malformed offset must fail loudly — silently parsing it would
     shift every timestamp in the trade list."""
+    path = _write(tmp_path)
     with pytest.raises(ValueError, match="server offset"):
-        reader.read_mt5_trade_export(_write(tmp_path), server_offset=offset)
+        reader.read_mt5_trade_export(path, server_offset=offset)
 
 
 def test_missing_column_refused(tmp_path: Path) -> None:

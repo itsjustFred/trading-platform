@@ -129,21 +129,26 @@ def _find_ondeinit_body(lines: list[str]) -> tuple[int, int] | None:
     precede the ``{`` on its own line — otherwise the brace belongs to
     something else and the shape is refused."""
     for i, line in enumerate(lines):
-        if not _ONDEINIT_DEF_RE.match(line):
-            continue
-        for j in range(i, len(lines)):
-            if j == i:
-                if "{" in lines[j]:
-                    return i, j
-                continue
-            if not lines[j].strip():
-                continue  # blank or comment-only line between sig and brace
-            brace = lines[j].find("{")
-            if brace != -1 and not lines[j][:brace].strip():
-                return i, j
-            return i, -1
-        return i, -1
+        if _ONDEINIT_DEF_RE.match(line):
+            return i, _scan_body_brace(lines, i)
     return None
+
+
+def _scan_body_brace(lines: list[str], sig_i: int) -> int:
+    """Line index of the OnDeinit body ``{`` for the signature at
+    ``sig_i``: the signature line itself when it carries the brace, else
+    the first non-blank line after it — and only when that line is a bare
+    ``{`` opener. ``-1`` when no usable brace follows."""
+    if "{" in lines[sig_i]:
+        return sig_i
+    for j in range(sig_i + 1, len(lines)):
+        if not lines[j].strip():
+            continue  # blank or comment-only line between sig and brace
+        brace = lines[j].find("{")
+        if brace != -1 and not lines[j][:brace].strip():
+            return j
+        return -1
+    return -1
 
 
 def _brace_column(lines: list[str], code: list[str], brace_i: int) -> int:
