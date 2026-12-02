@@ -16,6 +16,7 @@ from the rows already stored.
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -1286,6 +1287,158 @@ def test_ctrader_deal_dedupe_key_matches_the_frozen_old_builder(deal: Any) -> No
     assert ledger_writer.ctrader_deal_dedupe_key(_old_deal_id_or_none(deal)) == old
 
 
+# ─── N09: a stated-but-unusable cumulative fails closed at every site ────────
+#
+# A broker cumulative filled quantity that is NaN, infinite, zero or negative
+# is data we do not understand: the fill must NOT fall through to the plain
+# ``save_live_execution`` insert. The writer refuses it, logs ERROR, and the
+# stream/reconcile keep running for the other fills.
+
+
+def _assert_writer_error(caplog: pytest.LogCaptureFixture) -> None:
+    errors = [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.ERROR and r.name == "live_runner.ledger.writer"
+    ]
+    assert errors, "the refused fill must be logged at ERROR by the ledger writer"
+
+
+def _alpaca_fill_execution(signal_id: str, broker_order_id: str) -> LiveExecution:
+    return LiveExecution(
+        signal_id=UUID(signal_id),
+        actual_price=100.0,
+        actual_price_observed="observed",
+        filled_qty=10.0,
+        commission=0.0,
+        timestamp=T0,
+        broker_order_id=broker_order_id,
+        dedupe_key=f"alpaca:test:{broker_order_id}",
+    )
+
+
+@pytest.mark.parametrize("bad_cumulative", [0.0, -5.0])
+def test_alpaca_stream_fill_with_nonpositive_cumulative_stores_nothing(
+    alpaca_db, caplog: pytest.LogCaptureFixture, bad_cumulative: float
+) -> None:
+    """``_on_trade_update`` -> ``_persist_execution_fill``: order.filled_qty of
+    0 or negative is a stated cumulative the ledger must refuse, not insert."""
+    signal_id = _alpaca_signal_only(alpaca_db)
+    adapter = _alpaca_adapter()
+    order_id = "11111111-aaaa-4bbb-8ccc-0000000000d1"
+    update = _alpaca_update(
+        _alpaca_order(
+            order_id=order_id,
+            client_order_id=signal_id,
+            filled_qty=bad_cumulative,
+        ),
+        execution_id="exec-bad-cumulative",
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._on_trade_update(update))
+
+    assert _execution_rows(alpaca_db) == []
+    _assert_writer_error(caplog)
+
+
+def test_alpaca_persist_execution_fill_with_nan_cumulative_stores_nothing(
+    alpaca_db, caplog: pytest.LogCaptureFixture
+) -> None:
+    """NaN cannot survive ``parse_optional`` on the stream path, so the writer's
+    own guard is exercised through the adapter's persist seam directly."""
+    adapter = _alpaca_adapter()
+    execution = _alpaca_fill_execution(
+        "00000000-0000-4000-8000-0000000000d2", "order-nan-cumulative"
+    )
+
+    with caplog.at_level(logging.ERROR):
+        persisted_qty = asyncio.run(
+            adapter._persist_execution_fill(execution, float("nan"))
+        )
+
+    assert persisted_qty == 0.0
+    assert _execution_rows(alpaca_db) == []
+    _assert_writer_error(caplog)
+
+
+def _ctrader_fill_event_with_order_cumulative(
+    *, signal_id: str, executed_volume: float, deal_id: int = 6001
+) -> SimpleNamespace:
+    event = _fill_event(signal_id=signal_id, deal_id=deal_id)
+    event.order = SimpleNamespace(
+        orderId=45678,
+        clientOrderId=signal_id,
+        executedVolume=executed_volume,
+        utcLastUpdateTimestamp=T0_MS,
+    )
+    return event
+
+
+@pytest.mark.parametrize("bad_cumulative", [float("nan"), 0.0, -5000.0])
+def test_ctrader_stream_fill_with_unusable_cumulative_stores_nothing(
+    ctrader_db, caplog: pytest.LogCaptureFixture, bad_cumulative: float
+) -> None:
+    """``_persist_execution_event``: a stated executedVolume that is NaN, zero
+    or negative must not be stored; the event is skipped, not raised."""
+    signal_id = _ctrader_signal_only(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    adapter._order_id_to_signal_id[45678] = signal_id
+    event = _ctrader_fill_event_with_order_cumulative(
+        signal_id=signal_id, executed_volume=bad_cumulative
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _execution_rows(ctrader_db) == []
+    _assert_writer_error(caplog)
+
+
+@pytest.mark.parametrize("bad_cumulative", [float("nan"), 0.0, -5000.0])
+def test_ctrader_recovered_deal_with_unusable_cumulative_stores_nothing(
+    ctrader_db, caplog: pytest.LogCaptureFixture, bad_cumulative: float
+) -> None:
+    """``_persist_recovered_deals``: the order-details cumulative is just as
+    untrusted as the stream's; a bad one refuses every recovered deal."""
+    signal_id = _ctrader_signal_only(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    deal = SimpleNamespace(
+        dealId=8802,
+        orderId=45678,
+        positionId=None,
+        symbolId=CTRADER_SYMBOL_ID,
+        volume=500.0,
+        filledVolume=500.0,
+        dealStatus=2,
+        tradeSide=1,
+        executionPrice=1.2345,
+        executionTimestamp=T0_MS,
+        utcLastUpdateTimestamp=0,
+        commission=0,
+    )
+    order = SimpleNamespace(
+        orderId=45678,
+        executedVolume=bad_cumulative,
+        utcLastUpdateTimestamp=T0_MS,
+    )
+    details_res = _OrderDetailsRes(order=order, deals=[deal])
+
+    with caplog.at_level(logging.ERROR):
+        recovered = asyncio.run(
+            adapter._persist_recovered_deals(
+                signal_id=signal_id,
+                signal_uuid=UUID(signal_id),
+                broker_order_id=str(CTRADER_ENTRY_ORDER_ID),
+                details_res=details_res,
+            )
+        )
+
+    assert recovered == 0
+    assert _execution_rows(ctrader_db) == []
+    _assert_writer_error(caplog)
+
+
 # ─── writer unit: require_cumulative (G02 review S1) ─────────────────────────
 
 
@@ -1328,8 +1481,9 @@ def test_record_fill_require_cumulative_never_calls_the_plain_save() -> None:
 
 
 def test_record_fill_without_require_cumulative_keeps_the_branch() -> None:
-    """Default ``require_cumulative=False`` is the stream-path rule: a
-    non-positive cumulative takes the plain save, a positive one the cap."""
+    """Default ``require_cumulative=False`` is the stream-path rule: an absent
+    cumulative (``None``) takes the plain save, a positive finite one the cap,
+    and a present but non-finite or non-positive one is refused outright."""
     execution = LiveExecution(
         signal_id=UUID("00000000-0000-4000-8000-0000000000bb"),
         actual_price=100.0,
@@ -1352,7 +1506,7 @@ def test_record_fill_without_require_cumulative_keeps_the_branch() -> None:
     result = asyncio.run(
         ledger_writer.record_fill(
             execution,
-            cumulative_filled_qty=0.0,
+            cumulative_filled_qty=None,
             save_live_execution=plain_save,
             save_live_execution_up_to_cumulative=cumulative_save,
         )
@@ -1371,3 +1525,53 @@ def test_record_fill_without_require_cumulative_keeps_the_branch() -> None:
     )
     assert calls == ["cumulative"]
     assert result.persisted_qty == 0.5
+
+
+@pytest.mark.parametrize("bad_cumulative", [0.0, -1.0, float("nan"), float("inf")])
+def test_record_fill_refuses_a_present_but_unusable_cumulative(
+    bad_cumulative: float, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cumulative the broker stated but that is non-finite or non-positive is
+    broker data we do not understand: nothing is stored and the refusal is an
+    ERROR, never a silent plain insert."""
+    execution = LiveExecution(
+        signal_id=UUID("00000000-0000-4000-8000-0000000000cc"),
+        actual_price=100.0,
+        actual_price_observed="observed",
+        filled_qty=1.0,
+        commission=0.0,
+        timestamp=T0,
+        broker_order_id="order-bad-cumulative",
+        dedupe_key="test:bad-cumulative",
+        broker_fill_id=77,
+    )
+    calls: list[str] = []
+
+    def plain_save(ex: LiveExecution) -> bool:
+        calls.append("plain")
+        return True
+
+    def cumulative_save(_: LiveExecution, _qty: float, **_kwargs: Any) -> float:
+        calls.append("cumulative")
+        return 1.0
+
+    with caplog.at_level(logging.ERROR, logger="live_runner.ledger.writer"):
+        result = asyncio.run(
+            ledger_writer.record_fill(
+                execution,
+                cumulative_filled_qty=bad_cumulative,
+                save_live_execution=plain_save,
+                save_live_execution_up_to_cumulative=cumulative_save,
+                account_id="acct-under-test",
+            )
+        )
+
+    assert calls == []
+    assert result.persisted_qty == 0.0
+    assert result.stored is False
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors, "the refusal must be logged at ERROR"
+    message = " ".join(str(r.__dict__.get("data") or "") + r.getMessage() for r in errors)
+    assert "acct-under-test" in message
+    assert "order-bad-cumulative" in message
+    assert "77" in message
