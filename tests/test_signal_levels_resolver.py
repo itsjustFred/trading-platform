@@ -44,7 +44,9 @@ from risk.signal_levels import (
     SL_METADATA_KEYS,
     TP_METADATA_KEYS,
     SignalLevel,
+    UnknownSignalLevelKeysError,
     resolve_signal_level,
+    unknown_level_keys,
 )
 from shared.models import LiveSignal
 
@@ -763,3 +765,298 @@ def test_alpaca_refuses_a_bracket_level_exactly_at_the_entry(alias, level):
         module._round_bracket_levels_in_place(  # noqa: SLF001 - the caller under test
             metadata, entry_price=354.85, signal=signal
         )
+
+
+# ── unknown SL/TP-shaped keys (N08) ──────────────────────────────────────────
+#
+# The allowlist is closed, so a publisher spelling a level ``sl``,
+# ``stopLoss`` or ``take_profit_price`` used to get NO level resolved and the
+# entry was submitted with no bracket, silently. ``unknown_level_keys`` is the
+# matcher the live entry gate uses to refuse such entries; these tables pin
+# both sides of it.
+
+#: Spellings the resolver never reads that MUST be flagged: bare level words,
+#: camelCase/kebab/upper variants of allowlisted shapes, fused compounds and
+#: level words with price-ish suffixes.
+FLAGGED_LEVEL_KEYS = [
+    "sl",
+    "tp",
+    "stop",
+    "stoploss",
+    "takeprofit",
+    "stopLoss",
+    "takeProfit",
+    "takeProfitPrice",
+    "SLPrice",
+    "STOP_LOSS",
+    "stop-loss",
+    "stop loss",
+    "profit_target",
+    "target_price",
+    "take_profit_price",
+    "stop_loss_price",
+    "bracket_stop",
+    "sl_pips",
+    "tp_points",
+    "foo_sl_bar",
+    "myStop",
+    "exit_stop",
+    "initial_sl",
+    "final_stop_loss",
+    "signal_stop_loss",
+    "tp_price_at_exit",
+    "reject_missing_stop",
+    "trailing_stop",
+    "use_trailing_sl",
+]
+
+
+@pytest.mark.parametrize("key", FLAGGED_LEVEL_KEYS)
+def test_unknown_level_keys_flags_sl_tp_shaped_spellings(key: str) -> None:
+    """Every SL/TP-shaped spelling outside the allowlist is reported, raw."""
+    assert unknown_level_keys({key: 95.0}) == (key,)
+
+
+#: Keys that must NEVER be flagged: the allowlist itself plus every
+#: SL/TP-adjacent metadata key the repo already produces or consumes.
+NOT_FLAGGED_LEVEL_KEYS = [
+    # The allowlist, verbatim - these are the spellings the resolver reads.
+    "stop_loss",
+    "sl_price",
+    "stop_price",
+    "resolved_stop_loss",
+    "take_profit",
+    "tp_price",
+    # Sizing-only engine fields (internal strategy runner skips entries that
+    # carry them; they must still not trip the matcher if one slips through).
+    "sizing_sl_price",
+    "sizing_stop",
+    "sizing_sl",
+    "stop_distance",
+    # Provenance / policy / configuration metadata that merely mentions a
+    # level word.
+    "stop_source",
+    "internal_stop_source",
+    "fallback_stop_allowed",
+    "enforce_stop_direction",
+    "take_profit_policy",
+    "trailing_sl_config",
+    "sl_multiplier",
+    "entry_deviation_sl_fraction",
+    "max_entry_deviation_sl_fraction",
+    # Level-adjacent keys that are not bracket levels.
+    "tp1_price",
+    "tp1_exit_percent",
+    "signal_price",
+    "entry_price",
+    "slippage_params",
+    "slippage_vs_signal",
+    "slippage_bps",
+    "profit_factor",
+    "exit_target_signal_id",
+    "ramjet_config",
+    "theoretical_price",
+]
+
+
+@pytest.mark.parametrize("key", NOT_FLAGGED_LEVEL_KEYS)
+def test_unknown_level_keys_ignores_allowlisted_and_non_level_keys(key: str) -> None:
+    assert unknown_level_keys({key: 95.0}) == ()
+
+
+#: Every top-level metadata key the repo's producers and the live path stamp
+#: or read (signal_bots ramjet/nitro/rocketfuel, the internal strategy
+#: runner, daemon submission stamps, exit intents, broker/reject records,
+#: deployment gate settings carried in metadata, sizing output). Grep
+#: ``metadata["..."]`` / ``metadata.get("...")`` over ``live_runner/``,
+#: ``risk/``, ``signal_bots/``, ``strategies/`` and ``shared/`` plus the
+#: sizing keys ``size_live_signal_for_submission`` writes. Pinned so a new
+#: producer key that happens to be level-shaped fails here, loudly, instead
+#: of refusing live entries in production.
+REPO_SIGNAL_METADATA_KEYS = frozenset({
+    "account_balance",
+    "action",
+    "atr",
+    "broker_ack_at",
+    "broker_clock",
+    "broker_close_reason",
+    "broker_order_id",
+    "broker_side_close",
+    "calendar",
+    "capped_by_notional",
+    "conflicting_broker_order_ids",
+    "csv_verification",
+    "current_positions",
+    "derived_from",
+    "discord_author_id",
+    "discord_bot_name",
+    "discord_channel_id",
+    "discord_content",
+    "discord_message_id",
+    "discord_signal_type",
+    "duration_seconds",
+    "enforce_stop_direction",
+    "entry_deviation_direction",
+    "entry_deviation_sl_fraction",
+    "entry_gate_rejection_rule",
+    "entry_price",
+    "entry_quote_age_seconds",
+    "entry_quote_ask",
+    "entry_quote_bid",
+    "entry_quote_price",
+    "entry_quote_side",
+    "entry_quote_source",
+    "entry_quote_time",
+    "entry_quote_time_source",
+    "error",
+    "exit_fraction",
+    "exit_ledger_qty",
+    "exit_only",
+    "exit_position_side",
+    "exit_reprotection",
+    "exit_target_signal_id",
+    "explicit_qty",
+    "extended_hours",
+    "fallback_stop_allowed",
+    "fee_params",
+    "fee_reconciliation",
+    "holiday_calendar",
+    "idempotency_key",
+    "internal_bar_close",
+    "internal_bar_open",
+    "internal_direction",
+    "internal_stop_source",
+    "internal_strategy",
+    "known_limitations",
+    "legacy_idempotency_key",
+    "market_close",
+    "market_open",
+    "max_entry_deviation_sl_fraction",
+    "max_entry_quote_age_seconds",
+    "max_notional_per_trade",
+    "max_positions",
+    "max_total_exposure",
+    "model",
+    "note",
+    "open_positions",
+    "order_submitted_at",
+    "orders",
+    "parent_signal_id",
+    "parsed_meta",
+    "pid",
+    "pip_value",
+    "pip_value_account_asset",
+    "pip_value_conversion_quote_ages_seconds",
+    "pip_value_conversion_rate",
+    "pip_value_conversion_symbols",
+    "pip_value_quote_asset",
+    "pip_value_source",
+    "pip_value_units_per_qty",
+    "position_count",
+    "position_fills",
+    "position_id",
+    "position_ids",
+    "processor_mode",
+    "provenance",
+    "provider",
+    "qty",
+    "ramjet_config",
+    "realized_risk_amount",
+    "realized_risk_percent",
+    "received_at",
+    "received_at_local",
+    "requested_model",
+    "resolved_stop_loss",
+    "risk_amount",
+    "risk_math",
+    "risk_percent",
+    "risk_reward_ratio",
+    "risk_sizing_mode",
+    "risk_timeframe",
+    "rocketfuel_variant",
+    "session",
+    "session_end",
+    "session_start",
+    "signal_action",
+    "signal_bot",
+    "signal_filepath",
+    "signal_id",
+    "signal_intent",
+    "signal_price",
+    "signal_processor",
+    "signal_source_label",
+    "signal_timestamp",
+    "sizing_sl",
+    "sizing_sl_price",
+    "sizing_stop",
+    "sl_multiplier",
+    "slippage_params",
+    "slippage_vs_signal",
+    "source",
+    "source_fingerprint",
+    "source_signal_id",
+    "source_timezone",
+    "status",
+    "stop_distance",
+    "stop_loss",
+    "stop_source",
+    "supertrend_green_at_entry",
+    "supertrend_ready",
+    "tags",
+    "take_profit",
+    "take_profit_policy",
+    "temperature",
+    "temperature_applied",
+    "theoretical_price",
+    "timeframe",
+    "timestamp",
+    "tp1_exit_percent",
+    "tp1_price",
+    "trailing_sl_config",
+    "version",
+    "wait_candle_close",
+    "wait_for_candle_close",
+    # The allowlist spellings themselves.
+    "sl_price",
+    "stop_price",
+    "tp_price",
+})
+
+
+def test_no_repo_signal_metadata_key_is_flagged_as_unknown_level() -> None:
+    """Every metadata key the repo produces must pass the N08 matcher.
+
+    A false positive here refuses real live entries, so the full keyspace is
+    pinned: adding a producer key that the matcher flags fails this test and
+    forces a decision (rename the key, or document it as non-level).
+    """
+    metadata = {key: object() for key in REPO_SIGNAL_METADATA_KEYS}
+    assert unknown_level_keys(metadata) == ()
+
+
+def test_unknown_level_keys_reports_every_offender_sorted() -> None:
+    metadata = {"tp": 1.0, "note": "x", "stopLoss": 2.0, "qty": 3.0}
+    assert unknown_level_keys(metadata) == ("stopLoss", "tp")
+
+
+def test_unknown_level_keys_empty_and_missing_metadata() -> None:
+    assert unknown_level_keys(None) == ()
+    assert unknown_level_keys({}) == ()
+
+
+def test_unknown_level_keys_ignores_non_string_keys() -> None:
+    metadata: dict[Any, Any] = {1: "x", ("a",): "y"}
+    assert unknown_level_keys(metadata) == ()
+
+
+def test_unknown_level_keys_only_checks_top_level_keys() -> None:
+    """A nested mapping is a VALUE: its inner keys are not metadata keys."""
+    metadata = {"ramjet_config": {"sl_multiplier": 2.0, "stop": 1.0}}
+    assert unknown_level_keys(metadata) == ()
+
+
+def test_unknown_signal_level_keys_error_names_the_keys() -> None:
+    exc = UnknownSignalLevelKeysError(("stopLoss", "tp"))
+    assert "stopLoss" in str(exc)
+    assert "tp" in str(exc)
+    assert exc.keys == ("stopLoss", "tp")

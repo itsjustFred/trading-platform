@@ -168,6 +168,14 @@ drift apart:
   error; a malformed TP (non-numeric, boolean, non-finite, `<= 0`) is refused. Submission
   rule C1 stands: without a TP only with an explicit
   `take_profit_policy="unbounded_exit_on_opposite_signal"`.
+- **Unknown spellings are refused, not ignored** (N08, maintainer decision
+  2026-12-02): any other SL/TP-shaped metadata key — `sl`, `stopLoss`,
+  `take_profit_price`, `bracket_stop`, ... — is silently ignored by the
+  resolver, so the entry gate refuses the entry before any broker read
+  (`risk/signal_levels.py::unknown_level_keys`, invoked by
+  `live_runner/entry_gate.py::_step_unknown_level_keys`), logs an ERROR
+  alert naming the account, signal id and offending keys, and records the
+  refusal at stage `prepare`. Exits are never refused by this check.
 
 ## Entry Deviation Gate (#125)
 

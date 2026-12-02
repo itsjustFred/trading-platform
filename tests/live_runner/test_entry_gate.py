@@ -29,6 +29,7 @@ from live_runner.kill_switch import KILL_SWITCH_GLOBAL_SCOPE, KillSwitchMode, Li
 from live_runner.loss_breaker import LossBreakerBreachError, LossBreakerLimits
 from live_runner.pre_submit_caps import PreSubmitCapViolation
 from risk import TradeSignal
+from risk.signal_levels import UnknownSignalLevelKeysError
 from runner.promotion_gate import StrategyNotPromotedError
 from shared.database import (
     LiveAccountModel,
@@ -294,6 +295,12 @@ def _arrange_bad_trailing(_monkeypatch, _deployment, signal, _adapter):
     signal.metadata["trailing_sl_config"] = {"mode": "not-a-mode"}
 
 
+def _arrange_unknown_level_key(_monkeypatch, _deployment, signal, _adapter):
+    # N08: ``stopLoss`` is SL/TP-shaped but outside the alias allowlist -
+    # the resolver would ignore it and the entry would go out unbracketed.
+    signal.metadata["stopLoss"] = 90.0
+
+
 def _arrange_real_money(_monkeypatch, _deployment, _signal, adapter):
     adapter.demo = False
 
@@ -390,6 +397,13 @@ DIRECT_REJECTION_ROWS = [
         ValueError,
         "trailing",
         id="bad-trailing",
+    ),
+    pytest.param(
+        "unknown_level_keys",
+        _arrange_unknown_level_key,
+        UnknownSignalLevelKeysError,
+        "stopLoss",
+        id="unknown-level-keys",
     ),
     pytest.param(
         "real_money_promotion",
@@ -871,6 +885,13 @@ GATE_REASON_ROWS = [
         id="bad-trailing",
     ),
     pytest.param(
+        "unknown_level_keys",
+        _arrange_unknown_level_key,
+        "unknown_level_keys",
+        UnknownSignalLevelKeysError,
+        id="unknown-level-keys",
+    ),
+    pytest.param(
         "real_money_promotion",
         _arrange_real_money,
         "promotion_gate",
@@ -1184,6 +1205,102 @@ def test_missing_take_profit_makes_no_quote_request(account) -> None:
     assert adapter.submitted == []
 
 
+# ── N08: unknown SL/TP-shaped metadata keys refuse the entry and alert ────────
+
+
+def test_entry_with_unknown_level_key_makes_no_broker_reads(account) -> None:
+    """``stopLoss`` is refused before ANY broker read: the matcher is a local
+    check, so a malformed payload never costs a round-trip."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    signal.metadata["stopLoss"] = 90.0
+
+    with pytest.raises(UnknownSignalLevelKeysError, match="stopLoss"):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.broker_calls == {name: 0 for name in adapter.broker_calls}
+    assert adapter.submitted == []
+
+
+def test_entry_with_unknown_level_key_alerts_at_error(
+    account, caplog
+) -> None:
+    """The refusal is operator-visible: one ERROR record carrying the
+    ``unknown_signal_level_keys`` alert marker, the account, the signal id
+    and the offending keys (the ops alert sink pages on it)."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    signal = _entry_signal(deployment)
+    signal.metadata["stopLoss"] = 90.0
+    signal.metadata["tp"] = 120.0
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(UnknownSignalLevelKeysError):
+            asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    alerts = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert") == "unknown_signal_level_keys"
+    ]
+    assert len(alerts) == 1
+    record = alerts[0]
+    assert record.levelno == logging.ERROR
+    data = record.data
+    assert data["account_id"] == ACCOUNT
+    assert data["signal_id"] == str(signal.id)
+    assert data["symbol"] == "AAPL"
+    assert data["unknown_level_keys"] == ["stopLoss", "tp"]
+
+
+def test_leased_entry_with_unknown_level_key_is_refused_and_recorded(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """The leased path records the refusal like every other pre-submission
+    one: outcome ``refused``, a ``live_signal_rejections`` row at stage
+    ``prepare`` whose reason names the offending key, and nothing claimed."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    database.init_db()
+    deployment = _seed_deployment(database, status="ACTIVE")
+    live_signal = _entry_signal(deployment)
+    live_signal.metadata["stopLoss"] = 90.0
+
+    outcome, events, adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=live_signal,
+        is_exit=False,
+    )
+
+    assert outcome == "refused"
+    assert events == []
+    assert adapter.submitted == []
+
+    with database.get_session() as session:
+        rows = list(session.exec(select(LiveSignalRejectionModel)).all())
+    assert len(rows) == 1
+    assert rows[0].stage == "prepare"
+    assert rows[0].deployment_id == DEPLOYMENT_ID
+    assert "stopLoss" in rows[0].reason
+
+
+def test_exit_with_unknown_level_key_still_submits(
+    account, monkeypatch
+) -> None:
+    """N08 is entry-only: an exit carrying ``stopLoss`` skips level parsing
+    entirely and still reaches the broker."""
+    deployment = _deployment()
+    adapter = _Adapter(positions=[{"symbol": "AAPL", "qty": 5.0}])
+    signal = _exit_signal(deployment)
+    signal.metadata["stopLoss"] = 90.0
+    _patch_exit_ledger(monkeypatch, deployment, 5.0)
+
+    asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert len(adapter.submitted) == 1
+
+
 # ── Table 5: the step registry is the single source of order ─────────────────
 
 
@@ -1192,6 +1309,7 @@ def test_gate_step_registry_covers_every_step_method() -> None:
     method missing from it is dead code; one listed twice would run twice."""
     assert EntryGate._STEP_NAMES == (
         "_step_entry_halt",
+        "_step_unknown_level_keys",
         "_step_trailing_config",
         "_step_trailing_timeframe",
         "_step_promotion_gate",

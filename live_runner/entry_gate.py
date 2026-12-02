@@ -32,6 +32,10 @@ after the caps: the caps' own broker reads are a halt window of theirs.
 Exits never reach this gate: ``prepare_order_with_risk`` returns early for
 exit orders, and every post-broker step is invoked under the same
 ``is_exit`` conditions as before.
+
+N08 (2026-12-02) added ``_step_unknown_level_keys`` to the pre-broker group:
+the one behaviour change since the move, refusing entries whose metadata
+carries SL/TP-shaped keys outside the alias allowlist.
 """
 
 from __future__ import annotations
@@ -95,6 +99,7 @@ class EntryGate:
     # and a test pins that every ``_step_*`` method appears exactly once.
     _STEP_NAMES: ClassVar[tuple[str, ...]] = (
         "_step_entry_halt",
+        "_step_unknown_level_keys",
         "_step_trailing_config",
         "_step_trailing_timeframe",
         "_step_promotion_gate",
@@ -185,6 +190,32 @@ class EntryGate:
             deployment_id=str(self.deployment.id),
             symbol=self.signal.symbol,
         )
+
+    def _step_unknown_level_keys(self) -> None:
+        # N08 (maintainer decision 2026-12-02): an SL/TP-shaped metadata key
+        # outside the alias allowlist is silently ignored by the level
+        # resolver, so the entry would reach the broker with no bracket.
+        # Refuse it here - before any broker read - and alert at ERROR; the
+        # daemon records the refusal like every other pre-submission one.
+        # Exits never reach this gate.
+        unknown = daemon.unknown_level_keys(self._metadata)
+        if not unknown:
+            return
+        daemon.logger.error(
+            "ALERT: entry signal carries SL/TP-shaped metadata keys outside "
+            "the alias allowlist; refusing the entry",
+            extra={
+                "data": {
+                    "alert": "unknown_signal_level_keys",
+                    "account_id": self.deployment.account_id,
+                    "deployment_id": str(self.deployment.id),
+                    "signal_id": str(self.signal.id),
+                    "symbol": self.signal.symbol,
+                    "unknown_level_keys": list(unknown),
+                }
+            },
+        )
+        raise daemon.UnknownSignalLevelKeysError(unknown)
 
     def _step_trailing_config(self) -> None:
         # #150 fail closed: an entry signal carrying a trailing config this
