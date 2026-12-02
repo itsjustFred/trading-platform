@@ -342,11 +342,11 @@ def cmd_run(args):
         "modeling_resolution": config.modeling_resolution,
         "signal_exit_fill": config.signal_exit_fill,
         "warmup_start": config.warmup_start,
-        "max_position_exposure_semantics": (
-            "aggregate_open_risk"
-            if engine.name == "native"
-            else "per_position_notional"
-        ),
+        # Per-position notional ceiling on every engine — see
+        # docs/sizing-semantics.md. (The native engine's earlier
+        # "aggregate_open_risk" label was stale from before the #355/#387
+        # leverage rework; corrected in #541.)
+        "max_position_exposure_semantics": "per_position_notional",
     }
     result.meta.data["execution_context"] = {
         "engine": engine.name,

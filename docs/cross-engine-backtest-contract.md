@@ -14,7 +14,9 @@
 Status: contract for the backtest engine adapters (`runner/engines/`), shared
 primitives in `runner/engines/contract.py`, conformance tests in
 `tests/test_engine_contract.py`; the 2026-11-13 fill semantics are pinned per
-engine in `tests/test_realistic_fills.py`.
+engine in `tests/test_realistic_fills.py`. The versioned job spec and the
+`run_job` entry point that selects these adapters sit one level above this
+contract — see `docs/backtest_job_spec.md`.
 
 Every engine adapter — `NativeAdapter` (+ `TradeEngine`),
 `PyneCoreAdapter`, `SignalReplayAdapter`, `LeanAdapter` — must satisfy the

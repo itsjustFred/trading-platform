@@ -89,6 +89,8 @@ wall-clock timeout.
 - Money-path decision records: `docs/cleanup-16d1-money-path-semantics.md`.
 - Reference-parity fixtures spec: `docs/reports/parity-reference-libraries.md`.
 - Grid/matrix backtest docs: `docs/backtest_grid.md`, `docs/backtest_matrix.md`.
+- Versioned backtest job specs and the shared `run_job` entry point:
+  `docs/backtest_job_spec.md` (`runner/job.py`).
 - Frontend↔backend contract: `frontend/src/api/client.ts` and `types.ts` mirror
   `viewer/main.py`/`viewer/core.py` — keep them in sync when fields change.
 - `trading-frontend.service` serves the built `frontend/dist` bundle, not the
