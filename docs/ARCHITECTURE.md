@@ -90,6 +90,9 @@ wall-clock timeout.
 - Grid/matrix backtest docs: `docs/backtest_grid.md`, `docs/backtest_matrix.md`.
 - Frontend↔backend contract: `frontend/src/api/client.ts` and `types.ts` mirror
   `viewer/main.py`/`viewer/core.py` — keep them in sync when fields change.
+- `trading-frontend.service` serves the built `frontend/dist` bundle, not the
+  source tree: rebuild (`npm run build` in `frontend/`) on every deploy that
+  touches `frontend/` (#514).
 - Test sandbox and OHLCV-gated strategy tests: see `AGENTS.md`.
 
 ## Optimization and walk-forward invariants

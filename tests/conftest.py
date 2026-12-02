@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import importlib
 import ipaddress
+import logging
 import os
 import secrets
 import shutil
@@ -35,6 +36,171 @@ _REPO_SECRET_FILES_FOLDED = frozenset(str(path).casefold() for path in _REPO_SEC
 # comparisons in ``_repo_secret_path`` fold case there; on a case-sensitive file system ``.ENV``
 # is a different file and the exact match is both correct and cheaper.
 _CASE_INSENSITIVE_FS = os.name == "nt" or sys.platform == "darwin"
+
+
+def _main_checkout_root() -> Path | None:
+    """The main checkout a worktree's runs would use, or ``None``.
+
+    A worktree's ``.git`` is a file pointing into the main checkout's
+    ``.git/worktrees/<name>``; the ``commondir`` file there names the shared
+    ``.git`` — whose parent is the main checkout root (#514). ``None`` on a
+    plain checkout (``.git`` is a directory) or when resolution fails.
+    """
+    git_pointer = PROJECT_ROOT / ".git"
+    try:
+        git_file = git_pointer.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not git_file.startswith("gitdir:"):
+        return None
+    gitdir = Path(git_file.split(":", 1)[1].strip())
+    if not gitdir.is_absolute():
+        gitdir = (PROJECT_ROOT / gitdir).resolve()
+    try:
+        commondir_file = gitdir / "commondir"
+        if commondir_file.exists():
+            common_git = (gitdir / commondir_file.read_text(encoding="utf-8").strip()).resolve()
+        else:
+            common_git = gitdir.parent.parent
+    except OSError:
+        return None
+    return common_git.parent
+
+
+def _checkout_env_file() -> Path:
+    """The ``.env`` whose DATA_DIR this checkout's runs would use.
+
+    A worktree has no ``.env`` of its own: the main checkout's ``.env``
+    configures the ``DATA_DIR`` a run there would resolve (#514).
+    """
+    if REPO_ENV_FILE.exists():
+        return REPO_ENV_FILE
+    main_root = _main_checkout_root()
+    candidate = main_root / ".env" if main_root is not None else None
+    if candidate is not None and candidate.exists():
+        return candidate
+    if (PROJECT_ROOT / ".git").is_file():
+        # A worktree whose main checkout could not be resolved: warn rather
+        # than silently protect only ``repo/data`` — but do not fail the
+        # session, because ``_real_data_dirs`` still guards the main
+        # checkout's default ``data/`` dir (#514 pre-mortem).
+        logging.getLogger(__name__).warning(
+            "could not resolve the main checkout for the real-DATA_DIR guard; "
+            "only %s and the default data dir are protected",
+            REPO_DATA_DIR,
+        )
+    return REPO_ENV_FILE
+
+
+def _dotenv_value(env_file: Path, key: str) -> str | None:
+    """Best-effort read of one key from an ``.env`` file.
+
+    Delegates to ``python-dotenv`` — already imported at module top, before
+    the audit hook exists — so quoting and ``${VAR}`` expansion resolve the
+    same way ``shared.constants``' own ``load_dotenv`` resolves them; a
+    hand-rolled parser would silently miss a configured ``DATA_DIR`` and
+    leave the real store unguarded (#514 pre-mortem).
+    """
+    try:
+        value = dotenv.dotenv_values(env_file).get(key)
+    except OSError:
+        return None
+    return str(value) if value else None
+
+
+def _real_data_dirs() -> frozenset[Path]:
+    """Every DATA_DIR a checkout run could resolve to outside the sandbox.
+
+    The configured value is authoritative (``shared.constants._resolve_data_dir``
+    uses it verbatim); unset means ``<repo>/data``. In a worktree the "repo"
+    is the *main* checkout — its ``data/`` is protected even when no ``.env``
+    resolves, so an unconfigured host store is covered too (#514 pre-mortem).
+    """
+    main_root = _main_checkout_root()
+    env_file = _checkout_env_file()
+    raw = _dotenv_value(env_file, "DATA_DIR") or _dotenv_value(env_file, "TRADING_DATA_DIR")
+    roots = {REPO_DATA_DIR}
+    if main_root is not None and main_root != PROJECT_ROOT:
+        try:
+            roots.add((main_root / "data").resolve())
+        except OSError:
+            roots.add((main_root / "data").absolute())
+    if raw:
+        configured = Path(raw).expanduser()
+        if not configured.is_absolute():
+            configured = (main_root or PROJECT_ROOT) / configured
+        try:
+            roots.add(configured.resolve())
+        except OSError:
+            roots.add(configured.absolute())
+    return frozenset(roots)
+
+
+_REAL_DATA_DIRS = _real_data_dirs()
+
+
+def _path_within(root: Path, candidate: Path) -> bool:
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _real_data_dir_violation(
+    raw_path: object, dir_fd: object = None
+) -> Path | None:
+    """The protected real DATA_DIR ``raw_path`` names for a write, or ``None``.
+
+    ``dir_fd`` is the audit event's file-descriptor argument: a relative path
+    carrying one resolves against that directory, NOT the process cwd —
+    ``shutil.rmtree`` unlinks children exactly that way, and resolving "data"
+    against a repo-root cwd would refuse the suite's own sandbox teardown
+    (#514).
+    """
+    if isinstance(raw_path, int):
+        # An fd, not a path: ``os.ftruncate``/``os.chown``/``os.utime`` and
+        # the fd forms of the path APIs report the descriptor. Resolve it
+        # through /proc so a mutation through an already-open handle into
+        # the real DATA_DIR is refused the same way (#514 pre-mortem).
+        try:
+            resolved = Path(os.readlink(f"/proc/self/fd/{raw_path}")).resolve()
+        except OSError:
+            return None
+        for root in _REAL_DATA_DIRS:
+            if _path_within(root, resolved):
+                return resolved
+        return None
+    if raw_path is None:
+        return None
+    try:
+        if isinstance(raw_path, bytes):
+            raw_path = os.fsdecode(raw_path)
+        candidate = Path(os.fspath(raw_path))
+    except (TypeError, ValueError):
+        return None
+    if not candidate.is_absolute() and isinstance(dir_fd, int) and dir_fd >= 0:
+        try:
+            base = Path(os.readlink(f"/proc/self/fd/{dir_fd}"))
+        except OSError:
+            return None
+        candidate = base / candidate
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        resolved = candidate.absolute()
+    for root in _REAL_DATA_DIRS:
+        if _path_within(root, resolved):
+            return resolved
+    return None
+
+
+_REAL_DATA_DIR_VIOLATIONS: list[str] = []
+
+
+def real_data_dir_violations() -> tuple[str, ...]:
+    """Every refused write into a real DATA_DIR this session saw."""
+    return tuple(_REAL_DATA_DIR_VIOLATIONS)
 
 # The suite must never write into the repo's ``data/``: in the main checkout that is the live
 # platform's database, catalog and market data. Every process (the xdist controller and each
@@ -739,6 +905,44 @@ def _refuse_remote_host(host: object, action: str) -> None:
     )
 
 
+_WRITE_OPEN_FLAGS = (
+    os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+)
+
+
+def _open_for_write(args: tuple) -> bool:
+    """Whether an ``open`` audit event carries a write-capable mode.
+
+    ``open()`` passes the mode string (``"r"``, ``"wb"``, ...) with the int
+    flags alongside; ``os.open`` passes ``None`` for the mode and carries the
+    flags alone.
+    """
+    mode = args[1] if len(args) > 1 else None
+    if isinstance(mode, str) and any(flag in mode for flag in "wax+"):
+        return True
+    for candidate in args[1:3]:
+        if isinstance(candidate, int) and candidate & _WRITE_OPEN_FLAGS:
+            return True
+    return False
+
+
+def _refuse_real_data_dir_write(
+    raw_path: object, action: str, dir_fd: object = None
+) -> None:
+    target = _real_data_dir_violation(raw_path, dir_fd)
+    if target is None:
+        return
+    _REAL_DATA_DIR_VIOLATIONS.append(
+        f"{action} {target} during {_test_phase_label()} "
+        f"(thread {threading.current_thread().name})"
+    )
+    raise SuiteHermeticityViolation(
+        f"the suite refused to {action} inside the real DATA_DIR {target}: "
+        "tests must write under their sandboxed DATA_DIR (tmp_path), never "
+        "the host's market data or catalog (#514)."
+    )
+
+
 def _audit_hook(event: str, args: tuple) -> None:
     """Record the two leaks that are invisible in a green run, and stop the network one.
 
@@ -754,6 +958,49 @@ def _audit_hook(event: str, args: tuple) -> None:
                 f"the suite refused to open the checkout's real {secret.name}: tests must not read"
                 " or write it. A test that needs credentials writes its own under tmp_path."
             )
+        if _open_for_write(args):
+            _refuse_real_data_dir_write(args[0] if args else None, "write")
+        return
+    if event in ("os.rename", "os.replace", "os.link", "os.symlink"):
+        # Audit shape: (src, dst, src_dir_fd, dst_dir_fd); -1 means "no fd".
+        # Both ends matter: moving a file out of the real DATA_DIR is a
+        # mutation of it just as moving one in is.
+        for index, fd_index in ((0, 2), (1, 3)):
+            _refuse_real_data_dir_write(
+                args[index] if len(args) > index else None,
+                event.removeprefix("os."),
+                args[fd_index] if len(args) > fd_index else None,
+            )
+        return
+    if event in ("os.remove", "os.unlink", "os.rmdir"):
+        # Audit shape: (path, dir_fd).
+        _refuse_real_data_dir_write(
+            args[0] if args else None,
+            event.removeprefix("os."),
+            args[1] if len(args) > 1 else None,
+        )
+        return
+    if event in ("os.mkdir", "os.chmod"):
+        # Audit shape: (path, mode, dir_fd).
+        _refuse_real_data_dir_write(
+            args[0] if args else None,
+            event.removeprefix("os."),
+            args[2] if len(args) > 2 else None,
+        )
+        return
+    if event == "os.truncate":
+        _refuse_real_data_dir_write(args[0] if args else None, "truncate")
+        return
+    if event in ("os.chown", "os.utime"):
+        # First arg is a path or an fd; dir_fd, when the API takes one, is
+        # the trailing int argument (#514 pre-mortem). ``os.ftruncate``
+        # audits as ``os.truncate`` above, whose fd form lands here via the
+        # int-path resolution in ``_real_data_dir_violation``.
+        _refuse_real_data_dir_write(
+            args[0] if args else None,
+            event.removeprefix("os."),
+            args[-1] if len(args) > 1 and isinstance(args[-1], int) else None,
+        )
         return
     if event == "socket.connect":
         address = args[1] if len(args) > 1 else None
@@ -1123,6 +1370,17 @@ def _hermeticity_failure_messages(session: pytest.Session) -> list[str]:
             f"\n\nERROR: the test session attempted to reach the network:\n  {shown}"
             "\nTests must run against a fixture, a stub transport or localhost. The offending call"
             " also raised SuiteHermeticityViolation, which broad exception handlers can swallow."
+        )
+
+    data_dir_writes = real_data_dir_violations()
+    if data_dir_writes:
+        shown = "\n  ".join(dict.fromkeys(data_dir_writes))
+        failures.append(
+            f"\n\nERROR: the test session tried to write into a real DATA_DIR:\n  {shown}"
+            "\nTests must write under their sandboxed DATA_DIR only — a stray catalog.json or"
+            " parquet in the host's market-data tree corrupts the live platform's view of its"
+            " own data (#514). Each attempt also raised SuiteHermeticityViolation, which broad"
+            " exception handlers can swallow."
         )
 
     stub_hits = dukascopy_stub_hits()
