@@ -10,6 +10,7 @@ tests.
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 import pandas as pd
@@ -31,6 +32,35 @@ def resolve_ohlcv_root(data_dir: Path) -> Path:
     """
     override = str(os.environ.get(TEST_OHLCV_DIR_ENV, "")).strip()
     return Path(override) if override else Path(data_dir) / "ohlcv"
+
+
+#: Cached ``<tmp>/ohlcv`` symlink dirs exposing a bare OHLCV root (one that is
+#: not literally named ``ohlcv``) to the manifest store, which resolves
+#: ``<data_root>/ohlcv``.
+_STORE_ROOT_LINKS: dict[Path, Path] = {}
+
+
+def resolve_store_data_root(ohlcv_root: Path) -> Path:
+    """The data root whose ``ohlcv`` child is ``ohlcv_root``.
+
+    ``resolve_ohlcv_root`` yields the OHLCV root itself: ``DATA_DIR/ohlcv``
+    by default (so the data root is its parent), or whatever
+    ``TP_TEST_OHLCV_DIR`` names — which may be a data root containing
+    ``ohlcv/`` or a bare store root under any directory name. The last case
+    is exposed through a cached ``ohlcv`` symlink, so engine ``data_dir``
+    arguments and ``ohlcv_store`` lookups agree on the same dataset.
+    """
+    if (ohlcv_root / "ohlcv").is_dir():
+        return ohlcv_root
+    if ohlcv_root.name == "ohlcv":
+        return ohlcv_root.parent
+    linked = _STORE_ROOT_LINKS.get(ohlcv_root)
+    if linked is None:
+        holder = Path(tempfile.mkdtemp(prefix="tp-ohlcv-root-"))
+        (holder / "ohlcv").symlink_to(ohlcv_root, target_is_directory=True)
+        linked = holder
+        _STORE_ROOT_LINKS[ohlcv_root] = linked
+    return linked
 
 
 #: Crossover strategy shared by the sizing/curve regression tests.
@@ -122,6 +152,20 @@ def write_ohlcv(
     ohlcv_store.write_frame(
         data_dir, source, symbol, timeframe, prepared, asset_class=asset_class
     )
+
+
+def protective_stop_price(trade) -> float | None:
+    """The stop price the engine recorded for ``trade``, or ``None``.
+
+    Current contract (post-#490): the strategy/engine protective stop is
+    ``trade.stop_loss``; when a strategy emits none, the sizing fallback
+    stop the risk math used is ``trade.meta["sizing_stop_loss"]``. The
+    pre-#490 ``trade.meta["sl_price"]``/``risk_math`` keys no longer exist.
+    """
+    if trade.stop_loss is not None:
+        return float(trade.stop_loss)
+    value = (trade.meta or {}).get("sizing_stop_loss")
+    return float(value) if value is not None else None
 
 
 def with_zero_fees(payload: dict) -> dict:

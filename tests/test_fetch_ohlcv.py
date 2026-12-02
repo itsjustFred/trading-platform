@@ -1,0 +1,118 @@
+"""Unit tests for ``scripts/ci/fetch_ohlcv.py`` — the R2 sync selection (#474).
+
+Offline only: ``fetch_plan`` is pure data (which remote prefix, which
+include patterns, which local layout), so the "syncs only the requested
+files" contract is pinned without AWS credentials or network. The download
+itself is exercised by actionlint and the real CI run on the PR.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from scripts.ci import fetch_ohlcv
+
+
+def test_fetch_plan_manifest_and_includes():
+    manifest_key, syncs = fetch_ohlcv.fetch_plan(
+        "dukascopy", ["XAUUSD"], ["1h"]
+    )
+    assert manifest_key == "dukascopy/manifest.json"
+    assert len(syncs) == 1
+    sync = syncs[0]
+    assert sync.symbol == "XAUUSD"
+    assert sync.token == "H1"
+    assert sync.includes == ("XAUUSD_H1.parquet", "XAUUSD_H1_*.parquet")
+    assert sync.remote_prefix == "XAUUSD/"
+
+
+def test_fetch_plan_maps_platform_timeframes_to_file_tokens():
+    _, syncs = fetch_ohlcv.fetch_plan(
+        "dukascopy", ["EURUSD"], ["1m", "30m", "4h", "1d", "1w", "tick", "s1", "mn1"]
+    )
+    assert [s.token for s in syncs] == [
+        "M1", "M30", "H4", "D1", "W1", "TICK", "S1", "MN1"
+    ]
+
+
+def test_fetch_plan_never_crosses_timeframe_tokens():
+    """``M1`` must not pull ``M15``/``M5`` files through a prefix glob."""
+    _, syncs = fetch_ohlcv.fetch_plan("dukascopy", ["EURUSD"], ["1m"])
+    (sync,) = syncs
+    for pattern in sync.includes:
+        assert "M15" not in pattern and "M5" not in pattern
+    assert sync.includes == ("EURUSD_M1.parquet", "EURUSD_M1_*.parquet")
+
+
+def test_fetch_plan_dedupes_and_uppercases():
+    _, syncs = fetch_ohlcv.fetch_plan(
+        "dukascopy", ["xauusd", "XAUUSD", " eurusd "], ["1h"]
+    )
+    assert sorted(s.symbol for s in syncs) == ["EURUSD", "XAUUSD"]
+
+
+def test_fetch_plan_is_the_cartesian_product():
+    _, syncs = fetch_ohlcv.fetch_plan(
+        "dukascopy", ["EURUSD", "XAUUSD"], ["1h", "1d"]
+    )
+    assert {(s.symbol, s.token) for s in syncs} == {
+        ("EURUSD", "H1"),
+        ("EURUSD", "D1"),
+        ("XAUUSD", "H1"),
+        ("XAUUSD", "D1"),
+    }
+
+
+def test_fetch_plan_rejects_bad_input():
+    with pytest.raises(ValueError, match="Invalid OHLCV symbol"):
+        fetch_ohlcv.fetch_plan("dukascopy", ["../escape"], ["1h"])
+    with pytest.raises(ValueError):
+        fetch_ohlcv.fetch_plan("dukascopy", ["XAUUSD"], ["7h"])
+    with pytest.raises(ValueError, match="at least one"):
+        fetch_ohlcv._split_csv(" , ", what="symbols")
+
+
+def test_expected_files_selects_base_and_segments_only(tmp_path):
+    sync = fetch_ohlcv.SymbolSync(
+        symbol="EURUSD", token="TICK", includes=("x", "y")
+    )
+    for name in (
+        "EURUSD_TICK.parquet",
+        "EURUSD_TICK_2026_01.parquet",
+        "EURUSD_TICK_2026_02.parquet",
+        "EURUSD_M1.parquet",  # different token: never selected
+        "notes.txt",
+    ):
+        (tmp_path / name).write_text("x")
+    names = {p.name for p in fetch_ohlcv._expected_files(sync, tmp_path)}
+    assert names == {
+        "EURUSD_TICK.parquet",
+        "EURUSD_TICK_2026_01.parquet",
+        "EURUSD_TICK_2026_02.parquet",
+    }
+
+
+def test_dry_run_prints_the_plan_without_io(capsys):
+    rc = fetch_ohlcv.main(
+        [
+            "--dest",
+            ".cache/ohlcv",
+            "--symbols",
+            "XAUUSD",
+            "--timeframes",
+            "1h",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["manifest_key"] == "dukascopy/manifest.json"
+    assert plan["syncs"] == [
+        {
+            "symbol": "XAUUSD",
+            "token": "H1",
+            "includes": ["XAUUSD_H1.parquet", "XAUUSD_H1_*.parquet"],
+        }
+    ]

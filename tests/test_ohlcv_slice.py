@@ -1,0 +1,139 @@
+"""Unit tests for ``shared.ohlcv_slice`` — the pinned-window hash (#474).
+
+Offline only: datasets are synthetic frames written through
+``tests.helpers.write_ohlcv``. The contract under test is that the hash is
+a function of the *window content* — stable across rewrites, insensitive to
+parquet column order, and changed by any in-window row or dtype change,
+while rows outside ``[start, end]`` cannot move it (the weekly pipeline only
+appends).
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from shared import ohlcv_slice
+from tests.helpers import write_ohlcv
+
+
+def _frame(
+    start: str = "2025-01-01",
+    periods: int = 48,
+    *,
+    freq: str = "h",
+    close0: float = 2000.0,
+) -> pd.DataFrame:
+    timestamps = pd.date_range(start, periods=periods, freq=freq, tz="UTC")
+    closes = [close0 + i * 0.5 for i in range(periods)]
+    return pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "open": closes,
+            "high": [c + 1.0 for c in closes],
+            "low": [c - 1.0 for c in closes],
+            "close": closes,
+            "volume": [100.0] * periods,
+        }
+    )
+
+
+def _hash(data_dir, **overrides) -> str:
+    kwargs = {
+        "source": "testsrc",
+        "symbol": "XAUUSD",
+        "timeframe": "1h",
+        "start": "2025-01-01",
+        "end": "2025-01-03",
+    }
+    kwargs.update(overrides)
+    return ohlcv_slice.window_slice_hash(data_dir, **kwargs)
+
+
+def test_slice_hash_is_deterministic(tmp_path):
+    write_ohlcv(tmp_path, "XAUUSD", _frame(), timeframe="1h", source="testsrc")
+    first = _hash(tmp_path)
+    assert _hash(tmp_path) == first
+    assert len(first) == 64 and all(c in "0123456789abcdef" for c in first)
+
+
+def test_rows_outside_the_window_do_not_change_the_hash(tmp_path):
+    """The weekly-append case: later data must not move a pinned window."""
+    write_ohlcv(tmp_path, "XAUUSD", _frame(periods=48), timeframe="1h",
+                source="testsrc")
+    before = _hash(tmp_path)
+    # Append rows after the pinned window and rewrite the dataset.
+    later = _frame(start="2025-01-10", periods=24)
+    write_ohlcv(
+        tmp_path,
+        "XAUUSD",
+        pd.concat([_frame(periods=48), later], ignore_index=True),
+        timeframe="1h",
+        source="testsrc",
+    )
+    assert _hash(tmp_path) == before
+
+
+def test_in_window_change_moves_the_hash(tmp_path):
+    write_ohlcv(tmp_path, "XAUUSD", _frame(), timeframe="1h", source="testsrc")
+    before = _hash(tmp_path)
+    changed = _frame()
+    changed.loc[10, "close"] = changed.loc[10, "close"] + 5.0
+    write_ohlcv(tmp_path, "XAUUSD", changed, timeframe="1h", source="testsrc")
+    assert _hash(tmp_path) != before
+
+
+def test_column_order_in_the_source_frame_does_not_matter(tmp_path):
+    frame = _frame()
+    write_ohlcv(tmp_path, "XAUUSD", frame, timeframe="1h", source="testsrc")
+    before = _hash(tmp_path)
+    reordered = frame[list(reversed(frame.columns))]
+    write_ohlcv(tmp_path, "XAUUSD", reordered, timeframe="1h",
+                source="testsrc")
+    assert _hash(tmp_path) == before
+
+
+def test_bid_ask_columns_are_part_of_the_hash(tmp_path):
+    """Two-sided frames hash their ask side too, not just the bid view."""
+    frame = _frame()
+    frame["bid_open"] = frame["open"]
+    frame["bid_high"] = frame["high"]
+    frame["bid_low"] = frame["low"]
+    frame["bid_close"] = frame["close"]
+    frame["bid_volume"] = frame["volume"]
+    frame["ask_open"] = frame["open"] + 0.1
+    frame["ask_high"] = frame["high"] + 0.1
+    frame["ask_low"] = frame["low"] + 0.1
+    frame["ask_close"] = frame["close"] + 0.1
+    frame["ask_volume"] = frame["volume"]
+    write_ohlcv(tmp_path, "XAUUSD", frame, timeframe="1h", source="testsrc")
+    baseline = _hash(tmp_path)
+    frame2 = frame.copy()
+    frame2["ask_close"] = frame2["ask_close"] + 0.5
+    write_ohlcv(tmp_path, "XAUUSD", frame2, timeframe="1h", source="testsrc")
+    assert _hash(tmp_path) != baseline
+
+
+def test_missing_dataset_raises(tmp_path):
+    with pytest.raises(LookupError, match="no testsrc dataset"):
+        _hash(tmp_path)
+
+
+def test_empty_window_raises(tmp_path):
+    write_ohlcv(tmp_path, "XAUUSD", _frame(), timeframe="1h", source="testsrc")
+    with pytest.raises(LookupError, match="no rows"):
+        _hash(tmp_path, start="2030-01-01", end="2030-01-02")
+
+
+def test_date_only_end_covers_the_whole_day(tmp_path):
+    """The hash window uses the shared inclusive end-of-day convention."""
+    frame = _frame(start="2025-01-01", periods=24 * 3, freq="h")
+    write_ohlcv(tmp_path, "XAUUSD", frame, timeframe="1h", source="testsrc")
+    full = _hash(tmp_path, start="2025-01-01", end="2025-01-03")
+    # Same rows reached through an explicit end-of-day timestamp.
+    eod = _hash(
+        tmp_path,
+        start="2025-01-01",
+        end="2025-01-03T23:59:59.999999+00:00",
+    )
+    assert full == eod

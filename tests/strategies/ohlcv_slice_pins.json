@@ -1,0 +1,41 @@
+{
+  "comment": "Pinned OHLCV window hashes for the dataset-backed strategy tests (#474). Each entry pins the content hash of one exact (source, symbol, timeframe, start, end) slice as consumed by the engines — see shared/ohlcv_slice.py for the canonical hashing recipe. The weekly Dukascopy pipeline appends data, so file hashes drift; a slice hash only moves when rows INSIDE the window change, which is exactly what must fail loudly. Regenerate with shared.ohlcv_slice.window_slice_hash against the synced dataset and update the test's expected values in the same commit.",
+  "slices": [
+    {
+      "source": "dukascopy",
+      "symbol": "XAUUSD",
+      "timeframe": "1h",
+      "start": "2023-01-01",
+      "end": "2023-04-01",
+      "sha256": "3ee83edc760482859774f981c503a73174d4b4900f596ece1073df9a39a11bee",
+      "used_by": "tests/strategies/test_custom_swings_supertrend.py"
+    },
+    {
+      "source": "dukascopy",
+      "symbol": "XAUUSD",
+      "timeframe": "1h",
+      "start": "2025-01-01",
+      "end": "2025-03-31",
+      "sha256": "0404594265961f1b3ed5b608aa1f786ea2d0616a80ccfde0e8dff2a6d714a139",
+      "used_by": "tests/strategies/test_pine_superosc_vumanchu.py"
+    },
+    {
+      "source": "dukascopy",
+      "symbol": "XAUUSD",
+      "timeframe": "1h",
+      "start": "2025-06-02",
+      "end": "2025-09-30",
+      "sha256": "282580a8e516a6a13668556ccb629b004c8639cd9614e489a6c1aae05f436eb1",
+      "used_by": "tests/strategies/test_qg_30min_es_breakout_strategy.py"
+    },
+    {
+      "source": "dukascopy",
+      "symbol": "XAUUSD",
+      "timeframe": "1h",
+      "start": "2025-10-01",
+      "end": "2025-12-31",
+      "sha256": "3600944e1aae26821da9eb2c5ace78860a988377245965c1dd0f40f03eed5966",
+      "used_by": "tests/strategies/test_gold_momentum.py"
+    }
+  ]
+}
