@@ -214,6 +214,15 @@ def test_range_order_validated(store):
         JobSpec.model_validate(payload)
 
 
+def test_range_order_allows_single_day(store):
+    """``from == to`` is a valid one-day range — only ``from > to`` is
+    rejected. Kills the mutant that flipped the comparison to ``>=`` and
+    refused every degenerate single-day window."""
+    _data_root, sha = store
+    spec = _spec(sha, range={"from": "2024-01-10", "to": "2024-01-10"})
+    assert spec.range.start == spec.range.end
+
+
 def test_manifest_sha_must_be_hex_digest(store):
     _data_root, _sha = store
     payload = _spec_payload("not-a-hash")
@@ -391,6 +400,20 @@ def test_run_job_end_to_end_writes_contract_outputs(store, tmp_path):
     full = json.loads(result.result_path.read_text(encoding="utf-8"))
     assert full["meta"]["data"]["job_spec"]["data"]["source"] == "testsrc"
     assert full["stats"]["total_trades"] == result.trade_count
+
+
+def test_run_job_slippage_embedded_recorded_for_native(store, tmp_path):
+    """``pnl_basis.slippage_embedded`` must reflect the engine that ran:
+    ``platform`` resolves to the native engine, which embeds its slippage
+    model in fill prices, so the persisted flag is True. Kills the mutant
+    that hard-codes it False and would misreport gross-vs-net PnL."""
+    data_root, sha = store
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    full = json.loads(result.result_path.read_text(encoding="utf-8"))
+    pnl_basis = full["meta"]["data"]["pnl_basis"]
+    assert pnl_basis["slippage_embedded"] is True
+    assert pnl_basis["pnl"] == "gross"
+    assert pnl_basis["net_pnl"] == "net_after_fees"
 
 
 def test_run_jobs_writes_summary_and_runs_matrix(store, tmp_path):
