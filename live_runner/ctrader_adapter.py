@@ -4011,16 +4011,17 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # smaller volume and has since been amended upward would never grow here - and a deal
             # skipped by the stream's cumulative cap (out-of-order delivery) is healed here
             # because the order's *final* cumulative leaves room for it.
-            cumulative_qty = 0.0
-            cumulative_volume = self._resolve_order_cumulative_volume(details_order)
-            if cumulative_volume > 0:
-                deal_symbol = self._reconciled_deal_symbol(
+            stated_volume = self._stated_order_cumulative_volume(details_order)
+            deal_symbol = (
+                self._reconciled_deal_symbol(
                     deal, broker_order_id=broker_order_id, order=details_order
                 )
-                if deal_symbol is not None:
-                    cumulative_qty = _broker_volume_to_qty(
-                        cumulative_volume, self._scale_for(deal_symbol).volume_per_qty
-                    )
+                if stated_volume is not None
+                and math.isfinite(stated_volume)
+                and stated_volume > 0
+                else None
+            )
+            cumulative_qty = self._cumulative_qty_for_write(stated_volume, deal_symbol)
             persisted = (
                 await ledger_writer.record_fill(
                     execution,
@@ -4029,6 +4030,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     save_live_execution_up_to_cumulative=(
                         save_live_execution_up_to_cumulative
                     ),
+                    account_id=self.account_config_id,
                 )
             ).stored
             if persisted:
@@ -6678,12 +6680,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # tell a redelivery from an amendment. Converted with the same symbol scale as the fill so
         # the cap and the stored rows are in one unit.
         cumulative_volume = self._resolve_order_cumulative_volume(order)
-        cumulative_qty = (
-            _broker_volume_to_qty(
-                cumulative_volume, self._scale_for(fill_symbol).volume_per_qty
-            )
-            if cumulative_volume > 0
-            else 0.0
+        cumulative_qty = self._cumulative_qty_for_write(
+            self._stated_order_cumulative_volume(order), fill_symbol
         )
         execution = LiveExecution(
             signal_id=signal_id,
@@ -6728,6 +6726,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 save_live_execution_up_to_cumulative=(
                     save_live_execution_up_to_cumulative
                 ),
+                account_id=self.account_config_id,
             )
         ).stored
         if not persisted:
@@ -8931,6 +8930,46 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if math.isfinite(value) and value > 0:
             return value
         return 0.0
+
+    @staticmethod
+    def _stated_order_cumulative_volume(order: Any | None) -> float | None:
+        """``executedVolume`` exactly as the order states it, ``None`` when absent.
+
+        ``ProtoOAOrder.executedVolume`` is ``optional``, so ``HasField`` (or
+        attribute presence on a test double) separates "the broker sent no
+        cumulative" - the plain-insert case - from a sent ``0``, negative or
+        non-finite value, which ``record_fill`` refuses rather than storing
+        uncapped. ``_resolve_order_cumulative_volume`` keeps its sanitized
+        ``0.0`` contract for the dedupe key and the broker-close cap, where
+        "unreadable" and "absent" are the same answer.
+        """
+        if order is None or not CTraderLiveAdapter._has_proto_field(
+            order, "executedVolume"
+        ):
+            return None
+        return _to_float(getattr(order, "executedVolume", 0.0))
+
+    def _cumulative_qty_for_write(
+        self, stated_volume: float | None, symbol: str | None
+    ) -> float | None:
+        """The stated cumulative in qty units for ``record_fill``, ``None`` when absent.
+
+        A positive finite cumulative converts with the fill symbol's scale,
+        exactly as before; ``symbol=None`` (unresolvable) degrades to ``None``
+        - no cap could be applied anyway, the same plain insert the old
+        ``0.0`` produced. A stated non-finite or non-positive value is
+        returned unconverted: units are irrelevant because the writer refuses
+        it before any save runs.
+        """
+        if stated_volume is None:
+            return None
+        if not math.isfinite(stated_volume) or stated_volume <= 0:
+            return stated_volume
+        if symbol is None:
+            return None
+        return _broker_volume_to_qty(
+            stated_volume, self._scale_for(symbol).volume_per_qty
+        )
 
     def _requeue_execution_event(self, event: Any) -> bool:
         key = id(event)

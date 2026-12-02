@@ -25,13 +25,17 @@ persisted-quantity contract, the flag causes - lives only here.
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Callable, Mapping
 
 from shared.fill_keys import canonical_utc_timestamp
+from shared.logging import get_logger
 from shared.models import LiveExecution
+
+logger = get_logger("live-runner")
 
 
 class LedgerReconciliationCause(StrEnum):
@@ -102,28 +106,43 @@ class FillWriteResult:
 async def record_fill(
     execution: LiveExecution,
     *,
-    cumulative_filled_qty: float,
+    cumulative_filled_qty: float | None,
     save_live_execution: _SaveFill,
     save_live_execution_up_to_cumulative: _SaveFillCumulative,
     cumulative_avg_price: float | None = None,
     require_cumulative: bool = False,
+    account_id: str | None = None,
 ) -> FillWriteResult:
     """Persist one fill; returns what the write stored.
 
-    When the broker states a cumulative filled quantity for the order the fill
-    belongs to, only the slice that cumulative still lacks is written
-    (``save_live_execution_up_to_cumulative``); a non-positive or absent
-    cumulative takes the plain insert. ``cumulative_avg_price`` is forwarded
-    only when given, matching the callers that derive a remainder price.
+    ``cumulative_filled_qty`` is the broker's cumulative filled quantity for
+    the order the fill belongs to, or ``None`` when the broker stated none.
+    ``None`` is the only input that takes the plain insert: it is the "no
+    cumulative to cap against" case every adapter has always had. A *stated*
+    cumulative that is non-finite or non-positive is broker data we do not
+    understand - storing the fill uncapped would be fail-open - so it is
+    refused: nothing is written, an ERROR is logged, and the caller carries
+    on (the stream and reconcile must keep running for the other fills).
+
+    When the cumulative is a positive finite number, only the slice that
+    cumulative still lacks is written
+    (``save_live_execution_up_to_cumulative``). ``cumulative_avg_price`` is
+    forwarded only when given, matching the callers that derive a remainder
+    price.
 
     ``require_cumulative`` is for the callers that used to invoke the
     cumulative save unconditionally (the Alpaca order-reconcile backfill): the
-    cumulative path is taken even when the cumulative is non-positive or
-    non-finite, so the plain insert can never store a fill the broker's own
+    cumulative path is taken even when the cumulative is missing, non-positive
+    or non-finite, so the plain insert can never store a fill the broker's own
     cumulative says is not there. The cumulative save fails closed on such
-    input (``0.0``, nothing stored), which is exactly the old contract.
+    input (``0.0``, nothing stored), which is exactly the old contract - and
+    it is checked first, so ``require_cumulative`` stays byte-identical.
     """
-    if require_cumulative or cumulative_filled_qty > 0.0:
+    if require_cumulative or (
+        cumulative_filled_qty is not None
+        and math.isfinite(cumulative_filled_qty)
+        and cumulative_filled_qty > 0.0
+    ):
         if cumulative_avg_price is None:
             persisted_qty = await asyncio.to_thread(
                 save_live_execution_up_to_cumulative,
@@ -138,6 +157,22 @@ async def record_fill(
                 cumulative_avg_price=cumulative_avg_price,
             )
         return FillWriteResult(persisted_qty=persisted_qty, stored=persisted_qty > 0.0)
+    if cumulative_filled_qty is not None:
+        logger.error(
+            "Broker cumulative filled quantity is not a usable positive finite "
+            "number; refusing to store the fill uncapped",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "signal_id": str(execution.signal_id),
+                    "broker_order_id": execution.broker_order_id,
+                    "broker_fill_id": execution.broker_fill_id,
+                    "dedupe_key": execution.dedupe_key,
+                    "cumulative_filled_qty": cumulative_filled_qty,
+                }
+            },
+        )
+        return FillWriteResult(persisted_qty=0.0, stored=False)
     persisted = await asyncio.to_thread(save_live_execution, execution)
     return FillWriteResult(
         persisted_qty=execution.filled_qty if persisted else 0.0,
