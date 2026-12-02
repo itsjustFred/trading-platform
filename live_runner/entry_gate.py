@@ -194,10 +194,12 @@ class EntryGate:
     def _step_unknown_level_keys(self) -> None:
         # N08 (maintainer decision 2026-12-02): an SL/TP-shaped metadata key
         # outside the alias allowlist is silently ignored by the level
-        # resolver, so the entry would reach the broker with no bracket.
-        # Refuse it here - before any broker read - and alert at ERROR; the
-        # daemon records the refusal like every other pre-submission one.
-        # Exits never reach this gate.
+        # resolver — the publisher's stop is replaced by the fallback stop
+        # (sizing and risk run on the wrong distance), a missing TP is
+        # refused later by the SL/TP guard, and a second spelling beside an
+        # allowlisted key is dropped. Refuse it here - before any broker
+        # read - and alert at ERROR; the daemon records the refusal like
+        # every other pre-submission one. Exits never reach this gate.
         unknown = daemon.unknown_level_keys(self._metadata)
         if not unknown:
             return

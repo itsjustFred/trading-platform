@@ -538,6 +538,7 @@ def _leased_run(
     on_claim=None,
     patch_exit_ledger: bool = False,
     adapter_positions: list[dict[str, Any]] | None = None,
+    decision=None,
 ):
     adapter = _Adapter(
         positions=(
@@ -580,6 +581,7 @@ def _leased_run(
             _trade_signal(live_signal),
             live_signal,
             is_exit=is_exit,
+            decision=decision,
         )
     )
     return outcome, events, adapter
@@ -1283,6 +1285,42 @@ def test_leased_entry_with_unknown_level_key_is_refused_and_recorded(
     assert rows[0].stage == "prepare"
     assert rows[0].deployment_id == DEPLOYMENT_ID
     assert "stopLoss" in rows[0].reason
+
+
+class _FakeDecision:
+    """Captures the terminal ``refused`` reason the leased path records."""
+
+    def __init__(self) -> None:
+        self.reasons: list[str] = []
+
+    def refused(self, reason: str, *, detail: str | None = None, **_extra: Any) -> None:
+        self.reasons.append(reason)
+
+
+def test_leased_unknown_level_key_refusal_pins_decision_reason(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """The dedicated ``UnknownSignalLevelKeysError`` branch records
+    ``reason == "unknown_level_keys"`` on the decision - deleting it would
+    fall through to the generic handler's ``pre_submission_error``."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    database.init_db()
+    deployment = _seed_deployment(database, status="ACTIVE")
+    live_signal = _entry_signal(deployment)
+    live_signal.metadata["stopLoss"] = 90.0
+    decision = _FakeDecision()
+
+    outcome, _events, adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=live_signal,
+        is_exit=False,
+        decision=decision,
+    )
+
+    assert outcome == "refused"
+    assert adapter.submitted == []
+    assert decision.reasons == ["unknown_level_keys"]
 
 
 def test_exit_with_unknown_level_key_still_submits(

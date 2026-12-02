@@ -770,14 +770,18 @@ def test_alpaca_refuses_a_bracket_level_exactly_at_the_entry(alias, level):
 # ── unknown SL/TP-shaped keys (N08) ──────────────────────────────────────────
 #
 # The allowlist is closed, so a publisher spelling a level ``sl``,
-# ``stopLoss`` or ``take_profit_price`` used to get NO level resolved and the
-# entry was submitted with no bracket, silently. ``unknown_level_keys`` is the
-# matcher the live entry gate uses to refuse such entries; these tables pin
-# both sides of it.
+# ``stopLoss`` or ``take_profit_price`` gets NO level resolved: the entry's
+# stop silently becomes the 2% fallback stop (sizing and risk on the wrong
+# distance), a missing TP is refused by the SL/TP guard, and a second
+# spelling beside an allowlisted key is dropped. ``unknown_level_keys`` is
+# the matcher the live entry gate uses to refuse such entries; these tables
+# pin both sides of it.
 
 #: Spellings the resolver never reads that MUST be flagged: bare level words,
-#: camelCase/kebab/upper variants of allowlisted shapes, fused compounds and
-#: level words with price-ish suffixes.
+#: camelCase/kebab/upper variants of allowlisted shapes, fused compounds,
+#: level words with price-ish suffixes, numbered levels (``tp1``/``tp2``/
+#: ``target1`` — the most common publisher format) and level-spec keys the
+#: resolver does not read (``sl_distance``, ``tp_source``, ...).
 FLAGGED_LEVEL_KEYS = [
     "sl",
     "tp",
@@ -792,6 +796,7 @@ FLAGGED_LEVEL_KEYS = [
     "stop-loss",
     "stop loss",
     "profit_target",
+    "price_target",
     "target_price",
     "take_profit_price",
     "stop_loss_price",
@@ -808,6 +813,35 @@ FLAGGED_LEVEL_KEYS = [
     "reject_missing_stop",
     "trailing_stop",
     "use_trailing_sl",
+    # Numbered levels: digit suffixes on every phrase, any casing/split.
+    "tp1",
+    "tp2",
+    "tp3",
+    "TP1",
+    "sl1",
+    "tp2_price",
+    "target1",
+    "target2",
+    "takeProfit1",
+    "take_profit1",
+    "takeprofit2",
+    "stop1",
+    "stop_loss2",
+    "price_target1",
+    "tp_1",
+    "take_profit_1",
+    "stopLoss1",
+    # Level-SHAPED keys that are still level specs the resolver ignores:
+    # distance/source/config spellings are NOT non-level just because they
+    # carry a qualifier word.
+    "sl_distance",
+    "tp_distance",
+    "stop_loss_distance",
+    "take_profit_distance",
+    "tp_source",
+    "sl_config",
+    "tp_multiplier",
+    "tp_direction",
 ]
 
 
@@ -847,6 +881,14 @@ NOT_FLAGGED_LEVEL_KEYS = [
     # Level-adjacent keys that are not bracket levels.
     "tp1_price",
     "tp1_exit_percent",
+    # Ramjet's only TP spellings: exempted verbatim (exact raw keys) so the
+    # numbered-TP matcher does not flag replay payloads. Any OTHER tpN
+    # spelling is refused.
+    # Plain ``target``/``targets``/``t1`` stay silent by decision: too
+    # generic to be level evidence. ``target1``/``target2`` ARE flagged.
+    "target",
+    "targets",
+    "t1",
     "signal_price",
     "entry_price",
     "slippage_params",
