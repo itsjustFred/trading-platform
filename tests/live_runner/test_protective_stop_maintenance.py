@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator, Mapping
 
 import pytest
@@ -85,6 +86,33 @@ def test_adapters_without_maintain_are_skipped() -> None:
 
     _run_coro(_drive())
     assert called
+
+
+def test_adapters_without_maintain_log_no_warning(caplog) -> None:
+    """An adapter lacking ``maintain_protective_stops`` must be skipped
+    silently: without the ``callable`` guard the loop would ``await None()``
+    and log a pass-failed WARNING every tick (mutation survivor M8)."""
+    class _Plain:
+        pass
+
+    adapters: Mapping[str, object] = {"plain": _Plain()}
+
+    async def _drive() -> None:
+        task = asyncio.create_task(
+            run_protective_stop_maintenance_loop(
+                lambda: adapters,  # type: ignore[arg-type]
+                mutation_gate=_gate(),
+                interval_seconds=0.01,
+            )
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.WARNING):
+        _run_coro(_drive())
+    assert "Protective-stop maintenance pass failed" not in caplog.text
 
 
 def test_gate_refusal_ends_the_loop() -> None:
