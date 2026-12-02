@@ -108,6 +108,45 @@ def test_same_minute_entries_pair_by_id() -> None:
     assert matched[1].right.trade_id == 8
 
 
+def test_same_time_trades_at_zero_tolerance_both_match() -> None:
+    """Two same-direction trades at the same entry time on each side must
+    both match even at tolerance 0 — the bisect window must cover every
+    candidate sitting exactly on the boundary, not just the first."""
+    left = [
+        _row(1, entry="2026-01-05 10:00:00", pnl=10.0, net_pnl=10.0, fees=0.0),
+        _row(2, entry="2026-01-05 10:00:00", pnl=-5.0, net_pnl=-5.0, fees=0.0),
+    ]
+    right = [
+        _row(7, entry="2026-01-05 10:00:00", pnl=10.0, net_pnl=10.0, fees=0.0),
+        _row(8, entry="2026-01-05 10:00:00", pnl=-5.0, net_pnl=-5.0, fees=0.0),
+    ]
+    matched, unmatched_left, unmatched_right = _match_trades(
+        _to_records(left), _to_records(right), tolerance_seconds=0.0
+    )
+    assert len(matched) == 2
+    assert unmatched_left == []
+    assert unmatched_right == []
+
+
+def test_duplicate_trades_at_tolerance_boundary_all_match() -> None:
+    """Same bug at a non-zero tolerance: two right-side trades exactly at
+    entry+tol must both be visible to the matcher."""
+    left = [
+        _row(1, entry="2026-01-05 10:00:00", pnl=10.0, net_pnl=10.0, fees=0.0),
+        _row(2, entry="2026-01-05 10:00:00", pnl=-5.0, net_pnl=-5.0, fees=0.0),
+    ]
+    right = [
+        _row(7, entry="2026-01-05 10:01:00", pnl=10.0, net_pnl=10.0, fees=0.0),
+        _row(8, entry="2026-01-05 10:01:00", pnl=-5.0, net_pnl=-5.0, fees=0.0),
+    ]
+    matched, unmatched_left, unmatched_right = _match_trades(
+        _to_records(left), _to_records(right), tolerance_seconds=60.0
+    )
+    assert len(matched) == 2
+    assert unmatched_left == []
+    assert unmatched_right == []
+
+
 def test_partial_mismatch_reports_both_sides() -> None:
     left = [_row(1), _row(2, entry="2026-01-06 09:00", exit_="2026-01-06 10:00"),
             _row(3, entry="2026-01-07 09:00", exit_="2026-01-07 10:00")]

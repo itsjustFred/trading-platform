@@ -21,9 +21,23 @@ from the trades themselves.
 deals grouped by `DEAL_POSITION_ID`):
 
 ```
-position_id,symbol,direction,volume,open_time,open_price,close_time,
-close_price,sl,tp,commission,swap,profit,magic,exit_count,comment,reason
+position_id,symbol,direction,volume,contract_size,open_time,open_price,
+close_time,close_price,sl,tp,commission,swap,profit,magic,exit_count,
+comment,reason
 ```
+
+- `volume` stays in **MT5 lots**; `contract_size` is the position symbol's
+  `SYMBOL_TRADE_CONTRACT_SIZE` resolved in the EA. The reader converts to
+  the platform's unit `quantity` as `volume * contract_size` (FX: lots ×
+  100 000 = base-currency units). `--contract-size` on
+  `read_trade_export.py` / `compare_trade_exports.py` overrides the column
+  for every row — the explicit input for a custom symbol whose spec value
+  does not match the platform's unit convention. A missing or non-positive
+  `contract_size` is refused, never defaulted.
+- `close_price` is the **volume-weighted mean of the exit deals**
+  (`Σ price·volume / Σ volume`), the same basis `runner.job` uses for
+  `trades.parquet`'s `exit_price` — a partial-exit TP ladder does not show
+  the last leg's price. `close_time` remains the last exit deal's time.
 
 `<prefix>_trace.csv` (only when the EA calls `TE_Trace`):
 `time,name,value` per call.
@@ -49,10 +63,15 @@ the quoted `#include "TradeExport.mqh"` resolves at compile time.
 - `#include` is inserted after the last existing `#include` (or after the
   `#property` block when the EA has none); skipped when already present.
 - `TE_OnDeinit();` is inserted as the first statement of an existing
-  `OnDeinit`, or a minimal `OnDeinit` is appended when the EA has none.
+  `OnDeinit` — inline right after the `{` when the body opens on the same
+  line — or a minimal `OnDeinit` is appended when the EA has none.
   `OnTester` needs no hook: the tester calls it immediately before
   `OnDeinit`, so the export still runs last.
 - Re-running the injector on its own output is idempotent.
+- An `OnDeinit` signature whose body cannot be hooked (no reachable `{`,
+  or a brace that belongs to other code) makes the injector exit non-zero
+  with an error and write nothing — it never emits an uninstrumented EA
+  with exit 0.
 
 ### Cases the injector cannot handle
 
@@ -61,12 +80,13 @@ the quoted `#include "TradeExport.mqh"` resolves at compile time.
   the compile fails loudly on the duplicate.
 - `OnDeinit` produced by a macro — only a literal `OnDeinit(` signature is
   recognised.
-- An `OnDeinit` whose body opens and closes on one line — the hook is
-  skipped with a note rather than injected outside the function.
+- A literal `OnDeinit` signature with no reachable body brace — the
+  injector exits 2 (`InjectError`) instead of guessing.
 - `//` inside a string literal — the comment stripper is line-based.
 
-The compile step is the backstop for all of these: an unhandled shape fails
-compilation, never silently produces an uninstrumented run.
+The compile step is the backstop for the include-file case: an `OnDeinit`
+defined in an included `.mqh` produces a duplicate definition at compile
+time, never silently produces an uninstrumented run.
 
 ## TradeExport.mqh limits
 
@@ -79,8 +99,10 @@ compilation, never silently produces an uninstrumented run.
 - Only `DEAL_TYPE_BUY`/`SELL` deals are aggregated; balance operations are
   ignored.
 - `TE_Trace` stamps `TimeCurrent()`; callers should invoke it once per bar.
-- The trades CSV is written once, guarded by `TE_trades_done`; the trace
-  file is flushed in batches and closed in `TE_OnDeinit`.
+- The trades CSV is written once with `FILE_WRITE`, which recreates the
+  file at zero size; the trace CSV is opened the same way on first use, so
+  a reused tester agent never appends a new run's rows to a previous run's
+  file. Both are flushed and closed in `TE_OnDeinit`.
 
 ## Comparison
 

@@ -14,13 +14,16 @@ This script performs the two mechanical edits:
 ``OnTester`` needs no hook: the tester calls it immediately before
 ``OnDeinit``, so the export in ``TE_OnDeinit`` still runs after it.
 
-Cases this cannot handle (documented, not silently mangled):
+Cases this cannot handle fail loudly (non-zero exit, no output written) —
+the injector never emits an uninstrumented EA with exit 0:
 
 - ``OnDeinit`` defined in an *included* file rather than the .mq5 itself —
   the injector only sees the top-level source, so it appends a second
   ``OnDeinit`` and the compile fails loudly (duplicate definition).
 - ``OnDeinit`` spelled through a macro (``#define ON_DEINIT ...``) — the
   regex only matches a literal ``OnDeinit(`` signature.
+- A literal ``OnDeinit`` signature whose body brace cannot be found (e.g.
+  the signature is a stray declaration) — :class:`InjectError`, exit 2.
 - ``//`` inside a string literal on a line that also holds code — the
   comment stripper is line-based and would treat the rest of the line as a
   comment. Rare in practice; the injected output is always reviewed by the
@@ -50,15 +53,20 @@ HOOK_CALL = "TE_OnDeinit();"
 
 _HERE = Path(__file__).resolve().parent
 
-#: A function definition line for OnDeinit: optional type, name, arg list.
+#: A function definition line for OnDeinit: optional type, name, arg list,
+#: optionally followed by ``{`` and the rest of a one-line body.
 #: ``void OnDeinit(const int reason)`` is the canonical tester signature;
 #: the arg list is not inspected because MQL5 fixes it.
 _ONDEINIT_DEF_RE = re.compile(
     r"^[ \t]*(?:void|int|long|double|bool|string|datetime)\s+OnDeinit\s*"
-    r"\([^;{}]*\)[ \t]*(?:\{[ \t]*)?$"
+    r"\([^;{}]*\)[ \t]*(?:\{.*)?$"
 )
 _INCLUDE_RE = re.compile(r"^[ \t]*#\s*include\b")
 _PROPERTY_RE = re.compile(r"^[ \t]*#\s*property\b")
+
+
+class InjectError(RuntimeError):
+    """The EA source has an OnDeinit shape the injector cannot hook."""
 
 
 @dataclass
@@ -113,16 +121,48 @@ def _code_lines(source: str) -> list[str]:
 
 def _find_ondeinit_body(lines: list[str]) -> tuple[int, int] | None:
     """Return (signature_line_index, open_brace_line_index) of the OnDeinit
-    definition, or None when the EA does not define it in this file."""
+    definition, ``(i, -1)`` when the signature is found but no usable body
+    brace follows, or None when the EA does not define it in this file.
+
+    ``lines`` is the comment-stripped view: only blank lines may sit between
+    the signature and its ``{`` (comments, whitespace), and nothing may
+    precede the ``{`` on its own line — otherwise the brace belongs to
+    something else and the shape is refused."""
     for i, line in enumerate(lines):
         if not _ONDEINIT_DEF_RE.match(line):
             continue
-        # The body brace may sit on the signature line or the next one.
-        for j in range(i, min(i + 3, len(lines))):
-            if "{" in lines[j]:
+        for j in range(i, len(lines)):
+            if j == i:
+                if "{" in lines[j]:
+                    return i, j
+                continue
+            if not lines[j].strip():
+                continue  # blank or comment-only line between sig and brace
+            brace = lines[j].find("{")
+            if brace != -1 and not lines[j][:brace].strip():
                 return i, j
+            return i, -1
         return i, -1
     return None
+
+
+def _brace_column(lines: list[str], code: list[str], brace_i: int) -> int:
+    """Column of the body ``{`` in the *raw* line ``lines[brace_i]``.
+
+    ``code`` is the comment-stripped view used for detection; a ``/* */``
+    comment before the brace can shift columns, so fall back to the raw
+    line's single ``{`` and refuse when the position is ambiguous."""
+    col = code[brace_i].find("{")
+    raw = lines[brace_i]
+    if col >= 0 and raw[col : col + 1] == "{":
+        return col
+    positions = [i for i, ch in enumerate(raw) if ch == "{"]
+    if len(positions) == 1:
+        return positions[0]
+    raise InjectError(
+        f"cannot locate the OnDeinit body brace on line {brace_i + 1}; "
+        "refusing to guess where to insert the hook"
+    )
 
 
 def _insert_include(lines: list[str], code: list[str], report: InjectReport) -> None:
@@ -166,27 +206,31 @@ def _hook_ondeinit(lines: list[str], code: list[str], report: InjectReport) -> N
         return
     _, brace_i = found
     if brace_i == -1:
-        report.notes.append(
-            "OnDeinit signature found but no body brace within 3 lines; "
-            "hook NOT injected — inspect the source"
+        raise InjectError(
+            "OnDeinit signature found but no body brace follows it; "
+            "refusing to emit an EA without the TE_OnDeinit() hook"
         )
-        return
-    brace_col = lines[brace_i].find("{")
-    if "}" in lines[brace_i][brace_col + 1 :]:
-        report.notes.append(
-            "OnDeinit body opens and closes on one line; hook NOT "
-            "injected — reformat the function first"
+    brace_col = _brace_column(lines, code, brace_i)
+    rest = lines[brace_i][brace_col + 1 :]
+    if rest.strip():
+        # One-line body (``{ ... }`` on the brace line): inject the call
+        # inline right after the opening brace so it stays inside OnDeinit.
+        lines[brace_i] = (
+            lines[brace_i][: brace_col + 1] + f" {HOOK_CALL} " + rest
         )
-        return
-    # Indent the call one level inside the body.
-    body_line = lines[brace_i]
-    indent = re.match(r"[ \t]*", body_line).group(0) + "   "
-    lines.insert(brace_i + 1, f"{indent}{HOOK_CALL}\n")
+    else:
+        # Indent the call one level inside the body.
+        body_line = lines[brace_i]
+        indent = re.match(r"[ \t]*", body_line).group(0) + "   "
+        lines.insert(brace_i + 1, f"{indent}{HOOK_CALL}\n")
     report.ondeinit_hooked = True
 
 
 def inject(source: str) -> tuple[str, InjectReport]:
-    """Return ``(modified_source, report)`` for one .mq5 source text."""
+    """Return ``(modified_source, report)`` for one .mq5 source text.
+
+    Raises :class:`InjectError` when an ``OnDeinit`` signature is present
+    but its body cannot be hooked — callers must not emit the result."""
     report = InjectReport()
     lines = source.splitlines(keepends=True)
     code = _code_lines(source)
@@ -227,7 +271,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    mq5_out, mqh_out, report = inject_file(args.input, args.output_dir)
+    try:
+        mq5_out, mqh_out, report = inject_file(args.input, args.output_dir)
+    except InjectError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(f"wrote {mq5_out}")
     print(f"wrote {mqh_out}")
     print(

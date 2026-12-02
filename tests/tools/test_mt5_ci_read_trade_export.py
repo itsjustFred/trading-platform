@@ -31,16 +31,17 @@ def _load_module():
 reader = _load_module()
 
 HEADER = (
-    "position_id,symbol,direction,volume,open_time,open_price,close_time,"
-    "close_price,sl,tp,commission,swap,profit,magic,exit_count,comment,reason"
+    "position_id,symbol,direction,volume,contract_size,open_time,open_price,"
+    "close_time,close_price,sl,tp,commission,swap,profit,magic,exit_count,"
+    "comment,reason"
 )
 
 CSV = HEADER + "\n" + "\n".join(
     [
-        "101,EURUSD_CI,LONG,0.10,2026.02.25 17:15:00,1.17981,"
+        "101,EURUSD_CI,LONG,0.10,100000,2026.02.25 17:15:00,1.17981,"
         "2026.02.25 22:55:00,1.18058,,,-0.50,0.00,259.49,123456,1,"
         "tp 1.18058,deal",
-        "102,EURUSD_CI,SHORT,0.20,2026.02.26 17:30:00,1.17855,"
+        "102,EURUSD_CI,SHORT,0.20,100000,2026.02.26 17:30:00,1.17855,"
         "2026.02.26 22:55:00,1.17987,,,-1.00,-0.25,-500.28,123456,2,"
         "sl 1.17987,stop_loss",
     ]
@@ -61,9 +62,10 @@ def test_reads_two_positions(tmp_path: Path) -> None:
     assert long_trade["trade_id"] == 101
     assert long_trade["direction"] == "LONG"
     assert long_trade["symbol"] == "EURUSD_CI"
-    assert long_trade["quantity"] == pytest.approx(0.10)
     assert long_trade["entry_price"] == pytest.approx(1.17981)
     assert long_trade["exit_price"] == pytest.approx(1.18058)
+    # quantity = lots * contract_size = 0.10 * 100000 = 10000 units.
+    assert long_trade["quantity"] == pytest.approx(10000.0)
     assert long_trade["exit_count"] == 1
     assert long_trade["pnl"] == pytest.approx(259.49)
     # fees = -(commission + swap) = -(-0.50 + 0.00) = 0.50
@@ -109,6 +111,28 @@ def test_bad_direction_refused(tmp_path: Path) -> None:
     path = _write(tmp_path, bad)
     with pytest.raises(ValueError, match="direction"):
         reader.read_mt5_trade_export(path)
+
+
+def test_missing_contract_size_refused(tmp_path: Path) -> None:
+    old_header = HEADER.replace(",contract_size", "")
+    row = CSV.splitlines()[1].split(",")
+    row.remove("100000")
+    bad = old_header + "\n" + ",".join(row) + "\n"
+    path = _write(tmp_path, bad)
+    with pytest.raises(ValueError, match="missing columns"):
+        reader.read_mt5_trade_export(path)
+
+
+def test_zero_contract_size_refused(tmp_path: Path) -> None:
+    bad = CSV.replace(",100000,", ",0,", 1)
+    path = _write(tmp_path, bad)
+    with pytest.raises(ValueError, match="contract_size"):
+        reader.read_mt5_trade_export(path)
+
+
+def test_contract_size_override_replaces_column(tmp_path: Path) -> None:
+    rows = reader.read_mt5_trade_export(_write(tmp_path), contract_size=1.0)
+    assert rows[0]["quantity"] == pytest.approx(0.10)
 
 
 def test_write_and_read_parquet_roundtrip(tmp_path: Path) -> None:

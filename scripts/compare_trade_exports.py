@@ -43,7 +43,7 @@ import sys
 # tests/test_script_import_origin.py; run as:
 #     python -m scripts.compare_trade_exports
 import sys as _sys
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -191,7 +191,13 @@ def _required_float(value: Any, *, field_name: str, index: int) -> float:
     return number
 
 
-def read_side(path: Path, source: str, *, server_offset: str = "") -> list[dict[str, Any]]:
+def read_side(
+    path: Path,
+    source: str,
+    *,
+    server_offset: str = "",
+    contract_size: float | None = None,
+) -> list[dict[str, Any]]:
     """Dispatch one side's file to its reader (source-agnostic seam)."""
     kind = source
     if kind == "auto":
@@ -203,7 +209,9 @@ def read_side(path: Path, source: str, *, server_offset: str = "") -> list[dict[
                 f"{', '.join(sorted(_SOURCE_READERS))})"
             )
     if kind == "mt5_csv":
-        return read_mt5_trade_export(path, server_offset=server_offset)
+        return read_mt5_trade_export(
+            path, server_offset=server_offset, contract_size=contract_size
+        )
     if kind == "parquet":
         return read_trade_list_parquet(path)
     raise ValueError(f"unknown trade-list source {source!r}")
@@ -335,12 +343,14 @@ def _best_unused_index(
     """Index of the unused same-direction trade nearest ``entry_time`` inside
     the tolerance window (ties: earliest entry, then lowest trade id), or
     ``None``. Candidates live in ``[entry - tol, entry + tol]``; the scan
-    covers a small window around the insertion points on both bounds."""
+    covers exactly that window — ``bisect_right`` on the upper bound so
+    duplicates sitting on the boundary are all visible.
+    """
     lo = bisect_left(times, entry_time - tolerance)
-    hi = bisect_left(times, entry_time + tolerance)
+    hi = bisect_right(times, entry_time + tolerance)
     best_j: int | None = None
     best_key: tuple[pd.Timedelta, tuple[int, Any]] | None = None
-    for j in range(max(0, lo - 1), min(len(group), hi + 1)):
+    for j in range(lo, hi):
         if j in taken:
             continue
         delta = abs(group[j].entry_time - entry_time)
@@ -639,6 +649,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--asset-class", default=None)
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--server-offset", default="", help="mt5_csv reader: +HH:MM server->UTC")
+    parser.add_argument(
+        "--contract-size",
+        type=float,
+        default=None,
+        help="mt5_csv reader: override the exported contract_size column "
+        "(explicit input; default uses SYMBOL_TRADE_CONTRACT_SIZE)",
+    )
     parser.add_argument("--max-pairs", type=int, default=50)
     parser.add_argument("--markdown-out", type=Path, default=None)
     parser.add_argument("--json-out", type=Path, default=None)
@@ -652,13 +669,23 @@ def main(argv: list[str] | None = None) -> int:
     }
     report = compare(
         TradeSide(
-            rows=read_side(args.left, args.left_source, server_offset=args.server_offset),
+            rows=read_side(
+                args.left,
+                args.left_source,
+                server_offset=args.server_offset,
+                contract_size=args.contract_size,
+            ),
             label=args.left_label,
             source=args.left_source,
             path=str(args.left),
         ),
         TradeSide(
-            rows=read_side(args.right, args.right_source, server_offset=args.server_offset),
+            rows=read_side(
+                args.right,
+                args.right_source,
+                server_offset=args.server_offset,
+                contract_size=args.contract_size,
+            ),
             label=args.right_label,
             source=args.right_source,
             path=str(args.right),

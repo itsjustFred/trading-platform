@@ -79,6 +79,32 @@ void OnTick()
 }
 """
 
+EA_ONDEINIT_ONE_LINE = """#include <Trade\\Trade.mqh>
+
+void OnDeinit(const int reason) { Cleanup(); }
+
+void OnTick()
+{
+}
+"""
+
+EA_ONDEINIT_NO_BRACE = """#include <Trade\\Trade.mqh>
+
+void OnDeinit(const int reason)
+void OnTick()
+{
+}
+"""
+
+EA_ONDEINIT_BRACE_AFTER_CODE = """#include <Trade\\Trade.mqh>
+
+void OnDeinit(const int reason)
+int g_unrelated = 1;
+{
+   Cleanup();
+}
+"""
+
 
 def test_include_inserted_after_last_include() -> None:
     out, report = inject_mod.inject(EA_WITH_ONDEINIT)
@@ -164,3 +190,45 @@ def test_utf8_bom_source(tmp_path: Path) -> None:
     text = mq5_out.read_text(encoding="utf-8")
     assert not text.startswith("\ufeff")
     assert "TE_OnDeinit();" in text
+
+
+def test_ondeinit_one_line_body_hooked_inline() -> None:
+    """``void OnDeinit(...) { Cleanup(); }`` cannot take a line-based
+    insert, so the hook goes inline right after the opening brace — the
+    run is instrumented either way, never silently skipped."""
+    out, report = inject_mod.inject(EA_ONDEINIT_ONE_LINE)
+    assert report.ondeinit_hooked
+    line = next(
+        line for line in out.splitlines() if "OnDeinit(const int reason)" in line
+    )
+    assert "{ TE_OnDeinit();  Cleanup(); }" in line
+
+
+def test_ondeinit_without_reachable_brace_fails_loudly() -> None:
+    """A signature whose body brace cannot be found must raise — the
+    injector may never emit an uninstrumented EA with exit 0."""
+    import pytest
+
+    with pytest.raises(inject_mod.InjectError, match="OnDeinit"):
+        inject_mod.inject(EA_ONDEINIT_NO_BRACE)
+
+
+def test_ondeinit_brace_after_unrelated_code_fails_loudly() -> None:
+    """Code between the signature and the brace means the brace is not the
+    function's own — refuse rather than guess."""
+    import pytest
+
+    with pytest.raises(inject_mod.InjectError, match="OnDeinit"):
+        inject_mod.inject(EA_ONDEINIT_BRACE_AFTER_CODE)
+
+
+def test_main_returns_nonzero_when_hook_fails(tmp_path: Path, capsys) -> None:
+    """The CLI must exit non-zero with a clear message — never 0 without
+    the hook."""
+    src = tmp_path / "BadEA.mq5"
+    src.write_text(EA_ONDEINIT_NO_BRACE, encoding="utf-8")
+    out_dir = tmp_path / "build"
+    rc = inject_mod.main(["--input", str(src), "--output-dir", str(out_dir)])
+    assert rc != 0
+    assert not (out_dir / "BadEA.mq5").exists()
+    assert "OnDeinit" in capsys.readouterr().err

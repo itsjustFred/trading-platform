@@ -21,6 +21,13 @@ Field mapping:
 - ``net_pnl`` is ``profit + commission + swap`` — the balance delta.
 - ``exit_count`` is the number of closing deals (partial closes collapse to
   the aggregate row, same as ``trades.parquet``).
+- ``close_price`` is the volume-weighted mean of the exit deals — the same
+  basis ``runner.job`` uses for ``trades.parquet``'s ``exit_price``.
+- ``quantity`` is ``volume`` (MT5 lots) times ``contract_size``. The EA
+  exports ``contract_size`` from the symbol spec
+  (``SYMBOL_TRADE_CONTRACT_SIZE``); ``--contract-size`` overrides it for
+  every row when the spec value is known to be wrong (e.g. a custom symbol
+  whose contract size does not match the platform's unit convention).
 - ``holding_bars`` is ``None``: the deal history carries no bar count.
 - ``sl``/``tp`` are exported empty — deal history does not record the
   position's stops — and are not part of the normalised schema.
@@ -40,6 +47,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -72,6 +80,7 @@ _REQUIRED_CSV_COLUMNS = {
     "symbol",
     "direction",
     "volume",
+    "contract_size",
     "open_time",
     "open_price",
     "close_time",
@@ -106,10 +115,38 @@ def _parse_mt5_time(value: Any, *, server_offset: str = "") -> pd.Timestamp:
     return pd.Timestamp(ts)
 
 
+def _contract_size_of(rec: Any, *, override: float | None, index: int) -> float:
+    """Effective contract size for one row: the explicit override when
+    given, else the exported ``contract_size`` column. Must be finite and
+    positive — a zero would silently turn quantities into zero."""
+    if override is not None:
+        value = override
+    else:
+        try:
+            value = float(rec["contract_size"])
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"row {index}: contract_size is not a number: "
+                f"{rec['contract_size']!r}"
+            ) from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(
+            f"row {index}: contract_size must be positive, got {value!r}"
+        )
+    return value
+
+
 def read_mt5_trade_export(
-    path: str | Path, *, server_offset: str = ""
+    path: str | Path,
+    *,
+    server_offset: str = "",
+    contract_size: float | None = None,
 ) -> list[dict[str, Any]]:
     """Read one ``<prefix>_trades.csv`` into normalised trade-list rows.
+
+    ``contract_size`` overrides the per-row ``contract_size`` column for
+    every row (explicit input for symbols whose spec value does not match
+    the platform's unit convention).
 
     Returns a list of dicts keyed by :data:`TRADE_LIST_COLUMNS`; times are
     ``pd.Timestamp`` in UTC.
@@ -123,7 +160,7 @@ def read_mt5_trade_export(
         )
 
     rows: list[dict[str, Any]] = []
-    for _, rec in frame.iterrows():
+    for index, (_, rec) in enumerate(frame.iterrows()):
         direction = str(rec["direction"]).strip().upper()
         if direction not in ("LONG", "SHORT"):
             raise ValueError(
@@ -134,6 +171,7 @@ def read_mt5_trade_export(
         commission = float(rec["commission"])
         swap = float(rec["swap"])
         fees = -(commission + swap)
+        lots = float(rec["volume"])
         rows.append(
             {
                 "trade_id": int(rec["position_id"]),
@@ -141,7 +179,10 @@ def read_mt5_trade_export(
                 "direction": direction,
                 "entry_time": _parse_mt5_time(rec["open_time"], server_offset=server_offset),
                 "entry_price": float(rec["open_price"]),
-                "quantity": float(rec["volume"]),
+                # MT5 volume is in lots; the platform's quantity is units.
+                "quantity": lots * _contract_size_of(
+                    rec, override=contract_size, index=index
+                ),
                 "exit_time": _parse_mt5_time(rec["close_time"], server_offset=server_offset),
                 "exit_price": float(rec["close_price"]),
                 "exit_count": int(rec["exit_count"]),
@@ -183,8 +224,19 @@ def main(argv: list[str] | None = None) -> int:
         help="fixed server->UTC offset like '+02:00' for broker-time symbols; "
         "leave empty for the UTC custom symbol",
     )
+    parser.add_argument(
+        "--contract-size",
+        type=float,
+        default=None,
+        help="override the per-row contract_size column (explicit input; "
+        "default uses the SYMBOL_TRADE_CONTRACT_SIZE the EA exported)",
+    )
     args = parser.parse_args(argv)
-    rows = read_mt5_trade_export(args.input, server_offset=args.server_offset)
+    rows = read_mt5_trade_export(
+        args.input,
+        server_offset=args.server_offset,
+        contract_size=args.contract_size,
+    )
     write_trade_list(rows, args.output)
     print(f"wrote {args.output}: {len(rows)} trades")
     return 0

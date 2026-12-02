@@ -42,29 +42,23 @@ string TE_Clean(const string value)
 }
 
 //+------------------------------------------------------------------+
-//| Lazily open the trace CSV for append; writes the header once.     |
+//| Lazily open the trace CSV for writing; writes the header once.   |
+//| FILE_WRITE recreates the file at zero size, so a run never       |
+//| appends to rows a previous run left on a reused tester agent.    |
 //+------------------------------------------------------------------+
 void TE_TraceOpen()
 {
    if(TE_trace_handle != INVALID_HANDLE)
       return;
    string name = TE_FILE_PREFIX "_trace.csv";
-   if(!FileIsExist(name))
+   int h = FileOpen(name, FILE_WRITE|FILE_TXT|FILE_ANSI);
+   if(h == INVALID_HANDLE)
    {
-      int h = FileOpen(name, FILE_WRITE|FILE_TXT|FILE_ANSI);
-      if(h == INVALID_HANDLE)
-      {
-         Print("TE_Trace: cannot create ", name, " err=", GetLastError());
-         return;
-      }
-      FileWriteString(h, "time,name,value\r\n");
-      FileClose(h);
+      Print("TE_Trace: cannot create ", name, " err=", GetLastError());
+      return;
    }
-   TE_trace_handle = FileOpen(name, FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI);
-   if(TE_trace_handle == INVALID_HANDLE)
-      Print("TE_Trace: cannot open ", name, " err=", GetLastError());
-   else
-      FileSeek(TE_trace_handle, 0, SEEK_END);
+   FileWriteString(h, "time,name,value\r\n");
+   TE_trace_handle = h;
 }
 
 //+------------------------------------------------------------------+
@@ -114,10 +108,13 @@ struct TE_Position
    bool      has_entry;
    datetime  open_time;
    double    open_price;
-   double    volume;        // summed entry volume
+   double    volume;        // summed entry volume (lots)
    int       entry_count;
    datetime  close_time;
-   double    close_price;
+   double    close_price;     // last exit deal price (fallback only)
+   double    exit_volume;     // summed exit-deal volume (lots)
+   double    exit_value;      // summed exit price * volume
+   double    contract_size;   // SYMBOL_TRADE_CONTRACT_SIZE of `symbol`
    int       exit_count;
    double    profit;        // DEAL_PROFIT, summed over all deals
    double    commission;    // DEAL_COMMISSION, summed
@@ -139,6 +136,9 @@ void TE_PositionReset(TE_Position &p)
    p.entry_count = 0;
    p.close_time  = 0;
    p.close_price = 0.0;
+   p.exit_volume = 0.0;
+   p.exit_value  = 0.0;
+   p.contract_size = 0.0;
    p.exit_count  = 0;
    p.profit      = 0.0;
    p.commission  = 0.0;
@@ -173,12 +173,16 @@ void TE_PositionAdd(TE_Position &positions[], const ulong ticket)
       TE_PositionReset(positions[idx]);
       positions[idx].position_id = pos_id;
       positions[idx].symbol = HistoryDealGetString(ticket, DEAL_SYMBOL);
+      // Contract size converts the CSV's lot volume into the platform's
+      // unit quantity; the reader refuses a non-positive value.
+      positions[idx].contract_size = SymbolInfoDouble(
+         positions[idx].symbol, SYMBOL_TRADE_CONTRACT_SIZE);
    }
-   TE_Position &p = positions[idx];
+   // NB: MQL5 has no local reference variables — index the array directly.
 
-   p.profit     += HistoryDealGetDouble(ticket, DEAL_PROFIT);
-   p.commission += HistoryDealGetDouble(ticket, DEAL_COMMISSION);
-   p.swap       += HistoryDealGetDouble(ticket, DEAL_SWAP);
+   positions[idx].profit     += HistoryDealGetDouble(ticket, DEAL_PROFIT);
+   positions[idx].commission += HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+   positions[idx].swap       += HistoryDealGetDouble(ticket, DEAL_SWAP);
 
    bool is_entry = (entry == DEAL_ENTRY_IN || entry == DEAL_ENTRY_INOUT);
    bool is_exit  = (entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY
@@ -187,26 +191,30 @@ void TE_PositionAdd(TE_Position &positions[], const ulong ticket)
    {
       // First entry deal fixes direction/open; later entries add volume
       // (position averaging — flagged in docs as lossy).
-      if(!p.has_entry)
+      if(!positions[idx].has_entry)
       {
-         p.has_entry = true;
-         p.is_long   = (dtype == DEAL_TYPE_BUY);
-         p.open_time = t;
-         p.open_price= price;
-         p.magic     = (long)HistoryDealGetInteger(ticket, DEAL_MAGIC);
+         positions[idx].has_entry = true;
+         positions[idx].is_long   = (dtype == DEAL_TYPE_BUY);
+         positions[idx].open_time = t;
+         positions[idx].open_price= price;
+         positions[idx].magic     = (long)HistoryDealGetInteger(ticket, DEAL_MAGIC);
       }
-      p.volume      += vol;
-      p.entry_count += 1;
+      positions[idx].volume      += vol;
+      positions[idx].entry_count += 1;
    }
    if(is_exit)
    {
-      p.close_time  = t;   // last exit wins
-      p.close_price = price;
-      p.exit_count += 1;
-      p.reason      = (int)HistoryDealGetInteger(ticket, DEAL_REASON);
+      positions[idx].close_time  = t;   // last exit wins
+      positions[idx].close_price = price;
+      // Quantity-weighted exit price, the same basis runner.job uses for
+      // trades.parquet (partial TP ladders must not show the last leg).
+      positions[idx].exit_volume += vol;
+      positions[idx].exit_value  += price * vol;
+      positions[idx].exit_count  += 1;
+      positions[idx].reason      = (int)HistoryDealGetInteger(ticket, DEAL_REASON);
       string c = HistoryDealGetString(ticket, DEAL_COMMENT);
       if(c != "")
-         p.comment = c;
+         positions[idx].comment = c;
    }
 }
 
@@ -222,6 +230,57 @@ string TE_ReasonName(const int reason)
       case DEAL_REASON_EXPERT: return "signal";
       default:                 return "deal";
    }
+}
+
+//+------------------------------------------------------------------+
+//| Write one closed-position row. ``p`` arrives by reference — the    |
+//| only place MQL5 allows ``&``.                                    |
+//+------------------------------------------------------------------+
+void TE_WriteTradeRow(const int handle, TE_Position &p)
+{
+   if(!p.has_entry || p.exit_count == 0 || p.volume <= 0.0)
+      return; // open positions and empty shells are not closed trades
+   // Same basis as runner.job's trades.parquet: exit_price is the
+   // volume-weighted mean of the exit legs, not the last leg's price.
+   double exit_price = p.close_price;
+   if(p.exit_volume > 0.0)
+      exit_price = p.exit_value / p.exit_volume;
+   FileWriteString(handle, StringFormat("%I64u", p.position_id));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, TE_Clean(p.symbol));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, p.is_long ? "LONG" : "SHORT");
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%.10g", p.volume));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%.10g", p.contract_size));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, TimeToString(p.open_time, TIME_DATE|TIME_SECONDS));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%.10g", p.open_price));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, TimeToString(p.close_time, TIME_DATE|TIME_SECONDS));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%.10g", exit_price));
+   FileWriteString(handle, ",");
+   // SL/TP are not recoverable from deal history; kept as empty columns
+   // so the schema stays stable. See docs/mt5_trade_export.md.
+   FileWriteString(handle, ",");
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%.10g", p.commission));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%.10g", p.swap));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%.10g", p.profit));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%I64d", p.magic));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, StringFormat("%d", p.exit_count));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, TE_Clean(p.comment));
+   FileWriteString(handle, ",");
+   FileWriteString(handle, TE_ReasonName(p.reason));
+   FileWriteString(handle, "\r\n");
 }
 
 //+------------------------------------------------------------------+
@@ -252,50 +311,12 @@ void TE_ExportTrades()
       return;
    }
    FileWriteString(h,
-      "position_id,symbol,direction,volume,open_time,open_price,"
-      "close_time,close_price,sl,tp,commission,swap,profit,magic,"
-      "exit_count,comment,reason\r\n");
+      "position_id,symbol,direction,volume,contract_size,open_time,"
+      "open_price,close_time,close_price,sl,tp,commission,swap,profit,"
+      "magic,exit_count,comment,reason\r\n");
 
    for(int i = 0; i < ArraySize(positions); i++)
-   {
-      TE_Position &p = positions[i];
-      if(!p.has_entry || p.exit_count == 0 || p.volume <= 0.0)
-         continue; // open positions and empty shells are not closed trades
-      FileWriteString(h, StringFormat("%I64u", p.position_id));
-      FileWriteString(h, ",");
-      FileWriteString(h, TE_Clean(p.symbol));
-      FileWriteString(h, ",");
-      FileWriteString(h, p.is_long ? "LONG" : "SHORT");
-      FileWriteString(h, ",");
-      FileWriteString(h, StringFormat("%.10g", p.volume));
-      FileWriteString(h, ",");
-      FileWriteString(h, TimeToString(p.open_time, TIME_DATE|TIME_SECONDS));
-      FileWriteString(h, ",");
-      FileWriteString(h, StringFormat("%.10g", p.open_price));
-      FileWriteString(h, ",");
-      FileWriteString(h, TimeToString(p.close_time, TIME_DATE|TIME_SECONDS));
-      FileWriteString(h, ",");
-      FileWriteString(h, StringFormat("%.10g", p.close_price));
-      FileWriteString(h, ",");
-      // SL/TP are not recoverable from deal history; kept as empty columns
-      // so the schema stays stable. See docs/mt5_trade_export.md.
-      FileWriteString(h, ",");
-      FileWriteString(h, ",");
-      FileWriteString(h, StringFormat("%.10g", p.commission));
-      FileWriteString(h, ",");
-      FileWriteString(h, StringFormat("%.10g", p.swap));
-      FileWriteString(h, ",");
-      FileWriteString(h, StringFormat("%.10g", p.profit));
-      FileWriteString(h, ",");
-      FileWriteString(h, StringFormat("%I64d", p.magic));
-      FileWriteString(h, ",");
-      FileWriteString(h, StringFormat("%d", p.exit_count));
-      FileWriteString(h, ",");
-      FileWriteString(h, TE_Clean(p.comment));
-      FileWriteString(h, ",");
-      FileWriteString(h, TE_ReasonName(p.reason));
-      FileWriteString(h, "\r\n");
-   }
+      TE_WriteTradeRow(h, positions[i]);
    FileFlush(h);
    FileClose(h);
 }
