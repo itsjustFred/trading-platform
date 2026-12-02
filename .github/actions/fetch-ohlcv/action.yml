@@ -59,7 +59,15 @@ runs:
         R2_ENDPOINT: ${{ inputs.r2-endpoint }}
       run: |
         set -euo pipefail
-        data_root="$(python -m scripts.ci.fetch_ohlcv \
+        # fetch_ohlcv imports shared.ohlcv_store, which needs the project's
+        # dependencies (pandas, dotenv). `uv sync` does not put .venv on
+        # PATH, so prefer the workspace venv interpreter when the caller
+        # created one and fall back to `python` otherwise.
+        python_bin="python"
+        if [ -x "${{ github.workspace }}/.venv/bin/python" ]; then
+          python_bin="${{ github.workspace }}/.venv/bin/python"
+        fi
+        data_root="$("$python_bin" -m scripts.ci.fetch_ohlcv \
           --dest "${{ inputs.dest }}" \
           --source "${{ inputs.source }}" \
           --symbols "${{ inputs.symbols }}" \
