@@ -403,6 +403,7 @@ def _canonical_job_payload(job: JobSpec) -> str:
     that omits an optional field and one that sets it later must not move
     every existing job's output-dir digest (#566).
     """
+    # Excluding ``None`` changed digests once; #565-era job dirs get new names and are recomputed.
     payload = {
         key: value
         for key, value in job.model_dump(mode="python", by_alias=True).items()
