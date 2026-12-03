@@ -181,6 +181,8 @@ def test_single_job_spec_flag(store):
         {"fees": {"rate": True}},
         {"slippage": "none", "slippage_bps": 5.0},
         {"slippage": "auto", "slippage_bps": 5.0},
+        {"signal_exit_fill": "market"},
+        {"signal_exit_fill": "open"},  # removed lookahead mode (#153)
         {"unexpected_key": True},
     ],
 )
@@ -548,6 +550,24 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert model["bps"] == 5.0
     assert model["price_basis"] == "bid_ask"
     assert full["meta"]["data"]["execution_context"]["data_source"] == "testsrc"
+
+
+def test_run_job_signal_exit_fill_spec_field(store, tmp_path, monkeypatch):
+    """``signal_exit_fill`` is an optional spec field (#541 deferred item):
+    unset resolves to the engine default (``next_open`` on native); an
+    explicit value reaches the ``BacktestConfig`` the engine runs with."""
+    data_root, sha = store
+    captured = _spy_on_native_run(monkeypatch)
+
+    run_job(_spec(sha), tmp_path / "default", data_dir=data_root)
+    assert captured["config"].signal_exit_fill == "next_open"
+
+    run_job(
+        _spec(sha, signal_exit_fill="close"),
+        tmp_path / "explicit",
+        data_dir=data_root,
+    )
+    assert captured["config"].signal_exit_fill == "close"
 
 
 def test_run_job_spec_cost_model_beats_strategy_parameter_defaults(

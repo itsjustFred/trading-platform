@@ -60,6 +60,7 @@ class LedgerReconciliationCause(StrEnum):
     UNUSABLE_TIMESTAMP = "unusable_timestamp"
     RECORD_REFUSED = "record_refused"
     AMBIGUOUS_BROKER_ORDER_ID = "ambiguous_broker_order_id"
+    LOT_POSITION_UNRESOLVED = "lot_position_unresolved"
 
 
 def cause_value(cause: LedgerReconciliationCause | str) -> str:

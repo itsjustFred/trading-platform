@@ -34,6 +34,8 @@ What lives here and why:
   and ``deployment_id`` -> the reason already alerted at ERROR, so a row
   reports once per reason instead of every tick. Entries are refused by the
   entry gate's ``deployment_quarantine`` step; the row itself stays managed.
+* ``unresolved_flag_grace`` - the in-memory grace before a durable
+  ``lot_position_unresolved`` reconciliation flag may be written (#422).
 
 The containers are mutated in place, never rebound, so a reader that fetches
 ``runtime.ctrader_auth_blocked_accounts`` once per call sees every update -
@@ -47,6 +49,7 @@ import asyncio
 import threading
 import weakref
 
+from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.shutdown import ShutdownCoordinator
 
 _RUNTIME: DaemonRuntime | None = None
@@ -66,6 +69,8 @@ class DaemonRuntime:
     ``deployment_entry_quarantine`` maps a stored deployment id to the reason
     it failed validation (rebuilt each sync tick); ``quarantine_alerted`` maps
     it to the reason already reported at ERROR, for once-per-reason dedup.
+    ``unresolved_flag_grace`` is the in-memory grace before a durable
+    ``lot_position_unresolved`` reconciliation flag may be written (#422).
     """
 
     def __init__(self, *, shutdown: ShutdownCoordinator | None = None) -> None:
@@ -83,6 +88,15 @@ class DaemonRuntime:
         # G05 quarantine (see module docstring): deployment_id -> reason.
         self.deployment_entry_quarantine: dict[str, str] = {}
         self.quarantine_alerted: dict[str, str] = {}
+        # Grace before the daemon writes a durable ``lot_position_unresolved``
+        # flag (#422): in-memory, per process, reset with the runtime. Keys
+        # are ``(account_id, SYMBOL, deployment_id, target_signal_id)``.
+        # The daemon observes a refused exit once per bar - far more than
+        # ``min_seconds`` apart on any timeframe above M1 - so there is no
+        # gap reset: the 2nd refused bar at least 60 s after the first flags.
+        self.unresolved_flag_grace: UnresolvedFlagGrace[
+            tuple[str, str, str, str]
+        ] = UnresolvedFlagGrace()
 
     # -- cTrader auth block ----------------------------------------------------
 

@@ -510,6 +510,55 @@ def test_internal_submit_reports_ignored_for_nothing_to_exit(monkeypatch) -> Non
     assert adapter.submitted == []
 
 
+def test_hedged_unresolved_exit_is_refused_not_ignored(monkeypatch, caplog) -> None:
+    """#422 B1: on a proven-hedging book an exit that cannot be pinned to the
+    deployment's own broker position is a *refused* exit - ``refused``
+    outcome, ERROR ``lot_position_unresolved`` alert, nothing submitted -
+    not the routine nothing-to-close ``ignored``."""
+    import live_runner.daemon as daemon
+
+    deployment = _deployment()
+    _patch_ledger(monkeypatch, deployment, 2.0, others={_OTHER: 3.0})
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_open_position_lots",
+        lambda _d, _s: [],
+        raising=False,
+    )
+
+    async def _persist(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(daemon, "_persist_submission_rejection", _persist)
+
+    class _HedgedAdapter(_Adapter):
+        async def account_type(self):
+            return "hedged"
+
+        async def working_order_ids(self):
+            return set()
+
+        async def resolve_exit_position_target(self, symbol, entry_signal_id):
+            return None
+
+    adapter = _HedgedAdapter([{"symbol": "AAPL", "qty": 3.0, "position_id": 11}])
+
+    with caplog.at_level(logging.INFO):
+        outcome = _run_internal_submit(
+            adapter, deployment, _internal_exit_trade_signal()
+        )
+
+    assert outcome == "refused"
+    assert adapter.submitted == []
+    alerts = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and getattr(record, "data", {}).get("alert") == "lot_position_unresolved"
+    ]
+    assert len(alerts) == 1, [r.getMessage() for r in caplog.records]
+
+
 def test_internal_submit_reports_refused_for_short_on_long_only(
     monkeypatch,
 ) -> None:
