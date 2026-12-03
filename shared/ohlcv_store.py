@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import fcntl
 import json
 import logging
 import os
@@ -32,6 +31,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    # Reads (find_dataset/read_frame) work fine without it; only
+    # manifest_update_lock needs it, and it refuses loudly below. The MT5
+    # CI jobs on windows-latest only ever read the store.
+    fcntl = None  # type: ignore[assignment]
 
 import pandas as pd
 
@@ -419,6 +426,11 @@ def manifest_update_lock(data_root: str | Path, source: str):
     file sits next to the manifest and is never deleted. Linux-only, like
     the rest of the platform.
     """
+    if fcntl is None:  # pragma: no cover - exercised only on Windows
+        raise RuntimeError(
+            "OHLCV manifest updates require a POSIX platform (fcntl); "
+            "the Windows MT5 CI path is read-only"
+        )
     src = _source_name(source)
     lock_path = source_dir(data_root, src) / ".manifest.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)

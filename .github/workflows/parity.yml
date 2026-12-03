@@ -130,13 +130,17 @@ jobs:
         env:
           STRATEGIES: ${{ needs.discover.outputs.strategies }}
         run: |
-          set -uo pipefail
+          # parity_compare exits 2 on breakage; that is data for the comment,
+          # not a step failure - record it and let the dedicated step decide.
+          set +e
           uv run --no-sync --no-build python -m scripts.parity_compare \
             --artifacts-root artifacts \
             --strategies "$STRATEGIES" \
             --comment-out parity_comment.md \
             --json-out parity_result.json
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
 
       - name: Upsert PR comment
         env:
