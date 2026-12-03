@@ -1330,15 +1330,21 @@ async def _ensure_no_exit_in_flight(
 
 
 async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
-    """Whether the adapter proves its account hedges positions (#422).
+    """Whether ``account_type()`` proves the account hedges positions (#422).
 
-    Only ``account_type() == "hedged"`` counts. Every other adapter, an
-    unreadable read and a non-hedging account all answer ``False`` - the
-    netted sizing behaviour then applies unchanged.
+    "Proven" means the broker explicitly reported ``"hedged"``; only that
+    answer counts. Every other adapter, an unreadable read, a raised read and
+    a non-hedging account all answer ``False`` - the netted sizing behaviour
+    then applies unchanged.
     """
     try:
         return (await adapter.account_type()) == "hedged"
-    except Exception:  # except-kind: money-decision
+    except Exception as exc:  # except-kind: money-decision
+        logger.error(
+            "account_type() raised during the hedged-account check; treating "
+            "the account as unproven",
+            extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},
+        )
         return False
 
 
