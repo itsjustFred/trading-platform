@@ -236,3 +236,16 @@ def test_nan_payload_variants_encode_identically():
     payload = base.copy()
     payload.loc[1, "close"] = payload_nan
     assert ohlcv_slice.slice_hash(payload) == ohlcv_slice.slice_hash(base)
+
+
+def test_numeric_overflow_falls_back_to_string_encoding():
+    """A numeric value too large for float64 must not crash the hash: it
+    encodes through the string path, so the huge int and its string spelling
+    hash identically."""
+    huge = 10**400
+    timestamp = pd.to_datetime(["2025-01-01T00:00:00Z"], utc=True)
+    numeric = pd.DataFrame(
+        {"timestamp": timestamp, "close": pd.Series([huge], dtype=object)}
+    )
+    as_string = pd.DataFrame({"timestamp": timestamp, "close": [str(huge)]})
+    assert ohlcv_slice.slice_hash(numeric) == ohlcv_slice.slice_hash(as_string)

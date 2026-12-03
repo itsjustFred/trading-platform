@@ -17,21 +17,20 @@ from scripts.ci import fetch_ohlcv
 
 
 def test_fetch_plan_manifest_and_includes():
-    manifest_key, syncs = fetch_ohlcv.fetch_plan(
-        "dukascopy", ["XAUUSD"], ["1h"]
-    )
-    assert manifest_key == "dukascopy/manifest.json"
-    assert len(syncs) == 1
-    sync = syncs[0]
+    plan = fetch_ohlcv.fetch_plan("dukascopy", ["XAUUSD"], ["1h"])
+    assert plan.source == "dukascopy"
+    assert plan.manifest_key == "dukascopy/manifest.json"
+    assert len(plan.syncs) == 1
+    sync = plan.syncs[0]
     assert sync.symbol == "XAUUSD"
     assert sync.token == "H1"
     assert sync.includes == ("XAUUSD_H1.parquet", "XAUUSD_H1_*.parquet")
 
 
 def test_fetch_plan_maps_platform_timeframes_to_file_tokens():
-    _, syncs = fetch_ohlcv.fetch_plan(
+    syncs = fetch_ohlcv.fetch_plan(
         "dukascopy", ["EURUSD"], ["1m", "30m", "4h", "1d", "1w", "tick", "s1", "mn1"]
-    )
+    ).syncs
     assert [s.token for s in syncs] == [
         "M1", "M30", "H4", "D1", "W1", "TICK", "S1", "MN1"
     ]
@@ -39,8 +38,7 @@ def test_fetch_plan_maps_platform_timeframes_to_file_tokens():
 
 def test_fetch_plan_never_crosses_timeframe_tokens():
     """``M1`` must not pull ``M15``/``M5`` files through a prefix glob."""
-    _, syncs = fetch_ohlcv.fetch_plan("dukascopy", ["EURUSD"], ["1m"])
-    (sync,) = syncs
+    (sync,) = fetch_ohlcv.fetch_plan("dukascopy", ["EURUSD"], ["1m"]).syncs
     for pattern in sync.includes:
         assert "M15" not in pattern, f"{pattern!r} can match M15 files"
         assert "M5" not in pattern, f"{pattern!r} can match M5 files"
@@ -48,16 +46,16 @@ def test_fetch_plan_never_crosses_timeframe_tokens():
 
 
 def test_fetch_plan_dedupes_and_uppercases():
-    _, syncs = fetch_ohlcv.fetch_plan(
+    syncs = fetch_ohlcv.fetch_plan(
         "dukascopy", ["xauusd", "XAUUSD", " eurusd "], ["1h"]
-    )
+    ).syncs
     assert sorted(s.symbol for s in syncs) == ["EURUSD", "XAUUSD"]
 
 
 def test_fetch_plan_is_the_cartesian_product():
-    _, syncs = fetch_ohlcv.fetch_plan(
+    syncs = fetch_ohlcv.fetch_plan(
         "dukascopy", ["EURUSD", "XAUUSD"], ["1h", "1d"]
-    )
+    ).syncs
     assert {(s.symbol, s.token) for s in syncs} == {
         ("EURUSD", "H1"),
         ("EURUSD", "D1"),
@@ -135,9 +133,7 @@ def _record_aws(calls: list, *, sync_writes: bool, manifest_writes: bool):
 def _fetch_kwargs(dest) -> dict:
     return {
         "dest": dest,
-        "source": "dukascopy",
-        "symbols": ["XAUUSD"],
-        "timeframes": ["1h"],
+        "plan": fetch_ohlcv.fetch_plan("DUKASCOPY", ["XAUUSD"], ["1h"]),
         "bucket": "tp-ohlcv",
         "endpoint": "https://r2.example",
         "env": {},

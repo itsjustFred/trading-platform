@@ -74,7 +74,7 @@ __all__ = [
 
 _U32 = struct.Struct("<I")
 _U8 = struct.Struct("<B")
-_NULL_STRING = 0xFFFFFFFF  # u32 length sentinel for a missing string
+_NULL_LENGTH = 0xFFFFFFFF  # u32 length sentinel for a missing string
 # IEEE-754 quiet NaN, sign 0, exponent all-ones, quiet bit set, payload 0.
 _CANONICAL_NAN_BITS = np.uint64(0x7FF8000000000000)
 
@@ -142,7 +142,7 @@ def _encode_string(column: pd.Series) -> bytes:
     parts: list[bytes] = []
     for value in column:
         if pd.isna(value):
-            parts.append(_U32.pack(_NULL_STRING))
+            parts.append(_U32.pack(_NULL_LENGTH))
             continue
         encoded = str(value).encode("utf-8")
         parts.append(_U32.pack(len(encoded)) + encoded)
@@ -157,7 +157,7 @@ def _encode_column(name: str, column: pd.Series) -> bytes:
     try:
         payload = _encode_numeric(column)
         kind = "F"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         payload = _encode_string(column)
         kind = "S"
     return head + _U8.pack(ord(kind)) + _U32.pack(len(column)) + payload

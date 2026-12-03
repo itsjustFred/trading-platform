@@ -10,6 +10,7 @@ tests.
 from __future__ import annotations
 
 import atexit
+import math
 import os
 import shutil
 import tempfile
@@ -100,7 +101,8 @@ def sma_crossover_strategy_text(name: str = "sma_cross", *, with_stop_loss: bool
             '    indicators = {"direction": pd.Series("LONG", index=df.index)}\n',
             '    indicators = {\n'
             '        "direction": pd.Series("LONG", index=df.index),\n'
-            '        "stop_loss": pd.Series([df["close"].iloc[0] * 0.95] * len(df), index=df.index),\n'
+            '        "stop_loss": pd.Series([df["close"].iloc[0] * 0.95] * len(df), '
+            'index=df.index),\n'
             '    }\n',
         )
     return text
@@ -165,6 +167,13 @@ def write_ohlcv(
     )
 
 
+def _finite_float_or_none(value) -> float | None:
+    if value is None:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
 def protective_stop_price(trade) -> float | None:
     """The stop price the engine recorded for ``trade``, or ``None``.
 
@@ -172,11 +181,12 @@ def protective_stop_price(trade) -> float | None:
     ``trade.stop_loss``; when a strategy emits none, the sizing fallback
     stop the risk math used is ``trade.meta["sizing_stop_loss"]``. The
     pre-#490 ``trade.meta["sl_price"]``/``risk_math`` keys no longer exist.
+    Non-finite values are treated as missing so ``is not None`` guards
+    cannot pass on NaN/inf stops.
     """
     if trade.stop_loss is not None:
-        return float(trade.stop_loss)
-    value = (trade.meta or {}).get("sizing_stop_loss")
-    return float(value) if value is not None else None
+        return _finite_float_or_none(trade.stop_loss)
+    return _finite_float_or_none((trade.meta or {}).get("sizing_stop_loss"))
 
 
 def with_zero_fees(payload: dict) -> dict:

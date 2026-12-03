@@ -101,7 +101,6 @@ jobs:
           --junitxml=ohlcv-smoke-junit.xml
           tests/test_trade_engine.py::test_example_sma_native_smoke_on_local_data
       - name: Skip report
-        if: runner.os == 'Linux'
         # Same visibility contract as ci.yml: dataset-gate skips are
         # reported, and a money-path skip outside the allowed gates fails.
         # The smoke test's JUnit feeds the same gate — tests.test_trade_engine

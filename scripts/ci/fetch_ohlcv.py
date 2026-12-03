@@ -74,6 +74,15 @@ class SymbolSync:
         return self.symbol
 
 
+@dataclass(frozen=True)
+class FetchPlan:
+    """Resolved sync plan: normalized source, manifest key and sync units."""
+
+    source: str
+    manifest_key: str
+    syncs: tuple[SymbolSync, ...]
+
+
 def _check_symbol(symbol: str) -> str:
     text = str(symbol or "").strip().upper()
     if not text or not _SYMBOL_RE.fullmatch(text) or ".." in text:
@@ -97,15 +106,16 @@ def fetch_plan(
     source: str,
     symbols: list[str],
     timeframes: list[str],
-) -> tuple[str, list[SymbolSync]]:
+) -> FetchPlan:
     """The exact remote layout this fetch needs, as data — no I/O.
 
-    Returns ``(manifest_key, syncs)`` where ``manifest_key`` is the source's
-    ``manifest.json`` key relative to the bucket and ``syncs`` is one
-    :class:`SymbolSync` per requested ``(symbol, timeframe)`` pair. The
-    include patterns name the dataset file exactly (``<SYM>_<TF>.parquet``)
-    plus its monthly segments (``<SYM>_<TF>_YYYY_MM.parquet``) — a sibling
-    timeframe can never match, e.g. ``M1`` cannot pull ``M15``.
+    Returns a :class:`FetchPlan` whose ``source`` is the normalized source
+    name, ``manifest_key`` is that source's ``manifest.json`` key relative to
+    the bucket, and ``syncs`` is one :class:`SymbolSync` per requested
+    ``(symbol, timeframe)`` pair. The include patterns name the dataset file
+    exactly (``<SYM>_<TF>.parquet``) plus its monthly segments
+    (``<SYM>_<TF>_YYYY_MM.parquet``) — a sibling timeframe can never match,
+    e.g. ``M1`` cannot pull ``M15``.
     """
     src = ohlcv_store.source_name(source)
     wanted_symbols = sorted({_check_symbol(s) for s in symbols})
@@ -123,7 +133,11 @@ def fetch_plan(
                     ),
                 )
             )
-    return f"{src}/{MANIFEST_NAME}", syncs
+    return FetchPlan(
+        source=src,
+        manifest_key=f"{src}/{MANIFEST_NAME}",
+        syncs=tuple(syncs),
+    )
 
 
 def _aws_env() -> dict[str, str]:
@@ -153,7 +167,7 @@ def _run_aws(args: list[str], *, env: dict[str, str], endpoint: str) -> None:
     # whitelist, source by _safe_component; bucket/dest/endpoint are
     # operator-supplied CI inputs, not request data. Sonar's taint model
     # cannot see the validators, so the sink is accepted.
-    completed = subprocess.run(  # NOSONAR
+    completed = subprocess.run(  # NOSONAR: argv list, no shell; inputs validated above
         ["aws", *args, "--endpoint-url", endpoint, "--only-show-errors"],
         env=env,
         capture_output=True,
@@ -184,33 +198,29 @@ def _expected_files(sync: SymbolSync, local_dir: Path) -> list[Path]:
 def fetch(
     *,
     dest: Path,
-    source: str,
-    symbols: list[str],
-    timeframes: list[str],
+    plan: FetchPlan,
     bucket: str,
     endpoint: str,
     env: dict[str, str],
 ) -> Path:
-    """Download the plan into ``<dest>/ohlcv/<source>/``; return ``dest``.
+    """Download ``plan`` into ``<dest>/ohlcv/<source>/``; return ``dest``.
 
     ``manifest.json`` lands last, matching the upload side's ordering
     contract: a reader never sees a manifest pointing at objects that are
     not there yet.
     """
-    src = ohlcv_store.source_name(source)
-    manifest_key, syncs = fetch_plan(src, symbols, timeframes)
-    src_dir = ohlcv_store.source_dir(dest, src)
-    # `dest` is the caller's own output directory and `src` passed
-    # _safe_component inside source_dir; symbol segments are _SYMBOL_RE
+    src_dir = ohlcv_store.source_dir(dest, plan.source)
+    # `dest` is the caller's own output directory and `plan.source` passed
+    # _safe_component inside fetch_plan; symbol segments are _SYMBOL_RE
     # validated. The operator already controls where files land.
     src_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
 
-    for sync in syncs:
+    for sync in plan.syncs:
         local_dir = src_dir / sync.local_dir_name
         # Same accepted sink as ``src_dir`` above: ``local_dir`` adds only a
         # _SYMBOL_RE-validated segment under the operator-chosen ``dest``.
         local_dir.mkdir(parents=True, exist_ok=True)  # NOSONAR
-        args = ["s3", "sync", f"s3://{bucket}/{src}/{sync.symbol}/", str(local_dir)]
+        args = ["s3", "sync", f"s3://{bucket}/{plan.source}/{sync.symbol}/", str(local_dir)]
         args.append("--exclude")
         args.append("*")
         for pattern in sync.includes:
@@ -225,7 +235,7 @@ def fetch(
 
     manifest_local = src_dir / MANIFEST_NAME
     _run_aws(
-        ["s3", "cp", f"s3://{bucket}/{manifest_key}", str(manifest_local)],
+        ["s3", "cp", f"s3://{bucket}/{plan.manifest_key}", str(manifest_local)],
         env=env,
         endpoint=endpoint,
     )
@@ -258,24 +268,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    source = ohlcv_store.source_name(args.source)
     symbols = _split_csv(args.symbols, what="symbols")
     timeframes = _split_csv(args.timeframes, what="timeframes")
-    manifest_key, syncs = fetch_plan(source, symbols, timeframes)
+    plan = fetch_plan(args.source, symbols, timeframes)
 
     if args.dry_run:
         print(
             json.dumps(
                 {
-                    "bucket_prefix": f"{source}/",
-                    "manifest_key": manifest_key,
+                    "bucket_prefix": f"{plan.source}/",
+                    "manifest_key": plan.manifest_key,
                     "syncs": [
                         {
                             "symbol": s.symbol,
                             "token": s.token,
                             "includes": list(s.includes),
                         }
-                        for s in syncs
+                        for s in plan.syncs
                     ],
                 },
                 indent=2,
@@ -291,9 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     env = _aws_env()
     data_root = fetch(
         dest=Path(args.dest),
-        source=source,
-        symbols=symbols,
-        timeframes=timeframes,
+        plan=plan,
         bucket=args.bucket,
         endpoint=endpoint,
         env=env,
