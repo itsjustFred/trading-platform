@@ -2178,15 +2178,26 @@ def _runtime_config_from_base_result(result: BacktestResult) -> dict[str, Any]:
             f"0 and 1, got {risk_per_trade_pct!r}."
         )
 
+    # A base result that records no exit model is a legacy artifact made
+    # under the old same-bar close fill; re-optimising it under next_open
+    # would compare trials against base stats from a different model. A
+    # recorded-but-BLANK value is corrupt for the same reason: the shared
+    # builder would silently resolve it to the engine default, so refuse
+    # here exactly like the pre-builder ``BacktestConfig`` validator did.
+    signal_exit_fill = value("signal_exit_fill", LEGACY_SIGNAL_EXIT_FILL)
+    if not isinstance(signal_exit_fill, str) or not signal_exit_fill.strip():
+        raise ValueError(
+            "Base backtest records an empty signal_exit_fill runtime value; "
+            "its exit-fill model cannot be determined, so optimization "
+            "cannot safely reuse it. Rerun the base backtest."
+        )
+
     return {
         "risk_per_trade_pct": numeric_risk,
         "max_position_exposure_pct": value("max_position_exposure_pct"),
         "max_leverage": value("max_leverage"),
         "modeling_resolution": value("modeling_resolution", "open_close"),
-        # A base result that records no exit model is a legacy artifact made
-        # under the old same-bar close fill; re-optimising it under next_open
-        # would compare trials against base stats from a different model.
-        "signal_exit_fill": value("signal_exit_fill", LEGACY_SIGNAL_EXIT_FILL),
+        "signal_exit_fill": signal_exit_fill,
         "allow_fallback_stop": value("allow_fallback_stop", True),
         "reject_missing_stop": value("reject_missing_stop", False),
         "require_explicit_column_roles": value("require_explicit_column_roles", False),

@@ -243,7 +243,6 @@ def cmd_run(args):
         config = build_backtest_config(
             EngineRunRequest(
                 engine_name=args.engine,
-                strategy_path=args.strategy,
                 strategy_name=args.name or Path(args.strategy).stem,
                 symbols=tuple(args.symbols),
                 timeframe=normalized_timeframe,

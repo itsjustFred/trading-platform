@@ -1006,6 +1006,18 @@ class TestLegacySignalExitFill:
 
         assert runtime["signal_exit_fill"] == "next_open"
 
+    def test_blank_stored_signal_exit_fill_fails_loudly(self, tmp_path: Path):
+        """A recorded-but-empty exit model must not silently become the
+        engine default (#563): before the shared builder, ``BacktestConfig``
+        rejected "" via ``normalize_signal_exit_fill``; the builder would
+        resolve it to ``next_open`` instead, so the snapshot reader refuses
+        it up front."""
+        result = _base_result(tmp_path)
+        result.meta.signal_exit_fill = ""
+
+        with pytest.raises(ValueError, match="signal_exit_fill"):
+            optimizer_module._runtime_config_from_base_result(result)
+
 
 # ─── Three-way split config validation (Issue #164) ─────────────────────────
 

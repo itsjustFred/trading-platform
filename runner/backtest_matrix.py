@@ -113,7 +113,6 @@ def run_strategy_grid(
                 config = build_backtest_config(
                     EngineRunRequest(
                         engine_name=engine_name,
-                        strategy_path=str(entry.file_path),
                         strategy_name=strategy_slug,
                         symbols=(symbol,),
                         timeframe=timeframe,
