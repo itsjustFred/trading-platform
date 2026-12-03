@@ -205,3 +205,32 @@ def test_regenerate_backtests_runs_one_strategy_on_synthetic_data(tmp_path: Path
     assert proc.returncode == 0, proc.stderr
     assert "successes=1" in proc.stdout
     assert "failures=0" in proc.stdout
+
+
+def test_regenerate_backtests_gross_parity_runs_without_asset_class(tmp_path: Path) -> None:
+    """The corpus is gross-parity, so regeneration declares ``slippage: "none"``
+    itself; a dataset whose manifest names no asset class must still run
+    instead of tripping the auto per-class slippage model's refusal."""
+    data_root = tmp_path / "data"
+    _write_frame(
+        data_root,
+        "EURUSD",
+        "1h",
+        _trending_frame(600, freq="h", start="2024-01-01", up=0.0002, down=-0.0002),
+        asset_class="",
+    )
+    proc = _run_script(
+        [
+            "-m",
+            "scripts.regenerate_backtests",
+            "--yes",
+            "--strategy",
+            str(REPO_ROOT / "strategies" / "example_sma" / "example_sma.py"),
+            "--backup-dir",
+            str(tmp_path / "backup"),
+        ],
+        env_extra={"DATA_DIR": str(data_root)},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "successes=1" in proc.stdout
+    assert "failures=0" in proc.stdout
