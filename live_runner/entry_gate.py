@@ -555,6 +555,39 @@ class EntryGate:
                 f"symbol={self.signal.symbol}); opening an unbounded position is "
                 "not allowed."
             )
+        pending = self._pending_spec
+        if pending is not None:
+            # #562 pre-mortem: for a resting entry the fill price IS the
+            # tick-rounded level, so the bracket must sit on the correct
+            # side of it — a buy needs SL below / TP above the level (sell
+            # mirrored). A wrong-side bracket would rest and fill into an
+            # immediate stop-out/target the size never priced. Market
+            # entries get the same guarantee from the deviation gate's
+            # side check; pendings skip that gate, so it is enforced here.
+            level = pending.level
+            buy = str(self.signal.action or "").strip().lower() == "buy"
+            stop_loss = self._stop_loss
+            if stop_loss is not None and (
+                (buy and stop_loss >= level) or (not buy and stop_loss <= level)
+            ):
+                raise ValueError(
+                    f"Refusing to rest {self.signal.action} pending at "
+                    f"{level} with stop loss {stop_loss} on the wrong side "
+                    f"of the level (deployment_id={self.deployment.id}, "
+                    f"symbol={self.signal.symbol}); the bracket must sit on "
+                    "the correct side of the resting price."
+                )
+            if self._take_profit is not None and (
+                (buy and self._take_profit <= level)
+                or (not buy and self._take_profit >= level)
+            ):
+                raise ValueError(
+                    f"Refusing to rest {self.signal.action} pending at "
+                    f"{level} with take profit {self._take_profit} on the "
+                    f"wrong side of the level (deployment_id={self.deployment.id}, "
+                    f"symbol={self.signal.symbol}); the bracket must sit on "
+                    "the correct side of the resting price."
+                )
 
     async def _step_entry_deviation(self) -> None:
         # Entry-deviation gate (#125) against the live broker quote. Runs

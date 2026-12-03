@@ -178,8 +178,10 @@ gate with a quote-freshness check — a resting level is meant to sit away
 from the market, so deviation-vs-quote does not apply; pre-submit caps price
 the order at the level. Adapters declare `pending_entry_order_types`: cTrader
 submits STOP/LIMIT parents with the same relative SL/TP distances (a
-wall-clock expiry rides `GOOD_TILL_DATE`/`expirationTimestamp`, a bar-count
-expiry stays a runner-side sweep), Alpaca submits LIMIT parents only — its
+wall-clock expiry rides `GOOD_TILL_DATE`/`expirationTimestamp`; a bar-count
+expiry is converted to an absolute instant at placement —
+`bar_open + (expiry_bars + 1)` bars — so both die on the same runner-side
+wall-clock sweep), Alpaca submits LIMIT parents only — its
 bracket/OTO classes reject stop parents, so a stop entry would open
 unprotected and is refused loudly at the gate's capability check, before
 the crossed-stop market substitution can apply (an Alpaca stop pending is

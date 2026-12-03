@@ -4639,3 +4639,133 @@ def test_PAUSED_deployment_resting_pendings_are_cancelled(
         f"PAUSED deployment's resting pending not swept: cancelled={adapter.cancelled}"
     )
     assert sent == []
+
+
+# ── #562 round on e5790f6c: hook fill-race, removed-symbol sweep ──────────
+
+
+@pytest.mark.parametrize(
+    "strategy_name", ["_pending_entry_strategy", "_short_pending_strategy"]
+)
+def test_pending_filled_between_count_and_hook_is_not_superseded_over_cap(
+    isolated_db, tmp_path, strategy_name
+) -> None:
+    """Cap 1: a BUY pending works at the pass-level read (counted, then
+    subtracted as 'superseded'). Before the pre-submit hook runs it FILLS:
+    the hook's fresh working read no longer lists it, so nothing is cancelled
+    and the new pending entry submits next to a real filled lot -> 2 lots
+    (same side) or a hedge (opposite side) under cap 1."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+
+    class _FillsBeforeHook(PendingCancelRecordingAdapter):
+        calls = 0
+
+        async def working_order_ids(self):
+            type(self).calls += 1
+            if type(self).calls >= 2:
+                # The old pending filled after the pass-level read.
+                self.working.clear()
+            return set(self.working)
+
+        async def get_positions(self):
+            return (
+                [{"symbol": "AAPL", "qty": 1.0}]
+                if type(self).calls >= 2
+                else []
+            )
+
+    adapter = _FillsBeforeHook(
+        {old_id, "old-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, globals()[strategy_name], isolated_db
+    )
+    assert sent == [], (
+        f"new entry submitted while the superseded pending had filled "
+        f"(calls={_FillsBeforeHook.calls}, cancelled={adapter.cancelled})"
+    )
+
+
+def test_global_cap_not_over_subtracted_by_uncounted_pending(
+    isolated_db, tmp_path
+) -> None:
+    """Engine cap 5: five filled lots on other symbols, AAPL flat with only a
+    dead SELL pending row (broker id, not working). A market BUY on AAPL must
+    be refused by TRADE_ENGINE_MAX_POSITIONS even if a second working read
+    fails and the dead row is listed as 'superseded'."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    symbols = ["AAPL", "MSFT", "GOOG", "AMZN", "META", "NFLX"]
+    deployment = _deployment(symbols=symbols)
+    persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="sell",
+        timestamp=BASE - timedelta(minutes=6),
+        broker_order_id="dead-bo",
+    )
+    for symbol in symbols[1:]:
+        _persist_filled_entry(database, str(deployment.id), symbol=symbol)
+
+    class _Flaky(PendingCancelRecordingAdapter):
+        calls = 0
+
+        async def working_order_ids(self):
+            type(self).calls += 1
+            if type(self).calls == 2:
+                raise RuntimeError("transient broker read failure")
+            return set(self.working)
+
+        async def get_positions(self):
+            return [{"symbol": s, "qty": 1.0} for s in symbols[1:]]
+
+    adapter = _Flaky(
+        set(),
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+    sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
+    assert [s for s in sent if s.symbol == "AAPL"] == [], (
+        f"engine cap leaked: {sent}"
+    )
+
+
+def test_pending_on_symbol_removed_from_config_is_cancelled(
+    isolated_db, tmp_path
+) -> None:
+    """#562 pre-mortem: a pending resting on a symbol the ACTIVE deployment
+    no longer lists is unreachable by ``_evaluate_symbol`` — the pass-start
+    reconcile must cancel it before it can fill unmanaged."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()  # lists only AAPL
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        symbol="MSFT",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"orphaned pending not cancelled: {adapter.cancelled}"
+    )
+    # The AAPL signal still evaluates normally.
+    assert len(sent) == 1

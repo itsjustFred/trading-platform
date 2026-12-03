@@ -8,7 +8,7 @@ into a resting order with an impossible contract.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -102,3 +102,46 @@ def test_expiry_time_alone_is_valid() -> None:
     assert spec is not None
     assert spec.expiry_bars is None
     assert spec.expiry_time == datetime(2026, 1, 5, 16, 0, tzinfo=timezone.utc)
+
+
+def test_expiry_bars_one_is_accepted() -> None:
+    """Mutation guard: ``expiry_bars < 1`` must stay strict — one bar is a
+    valid expiry, zero is not."""
+    spec = pending_entry_spec(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 1,
+            "pending_entry_bar_open": "2026-01-05T14:00:00+00:00",
+        }
+    )
+    assert spec is not None
+    assert spec.expiry_bars == 1
+
+
+def test_unknown_order_type_rejected_at_parser() -> None:
+    """Mutation guard: the parser's order-type allowlist is the first line
+    of defense — the gate's capability check is the second."""
+    with pytest.raises(ValueError, match="pending_entry_order_type"):
+        pending_entry_spec(
+            {
+                "pending_entry_order_type": "stop_limit",
+                "pending_entry_level": 105.0,
+            }
+        )
+
+
+def test_naive_timestamp_is_pinned_to_utc() -> None:
+    """Mutation guard: a naive ISO timestamp must be read as UTC — expiry
+    arithmetic downstream compares against tz-aware instants."""
+    spec = pending_entry_spec(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2026-01-05T15:00:00",
+        }
+    )
+    assert spec is not None
+    assert spec.expiry_time is not None
+    assert spec.expiry_time.tzinfo is not None
+    assert spec.expiry_time.utcoffset() == timedelta(0)

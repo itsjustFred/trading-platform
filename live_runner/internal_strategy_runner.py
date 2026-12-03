@@ -1054,6 +1054,80 @@ class InternalStrategyRunner:
                 },
             )
 
+    async def _sweep_orphaned_pending_entries(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        symbols: list[str],
+    ) -> None:
+        """Cancel resting pendings on symbols the deployment no longer lists (#562 pre-mortem).
+
+        ``_evaluate_symbol`` only ever sees configured symbols, so a pending
+        placed before a symbol was removed or renamed in the config is
+        unreachable by expiry, supersede and the entry caps — it would rest
+        and fill unmanaged. The pass-start sweep retires every ledger row
+        whose symbol is not in the current ``_deployment_symbols`` set,
+        reusing the same kill-switch cancel path as the PAUSED sweep so a
+        partially failed cancel is retried next pass.
+        """
+        deployment_id = str(deployment.id)
+        try:
+            orders = await asyncio.to_thread(
+                list_live_deployment_pending_entry_orders, deployment_id
+            )
+        except Exception as exc:  # except-kind: money-decision
+            self._report_once(
+                deployment_id,
+                "orphaned_pending_ledger",
+                "Deployment pending-entry ledger is unreadable; pendings on "
+                "removed symbols cannot be proven cancelled this pass",
+                deployment_id=deployment_id,
+                error=str(exc),
+            )
+            return
+        configured = {str(symbol).strip().upper() for symbol in symbols}
+        orphans = [
+            order
+            for order in orders
+            if str(order.symbol or "").strip().upper() not in configured
+        ]
+        if not orphans:
+            return
+        for order in orphans:
+            logger.warning(
+                "Cancelling resting pending entry on a symbol the deployment "
+                "no longer configures",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": order.symbol,
+                        "signal_id": order.signal_id,
+                        "broker_order_id": order.broker_order_id,
+                    }
+                },
+            )
+        working = await self._working_order_ids(adapter, deployment)
+        by_symbol = pending_cancel_targets_by_symbol(orphans, working)
+        if not by_symbol:
+            return
+        _attempted, clean = await sweep_pending_entry_cancels(
+            str(deployment.account_id),
+            adapter,
+            by_symbol,
+            deployment_id=deployment_id,
+        )
+        if not clean:
+            logger.error(
+                "Orphaned pending-entry sweep left refs unsettled; "
+                "retrying next pass",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbols": sorted(by_symbol),
+                    }
+                },
+            )
+
     @staticmethod
     def _pending_order_refs(order: LivePendingEntryOrder) -> set[str]:
         refs = {order.signal_id}
@@ -1273,12 +1347,48 @@ class InternalStrategyRunner:
         resting[:] = [order for order in resting if order not in targets]
         return True
 
+    @staticmethod
+    def _counted_retirable_pendings_missing(
+        counted: list[LivePendingEntryOrder],
+        fresh: list[LivePendingEntryOrder],
+        signal: TradeSignal,
+    ) -> list[LivePendingEntryOrder]:
+        """Counted fill-less pendings this signal retires that the hook's fresh read lost.
+
+        ``counted`` is the pass-level ``resting_pendings`` snapshot the open-
+        entry cap subtracted superseded pendings from; ``fresh`` is the hook's
+        own working-narrowed read moments later. A counted pending absent
+        from ``fresh`` either filled or was cancelled behind the runner's
+        back — either way the cap's subtraction is no longer provable, so the
+        caller must refuse rather than submit beside a possible real position.
+        Partially filled pendings are excluded: their filled part already
+        counts as an open position, so their disappearance cannot hide a
+        second lot. The retire predicate mirrors
+        ``_retire_superseded_pending_entries`` / ``_superseded_pending_count``.
+        """
+        metadata = signal.metadata or {}
+        new_is_pending = is_pending_entry_signal(metadata)
+        new_action = str(signal.action or "").strip().lower()
+        fresh_ids = {str(order.signal_id) for order in fresh}
+        return [
+            order
+            for order in counted
+            if not order.has_booked_fills
+            and (
+                new_is_pending
+                or str(order.action or "").strip().lower() != new_action
+            )
+            and str(order.signal_id) not in fresh_ids
+        ]
+
     def _pending_supersede_hook(
         self,
         adapter: BaseLiveAdapter,
         deployment: LiveDeploymentConfig,
         symbol: str,
         signal: TradeSignal,
+        *,
+        counted: list[LivePendingEntryOrder] | None = None,
     ) -> PreSubmitHook:
         """Build the pre-submit supersede hook for one entry intent (#527).
 
@@ -1289,12 +1399,42 @@ class InternalStrategyRunner:
         with neither the old order nor the new one. ``False`` refuses the
         submission (the daemon releases the lease and records a refusal);
         the resting pendings stay exactly as they were.
+
+        ``counted`` is the pass-level snapshot the open-entry cap used to
+        subtract superseded pendings (#562 re-check blocker): when a counted,
+        fill-less pending this signal would retire is absent from the hook's
+        fresh working read it may have FILLED between the two reads — the
+        cap subtracted it but no cancel will retire it — so the hook refuses
+        the entry (fail-closed: the signal is skipped this pass, never an
+        over-cap second lot).
         """
 
         async def _supersede() -> bool:
             resting = await self._pending_entry_orders(
                 adapter, deployment, symbol
             )
+            if counted is not None:
+                missing = self._counted_retirable_pendings_missing(
+                    counted, resting, signal
+                )
+                if missing:
+                    logger.error(
+                        "Internal strategy entry refused at submit: a "
+                        "counted pending entry this signal supersedes is no "
+                        "longer working — it may have filled, so the cap "
+                        "subtraction cannot be proven",
+                        extra={
+                            "data": {
+                                "deployment_id": str(deployment.id),
+                                "symbol": symbol,
+                                "action": signal.action,
+                                "missing_signal_ids": sorted(
+                                    str(order.signal_id) for order in missing
+                                ),
+                            }
+                        },
+                    )
+                    return False
             proceed = await self._retire_superseded_pending_entries(
                 adapter,
                 deployment,
@@ -2349,7 +2489,11 @@ class InternalStrategyRunner:
                 # proven complete the hook refuses the entry rather than
                 # risking a coexistence the engine never allows.
                 pre_submit = self._pending_supersede_hook(
-                    adapter, deployment, symbol, signal
+                    adapter,
+                    deployment,
+                    symbol,
+                    signal,
+                    counted=resting_pendings,
                 )
             try:
                 outcome = await self._submit_signal(
@@ -2477,6 +2621,12 @@ class InternalStrategyRunner:
                     error=str(exc),
                 )
                 continue
+            # #562 pre-mortem: a pending resting on a symbol the deployment
+            # no longer lists is unreachable by ``_evaluate_symbol`` — sweep
+            # it before evaluation, whether or not the adapter can serve
+            # bars and whether or not the configured set is empty (an empty
+            # set orphans every resting pending).
+            await self._sweep_orphaned_pending_entries(adapter, deployment, symbols)
             if not _adapter_serves_bars(adapter, timeframe):
                 self._report_once(
                     deployment_id,

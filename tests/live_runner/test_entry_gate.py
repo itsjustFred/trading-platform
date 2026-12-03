@@ -1690,3 +1690,83 @@ def test_direct_submit_refuses_pending_entry_metadata(account) -> None:
         asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
 
     assert adapter.submitted == []
+
+
+def _pending_signal_with_levels(
+    deployment: LiveDeploymentConfig,
+    *,
+    action: str = "buy",
+    order_type: str = "stop",
+    level: float = 105.0,
+    stop_loss: float,
+    take_profit: float | None,
+) -> LiveSignal:
+    signal = _pending_entry_signal(
+        deployment,
+        order_type=order_type,
+        level=level,
+        theoretical_price=level,
+        extra_metadata={
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
+        },
+    )
+    return signal.model_copy(update={"action": action})
+
+
+@pytest.mark.parametrize(
+    "action,order_type,stop_loss,take_profit",
+    [
+        # Buy: SL must sit BELOW the resting level, TP above it.
+        ("buy", "stop", 110.0, 115.0),   # SL above the level
+        ("buy", "stop", 95.0, 100.0),    # TP below the level
+        # Sell: SL must sit ABOVE the level, TP below it.
+        ("sell", "limit", 100.0, 95.0),  # SL below the level
+        ("sell", "limit", 115.0, 110.0), # TP above the level
+    ],
+)
+def test_gate_rejects_pending_entry_levels_on_wrong_side(
+    account, action, order_type, stop_loss, take_profit
+) -> None:
+    """#562 pre-mortem: the SL/TP guard checked presence only — a pending
+    whose stop sits on the wrong side of the (rounded) resting level would
+    rest and fill into an immediate stop-out the size never priced. The
+    side check refuses it loudly, like the deviation gate does for market
+    entries."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_signal_with_levels(
+        deployment,
+        action=action,
+        order_type=order_type,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject), (
+        f"pending levels on the wrong side of the resting level allowed: "
+        f"{decision!r}"
+    )
+
+
+def test_gate_allows_pending_entry_with_levels_on_correct_side(account) -> None:
+    """Control: a sell limit resting above the market with SL above and TP
+    below the level passes the side check (and the whole gate)."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_signal_with_levels(
+        deployment,
+        action="sell",
+        order_type="limit",
+        level=105.0,
+        stop_loss=115.0,
+        take_profit=95.0,
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)

@@ -689,3 +689,65 @@ def test_unfilled_entry_refs_can_be_narrowed_to_one_symbol(isolated_db) -> None:
     assert msft not in aapl_refs
     assert "bo-msft" not in aapl_refs
     assert aapl_refs < all_refs
+
+
+def _pending_entry(
+    database, deployment_id: str, *, symbol="AAPL", action="buy",
+    requested_qty=10.0, filled_qty=None, broker_order_id="pend-bo",
+    timestamp=None,
+) -> str:
+    return _save_signal(
+        database,
+        deployment_id=deployment_id,
+        symbol=symbol,
+        action=action,
+        filled_qty=filled_qty,
+        broker_order_id=broker_order_id,
+        timestamp=timestamp,
+        metadata={
+            "qty": requested_qty,
+            "explicit_qty": requested_qty,
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 99.0,
+        },
+    )
+
+
+def test_pending_entry_exactly_at_fill_tolerance_is_not_listed(isolated_db) -> None:
+    """Mutation guard (#562): a pending whose persisted fills reach
+    ``requested - _EXIT_FILL_TOLERANCE`` has no quantity outstanding — the
+    ``<`` comparison must drop it, a ``<=`` would keep a dead row listed
+    forever."""
+    from shared.database import _EXIT_FILL_TOLERANCE, list_live_deployment_pending_entry_orders
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    seed_live_deployments(database, [deployment_id])
+    _pending_entry(
+        database,
+        deployment_id,
+        requested_qty=10.0,
+        filled_qty=10.0 - _EXIT_FILL_TOLERANCE,
+    )
+
+    assert list_live_deployment_pending_entry_orders(deployment_id) == []
+
+
+def test_plain_entry_is_not_listed_as_a_pending(isolated_db) -> None:
+    """Mutation guard (#562): ``list_live_deployment_pending_entry_orders``
+    must keep its ``pending_entry_order_type`` filter — a plain unfilled
+    market entry is not a resting pending and must not feed the expiry or
+    supersede sweeps."""
+    from shared.database import list_live_deployment_pending_entry_orders
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    seed_live_deployments(database, [deployment_id])
+    _entry(database, deployment_id, broker_order_id="mkt-bo")  # no fills, market
+    _pending_entry(database, deployment_id, broker_order_id="pend-bo")
+
+    orders = list_live_deployment_pending_entry_orders(deployment_id)
+
+    assert [order.broker_order_id for order in orders] == ["pend-bo"]
