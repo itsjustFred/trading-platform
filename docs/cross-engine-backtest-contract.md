@@ -166,6 +166,35 @@ Lifecycle:
   final bar(s) has no next open to fill at and is dropped with a warning,
   not counted.
 
+Live parity (#527): the internal strategy runner honours the same contract
+on cTrader and Alpaca. A non-MARKET `entry_order_type` emits a resting-order
+signal whose metadata carries the resolved level as the entry
+(`theoretical_price`) plus `pending_entry_order_type` / `pending_entry_level`
+/ optional `pending_entry_expiry_bars` + `pending_entry_bar_open` /
+`pending_entry_expiry_time` (the contract lives in
+`live_runner/pending_entries.py`). The entry gate validates the spec, checks
+the level IS the resolved entry, and replaces the market-entry deviation
+gate with a quote-freshness check — a resting level is meant to sit away
+from the market, so deviation-vs-quote does not apply; pre-submit caps price
+the order at the level. Adapters declare `pending_entry_order_types`: cTrader
+submits STOP/LIMIT parents with the same relative SL/TP distances (a
+wall-clock expiry rides `GOOD_TILL_DATE`/`expirationTimestamp`, a bar-count
+expiry stays a runner-side sweep), Alpaca submits LIMIT parents only — its
+bracket/OTO classes reject stop parents, so a stop entry would open
+unprotected and is refused loudly, and crypto stays refused under the #241
+split. Lifecycle mirrors the engine: a new pending entry supersedes every
+resting pending for the symbol and a MARKET entry cancels only opposite-side
+pendings — the runner cancels the superseded refs BEFORE submitting the new
+order (the engine retires only once the superseding order exists; live
+chooses no-coexistence over keeping a stale pending through a refused
+submit), skips the new entry when the cancel cannot be proven complete, and
+sweeps expiry on every evaluation pass — wall-clock expiry even without a
+new bar. An `exits` signal retires resting pendings created on earlier bars
+via the same unfilled-entry cancel path as #382. Restart-safe: pending
+entries persist as ordinary unfilled `live_signals` rows, so the working-
+order narrowing, open-entry caps and kill-switch `cancel_open_orders` cover
+them with no special casing.
+
 ### Protective exits (stop-loss / take-profit)
 
 - Trigger sides: a LONG stop triggers when `low <= stop`; a LONG take-profit

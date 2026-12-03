@@ -850,6 +850,21 @@ class BaseLiveAdapter(ABC):
         """Whether :meth:`close_all_positions` is implemented for this broker."""
         return False
 
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        """Resting entry order types this adapter can submit with protection (#527).
+
+        The values are the ``pending_entry_order_type`` spellings
+        (``"stop"``, ``"limit"``). An adapter declares a type only when the
+        resting order can carry the same protective SL/TP a market entry
+        gets — cTrader attaches relative SL/TP to STOP/LIMIT orders
+        directly; Alpaca can only do so for ``"limit"`` parents (its
+        bracket/OTO classes reject stop parents, so a stop entry would open
+        unprotected — the #241 split is the tracked follow-up). The empty
+        default refuses every pending entry loudly.
+        """
+        return frozenset()
+
     async def cancel_open_orders(self) -> ControlOutcome:
         """Cancel every working order for this account.
 

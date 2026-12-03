@@ -937,6 +937,119 @@ def test_gate_check_allows_a_clean_entry(account) -> None:
     assert decision.prepared_signal.metadata["qty"] == decision.qty
 
 
+# ── #527: pending (resting stop/limit) entries through the gate ──────────────
+
+
+def _pending_entry_signal(
+    deployment: LiveDeploymentConfig,
+    *,
+    order_type: str = "stop",
+    level: float = 105.0,
+    theoretical_price: float = 105.0,
+    extra_metadata: dict[str, Any] | None = None,
+) -> LiveSignal:
+    """A pending entry as the runner emits it: the resting level IS the
+    resolved entry (``theoretical_price``), SL/TP absolute."""
+    return LiveSignal(
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="buy",
+        theoretical_price=theoretical_price,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            "pending_entry_order_type": order_type,
+            "pending_entry_level": level,
+            **dict(extra_metadata or {}),
+        },
+    )
+
+
+def test_gate_allows_pending_entry_when_adapter_supports(account) -> None:
+    """A resting stop entry on a capable adapter passes the whole gate: the
+    deviation-vs-entry rule is replaced by the quote freshness check, and
+    the pending contract survives onto the prepared signal."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    assert decision.qty > 0
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    metadata = prepared.metadata
+    assert metadata["pending_entry_order_type"] == "stop"
+    assert metadata["pending_entry_level"] == pytest.approx(105.0)
+    assert metadata["entry_price"] == pytest.approx(105.0)
+
+
+def test_gate_rejects_pending_entry_when_adapter_lacks_capability(account) -> None:
+    """An adapter that cannot carry protective SL/TP on the order type is
+    refused loudly at the gate — never degraded to a market entry."""
+    deployment = _deployment()
+    adapter = _Adapter()  # default: no pending-entry capability
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+    assert adapter.submitted == []
+
+
+def test_gate_rejects_pending_entry_level_mismatch(account) -> None:
+    """The pending level must BE the resolved entry — a mismatch means the
+    metadata was altered between sizing and assembly."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(
+        deployment, level=105.0, theoretical_price=100.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
+def test_gate_rejects_malformed_pending_metadata(account) -> None:
+    """A pending marker without a usable level fails closed at the gate."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(
+        deployment, extra_metadata={"pending_entry_level": None}
+    )
+    # ``None`` removes the level the helper stamped: rebuild without it.
+    signal.metadata.pop("pending_entry_level")
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
+def test_gate_rejects_unknown_pending_order_type(account) -> None:
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment, order_type="stop_limit")
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
 # ── Table 4: the gate's call ORDER is pinned, not just its refusals ───────────
 #
 # Every row above triggers exactly one refusal, so a step moved to the wrong
@@ -1362,6 +1475,7 @@ def test_gate_step_registry_covers_every_step_method() -> None:
         "_step_broker_max_leverage",
         "_step_sizing",
         "_step_levels",
+        "_step_pending_entry",
         "_step_stop_loss_take_profit_guard",
         "_step_entry_deviation",
         "_step_assemble_order",

@@ -126,6 +126,9 @@ from live_runner.loss_breaker import (
     refuse_entry_if_loss_breaker_tripped,  # noqa: F401 - entry gate delegates via daemon attrs
     set_accounts_env_file,
 )
+from live_runner.pending_entries import (
+    pending_entry_spec,  # noqa: F401 - entry gate delegates via daemon attrs
+)
 from live_runner.pre_submit_caps import (
     PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,  # noqa: F401 - entry gate delegates via daemon attrs
     enforce_pre_submit_caps,  # noqa: F401 - entry gate delegates via daemon attrs
@@ -1004,6 +1007,88 @@ async def _check_entry_deviation(
         # #134: the refusal is persisted with this record, so the quote the
         # signal was judged against survives the rejection instead of living
         # only in this log line.
+        setattr(error, _ENTRY_GATE_RECORD_ATTR, record)
+        raise error
+    return record
+
+
+async def _check_pending_entry_quote(
+    adapter: BaseLiveAdapter,
+    deployment: LiveDeploymentConfig,
+    signal: LiveSignal,
+    *,
+    pending_level: float,
+) -> dict[str, object]:
+    """Quote check for a resting stop/limit entry (#527).
+
+    The market-entry deviation gate is meaningless for a pending order —
+    the level IS the trigger and is meant to sit away from the market —
+    so this keeps only what still matters: the broker quote must be
+    reachable, well-formed and fresh (the same freshness rule as
+    :func:`_check_entry_deviation`), proving the feed the resting order
+    will fill against is live. Returns the quote figures to persist.
+    """
+    gate_settings = entry_gate_settings(deployment.settings)
+    max_age = gate_settings.max_quote_age_seconds
+    log_data: dict[str, object] = {
+        "deployment_id": str(deployment.id),
+        "account_id": deployment.account_id,
+        "symbol": signal.symbol,
+        "action": signal.action,
+        "pending_level": pending_level,
+        "max_entry_quote_age_seconds": max_age,
+    }
+    try:
+        quote = await asyncio.wait_for(
+            adapter.get_quote(signal.symbol), timeout=ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS
+        )
+    except Exception as exc:  # except-kind: money-decision
+        logger.warning(
+            "Live quote unavailable; refusing the pending entry (fails closed)",
+            extra={"data": {**log_data, "error": str(exc)}},
+        )
+        raise ValueError(
+            f"Refusing pending live entry for {signal.symbol}: no live broker "
+            f"quote for the freshness check ({type(exc).__name__}: {exc})."
+        ) from exc
+    try:
+        bid, ask = _validated_quote_prices(quote, symbol=signal.symbol)
+    except ValueError as exc:
+        logger.warning(
+            "Live quote unusable; refusing the pending entry (fails closed)",
+            extra={"data": {**log_data, "error": str(exc)}},
+        )
+        raise
+    side = "ask" if signal.action == "buy" else "bid"
+    quote_price = ask if signal.action == "buy" else bid
+    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
+    time_rule, quote_age = _quote_time_rule(
+        quote_time, now=_utc_now(), max_age_seconds=max_age
+    )
+    record: dict[str, object] = {
+        "entry_quote_bid": bid,
+        "entry_quote_ask": ask,
+        "entry_quote_side": side,
+        "entry_quote_price": quote_price,
+        "entry_quote_time": quote_time.isoformat() if isinstance(quote_time, datetime) else None,
+        "entry_quote_source": str(quote.source or type(adapter).__name__),
+        "entry_quote_time_source": str(quote.timestamp_source or ""),
+        "entry_quote_age_seconds": quote_age,
+        "max_entry_quote_age_seconds": max_age,
+        "pending_entry_level": pending_level,
+        "entry_gate_rejection_rule": None,
+    }
+    if time_rule is not None:
+        record["entry_gate_rejection_rule"] = time_rule
+        logger.warning(
+            "Pending entry quote freshness gate rejected the signal",
+            extra={"data": {**log_data, **record}},
+        )
+        error = ValueError(
+            f"Refusing pending live entry for {signal.symbol}: quote freshness "
+            f"gate rejected ({time_rule}): quote time {record['entry_quote_time']!r}, "
+            f"age {quote_age!r}s, limit {max_age}s."
+        )
         setattr(error, _ENTRY_GATE_RECORD_ATTR, record)
         raise error
     return record

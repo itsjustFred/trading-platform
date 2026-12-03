@@ -48,8 +48,14 @@ class FakeAdapter(FakeLiveAdapter):
 
     demo = True
 
-    def __init__(self, frame: pd.DataFrame | None = None, *, serve_bars: bool = True) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        frame: pd.DataFrame | None = None,
+        *,
+        serve_bars: bool = True,
+        pending_entry_order_types: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__(pending_entry_order_types=pending_entry_order_types)
         self.frame = frame if frame is not None else _bars()
         self.serve_bars = serve_bars
         self.calls: list[tuple[str, str, int]] = []
@@ -3121,7 +3127,13 @@ def test_fallback_broker_stop_price_characterization(
     assert sent[0].metadata["internal_stop_source"] == "fallback_pct"
 
 
-# ── pending-entry signals fail closed until live stop/limit exists (#527) ──
+# ── pending (resting stop/limit) entry signals — #527 ──────────────────────
+#
+# The engine's pending-entry contract (#525) is honoured live: a non-MARKET
+# ``entry_order_type``/``entry_stop`` emits a resting-order signal carrying
+# ``pending_entry_*`` metadata — but only when the adapter declares it can
+# carry protective SL/TP on that order type. Anything else is skipped loudly
+# rather than degraded to a market entry.
 
 
 def _pending_entry_strategy(df: pd.DataFrame, params: dict[str, Any]):
@@ -3138,9 +3150,12 @@ def _pending_entry_strategy(df: pd.DataFrame, params: dict[str, Any]):
     return entries, exits, indicators, []
 
 
-def test_pending_entry_signal_is_skipped_not_marketed(tmp_path: Path) -> None:
-    """#528 live safety: until #527 lands, a valued ``entry_stop`` must NOT
-    become a market entry — the signal is skipped with a warning instead."""
+def test_pending_entry_signal_is_skipped_when_adapter_cannot_rest(
+    tmp_path: Path,
+) -> None:
+    """#527: a valued ``entry_stop`` on an adapter with no pending-entry
+    capability must NOT become a market entry — the signal is skipped with a
+    warning instead."""
     path = _strategy_file(tmp_path, META)
     sent, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
@@ -3155,7 +3170,7 @@ def test_pending_entry_signal_is_skipped_not_marketed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("order_type", ["limit", "stop"])
-def test_explicit_pending_order_type_is_skipped_not_marketed(
+def test_explicit_pending_order_type_is_skipped_when_adapter_cannot_rest(
     tmp_path: Path, order_type: str
 ) -> None:
     """``entry_order_type`` + ``entry_price`` is a resting order too — the
@@ -3230,6 +3245,371 @@ def test_plain_market_entry_signal_still_submits(tmp_path: Path) -> None:
 
     assert len(sent) == 1
     assert sent[0].action == "buy"
+
+
+def test_pending_entry_signal_submits_resting_order(tmp_path: Path) -> None:
+    """#527: on an adapter that declares the capability, ``entry_stop`` emits
+    a resting-order signal — entry/SL/TP resolved against the LEVEL, and the
+    pending contract carried in metadata for the adapter."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop", "limit"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    signal = sent[0]
+    assert signal.action == "buy"
+    # The resting level IS the entry — sizing and levels resolve against it,
+    # never the signal bar's close.
+    assert signal.entry_price == pytest.approx(105.0)
+    assert signal.stop_loss == pytest.approx(95.0)
+    assert signal.take_profit == pytest.approx(110.0)
+    metadata = signal.metadata
+    assert metadata["pending_entry_order_type"] == "stop"
+    assert metadata["pending_entry_level"] == pytest.approx(105.0)
+    assert "pending_entry_expiry_bars" not in metadata
+    assert "pending_entry_expiry_time" not in metadata
+
+
+def test_pending_limit_entry_uses_entry_price_level(tmp_path: Path) -> None:
+    """``entry_order_type='limit'`` + ``entry_price`` is the limit level."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[90.0] * 30,
+            tp_price=[115.0] * 30,
+            direction=["LONG"] * 30,
+            entry_order_type=["limit"] * 30,
+            entry_price=[99.0] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"limit"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    signal = sent[0]
+    assert signal.entry_price == pytest.approx(99.0)
+    assert signal.metadata["pending_entry_order_type"] == "limit"
+    assert signal.metadata["pending_entry_level"] == pytest.approx(99.0)
+
+
+def test_pending_entry_expiry_metadata_roundtrip(tmp_path: Path) -> None:
+    """Both expiry bounds land in metadata: bar-count expiry names the
+    signal bar it counts from; wall-clock expiry is an ISO timestamp."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+            entry_expiry_bars=[2] * 30,
+            entry_expiry_time=["2026-01-05T18:00:00+00:00"] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    metadata = sent[0].metadata
+    assert metadata["pending_entry_expiry_bars"] == 2
+    # The signal bar is the last bar of the 30-bar frame: it opens at BASE.
+    assert metadata["pending_entry_bar_open"] == BASE.isoformat()
+    assert metadata["pending_entry_expiry_time"] == "2026-01-05T18:00:00+00:00"
+
+
+def _pending_order(
+    *,
+    signal_id: str = "old-sig",
+    broker_order_id: str = "old-bo",
+    action: str = "buy",
+    metadata: dict[str, Any] | None = None,
+):
+    from shared.database import LivePendingEntryOrder
+
+    return LivePendingEntryOrder(
+        signal_id=signal_id,
+        broker_order_id=broker_order_id,
+        action=action,
+        symbol="AAPL",
+        metadata=metadata
+        or {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+        },
+    )
+
+
+def _resting_adapter(
+    orders: list[Any],
+    *,
+    pending_types: frozenset[str] = frozenset({"stop", "limit"}),
+    cancel_outcome: Any = None,
+) -> FakeAdapter:
+    """FakeAdapter whose ledger holds ``orders`` and broker lists them working."""
+    from live_runner.base_adapter import ControlOutcome
+
+    class _Resting(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__(pending_entry_order_types=pending_types)
+            self.working_ids = {
+                ref
+                for order in orders
+                for ref in (order.signal_id, order.broker_order_id)
+                if ref
+            }
+            self.cancelled: list[tuple[set[str], str]] = []
+
+        async def cancel_orders(self, order_refs, *, symbol):
+            self.cancelled.append((set(order_refs), symbol))
+            if cancel_outcome is not None:
+                return cancel_outcome
+            # A completed cancel takes the order off the broker's working
+            # list — later sweeps in the same pass must not re-cancel it.
+            self.working_ids -= set(order_refs)
+            return ControlOutcome(completed=len(order_refs))
+
+    return _Resting()
+
+
+def _patch_pending_ledger(
+    monkeypatch: pytest.MonkeyPatch, orders: list[Any]
+) -> None:
+    import live_runner.internal_strategy_runner as runner_mod
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_pending_entry_orders",
+        lambda deployment_id, symbol=None: list(orders),
+    )
+
+
+def test_pending_entry_supersedes_resting_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#525 parity: a new pending entry replaces every resting pending for
+    the symbol — the old order is cancelled before the new one submits."""
+    resting = _pending_order(action="sell")
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_pending_entry_strategy),
+    )
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+@pytest.mark.parametrize("resting_action", ["buy", "sell"])
+def test_market_entry_cancels_only_opposite_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resting_action: str
+) -> None:
+    """#525 parity: a MARKET entry cancels opposite-side pendings only — a
+    same-side pending is left resting exactly like the engine leaves it."""
+    resting = _pending_order(action=resting_action)
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    expected = [] if resting_action == "buy" else [({"old-sig", "old-bo"}, "AAPL")]
+    assert adapter.cancelled == expected
+
+
+def test_pending_entry_skipped_when_supersede_unproven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the supersede cancel cannot be proven complete the entry is
+    skipped — two resting entries the engine never allows must not coexist."""
+    from live_runner.base_adapter import ControlOutcome
+
+    resting = _pending_order()
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter(
+        [resting], cancel_outcome=ControlOutcome(failed=("old-bo",))
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=path,
+        module=_module_with(_pending_entry_strategy),
+    )
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_expiry_time_cancels_resting_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``entry_expiry_time`` is wall-clock: the sweep cancels the resting
+    order on any pass once the instant has passed — no new bar required."""
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_expiry_bars_cancels_after_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``entry_expiry_bars`` counts closed bars after the signal bar: the
+    order dies once that many bars have closed (engine ``expires_index``
+    parity)."""
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    # Signal bar opened at the first frame bar; 29 bars closed after it, so
+    # even expiry_bars=29 has lapsed by evaluation time.
+    first_bar_open = (BASE - timedelta(seconds=60 * 29)).isoformat()
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 29,
+            "pending_entry_bar_open": first_bar_open,
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_within_expiry_window_stays_resting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pending order still inside its expiry window is neither cancelled
+    nor duplicated."""
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 500,
+            "pending_entry_bar_open": BASE.isoformat(),
+            "pending_entry_expiry_time": "2999-01-01T00:00:00+00:00",
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == []
 
 
 # ── G01: NotImplementedError capability branches ────────────────────────────

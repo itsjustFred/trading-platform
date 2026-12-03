@@ -58,6 +58,7 @@ from live_runner.brokers.ctrader import (
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
+from live_runner.pending_entries import pending_entry_spec
 from live_runner.reconciliation.ctrader_scan import CTraderBrokerCloseScan
 from risk.signal_levels import (
     SL_METADATA_KEYS,
@@ -4475,7 +4476,29 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         request = self._ProtoOANewOrderReq()
         request.ctidTraderAccountId = self.ctid_trader_account_id
         request.symbolId = int(symbol_id)
-        request.orderType = self._ProtoOAOrderType.MARKET
+        pending = pending_entry_spec(metadata)
+        if pending is None:
+            request.orderType = self._ProtoOAOrderType.MARKET
+        else:
+            # #527: defence in depth — the gate already refuses an
+            # unsupported pending type, but the wire request must never be
+            # built for a type this adapter did not declare.
+            if pending.order_type not in self.pending_entry_order_types:
+                raise ValueError(
+                    f"cTrader cannot carry protective SL/TP on a "
+                    f"{pending.order_type} pending entry "
+                    f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                    "refusing to submit."
+                )
+            request.orderType = (
+                self._ProtoOAOrderType.STOP
+                if pending.order_type == "stop"
+                else self._ProtoOAOrderType.LIMIT
+            )
+            if pending.order_type == "stop":
+                request.stopPrice = pending.level
+            else:
+                request.limitPrice = pending.level
         request.tradeSide = (
             self._ProtoOATradeSide.BUY if signal.action == "buy" else self._ProtoOATradeSide.SELL
         )
@@ -4485,7 +4508,18 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         request.volume = _validate_broker_volume(
             volume, field_name="cTrader new-order volume"
         )
-        request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
+        if pending is None:
+            request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
+        elif pending.expiry_time is not None:
+            # Wall-clock expiry rides the broker's own GOOD_TILL_DATE; a
+            # bar-count expiry has no broker spelling and stays a
+            # runner-side sweep cancel on a GTC order.
+            request.timeInForce = self._ProtoOATimeInForce.GOOD_TILL_DATE
+            request.expirationTimestamp = int(
+                pending.expiry_time.timestamp() * 1000
+            )
+        else:
+            request.timeInForce = self._ProtoOATimeInForce.GOOD_TILL_CANCEL
         request.clientOrderId = str(signal.id)
         # One allowlist and one resolver for both levels (G19). Money parsing
         # is the only mode (maintainer decision 2026-11-29): a boolean level
@@ -5568,6 +5602,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
     @property
     def supports_flatten(self) -> bool:
         return True
+
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        # cTrader attaches the same relative SL/TP to STOP/LIMIT parents that
+        # a MARKET order gets, and GOOD_TILL_DATE carries a wall-clock expiry.
+        return frozenset({"stop", "limit"})
 
     async def _reconcile_state(self) -> Any:
         """The account's current orders and positions, from one call.

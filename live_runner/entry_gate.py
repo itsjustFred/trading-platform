@@ -113,6 +113,7 @@ class EntryGate:
         "_step_broker_max_leverage",
         "_step_sizing",
         "_step_levels",
+        "_step_pending_entry",
         "_step_stop_loss_take_profit_guard",
         "_step_entry_deviation",
         "_step_assemble_order",
@@ -480,6 +481,33 @@ class EntryGate:
                 "the size was not computed for."
             )
 
+    def _step_pending_entry(self) -> None:
+        # #527: validate the resting-order contract and the adapter's
+        # declared capability. Runs after ``_step_levels`` so the resolved
+        # entry is known: a pending level that disagrees with it means the
+        # metadata was altered between sizing and assembly. An adapter that
+        # cannot carry protective SL/TP on the order type is refused loudly
+        # here — the same refusal the runner and the adapter apply.
+        spec = daemon.pending_entry_spec(self._metadata)
+        if spec is None:
+            return
+        if not math.isclose(
+            spec.level, float(self._entry_price), rel_tol=0.0, abs_tol=1e-9
+        ):
+            raise ValueError(
+                f"Pending entry level {spec.level!r} disagrees with the "
+                f"resolved entry {self._entry_price!r} "
+                f"(deployment_id={self.deployment.id}, "
+                f"symbol={self.signal.symbol}); refusing to submit."
+            )
+        if spec.order_type not in self.adapter.pending_entry_order_types:
+            raise ValueError(
+                f"Adapter {type(self.adapter).__name__} cannot carry "
+                f"protective SL/TP on a {spec.order_type} pending entry "
+                f"(deployment_id={self.deployment.id}, "
+                f"symbol={self.signal.symbol}); refusing to submit."
+            )
+
     def _step_stop_loss_take_profit_guard(self) -> None:
         # Fail closed: sizing divides the risk budget by the stop distance,
         # so an order without SL/TP would be sized on an invented distance.
@@ -505,6 +533,19 @@ class EntryGate:
         # quote request.
         stop_loss = self._stop_loss
         assert stop_loss is not None  # the SL/TP guard refused without it
+        pending = daemon.pending_entry_spec(self._metadata)
+        if pending is not None:
+            # #527: the deviation-vs-entry rule is meaningless for a
+            # resting level — the trigger is meant to sit away from the
+            # market. The freshness-checked quote still proves the feed
+            # the order will fill against is live.
+            self._quote_metadata = await daemon._check_pending_entry_quote(
+                self.adapter,
+                self.deployment,
+                self.signal,
+                pending_level=pending.level,
+            )
+            return
         self._quote_metadata = await daemon._check_entry_deviation(
             self.adapter,
             self.deployment,

@@ -4729,6 +4729,91 @@ def list_live_deployment_unfilled_entry_order_refs(
     return refs
 
 
+@dataclass(frozen=True)
+class LivePendingEntryOrder:
+    """One persisted, still-unfilled pending (resting) entry order (#527).
+
+    ``metadata`` is the stored signal metadata verbatim — the caller parses
+    the ``pending_entry_*`` contract keys itself so a malformed row surfaces
+    as data, not a hidden default.
+    """
+
+    signal_id: str
+    broker_order_id: str
+    action: str
+    symbol: str
+    metadata: dict[str, Any]
+
+
+def list_live_deployment_pending_entry_orders(
+    deployment_id: str, symbol: str | None = None
+) -> list[LivePendingEntryOrder]:
+    """This deployment's persisted pending entries that have no fills yet (#527).
+
+    Same "unfilled entry" definition as
+    :func:`list_live_deployment_unfilled_entry_order_refs` — entry signals
+    (not exit-only, not broker-side closes) whose persisted fill quantity is
+    at most ``_EXIT_FILL_TOLERANCE`` — narrowed to rows whose metadata carries
+    ``pending_entry_order_type``. The broker's working-order list, not this
+    query, decides whether such an order still rests.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the pending entry orders")
+    normalized_symbol = str(symbol or "").strip().upper()
+    init_db()
+    with get_session() as session:
+        statement = select(
+            LiveSignalModel.id,
+            LiveSignalModel.symbol,
+            LiveSignalModel.broker_order_id,
+            LiveSignalModel.action,
+            LiveSignalModel.source,
+            LiveSignalModel.metadata_json,
+        ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+        if normalized_symbol:
+            statement = statement.where(
+                func.upper(LiveSignalModel.symbol) == normalized_symbol
+            )
+        signal_rows = session.exec(statement).all()
+        fill_rows = session.exec(
+            select(
+                LiveExecutionModel.signal_id,
+                func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
+            )
+            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
+            .where(LiveSignalModel.deployment_id == normalized_deployment_id)
+            .group_by(LiveExecutionModel.signal_id)
+        ).all()
+    filled_by_signal = {str(signal_id): float(filled or 0.0) for signal_id, filled in fill_rows}
+
+    orders: list[LivePendingEntryOrder] = []
+    for signal_id, row_symbol, broker_order_id, action, source, metadata in signal_rows:
+        if not str(row_symbol or "").strip():
+            continue
+        metadata_dict = metadata if isinstance(metadata, dict) else {}
+        is_close = (
+            is_exit_only_signal_metadata(metadata_dict)
+            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
+        )
+        if is_close:
+            continue
+        if filled_by_signal.get(str(signal_id), 0.0) > _EXIT_FILL_TOLERANCE:
+            continue
+        if metadata_dict.get("pending_entry_order_type") is None:
+            continue
+        orders.append(
+            LivePendingEntryOrder(
+                signal_id=str(signal_id),
+                broker_order_id=str(broker_order_id or ""),
+                action=str(action or ""),
+                symbol=str(row_symbol),
+                metadata=metadata_dict,
+            )
+        )
+    return orders
+
+
 def list_live_deployment_open_entry_counts_by_symbol(
     deployment_id: str,
     working_order_ids: Collection[str] | None = None,

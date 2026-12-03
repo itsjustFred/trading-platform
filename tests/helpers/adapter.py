@@ -26,10 +26,25 @@ class FakeLiveAdapter(BaseLiveAdapter):
     ``get_balance`` returns ``(balance, equity)`` from the constructor.
     """
 
-    def __init__(self, balance: float = 0.0, equity: float | None = None) -> None:
+    # Class-level default so a subclass that skips ``super().__init__`` still
+    # reads as "no pending-entry capability" rather than AttributeError.
+    _pending_entry_order_types: frozenset[str] = frozenset()
+
+    def __init__(
+        self,
+        balance: float = 0.0,
+        equity: float | None = None,
+        pending_entry_order_types: frozenset[str] = frozenset(),
+    ) -> None:
         self._balance = float(balance)
         self._equity = float(equity) if equity is not None else float(balance)
         self.submitted: list[tuple[LiveSignal, float | None]] = []
+        if pending_entry_order_types:
+            self._pending_entry_order_types = frozenset(pending_entry_order_types)
+
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        return self._pending_entry_order_types
 
     async def connect(self) -> None:
         return None

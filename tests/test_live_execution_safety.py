@@ -4322,6 +4322,109 @@ def test_ctrader_new_order_request_carries_sl_tp_prices():
     assert request.relativeTakeProfit == round(abs(1.2 - 1.1) * 100_000)
 
 
+def _pending_ctrader_request_builder():
+    """The request-builder adapter with the pending-order enum members."""
+    _module, adapter = _make_ctrader_request_builder_adapter()
+    adapter._ProtoOAOrderType = SimpleNamespace(
+        MARKET=1, LIMIT=2, STOP=3
+    )
+    adapter._ProtoOATimeInForce = SimpleNamespace(
+        GOOD_TILL_DATE=1, GOOD_TILL_CANCEL=2, IMMEDIATE_OR_CANCEL=3
+    )
+    return adapter
+
+
+def _pending_live_signal(metadata_extra: dict, *, theoretical_price: float = 105.0):
+    return LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=theoretical_price,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "qty": 1.0,
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            **metadata_extra,
+        },
+    )
+
+
+def test_ctrader_pending_stop_request_carries_level_and_protection():
+    """#527: a pending stop entry is a STOP order resting at the level, GTC
+    when no wall-clock expiry, with the same relative SL/TP distances a
+    market entry gets."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0}
+    )
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=1000
+    )
+
+    assert request.orderType == 3  # STOP
+    assert request.stopPrice == pytest.approx(105.0)
+    assert request.timeInForce == 2  # GOOD_TILL_CANCEL — runner sweeps expiry
+    assert request.clientOrderId == str(signal.id)
+    # SL/TP distances are measured from the resting level (the resolved
+    # entry), exactly like the engine measures them from the pending fill.
+    assert request.relativeStopLoss == round(abs(105.0 - 95.0) * 100_000)
+    assert request.relativeTakeProfit == round(abs(110.0 - 105.0) * 100_000)
+
+
+def test_ctrader_pending_limit_request_uses_limit_price():
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {"pending_entry_order_type": "limit", "pending_entry_level": 99.0},
+        theoretical_price=99.0,
+    )
+    signal = signal.model_copy(
+        update={"metadata": {**signal.metadata, "stop_loss": 90.0, "take_profit": 115.0}}
+    )
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=1000
+    )
+
+    assert request.orderType == 2  # LIMIT
+    assert request.limitPrice == pytest.approx(99.0)
+    assert request.timeInForce == 2
+
+
+def test_ctrader_pending_expiry_time_maps_to_good_till_date():
+    """A wall-clock ``entry_expiry_time`` rides the broker's own
+    GOOD_TILL_DATE + expirationTimestamp so the order dies on time even if
+    the runner is down."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_time": "2026-01-05T18:00:00+00:00",
+        }
+    )
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=1000
+    )
+
+    assert request.timeInForce == 1  # GOOD_TILL_DATE
+    assert request.expirationTimestamp == int(
+        datetime(2026, 1, 5, 18, 0, tzinfo=timezone.utc).timestamp() * 1000
+    )
+
+
+def test_ctrader_pending_entry_rejects_malformed_spec():
+    """A pending marker the contract cannot parse refuses before the wire —
+    never a MARKET fallback."""
+    adapter = _pending_ctrader_request_builder()
+    signal = _pending_live_signal({"pending_entry_order_type": "stop"})
+
+    with pytest.raises(ValueError, match="pending_entry_level"):
+        adapter._build_new_order_request(signal, symbol_id=7, volume=1000)
+
+
 @pytest.mark.parametrize(
     "alias", ["stop_loss", "sl_price", "stop_price", "resolved_stop_loss"]
 )
@@ -4616,6 +4719,98 @@ def test_alpaca_build_order_request_carries_bracket_legs():
     assert kwargs["order_class"] is module.OrderClass.BRACKET
     assert kwargs["take_profit"].limit_price == pytest.approx(110.0)
     assert kwargs["stop_loss"].stop_price == pytest.approx(95.0)
+
+
+def _alpaca_pending_signal(metadata_extra: dict, *, symbol: str = "AAPL"):
+    return LiveSignal(
+        deployment_id="dep-1",
+        symbol=symbol,
+        action="buy",
+        theoretical_price=99.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "qty": 2.0,
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            **metadata_extra,
+        },
+    )
+
+
+def _alpaca_request_kwargs():
+    return dict(
+        qty=2.0,
+        order_side=SimpleNamespace(BUY="buy", SELL="sell"),
+        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
+        market_request_cls=lambda **kwargs: ("market", kwargs),
+        client_order_id="cid-pending",
+    )
+
+
+def test_alpaca_pending_limit_builds_limit_parent_with_bracket():
+    """#527: a pending LIMIT entry rests at its level as a bracket parent —
+    the same protective legs a market entry gets."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {"pending_entry_order_type": "limit", "pending_entry_level": 99.0}
+    )
+
+    request = adapter._build_order_request(signal, **_alpaca_request_kwargs())
+
+    assert request.limit_price == pytest.approx(99.0)
+    assert request.order_class is module.OrderClass.BRACKET
+    assert request.stop_loss.stop_price == pytest.approx(95.0)
+    assert request.take_profit.limit_price == pytest.approx(110.0)
+    assert request.time_in_force == "gtc"
+    assert request.client_order_id == "cid-pending"
+
+
+def test_alpaca_pending_stop_is_refused_loudly():
+    """Alpaca's bracket/OTO classes reject stop parents, so a pending STOP
+    entry would open unprotected — the adapter refuses instead."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {"pending_entry_order_type": "stop", "pending_entry_level": 105.0},
+        symbol="AAPL",
+    )
+
+    with pytest.raises(ValueError, match="cannot carry protective SL/TP"):
+        adapter._build_order_request(signal, **_alpaca_request_kwargs())
+
+
+def test_alpaca_pending_entry_refuses_non_equity_symbol():
+    """The #241 crypto split still holds for pending entries: a crypto
+    pending limit cannot carry bracket legs, so it is refused."""
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = _alpaca_pending_signal(
+        {"pending_entry_order_type": "limit", "pending_entry_level": 99000.0},
+        symbol="BTCUSD",
+    )
+
+    with pytest.raises(ValueError, match="US-equity"):
+        adapter._build_order_request(signal, **_alpaca_request_kwargs())
+
+
+def test_alpaca_pending_order_types_declares_limit_only():
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+
+    assert adapter.pending_entry_order_types == frozenset({"limit"})
+
+
+def test_ctrader_pending_order_types_declares_stop_and_limit():
+    from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+    adapter = CTraderLiveAdapter.__new__(CTraderLiveAdapter)
+
+    assert adapter.pending_entry_order_types == frozenset({"stop", "limit"})
 
 
 def test_alpaca_build_order_request_fails_closed_without_sl_tp():

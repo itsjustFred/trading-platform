@@ -1,0 +1,171 @@
+"""Live pending (resting stop/limit) entry contract — issue #527.
+
+The native backtest engine's pending-entry keys (#525,
+``docs/cross-engine-backtest-contract.md`` §1) are resolved by the internal
+strategy runner into a small set of ``live_signals`` metadata keys. This
+module owns that contract end to end:
+
+* the runner stamps it when ``TradeEngine._entry_order_spec`` returns a
+  non-MARKET order,
+* the entry gate validates it and checks the adapter's declared capability,
+* the adapters translate it into broker resting orders,
+* the runner's expiry sweep and supersede rules read it back from the
+  persisted signal rows.
+
+Key names are deliberately NOT the engine's raw signal keys: ``entry_stop``
+is SL/TP-shaped and would trip the N08 ``unknown_level_keys`` refusal, and
+``entry_price`` already means "the resolved entry" everywhere downstream.
+The pending *level* is therefore carried twice on purpose — as the resolved
+entry (``theoretical_price`` / ``metadata["entry_price"]`` after the gate
+assembles the order) and as ``pending_entry_level`` so the adapter never has
+to guess which price the order rests at. The gate refuses a mismatch.
+
+Metadata shape (all keys optional except the first two, which appear
+together):
+
+``pending_entry_order_type``   ``"stop"`` or ``"limit"`` — required marker.
+``pending_entry_level``        finite float > 0 — the resting trigger price.
+``pending_entry_expiry_bars``  int >= 1 — die after N closed bars following
+                               the signal bar (``pending_entry_bar_open``
+                               names that bar).
+``pending_entry_expiry_time``  ISO-8601 timestamp — die at that instant.
+``pending_entry_bar_open``     ISO-8601 timestamp of the signal bar's open,
+                               required when ``pending_entry_expiry_bars``
+                               is present.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Mapping
+
+PENDING_ENTRY_ORDER_TYPE_KEY = "pending_entry_order_type"
+PENDING_ENTRY_LEVEL_KEY = "pending_entry_level"
+PENDING_ENTRY_EXPIRY_BARS_KEY = "pending_entry_expiry_bars"
+PENDING_ENTRY_EXPIRY_TIME_KEY = "pending_entry_expiry_time"
+PENDING_ENTRY_BAR_OPEN_KEY = "pending_entry_bar_open"
+
+PENDING_ENTRY_ORDER_TYPES = frozenset({"stop", "limit"})
+
+
+@dataclass(frozen=True)
+class PendingEntrySpec:
+    """A validated pending-entry instruction read from signal metadata."""
+
+    order_type: str  # "stop" | "limit"
+    level: float
+    expiry_bars: int | None = None
+    expiry_time: datetime | None = None
+    bar_open: datetime | None = None
+
+
+def _parse_iso_timestamp(raw: Any, *, key: str) -> datetime:
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"{key} must be an ISO-8601 timestamp, got {raw!r}")
+    if isinstance(raw, datetime):
+        parsed = raw
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(raw).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{key} must be an ISO-8601 timestamp, got {raw!r}"
+            ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _parse_level(raw: Any) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"{PENDING_ENTRY_LEVEL_KEY} must be a price, got {raw!r}")
+    try:
+        level = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{PENDING_ENTRY_LEVEL_KEY} must be a price, got {raw!r}"
+        ) from exc
+    if not math.isfinite(level) or level <= 0:
+        raise ValueError(
+            f"{PENDING_ENTRY_LEVEL_KEY} must be a finite price > 0, got {raw!r}"
+        )
+    return level
+
+
+def pending_entry_spec(metadata: Mapping[str, Any] | None) -> PendingEntrySpec | None:
+    """Parse the pending-entry contract from signal metadata.
+
+    Returns ``None`` when the signal carries no ``pending_entry_order_type``
+    (a market entry). Raises ``ValueError`` naming the offending key on any
+    malformed value — callers on the money path fail closed on it.
+    """
+    meta = metadata or {}
+    raw_type = meta.get(PENDING_ENTRY_ORDER_TYPE_KEY)
+    if raw_type is None:
+        return None
+    order_type = str(raw_type).strip().lower()
+    if order_type not in PENDING_ENTRY_ORDER_TYPES:
+        raise ValueError(
+            f"{PENDING_ENTRY_ORDER_TYPE_KEY} must be 'stop' or 'limit', "
+            f"got {raw_type!r}"
+        )
+    level = _parse_level(meta.get(PENDING_ENTRY_LEVEL_KEY))
+
+    expiry_bars: int | None = None
+    raw_bars = meta.get(PENDING_ENTRY_EXPIRY_BARS_KEY)
+    if raw_bars is not None:
+        if isinstance(raw_bars, bool):
+            raise ValueError(
+                f"{PENDING_ENTRY_EXPIRY_BARS_KEY} must be a whole number >= 1, "
+                f"got {raw_bars!r}"
+            )
+        try:
+            bars_value = float(raw_bars)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"{PENDING_ENTRY_EXPIRY_BARS_KEY} must be a whole number >= 1, "
+                f"got {raw_bars!r}"
+            ) from exc
+        if (
+            not math.isfinite(bars_value)
+            or bars_value < 1
+            or not bars_value.is_integer()
+        ):
+            raise ValueError(
+                f"{PENDING_ENTRY_EXPIRY_BARS_KEY} must be a whole number >= 1, "
+                f"got {raw_bars!r}"
+            )
+        expiry_bars = int(bars_value)
+
+    expiry_time: datetime | None = None
+    raw_time = meta.get(PENDING_ENTRY_EXPIRY_TIME_KEY)
+    if raw_time is not None:
+        expiry_time = _parse_iso_timestamp(raw_time, key=PENDING_ENTRY_EXPIRY_TIME_KEY)
+
+    bar_open: datetime | None = None
+    raw_bar_open = meta.get(PENDING_ENTRY_BAR_OPEN_KEY)
+    if raw_bar_open is not None:
+        bar_open = _parse_iso_timestamp(raw_bar_open, key=PENDING_ENTRY_BAR_OPEN_KEY)
+    if expiry_bars is not None and bar_open is None:
+        raise ValueError(
+            f"{PENDING_ENTRY_EXPIRY_BARS_KEY} requires {PENDING_ENTRY_BAR_OPEN_KEY}"
+        )
+
+    return PendingEntrySpec(
+        order_type=order_type,
+        level=level,
+        expiry_bars=expiry_bars,
+        expiry_time=expiry_time,
+        bar_open=bar_open,
+    )
+
+
+def is_pending_entry_signal(metadata: Mapping[str, Any] | None) -> bool:
+    """Whether the signal asks for a resting order (cheap marker check).
+
+    Unlike :func:`pending_entry_spec` this never raises: a malformed spec is
+    still "pending" for routing purposes — the gate refuses it loudly.
+    """
+    return (metadata or {}).get(PENDING_ENTRY_ORDER_TYPE_KEY) is not None

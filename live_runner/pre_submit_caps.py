@@ -92,6 +92,7 @@ from live_runner.base_adapter import (
     validate_live_quote_prices,
 )
 from live_runner.exit_signals import is_exit_order, round_exit_qty_down
+from live_runner.pending_entries import is_pending_entry_signal
 from risk.live import entry_gate_settings, resolve_live_levels
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig, LiveSignal
@@ -435,6 +436,7 @@ async def _verify_broker_facts(
     caps: PreSubmitCapSettings,
     max_quote_age: float,
     base_figures: Mapping[str, Any],
+    pending_entry: bool,
     fail: Callable[..., Awaitable[NoReturn]],
 ) -> dict[str, Any]:
     """Fetch and validate every broker fact the caps need; return ``figures``.
@@ -563,7 +565,10 @@ async def _verify_broker_facts(
             },
         )
 
-    if deviation > caps.max_price_deviation_fraction:
+    if deviation > caps.max_price_deviation_fraction and not pending_entry:
+        # #527: a resting stop/limit level is meant to sit away from the
+        # market, so the deviation cap does not apply; the level itself is
+        # still verified as the resolved entry and priced into the caps.
         await fail(
             "price_deviation",
             f"entry {entry_price!r} deviates from the live quote {quote_price!r} "
@@ -664,6 +669,12 @@ async def enforce_pre_submit_caps(
             {**base_figures, "entry_price": entry_price},
         )
 
+    # #527: a pending entry fills at its resting level, not the quote —
+    # the deviation cap does not apply to it (the level is meant to sit
+    # away from the market); the notional and leverage checks below price
+    # it at the level instead.
+    pending_entry = is_pending_entry_signal(signal.metadata)
+
     figures = await _verify_broker_facts(
         adapter=adapter,
         signal=signal,
@@ -673,9 +684,11 @@ async def enforce_pre_submit_caps(
         caps=caps,
         max_quote_age=max_quote_age,
         base_figures=base_figures,
+        pending_entry=pending_entry,
         fail=_fail,
     )
     quote_price = float(figures["quote_price"])
+    cap_price = entry_price if pending_entry else quote_price
     pip = float(figures["pip_value"])
     equity_value = float(figures["account_equity"])
     used_margin = figures["used_margin"]
@@ -686,7 +699,7 @@ async def enforce_pre_submit_caps(
 
     # Notional in account currency: qty * price * pip_value (pip_value is the
     # account-currency P&L of one qty unit per 1.0 price move).
-    notional = qty_value * quote_price * pip
+    notional = qty_value * cap_price * pip
     if caps.max_notional_equity_fraction is not None:
         # An explicitly configured fraction is a hard refuse cap — the
         # operator's deliberate limit, which may sit below the broker maximum.
@@ -708,7 +721,7 @@ async def enforce_pre_submit_caps(
     # clamped size.
     leverage_ceiling = broker_leverage * free_margin
     if notional > leverage_ceiling:
-        max_qty_leverage = leverage_ceiling / (quote_price * pip)
+        max_qty_leverage = leverage_ceiling / (cap_price * pip)
         step = _adapter_qty_step(adapter, signal.symbol)
         try:
             clamped_qty = (
@@ -761,7 +774,7 @@ async def enforce_pre_submit_caps(
             clamp_data, action="pre_submit_leverage_clamp", succeeded=True
         )
         qty_value = clamped_qty
-        notional = qty_value * quote_price * pip
+        notional = qty_value * cap_price * pip
         figures["qty"] = qty_value
         figures["qty_before_clamp"] = clamp_data["qty_before_clamp"]
         figures["leverage_clamped"] = True

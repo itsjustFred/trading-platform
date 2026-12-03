@@ -61,6 +61,7 @@ from live_runner.brokers.alpaca import (
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
 from live_runner.ledger.writer import LedgerReconciliationCause
+from live_runner.pending_entries import pending_entry_spec
 from live_runner.symbol_class import (
     UnclassifiableSymbolError,
     canonical_crypto_symbol,
@@ -2923,6 +2924,48 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         entry_time_in_force = (
             time_in_force.DAY if exit_only else time_in_force.GTC
         )
+        # #527: a pending entry rests at its level instead of filling now.
+        # Alpaca's bracket/OTO classes accept only market or limit parents,
+        # so a "stop" pending is refused loudly rather than submitted
+        # unprotected; a "limit" parent keeps the same BRACKET/OTO legs. The
+        # us-equity check repeats _normalize_bracket_entry's #241 boundary so
+        # a direct builder call cannot slip a crypto parent through.
+        pending = pending_entry_spec(signal.metadata)
+        if pending is not None:
+            if exit_only:
+                raise ValueError(
+                    "Alpaca pending-entry metadata on an exit-only order "
+                    f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                    "refusing to submit."
+                )
+            if pending.order_type != "limit":
+                raise ValueError(
+                    f"Alpaca cannot carry protective SL/TP on a "
+                    f"{pending.order_type} pending entry "
+                    f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                    "only 'limit' parents are accepted by the bracket/OTO "
+                    "order classes. Refusing to submit."
+                )
+            if classify_alpaca_symbol(signal.symbol) != "us_equity":
+                raise ValueError(
+                    f"Alpaca pending entries require a US-equity symbol "
+                    f"({signal.symbol}); refusing to submit "
+                    f"(signal_id={signal.id})."
+                )
+            from alpaca.trading.requests import LimitOrderRequest
+
+            return LimitOrderRequest(
+                time_in_force=entry_time_in_force,
+                extended_hours=False,
+                order_class=order_class,
+                take_profit=take_profit_leg,
+                stop_loss=StopLossRequest(stop_price=stop_loss_price),
+                symbol=signal.symbol,
+                qty=qty,
+                side=side,
+                limit_price=pending.level,
+                client_order_id=client_order_id,
+            )
         return market_request_cls(
             time_in_force=entry_time_in_force,
             extended_hours=False,
@@ -5178,6 +5221,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
     @property
     def supports_flatten(self) -> bool:
         return True
+
+    @property
+    def pending_entry_order_types(self) -> frozenset[str]:
+        # Alpaca's bracket/OTO classes reject stop parents, so only a LIMIT
+        # parent can carry the protective SL/TP legs a pending entry needs —
+        # and only for US equities (crypto stays on the #241 refusal).
+        return frozenset({"limit"})
 
     async def _require_trading_client(self) -> Any:
         if not self._connected or self._trading_client is None:
