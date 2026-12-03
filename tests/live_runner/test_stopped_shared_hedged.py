@@ -271,6 +271,43 @@ def test_scoped_stop_with_no_owned_positions_still_cancels_and_stamps(
     assert _stamped(database)
 
 
+def test_scoped_stop_cancel_failure_on_one_symbol_still_cancels_the_rest(
+    isolated_db_sandbox,
+) -> None:
+    """A raised cancel on one symbol records its refs unknown and continues.
+
+    The remaining symbols' orders are still cancelled this pass; the merged
+    outcome stays incomplete so the deployment is not stamped.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="TSLA", broker_order_id="BRK-A-2"
+    )
+
+    class _FlakyCancel(_ScopedAdapter):
+        async def cancel_orders(self, order_refs, *, symbol: str) -> ControlOutcome:
+            self.calls.append("cancel_orders")
+            self.cancel_refs.append(
+                (frozenset(str(ref) for ref in order_refs), symbol)
+            )
+            if symbol == "AAPL":
+                raise RuntimeError("broker read failed")
+            return ControlOutcome()
+
+    adapter = _FlakyCancel(owned_ids=())
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert {symbol for _, symbol in adapter.cancel_refs} == {"AAPL", "TSLA"}
+    assert ledger == set()
+    assert not _stamped(database)
+
+
 def test_netted_shared_account_refuses_once_per_episode(
     isolated_db_sandbox, caplog
 ) -> None:

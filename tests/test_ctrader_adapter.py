@@ -6675,12 +6675,12 @@ def test_resolve_owned_positions_unproven_positions_are_outstanding(
 
     assert resolution.owned_position_ids == ()
     assert set(resolution.unresolved) == {
-        "position:10:openers-not-exclusive",
-        "position:11:openers-not-exclusive",
-        "position:13:unattributed-opener",
-        "position:14:order-list-unreadable",
-        "position:15:no-opening-order",
-        "position:16:unattributed-opener",
+        "position-id:10:openers-not-exclusive",
+        "position-id:11:openers-not-exclusive",
+        "position-id:13:unattributed-opener",
+        "position-id:14:order-list-unreadable",
+        "position-id:15:no-opening-order",
+        "position-id:16:unattributed-opener",
     }
 
 

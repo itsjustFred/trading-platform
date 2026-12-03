@@ -4569,7 +4569,28 @@ async def _cancel_stopped_deployment_orders(
                 refs.add(broker_order_id)
         if not refs:
             continue
-        outcomes.append(await adapter.cancel_orders(refs, symbol=symbol))
+        try:
+            outcomes.append(await adapter.cancel_orders(refs, symbol=symbol))
+        except NotImplementedError:
+            raise
+        except Exception as exc:  # except-kind: money-decision
+            # One symbol's failure must not strand the rest: its refs are
+            # recorded unknown (the request may or may not have landed) and
+            # the remaining symbols are still cancelled this pass.
+            logger.error(
+                "Order cancel for symbol %s raised during the scoped STOPPED "
+                "sweep; recording its refs unknown and continuing",
+                symbol,
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "account_id": deployment.account_id,
+                        "symbol": symbol,
+                        "error": repr(exc),
+                    }
+                },
+            )
+            outcomes.append(ControlOutcome(unknown=tuple(sorted(refs))))
     if not outcomes:
         return ControlOutcome()
     return _merge_control_outcomes(outcomes)
@@ -4618,32 +4639,31 @@ async def _enforce_one_stopped_deployment_scoped(
     # money-safety action, and the remaining order is retried next tick. It
     # does gate the stamp - the deployment may still have something resting.
     cancel_ok = cancelled is not None and cancelled.complete
-    if cancel_error is not None:
-        pass  # already logged above
-    elif cancelled is None:
-        logger.error(
-            "Adapter cannot cancel named orders; closing this deployment's "
-            "positions anyway and keeping it unenforced",
-            extra={
-                "data": {
-                    "deployment_id": deployment_id,
-                    "adapter": type(adapter).__name__,
-                }
-            },
-        )
-    elif not cancel_ok:
-        logger.error(
-            "Order cancel was incomplete for the scoped STOPPED sweep; "
-            "closing this deployment's positions anyway and retrying the "
-            "cancel: %s",
-            cancelled.describe(),
-            extra={
-                "data": {
-                    "deployment_id": deployment_id,
-                    "account_id": deployment.account_id,
-                }
-            },
-        )
+    if cancel_error is None:
+        if cancelled is None:
+            logger.error(
+                "Adapter cannot cancel named orders; closing this deployment's "
+                "positions anyway and keeping it unenforced",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "adapter": type(adapter).__name__,
+                    }
+                },
+            )
+        elif not cancel_ok:
+            logger.error(
+                "Order cancel was incomplete for the scoped STOPPED sweep; "
+                "closing this deployment's positions anyway and retrying the "
+                "cancel: %s",
+                cancelled.describe(),
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "account_id": deployment.account_id,
+                    }
+                },
+            )
 
     # Resolve before closing: only positions whose opening orders all resolve
     # into this deployment's own entry signals may be closed. An unreadable

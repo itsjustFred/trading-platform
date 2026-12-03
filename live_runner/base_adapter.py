@@ -371,6 +371,10 @@ class ControlOutcome:
     sweep was complete. A partial sweep must be retried or escalated, never recorded as enforced.
     An empty sweep is complete (there was nothing to do), which is why the flag is not
     ``completed > 0``.
+
+    Every field except ``completed`` is a ``tuple[str, ...]`` outcome bucket;
+    ``_merge_control_outcomes`` folds them by field name, so a new bucket must
+    keep that shape to merge correctly.
     """
 
     completed: int = 0

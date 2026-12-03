@@ -2893,9 +2893,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             raw_id = getattr(position, "positionId", None)
             position_id = self._positive_int(raw_id)
             label = (
-                f"position:{position_id}"
+                f"position-id:{position_id}"
                 if position_id is not None
-                else f"position:{raw_id!r}"
+                else f"position-id:{raw_id!r}"
             )
             if position_id is None:
                 unresolved.append(f"{label}:unreadable-id")
@@ -2907,7 +2907,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     continue
                 openers = await self._position_opener_identities(orders)
             except Exception as exc:  # except-kind: money-decision
-                logger.warning(
+                logger.error(
                     "cTrader could not attribute position %s for the scoped "
                     "STOPPED sweep: %r",
                     position_id,
