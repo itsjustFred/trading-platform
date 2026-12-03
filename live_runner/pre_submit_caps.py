@@ -92,7 +92,10 @@ from live_runner.base_adapter import (
     validate_live_quote_prices,
 )
 from live_runner.exit_signals import is_exit_order, round_exit_qty_down
-from live_runner.pending_entries import is_pending_entry_signal
+from live_runner.pending_entries import (
+    is_pending_entry_signal,
+    pending_entry_spec,
+)
 from risk.live import entry_gate_settings, resolve_live_levels
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig, LiveSignal
@@ -685,9 +688,20 @@ async def enforce_pre_submit_caps(
 
     # #527: a pending entry fills at its resting level, not the quote —
     # the deviation cap does not apply to it (the level is meant to sit
-    # away from the market); the notional and leverage checks below price
-    # it at the level instead.
+    # away from the market). The notional and leverage caps below still
+    # bound CURRENT exposure: they price at the higher of the resting
+    # level and the live quote, so a level that has gone stale against
+    # the market cannot understate the order's notional.
     pending_entry = is_pending_entry_signal(signal.metadata)
+    pending_level: float | None = None
+    if pending_entry:
+        pending_spec = pending_entry_spec(signal.metadata)
+        if pending_spec is None:
+            await _fail(
+                "unresolved_pending_level",
+                "the signal is marked pending but its spec does not parse",
+            )
+        pending_level = pending_spec.level
 
     figures = await _verify_broker_facts(
         adapter=adapter,
@@ -702,7 +716,16 @@ async def enforce_pre_submit_caps(
         fail=_fail,
     )
     quote_price = float(figures["quote_price"])
-    cap_price = entry_price if pending_entry else quote_price
+    if pending_entry and pending_level is not None:
+        # Notional grows with price on either side, so the higher of the
+        # resting trigger and the live quote is the conservative bound:
+        # accurate for a limit filling at its level, and it catches a
+        # stop whose level the market has already run past.
+        cap_price = max(pending_level, quote_price)
+        figures["pending_entry_level"] = pending_level
+        figures["cap_price"] = cap_price
+    else:
+        cap_price = quote_price
     pip = float(figures["pip_value"])
     equity_value = float(figures["account_equity"])
     used_margin = figures["used_margin"]

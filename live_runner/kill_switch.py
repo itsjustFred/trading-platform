@@ -820,13 +820,21 @@ async def _cancel_pending_entry_orders(
         return True
     try:
         working = {str(order_id) for order_id in await adapter.working_order_ids()}
-    except Exception:  # except-kind: money-decision
+    except Exception as exc:  # except-kind: money-decision
+        # The sweep still retires every broker-acknowledged pending, but a
+        # row whose ack was lost is unprovable — report the halt unmet so
+        # the next tick retries the full narrowing instead of claiming clean.
+        logger.warning(
+            "Working-order list unreadable; pending-entry sweep narrowed to "
+            "broker-acknowledged rows and the halt stays unmet",
+            extra={"data": {"account_id": account_id, "error": str(exc)}},
+        )
         working = None
     by_symbol = pending_cancel_targets_by_symbol(orders, working)
     _attempted, clean = await sweep_pending_entry_cancels(
         account_id, adapter, by_symbol
     )
-    return clean
+    return clean and working is not None
 
 
 async def enforce_live_kill_switch(

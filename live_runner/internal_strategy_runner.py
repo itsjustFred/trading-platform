@@ -146,12 +146,12 @@ from live_runner.exit_signals import (
     exit_intent_metadata,
     is_exit_order,
 )
+from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.pending_entries import (
     PendingEntrySpec,
     is_pending_entry_signal,
     pending_entry_spec,
 )
-from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.promotion import (
     STRATEGY_PARAMETERS_KEY,
     deployment_signal_processor_name,
@@ -1064,12 +1064,14 @@ class InternalStrategyRunner:
                     str(deployment.id),
                     f"pending_expiry_malformed:{order.signal_id}",
                     "Persisted pending entry carries an unreadable expiry "
-                    "contract; it cannot be expired by rule",
+                    "contract; it cannot be expired by rule and is cancelled "
+                    "outright rather than left resting unmanaged",
                     deployment_id=str(deployment.id),
                     symbol=symbol,
                     signal_id=order.signal_id,
                     error=str(exc),
                 )
+                expired_refs |= self._pending_order_refs(order)
                 continue
             if spec is not None and self._pending_entry_expired(
                 spec, now=now, bar_seconds=bar_seconds
@@ -1938,6 +1940,23 @@ class InternalStrategyRunner:
                     }
                     expires_index = pending_spec[2]
                     bar_count_expiry: pd.Timestamp | None = None
+                    if expires_index is not None and expires_index <= position:
+                        # expiry_bars would be < 1 — a contract the gate's
+                        # parser refuses. Skip the entry cleanly instead of
+                        # emitting a signal that can only fail at submission.
+                        self._report_once(
+                            state_key[0],
+                            f"pending_expiry_before_signal:{_iso(open_time)}",
+                            "Internal strategy pending entry expires on or "
+                            "before its signal bar; the signal is skipped",
+                            deployment_id=state_key[0],
+                            symbol=symbol,
+                            bar_open=_iso(open_time),
+                            expires_index=expires_index,
+                            position=position,
+                            level="warning",
+                        )
+                        continue
                     if expires_index is not None:
                         expiry_bars = int(expires_index - position)
                         pending_metadata["pending_entry_expiry_bars"] = expiry_bars
@@ -1955,6 +1974,25 @@ class InternalStrategyRunner:
                         bar_count_expiry = open_time + pd.Timedelta(
                             seconds=(expiry_bars + 1) * bar_seconds
                         )
+                        if session_bound:
+                            # Documented divergence (#527): the bar-count
+                            # expiry runs on the nominal bar grid, so
+                            # session gaps are approximated, not counted —
+                            # surface it once per symbol instead of letting
+                            # live/backtest expiry parity silently differ.
+                            self._report_once(
+                                state_key[0],
+                                f"pending_bar_expiry_session:{symbol}",
+                                "Internal strategy pending entry uses a "
+                                "bar-count expiry on a session-bound "
+                                "symbol; the absolute expiry approximates "
+                                "session gaps on the nominal bar grid",
+                                level="warning",
+                                deployment_id=state_key[0],
+                                symbol=symbol,
+                                bar_open=_iso(open_time),
+                                expiry_bars=expiry_bars,
+                            )
                     expires_time = pending_spec[3]
                     explicit_expiry = (
                         pd.Timestamp(expires_time)

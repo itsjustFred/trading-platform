@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -5649,19 +5650,14 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         on better terms than the strategy asked.
         """
         digits = int(self._scale_for(symbol).price_digits)
-        tick = 10.0 ** -max(0, digits)
-        value = float(level)
+        tick = Decimal(1).scaleb(-max(0, digits))
+        value = Decimal(repr(float(level)))
         buy = str(action).strip().lower() == "buy"
         is_stop = str(order_type).strip().lower() == "stop"
-        quotient = value / tick
-        if buy == is_stop:
-            # buy stop / sell limit: round up (away from the market side the
-            # order must not improve on)
-            rounded = math.ceil(quotient - 1e-9) * tick
-        else:
-            # buy limit / sell stop: round down
-            rounded = math.floor(quotient + 1e-9) * tick
-        return float(round(rounded, max(0, digits) + 4))
+        # Non-aggressive: buy stop / sell limit round up, buy limit / sell
+        # stop round down — never earlier or better than the strategy asked.
+        rounding = ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+        return float(value.quantize(tick, rounding=rounding))
 
     async def _reconcile_state(self) -> Any:
         """The account's current orders and positions, from one call.

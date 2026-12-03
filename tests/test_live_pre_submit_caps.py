@@ -328,6 +328,93 @@ def test_price_deviation_uses_the_fill_side():
         )
 
 
+def _pending_signal(
+    deployment: LiveDeploymentConfig,
+    *,
+    level: float,
+    order_type: str = "limit",
+    action: str = "buy",
+) -> LiveSignal:
+    """A resting pending entry as the gate assembles it: ``entry_price`` is
+    the resolved level and ``pending_entry_level`` the resting trigger."""
+    return _signal(
+        deployment,
+        action=action,
+        metadata={
+            "entry_price": level,
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            "pending_entry_order_type": order_type,
+            "pending_entry_level": level,
+        },
+    )
+
+
+def test_pending_entry_skips_deviation_but_prices_caps_at_quote():
+    # #527 review: a buy limit resting at 90 while the ask is 100 deviates
+    # 10% — far past the 2% deviation cap, which does not apply to a
+    # resting level. The notional cap still bounds CURRENT exposure at the
+    # higher of level and quote: 100 * 100 * 1.0 = 10_000 > 0.095 *
+    # 100_000 = 9_500, so the order is refused even though pricing at the
+    # stale level (9_000) would have passed.
+    deployment = _deployment(pre_submit_max_notional_equity_fraction=0.095)
+    broker = _Broker(
+        quote=LiveQuote(
+            bid=100.0, ask=100.0, timestamp=datetime.now(timezone.utc), source="test"
+        )
+    )
+    with pytest.raises(PreSubmitCapViolation, match="notional_cap"):
+        _run(
+            enforce_pre_submit_caps(
+                broker,
+                deployment,
+                _pending_signal(deployment, level=90.0),
+                qty=100.0,
+                risk_config=_risk_config(),
+            )
+        )
+
+
+def test_pending_entry_prices_caps_at_level_when_it_is_higher():
+    # A buy stop resting at 110 with the ask at 100 fills nearer 110 than
+    # 100: 90 * 110 * 1.0 = 9_900 > 9_500 refuses, where quote pricing
+    # (9_000) would have passed — the level side of the bound is real.
+    deployment = _deployment(pre_submit_max_notional_equity_fraction=0.095)
+    broker = _Broker(
+        quote=LiveQuote(
+            bid=100.0, ask=100.0, timestamp=datetime.now(timezone.utc), source="test"
+        )
+    )
+    with pytest.raises(PreSubmitCapViolation, match="notional_cap"):
+        _run(
+            enforce_pre_submit_caps(
+                broker,
+                deployment,
+                _pending_signal(deployment, level=110.0, order_type="stop"),
+                qty=90.0,
+                risk_config=_risk_config(),
+            )
+        )
+
+
+def test_pending_entry_within_caps_passes():
+    deployment = _deployment(pre_submit_max_notional_equity_fraction=0.095)
+    broker = _Broker(
+        quote=LiveQuote(
+            bid=100.0, ask=100.0, timestamp=datetime.now(timezone.utc), source="test"
+        )
+    )
+    _run(
+        enforce_pre_submit_caps(
+            broker,
+            deployment,
+            _pending_signal(deployment, level=90.0),
+            qty=50.0,
+            risk_config=_risk_config(),
+        )
+    )
+
+
 def test_stop_risk_multiple_refuses():
     # 500 * |100 - 95| * 1.0 = 2500 at the stop; configured risk is 0.01 *
     # 100_000 = 1000, so the 2.0x cap is 2000.

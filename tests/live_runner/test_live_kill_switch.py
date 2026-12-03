@@ -527,6 +527,20 @@ def test_entries_mode_touches_the_broker_not_at_all(
     assert report.unmet == ()
 
 
+def _persist_halted_pending(database, deployment, account: str) -> str:
+    """A persisted, broker-acknowledged resting pending entry row."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id=account,
+        action="buy",
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        broker_order_id="bo-pending",
+    )
+
+
 def test_entries_mode_cancels_resting_pending_entries(
     isolated_db_sandbox, account
 ) -> None:
@@ -534,30 +548,11 @@ def test_entries_mode_cancels_resting_pending_entries(
     the gate, but a pending entry resting from before the halt IS new
     exposure — the sweep cancels it by name while leaving every other
     working order alone."""
-    from tests.builders import make_live_signal
-    from tests.conftest import seed_live_deployments
     from tests.helpers.adapter import PendingCancelRecordingAdapter
 
     database, _engine, _data_dir = isolated_db_sandbox
     deployment = _deployment(account)
-    seed_live_deployments(database, [str(deployment.id)], account_id=account)
-    signal = make_live_signal(
-        id=uuid.uuid4(),
-        deployment_id=str(deployment.id),
-        symbol="AAPL",
-        action="buy",  # type: ignore[arg-type]
-        theoretical_price=99.0,
-        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
-        metadata={
-            "idempotency_key": uuid.uuid4().hex,
-            "broker_order_id": "bo-pending",
-            "pending_entry_order_type": "stop",
-            "pending_entry_level": 99.0,
-        },
-    )
-    signal_id, created = database.save_live_signal(signal)
-    assert created
-    assert database.set_live_signal_broker_order_id(signal_id, "bo-pending")
+    signal_id = _persist_halted_pending(database, deployment, account)
 
     adapter = PendingCancelRecordingAdapter(
         {signal_id, "bo-pending", "other-working"}
@@ -577,6 +572,42 @@ def test_entries_mode_cancels_resting_pending_entries(
     assert adapter.cancelled == [{signal_id, "bo-pending"}]
     assert "other-working" in adapter.working, "unrelated orders were touched"
     assert report.swept == (account,)
+
+
+def test_entries_mode_unreadable_working_list_stays_unmet(
+    isolated_db_sandbox, account
+) -> None:
+    """Without the broker's working-order list a pending whose ack was lost
+    is unprovable: the sweep still cancels what it can but the halt is NOT
+    reported clean — the next tick retries the full narrowing."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _deployment(account)
+    signal_id = _persist_halted_pending(database, deployment, account)
+
+    class _NoWorkingList(PendingCancelRecordingAdapter):
+        async def working_order_ids(self) -> set[str]:
+            raise RuntimeError("working orders endpoint unavailable")
+
+    adapter = _NoWorkingList({signal_id, "bo-pending"})
+
+    set_live_kill_switch(account, "entries", actor="operator")
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {account: adapter},
+            [account],
+            state=read_kill_switch_state(),
+            deployments=[deployment],
+        )
+    )
+
+    # The broker-acked row was still cancelled by name...
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    # ...but the halt is not claimed clean while the working list is down.
+    assert report.swept == ()
+    assert report.unmet == (account,)
 
 
 def test_entries_mode_without_deployments_sweeps_nothing(

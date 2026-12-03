@@ -18,7 +18,10 @@ is SL/TP-shaped and would trip the N08 ``unknown_level_keys`` refusal, and
 The pending *level* is therefore carried twice on purpose — as the resolved
 entry (``theoretical_price`` / ``metadata["entry_price"]`` after the gate
 assembles the order) and as ``pending_entry_level`` so the adapter never has
-to guess which price the order rests at. The gate refuses a mismatch.
+to guess which price the order rests at. The gate enforces
+``math.isclose(spec.level, entry_price, abs_tol=1e-9)`` and refuses the
+order on any mismatch — the duplication is a cross-check, not a
+redundancy.
 
 Metadata shape (all keys optional except the first two, which appear
 together):

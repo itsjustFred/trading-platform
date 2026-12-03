@@ -3984,6 +3984,72 @@ def test_pending_entry_within_expiry_window_stays_resting(
     assert adapter.cancelled == []
 
 
+def test_malformed_pending_entry_is_cancelled_not_left_resting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A persisted pending whose contract cannot be parsed can never be
+    expired by rule — the sweep cancels it outright rather than leaving it
+    resting unmanaged forever (#562 review)."""
+
+    def flat_strategy(df: pd.DataFrame, params: dict[str, Any]):
+        return (
+            pd.Series(False, index=df.index),
+            pd.Series(False, index=df.index),
+            {},
+            [],
+        )
+
+    # expiry_bars=0 violates the >= 1 contract: pending_entry_spec raises.
+    resting = _pending_order(
+        metadata={
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 0,
+        }
+    )
+    _patch_pending_ledger(monkeypatch, [resting])
+    adapter = _resting_adapter([resting])
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(flat_strategy))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert adapter.cancelled == [({"old-sig", "old-bo"}, "AAPL")]
+
+
+def test_pending_entry_expiring_on_signal_bar_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``expires_index <= position`` would write ``expiry_bars < 1`` — a
+    contract the gate's parser refuses. The runner skips the entry cleanly
+    instead of emitting a signal that can only fail at submission."""
+    from runner.engine_pkg.orders import OrderType
+    from runner.engine_pkg.trading_engine import TradeEngine
+
+    def flat_spec(self, row, i):
+        return (OrderType.STOP, 105.0, i, None)  # expires_index == position
+
+    monkeypatch.setattr(TradeEngine, "_entry_order_spec", flat_spec)
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_pending_entry_strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+
+
 # ── G01: NotImplementedError capability branches ────────────────────────────
 
 

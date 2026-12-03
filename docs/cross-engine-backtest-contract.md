@@ -192,8 +192,10 @@ sweeps expiry on every evaluation pass — wall-clock expiry even without a
 new bar. An `exits` signal retires resting pendings created on earlier bars
 via the same unfilled-entry cancel path as #382. Restart-safe: pending
 entries persist as ordinary unfilled `live_signals` rows, so the working-
-order narrowing, open-entry caps and kill-switch `cancel_open_orders` cover
-them with no special casing.
+order narrowing, open-entry caps and kill-switch sweeps cover them — an
+`entries`-mode halt cancels them by name via the dedicated pending-entry
+sweep, and the `orders`/`flatten` `cancel_open_orders` sweeps see their
+refs like any other working order.
 
 ### Protective exits (stop-loss / take-profit)
 

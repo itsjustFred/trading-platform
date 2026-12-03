@@ -51,6 +51,7 @@ from live_runner import daemon
 from live_runner.pending_entries import (
     PENDING_ENTRY_LEVEL_KEY,
     PENDING_ENTRY_METADATA_KEYS,
+    PendingEntrySpec,
 )
 
 if TYPE_CHECKING:
@@ -142,6 +143,11 @@ class EntryGate:
         self._metadata: dict[str, Any] = dict(signal.metadata or {})
         self._pending_market_substitution: dict[str, Any] | None = None
         self._quote_metadata: dict[str, Any] = {}
+        # #527: ``_step_pending_entry`` parses the spec once and remembers
+        # both it and the tick-rounded resting level; ``_step_entry_deviation``
+        # reuses them so the quote record persists the level actually sent.
+        self._pending_spec: PendingEntrySpec | None = None
+        self._pending_level: float | None = None
 
     # ── check(): the pre_broker phase ────────────────────────────────────────
     #
@@ -497,6 +503,7 @@ class EntryGate:
         spec = daemon.pending_entry_spec(self._metadata)
         if spec is None:
             return
+        self._pending_spec = spec
         if not math.isclose(
             spec.level, float(self._entry_price), rel_tol=0.0, abs_tol=1e-9
         ):
@@ -525,6 +532,7 @@ class EntryGate:
             action=self.signal.action,
             level=spec.level,
         )
+        self._pending_level = rounded_level
         if rounded_level != spec.level:
             self._metadata[PENDING_ENTRY_LEVEL_KEY] = rounded_level
 
@@ -553,19 +561,23 @@ class EntryGate:
         # quote request.
         stop_loss = self._stop_loss
         assert stop_loss is not None  # the SL/TP guard refused without it
-        pending = daemon.pending_entry_spec(self._metadata)
+        pending = self._pending_spec
         if pending is not None:
             # #527: the deviation-vs-entry rule is meaningless for a
             # resting level — the trigger is meant to sit away from the
             # market. The freshness-checked quote still proves the feed
-            # the order will fill against is live.
+            # the order will fill against is live. The quote record carries
+            # the TICK-ROUNDED level ``_step_pending_entry`` settled on —
+            # the one the adapter submits — not the strategy's raw level.
+            level = self._pending_level
+            assert level is not None  # set together with the spec
             self._quote_metadata = await daemon._check_pending_entry_quote(
                 self.adapter,
                 self.deployment,
                 self.signal,
-                pending_level=pending.level,
+                pending_level=level,
             )
-            self._maybe_mark_pending_market_substitution(pending)
+            self._maybe_mark_pending_market_substitution(pending, level)
             if self._pending_market_substitution is None:
                 return
             # A crossed stop becomes a MARKET entry (decision d): it must
@@ -581,7 +593,9 @@ class EntryGate:
             take_profit=self._take_profit,
         )
 
-    def _maybe_mark_pending_market_substitution(self, pending: Any) -> None:
+    def _maybe_mark_pending_market_substitution(
+        self, pending: PendingEntrySpec, level: float
+    ) -> None:
         """#527 review (decision d): a stop already crossed at placement.
 
         A buy stop at or below the current ask — or a sell stop at or above
@@ -603,15 +617,13 @@ class EntryGate:
         except (TypeError, ValueError):
             return
         buy = str(self.signal.action or "").strip().lower() == "buy"
-        crossed = (
-            pending.level <= ask_f if buy else pending.level >= bid_f
-        )
+        crossed = level <= ask_f if buy else level >= bid_f
         if not crossed:
             return
         self._pending_market_substitution = {
             "pending_entry_substitution": "stop_level_already_crossed",
             "pending_entry_substituted_order_type": pending.order_type,
-            "pending_entry_substituted_level": pending.level,
+            "pending_entry_substituted_level": level,
         }
         daemon.logger.warning(
             "Pending stop entry level already crossed at placement; "
@@ -621,7 +633,7 @@ class EntryGate:
                     "deployment_id": str(self.deployment.id),
                     "symbol": self.signal.symbol,
                     "action": self.signal.action,
-                    "pending_level": pending.level,
+                    "pending_level": level,
                     "entry_quote_bid": bid_f,
                     "entry_quote_ask": ask_f,
                 }
