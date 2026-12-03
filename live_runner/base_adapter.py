@@ -466,6 +466,23 @@ class InstrumentSpec:
 
 
 @dataclass(frozen=True)
+class OwnedPositionsResolution:
+    """Attribution of the account's open positions to a set of entry signals (#422).
+
+    ``owned_position_ids`` are the positions whose opening orders all resolve
+    into the caller's entry-signal set - exclusively the caller's, so closing
+    them cannot touch a sibling deployment's exposure. ``unresolved`` names
+    positions that could not be proven foreign-or-owned: an unreadable order
+    list, an opener no persisted signal claims alongside an owned one, or no
+    opening order at all. Positions proven to belong to other signals are
+    absent from both - they are simply not ours.
+    """
+
+    owned_position_ids: tuple[int, ...]
+    unresolved: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ProtectiveStop:
     """One working broker-side stop order that protects an open position.
 
@@ -885,6 +902,35 @@ class BaseLiveAdapter(ABC):
         Raises NotImplementedError when the broker cannot do this.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot close positions")
+
+    async def resolve_owned_positions(
+        self, owned_entry_signal_ids: Collection[str]
+    ) -> OwnedPositionsResolution:
+        """Attribute every open position to ``owned_entry_signal_ids`` or not (#422).
+
+        The scoped-STOPPED counterpart of :meth:`resolve_exit_position_target`:
+        instead of pinning one lot it classifies the whole book, so a stopped
+        deployment on a shared hedging account can close exactly its own
+        positions. A position is owned only when every opening order resolves
+        into the given signal set - the same exclusive-opener rule the exit
+        resolver applies, never "by symbol". Raises NotImplementedError when
+        the broker cannot attribute positions to entry signals.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot attribute positions to signals"
+        )
+
+    async def close_positions(self, position_ids: Collection[int]) -> ControlOutcome:
+        """Close exactly the named open positions at market.
+
+        The scoped counterpart of :meth:`close_all_positions`: every other
+        position on the account is untouched. A requested id that is not an
+        open position is already flat and is skipped, not reported. Raises
+        NotImplementedError when the broker cannot close a named subset.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot close named positions"
+        )
 
     async def cancel_orphaned_protections(self) -> ControlOutcome:
         """Cancel position-protection orders whose position no longer exists.

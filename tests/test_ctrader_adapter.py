@@ -6596,3 +6596,175 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
     with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
         asyncio.run(submission)
     assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+# ── #422: scoped STOPPED enforcement on a shared hedged account ──────────────
+#
+# ``resolve_owned_positions`` classifies the whole open book with the same
+# exclusive-opener rule ``resolve_exit_position_target`` applies (#382/#550):
+# a position is this deployment's only when EVERY opening order resolves into
+# its entry-signal set. ``close_positions`` then closes exactly those ids -
+# never "by symbol", never the sibling's.
+
+
+def test_resolve_owned_positions_marks_only_exclusive_openers_owned(
+    monkeypatch,
+) -> None:
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),
+            _open_position(position_id=11, volume=600),
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a)),
+            11: _position_orders(_position_order(101, b)),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ()
+
+
+def test_resolve_owned_positions_unproven_positions_are_outstanding(
+    monkeypatch,
+) -> None:
+    """Mixed, unreadable and opener-less positions block the stamp; foreign
+    and unattributed-only positions are simply not ours."""
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),   # openers {a, b}
+            _open_position(position_id=11, volume=500),   # openers {a, manual}
+            _open_position(position_id=12, volume=500),   # opener {b} - foreign
+            _open_position(position_id=13, volume=500),   # opener manual only
+            _open_position(position_id=14, volume=500),   # order list unreadable
+            _open_position(position_id=15, volume=500),   # no orders at all
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a), _position_order(101, b)),
+            11: _position_orders(_position_order(100, a), _position_order(101, "manual")),
+            12: _position_orders(_position_order(100, b)),
+            13: _position_orders(_position_order(100, "manual")),
+            14: None,
+            15: _position_orders(),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == ()
+    assert set(resolution.unresolved) == {
+        "position:10:openers-not-exclusive",
+        "position:11:openers-not-exclusive",
+        "position:14:order-list-unreadable",
+        "position:15:no-opening-order",
+    }
+
+
+def test_resolve_owned_positions_scale_in_same_signal_is_owned(
+    monkeypatch,
+) -> None:
+    """Two opening orders of the SAME entry signal are one lot's scale-in,
+    not a shared position - the exclusivity set stays ``{a}``."""
+    import uuid as _uuid
+
+    a = str(_uuid.uuid4())
+    adapter = _positions_adapter([_open_position(position_id=10, volume=500)])
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(
+                _position_order(100, a), _position_order(101, a)
+            )
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ()
+
+
+def test_resolve_owned_positions_unreadable_book_raises() -> None:
+    """An unreadable position book closes nothing: the error propagates."""
+    adapter = _positions_adapter([])
+
+    async def _explode():
+        raise RuntimeError("reconcile failed")
+
+    adapter._fetch_open_positions = _explode
+
+    with pytest.raises(RuntimeError, match="reconcile failed"):
+        asyncio.run(adapter.resolve_owned_positions({"a-signal"}))
+
+
+def _close_positions_adapter(positions):
+    adapter = _positions_adapter(positions)
+    adapter._ProtoOAClosePositionReq = SimpleNamespace
+    sent: list = []
+
+    async def _send(request, **kwargs):
+        sent.append(request)
+        return SimpleNamespace()
+
+    adapter._send_request_with_refresh_retry = _send
+    return adapter, sent
+
+
+def test_close_positions_closes_only_the_named_positions() -> None:
+    """Only the requested ids get a ClosePositionReq; the rest are untouched."""
+    adapter, sent = _close_positions_adapter(
+        [
+            _open_position(position_id=10, volume=5000),
+            _open_position(position_id=11, volume=6000),
+            _open_position(position_id=12, volume=7000),
+        ]
+    )
+
+    outcome = asyncio.run(adapter.close_positions([10, 12]))
+
+    assert outcome.complete
+    assert outcome.completed == 2
+    assert [(req.positionId, req.volume) for req in sent] == [(10, 5000), (12, 7000)]
+
+
+def test_close_positions_skips_ids_that_are_already_flat() -> None:
+    """A position closed between resolution and the sweep is not outstanding."""
+    adapter, sent = _close_positions_adapter([_open_position(position_id=10)])
+
+    outcome = asyncio.run(adapter.close_positions([10, 99]))
+
+    assert outcome.complete
+    assert outcome.completed == 1
+    assert [req.positionId for req in sent] == [10]
+
+
+def test_close_positions_reports_unusable_ids_as_unidentified() -> None:
+    adapter, sent = _close_positions_adapter([_open_position(position_id=10)])
+
+    outcome = asyncio.run(adapter.close_positions([0, -3, "junk", True]))
+
+    assert outcome.complete is False
+    assert outcome.unidentified == (
+        "position-id:0",
+        "position-id:-3",
+        "position-id:'junk'",
+        "position-id:True",
+    )
+    assert sent == []

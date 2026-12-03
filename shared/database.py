@@ -4729,6 +4729,60 @@ def list_live_deployment_unfilled_entry_order_refs(
     return refs
 
 
+def list_live_deployment_signal_symbols(deployment_id: str) -> set[str]:
+    """Every upper-cased symbol the deployment has a persisted signal for.
+
+    Wider than ``deployment.symbols``: a symbol removed from the config after
+    signals were persisted still has orders the STOPPED sweeps must find
+    (#422).
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the signal symbols")
+    init_db()
+    with get_session() as session:
+        rows = session.exec(
+            select(func.distinct(func.upper(LiveSignalModel.symbol))).where(
+                LiveSignalModel.deployment_id == normalized_deployment_id
+            )
+        ).all()
+    return {str(symbol).strip().upper() for symbol in rows if str(symbol or "").strip()}
+
+
+def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
+    """Every entry signal id the deployment ever persisted (#422).
+
+    The set a hedged position's opening orders can resolve into: exits
+    (``exit_only`` metadata) and broker-side closes are excluded with the
+    same predicate :func:`list_live_deployment_unfilled_entry_order_refs`
+    uses. Filled-and-closed entries are included on purpose - a position the
+    ledger thinks is flat can still be open at the broker, and its opener is
+    still this deployment's.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the entry signal ids")
+    init_db()
+    with get_session() as session:
+        signal_rows = session.exec(
+            select(
+                LiveSignalModel.id,
+                LiveSignalModel.source,
+                LiveSignalModel.metadata_json,
+            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+        ).all()
+    ids: set[str] = set()
+    for signal_id, source, metadata in signal_rows:
+        metadata_dict = metadata if isinstance(metadata, dict) else {}
+        if (
+            is_exit_only_signal_metadata(metadata_dict)
+            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
+        ):
+            continue
+        ids.add(str(signal_id))
+    return ids
+
+
 def list_live_deployment_open_entry_counts_by_symbol(
     deployment_id: str,
     working_order_ids: Collection[str] | None = None,

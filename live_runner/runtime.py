@@ -62,6 +62,11 @@ class DaemonRuntime:
 
     def __init__(self, *, shutdown: ShutdownCoordinator | None = None) -> None:
         self.pending_cancel_passes: dict[str, int] = {}
+        # Deployment ids that already emitted the shared-account STOPPED
+        # refusal this episode (#422): the refusal is permanent until the
+        # account proves hedged, so the ERROR logs once per STOPPED episode
+        # instead of every tick.
+        self.shared_account_stop_refusals: set[str] = set()
         self.ctrader_auth_blocked_accounts: set[str] = set()
         self.ctrader_auth_blocked_reasons: dict[str, str] = {}
         self.ctrader_account_credential_signatures: dict[str, str] = {}
@@ -128,6 +133,19 @@ class DaemonRuntime:
         for deployment_id in list(self.pending_cancel_passes):
             if deployment_id not in deployment_ids:
                 del self.pending_cancel_passes[deployment_id]
+
+    def drop_shared_account_stop_refusals_except(
+        self, deployment_ids: set[str]
+    ) -> None:
+        """Forget refusal alerts for deployments that are no longer STOPPED.
+
+        Same episode rule as :meth:`drop_pending_cancel_passes_except`: a
+        deployment that left STOPPED (or was deleted) must get a fresh ERROR
+        if it is stopped again on the same unproven account.
+        """
+        for deployment_id in list(self.shared_account_stop_refusals):
+            if deployment_id not in deployment_ids:
+                self.shared_account_stop_refusals.discard(deployment_id)
 
     # -- exit locks -------------------------------------------------------------
 

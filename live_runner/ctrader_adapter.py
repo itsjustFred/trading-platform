@@ -41,6 +41,7 @@ from live_runner.base_adapter import (
     InstrumentSpec,
     LivePipValue,
     LiveQuote,
+    OwnedPositionsResolution,
     coerce_positive_live_qty,
     commission_from_signed_cash_flow,
     is_unbounded_tp,
@@ -2812,20 +2813,114 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     "cannot resolve the exit target for "
                     f"{wanted} on {upper}."
                 )
-            openers: set[str] = set()
-            for index, order in enumerate(getattr(orders, "order", []) or []):
-                if bool(getattr(order, "closingOrder", False)):
-                    continue
-                signal_id = await self._signal_id_for_position_order(order)
-                if signal_id:
-                    openers.add(signal_id)
-                else:
-                    # An opener this build cannot attribute still counts: it
-                    # is proof the position is NOT exclusively ``wanted``'s.
-                    openers.add(f"__unresolved_opener__{index}")
+            openers = await self._position_opener_identities(orders)
             if openers == {wanted}:
                 matches.append(position_id)
         return matches
+
+    async def _position_opener_identities(self, orders: Any) -> set[str]:
+        """The distinct opener identities in one position's order list.
+
+        Persisted entry-signal ids where an order resolves; an
+        ``__unresolved_opener__<index>`` marker where it does not - so a
+        position shared with an unattributed opener never counts as
+        exclusively one entry's (#382, #550, #422).
+        """
+        openers: set[str] = set()
+        for index, order in enumerate(getattr(orders, "order", []) or []):
+            if bool(getattr(order, "closingOrder", False)):
+                continue
+            signal_id = await self._signal_id_for_position_order(order)
+            if signal_id:
+                openers.add(signal_id)
+            else:
+                # An opener this build cannot attribute still counts: it is
+                # proof the position is NOT exclusively one entry's.
+                openers.add(f"__unresolved_opener__{index}")
+        return openers
+
+    async def resolve_owned_positions(
+        self, owned_entry_signal_ids: Collection[str]
+    ) -> OwnedPositionsResolution:
+        """Attribute every open position to ``owned_entry_signal_ids`` (#422).
+
+        The scoped-STOPPED counterpart of :meth:`resolve_exit_position_target`:
+        instead of pinning one lot it classifies the whole book with the same
+        exclusive-opener rule, so a stopped deployment on a shared hedging
+        account can close exactly its own positions. A position is owned only
+        when every opening order resolves into the given signal set - never
+        "by symbol". A position whose order list cannot be read, that has no
+        opening order, or that mixes an owned opener with anything else lands
+        in ``unresolved``; one provably opened only by other signals is simply
+        not ours. An unreadable book raises: nothing may be closed.
+        """
+        owned = {
+            str(signal_id).strip()
+            for signal_id in owned_entry_signal_ids
+            if str(signal_id or "").strip()
+        }
+        positions = await self._fetch_open_positions()
+        # Refresh the volume map ``_position_orders_for_exit_target`` validates
+        # its cache against, from this same snapshot, so exclusivity can never
+        # be proven from a stale read.
+        volumes: dict[int, int] = {}
+        for position in positions:
+            position_id = self._positive_int(getattr(position, "positionId", 0))
+            trade_data = getattr(position, "tradeData", None)
+            volume = (
+                self._positive_int(getattr(trade_data, "volume", 0))
+                if trade_data is not None
+                else None
+            )
+            if position_id is not None and volume is not None:
+                volumes[position_id] = volume
+        self._position_volumes = volumes
+        owned_ids: list[int] = []
+        unresolved: list[str] = []
+        for position in positions:
+            raw_id = getattr(position, "positionId", None)
+            position_id = self._positive_int(raw_id)
+            label = (
+                f"position:{position_id}"
+                if position_id is not None
+                else f"position:{raw_id!r}"
+            )
+            if position_id is None:
+                unresolved.append(f"{label}:unreadable-id")
+                continue
+            try:
+                orders = await self._position_orders_for_exit_target(position_id)
+                if orders is None:
+                    unresolved.append(f"{label}:order-list-unreadable")
+                    continue
+                openers = await self._position_opener_identities(orders)
+            except Exception as exc:  # except-kind: money-decision
+                logger.warning(
+                    "cTrader could not attribute position %s for the scoped "
+                    "STOPPED sweep: %r",
+                    position_id,
+                    exc,
+                )
+                unresolved.append(f"{label}:order-list-error")
+                continue
+            resolved = {
+                opener
+                for opener in openers
+                if not opener.startswith("__unresolved_opener__")
+            }
+            has_unattributed_opener = len(resolved) != len(openers)
+            if not openers:
+                unresolved.append(f"{label}:no-opening-order")
+            elif resolved & owned:
+                if resolved <= owned and not has_unattributed_opener:
+                    owned_ids.append(position_id)
+                else:
+                    unresolved.append(f"{label}:openers-not-exclusive")
+            # else: every opener resolved to a signal outside the owned set -
+            # provably not this deployment's, so it is skipped entirely.
+        return OwnedPositionsResolution(
+            owned_position_ids=tuple(owned_ids), unresolved=tuple(unresolved)
+        )
 
     def _requested_exit_position_id(self, metadata: Mapping[str, Any]) -> int | None:
         raw_position_id = metadata.get("position_id")
@@ -6321,6 +6416,69 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             unknown=tuple(unknown),
         )
 
+    async def _close_position_proto(self, position: Any) -> tuple[str, str]:
+        """Close one open position proto at market.
+
+        Returns ``("closed", position_id)`` on broker acceptance, else
+        ``(bucket, label)`` with bucket ``unidentified``/``failed``/``unknown``
+        - the same buckets and labels :meth:`close_all_positions` reports, so
+        a scoped close cannot drift from the flatten's honesty rules.
+        """
+        # `positionId` and `volume` are protobuf int64 fields: the string form cannot be
+        # assigned, a float raises TypeError, and an unset volume serializes as 0, which
+        # cTrader rejects instead of closing.
+        position_id = self._positive_int(getattr(position, "positionId", 0))
+        if position_id is None:
+            return "unidentified", f"position:{getattr(position, 'positionId', None)!r}"
+        trade_data = getattr(position, "tradeData", None)
+        try:
+            raw_volume = (
+                parse_optional(getattr(trade_data, "volume", None))
+                if trade_data is not None
+                else None
+            )
+        except ValueError:
+            # An unreadable volume is unidentified, not a zero: reporting it
+            # keeps the flatten honest instead of closing nothing silently.
+            raw_volume = None
+        volume = self._positive_int(raw_volume)
+        if volume is None:
+            return "unidentified", f"position:{position_id}:volume"
+        close_req = self._ProtoOAClosePositionReq()
+        close_req.ctidTraderAccountId = self.ctid_trader_account_id
+        close_req.positionId = position_id
+        close_req.volume = volume
+        try:
+            response = await self._send_request_with_refresh_retry(
+                close_req, timeout_seconds=15
+            )
+            self._raise_for_refused_control_response(response)
+        except CTraderApiError as exc:
+            # Narrow on purpose: a terminal auth failure is a RuntimeError,
+            # not a CTraderApiError, and still aborts the flatten.
+            self._raise_terminal_auth_from_api_error(exc)
+            logger.warning(
+                "cTrader refused to close position %s: %s. Continuing - the "
+                "remaining positions are still open.",
+                position_id,
+                exc,
+            )
+            return "failed", str(position_id)
+        except CTraderUnknownOutcomeError as exc:
+            # The close answer cannot be classified: the position may or
+            # may not be closed. Record it unknown - never done, never
+            # refused - and keep flattening: a position left open because
+            # an earlier answer was unreadable is the unsafe direction.
+            logger.warning(
+                "cTrader close of position %s returned an execution event "
+                "whose outcome cannot be classified: %s. Recording it "
+                "unknown and continuing.",
+                position_id,
+                exc,
+            )
+            return "unknown", str(position_id)
+        return "closed", str(position_id)
+
     async def close_all_positions(self) -> ControlOutcome:
         """Flatten every open position for this cTrader account, at market.
 
@@ -6336,64 +6494,66 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         failed: list[str] = []
         unknown: list[str] = []
         for position in positions:
-            # `positionId` and `volume` are protobuf int64 fields: the string form cannot be
-            # assigned, a float raises TypeError, and an unset volume serializes as 0, which
-            # cTrader rejects instead of closing.
-            position_id = self._positive_int(getattr(position, "positionId", 0))
+            bucket, label = await self._close_position_proto(position)
+            if bucket == "closed":
+                closed += 1
+            elif bucket == "unidentified":
+                unidentified.append(label)
+            elif bucket == "failed":
+                failed.append(label)
+            else:
+                unknown.append(label)
+        return ControlOutcome(
+            completed=closed,
+            unidentified=tuple(unidentified),
+            failed=tuple(failed),
+            unknown=tuple(unknown),
+        )
+
+    async def close_positions(self, position_ids: Collection[int]) -> ControlOutcome:
+        """Close exactly the named open positions at market (#422).
+
+        The scoped counterpart of :meth:`close_all_positions`: every other
+        position on the account is untouched. A requested id that is not an
+        open position is already flat - it is skipped, not reported, because
+        there is nothing left to do. An id that cannot name a position at all
+        is reported unidentified rather than silently dropped.
+        """
+        wanted: dict[int, None] = {}
+        unidentified: list[str] = []
+        for raw in position_ids:
+            position_id = (
+                self._positive_int(raw) if not isinstance(raw, bool) else None
+            )
             if position_id is None:
-                unidentified.append(f"position:{getattr(position, 'positionId', None)!r}")
+                unidentified.append(f"position-id:{raw!r}")
+            else:
+                wanted[position_id] = None
+        positions = await self._fetch_open_positions()
+        open_by_id: dict[int, Any] = {}
+        for position in positions:
+            position_id = self._positive_int(getattr(position, "positionId", 0))
+            if position_id is not None:
+                open_by_id[position_id] = position
+        closed = 0
+        failed: list[str] = []
+        unknown: list[str] = []
+        for position_id in sorted(wanted):
+            position = open_by_id.get(position_id)
+            if position is None:
+                # Already flat - a close between the caller's resolution and
+                # this sweep (a sibling's exit, a broker SL/TP) left nothing
+                # outstanding for this id.
                 continue
-            trade_data = getattr(position, "tradeData", None)
-            try:
-                raw_volume = (
-                    parse_optional(getattr(trade_data, "volume", None))
-                    if trade_data is not None
-                    else None
-                )
-            except ValueError:
-                # An unreadable volume is unidentified, not a zero: reporting it
-                # keeps the flatten honest instead of closing nothing silently.
-                raw_volume = None
-            volume = self._positive_int(raw_volume)
-            if volume is None:
-                unidentified.append(f"position:{position_id}:volume")
-                continue
-            close_req = self._ProtoOAClosePositionReq()
-            close_req.ctidTraderAccountId = self.ctid_trader_account_id
-            close_req.positionId = position_id
-            close_req.volume = volume
-            try:
-                response = await self._send_request_with_refresh_retry(
-                    close_req, timeout_seconds=15
-                )
-                self._raise_for_refused_control_response(response)
-            except CTraderApiError as exc:
-                # Narrow on purpose: a terminal auth failure is a RuntimeError,
-                # not a CTraderApiError, and still aborts the flatten.
-                self._raise_terminal_auth_from_api_error(exc)
-                failed.append(str(position_id))
-                logger.warning(
-                    "cTrader refused to close position %s: %s. Continuing the flatten - the "
-                    "remaining positions are still open.",
-                    position_id,
-                    exc,
-                )
-                continue
-            except CTraderUnknownOutcomeError as exc:
-                # The close answer cannot be classified: the position may or
-                # may not be closed. Record it unknown - never done, never
-                # refused - and keep flattening: a position left open because
-                # an earlier answer was unreadable is the unsafe direction.
-                unknown.append(str(position_id))
-                logger.warning(
-                    "cTrader close of position %s returned an execution event "
-                    "whose outcome cannot be classified: %s. Recording it "
-                    "unknown and continuing the flatten.",
-                    position_id,
-                    exc,
-                )
-                continue
-            closed += 1
+            bucket, label = await self._close_position_proto(position)
+            if bucket == "closed":
+                closed += 1
+            elif bucket == "unidentified":
+                unidentified.append(label)
+            elif bucket == "failed":
+                failed.append(label)
+            else:
+                unknown.append(label)
         return ControlOutcome(
             completed=closed,
             unidentified=tuple(unidentified),
