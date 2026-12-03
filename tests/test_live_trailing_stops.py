@@ -1177,7 +1177,9 @@ def test_prepared_order_keeps_the_trailing_config_that_gets_persisted() -> None:
 
     class _SizingAdapter(_NoAmendAdapter):
         supports_stop_amendment = True  # type: ignore[assignment]
-        demo = True  # promotion gate (#165): provably demo, so the gate passes through
+        # promotion gate (#165): provably demo through the broker's declared
+        # flag (``broker_name`` is "alpaca", whose preflight field is ``paper``).
+        paper = True
 
         def supports_market_data_timeframe(self, timeframe: str) -> bool:
             return True
