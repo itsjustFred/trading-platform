@@ -115,8 +115,9 @@ _RUN_OK = "symbol: EURUSD, tf: H1, from: '2024-01-02', to: '2024-01-31'"
     ],
 )
 def test_load_parity_rejects_bad_configs(tmp_path: Path, body: str, match: str) -> None:
+    path = _write_parity(tmp_path, body=body)
     with pytest.raises(mt5_parity.ParityError, match=match):
-        mt5_parity.load_parity(_write_parity(tmp_path, body=body))
+        mt5_parity.load_parity(path)
 
 
 def test_load_parity_requires_mt5_location(tmp_path: Path) -> None:

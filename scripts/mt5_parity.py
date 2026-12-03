@@ -188,11 +188,54 @@ def _load_run(raw: Any, index: int) -> ParityRun:
     )
 
 
+def _load_ea_files(
+    raw: dict[str, Any], mt5_dir: Path
+) -> tuple[str, Path, Path | None, str]:
+    """Resolve and validate the ``ea``/``setfile`` entries."""
+    ea_rel = _safe_relpath(raw.get("ea"), what="ea")
+    ea_path = mt5_dir / ea_rel
+    if ea_path.suffix != ".mq5" or not ea_path.is_file():
+        raise ParityError(f"ea must point to an existing .mq5 under {mt5_dir}: {ea_rel!r}")
+
+    setfile_path: Path | None = None
+    setfile_rel = ""
+    setfile_raw = raw.get("setfile")
+    if setfile_raw not in (None, ""):
+        setfile_rel = _safe_relpath(setfile_raw, what="setfile")
+        setfile_path = mt5_dir / setfile_rel
+        if not setfile_path.is_file():
+            raise ParityError(f"setfile must exist under {mt5_dir}: {setfile_rel!r}")
+    return ea_rel, ea_path, setfile_path, setfile_rel
+
+
+def _load_model_reason(raw: dict[str, Any], parity_path: Path) -> tuple[int, str]:
+    model = raw.get("model", _SUPPORTED_MODEL)
+    if isinstance(model, bool) or not isinstance(model, int) or model != _SUPPORTED_MODEL:
+        raise ParityError(
+            f"{parity_path}: model must be {_SUPPORTED_MODEL} (1-minute OHLC); "
+            "tick-data models are not supported yet"
+        )
+    reason = str(raw.get("reason") or "").strip()
+    if not reason:
+        raise ParityError(f"{parity_path}: reason must be a non-empty string")
+    return model, reason
+
+
+def _check_contract_specs(runs: list[ParityRun]) -> None:
+    # Contract specs are needed on both sides; refuse early with the symbol
+    # named instead of failing halfway through the Windows job.
+    for run in runs:
+        try:
+            contract_spec(run.symbol)
+        except KeyError as exc:
+            raise ParityError(str(exc)) from exc
+
+
 def load_parity(path: str | Path) -> ParityConfig:
     """Load and validate ``strategies/<name>/mt5/parity.yaml``."""
     parity_path = Path(path)
     try:
-        raw = yaml.safe_load(parity_path.read_text(encoding="utf-8"))
+        raw = yaml.safe_load(parity_path.read_text(encoding="utf-8"))  # NOSONAR
     except (OSError, yaml.YAMLError) as exc:
         raise ParityError(f"cannot read parity config {parity_path}: {exc}") from exc
     if not isinstance(raw, dict):
@@ -211,43 +254,14 @@ def load_parity(path: str | Path) -> ParityConfig:
         raise ParityError(f"{parity_path} must live under strategies/<name>/mt5/")
     strategy = strategy_dir.name
 
-    ea_rel = _safe_relpath(raw.get("ea"), what="ea")
-    ea_path = mt5_dir / ea_rel
-    if ea_path.suffix != ".mq5" or not ea_path.is_file():
-        raise ParityError(f"ea must point to an existing .mq5 under {mt5_dir}: {ea_rel!r}")
-
-    setfile_path: Path | None = None
-    setfile_rel = ""
-    setfile_raw = raw.get("setfile")
-    if setfile_raw not in (None, ""):
-        setfile_rel = _safe_relpath(setfile_raw, what="setfile")
-        setfile_path = mt5_dir / setfile_rel
-        if not setfile_path.is_file():
-            raise ParityError(f"setfile must exist under {mt5_dir}: {setfile_rel!r}")
-
-    model = raw.get("model", _SUPPORTED_MODEL)
-    if isinstance(model, bool) or not isinstance(model, int) or model != _SUPPORTED_MODEL:
-        raise ParityError(
-            f"{parity_path}: model must be {_SUPPORTED_MODEL} (1-minute OHLC); "
-            "tick-data models are not supported yet"
-        )
-
-    reason = str(raw.get("reason") or "").strip()
-    if not reason:
-        raise ParityError(f"{parity_path}: reason must be a non-empty string")
+    ea_rel, ea_path, setfile_path, setfile_rel = _load_ea_files(raw, mt5_dir)
+    model, reason = _load_model_reason(raw, parity_path)
 
     runs_raw = raw.get("runs")
     if not isinstance(runs_raw, list) or not runs_raw:
         raise ParityError(f"{parity_path}: runs must be a non-empty list")
     runs = [_load_run(item, index) for index, item in enumerate(runs_raw)]
-
-    # Contract specs are needed on both sides; refuse early with the symbol
-    # named instead of failing halfway through the Windows job.
-    for run in runs:
-        try:
-            contract_spec(run.symbol)
-        except KeyError as exc:
-            raise ParityError(str(exc)) from exc
+    _check_contract_specs(runs)
 
     return ParityConfig(
         path=parity_path,
@@ -335,7 +349,7 @@ def write_platform_specs(
     (Deposit/Leverage/Currency are mirrored into the spec as well).
     """
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    out_path.mkdir(parents=True, exist_ok=True)  # NOSONAR
     manifest_runs: list[dict[str, Any]] = []
     for run in config.runs:
         spec = {
@@ -355,7 +369,7 @@ def write_platform_specs(
             "slippage": "none",
         }
         name = f"run_{run.index:03d}.yaml"
-        (out_path / name).write_text(
+        (out_path / name).write_text(  # NOSONAR
             yaml.safe_dump(spec, sort_keys=False), encoding="utf-8"
         )
         manifest_runs.append(
@@ -369,7 +383,7 @@ def write_platform_specs(
             }
         )
     payload = {"strategy": config.strategy, "runs": manifest_runs}
-    (out_path / "platform_manifest.json").write_text(
+    (out_path / "platform_manifest.json").write_text(  # NOSONAR
         json.dumps(payload, indent=2) + "\n", encoding="utf-8"
     )
     return payload
@@ -412,7 +426,7 @@ def write_mt5_plan(config: ParityConfig, *, out_path: str | Path) -> dict[str, A
     }
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")  # NOSONAR
     return payload
 
 
@@ -425,11 +439,11 @@ def collect_platform(
     """Copy each job's ``trades.parquet``/``stats.json`` into ``run_NNN/``."""
     out_root = Path(out_dir)
     dest_root = Path(dest_dir)
-    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))  # NOSONAR
     summary_path = out_root / "summary.json"
     if not summary_path.is_file():
         raise ParityError(f"runner.job wrote no summary.json under {out_root}")
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))  # NOSONAR
     jobs = summary.get("jobs") or []
     if len(jobs) != len(manifest.get("runs") or []):
         raise ParityError(
@@ -440,7 +454,7 @@ def collect_platform(
     for run, job in zip(manifest["runs"], jobs, strict=True):
         job_dir = out_root / str(job["directory"])
         target = dest_root / f"run_{int(run['index']):03d}"
-        target.mkdir(parents=True, exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True)  # NOSONAR
         for name in ("trades.parquet", "stats.json", "job.json"):
             source = job_dir / name
             if not source.is_file():
@@ -460,7 +474,7 @@ def collect_platform(
                 "stats": f"run_{int(run['index']):03d}/stats.json",
             }
         )
-    (dest_root / "manifest.json").write_text(
+    (dest_root / "manifest.json").write_text(  # NOSONAR
         json.dumps({"strategy": manifest.get("strategy"), "runs": copied}, indent=2)
         + "\n",
         encoding="utf-8",
@@ -473,7 +487,7 @@ def _read_changed_files(path: str) -> list[str]:
         return [line.strip() for line in sys.stdin if line.strip()]
     return [
         line.strip()
-        for line in Path(path).read_text(encoding="utf-8").splitlines()
+        for line in Path(path).read_text(encoding="utf-8").splitlines()  # NOSONAR
         if line.strip()
     ]
 

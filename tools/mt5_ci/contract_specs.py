@@ -84,26 +84,26 @@ class ContractSpec:
         }
 
 
-_FOREX = dict(
-    contract_size=100_000.0,
-    tick_value=1.0,  # point(1e-5) * 100_000 units = 1.0 account ccy per lot
-    volume_min=0.01,
-    volume_step=0.01,
-    volume_max=100.0,
-    calc_mode="forex",
-)
+_FOREX = {
+    "contract_size": 100_000.0,
+    "tick_value": 1.0,  # point(1e-5) * 100_000 units = 1.0 account ccy per lot
+    "volume_min": 0.01,
+    "volume_step": 0.01,
+    "volume_max": 100.0,
+    "calc_mode": "forex",
+}
 
-_INDEX = dict(
-    contract_size=1.0,
-    tick_value=0.001,  # point(0.001) * 1 unit = 0.001 account ccy per lot
-    volume_min=0.01,
-    volume_step=0.01,
-    volume_max=100.0,
-    calc_mode="cfd",
-    currency_base="USD",
-    currency_profit="USD",
-    currency_margin="USD",
-)
+_INDEX = {
+    "contract_size": 1.0,
+    "tick_value": 0.001,  # point(0.001) * 1 unit = 0.001 account ccy per lot
+    "volume_min": 0.01,
+    "volume_step": 0.01,
+    "volume_max": 100.0,
+    "calc_mode": "cfd",
+    "currency_base": "USD",
+    "currency_profit": "USD",
+    "currency_margin": "USD",
+}
 
 _CONTRACT_SPECS: dict[str, ContractSpec] = {
     spec.symbol: spec

@@ -91,7 +91,7 @@ def _read_manifest(root: Path, *, side: str) -> dict[str, Any]:
     if not path.is_file():
         raise ParityCompareError(f"{side} manifest not found: {path}")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))  # NOSONAR
     except json.JSONDecodeError as exc:
         raise ParityCompareError(f"{side} manifest is not valid JSON: {path}: {exc}") from exc
     runs = payload.get("runs")
@@ -338,10 +338,10 @@ def main(argv: list[str] | None = None) -> int:
                 max_pairs=args.max_pairs,
             )
             args.comment_out.parent.mkdir(parents=True, exist_ok=True)
-            args.comment_out.write_text(comment, encoding="utf-8")
+            args.comment_out.write_text(comment, encoding="utf-8")  # NOSONAR
             if args.json_out is not None:
                 args.json_out.parent.mkdir(parents=True, exist_ok=True)
-                args.json_out.write_text(
+                args.json_out.write_text(  # NOSONAR
                     json.dumps(payload, indent=2) + "\n", encoding="utf-8"
                 )
             broken = len(payload["breakage"])
@@ -375,10 +375,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"parity_compare: {exc}", file=sys.stderr)
         return 2
     args.section_out.parent.mkdir(parents=True, exist_ok=True)
-    args.section_out.write_text(section + "\n", encoding="utf-8")
+    args.section_out.write_text(section + "\n", encoding="utf-8")  # NOSONAR
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")  # NOSONAR
     print(f"parity_compare: wrote {args.section_out} ({len(payload['runs'])} runs)")
     return 0
 

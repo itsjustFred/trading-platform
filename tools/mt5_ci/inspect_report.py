@@ -72,7 +72,7 @@ DEAL_COLUMNS: dict[str, tuple[str, ...]] = {
 FALLBACK_EXPERT_MARKER = "moving average"
 
 # An "Inputs:" row of the report renders each ExpertParameters line as one cell.
-INPUT_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+INPUT_LINE = re.compile(r"^([A-Za-z_]\w*)=(.*)$")
 
 
 class _TableParser(HTMLParser):
@@ -163,16 +163,24 @@ def parse_number(text: str | None) -> float | None:
         sign, cleaned = cleaned[0], cleaned[1:]
     if not cleaned or not all(char.isdigit() or char in ".," for char in cleaned):
         return None
+    return _parse_signed_number(sign, _collapse_separators(cleaned))
 
+
+def _collapse_separators(cleaned: str) -> str:
+    """Reduce a locale-formatted number to plain ``digits[.digits]`` text."""
     dot = cleaned.rfind(".")
     comma = cleaned.rfind(",")
     if dot != -1 and comma != -1:
         decimal, grouping = (".", ",") if dot > comma else (",", ".")
-        cleaned = cleaned.replace(grouping, "").replace(decimal, ".")
-    elif dot != -1 or comma != -1:
-        separator = "." if dot != -1 else ","
-        # "1.234.567" / "1,234,567" are grouped thousands, not decimals.
-        cleaned = cleaned.replace(separator, "" if cleaned.count(separator) > 1 else ".")
+        return cleaned.replace(grouping, "").replace(decimal, ".")
+    if dot == -1 and comma == -1:
+        return cleaned
+    separator = "." if dot != -1 else ","
+    # "1.234.567" / "1,234,567" are grouped thousands, not decimals.
+    return cleaned.replace(separator, "" if cleaned.count(separator) > 1 else ".")
+
+
+def _parse_signed_number(sign: str, cleaned: str) -> float | None:
     try:
         return float(sign + cleaned)
     except ValueError:
@@ -287,17 +295,9 @@ def _values_match(expected: str, actual: str) -> bool:
     )
 
 
-def check(
-    summary: dict[str, Any],
-    expect_expert: str | None,
-    expect_symbol: str | None,
-    min_trades: int,
-    expect_inputs: Sequence[str] = (),
-) -> list[str]:
-    """Return a list of human-readable failures (empty means the run is valid)."""
+def _check_expert(summary: dict[str, Any], expect_expert: str | None) -> list[str]:
     failures: list[str] = []
     expert = (summary.get("expert") or "").strip()
-
     if not expert:
         failures.append("report has no Expert/Expertenprogramm field")
     elif expect_expert and expect_expert.lower() not in expert.lower():
@@ -309,7 +309,15 @@ def check(
             f"report expert {expert!r} is the stock sample: Expert= in tester.ini "
             "was not resolved (backslashes? wrong MQL5\\Experts path?)"
         )
+    return failures
 
+
+def _check_symbol_and_trades(
+    summary: dict[str, Any],
+    expect_symbol: str | None,
+    min_trades: int,
+) -> list[str]:
+    failures: list[str] = []
     if expect_symbol:
         symbol = (summary.get("symbol") or "").strip()
         if symbol.lower() != expect_symbol.lower():
@@ -323,7 +331,13 @@ def check(
 
     if min_trades > 0 and not summary.get("deals"):
         failures.append("report has no deals table rows")
+    return failures
 
+
+def _check_inputs(
+    summary: dict[str, Any], expect_inputs: Sequence[str]
+) -> list[str]:
+    failures: list[str] = []
     inputs = summary.get("inputs") or {}
     for item in expect_inputs:
         key, separator, expected = item.partition("=")
@@ -339,6 +353,20 @@ def check(
             )
         elif not _values_match(expected, actual):
             failures.append(f"report input {key}={actual!r}, expected {expected.strip()!r}")
+    return failures
+
+
+def check(
+    summary: dict[str, Any],
+    expect_expert: str | None,
+    expect_symbol: str | None,
+    min_trades: int,
+    expect_inputs: Sequence[str] = (),
+) -> list[str]:
+    """Return a list of human-readable failures (empty means the run is valid)."""
+    failures = _check_expert(summary, expect_expert)
+    failures += _check_symbol_and_trades(summary, expect_symbol, min_trades)
+    failures += _check_inputs(summary, expect_inputs)
     return failures
 
 

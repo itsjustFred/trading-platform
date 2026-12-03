@@ -118,14 +118,16 @@ def test_export_plan_writes_mt5_import_files(tmp_path: Path) -> None:
 
 def test_export_plan_refuses_single_price_data(tmp_path: Path) -> None:
     data_root = _store(tmp_path, with_ask=False)
+    plan = _plan()
     with pytest.raises(export_mt5_bars.ExportError, match="ask_"):
         export_mt5_bars.export_plan(
-            _plan(), data_root=data_root, source="dukascopy", out_dir=tmp_path / "out"
+            plan, data_root=data_root, source="dukascopy", out_dir=tmp_path / "out"
         )
 
 
 def test_export_plan_refuses_missing_dataset(tmp_path: Path) -> None:
+    plan = _plan()
     with pytest.raises(export_mt5_bars.ExportError, match="run fetch-ohlcv"):
         export_mt5_bars.export_plan(
-            _plan(), data_root=tmp_path, source="dukascopy", out_dir=tmp_path / "out"
+            plan, data_root=tmp_path, source="dukascopy", out_dir=tmp_path / "out"
         )

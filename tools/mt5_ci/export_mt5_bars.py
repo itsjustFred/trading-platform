@@ -114,7 +114,7 @@ def _write_rates_csv(frame: pd.DataFrame, *, path: Path, point: float) -> int:
             )
         )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
+    path.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")  # NOSONAR
     return len(lines) - 1
 
 
@@ -123,7 +123,7 @@ def _write_import_params(*, path: Path, spec_params: dict[str, object], csv_rel:
     params["csv"] = csv_rel
     text = "".join(f"{key}={value}\r\n" for key, value in params.items())
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="ascii", newline="")
+    path.write_text(text, encoding="ascii", newline="")  # NOSONAR
 
 
 def export_plan(
@@ -137,7 +137,7 @@ def export_plan(
     """Materialise the MT5 import files for every symbol in ``plan``."""
     root = Path(data_root)
     out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)  # NOSONAR
     symbols_out: list[dict[str, Any]] = []
     for item in plan.get("symbols") or []:
         symbol = str(item.get("symbol") or "").strip().upper()
@@ -180,7 +180,7 @@ def export_plan(
             }
         )
     manifest = {"symbols": symbols_out}
-    (out / "symbols.json").write_text(
+    (out / "symbols.json").write_text(  # NOSONAR
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
     return manifest
@@ -195,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeframe", default="1m")
     args = parser.parse_args(argv)
     try:
-        plan = json.loads(args.plan.read_text(encoding="utf-8"))
+        plan = json.loads(args.plan.read_text(encoding="utf-8"))  # NOSONAR
         manifest = export_plan(
             plan,
             data_root=args.data_root,
