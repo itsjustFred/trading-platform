@@ -475,4 +475,12 @@ class NativeAdapter(EngineAdapter):
             result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
                 broker_volume_refusals
             )
+            # The shared-equity replay can drop a ruled trade whose
+            # re-scaled volume falls below the broker minimum — publish
+            # the count on stats too, or a truncated multi-symbol run
+            # reads as a thin one in stats.json.
+            if len(config.symbols) > 1:
+                result.stats[contract.BROKER_VOLUME_DROPPED_KEY] = int(
+                    shared_summary.get("broker_volume_dropped", 0)
+                )
         return result

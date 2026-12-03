@@ -1350,3 +1350,29 @@ def test_refuse_mode_rejects_a_snap_band_below_minimum():
     )
     assert quantity == 0.0
     assert engine._broker_volume_refusals == 1
+
+
+def test_replay_malformed_volume_stamp_raises_instead_of_nooping():
+    # A stamp missing volume_step (or renamed) must fail loudly — a silent
+    # no-op would publish off-grid volumes while reporting zero drops.
+    from runner.engines._shared import replay_shared_equity
+
+    trade = _replay_trade(
+        1, "AAA", 2000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00", exit_price=100.25,
+        grid={"mode": "refuse", "min_volume": 1000.0},
+    )
+    with pytest.raises(ValueError, match="broker_volume"):
+        replay_shared_equity([trade], 100_000.0)
+
+
+def test_replay_drops_a_ruled_trade_on_negative_shared_equity():
+    # Shared equity below zero makes the re-scaled volume negative —
+    # floor_qty_to_step refuses negatives, so the replay drops the trade
+    # instead of crashing the whole run.
+    trades, _, summary = _replay_pair(
+        {"mode": "refuse", "min_volume": 1000.0, "volume_step": 1000.0},
+        first_pnl=-150_000.0,
+    )
+    assert [t.id for t in trades] == [1]
+    assert summary["broker_volume_dropped"] == 1

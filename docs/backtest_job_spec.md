@@ -193,11 +193,13 @@ unit): on a multi-symbol run the shared-equity replay re-scales
 percent-sized quantities by the running portfolio equity — a raw ratio
 that can land off the broker grid — so it re-floors the re-scaled volume
 onto the stamped grid. A `refuse`-mode trade that lands below the minimum
-after the re-scale is dropped (the broker never would have booked it) and
-counted on `meta.data["shared_equity"]["broker_volume_dropped"]` — these
-drops are NOT in `broker_volume_refusals`, which only counts
-sizing-time refusals; `round_up` lifts a sub-minimum re-scaled volume to
-the minimum like the sizing path's pre-cap raise.
+after the re-scale is dropped (the broker never would have booked it —
+a non-positive re-scale on negative shared equity drops too) and counted
+on `meta.data["shared_equity"]["broker_volume_dropped"]` and, for
+multi-symbol ruled runs, `stats["broker_volume_dropped"]` — these drops
+are NOT in `broker_volume_refusals`, which only counts sizing-time
+refusals; `round_up` lifts a sub-minimum re-scaled volume to the minimum
+like the sizing path's pre-cap raise.
 
 **Default is unchanged**: with no `rules` section the engine behaves
 exactly as before this field existed — no grid floor, no minimum raise

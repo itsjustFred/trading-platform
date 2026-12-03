@@ -540,6 +540,13 @@ PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 #: configured, so rule-free runs keep byte-identical stats.
 BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 
+#: ``replay_shared_equity`` drops a proportional ruled trade whose
+#: re-scaled volume lands below the broker minimum (``refuse`` mode) or
+#: is non-positive; ``NativeAdapter`` publishes the count on
+#: ``result.stats`` for multi-symbol ruled runs so a truncated run is
+#: visible in ``stats.json``, not only in ``meta.data["shared_equity"]``.
+BROKER_VOLUME_DROPPED_KEY = "broker_volume_dropped"
+
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────
 

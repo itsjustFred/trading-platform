@@ -301,6 +301,47 @@ def _trade_stop_distance(trade: Trade) -> float | None:
     return None
 
 
+def _volume_grid_from_meta(trade: Trade) -> tuple[str, float, float] | None:
+    """The ``broker_volume`` grid stamped on ``trade.meta`` (#431), validated.
+
+    Returns ``(mode, min_volume, volume_step)`` or ``None`` when the trade
+    carries no stamp. A stamp that exists but is malformed — a renamed key,
+    a missing ``volume_step``, a non-positive step — raises instead of
+    silently disabling the re-floor: a ``refuse`` run that cannot name its
+    grid must fail loudly, not publish off-grid volumes.
+    """
+    meta = trade.meta or {}
+    stamp = meta.get("broker_volume")
+    if stamp is None:
+        return None
+    if not isinstance(stamp, dict):
+        raise ValueError(
+            f"trade {trade.id}: meta['broker_volume'] must be a mapping, "
+            f"got {type(stamp).__name__}"
+        )
+    mode = stamp.get("mode")
+    try:
+        min_volume = float(stamp.get("min_volume"))
+        volume_step = float(stamp.get("volume_step"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"trade {trade.id}: meta['broker_volume'] needs numeric "
+            f"min_volume/volume_step, got {stamp!r}"
+        ) from exc
+    if (
+        mode not in ("refuse", "round_up")
+        or not math.isfinite(min_volume)
+        or not math.isfinite(volume_step)
+        or volume_step <= 0
+    ):
+        raise ValueError(
+            f"trade {trade.id}: malformed meta['broker_volume'] stamp "
+            f"{stamp!r} — expected mode in {{'refuse','round_up'}} and "
+            "volume_step > 0"
+        )
+    return str(mode), min_volume, volume_step
+
+
 def replay_shared_equity(
     trades: list[Trade],
     initial_capital: float,
@@ -390,19 +431,27 @@ def replay_shared_equity(
             # re-scale is a raw ratio, exactly like the leverage/exposure
             # cap the sizing path re-floors. ``refuse`` drops a trade
             # that lands below the minimum (live never books it);
-            # ``round_up`` lifts it, mirroring the pre-cap raise.
-            volume_grid = (trade.meta or {}).get("broker_volume")
-            if orig_qty > 0 and isinstance(volume_grid, dict):
-                grid_step = float(volume_grid.get("volume_step") or 0.0)
-                grid_min = float(volume_grid.get("min_volume") or 0.0)
-                if grid_step > 0:
-                    new_qty = floor_qty_to_step(new_qty, grid_step)
-                    if grid_min > 0 and new_qty < grid_min:
-                        if volume_grid.get("mode") == "round_up":
-                            new_qty = grid_min
-                        else:
-                            broker_volume_dropped += 1
-                            continue
+            # ``round_up`` lifts it, mirroring the pre-cap raise. A
+            # non-positive re-scale (shared equity went negative) is a
+            # drop too — no broker accepts a negative volume, and
+            # ``floor_qty_to_step`` refuses one outright.
+            volume_grid = (
+                _volume_grid_from_meta(trade)
+                if orig_qty > 0 and proportional
+                else None
+            )
+            if volume_grid is not None:
+                grid_mode, grid_min, grid_step = volume_grid
+                if new_qty <= 0:
+                    broker_volume_dropped += 1
+                    continue
+                new_qty = floor_qty_to_step(new_qty, grid_step)
+                if grid_min > 0 and new_qty < grid_min:
+                    if grid_mode == "round_up":
+                        new_qty = grid_min
+                    else:
+                        broker_volume_dropped += 1
+                        continue
         else:
             new_qty = orig_qty
         kept.append(trade)
