@@ -2249,7 +2249,7 @@ def test_ctrader_direct_persistence_strips_raw_broker_volume_keys(monkeypatch):
     monkeypatch.setattr(
         adapter,
         "_build_new_order_request",
-        lambda _signal, *, symbol_id, volume: object(),
+        lambda _signal, *, symbol_id, volume, label=None: object(),
     )
 
     with pytest.raises(_PersistenceCaptured):
@@ -4027,7 +4027,7 @@ def test_ctrader_discord_redelivery_uses_canonical_signal_without_resubmitting(m
     monkeypatch.setattr(
         adapter,
         "_build_new_order_request",
-        lambda _signal, *, symbol_id, volume: object(),
+        lambda _signal, *, symbol_id, volume, label=None: object(),
     )
 
     async def _unexpected_send(*_args, **_kwargs):
@@ -4988,6 +4988,35 @@ def test_ctrader_new_order_request_fails_closed_on_an_unusable_volume(volume) ->
 
     with pytest.raises(ValueError, match="volume"):
         adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
+
+
+def test_ctrader_new_order_request_carries_the_deployment_label() -> None:
+    """#422: the wire request carries ``label`` - the deployment tag - and a
+    label longer than the broker's 100-char limit is truncated, never sent
+    oversized."""
+    _module, adapter = _make_ctrader_request_builder_adapter()
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"qty": 1.0, "stop_loss": 1.05, "take_profit": 1.2},
+    )
+    volume = _submit_resolved_volume(adapter, signal)
+
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=volume, label="dep12345-grid-scalper"
+    )
+    assert request.label == "dep12345-grid-scalper"
+
+    oversized = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=volume, label="x" * 150
+    )
+    assert oversized.label == "x" * 100
+
+    unlabeled = adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
+    assert getattr(unlabeled, "label", "") in ("", None)
 
 
 @pytest.mark.parametrize(
@@ -7004,7 +7033,9 @@ def test_ctrader_broker_write_failure_is_not_marked_as_not_submitted(
     monkeypatch.setattr(adapter, "_validate_pre_persistence", lambda _signal: None)
     monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 1.0)
     monkeypatch.setattr(
-        adapter, "_build_new_order_request", lambda signal, *, symbol_id, volume: object()
+        adapter,
+        "_build_new_order_request",
+        lambda signal, *, symbol_id, volume, label=None: object(),
     )
 
     async def _resolve_symbol_id(_symbol: str) -> int:

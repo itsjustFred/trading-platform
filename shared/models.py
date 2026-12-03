@@ -495,6 +495,16 @@ class LiveExecution(BaseModel):
     # Recording it decides nothing and changes no behaviour. It makes the decision *possible*.
     broker_fill_id: int | None = None
 
+    # The broker's per-position identifier the fill belongs to, where the broker has one
+    # (cTrader `deal.positionId`; Alpaca leaves it unset). On a hedging book every entry opens
+    # its own position, so this is the cheapest exact record of which position an entry opened -
+    # the exit resolver prefers it over re-deriving the mapping with an order-list read (#422).
+    #
+    # Same contract as `broker_fill_id`: recorded evidence, not a constraint - nullable,
+    # unindexed, and rows written before the column existed carry no verdict and fall back to
+    # the resolver.
+    broker_position_id: int | None = None
+
     # Whether `actual_price` is a price the broker actually stated: `observed`, `sent_bad`,
     # `absent`, and for prices computed from broker data `derived` / `derived_unavailable` (#124,
     # see the verdict constants above).

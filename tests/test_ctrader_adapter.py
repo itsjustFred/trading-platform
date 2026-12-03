@@ -6596,3 +6596,211 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
     with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
         asyncio.run(submission)
     assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+# ── #422 step 3: persisted positionId + order label ──────────────────────────
+#
+# The entry fill's ``deal.positionId`` is persisted on ``live_executions``; the
+# exit resolver prefers it over the order-list opener read, requires it to
+# still be open, and fails closed when the persisted evidence and the open
+# book disagree. ``request.label`` carries a short deployment tag for broker-
+# side visibility: an 8-char deployment-id prefix that stays unique among the
+# account's deployments (longer on collision) plus the strategy name, within
+# the broker's 100-char label limit.
+
+
+def _seed_positioned_entry(database, dep: str, *, position_id: int, symbol: str = "EURUSD"):
+    """A persisted entry signal with one fill that recorded ``position_id``."""
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    from shared.models import LiveExecution
+    from tests.builders import make_live_signal
+
+    signal = make_live_signal(
+        deployment_id=dep,
+        symbol=symbol,
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        metadata={"broker_order_id": "45678"},
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.save_live_execution(
+        LiveExecution(
+            signal_id=_uuid.UUID(signal_id),
+            actual_price=1.1,
+            filled_qty=1.0,
+            commission=0.0,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            broker_order_id="45678",
+            dedupe_key=f"ctrader:test:{signal_id}",
+            broker_position_id=position_id,
+        )
+    )
+    return signal_id
+
+
+def test_resolve_exit_position_target_prefers_the_persisted_position_id(
+    isolated_db, monkeypatch
+) -> None:
+    """A fill that recorded ``deal.positionId`` resolves without an
+    order-list read at all - that cheap path is what step 5 reconciliation
+    needs."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-persist"], account_id="acc-persist")
+    signal_id = _seed_positioned_entry(database, "dep-persist", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 43)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(monkeypatch, adapter, {})
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) == 42
+    assert fetched == [], "the persisted id must resolve without a broker order-list read"
+
+
+def test_resolve_exit_position_target_persisted_id_must_still_be_open(
+    isolated_db, monkeypatch
+) -> None:
+    """A persisted id that is no longer an open position pins NOTHING: the
+    step-2 refusal path takes over rather than closing a sibling's position
+    or falling back to a guess."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-stale"], account_id="acc-stale")
+    signal_id = _seed_positioned_entry(database, "dep-stale", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (43,)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(monkeypatch, adapter, {})
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == []
+
+
+def test_resolve_exit_position_target_several_persisted_ids_fail_closed(
+    isolated_db, monkeypatch
+) -> None:
+    """Two distinct position ids on one entry's fills is a ledger/broker
+    disagreement: refuse to pin rather than pick one."""
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    from shared.models import LiveExecution
+    from tests.conftest import seed_live_deployments
+
+    database = isolated_db[0]
+    seed_live_deployments(database, ["dep-ambig"], account_id="acc-ambig")
+    signal_id = _seed_positioned_entry(database, "dep-ambig", position_id=42)
+    assert database.save_live_execution(
+        LiveExecution(
+            signal_id=_uuid.UUID(signal_id),
+            actual_price=1.1,
+            filled_qty=0.5,
+            commission=0.0,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            broker_order_id="45678",
+            dedupe_key="ctrader:test:second",
+            broker_position_id=43,
+        )
+    )
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 43)}
+    adapter._account_type = "hedged"
+
+    async def _fetch(position_id: int):
+        raise AssertionError("an ambiguous persisted id must not reach the broker")
+
+    monkeypatch.setattr(adapter, "_fetch_position_orders", _fetch)
+
+    with pytest.raises(ValueError, match="several"):
+        asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id))
+
+
+def _seed_label_deployments(database, rows: list[tuple[str, str]]) -> None:
+    """``(deployment_id, strategy_name)`` rows on account ``acc-label``."""
+    with database.get_session() as session:
+        if session.get(database.LiveAccountModel, "acc-label") is None:
+            session.add(
+                database.LiveAccountModel(id="acc-label", broker="ctrader", name="acc-label")
+            )
+        for dep_id, strategy_name in rows:
+            if session.get(database.LiveDeploymentModel, dep_id) is None:
+                session.add(
+                    database.LiveDeploymentModel(
+                        id=dep_id,
+                        strategy_name=strategy_name,
+                        account_id="acc-label",
+                        symbols_json=["EURUSD"],
+                        timeframe="1h",
+                    )
+                )
+        session.commit()
+
+
+def _label_adapter() -> CTraderLiveAdapter:
+    return CTraderLiveAdapter(
+        app_id="app",
+        app_secret="secret",
+        access_token="token",
+        account_id="12345",
+        account_config_id="acc-label",
+    )
+
+
+def test_order_label_uses_deployment_prefix_and_strategy_name(isolated_db) -> None:
+    """The maintainer's format: an 8-char deployment-id prefix plus the
+    strategy name."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "cccccccc-0000-4000-8000-000000000003"
+    _seed_label_deployments(database, [(dep, "grid-scalper")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "cccccccc-grid-scalper"
+
+
+def test_order_label_lengthens_the_prefix_on_a_collision(isolated_db) -> None:
+    """Two deployments sharing the first 8 characters must not share a label
+    prefix: the colliding one gets a longer prefix."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep_a = "aaaaaaaa-1111-4000-8000-000000000001"
+    dep_b = "aaaaaaaa-2222-4000-8000-000000000002"
+    _seed_label_deployments(
+        database, [(dep_a, "alpha"), (dep_b, "beta")]
+    )
+    adapter = _label_adapter()
+
+    label_a = adapter._build_order_label(make_live_signal(deployment_id=dep_a))
+    label_b = adapter._build_order_label(make_live_signal(deployment_id=dep_b))
+
+    assert label_a.startswith("aaaaaaaa-1"), label_a
+    assert label_b.startswith("aaaaaaaa-2"), label_b
+    assert label_a != label_b
+
+
+def test_order_label_is_truncated_to_the_broker_limit(isolated_db) -> None:
+    """cTrader's ``ProtoOANewOrderReq.label`` MaxLength is 100."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "dddddddd-0000-4000-8000-000000000004"
+    _seed_label_deployments(database, [(dep, "x" * 200)])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert len(label) <= 100
+    assert label.startswith("dddddddd-")

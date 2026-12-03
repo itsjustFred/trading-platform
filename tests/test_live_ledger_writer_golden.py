@@ -68,6 +68,7 @@ def _execution_rows(database) -> list[dict[str, Any]]:
                 "broker_order_id": row.broker_order_id,
                 "dedupe_key": row.dedupe_key,
                 "broker_fill_id": row.broker_fill_id,
+                "broker_position_id": getattr(row, "broker_position_id", None),
                 "order_type": row.order_type,
                 "requested_qty": row.requested_qty,
             }
@@ -664,6 +665,7 @@ def _fill_event(
     timestamp_ms: int = T0_MS,
     execution_type: int = 1,
     price: float = 1.2345,
+    position_id: int | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         executionType=execution_type,
@@ -671,6 +673,7 @@ def _fill_event(
         deal=SimpleNamespace(
             dealId=deal_id,
             orderId=45678,
+            positionId=position_id or 0,
             symbolId=CTRADER_SYMBOL_ID,
             filledVolume=volume,
             volume=volume,
@@ -783,6 +786,25 @@ def test_ctrader_fill_persists_the_exact_execution_row(ctrader_db) -> None:
     assert row["filled_qty"] == pytest.approx(500.0)
     assert row["actual_price"] == pytest.approx(1.2345)
     assert row["actual_price_observed"] == "observed"
+
+
+def test_ctrader_fill_persists_the_deal_position_id(ctrader_db) -> None:
+    """#422: ``deal.positionId`` lands on ``live_executions.broker_position_id``
+    so a later exit can pin to the position this entry opened without an
+    order-list read."""
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    adapter._order_id_to_signal_id[45678] = signal_id
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _fill_event(signal_id=signal_id, deal_id=1001, position_id=42)
+        )
+    )
+
+    rows = _execution_rows(ctrader_db)
+    row = next(r for r in rows if r["dedupe_key"] == "ctrader:deal:1001")
+    assert row["broker_position_id"] == 42
 
 
 def test_ctrader_partial_fill_persists_the_event_slice(ctrader_db) -> None:

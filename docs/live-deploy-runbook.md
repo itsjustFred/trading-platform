@@ -415,6 +415,24 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   order reads are cached inside the account lock only while the
   position's broker volume is unchanged — a cached read may never be the
   stale proof that pins a lot to a shared position.
+  **Persisted position id and order label (#422 step 3):** every cTrader
+  fill now records `deal.positionId` on `live_executions.broker_position_id`
+  (nullable, additive migration; both the stream fill path and the
+  reconcile path write it, and a cumulative-quantity amendment backfills a
+  row stored before the column existed). On a proven-hedging account the
+  exit resolver prefers that persisted id — provided it still names a
+  currently open position — and resolves with no order-list read at all; a
+  recorded id that is no longer open pins nothing (the
+  `lot_position_unresolved` refusal above), several distinct ids on one
+  entry fail closed, and every other case — rows predating the column, a
+  netted or unreadable account type — keeps the order-list opener check,
+  which remains the only exclusivity proof on a netted book where several
+  entries share one position. Each entry order also carries
+  `request.label`: the shortest deployment-id prefix of at least 8
+  characters that is unique among the account's deployments (longer on
+  collision) plus the strategy name, truncated to the broker's
+  100-character limit — visibility and recovery only; attribution stays on
+  `clientOrderId` and `positionId`.
   **Entry-order retirement:** a strategy exit also cancels this
   deployment's still-working *entry* orders for the symbol (by broker
   order id or client order id, inside the per-account order-placement
