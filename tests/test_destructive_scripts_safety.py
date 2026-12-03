@@ -389,6 +389,78 @@ def test_restore_backups_resolves_db_from_requested_data_dir(
         ]
 
 
+def test_restore_backups_accepts_legacy_snapshot_name(
+    isolated_db, monkeypatch, tmp_path
+):
+    """Pre-#570 snapshots were named after the engine file, not ``backtests.db``."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    (backup_dir / "backtests.db").rename(backup_dir / "engine.db")
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=other_dir
+    )
+
+    assert (sqlite_restored, json_restored) == (1, 1)
+    with sqlite3.connect(other_dir / "backtests.db") as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
+
+
+def test_restore_backups_refuses_ambiguous_legacy_snapshots(
+    isolated_db, monkeypatch, tmp_path
+):
+    """Two non-canonical ``*.db`` snapshots must refuse, not guess."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    (backup_dir / "backtests.db").rename(backup_dir / "engine.db")
+    (backup_dir / "other.db").write_bytes((backup_dir / "engine.db").read_bytes())
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    with pytest.raises(SystemExit, match="ambiguous"):
+        script.restore_backups(backup_dir, data_dir=other_dir)
+
+    assert not (other_dir / "backtests" / "bt-seed.trades.json").exists()
+
+
+def test_restore_backups_leaves_corpus_untouched_on_schema_mismatch(
+    isolated_db, monkeypatch, tmp_path
+):
+    """A legacy-schema target fails before the JSON half is restored."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    legacy_dir = tmp_path / "legacy"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    legacy_dir.mkdir()
+    with sqlite3.connect(legacy_dir / "backtests.db") as connection:
+        connection.execute('CREATE TABLE "backtests" (id TEXT PRIMARY KEY)')
+
+    with pytest.raises(sqlite3.OperationalError):
+        script.restore_backups(backup_dir, data_dir=legacy_dir)
+
+    assert not (legacy_dir / "backtests" / "bt-seed.trades.json").exists()
+
+
 def test_regenerate_initializes_schema_before_purge(isolated_db, monkeypatch, tmp_path):
     """``init_db`` must run before the purge so a fresh DATA_DIR has schema."""
     from scripts import regenerate_backtests as script

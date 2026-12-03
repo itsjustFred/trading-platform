@@ -434,17 +434,40 @@ def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
     return restored
 
 
+def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
+    """Locate the SQLite snapshot inside ``resolved_backup_dir``.
+
+    Current snapshots are named ``DB_FILENAME``; pre-#570 snapshots were named
+    after the live engine's file (e.g. ``engine.db``), so a single other
+    ``*.db`` is accepted as the legacy name. More than one candidate without
+    the canonical name is ambiguous and refuses rather than guessing.
+    """
+    backup_db = resolved_backup_dir / DB_FILENAME
+    if backup_db.exists():
+        return backup_db
+    candidates = sorted(resolved_backup_dir.glob("*.db"))
+    if len(candidates) > 1:
+        raise SystemExit(
+            f"Refusing ambiguous backup: {resolved_backup_dir} holds "
+            f"{len(candidates)} database snapshots and none named {DB_FILENAME}"
+        )
+    return candidates[0] if candidates else None
+
+
 def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[int, int]:
     """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts."""
     resolved_backup_dir = _validate_backup_dir(backup_dir)
     resolved_data_dir = data_dir if data_dir is not None else DATA_DIR
     db_path = _db_path_for_data_dir(resolved_data_dir, require_exists=False)
+    backup_db = _find_backup_db(resolved_backup_dir)
     sqlite_restored = 0
-    json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
-    backup_db = resolved_backup_dir / DB_FILENAME
-    if backup_db.exists():
+    # The SQLite half restores first: it is one transaction, so a schema
+    # mismatch rolls back leaving the corpus untouched — restoring the JSON
+    # half first would split it from a database that then fails to restore.
+    if backup_db is not None:
         _restore_sqlite_backup(db_path, backup_db)
         sqlite_restored = 1
+    json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
     return sqlite_restored, json_restored
 
 
