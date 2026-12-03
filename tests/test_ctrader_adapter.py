@@ -5699,6 +5699,9 @@ def test_cancel_orders_leaves_other_symbols_working_and_dead_orders() -> None:
 
     assert cancelled == []
     assert outcome.completed == 0
+    # The GBPUSD order is named by a ref but is not provably this symbol's to
+    # cancel: it is reported, never silently skipped (#422).
+    assert outcome.unidentified == ("order:1",)
 
 
 def test_cancel_orders_unresolvable_symbol_is_unidentified() -> None:
@@ -6637,8 +6640,9 @@ def test_resolve_owned_positions_marks_only_exclusive_openers_owned(
 def test_resolve_owned_positions_unproven_positions_are_outstanding(
     monkeypatch,
 ) -> None:
-    """Mixed, unreadable and opener-less positions block the stamp; foreign
-    and unattributed-only positions are simply not ours."""
+    """Mixed, unreadable, opener-less and unattributed positions block the
+    stamp; only a position whose openers ALL resolve to foreign signals is
+    skipped."""
     import uuid as _uuid
 
     a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
@@ -6650,6 +6654,7 @@ def test_resolve_owned_positions_unproven_positions_are_outstanding(
             _open_position(position_id=13, volume=500),   # opener manual only
             _open_position(position_id=14, volume=500),   # order list unreadable
             _open_position(position_id=15, volume=500),   # no orders at all
+            _open_position(position_id=16, volume=500),   # openers {b, manual}
         ]
     )
     _stub_resolver(
@@ -6662,6 +6667,7 @@ def test_resolve_owned_positions_unproven_positions_are_outstanding(
             13: _position_orders(_position_order(100, "manual")),
             14: None,
             15: _position_orders(),
+            16: _position_orders(_position_order(100, b), _position_order(101, "manual")),
         },
     )
 
@@ -6671,8 +6677,10 @@ def test_resolve_owned_positions_unproven_positions_are_outstanding(
     assert set(resolution.unresolved) == {
         "position:10:openers-not-exclusive",
         "position:11:openers-not-exclusive",
+        "position:13:unattributed-opener",
         "position:14:order-list-unreadable",
         "position:15:no-opening-order",
+        "position:16:unattributed-opener",
     }
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import logging
@@ -4483,18 +4484,22 @@ async def _enforce_one_stopped_deployment(
 
 
 def _merge_control_outcomes(outcomes: Iterable[ControlOutcome]) -> ControlOutcome:
-    """Fold per-symbol sweep outcomes into the one outcome the stamp reads."""
+    """Fold per-symbol sweep outcomes into the one outcome the stamp reads.
+
+    Every non-``completed`` field is folded by name so a future
+    ``ControlOutcome`` bucket cannot be silently dropped from the merged
+    outcome the stamp gate reads.
+    """
     outcomes = list(outcomes)
+    buckets: dict[str, list[str]] = {}
+    for outcome in outcomes:
+        for field in dataclasses.fields(ControlOutcome):
+            if field.name == "completed":
+                continue
+            buckets.setdefault(field.name, []).extend(getattr(outcome, field.name))
     return ControlOutcome(
         completed=sum(outcome.completed for outcome in outcomes),
-        unidentified=tuple(
-            item for outcome in outcomes for item in outcome.unidentified
-        ),
-        failed=tuple(item for outcome in outcomes for item in outcome.failed),
-        unknown=tuple(item for outcome in outcomes for item in outcome.unknown),
-        pending_cancel=tuple(
-            item for outcome in outcomes for item in outcome.pending_cancel
-        ),
+        **{name: tuple(items) for name, items in buckets.items()},
     )
 
 

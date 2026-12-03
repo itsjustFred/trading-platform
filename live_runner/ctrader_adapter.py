@@ -2850,9 +2850,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         account can close exactly its own positions. A position is owned only
         when every opening order resolves into the given signal set - never
         "by symbol". A position whose order list cannot be read, that has no
-        opening order, or that mixes an owned opener with anything else lands
-        in ``unresolved``; one provably opened only by other signals is simply
-        not ours. An unreadable book raises: nothing may be closed.
+        opening order, that mixes an owned opener with anything else, or that
+        carries an opener no persisted signal claims lands in ``unresolved``:
+        an unattributed opener cannot prove the position foreign, so it counts
+        as outstanding rather than silently skipped. Only a position whose
+        openers ALL resolve to signals outside the owned set is simply not
+        ours. An unreadable book raises: nothing may be closed.
         """
         owned = {
             str(signal_id).strip()
@@ -2860,21 +2863,28 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if str(signal_id or "").strip()
         }
         positions = await self._fetch_open_positions()
-        # Refresh the volume map ``_position_orders_for_exit_target`` validates
-        # its cache against, from this same snapshot, so exclusivity can never
-        # be proven from a stale read.
-        volumes: dict[int, int] = {}
+        # Refresh the symbol and volume maps ``_position_orders_for_exit_target``
+        # and the exit resolver validate against, from this same snapshot via
+        # the same row builder ``get_positions`` uses, so exclusivity can never
+        # be proven from a stale or half-refreshed read (#422).
+        symbol_id_to_name = {
+            symbol_id: name for name, symbol_id in self._symbol_name_to_id.items()
+        }
+        observed_position_ids: dict[str, list[int]] = {}
+        observed_volumes: dict[int, int] = {}
         for position in positions:
-            position_id = self._positive_int(getattr(position, "positionId", 0))
-            trade_data = getattr(position, "tradeData", None)
-            volume = (
-                self._positive_int(getattr(trade_data, "volume", 0))
-                if trade_data is not None
-                else None
+            row = self._position_row(position, symbol_id_to_name)
+            if row is None or row["position_id"] <= 0:
+                continue
+            observed_position_ids.setdefault(row["symbol"], []).append(
+                row["position_id"]
             )
-            if position_id is not None and volume is not None:
-                volumes[position_id] = volume
-        self._position_volumes = volumes
+            observed_volumes[row["position_id"]] = row["volume"]
+        self._position_ids_by_symbol = {
+            symbol: tuple(position_ids)
+            for symbol, position_ids in observed_position_ids.items()
+        }
+        self._position_volumes = observed_volumes
         owned_ids: list[int] = []
         unresolved: list[str] = []
         for position in positions:
@@ -2916,6 +2926,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     owned_ids.append(position_id)
                 else:
                     unresolved.append(f"{label}:openers-not-exclusive")
+            elif has_unattributed_opener:
+                # An opener no persisted signal claims cannot prove the
+                # position foreign - it may be this deployment's own exposure
+                # whose order->signal mapping is missing - so it blocks the
+                # stamp like any other unresolvable position.
+                unresolved.append(f"{label}:unattributed-opener")
             # else: every opener resolved to a signal outside the owned set -
             # provably not this deployment's, so it is skipped entirely.
         return OwnedPositionsResolution(
@@ -6306,6 +6322,13 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 )
                 continue
             if order_symbol != wanted_symbol:
+                # A named ref whose broker symbol disagrees with the wanted
+                # one cannot be proven this sweep's to cancel - and skipping
+                # it silently would let a still-working order rest while the
+                # outcome reads complete (#422).
+                unidentified.append(
+                    f"order:{order_id if order_id is not None else client_order_id}"
+                )
                 continue
             if order_id is None:
                 unidentified.append(

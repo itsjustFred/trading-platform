@@ -473,9 +473,10 @@ class OwnedPositionsResolution:
     into the caller's entry-signal set - exclusively the caller's, so closing
     them cannot touch a sibling deployment's exposure. ``unresolved`` names
     positions that could not be proven foreign-or-owned: an unreadable order
-    list, an opener no persisted signal claims alongside an owned one, or no
-    opening order at all. Positions proven to belong to other signals are
-    absent from both - they are simply not ours.
+    list, an opener no persisted signal claims (alone or alongside resolved
+    ones), an owned opener mixed with anything else, or no opening order at
+    all. Only positions whose openers ALL resolve to signals outside the
+    owned set are absent from both - they are provably not ours.
     """
 
     owned_position_ids: tuple[int, ...]
