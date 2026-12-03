@@ -2859,7 +2859,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         per-position order list that cannot be read marks that position
         unresolved instead.
         """
-        owned = {
+        owned_signal_ids = {
             str(signal_id).strip()
             for signal_id in owned_entry_signal_ids
             if str(signal_id or "").strip()
@@ -2923,8 +2923,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             has_unattributed_opener = len(resolved) != len(openers)
             if not openers:
                 unresolved.append(f"{label}:no-opening-order")
-            elif resolved & owned:
-                if resolved <= owned and not has_unattributed_opener:
+            elif resolved & owned_signal_ids:
+                if resolved <= owned_signal_ids and not has_unattributed_opener:
                     owned_ids.append(position_id)
                 else:
                     unresolved.append(f"{label}:openers-not-exclusive")
@@ -6590,19 +6590,36 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 failed.append(label)
             else:
                 unknown.append(label)
-        if closed_ids:
-            # The book maps were last refreshed from the pre-close snapshot;
-            # drop the closed ids so a sibling's exit resolver cannot pin a
-            # close to a position that no longer exists.
-            for position_id in closed_ids:
-                self._position_orders_cache.pop(position_id, None)
-                self._position_volumes.pop(position_id, None)
-            for symbol, ids in list(self._position_ids_by_symbol.items()):
-                remaining = tuple(i for i in ids if i not in closed_ids)
-                if remaining:
-                    self._position_ids_by_symbol[symbol] = remaining
-                else:
-                    del self._position_ids_by_symbol[symbol]
+        # Rebuild the book maps from the pre-close snapshot minus what this
+        # sweep closed. Subtracting only our own closes would leave ids a
+        # sibling flattened between resolution and this sweep stale in the
+        # maps; rebuilding from the fresh fetch drops them too, and pruning
+        # the orders cache to survivors keeps a dead position's entry from
+        # pinning a later resolver.
+        symbol_id_to_name = {
+            symbol_id: name
+            for name, symbol_id in self._symbol_name_to_id.items()
+        }
+        surviving_ids: dict[str, list[int]] = {}
+        surviving_volumes: dict[int, int] = {}
+        surviving_position_ids: set[int] = set()
+        for position in positions:
+            position_id = self._positive_int(getattr(position, "positionId", 0))
+            if position_id is None or position_id in closed_ids:
+                continue
+            row = self._position_row(position, symbol_id_to_name)
+            if row is None or row["position_id"] <= 0:
+                continue
+            surviving_position_ids.add(row["position_id"])
+            surviving_ids.setdefault(row["symbol"], []).append(row["position_id"])
+            surviving_volumes[row["position_id"]] = row["volume"]
+        self._position_ids_by_symbol = {
+            symbol: tuple(ids) for symbol, ids in surviving_ids.items()
+        }
+        self._position_volumes = surviving_volumes
+        for cached_id in list(self._position_orders_cache):
+            if cached_id not in surviving_position_ids:
+                self._position_orders_cache.pop(cached_id, None)
         return ControlOutcome(
             completed=closed,
             unidentified=tuple(unidentified),

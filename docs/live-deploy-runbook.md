@@ -544,8 +544,10 @@ deployment, the daemon first asks the adapter to prove the account hedges
 (`account_type() == "hedged"`; unreadable or anything else fails closed):
 
 - On a proven-hedged cTrader account the sweep is *scoped* to the stopped
-  deployment: it cancels only that deployment's own unfilled order refs
-  (entry and exit signals, per symbol), then closes only the positions whose
+  deployment: it cancels only that deployment's own order refs — every entry
+  signal it ever persisted (a partially filled entry's resting remainder must
+  still be named; refs for already-dead orders simply match nothing) plus its
+  unfilled exit orders, per symbol — then closes only the positions whose
   opening orders resolve **exclusively** to that deployment's own entry
   signals — the same exclusive-opener rule hedged exits use, never "by
   symbol". A position that cannot be proven foreign-or-owned counts as
@@ -557,7 +559,10 @@ deployment, the daemon first asks the adapter to prove the account hedges
   `alert=stopped_shared_account_refused` (naming the deployment, account and
   reason) is logged per STOPPED episode instead of every tick. Flatten the
   deployment's own exposure at the broker, or wait for the netted own-symbol
-  follow-up.
+  follow-up. Note the cTrader adapter negatively caches an *unreadable*
+  `account_type` for 60 s (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker
+  outage the refusal can lag a recovered read by up to a minute; a proven
+  read is cached permanently.
 
 A lone deployment on its account — or any non-shared account — keeps the
 account-wide cancel/flatten exactly as before, and the kill switch's FLATTEN

@@ -4,7 +4,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection
 from contextlib import AbstractAsyncContextManager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Iterator, Literal
@@ -486,6 +486,20 @@ class OwnedPositionsResolution:
     owned_position_ids: tuple[int, ...]
     unresolved: tuple[str, ...]
 
+    @property
+    def blocks_stamp(self) -> bool:
+        """Whether any non-owned bucket is non-empty.
+
+        Field-driven so a future resolution bucket cannot be silently ignored
+        by the stamp gate: anything this build could not classify blocks
+        enforcement until it is resolved.
+        """
+        return any(
+            bool(getattr(self, field_info.name))
+            for field_info in fields(self)
+            if field_info.name != "owned_position_ids"
+        )
+
 
 @dataclass(frozen=True)
 class ProtectiveStop:
@@ -789,6 +803,9 @@ class BaseLiveAdapter(ABC):
 
         ``None`` means "not proven" and is the fail-closed answer: only
         adapters whose broker exposes the account type override this.
+        Implementations may negatively cache an unreadable read for a short
+        bounded window so an outage does not cost a broker request on every
+        call; a proven read may be cached permanently.
         """
         return None
 

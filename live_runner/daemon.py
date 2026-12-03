@@ -202,10 +202,10 @@ from shared.database import (
     get_live_signal_metadata,
     list_account_unfilled_exit_orders,
     list_live_accounts,
+    list_live_deployment_entry_order_refs,
     list_live_deployment_entry_signal_ids,
     list_live_deployment_open_position_lots,
     list_live_deployment_signal_symbols,
-    list_live_deployment_unfilled_entry_order_refs,
     list_live_deployment_unfilled_exit_orders,
     list_live_deployments,
     list_services,
@@ -4552,9 +4552,11 @@ async def _cancel_stopped_deployment_orders(
 
     The scoped counterpart of ``cancel_open_orders``: on a shared account an
     account-wide cancel would also pull the sibling's working orders. The refs
-    are this deployment's persisted entry and exit signals - broker order ids
-    and client order ids alike - gathered for every symbol the deployment has
-    signals on, not only its current config list.
+    are this deployment's persisted entry signals - every entry, filled or
+    not, since a partially filled entry's resting remainder must still be
+    named and dead refs cannot match a working order - plus its unfilled
+    exit orders, gathered for every symbol the deployment has signals on, not
+    only its current config list.
     """
     deployment_id = str(deployment.id)
     symbols = {
@@ -4568,7 +4570,7 @@ async def _cancel_stopped_deployment_orders(
     outcomes: list[ControlOutcome] = []
     for symbol in sorted(symbols):
         refs = await asyncio.to_thread(
-            list_live_deployment_unfilled_entry_order_refs, deployment_id, symbol
+            list_live_deployment_entry_order_refs, deployment_id, symbol
         )
         for row in await asyncio.to_thread(
             list_live_deployment_unfilled_exit_orders, deployment_id, symbol
@@ -4757,7 +4759,10 @@ async def _enforce_one_stopped_deployment_scoped(
         if resolution.owned_position_ids
         else None
     )
-    if resolution.unresolved:
+    # blocks_stamp is field-driven on OwnedPositionsResolution so a future
+    # non-owned bucket cannot be silently ignored; the getattr fallback keeps
+    # a duck-typed resolution honest about what it actually reported.
+    if getattr(resolution, "blocks_stamp", bool(resolution.unresolved)):
         logger.error(
             "Scoped STOPPED sweep could not attribute every open position; "
             "this deployment's own positions were still closed but it stays "

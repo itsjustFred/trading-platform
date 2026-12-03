@@ -6763,22 +6763,31 @@ def test_close_positions_skips_ids_that_are_already_flat() -> None:
     assert [req.positionId for req in sent] == [10]
 
 
-def test_close_positions_drops_closed_ids_from_the_book_maps() -> None:
-    """After a scoped close the position caches must not still advertise the
-    closed ids as open - a sibling's exit resolver reads them."""
+def test_close_positions_rebuilds_the_book_maps_from_the_snapshot() -> None:
+    """After a scoped close the book maps are rebuilt from the fresh position
+    fetch minus the closes: the closed ids drop out, and so does any id a
+    sibling flattened between resolution and this sweep - the pre-close maps
+    are not subtracted from, they are replaced."""
     adapter, _ = _close_positions_adapter(
-        [_open_position(position_id=10, volume=5000)]
+        [
+            _open_position(position_id=10, volume=5000),
+            _open_position(position_id=11, volume=6000),
+        ]
     )
-    adapter._position_ids_by_symbol = {"EURUSD": (10, 11)}
-    adapter._position_volumes = {10: 5000, 11: 6000}
+    # Id 12 is stale: the maps still advertise it but the fresh fetch does
+    # not - a sibling's exit closed it in between.
+    adapter._position_ids_by_symbol = {"EURUSD": (10, 11, 12)}
+    adapter._position_volumes = {10: 5000, 11: 6000, 12: 7000}
     adapter._position_orders_cache[10] = (0.0, object(), 5000)
+    adapter._position_orders_cache[11] = (0.0, object(), 6000)
+    adapter._position_orders_cache[12] = (0.0, object(), 7000)
 
     outcome = asyncio.run(adapter.close_positions([10]))
 
     assert outcome.complete
     assert adapter._position_ids_by_symbol == {"EURUSD": (11,)}
     assert adapter._position_volumes == {11: 6000}
-    assert 10 not in adapter._position_orders_cache
+    assert set(adapter._position_orders_cache) == {11}
 
 
 def test_close_positions_reports_unusable_ids_as_unidentified() -> None:

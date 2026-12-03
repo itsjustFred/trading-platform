@@ -4729,6 +4729,52 @@ def list_live_deployment_unfilled_entry_order_refs(
     return refs
 
 
+def list_live_deployment_entry_order_refs(
+    deployment_id: str, symbol: str
+) -> set[str]:
+    """Cancel refs of every entry signal the deployment ever persisted (#422).
+
+    Unlike :func:`list_live_deployment_unfilled_entry_order_refs` this keeps
+    partially and fully filled entries: only the broker's working-order list
+    decides what can still be cancelled, so refs for dead orders cost nothing
+    while a partially filled entry's resting remainder must still be named -
+    a STOPPED sweep that skipped it would let the remainder fill.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    normalized_symbol = str(symbol or "").strip().upper()
+    if not normalized_deployment_id or not normalized_symbol:
+        raise ValueError("A deployment id and a symbol are required for entry refs")
+    init_db()
+    with get_session() as session:
+        signal_rows = session.exec(
+            select(
+                LiveSignalModel.id,
+                LiveSignalModel.symbol,
+                LiveSignalModel.broker_order_id,
+                LiveSignalModel.source,
+                LiveSignalModel.metadata_json,
+            ).where(
+                LiveSignalModel.deployment_id == normalized_deployment_id,
+                func.upper(LiveSignalModel.symbol) == normalized_symbol,
+            )
+        ).all()
+    refs: set[str] = set()
+    for signal_id, symbol, broker_order_id, source, metadata in signal_rows:
+        if not str(symbol or "").strip():
+            continue
+        metadata_dict = metadata if isinstance(metadata, dict) else {}
+        is_close = (
+            is_exit_only_signal_metadata(metadata_dict)
+            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
+        )
+        if is_close:
+            continue
+        refs.add(str(signal_id))
+        if broker_order_id:
+            refs.add(str(broker_order_id))
+    return refs
+
+
 def list_live_deployment_signal_symbols(deployment_id: str) -> set[str]:
     """Every upper-cased symbol the deployment has a persisted signal for.
 

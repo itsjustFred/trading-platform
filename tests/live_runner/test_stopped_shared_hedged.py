@@ -17,20 +17,20 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 import live_runner.daemon as daemon
-from live_runner.base_adapter import ControlOutcome
+from live_runner.base_adapter import ControlOutcome, OwnedPositionsResolution
 from live_runner.runtime import current_runtime
 from shared.database import (
     get_live_deployment,
     list_stopped_enforced_deployment_ids,
+    save_live_execution,
     save_live_signal,
 )
-from shared.models import LiveAccountConfig
+from shared.models import LiveAccountConfig, LiveExecution
 from tests.builders import make_live_signal
 from tests.test_daemon_control_plane import (
     ACCOUNT_ID,
@@ -65,14 +65,12 @@ class _ScopedAdapter(_ControlAdapter):
 
     async def resolve_owned_positions(
         self, owned_entry_signal_ids
-    ) -> SimpleNamespace:
+    ) -> OwnedPositionsResolution:
         self.calls.append("resolve")
         self.resolved_with.append(
             {str(signal_id) for signal_id in owned_entry_signal_ids}
         )
-        # Duck-typed like the real OwnedPositionsResolution: the daemon reads
-        # only these two attributes.
-        return SimpleNamespace(
+        return OwnedPositionsResolution(
             owned_position_ids=self.owned_ids, unresolved=self.unresolved
         )
 
@@ -457,6 +455,64 @@ def test_single_deployment_stopped_behaviour_is_unchanged(
     assert adapter.calls == ["cancel", "flatten", "orphan"]
     assert ledger == {DEPLOYMENT_ID}
     assert _stamped(database)
+
+
+def test_scoped_stop_cancels_a_partially_filled_entrys_remainder(
+    isolated_db_sandbox,
+) -> None:
+    """A partial fill must not drop the entry's order refs from the sweep.
+
+    The old unfilled-refs query excluded any entry with fills over the
+    tolerance, so a partially filled entry's still-working remainder was
+    never named to ``cancel_orders`` and could fill after the stamp.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    signal_id = _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+    save_live_execution(
+        LiveExecution(
+            signal_id=UUID(signal_id),
+            actual_price=100.0,
+            filled_qty=0.5,
+            commission=0.0,
+            timestamp=datetime(2024, 1, 1, 0, 0, 1, tzinfo=timezone.utc),
+            broker_order_id="BRK-A-1",
+        )
+    )
+    adapter = _ScopedAdapter()
+
+    _enforce_shared(database, adapter)
+
+    assert adapter.cancel_refs == [
+        (frozenset({signal_id, "BRK-A-1"}), "AAPL")
+    ]
+
+
+def test_owned_positions_resolution_blocks_stamp_on_any_non_owned_bucket() -> None:
+    """``blocks_stamp`` is field-driven: a future bucket cannot slip past.
+
+    A resolution subclass simulates the next non-owned bucket this build does
+    not know about; the stamp gate must still see it as outstanding.
+    """
+    @dataclass(frozen=True)
+    class _FutureResolution(OwnedPositionsResolution):
+        quarantined: tuple[str, ...] = ()
+
+    assert not OwnedPositionsResolution(
+        owned_position_ids=(1,), unresolved=()
+    ).blocks_stamp
+    assert OwnedPositionsResolution(
+        owned_position_ids=(1,), unresolved=("position:2:x",)
+    ).blocks_stamp
+    assert _FutureResolution(
+        owned_position_ids=(1,), unresolved=(), quarantined=("position:3:y",)
+    ).blocks_stamp
+    assert not _FutureResolution(
+        owned_position_ids=(1,), unresolved=(), quarantined=()
+    ).blocks_stamp
 
 
 def _for_deployment(database):
