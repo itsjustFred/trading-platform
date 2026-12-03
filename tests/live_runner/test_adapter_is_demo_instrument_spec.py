@@ -89,6 +89,30 @@ def test_is_demo_uses_the_brokers_declared_flag_name() -> None:
     assert daemon._adapter_is_demo(_CTraderDemoAdapter()) is True
 
 
+def test_is_demo_rejects_non_boolean_flag_values() -> None:
+    # Only a literal ``True`` proves demo: a truthy string or number on the
+    # flag is a misconfiguration, not proof (fail closed).
+    class _TruthyDemo(FakeLiveAdapter):
+        demo = "true"
+
+    class _IntPaper(FakeLiveAdapter):
+        paper = 1
+
+    assert _TruthyDemo().is_demo is False
+    assert _IntPaper().is_demo is False
+    assert daemon._adapter_is_demo(_TruthyDemo()) is False
+    assert daemon._adapter_is_demo(_IntPaper()) is False
+
+
+def test_adapter_is_demo_requires_a_literal_true() -> None:
+    # ``_adapter_is_demo`` re-checks the property's answer literally: a
+    # misbehaving adapter returning a truthy non-bool is still "not demo".
+    class _TruthyIsDemo(FakeLiveAdapter):
+        is_demo = "yes"
+
+    assert daemon._adapter_is_demo(_TruthyIsDemo()) is False
+
+
 def test_is_demo_on_the_real_adapters() -> None:
     assert (
         AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True).is_demo is True
@@ -266,6 +290,24 @@ def test_position_qty_tolerance_returns_a_reported_value() -> None:
 
     adapter = _Reporting()
     assert daemon._position_qty_tolerance(adapter, "AAPL") == 0.25
+
+
+def test_position_qty_tolerance_sanitizes_unusable_raw_values() -> None:
+    # NaN, infinity and negative precisions are unusable: they must fall back
+    # to the strict default, never widen a position match.
+    class _BadTolerance(FakeLiveAdapter):
+        raw: float = 0.0
+
+        def position_qty_tolerance(self, symbol: str) -> float:
+            return self.raw
+
+    for bad in (float("nan"), float("inf"), -1.0):
+        adapter = _BadTolerance()
+        adapter.raw = bad
+        assert (
+            daemon._position_qty_tolerance(adapter, "AAPL")
+            == DEFAULT_QTY_TOLERANCE
+        )
 
 
 def test_adapter_qty_step_is_none_when_the_adapter_cannot_say() -> None:

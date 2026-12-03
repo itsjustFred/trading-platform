@@ -1795,6 +1795,20 @@ def test_trailing_timeframes_respect_the_adapters_serve_flag() -> None:
     assert trailing_stops.adapter_live_trailing_timeframes(adapter) == {"1m"}
 
 
+def test_adapter_live_trailing_timeframes_fail_closed_on_adapter_error() -> None:
+    """An adapter whose capability read raises resolves to no timeframes,
+    never propagates the error into the trailing scheduler."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _RaisingAdapter(FakeLiveAdapter):
+        broker_name = "alpaca"
+
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            raise RuntimeError("feed metadata unreadable")
+
+    assert trailing_stops.adapter_live_trailing_timeframes(_RaisingAdapter()) == frozenset()
+
+
 def test_read_positions_fails_closed_on_the_base_default() -> None:
     """``get_positions`` on the ``BaseLiveAdapter`` default cannot prove the
     book, so the trailing pass fails rather than reading the account flat."""
