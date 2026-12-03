@@ -167,7 +167,7 @@ def _run_aws(args: list[str], *, env: dict[str, str], endpoint: str) -> None:
     # whitelist, source by _safe_component; bucket/dest/endpoint are
     # operator-supplied CI inputs, not request data. Sonar's taint model
     # cannot see the validators, so the sink is accepted.
-    completed = subprocess.run(  # NOSONAR: argv list, no shell; inputs validated above
+    completed = subprocess.run(  # NOSONAR
         ["aws", *args, "--endpoint-url", endpoint, "--only-show-errors"],
         env=env,
         capture_output=True,
