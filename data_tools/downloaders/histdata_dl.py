@@ -1,8 +1,10 @@
 """
 Histdata Downloader — free Forex minute/tick data from histdata.com.
 
-Downloads CSV archives, converts to Parquet, stores under
-~/data/ohlcv/histdata/forex/{SYMBOL}/{timeframe}.parquet
+Downloads CSV archives, converts to Parquet, stores under the manifest
+layout (shared.ohlcv_store):
+~/data/ohlcv/histdata/{SYMBOL}/{SYMBOL}_{TF}.parquet
+(asset_class="forex" recorded in manifest.json)
 
 Available pairs (subset): EURUSD, GBPUSD, USDJPY, USDCHF, AUDUSD,
     NZDUSD, USDCAD, EURGBP, EURJPY, GBPJPY, XAUUSD, XAGUSD
@@ -18,7 +20,6 @@ from __future__ import annotations
 
 import io
 import logging
-import os
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -179,7 +180,10 @@ class HistdataDownloader(Downloader):
         # Determine years to download
         if years is None:
             start_year = int(effective_start[:4]) if effective_start else 2020
-            end_year = int(end[:4]) if end else datetime.now().year
+            # UTC, matching the clock the catalog and every other year bucket in
+            # this repo is bucketed by: the newest year histdata.com can have is
+            # the UTC one.
+            end_year = int(end[:4]) if end else datetime.now(timezone.utc).year
             years = list(range(start_year, end_year + 1))
 
         logger.info("Downloading %s from histdata.com for years %s", symbol, years)
@@ -221,7 +225,7 @@ class HistdataDownloader(Downloader):
         if timeframe != "1m":
             combined = self._resample(combined, timeframe)
 
-        combined = self._merge_and_store_single_file(out_path, combined)
+        combined = self._merge_and_store_single_file(out_path, combined, asset_class="forex")
 
         return DownloadResult(
             symbol=symbol,

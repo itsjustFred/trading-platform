@@ -10,6 +10,8 @@ state.
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,22 +21,23 @@ import pandas as pd
 import pytest
 
 from live_runner import daemon, trailing_stops
-from live_runner.alpaca_adapter import AlpacaLiveAdapter
+from live_runner.alpaca_adapter import (
+    _ALPACA_HELD_LEG_LOOKUP_LIMIT,
+    AlpacaLiveAdapter,
+)
 from live_runner.base_adapter import BaseLiveAdapter, ProtectiveStop
 from live_runner.ctrader_adapter import CTraderLiveAdapter
+from live_runner.runtime import current_runtime
+from live_runner.shutdown import EXIT_OK, ShutdownCoordinator
 from live_runner.trailing_stops import (
     TRAILING_RETRY_INITIAL_SECONDS,
     LiveTrailingStopManager,
     adapter_live_trailing_modes,
 )
-from risk import TradeSignal
 from risk.config import RiskConfig
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
-from shared.trailing import (
-    LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER,
-    live_supported_trailing_modes,
-)
+from shared.trailing import LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER
 from tests.test_alpaca_adapter import (
     _adapter,
     _FakeOrder,
@@ -89,6 +92,16 @@ class _ReplacingClient(_FakeTradingClient):
             for order in self.orders
             if order.symbol == symbol and order.order_type == "stop"
         ]
+
+
+class _RecordingScheduler:
+    """Scheduler stand-in: the shutdown drain test only observes it was stopped."""
+
+    def __init__(self) -> None:
+        self.stopped = 0
+
+    async def stop(self) -> None:
+        self.stopped += 1
 
 
 def _bars(closes: list[float], *, start: datetime = T0) -> pd.DataFrame:
@@ -238,11 +251,12 @@ def test_live_trail_matches_the_replay_adapter_on_the_same_price_series(live: _L
     closes = [100.0, 100.6, 103.0, 104.4, 104.1, 103.9]
     # Replay: the same closes, then a bar that falls through the trailed stop,
     # so the replay exit price *is* the stop the replay trailed to.
-    frame = _bars(closes + [90.0])
+    frame = _bars([*closes, 90.0])
     frame.loc[len(closes), ["open", "high"]] = [103.9, 103.9]
     frame["volume"] = 1000
     replay = SignalReplayAdapter(
         fee_params={"fees": "zero"},
+        slippage_params={"slippage": "none"},
         risk_config=RiskConfig(
             max_risk_per_trade=0.01,
             max_total_exposure=0.05,
@@ -435,6 +449,53 @@ def test_market_data_failure_is_surfaced_and_leaves_the_stop(live: _Live, surfac
 
     assert live.client.replace_calls == []
     assert "no 1m market data" in surfaced[0][1]["error"]
+
+
+@pytest.mark.parametrize("bad_timeframe", ["2h", "mn1"])
+def test_unrecognised_signal_config_timeframe_is_surfaced_not_silent(
+    live: _Live, surfaced, bad_timeframe: str
+) -> None:
+    """``signal_config.timeframe`` is operator input the ``<n><unit>``
+    grammar used to size a fabricated bar from (``2h`` -> 7200s) while the
+    entry path refused the same label.
+
+    This pins behaviour that already existed on main: the position pass
+    surfaced the refusal (``2h`` as "cannot serve market data", ``mn1`` as
+    "no bar length") and no stop was amended. What this PR changed is only
+    the schedule's polling pace, covered by
+    ``test_unrecognised_signal_config_timeframe_does_not_size_the_schedule``
+    (#488)."""
+    live.deployment.signal_config = {"timeframe": bad_timeframe}
+
+    live.tick(LiveTrailingStopManager(), T0 + MINUTE)
+
+    assert live.client.replace_calls == []
+    assert surfaced
+    assert "timeframe" in surfaced[0][1]["error"]
+
+
+@pytest.mark.parametrize("bad_timeframe", ["2h", "999999w"])
+def test_unrecognised_signal_config_timeframe_does_not_size_the_schedule(
+    live: _Live, surfaced, bad_timeframe: str
+) -> None:
+    """A grammar-parseable but unlisted label must not size the account's
+    polling slot: on main ``timeframe_seconds("2h")`` returned 7200, so a
+    deployment signalling on ``2h`` was only visited once per two-hour slot
+    even though the position pass refused it every time. The schedule now
+    falls back to the minute pace, so the next minute slot is due
+    (#488). Fails on main: the second tick lands in the same 7200s slot and
+    the account is not visited at all."""
+    live.deployment.signal_config = {"timeframe": bad_timeframe}
+    manager = LiveTrailingStopManager()
+
+    live.tick(manager, T0 + MINUTE)
+    reads_after_first = live.client.position_reads
+
+    # Same two-hour slot, next minute slot: due only if the fabricated bar
+    # length stopped sizing the schedule.
+    live.tick(manager, T0 + 2 * MINUTE)
+
+    assert live.client.position_reads == reads_after_first + 1
 
 
 # ── restart safety ───────────────────────────────────────────────────────────
@@ -637,13 +698,12 @@ def test_capability_and_central_broker_table_agree() -> None:
     assert adapter_live_trailing_modes(alpaca) == {"none", "percent"}
 
     assert CTraderLiveAdapter.broker_name == "ctrader"
+    # cTrader declares no ``supports_stop_amendment`` and its broker table
+    # entry is {"none"} now that supertrend_flip is removed: no trailing mode
+    # is executable on cTrader at all.
     assert CTraderLiveAdapter.supports_stop_amendment is BaseLiveAdapter.supports_stop_amendment
-    ctrader = SimpleNamespace(broker_name="ctrader", supports_stop_amendment=False)
+    ctrader = SimpleNamespace(broker_name="ctrader", supports_stop_amendment=True)
     assert adapter_live_trailing_modes(ctrader) == {"none"}
-    # Even a cTrader adapter that claimed the capability stays on the table's answer.
-    assert adapter_live_trailing_modes(
-        SimpleNamespace(broker_name="ctrader", supports_stop_amendment=True)
-    ) == {"none"}
 
     assert "percent" in LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER[AlpacaLiveAdapter.broker_name]
     assert LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER["ctrader"] == {"none"}
@@ -923,12 +983,206 @@ def test_trailing_loop_survives_a_failing_tick(monkeypatch, surfaced) -> None:
     assert "tick blew up" in surfaced[0][1]["error"]
 
 
+# ── shutdown drain: an amendment is broker work the drain must wait for ──────
+
+
+def test_a_running_stop_amendment_is_drained_not_cancelled(
+    live: _Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shutdown drain must wait for a running stop amendment.
+
+    The trailing loop runs in one of the daemon's loop tasks, which the shutdown
+    cancels. Cancelling it while it is mid-amendment leaves the broker outcome
+    unknown: the daemon never learns whether the stop moved, and the broker's
+    own state decides what is in force. So the amendment is registered on the
+    shutdown ledger, the drain waits for it, and only then is the loop task
+    cancelled.
+    """
+    coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
+    current_runtime().active_shutdown = coordinator
+    manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
+
+    started = threading.Event()
+    release = threading.Event()
+    replace = live.client.replace_order_by_id
+
+    def _held_replace(order_id, order_data=None):
+        started.set()
+        release.wait(timeout=30)
+        return replace(order_id, order_data)
+
+    live.client.replace_order_by_id = _held_replace  # type: ignore[method-assign]
+    live.closes.append(103.0)
+
+    async def _probe() -> tuple[bool, bool]:
+        coordinator.bind(asyncio.get_running_loop())
+        loop_task = asyncio.create_task(
+            trailing_stops.run_trailing_stops_loop(
+                manager,
+                eligible_adapters=lambda: {ACCOUNT: live.adapter},
+                current_deployments=lambda: [live.deployment],
+                interval_seconds=3600,
+            ),
+            name="trailing-stops-loop",
+        )
+        # The tick's market data and stop listing are synchronous fakes; the
+        # amendment itself is what the test holds open.
+        await asyncio.to_thread(started.wait, 30)
+        assert coordinator.inflight == 1, "the amendment must be on the drain's ledger"
+        coordinator.request("SIGTERM")
+        cleanup = asyncio.create_task(
+            daemon._shutdown_cleanup(
+                loop_tasks=(loop_task,),
+                active_listener_tasks={},
+                active_adapters={},
+                scheduler=_RecordingScheduler(),  # type: ignore[arg-type]
+                shutdown=coordinator,
+                drain_timeout=5.0,
+                cleanup_timeout=5.0,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not cleanup.done(), "the drain must wait for the running amendment"
+        release.set()
+        ok = await asyncio.wait_for(cleanup, timeout=30)
+        cancelled = loop_task.cancelled()
+        if not cancelled:
+            await asyncio.gather(loop_task, return_exceptions=True)
+        return ok, cancelled
+
+    ok, cancelled = asyncio.run(_probe())
+    assert ok is True, "an amendment that finished in time is not a shutdown failure"
+    assert cancelled is True, "the loop task is cancelled only after the drain"
+    assert live.client.replace_calls == [("stop-1", 101.97)], "the amendment completed"
+    assert live.client.stop_prices() == [101.97]
+
+
+def test_the_daemon_drains_an_amendment_its_own_trailing_loop_started(
+    live: _Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end through ``run_daemon``: the wiring itself must drain.
+
+    The trailing loop is one of the daemon's own loop tasks, so a registration
+    that lives only in a test would not save a real shutdown: the loop task is
+    cancelled by the cleanup, and only the drain - running first, on the run's
+    coordinator - keeps that cancellation away from a running amendment.
+    """
+    started = threading.Event()
+    release = threading.Event()
+    replace = live.client.replace_order_by_id
+
+    def _held_replace(order_id, order_data=None):
+        started.set()
+        release.wait(timeout=30)
+        return replace(order_id, order_data)
+
+    live.client.replace_order_by_id = _held_replace  # type: ignore[method-assign]
+    live.closes.append(103.0)
+
+    async def _connect(account_ids, account_lookup, active_adapters, **kwargs):
+        # The sandbox account's adapter instead of a real broker connection.
+        active_adapters[ACCOUNT] = live.adapter
+
+    # No execution listener: the sandbox has no broker to listen to, and this
+    # test is about the trailing loop the daemon starts itself.
+    monkeypatch.setattr(daemon, "_connect_active_accounts", _connect)
+    monkeypatch.setattr(daemon, "_start_missing_tasks", lambda *args, **kwargs: None)
+    coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
+
+    async def _probe() -> int:
+        task = asyncio.get_running_loop().create_task(
+            daemon.run_daemon(
+                accounts_env=Path("/nonexistent/accounts.env"),
+                shutdown=coordinator,
+                install_signal_handlers=False,
+                drain_timeout_seconds=5.0,
+                cleanup_timeout_seconds=5.0,
+            )
+        )
+        # The daemon's own trailing loop reaches the amendment on its first tick.
+        await asyncio.to_thread(started.wait, 30)
+        assert coordinator.inflight == 1
+        coordinator.request("SIGTERM")
+        await asyncio.sleep(0.05)
+        assert not task.done(), "the daemon must drain the amendment, not exit past it"
+        release.set()
+        return await asyncio.wait_for(task, timeout=60)
+
+    assert asyncio.run(_probe()) == EXIT_OK
+    assert live.client.replace_calls == [("stop-1", 101.97)], "the amendment completed"
+    assert live.client.stop_prices() == [101.97]
+
+
+def test_a_stop_amendment_is_refused_once_shutdown_was_requested(
+    live: _Live, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stop amendment must not START once the stop flag is set.
+
+    Refusing it is the safe direction: the previous broker-side stop stays in
+    force, the bars stay unprocessed, and the next pass recomputes the same
+    target. Sending one instead would amend a broker order while the daemon is
+    tearing down the connections it was sent through. The refusal is logged
+    (the broker-side stop was left where it was), not silently dropped.
+    """
+    coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
+    current_runtime().active_shutdown = coordinator
+    coordinator.request("SIGTERM")
+    manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
+
+    # The ``live-runner`` logger does not propagate, so caplog only sees the
+    # refusal if its handler is attached to that logger directly.
+    live_logger = logging.getLogger("trading.live-runner")
+    live_logger.addHandler(caplog.handler)
+    caplog.set_level(logging.WARNING, logger="trading.live-runner")
+    try:
+        live.feed(manager, [103.0])
+    finally:
+        live_logger.removeHandler(caplog.handler)
+
+    assert live.client.replace_calls == [], "no amendment may start after the stop flag"
+    assert live.client.stop_prices() == [98.0], "the broker-side stop is untouched"
+    refused = [r for r in caplog.records if "amendment refused" in r.getMessage()]
+    assert refused, "an operator has to see that the broker-side stop was left where it was"
+    assert refused[0].levelname == "WARNING"
+
+
+def test_a_refused_amendment_asks_to_come_back_early(
+    live: _Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused amendment must request a retry, not let the pass rest.
+
+    Refused means the amendment never went to the broker, so the bars are left
+    unprocessed and the target is still worth sending. Reporting "no retry"
+    would only let the loop come back on its normal bar slot, leaving the
+    broker-side stop stale through a pass that already knows the better one.
+    """
+    coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
+    current_runtime().active_shutdown = coordinator
+    coordinator.request("SIGTERM")
+    manager = LiveTrailingStopManager(mutation_gate=daemon._broker_mutation)
+    live.closes.append(103.0)
+
+    live.tick(manager, T0 + MINUTE + timedelta(seconds=2))
+
+    assert live.client.replace_calls == [], "no amendment may start after the stop flag"
+    assert manager._schedules[ACCOUNT].retry_at is not None, "the pass must want a retry"
+    # And the retry happens: a later moment in the same bar slot is due again.
+    calls = live.market_data_calls
+    live.tick(manager, T0 + MINUTE + timedelta(seconds=2 + TRAILING_RETRY_INITIAL_SECONDS + 1))
+    assert live.market_data_calls > calls, "the refused amendment must be retried"
+
+
 def test_prepared_order_keeps_the_trailing_config_that_gets_persisted() -> None:
     """The trail reads its config from the persisted (prepared) signal metadata."""
 
     class _SizingAdapter(_NoAmendAdapter):
         supports_stop_amendment = True  # type: ignore[assignment]
-        demo = True  # promotion gate (#165): provably demo, so the gate passes through
+        # promotion gate (#165): provably demo through the broker's declared
+        # flag (``broker_name`` is "alpaca", whose preflight field is ``paper``).
+        paper = True
+
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            return True
 
         async def get_balance(self) -> tuple[float, float]:
             return (100_000.0, 100_000.0)
@@ -1009,12 +1263,75 @@ def test_alpaca_never_offers_the_stop_leg_of_an_unfilled_parent() -> None:
     assert asyncio.run(_adapter(client).list_protective_stops()) == []
 
 
-def test_alpaca_refuses_a_full_held_leg_page() -> None:
-    """A full page may have cut off the filled parent that owns the held stop leg."""
+def test_alpaca_pages_back_past_a_full_held_leg_page() -> None:
+    """A full page is a mature account, not a truncated listing.
+
+    The listing is newest-first, so the filled parent that owns the held stop leg can
+    sit behind a page of terminal orders: an account trading one bracket a day fills a
+    500-row page within two years. The lookup pages back until a page comes back not
+    full, and a full page must not be read as "no parent" - the trail would report
+    "no stop" for a position that has one.
+    """
     client = _HeldLegClient(positions=[_FakePosition("AAPL", 10)])
+    newest = datetime(2026, 11, 20, 21, 0, tzinfo=timezone.utc)
     page = [
-        _FakeOrder(f"old-{index}", "AAPL", "buy", order_type="market", status="canceled")
-        for index in range(499)
+        _FakeOrder(
+            f"old-{index}",
+            "AAPL",
+            "buy",
+            order_type="market",
+            status="canceled",
+            submitted_at=newest - timedelta(seconds=index + 1),
+        )
+        for index in range(_ALPACA_HELD_LEG_LOOKUP_LIMIT)
+    ]
+    pages = {"requests": 0}
+
+    def _two_pages(filter=None):  # noqa: A002 - mirrors alpaca-py
+        if str(filter.status.value).lower() == "open":
+            return list(client.orders)
+        client.all_requests.append(filter)
+        pages["requests"] += 1
+        # Second page: the end of the history, the filled bracket parent on it - and
+        # the boundary row again, as a cursor past the oldest row produces.
+        return [page[-1], client.parent] if pages["requests"] > 1 else page
+
+    client.get_orders = _two_pages  # type: ignore[method-assign]
+
+    (stop,) = asyncio.run(_adapter(client).list_protective_stops())
+
+    assert stop.order_id == "sl-leg"
+    # It asked for a second page, and the cursor is past the oldest row of the first -
+    # never short of it, where the parent we want could be the one order skipped.
+    assert pages["requests"] == 2
+    assert client.all_requests[-1].until == page[-1].submitted_at + timedelta(
+        microseconds=1
+    )
+
+
+def test_alpaca_refuses_a_held_leg_history_past_the_page_budget() -> None:
+    """A history that never runs out cannot be vouched for.
+
+    Twenty full pages is either a history of exactly 10,000 orders or a longer one,
+    and either way the pages past them hold orders this lookup cannot vouch for.
+    Reading a truncated page as complete is the lie this file's other listings
+    refuse to tell, so the lookup fails with it.
+    """
+    client = _HeldLegClient(positions=[_FakePosition("AAPL", 10)])
+    newest = datetime(2026, 11, 20, 21, 0, tzinfo=timezone.utc)
+    page = [
+        _FakeOrder(
+            f"old-{index}",
+            "AAPL",
+            "buy",
+            order_type="market",
+            status="canceled",
+            submitted_at=newest - timedelta(seconds=index + 1),
+        )
+        # One row short of a page, so the page plus the parent on it is exactly full:
+        # the rows carry timestamps, so the lookup pages instead of refusing for a
+        # missing one - and every page comes back just as full.
+        for index in range(_ALPACA_HELD_LEG_LOOKUP_LIMIT - 1)
     ]
     client.get_orders = lambda filter=None: (  # type: ignore[method-assign]
         [] if str(filter.status.value).lower() == "open" else [*page, client.parent]
@@ -1386,7 +1703,6 @@ def test_sync_loop_publishes_the_shared_deployment_snapshot(monkeypatch) -> None
             daemon.sync_deployments_loop(
                 {},
                 {},
-                {},
                 accounts_env=Path("/nonexistent/accounts.env"),
                 interval_seconds=0,
                 deployment_snapshot=snapshot,
@@ -1396,50 +1712,13 @@ def test_sync_loop_publishes_the_shared_deployment_snapshot(monkeypatch) -> None
     assert snapshot == deployments
 
 
-def test_discord_dispatch_threads_the_adapter_into_the_processor_gate(monkeypatch) -> None:
-    seen: list[object] = []
-
-    def _processor(signal, deployment, *, adapter=None):
-        seen.append(adapter)
-        return signal
-
-    monkeypatch.setattr(daemon, "_apply_signal_processor", _processor)
-    monkeypatch.setattr(daemon, "_validate_signal_age_before_wait", lambda *a, **k: None)
-    monkeypatch.setattr(daemon, "signal_is_fresh", lambda *a, **k: True)
-    monkeypatch.setattr(daemon, "_deployment_is_currently_active", lambda _deployment: True)
-    adapter = _adapter(_ReplacingClient())
-    signal = TradeSignal(
-        action="buy",
-        symbol="AAPL",
-        entry_price=100.0,
-        stop_loss=98.0,
-        take_profit=None,
-        timeframe="1m",
-        metadata={"source": "discord"},
-    )
-
-    prepared = asyncio.run(
-        daemon._prepare_discord_signal_for_submission(
-            ACCOUNT,
-            live_deployment(),
-            signal,
-            signal_timeframe="1m",
-            wait_enabled=False,
-            adapter=adapter,
-        )
-    )
-
-    assert prepared is not None
-    assert seen == [adapter]
-
-
 def live_deployment() -> LiveDeploymentConfig:
     return LiveDeploymentConfig(
         strategy_name="discord-probe",
         account_id=ACCOUNT,
         symbols=["AAPL"],
         timeframe="1m",
-        signal_source="discord",
+        signal_source="internal",
     )
 
 
@@ -1464,9 +1743,9 @@ def test_entry_signal_lookup_ignores_zero_fill_executions(isolated_db) -> None:
     assert found["AAPL"]["signal_id"] == str(probe.entry.id)
 
 
-# ── supertrend_flip stays refused live (#168) ────────────────────────────────
+# ── a persisted removed-mode entry has nothing to trail ─────────────────────
 
-_FULL_FLIP_CONFIG = {
+_REMOVED_FLIP_CONFIG = {
     "mode": "supertrend_flip",
     "breakeven_after_tp1": True,
     "activation_phase": "wait_for_first_green_after_tp1",
@@ -1476,22 +1755,18 @@ _FULL_FLIP_CONFIG = {
 }
 
 
-def test_no_live_broker_executes_supertrend_flip() -> None:
-    """Replay executes supertrend_flip; live does not, on any broker, because
-    the full-quantity entry bracket would close everything at TP1."""
-    for broker in ("alpaca", "ctrader", "unknown", None):
-        assert "supertrend_flip" not in live_supported_trailing_modes(broker)
-
-
-def test_persisted_supertrend_flip_entry_is_surfaced_and_never_amended(
+def test_persisted_removed_mode_entry_is_not_trailed(
     live: _Live, surfaced
 ) -> None:
-    """A fully parameterised supertrend_flip entry that reached the database
-    anyway is reported on every pass and its stop is left alone."""
+    """A stored entry still naming the removed ``supertrend_flip`` mode can
+    never be trailed: the order is already at the broker, so the trail
+    treats the position as having no trailing config — the same skip the
+    percent trail gave flip positions on main — instead of recording a
+    failure on every pass for the life of the position."""
     manager = LiveTrailingStopManager()
     live.add_signal(
         "buy",
-        _FULL_FLIP_CONFIG,
+        _REMOVED_FLIP_CONFIG,
         at=T0 + timedelta(seconds=1),
         extra={"tp1_price": 110.0, "tp1_exit_percent": 0.5},
     )
@@ -1501,5 +1776,63 @@ def test_persisted_supertrend_flip_entry_is_surfaced_and_never_amended(
     assert live.client.replace_calls == []
     assert live.client.cancelled == []
     assert live.client.stop_prices() == [98.0]
-    assert surfaced, "the unsupported persisted mode must be surfaced"
-    assert all("supertrend_flip" in event[1]["error"] for event in surfaced)
+    assert not surfaced, "a persisted removed-mode row must not fail every pass"
+
+
+
+# ── G01: capability defaults on the trailing path ───────────────────────────
+
+
+def test_trailing_timeframes_respect_the_adapters_serve_flag() -> None:
+    """``adapter_live_trailing_timeframes`` intersects the broker table with
+    ``supports_market_data_timeframe``: an adapter that cannot serve a
+    timeframe never schedules it."""
+    adapter = SimpleNamespace(
+        broker_name="alpaca",
+        supports_market_data_timeframe=lambda timeframe: timeframe == "1m",
+    )
+
+    assert trailing_stops.adapter_live_trailing_timeframes(adapter) == {"1m"}
+
+
+def test_adapter_live_trailing_timeframes_fail_closed_on_adapter_error() -> None:
+    """An adapter whose capability read raises resolves to no timeframes,
+    never propagates the error into the trailing scheduler."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _RaisingAdapter(FakeLiveAdapter):
+        broker_name = "alpaca"
+
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            raise RuntimeError("feed metadata unreadable")
+
+    assert trailing_stops.adapter_live_trailing_timeframes(_RaisingAdapter()) == frozenset()
+
+
+def test_read_positions_fails_closed_on_the_base_default() -> None:
+    """``get_positions`` on the ``BaseLiveAdapter`` default cannot prove the
+    book, so the trailing pass fails rather than reading the account flat."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    with pytest.raises(
+        trailing_stops._TrailingFailure, match="cannot report positions"
+    ):
+        asyncio.run(LiveTrailingStopManager._read_positions(FakeLiveAdapter()))
+
+
+def test_market_data_source_refuses_an_adapter_without_the_override() -> None:
+    """An adapter that claims every timeframe but inherits the base
+    ``get_market_data`` fails permanently up front instead of calling a
+    method that can only raise ``NotImplementedError``."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _ClaimsFeedNoOverride(FakeLiveAdapter):
+        broker_name = "alpaca"
+
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            return True
+
+    with pytest.raises(
+        trailing_stops._TrailingFailure, match="provides no market data"
+    ):
+        LiveTrailingStopManager._market_data_source(_ClaimsFeedNoOverride(), "1m")

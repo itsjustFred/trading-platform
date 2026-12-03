@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +19,7 @@ import pytest
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.websockets import WebSocketDisconnect
 
+from shared import ohlcv_store
 from shared.models import (
     BacktestMeta,
     BacktestResult,
@@ -28,8 +29,96 @@ from shared.models import (
     TradeExit,
 )
 
-# Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+
+def _wait_for_viewer_task(viewer_app_module, task_id: str, *, timeout: float = 5.0):
+    """Join the task's worker thread instead of polling ``DATA_TASKS``."""
+    task = viewer_app_module.DATA_TASKS[task_id]
+    thread = task.get("thread")
+    assert isinstance(thread, threading.Thread), f"task {task_id} has no worker thread"
+    thread.join(timeout=timeout)
+    assert not thread.is_alive(), f"task {task_id} worker did not finish"
+    return viewer_app_module.DATA_TASKS[task_id]
+
+
+def _tiny_replay_ohlcv_df() -> pd.DataFrame:
+    """Three-bar 1h frame shared by the stubbed signal-replay tests."""
+    return pd.DataFrame(
+        {
+            "timestamp": [
+                "2024-01-01T12:00:00+00:00",
+                "2024-01-01T13:00:00+00:00",
+                "2024-01-01T14:00:00+00:00",
+            ],
+            "open": [100.0, 101.0, 102.0],
+            "high": [101.0, 102.0, 103.0],
+            "low": [99.0, 100.0, 101.0],
+            "close": [100.5, 101.5, 102.5],
+            "volume": [1000, 1100, 1200],
+        }
+    )
+
+
+def _write_store_ohlcv(
+    data_dir: Path,
+    source: str,
+    symbol: str,
+    timeframe: str,
+    frame: pd.DataFrame,
+    *,
+    asset_class: str = "equity",
+    segment: str = "",
+) -> Path:
+    """Write a fixture dataset in the manifest store layout (#471)."""
+    return ohlcv_store.write_frame(
+        data_dir,
+        source,
+        symbol,
+        timeframe,
+        frame,
+        asset_class=asset_class,
+        segment=segment,
+    )
+
+
+def _completed_signal_replay_result(result_id: str, source: str) -> BacktestResult:
+    """Minimal completed replay result shared by the stubbed-adapter tests."""
+    return BacktestResult(
+        meta=BacktestMeta(
+            id=result_id,
+            created_at="2026-03-12T12:00:00Z",
+            engine="signal-replay",
+            strategies=["Signal Replay"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-02",
+            data={"symbols": ["AAPL"], "timeframes": ["1h"], "source": source},
+            initial_capital=100000.0,
+            tags=["signal-replay"],
+            notes="Signal Replay",
+        ),
+        trades=[],
+        equity_curve=[],
+    )
+
+
+class _ImmediateExitProc:
+    """Popen double whose child 'exits' immediately so the fill-bar watchdog
+    thread terminates instead of blocking pytest shutdown."""
+
+    def __init__(self, lines: list[str]):
+        self.stdout = iter(lines)
+        self.pid = 4242
+        self._killed = False
+
+    def wait(self, timeout=None):
+        return 0
+
+    def poll(self):
+        return 0
+
+    def kill(self):
+        self._killed = True
 
 
 def test_get_dukascopy_genesis(viewer_client, tmp_path):
@@ -53,21 +142,24 @@ def test_get_dukascopy_genesis(viewer_client, tmp_path):
     assert resp.status_code == 200
     data = resp.json()
     assert data["source"] == "dukascopy"
+    # The registry's ``start_tick`` floor bounds every timeframe the
+    # pipeline can serve, so claims earlier than it clamp up and symbols
+    # missing from the file resolve from the registry (#489).
     assert data["coverage"] == {
         "EURUSD": {
-            "d1": {"available": True, "start": "1999-01-01"},
+            "d1": {"available": True, "start": "2003-05-04"},
             "s1": {"available": True, "start": "2003-05-04"},
             "h4": {"available": True, "start": "2003-05-04"},
         },
         "XAUUSD": {
-            "d1": {"available": True, "start": "1999-01-01"},
-            "s1": {"available": True, "start": "2003-05-04"},
-            "h4": {"available": True, "start": "2003-05-04"},
+            "d1": {"available": True, "start": "2003-05-05"},
+            "s1": {"available": True, "start": "2003-05-05"},
+            "h4": {"available": True, "start": "2003-05-05"},
         },
         "GBPUSD": {
-            "d1": {"available": False, "start": None},
-            "s1": {"available": False, "start": None},
-            "h4": {"available": False, "start": None},
+            "d1": {"available": True, "start": "2003-05-04"},
+            "s1": {"available": True, "start": "2003-05-04"},
+            "h4": {"available": True, "start": "2003-05-04"},
         },
     }
 
@@ -207,8 +299,45 @@ def test_get_dukascopy_genesis_returns_missing_timeframes_as_unavailable(
 
     coverage = resp.json()["coverage"]["EURUSD"]
     assert coverage["tick"] == {"available": True, "start": "2003-05-04"}
-    assert coverage["h4"] == {"available": False, "start": None}
-    assert coverage["m1"] == {"available": False, "start": None}
+    # h4/m1 are not in the runtime genesis file, but the instrument
+    # registry knows the feed floor, so coverage resolves from it (#489).
+    assert coverage["h4"] == {"available": True, "start": "2003-05-04"}
+    assert coverage["m1"] == {"available": True, "start": "2003-05-04"}
+
+
+def test_get_dukascopy_genesis_uses_full_instrument_registry(
+    viewer_client, tmp_path
+):
+    """Instruments absent from the genesis file still report coverage from
+    the registry's ``start_tick`` floor: the feed serves ~1600 instruments,
+    so "Not found" must mean unserved, not merely unlisted (#489)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "2003-05-04"},
+    }))
+
+    resp = viewer_client.get(
+        "/api/data/dukascopy/genesis"
+        "?symbols=EURGBP,BTCUSD,NOTASERVEDSYM&timeframes=m1,mn1,w1"
+    )
+    assert resp.status_code == 200
+    coverage = resp.json()["coverage"]
+
+    # EURGBP feed inception is 2003-08-03; BTCUSD's is 2017-05-07 — both
+    # come from the registry, not the three-symbol genesis file.
+    for timeframe in ("m1", "mn1", "w1"):
+        assert coverage["EURGBP"][timeframe] == {
+            "available": True,
+            "start": "2003-08-03",
+        }
+        assert coverage["BTCUSD"][timeframe] == {
+            "available": True,
+            "start": "2017-05-07",
+        }
+    # A spelling the registry does not serve stays honestly unavailable.
+    assert coverage["NOTASERVEDSYM"]["m1"] == {
+        "available": False,
+        "start": None,
+    }
 
 
 def test_data_check_endpoint_reports_availability_from_catalog(viewer_client, monkeypatch):
@@ -291,15 +420,45 @@ def test_static_spa_middleware_returns_404_for_missing_js_asset(viewer_client):
     assert resp.status_code == 404
 
 
+def test_static_spa_middleware_reports_missing_frontend_build(viewer_client, monkeypatch, tmp_path):
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(viewer_app_module, "STATIC_DIR", tmp_path)
+    resp = viewer_client.get("/strategies")
+    assert resp.status_code == 503
+    assert "frontend not built" in resp.text.lower()
+
+
+def test_get_dukascopy_genesis_unparseable_claim_falls_back_to_registry_floor(
+    viewer_client, tmp_path
+):
+    """A genesis claim that is not a date cannot be ordered against the
+    registry floor; keeping it would report garbage as the coverage start.
+    The registry ``start_tick`` is the honest answer instead (#489
+    pre-mortem)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "unknown"},
+    }))
+
+    resp = viewer_client.get(
+        "/api/data/dukascopy/genesis?symbols=EURUSD&timeframes=m1"
+    )
+    assert resp.status_code == 200
+    assert resp.json()["coverage"]["EURUSD"]["m1"] == {
+        "available": True,
+        "start": "2003-05-04",
+    }
+
+
 def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
     (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
         "EURUSD": {
             "d1": "1999-01-01",
-            "s1": "2003-05-04",
+            "m1": "2005-01-01",
         },
         "XAUUSD": {
             "d1": "1999-01-01",
-            "s1": "2003-05-04",
+            "m1": "2005-01-01",
         },
     }))
 
@@ -308,7 +467,7 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
         json={
             "source": "dukascopy",
             "symbols": "EURUSD,XAUUSD",
-            "timeframes": "d1,sec",
+            "timeframes": "d1,m1",
             "start": "2000-01-01",
             "end": "2000-01-02",
             "price_type": "bid",
@@ -319,15 +478,67 @@ def test_data_download_rejects_dates_before_genesis(viewer_client, tmp_path):
     payload = resp.json()
     message = payload.get("error") or payload.get("detail", "")
     assert "precedes Dukascopy genesis" in message
-    assert "EURUSD/s1 >= 2003-05-04" in message
-    assert "XAUUSD/s1 >= 2003-05-04" in message
+    assert "EURUSD/m1 >= 2005-01-01" in message
+    assert "XAUUSD/m1 >= 2005-01-01" in message
+
+
+def test_data_download_rejects_dates_before_genesis_for_alias(viewer_client, tmp_path):
+    """Legacy spellings resolve to canonical names before the genesis lookup;
+    without that the start-date guard is skipped (#488)."""
+    # The file may still carry the legacy spelling; the index normalizes it
+    # to the canonical name the pipeline publishes.
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "US100": {
+            "m1": "2015-01-01",
+        },
+    }))
+
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "US100",
+            "timeframes": "m1",
+            "start": "2010-01-01",
+            "end": "2010-01-02",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("error") or resp.json().get("detail", "")
+    assert "precedes Dukascopy genesis" in message
+
+
+def test_data_download_genesis_guard_uses_utc_day_for_aware_datetimes(
+    viewer_client, tmp_path
+):
+    """An offset-bearing start must be compared on its UTC day, matching
+    ``pipeline._parse_date`` — otherwise the genesis guard and the fetch
+    window disagree by a day (#488)."""
+    (tmp_path / "dukascopy_genesis.json").write_text(json.dumps({
+        "EURUSD": {"m1": "2005-01-01"},
+    }))
+
+    # 2005-01-01T00:30+02:00 is 2004-12-31 22:30 UTC — before genesis.
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "m1",
+            "start": "2005-01-01T00:30:00+02:00",
+            "end": "2005-01-02",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("error") or resp.json().get("detail", "")
+    assert "precedes Dukascopy genesis" in message
 
 
 def test_trade_detail_includes_meta(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
-    ohlcv_dir = tmp_path / "ohlcv" / "test_source" / "equities" / "AAPL"
     backtests_dir.mkdir()
-    ohlcv_dir.mkdir(parents=True)
 
     df = pd.DataFrame({
         "timestamp": pd.date_range("2024-01-01T09:00:00Z", periods=6, freq="h", tz="UTC"),
@@ -337,7 +548,7 @@ def test_trade_detail_includes_meta(viewer_client, tmp_path):
         "close": [100.5, 101.5, 102.5, 103.5, 104.5, 105.5],
         "volume": [10, 11, 12, 13, 14, 15],
     })
-    df.to_parquet(ohlcv_dir / "1h.parquet", index=False)
+    _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1h", df)
 
     result = BacktestResult(
         meta=BacktestMeta(
@@ -413,9 +624,7 @@ def test_trade_detail_includes_meta(viewer_client, tmp_path):
 
 def test_trade_detail_handles_invalid_entry_time(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
-    ohlcv_dir = tmp_path / "ohlcv" / "test_source" / "equities" / "AAPL"
     backtests_dir.mkdir(parents=True, exist_ok=True)
-    ohlcv_dir.mkdir(parents=True, exist_ok=True)
 
     df = pd.DataFrame({
         "timestamp": pd.date_range("2024-01-01T09:00:00Z", periods=8, freq="h", tz="UTC"),
@@ -425,7 +634,7 @@ def test_trade_detail_handles_invalid_entry_time(viewer_client, tmp_path):
         "close": [100.5, 101.5, 102.5, 103.5, 104.5, 105.5, 106.5, 107.5],
         "volume": [10, 11, 12, 13, 14, 15, 16, 17],
     })
-    df.to_parquet(ohlcv_dir / "1h.parquet", index=False)
+    _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1h", df)
 
     result = BacktestResult(
         meta=BacktestMeta(
@@ -471,9 +680,7 @@ def test_trade_detail_handles_invalid_entry_time(viewer_client, tmp_path):
 
 def test_backtest_replay_endpoint_returns_full_chart_payload(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
-    ohlcv_dir = tmp_path / "ohlcv" / "test_source" / "equities" / "AAPL"
     backtests_dir.mkdir(parents=True, exist_ok=True)
-    ohlcv_dir.mkdir(parents=True, exist_ok=True)
 
     df = pd.DataFrame({
         "timestamp": pd.date_range("2024-01-01T00:00:00Z", periods=6, freq="h", tz="UTC"),
@@ -483,7 +690,7 @@ def test_backtest_replay_endpoint_returns_full_chart_payload(viewer_client, tmp_
         "close": [100.5, 101.5, 102.5, 103.5, 104.5, 105.5],
         "volume": [10, 11, 12, 13, 14, 15],
     })
-    df.to_parquet(ohlcv_dir / "1h.parquet", index=False)
+    _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1h", df)
 
     result = BacktestResult(
         meta=BacktestMeta(
@@ -559,9 +766,7 @@ def test_backtest_replay_endpoint_returns_full_chart_payload(viewer_client, tmp_
 
 def test_backtest_replay_endpoint_limits_ohlcv_to_trade_windows(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
-    ohlcv_dir = tmp_path / "ohlcv" / "test_source" / "equities" / "AAPL"
     backtests_dir.mkdir(parents=True, exist_ok=True)
-    ohlcv_dir.mkdir(parents=True, exist_ok=True)
 
     df = pd.DataFrame({
         "timestamp": pd.date_range("2021-01-01T00:00:00Z", periods=16050, freq="h", tz="UTC"),
@@ -571,7 +776,7 @@ def test_backtest_replay_endpoint_limits_ohlcv_to_trade_windows(viewer_client, t
         "close": [100.5 + (idx * 0.01) for idx in range(16050)],
         "volume": [1000 + (idx % 100) for idx in range(16050)],
     })
-    df.to_parquet(ohlcv_dir / "1h.parquet", index=False)
+    _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1h", df)
 
     first_entry = df["timestamp"].iloc[120]
     first_exit = df["timestamp"].iloc[160]
@@ -749,9 +954,6 @@ def test_data_category_strips_price_payload_fields(viewer_client, tmp_path):
 
 
 def test_data_endpoints_read_fast_date_ranges_without_catalog(viewer_client, tmp_path):
-    ohlcv_dir = tmp_path / "ohlcv" / "test_source" / "equity" / "US" / "AAPL"
-    ohlcv_dir.mkdir(parents=True)
-
     df = pd.DataFrame({
         "timestamp": pd.to_datetime(
             ["2024-03-01T09:30:00Z", "2024-03-02T09:30:00Z", "2024-03-03T09:30:00Z"],
@@ -763,7 +965,7 @@ def test_data_endpoints_read_fast_date_ranges_without_catalog(viewer_client, tmp
         "close": [100.5, 101.5, 102.5],
         "volume": [10, 11, 12],
     })
-    df.to_parquet(ohlcv_dir / "1d.parquet", index=False)
+    parquet_path = _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1d", df)
 
     overview_resp = viewer_client.get("/api/data/overview")
 
@@ -782,17 +984,188 @@ def test_data_endpoints_read_fast_date_ranges_without_catalog(viewer_client, tmp
         {
             "symbol": "AAPL",
             "timeframe": "1d",
-            "path": str(ohlcv_dir / "1d.parquet"),
-            "size_mb": pytest.approx((ohlcv_dir / "1d.parquet").stat().st_size / (1024 * 1024), rel=0, abs=0.01),
+            "path": str(parquet_path),
+            "size_mb": pytest.approx(parquet_path.stat().st_size / (1024 * 1024), rel=0, abs=0.01),
             "row_count": 3,
             "file_count": 1,
-            "files": [str(ohlcv_dir / "1d.parquet")],
+            "files": [str(parquet_path)],
             "sources": ["test_source"],
+            "asset_class": "equity",
+            "asset_classes": ["equity"],
+            "columns": ["close", "high", "low", "open", "timestamp", "volume"],
             "start": "2024-03-01",
             "end": "2024-03-03",
             "source": "test_source",
         }
     ]
+
+
+def test_data_overview_reads_each_manifest_once_without_parquet_opens(
+    viewer_client, monkeypatch, tmp_path
+):
+    """The overview listing must not scale manifest/parquet reads by datasets.
+
+    A few thousand manifest-declared datasets used to cost one full manifest
+    re-read (and one parquet footer open) *per file* through
+    ``segment_for_path``/``entry_for_path``. The build must read each source
+    manifest O(1) times and take rows/first/last from the manifest instead of
+    opening every parquet file.
+    """
+    import pyarrow.parquet as pq
+
+    import viewer.main as viewer_app_module
+
+    dataset_count = 1500
+    source = "bulk"
+    seed_dir = tmp_path / "ohlcv" / source / "SEED"
+    seed_dir.mkdir(parents=True)
+    seed_path = seed_dir / "SEED_H1.parquet"
+    pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=4, freq="h", tz="UTC"),
+            "open": [1.0] * 4,
+            "high": [1.0] * 4,
+            "low": [1.0] * 4,
+            "close": [1.0] * 4,
+            "volume": [1.0] * 4,
+        }
+    ).to_parquet(seed_path, index=False)
+
+    manifest: dict[str, dict] = {
+        "SEED": {
+            "asset_class": "equity",
+            "region": "",
+            "source_symbol": "SEED",
+            "files": {
+                "SEED_H1.parquet": {
+                    "rows": 4,
+                    "first": "2024-01-01 00:00:00+00:00",
+                    "last": "2024-01-01 03:00:00+00:00",
+                }
+            },
+        }
+    }
+    for index in range(dataset_count):
+        symbol = f"SYM{index:04d}"
+        symbol_dir = tmp_path / "ohlcv" / source / symbol
+        symbol_dir.mkdir(parents=True)
+        os.link(seed_path, symbol_dir / f"{symbol}_H1.parquet")
+        manifest[symbol] = {
+            "asset_class": "equity",
+            "region": "",
+            "source_symbol": symbol,
+            "files": {
+                f"{symbol}_H1.parquet": {
+                    "rows": 4,
+                    "first": "2024-01-01 00:00:00+00:00",
+                    "last": "2024-01-01 03:00:00+00:00",
+                }
+            },
+        }
+    ohlcv_store.write_manifest(tmp_path, source, manifest)
+
+    manifest_calls: list[str] = []
+    # ``_manifest_payload`` is new in this change; on main the wrapper is
+    # simply not installed and the parquet-open assertion below is what
+    # fails — a behavioural signal, not an AttributeError.
+    real_manifest_payload = getattr(ohlcv_store, "_manifest_payload", None)
+
+    if real_manifest_payload is not None:
+
+        def counting_manifest_payload(data_root, src):
+            manifest_calls.append(str(src))
+            return real_manifest_payload(data_root, src)
+
+        monkeypatch.setattr(
+            ohlcv_store, "_manifest_payload", counting_manifest_payload
+        )
+
+    parquet_opens: list[object] = []
+    real_parquet_file = pq.ParquetFile
+
+    class CountingParquetFile(real_parquet_file):
+        def __init__(self, *args, **kwargs):
+            parquet_opens.append(args[0] if args else kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", CountingParquetFile)
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+
+    payload = viewer_app_module._get_data_views()
+
+    assert payload["overview_categories"]
+    assert len(manifest_calls) <= 10, (
+        f"overview build loaded the manifest payload {len(manifest_calls)} times "
+        f"for {dataset_count + 1} datasets in one source"
+    )
+    assert not parquet_opens, (
+        f"overview build opened {len(parquet_opens)} parquet files "
+        f"for {dataset_count + 1} manifest-declared datasets"
+    )
+
+
+def test_data_scan_reads_parquet_footer_when_file_is_newer_than_manifest(
+    monkeypatch, tmp_path
+):
+    """Manifest stats are trusted only while the parquet is not newer.
+
+    A parquet rewritten after its manifest was published must be
+    re-summarised from the footer — serving the manifest's rows/first/last
+    would report stale coverage for the file actually on disk.
+    """
+    import viewer.main as viewer_app_module
+
+    stale = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2024-03-01T09:30:00Z", "2024-03-02T09:30:00Z"], utc=True
+            ),
+            "open": [100.0, 101.0],
+            "high": [101.0, 102.0],
+            "low": [99.0, 100.0],
+            "close": [100.5, 101.5],
+            "volume": [10, 11],
+        }
+    )
+    parquet_path = _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1d", stale)
+
+    fresh = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                [
+                    "2025-06-01T09:30:00Z",
+                    "2025-06-02T09:30:00Z",
+                    "2025-06-03T09:30:00Z",
+                    "2025-06-04T09:30:00Z",
+                    "2025-06-05T09:30:00Z",
+                ],
+                utc=True,
+            ),
+            "open": [200.0] * 5,
+            "high": [201.0] * 5,
+            "low": [199.0] * 5,
+            "close": [200.5] * 5,
+            "volume": [20] * 5,
+        }
+    )
+    fresh.to_parquet(parquet_path, index=False)
+
+    # Make the rewrite deterministically newer than the manifest that
+    # declared the stale stats.
+    manifest_mtime_ns = os.stat(
+        ohlcv_store.manifest_path(tmp_path, "test_source")
+    ).st_mtime_ns
+    file_stat = os.stat(parquet_path)
+    os.utime(parquet_path, ns=(file_stat.st_atime_ns, manifest_mtime_ns + 1))
+
+    monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
+
+    entries = viewer_app_module._scan_single_file_ohlcv_entries({})
+
+    assert len(entries) == 1
+    assert entries[0]["rows"] == 5
+    assert entries[0]["start"] == "2025-06-01"
+    assert entries[0]["end"] == "2025-06-05"
 
 
 def test_data_endpoints_reuse_catalog_summary_for_unchanged_files(
@@ -1018,9 +1391,6 @@ def test_data_endpoints_merge_same_symbol_timeframe_across_sources(viewer_client
 
 
 def test_data_endpoints_group_symbol_prefixed_segmented_files(viewer_client, tmp_path):
-    symbol_dir = tmp_path / "ohlcv" / "dukascopy" / "forex"
-    symbol_dir.mkdir(parents=True)
-
     jan = pd.DataFrame({
         "timestamp": pd.to_datetime(
             ["2024-01-01T00:00:00Z", "2024-01-31T23:59:59Z"],
@@ -1038,10 +1408,21 @@ def test_data_endpoints_group_symbol_prefixed_segmented_files(viewer_client, tmp
         "ask": [2020.3, 2030.4],
     })
 
-    jan_path = symbol_dir / "XAUUSD_tick_2024_01.parquet"
-    feb_path = symbol_dir / "XAUUSD_tick_2024_02.parquet"
-    jan.to_parquet(jan_path, index=False)
-    feb.to_parquet(feb_path, index=False)
+    for segment, frame in (("2024_01", jan), ("2024_02", feb)):
+        path = ohlcv_store.data_path(
+            tmp_path, "dukascopy", "XAUUSD", "tick", segment=segment
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(path, index=False)
+        ohlcv_store.register_file(
+            tmp_path,
+            "dukascopy",
+            "XAUUSD",
+            "tick",
+            path,
+            asset_class="forex",
+            segment=segment,
+        )
 
     overview_resp = viewer_client.get("/api/data/overview")
     assert overview_resp.status_code == 200
@@ -1065,10 +1446,51 @@ def test_data_endpoints_group_symbol_prefixed_segmented_files(viewer_client, tmp
     assert symbols[0]["start"] == "2024-01-01"
     assert symbols[0]["end"] == "2024-02-29"
     assert [Path(segment["path"]).name for segment in symbols[0]["segments"]] == [
-        "XAUUSD_tick_2024_01.parquet",
-        "XAUUSD_tick_2024_02.parquet",
+        "XAUUSD_TICK_2024_01.parquet",
+        "XAUUSD_TICK_2024_02.parquet",
     ]
     assert [segment["segment"] for segment in symbols[0]["segments"]] == ["2024_01", "2024_02"]
+
+
+def test_data_category_lists_manifest_two_sided_dukascopy_layout(
+    viewer_client, tmp_path
+):
+    """The Data page payload exposes the pipeline layout: manifest sources,
+    asset class, row counts and the two-sided bid_/ask_ columns (#488)."""
+    side_cols = [
+        f"{side}_{c}"
+        for side in ("bid", "ask")
+        for c in ("open", "high", "low", "close", "volume")
+    ]
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(
+                ["2024-01-02T00:00:00Z", "2024-01-02T00:01:00Z"], utc=True
+            ),
+            **{col: [1.0, 2.0] for col in side_cols},
+        }
+    )
+    path = ohlcv_store.data_path(tmp_path, "dukascopy", "EURUSD", "1m")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(path, index=False)
+    ohlcv_store.register_file(
+        tmp_path, "dukascopy", "EURUSD", "1m", path, asset_class="forex"
+    )
+
+    resp = viewer_client.get("/api/data/category/Forex")
+
+    assert resp.status_code == 200
+    symbols = resp.json()["symbols"]
+    assert len(symbols) == 1
+    entry = symbols[0]
+    assert entry["symbol"] == "EURUSD"
+    assert entry["timeframe"] == "1m"
+    assert entry["source"] == "dukascopy"
+    assert entry["sources"] == ["dukascopy"]
+    assert entry["asset_class"] == "forex"
+    assert entry["asset_classes"] == ["forex"]
+    assert entry["row_count"] == 2
+    assert {"bid_open", "ask_open", "bid_close", "ask_close"} <= set(entry["columns"])
 
 
 def test_data_category_includes_warning_message_from_catalog(viewer_client, tmp_path):
@@ -1120,9 +1542,6 @@ def test_data_category_includes_warning_message_from_catalog(viewer_client, tmp_
 
 
 def test_dolthub_exports_appear_as_equities(viewer_client, tmp_path):
-    ohlcv_dir = tmp_path / "ohlcv" / "dolthub" / "equity" / "US"
-    ohlcv_dir.mkdir(parents=True)
-
     df = pd.DataFrame({
         "timestamp": pd.to_datetime(["2024-04-01", "2024-04-02"], utc=True),
         "open": [150.0, 151.0],
@@ -1131,7 +1550,7 @@ def test_dolthub_exports_appear_as_equities(viewer_client, tmp_path):
         "close": [150.5, 151.5],
         "volume": [1000, 1100],
     })
-    df.to_parquet(ohlcv_dir / "MSFT.parquet", index=False)
+    parquet_path = _write_store_ohlcv(tmp_path, "dolthub", "MSFT", "1d", df)
 
     overview_resp = viewer_client.get("/api/data/overview")
 
@@ -1151,12 +1570,15 @@ def test_dolthub_exports_appear_as_equities(viewer_client, tmp_path):
         {
             "symbol": "MSFT",
             "timeframe": "1d",
-            "path": str(ohlcv_dir / "MSFT.parquet"),
-            "size_mb": pytest.approx((ohlcv_dir / "MSFT.parquet").stat().st_size / (1024 * 1024), rel=0, abs=0.01),
+            "path": str(parquet_path),
+            "size_mb": pytest.approx(parquet_path.stat().st_size / (1024 * 1024), rel=0, abs=0.01),
             "row_count": 2,
             "file_count": 1,
-            "files": [str(ohlcv_dir / "MSFT.parquet")],
+            "files": [str(parquet_path)],
             "sources": ["dolthub"],
+            "asset_class": "equity",
+            "asset_classes": ["equity"],
+            "columns": ["close", "high", "low", "open", "timestamp", "volume"],
             "start": "2024-04-01",
             "end": "2024-04-02",
             "source": "dolthub",
@@ -1187,7 +1609,8 @@ def test_dolthub_repo_entries_are_marked_ok(viewer_client, tmp_path):
     assert symbols[0]["validation_message"] == ""
 
 
-def test_data_download_passes_price_type_and_merge_flags(viewer_client, monkeypatch):
+def test_data_download_routes_dukascopy_through_pipeline(viewer_client, monkeypatch):
+    """Manual Dukascopy downloads run the in-repo pipeline without --upload (#488)."""
     import viewer.main as viewer_app_module
 
     captured: dict[str, object] = {}
@@ -1198,34 +1621,200 @@ def test_data_download_passes_price_type_and_merge_flags(viewer_client, monkeypa
         captured.update(kwargs)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
         json={
             "source": "dukascopy",
             "symbols": "EURUSD",
-            "timeframes": "tick,sec,m1",
+            "timeframes": "m1,h1,d1",
+            "start": "2026-01-01",
+            "end": "2026-01-02",
             "price_type": "ask",
             "merge_tick": True,
-            "merge_s1": True,
             "batch_size": 7,
             "pause_ms": 2500,
         },
     )
 
     assert resp.status_code == 200
-    assert captured["cmd"].count("--price-type") == 1
-    assert "data_tools.downloaders.jforex_dl" in captured["cmd"]
-    assert "ask" in captured["cmd"]
-    assert "--query-timeout-seconds" in captured["cmd"]
-    assert captured["source_label"] == "dukascopy"
-    assert captured["allow_native_fallback"] is True
-    assert captured["total_items"] == 3
-    assert captured["symbols"] == ["EURUSD"]
-    assert captured["timeframes"] == ["tick", "s1", "m1"]
-    assert captured["batch_size"] == 7
-    assert captured["pause_ms"] == 2500
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-m") + 1] == "data_tools.dukascopy"
+    assert "update" in cmd
+    assert "--upload" not in cmd
+    assert "data_tools.downloaders.jforex_dl" not in cmd
+    assert "data_tools.dukascopy.native" not in cmd
+    assert cmd[cmd.index("--data-dir") + 1] == str(viewer_app_module.DATA_DIR)
+    assert cmd[cmd.index("--symbols") + 1] == "EURUSD"
+    assert cmd[cmd.index("--start") + 1] == "2026-01-01"
+    # The UI end date is inclusive; the pipeline fetch window is exclusive.
+    assert cmd[cmd.index("--end") + 1] == "2026-01-03"
+    assert "--price-type" not in cmd
+    assert captured["source"] == "dukascopy"
+
+
+def test_data_download_rejects_unsupported_dukascopy_timeframe(viewer_client):
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "2h,sec",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "Dukascopy pipeline downloads support timeframes" in message
+    assert "2h" in message
+
+
+def test_data_download_accepts_full_dukascopy_timeframe_set(viewer_client, monkeypatch):
+    """Every timeframe the pipeline serves — including tick/s1/m30/mn1 — must
+    pass request validation and reach the pipeline command (#488 scope
+    extension)."""
+    import viewer.main as viewer_app_module
+
+    captured: dict[str, object] = {}
+
+    def fake_start(task_id: str, cmd: list[str], **kwargs) -> dict:
+        captured["cmd"] = cmd
+        return {"task_id": task_id, "status": "starting"}
+
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD,AAPLUSUSD",
+            "timeframes": "tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1",
+            "start": "2026-01-01",
+            "end": "2026-01-02",
+        },
+    )
+
+    assert resp.status_code == 200
+    cmd = captured["cmd"]
+    assert "--timeframes" in cmd
+    assert cmd[cmd.index("--timeframes") + 1] == (
+        "tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1"
+    )
+    assert cmd[cmd.index("--symbols") + 1] == "EURUSD,AAPLUSUSD"
+
+
+def test_data_download_rejects_tick_scope_without_start(viewer_client, monkeypatch):
+    """tick/s1 requests must carry an explicit start date: without one the
+    pipeline would fetch every hourly tick file since the instrument's
+    first tick (#488 review)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_LEGACY_START_DATA_TASK",
+        lambda task_id, cmd, **kwargs: {"task_id": task_id, "status": "starting"},
+    )
+    for timeframes in ("tick", "s1", "tick,s1,m1"):
+        resp = viewer_client.post(
+            "/api/data/download",
+            json={
+                "source": "dukascopy",
+                "symbols": "EURUSD",
+                "timeframes": timeframes,
+            },
+        )
+        assert resp.status_code == 400, timeframes
+        assert "explicit start date" in resp.json().get("detail", "")
+
+    # Candle scopes keep the incremental default — no start required.
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "m1,h1",
+        },
+    )
+    assert resp.status_code == 200
+
+
+def test_data_download_rejects_unserved_dukascopy_symbol(viewer_client):
+    """Symbols the pipeline cannot fetch fail at the API boundary (#488)."""
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD,NOTASYMBOL",
+            "timeframes": "h1",
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "does not serve symbol(s): NOTASYMBOL" in message
+
+
+def test_data_download_rejects_malformed_dukascopy_dates(viewer_client):
+    """Non-ISO start/end values fail with 400 before reaching the pipeline (#488)."""
+    for field, bad in (("start", "not-a-date"), ("end", "2026-13-99")):
+        payload = {
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "h1",
+            field: bad,
+        }
+        if field == "start":
+            payload["end"] = "2026-01-31"
+        else:
+            payload["start"] = "2026-01-01"
+        resp = viewer_client.post("/api/data/download", json=payload)
+        assert resp.status_code == 400
+        assert field in resp.json().get("detail", "")
+
+
+def test_dukascopy_pipeline_timeframes_cover_whitelist(viewer_client):
+    """Every pipeline-published timeframe must stay requestable through the
+    viewer; the whitelist check compares platform tokens, so a new
+    TIMEFRAMES entry without a spelling alias would 400 (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import platform_timeframe_spelling
+
+    # The spellings the DownloadModal offers must all be servable.
+    for modal_spelling in (
+        "tick", "s1", "m1", "m5", "m15", "m30", "h1", "h4", "d1", "w1", "mn1"
+    ):
+        assert platform_timeframe_spelling(modal_spelling) in (
+            dukascopy_pipeline.TIMEFRAME_WHITELIST
+        )
+    for timeframe in dukascopy_pipeline.TIMEFRAME_WHITELIST:
+        genesis = viewer_app_module._normalize_dukascopy_genesis_timeframe(timeframe)
+        # Whatever genesis spelling a request carries must map back to the
+        # whitelisted platform token, or the API would refuse a served tf.
+        assert platform_timeframe_spelling(genesis) == timeframe
+
+
+def test_dukascopy_modal_instruments_resolve_to_canonical_symbols():
+    """Every spelling the DownloadModal offers must resolve through the
+    pipeline's canonical_symbol(), or the API would 400 it (#488)."""
+    import re
+
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    modal_path = (
+        Path(__file__).resolve().parent.parent
+        / "frontend"
+        / "src"
+        / "components"
+        / "DownloadModal.tsx"
+    )
+    modal_source = modal_path.read_text()
+    block = modal_source.split("const DUKASCOPY_INSTRUMENTS = [", 1)[1].split("];", 1)[0]
+    spellings = re.findall(r'"([A-Z0-9]+)"', block)
+    assert spellings, "DUKASCOPY_INSTRUMENTS array not found in DownloadModal.tsx"
+    unresolved = [symbol for symbol in spellings if canonical_symbol(symbol) is None]
+    assert unresolved == []
 
 
 def test_data_download_coalesces_identical_active_request(viewer_client, monkeypatch):
@@ -1316,6 +1905,89 @@ def test_data_download_does_not_apply_recovery_metadata_to_coalesced_registratio
     assert second.json()["coalesced"] is True
     assert second.json()["task_id"] == first.json()["task_id"]
     assert recovery_task_ids == [first.json()["task_id"]]
+
+
+def test_data_download_scopes_dukascopy_requests_the_pipeline_serves(
+    viewer_client, monkeypatch
+):
+    """The pipeline honours timeframe/side/merge scope now, so differently
+    scoped requests get their own single-flight keys; only pacing options
+    the pipeline ignores still coalesce (#488)."""
+    import viewer.main as viewer_app_module
+
+    starts = 0
+
+    class _NoStartThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+
+    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    payload = {
+        "source": "dukascopy",
+        "symbols": "EURUSD",
+        "timeframes": "m1",
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    first = viewer_client.post("/api/data/download", json=payload)
+    scoped = viewer_client.post(
+        "/api/data/download",
+        json={**payload, "timeframes": "h1,d1", "offer_side": "ask"},
+    )
+    paced = viewer_client.post(
+        "/api/data/download",
+        json={**payload, "batch_size": 50, "pause_ms": 250},
+    )
+
+    assert first.status_code == scoped.status_code == paced.status_code == 200
+    # Different fetch scope -> separate downloads.
+    assert scoped.json()["task_id"] != first.json()["task_id"]
+    assert "coalesced" not in scoped.json()
+    # Pacing-only differences still collapse into the running download.
+    assert paced.json()["task_id"] == first.json()["task_id"]
+    assert paced.json()["coalesced"] is True
+    assert starts == 2
+
+
+def test_data_download_coalesces_dukascopy_symbol_aliases(viewer_client, monkeypatch):
+    """A legacy spelling and its canonical name fetch the same dataset, so
+    they must share the single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+
+    starts = 0
+
+    class _NoStartThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+
+    monkeypatch.setattr(viewer_app_module.legacy_viewer.threading, "Thread", _NoStartThread)
+    payload = {
+        "source": "dukascopy",
+        "timeframes": "m1",
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    first = viewer_client.post(
+        "/api/data/download", json={**payload, "symbols": "US100"}
+    )
+    second = viewer_client.post(
+        "/api/data/download", json={**payload, "symbols": "NAS100"}
+    )
+
+    assert first.status_code == second.status_code == 200
+    assert starts == 1
+    assert second.json()["task_id"] == first.json()["task_id"]
+    assert second.json()["coalesced"] is True
 
 
 def test_data_download_coalesces_equivalent_timeframe_aliases(
@@ -1465,7 +2137,7 @@ def test_data_download_does_not_coalesce_different_options_or_finished_task(
 
     first = viewer_client.post("/api/data/download", json=payload)
     different = viewer_client.post(
-        "/api/data/download", json={**payload, "price_type": "ask"}
+        "/api/data/download", json={**payload, "end": "2026-01-03"}
     )
     viewer_app_module._mark_task_finished(
         first.json()["task_id"], status="completed", returncode=0
@@ -1532,21 +2204,22 @@ def test_data_download_coalesces_options_irrelevant_to_source(
 
 
 @pytest.mark.parametrize(
-    ("option", "different_value"),
+    "overrides",
     [
-        ("offer_side", "ask"),
-        ("merge_tick", True),
-        ("merge_s1", True),
-        ("batch_size", 23),
-        ("pause_ms", 4000),
-        ("query_timeout_seconds", 1200),
+        {"batch_size": 23},
+        {"pause_ms": 4000},
+        {"query_timeout_seconds": 1200},
     ],
 )
-def test_jforex_request_key_includes_execution_options(option, different_value):
+def test_dukascopy_request_key_ignores_pipeline_irrelevant_options(overrides):
+    """The pipeline manages its own pacing, so batch/pause/timeout cannot
+    change the outcome and must not split the single-flight key. Fetch
+    scope (timeframes, price side, merge flags) is honoured by the pipeline
+    and stays in the key (#488)."""
     import viewer.main as viewer_app_module
 
     identity = {
-        "source": "jforex",
+        "source": "dukascopy",
         "symbols": ["EURUSD"],
         "timeframes": ["m1"],
         "start": "2026-01-01",
@@ -1561,10 +2234,198 @@ def test_jforex_request_key_includes_execution_options(option, different_value):
 
     baseline_key = viewer_app_module._download_request_key_for_source(identity)
     different_key = viewer_app_module._download_request_key_for_source(
-        {**identity, option: different_value}
+        {**identity, **overrides}
     )
 
-    assert different_key != baseline_key
+    assert different_key == baseline_key
+
+
+def test_dukascopy_request_key_keeps_scope_when_pipeline_supports_it(monkeypatch):
+    """If ``update_dataset`` ever honours scoped fetching,
+    ``supports_scoped_fetch()`` flips and differently scoped requests must
+    not share a single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    monkeypatch.setattr(dukascopy_pipeline, "supports_scoped_fetch", lambda: True)
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+        "offer_side": "bid",
+        "merge_tick": False,
+        "merge_s1": False,
+        "batch_size": 10,
+        "pause_ms": 1000,
+        "options": {},
+    }
+
+    baseline = viewer_app_module._download_request_key_for_source(identity)
+    # ``timeframes`` is real fetch scope and must split the key; the
+    # side/merge fields are ignored by ``update_dataset`` (the pipeline
+    # always publishes two-sided), so they collapse — keying on them would
+    # run redundant identical downloads (#488 review).
+    assert (
+        viewer_app_module._download_request_key_for_source(
+            {**identity, "timeframes": ["h1"]}
+        )
+        != baseline
+    )
+    for override in (
+        {"offer_side": "ask"},
+        {"merge_tick": True},
+        {"merge_s1": True},
+    ):
+        assert (
+            viewer_app_module._download_request_key_for_source(
+                {**identity, **override}
+            )
+            == baseline
+        )
+    # Pacing and validation-only options are not fetch scope — they stay
+    # collapsed even when the pipeline honours SCOPED_FETCH_PARAMS (#488).
+    for override in (
+        {"batch_size": 25},
+        {"pause_ms": 5000},
+        {"options": {"foo": "bar"}},
+    ):
+        assert (
+            viewer_app_module._download_request_key_for_source(
+                {**identity, **override}
+            )
+            == baseline
+        )
+
+
+def test_dukascopy_request_identity_covers_every_scoped_fetch_param():
+    """The single-flight scope is derived from ``SCOPED_FETCH_PARAMS``, so a
+    new scoped ``update_dataset`` field joins the key automatically; this
+    pins that derivation — a hard-coded field list must fail here (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    identity = viewer_app_module._dukascopy_request_identity(
+        {
+            "source": "dukascopy",
+            "symbols": ["EURUSD"],
+            "timeframes": ["m1"],
+            "price_type": "bid",
+            "merge_tick": False,
+            "merge_s1": False,
+        }
+    )
+    covered = set(identity["scope"]) | {"timeframes"}
+    assert set(dukascopy_pipeline.SCOPED_FETCH_PARAMS) <= covered
+    # Ignored compatibility fields must NOT split the key: ``merge_tick``
+    # cannot change what ``update_dataset`` fetches or publishes, so two
+    # requests differing only in it share one single-flight slot (#488
+    # review — keying on them ran redundant identical downloads).
+    base = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+        "merge_tick": False,
+    }
+    assert viewer_app_module._download_request_key_for_source(
+        base
+    ) == viewer_app_module._download_request_key_for_source(
+        {**base, "merge_tick": True}
+    )
+
+
+def test_dukascopy_request_key_normalizes_timeframe_spellings_when_scoped(
+    monkeypatch,
+):
+    """Under scoped fetch the key uses genesis spellings, so a bypass
+    caller passing platform spellings cannot split the single-flight key
+    (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    monkeypatch.setattr(dukascopy_pipeline, "supports_scoped_fetch", lambda: True)
+    base = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+    assert viewer_app_module._download_request_key_for_source(
+        {**base, "timeframes": ["m1", "h1"]}
+    ) == viewer_app_module._download_request_key_for_source(
+        {**base, "timeframes": ["1m", "1h"]}
+    )
+
+
+def test_dukascopy_request_key_distinguishes_date_ranges():
+    """The scope collapse drops timeframe/side/pacing fields only — start
+    and end always stay in the single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+
+    assert viewer_app_module._download_request_key_for_source(
+        identity
+    ) != viewer_app_module._download_request_key_for_source(
+        {**identity, "end": "2026-01-03"}
+    )
+    assert viewer_app_module._download_request_key_for_source(
+        identity
+    ) != viewer_app_module._download_request_key_for_source(
+        {**identity, "start": "2025-12-01"}
+    )
+
+
+def test_dukascopy_request_key_clamps_end_to_last_complete_day():
+    """Ends beyond the last complete UTC day all clamp to the same fetch
+    bound in ``_dukascopy_download_command``, so they must share the
+    single-flight key instead of running duplicate pipeline updates
+    (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": last_complete.isoformat(),
+    }
+    base_key = viewer_app_module._download_request_key_for_source(identity)
+    for days_ahead in (1, 30):
+        end = (last_complete + timedelta(days=days_ahead)).isoformat()
+        assert viewer_app_module._download_request_key_for_source(
+            {**identity, "end": end}
+        ) == base_key
+
+
+def test_download_request_key_collapses_jforex_alias():
+    """A "jforex" identity that bypasses _prepare_download_request must still
+    share the dukascopy single-flight key (#488)."""
+    import viewer.main as viewer_app_module
+
+    identity = {
+        "source": "dukascopy",
+        "symbols": ["EURUSD"],
+        "timeframes": ["m1"],
+        "start": "2026-01-01",
+        "end": "2026-01-02",
+    }
+    jforex_identity = {**identity, "source": "jforex"}
+
+    assert viewer_app_module._download_request_key_for_source(
+        jforex_identity
+    ) == viewer_app_module._download_request_key_for_source(identity)
 
 
 def test_data_download_coalesces_dolthub_requests_with_unused_fields(
@@ -1810,6 +2671,7 @@ def test_data_download_discards_persisted_record_for_coalesced_request(
 
 def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "DATA_DIR", tmp_path)
     first_write_started = threading.Event()
@@ -1825,27 +2687,61 @@ def test_coalesced_cleanup_state_updates_are_serialized(tmp_path, monkeypatch):
         real_write(state)
 
     monkeypatch.setattr(viewer_app_module, "_write_coalesced_cleanup_state", blocking_write)
+
+    # Spy on the state lock itself: ``second_attempted`` must fire when the
+    # second thread *attempts* the acquire — proving it was actually blocked
+    # on the lock while the first writer held it, not merely scheduled late.
+    real_lock = viewer_state_module._COALESCED_CLEANUP_STATE_LOCK
+    second_attempted = threading.Event()
+
+    class _AcquireSpyLock:
+        def acquire(self, *args, **kwargs):
+            if threading.current_thread().name == "second-writer":
+                second_attempted.set()
+            return real_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            real_lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+            return False
+
+    monkeypatch.setattr(
+        viewer_state_module, "_COALESCED_CLEANUP_STATE_LOCK", _AcquireSpyLock()
+    )
+
     first = threading.Thread(
         target=viewer_app_module._update_coalesced_cleanup_state,
         args=("cleanup-0001",),
         kwargs={"attempts": 1, "exhausted": False},
+        name="first-writer",
     )
-    second = threading.Thread(
-        target=viewer_app_module._update_coalesced_cleanup_state,
-        args=("cleanup-0002",),
-        kwargs={"attempts": 1, "exhausted": False},
-    )
+
+    def run_second():
+        viewer_app_module._update_coalesced_cleanup_state(
+            "cleanup-0002", attempts=1, exhausted=False
+        )
+
+    second = threading.Thread(target=run_second, name="second-writer")
     first.start()
     assert first_write_started.wait(timeout=2)
     second.start()
-    time.sleep(0.05)
+    assert second_attempted.wait(timeout=2)
     assert len(write_calls) == 1
     release_first_write.set()
     first.join(timeout=2)
     second.join(timeout=2)
+    assert not first.is_alive() and not second.is_alive()
 
     state = viewer_app_module._load_coalesced_cleanup_state()
     assert set(state) == {"cleanup-0001", "cleanup-0002"}
+    assert set(write_calls[0]) == {"cleanup-0001"}
+    assert set(write_calls[1]) == {"cleanup-0001", "cleanup-0002"}
 
 
 def test_coalesced_cleanup_failure_persists_retryable_marker(
@@ -1929,6 +2825,7 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
     viewer_client, monkeypatch
 ):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     task_id = "task-provisional"
     with viewer_app_module.DATA_TASKS_LOCK:
@@ -1959,7 +2856,7 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
 
     assert delete_attempts == [task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
-    assert task_id in viewer_app_module._COALESCED_CLEANUP_PENDING
+    assert task_id in viewer_state_module._COALESCED_CLEANUP_PENDING
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -1979,21 +2876,22 @@ def test_coalesced_cleanup_marker_failure_retries_from_memory(
         "delete_background_task_record",
         lambda value: delete_attempts.append(value) or True,
     )
-    viewer_app_module._COALESCED_CLEANUP_PENDING.clear()
-    viewer_app_module._COALESCED_CLEANUP_ORDER.clear()
-    viewer_app_module._COALESCED_CLEANUP_ATTEMPTS.clear()
+    viewer_state_module._COALESCED_CLEANUP_PENDING.clear()
+    viewer_state_module._COALESCED_CLEANUP_ORDER.clear()
+    viewer_state_module._COALESCED_CLEANUP_ATTEMPTS.clear()
 
     viewer_app_module._hydrate_task_cache_once(force=True)
 
     assert delete_attempts == [task_id, task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
-    assert task_id not in viewer_app_module._COALESCED_CLEANUP_PENDING
+    assert task_id not in viewer_state_module._COALESCED_CLEANUP_PENDING
 
 
 def test_coalesced_cleanup_exhaustion_is_terminal_across_restart(
     viewer_client, monkeypatch
 ):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     task_id = "task-exhausted-cleanup"
     delete_attempts: list[str] = []
@@ -2011,20 +2909,20 @@ def test_coalesced_cleanup_exhaustion_is_terminal_across_restart(
     )
 
     viewer_app_module._discard_coalesced_download_registration(task_id)
-    for _ in range(viewer_app_module._COALESCED_CLEANUP_MAX_ATTEMPTS - 1):
+    for _ in range(viewer_state_module._COALESCED_CLEANUP_MAX_ATTEMPTS - 1):
         viewer_app_module._retry_coalesced_cleanup(task_id)
 
     terminal = [record for record in persisted if record.get("status") == "cleanup_exhausted"]
     assert terminal
     assert terminal[-1]["config_json"]["coalesced_cleanup_exhausted"] is True
-    assert task_id in viewer_app_module._COALESCED_CLEANUP_EXHAUSTED
+    assert task_id in viewer_state_module._COALESCED_CLEANUP_EXHAUSTED
 
     with viewer_app_module.DATA_TASKS_LOCK:
         viewer_app_module.DATA_TASKS.clear()
-    viewer_app_module._COALESCED_CLEANUP_PENDING.clear()
-    viewer_app_module._COALESCED_CLEANUP_ORDER.clear()
-    viewer_app_module._COALESCED_CLEANUP_ATTEMPTS.clear()
-    viewer_app_module._COALESCED_CLEANUP_EXHAUSTED.clear()
+    viewer_state_module._COALESCED_CLEANUP_PENDING.clear()
+    viewer_state_module._COALESCED_CLEANUP_ORDER.clear()
+    viewer_state_module._COALESCED_CLEANUP_ATTEMPTS.clear()
+    viewer_state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
     delete_attempts.clear()
     monkeypatch.setattr(
         viewer_app_module,
@@ -2047,18 +2945,20 @@ def test_coalesced_cleanup_exhaustion_is_terminal_across_restart(
 
 def test_coalesced_cleanup_exhausted_memory_is_bounded(monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
-    monkeypatch.setattr(viewer_app_module, "_COALESCED_CLEANUP_MAX_ENTRIES", 2)
-    viewer_app_module._COALESCED_CLEANUP_EXHAUSTED.clear()
+    monkeypatch.setattr(viewer_state_module, "_COALESCED_CLEANUP_MAX_ENTRIES", 2)
+    viewer_state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
     for index in range(3):
         viewer_app_module._remember_coalesced_cleanup_exhausted(f"exhausted-{index}")
 
-    assert len(viewer_app_module._COALESCED_CLEANUP_EXHAUSTED) == 2
-    viewer_app_module._COALESCED_CLEANUP_EXHAUSTED.clear()
+    assert len(viewer_state_module._COALESCED_CLEANUP_EXHAUSTED) == 2
+    viewer_state_module._COALESCED_CLEANUP_EXHAUSTED.clear()
 
 
 def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     task_id = "task-provisional-hydrated"
     deleted: list[str] = []
@@ -2068,8 +2968,8 @@ def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeyp
             "kind": "data",
             "status": "starting",
         }
-        viewer_app_module._COALESCED_CLEANUP_PENDING.add(task_id)
-    monkeypatch.setattr(viewer_app_module, "_TASK_CACHE_HYDRATED", True)
+        viewer_state_module._COALESCED_CLEANUP_PENDING.add(task_id)
+    monkeypatch.setattr(viewer_state_module, "_TASK_CACHE_HYDRATED", True)
     monkeypatch.setattr(
         viewer_app_module,
         "delete_background_task_record",
@@ -2079,7 +2979,7 @@ def test_hydrated_cache_retries_pending_coalesced_cleanup(viewer_client, monkeyp
     assert viewer_app_module._hydrate_task_cache_once() == 0
     assert deleted == [task_id]
     assert task_id not in viewer_app_module.DATA_TASKS
-    assert task_id not in viewer_app_module._COALESCED_CLEANUP_PENDING
+    assert task_id not in viewer_state_module._COALESCED_CLEANUP_PENDING
 
 
 def test_task_lookup_retries_pending_coalesced_cleanup_without_hydrating(
@@ -2182,7 +3082,8 @@ def test_task_snapshot_hides_cached_task_when_cleanup_marker_appears(
     assert task_id not in viewer_app_module.DATA_TASKS
 
 
-def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
+def test_data_download_accepts_jforex_source_as_pipeline_alias(viewer_client, monkeypatch):
+    """The retired "jforex" source spelling routes to the same pipeline command (#488)."""
     import viewer.main as viewer_app_module
 
     captured: dict[str, object] = {}
@@ -2193,7 +3094,7 @@ def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
         captured.update(kwargs)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     resp = viewer_client.post(
         "/api/data/download",
@@ -2207,11 +3108,11 @@ def test_data_download_accepts_jforex_source(viewer_client, monkeypatch):
     )
 
     assert resp.status_code == 200
-    assert "data_tools.downloaders.jforex_dl" in captured["cmd"]
-    assert "--query-timeout-seconds" in captured["cmd"]
-    assert "1200" in captured["cmd"]
-    assert captured["source_label"] == "jforex"
-    assert captured["allow_native_fallback"] is False
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-m") + 1] == "data_tools.dukascopy"
+    assert "update" in cmd
+    assert "data_tools.downloaders.jforex_dl" not in cmd
+    assert captured["source"] == "dukascopy"
 
 
 def test_data_download_rejects_invalid_query_timeout_for_jforex(viewer_client):
@@ -2239,7 +3140,9 @@ def test_data_download_rejects_invalid_query_timeout_for_jforex(viewer_client):
     assert "query_timeout_seconds" in message
 
 
-def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch):
+def test_data_download_dukascopy_and_jforex_alias_share_pipeline_command(
+    viewer_client, monkeypatch
+):
     import viewer.main as viewer_app_module
 
     captured: list[dict[str, object]] = []
@@ -2250,7 +3153,7 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
         captured.append(payload)
         return {"task_id": task_id, "status": "starting"}
 
-    monkeypatch.setattr(viewer_app_module, "_start_jforex_task", fake_start)
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
 
     dukascopy_resp = viewer_client.post(
         "/api/data/download",
@@ -2267,7 +3170,7 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
         "/api/data/download",
         json={
             "source": "jforex",
-            "symbols": "EURUSD",
+            "symbols": "GBPUSD",
             "timeframes": "h1",
             "price_type": "bid",
         },
@@ -2275,10 +3178,13 @@ def test_data_download_fallback_flag_respects_source(viewer_client, monkeypatch)
     assert jforex_resp.status_code == 200
 
     assert len(captured) == 2
-    assert captured[0]["source_label"] == "dukascopy"
-    assert captured[0]["allow_native_fallback"] is True
-    assert captured[1]["source_label"] == "jforex"
-    assert captured[1]["allow_native_fallback"] is False
+    assert all("data_tools.dukascopy" in str(payload["cmd"]) for payload in captured)
+    assert all(
+        "data_tools.downloaders.jforex_dl" not in str(payload["cmd"])
+        for payload in captured
+    )
+    assert captured[0]["source"] == "dukascopy"
+    assert captured[1]["source"] == "dukascopy"
 
 
 def test_data_download_builds_yfinance_command_with_timeframes_and_dates(viewer_client, monkeypatch):
@@ -2374,16 +3280,29 @@ def test_data_download_builds_huggingface_and_alpaca_commands(viewer_client, mon
     assert captured[1]["source"] == "alpaca"
 
 
-def test_auto_download_source_prefers_yfinance_for_non_forex_symbols(viewer_client):
+def test_auto_download_source_prefers_yfinance_for_non_forex_symbols():
     import viewer.main as viewer_app_module
+    from data_tools.auto_download import auto_download_source
 
     assert viewer_app_module._auto_download_source("AAPL", "1d") == "yfinance"
     assert viewer_app_module._auto_download_source("AAPL", "1h") == "huggingface"
     assert viewer_app_module._auto_download_source("SP500", "1m") == "dukascopy"
     assert viewer_app_module._auto_download_source("NAS100", "15m") == "dukascopy"
     assert viewer_app_module._auto_download_source("US100", "15m") == "dukascopy"
+    # The registry now covers the full Dukascopy instrument set, so forex
+    # crosses and crypto CFDs route to the pipeline too (#488).
     assert viewer_app_module._auto_download_source("BTC/USD", "1h") == "dukascopy"
+    assert viewer_app_module._auto_download_source("EURGBP", "1h") == "dukascopy"
+    # Symbols outside the registry still fall through to the generic vendors.
+    assert viewer_app_module._auto_download_source("SOLUSD", "1h") == "yfinance"
     assert viewer_app_module._auto_download_source("EURUSD", "1h") == "dukascopy"
+    assert auto_download_source("AAPL", "1d") == "yfinance"
+    assert auto_download_source("AAPL", "1h") == "huggingface"
+    assert auto_download_source("SP500", "1m") == "dukascopy"
+    assert auto_download_source("NAS100", "15m") == "dukascopy"
+    assert auto_download_source("US100", "15m") == "dukascopy"
+    assert auto_download_source("BTC/USD", "1h") == "dukascopy"
+    assert auto_download_source("EURUSD", "1h") == "dukascopy"
 
 
 def test_auto_download_source_plan_splits_us_intraday_range(viewer_client):
@@ -3024,13 +3943,7 @@ def test_start_data_task_writes_task_logs_and_refreshes_catalog(
         total_items=1,
     )
 
-    for _ in range(50):
-        task = viewer_app_module.DATA_TASKS[task_id]
-        if task["status"] in {"completed", "failed"}:
-            break
-        time.sleep(0.1)
-
-    task = viewer_app_module.DATA_TASKS[task_id]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
     assert task["status"] == "completed"
     assert Path(task["log_file"]).parent == tmp_path / "logs" / "tasks"
     assert task["pause_event"].is_set() is False
@@ -3044,10 +3957,6 @@ def test_start_data_task_writes_task_logs_and_refreshes_catalog(
     assert refresh_calls == ["refreshed"]
     assert any("stdout line" in line for line in routed_logs)
     assert any("stderr line" in line for line in routed_logs)
-    thread = task.get("thread")
-    if isinstance(thread, threading.Thread):
-        thread.join(timeout=5)
-        assert not thread.is_alive()
 
 
 def test_optimization_run_starts_background_task(viewer_client, monkeypatch, tmp_path):
@@ -3105,13 +4014,7 @@ def test_optimization_run_starts_background_task(viewer_client, monkeypatch, tmp
     assert run_payload["task_id"] == run_payload["job_id"]
     job_id = run_payload["job_id"]
 
-    for _ in range(50):
-        task = viewer_app_module.DATA_TASKS[job_id]
-        if task["status"] in {"completed", "failed"}:
-            break
-        time.sleep(0.05)
-
-    task = viewer_app_module.DATA_TASKS[job_id]
+    task = _wait_for_viewer_task(viewer_app_module, job_id)
     assert task["status"] == "completed"
     assert task["kind"] == "optimization"
     assert task["optimization_id"] == "opt_base-demo_20260311_100000"
@@ -3170,27 +4073,10 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
     monkeypatch.setattr(viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: [])
 
-    class _FakeProc:
-        def __init__(self, lines: list[str]):
-            self.stdout = iter(lines)
-            self.pid = 4242
-            self._killed = False
-
-        def wait(self, timeout=None):
-            return 0
-
-        def poll(self):
-            # The fake child "exits" immediately so the fill-bar watchdog
-            # thread terminates instead of blocking pytest shutdown.
-            return 0
-
-        def kill(self):
-            self._killed = True
-
     def fake_popen(cmd, *args, **kwargs):
         assert cmd[:4] == [sys.executable, "-u", "-m", "runner.cli"]
         assert "--progress-stdout" in cmd
-        return _FakeProc(
+        return _ImmediateExitProc(
             [
                 '{"message":"Auto-detected date range: 2024-01-01 to 2024-12-31"}\n',
                 "PROGRESS:5.00:Loading market data...\n",
@@ -3223,13 +4109,7 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     assert payload["status"] == "queued"
     task_id = payload["task_id"]
 
-    for _ in range(50):
-        task = viewer_app_module.DATA_TASKS[task_id]
-        if task["status"] in {"completed", "failed"}:
-            break
-        time.sleep(0.05)
-
-    task = viewer_app_module.DATA_TASKS[task_id]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
     assert task["kind"] == "backtest"
     assert task["status"] == "completed"
     assert task["progress"] == 100.0
@@ -3262,11 +4142,50 @@ def test_backtest_run_registers_task_manager_progress(viewer_client, monkeypatch
     assert "Completed - " in log_text
 
 
+def test_backtest_run_rejects_native_use_trailing_sl(viewer_client, monkeypatch, tmp_path):
+    """Native backtests must refuse ``use_trailing_sl=true`` at the API edge.
+
+    The maintainer decision (2026-11-23) makes the parameter unsupported on
+    native; the viewer must return 400 instead of queueing a child run that
+    would compute a fixed stop.
+    """
+    import viewer.main as viewer_app_module
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "custom_swings_supertrend.py").write_text(
+        "STRATEGY_META = {'name': 'custom_swings_supertrend'}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "custom_swings_supertrend.py",
+            "engine": "native",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "capital": 100000,
+            "parameters": {"use_trailing_sl": True},
+        },
+    )
+
+    assert response.status_code == 400
+    assert "trailing stops are not modelled by the native engine" in str(
+        response.json()["detail"]
+    )
+    assert viewer_app_module.DATA_TASKS == {}
+
+
 def test_backtest_run_signals_registers_task_manager_progress(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
 
     replay_query_args: dict[str, object] = {}
     adapter_init_kwargs: dict[str, object] = {}
+    adapter_run_kwargs: dict[str, object] = {}
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -3274,6 +4193,7 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
         lambda: [
             SimpleNamespace(
                 id="dep-1",
+                # A stored discord row: replay-from-archive still reads these.
                 signal_source="discord",
                 account_id="acct-1",
             )
@@ -3305,20 +4225,7 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
     monkeypatch.setattr(
         viewer_app_module.legacy_viewer,
         "_load_ohlcv_df",
-        lambda symbol, timeframe: pd.DataFrame(
-            {
-                "timestamp": [
-                    "2024-01-01T12:00:00+00:00",
-                    "2024-01-01T13:00:00+00:00",
-                    "2024-01-01T14:00:00+00:00",
-                ],
-                "open": [100.0, 101.0, 102.0],
-                "high": [101.0, 102.0, 103.0],
-                "low": [99.0, 100.0, 101.0],
-                "close": [100.5, 101.5, 102.5],
-                "volume": [1000, 1100, 1200],
-            }
-        ),
+        lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
     )
 
     class _FakeSignalReplayAdapter:
@@ -3328,26 +4235,12 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
             adapter_init_kwargs.update(kwargs)
 
         def run(self, **kwargs):
+            adapter_run_kwargs.update(kwargs)
             progress_callback = kwargs.get("progress_callback")
             if callable(progress_callback):
                 progress_callback(50.0, "halfway")
                 progress_callback(100.0, "done")
-            return BacktestResult(
-                meta=BacktestMeta(
-                    id="signal-replay-unit",
-                    created_at="2026-03-12T12:00:00Z",
-                    engine="signal-replay",
-                    strategies=["Signal Replay"],
-                    backtest_start="2024-01-01",
-                    backtest_end="2024-01-02",
-                    data={"symbols": ["AAPL"], "timeframes": ["1h"], "source": "discord"},
-                    initial_capital=100000.0,
-                    tags=["signal-replay"],
-                    notes="Signal Replay",
-                ),
-                trades=[],
-                equity_curve=[],
-            )
+            return _completed_signal_replay_result("signal-replay-unit", "discord")
 
     monkeypatch.setattr(viewer_app_module, "SignalReplayAdapter", _FakeSignalReplayAdapter)
 
@@ -3361,6 +4254,7 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
             "end_date": "2024-01-02",
             "timeframe": "1h",
             "auto_download": False,
+            "fees_zero": True,
         },
     )
 
@@ -3370,13 +4264,7 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
     assert payload["status"] == "queued"
     task_id = payload["task_id"]
 
-    for _ in range(50):
-        task = viewer_app_module.DATA_TASKS[task_id]
-        if task["status"] in {"completed", "failed"}:
-            break
-        time.sleep(0.05)
-
-    task = viewer_app_module.DATA_TASKS[task_id]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
     assert task["kind"] == "backtest"
     assert task["status"] == "completed"
     assert task["result"]["backtest_id"] == "signal-replay-unit"
@@ -3387,6 +4275,15 @@ def test_backtest_run_signals_registers_task_manager_progress(viewer_client, mon
     assert replay_query_args["source"] == "discord"
     assert replay_query_args["limit"] == 20000
     assert adapter_init_kwargs["signal_processor_name"] == "ramjet"
+    # #361: the declared fee params reach the adapter — before the fix the
+    # adapter got none and run() died on the #84 fail-closed fee check.
+    assert adapter_init_kwargs["fee_params"] == {"fees": "zero"}
+    # ...and the cost model is recorded where the saved result and the task
+    # record can see it: run() metadata lands in BacktestMeta.parameters,
+    # restart_config keeps it for the task lifecycle.
+    assert adapter_run_kwargs["metadata"]["fee_params"] == {"fees": "zero"}
+    task_record = viewer_app_module.DATA_TASKS[task_id]
+    assert task_record["restart_config"]["fee_params"] == {"fees": "zero"}
 
 
 def test_backtest_run_from_signals_csv_forwards_to_replay(viewer_client, monkeypatch, tmp_path):
@@ -3421,6 +4318,7 @@ def test_backtest_run_from_signals_csv_forwards_to_replay(viewer_client, monkeyp
             "start_date": "2026-02-23",
             "end_date": "2026-02-24",
             "auto_download": True,
+            "fees_zero": True,
         },
     )
 
@@ -3432,6 +4330,7 @@ def test_backtest_run_from_signals_csv_forwards_to_replay(viewer_client, monkeyp
     assert forwarded.timeframe == "1m"
     assert forwarded.signal_processor == "ramjet"
     assert forwarded.signal_source is None
+    assert forwarded.fees_zero is True
     assert len(forwarded.signals) == 2
     assert str(forwarded.signals[0].source).startswith("csv:")
 
@@ -3466,14 +4365,308 @@ def test_backtest_run_from_signals_csv_date_only_end_is_inclusive(viewer_client,
             "signal_processor": "ramjet",
             "start_date": "2026-02-23",
             "end_date": "2026-02-23",
+            "fees_zero": True,
         },
     )
 
     assert response.status_code == 202
     forwarded = captured["payload"]
     assert forwarded is not None
+    assert forwarded.fees_zero is True
     assert len(forwarded.signals) == 1
     assert forwarded.signals[0].symbol == "AAPL"
+
+
+def test_backtest_run_signals_requires_an_explicit_fee_declaration(viewer_client):
+    """#361/#84: without fee fields the request is a 400 at the boundary —
+    before the fix the task was accepted and died in the worker on the
+    adapter's fail-closed ``resolve_fee_model`` check."""
+    response = viewer_client.post(
+        "/api/backtests/run-signals",
+        json={
+            "signals": [
+                {
+                    "timestamp": "2024-01-01T12:00:00Z",
+                    "symbol": "AAPL",
+                    "action": "buy",
+                    "entry_price": 100.0,
+                }
+            ],
+            "start_date": "2024-01-01",
+            "end_date": "2024-01-02",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "fee" in str(response.json()["detail"]).lower()
+
+
+def test_backtest_run_signals_rejects_conflicting_fee_flags(viewer_client):
+    response = viewer_client.post(
+        "/api/backtests/run-signals",
+        json={
+            "signals": [
+                {
+                    "timestamp": "2024-01-01T12:00:00Z",
+                    "symbol": "AAPL",
+                    "action": "buy",
+                    "entry_price": 100.0,
+                }
+            ],
+            "start_date": "2024-01-01",
+            "end_date": "2024-01-02",
+            "fees_zero": True,
+            "fee_rate": 0.001,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "conflict" in str(response.json()["detail"]).lower()
+
+
+def test_backtest_run_from_signals_requires_an_explicit_fee_declaration(viewer_client):
+    """The discord-history branch forwards to run-signals, so the same
+    fail-closed fee check applies before any signal gathering."""
+    response = viewer_client.post(
+        "/api/backtests/run-from-signals",
+        json={
+            "signal_source": "discord-history",
+            "start_date": "2024-01-01",
+            "end_date": "2024-01-02",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "fee" in str(response.json()["detail"]).lower()
+
+
+def test_signal_replay_fee_params_map_cli_style_flags():
+    import viewer.main as viewer_app_module
+
+    payload = viewer_app_module.BacktestRunSignalsRequest(
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        fee_rate=0.001,
+        fee_flat_per_trade=2.0,
+    )
+    assert viewer_app_module._validated_signal_replay_fee_params(payload) == {
+        "fee_rate": 0.001,
+        "fee_flat_per_trade": 2.0,
+    }
+
+    payload = viewer_app_module.BacktestRunSignalsRequest(
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        fee_rate=0.001,
+    )
+    assert viewer_app_module._validated_signal_replay_fee_params(payload) == {
+        "fee_rate": 0.001
+    }
+
+    # fee_rate=0.0 is a declared (zero-rate) cost model, not "missing": the
+    # `is not None` check must keep it.
+    payload = viewer_app_module.BacktestRunSignalsRequest(
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        fee_rate=0.0,
+    )
+    assert viewer_app_module._validated_signal_replay_fee_params(payload) == {
+        "fee_rate": 0.0
+    }
+
+
+@pytest.mark.parametrize(
+    "fee_json",
+    [
+        '"fee_rate": -0.001',
+        '"fee_rate": NaN',
+        '"fee_rate": Infinity',
+        '"fee_flat_per_trade": -1.0',
+        '"fee_flat_per_trade": NaN',
+        '"fee_rate": true',
+        '"fee_rate": false',
+        '"fee_flat_per_trade": true',
+        '"fee_flat_per_trade": false',
+    ],
+)
+def test_backtest_run_signals_rejects_negative_or_nonfinite_fee_params(
+    viewer_client, fee_json
+):
+    """#361: negative, NaN, infinite or boolean fee declarations must be a 400 —
+    ``NotionalFeeModel``/``resolve_fee_model`` reject them, and the boundary
+    mirrors that validation instead of letting a bad request become a
+    zero-cost run or non-finite fees. NaN/Infinity are sent as raw JSON:
+    httpx's ``json=`` refuses to emit them, but Python's ``json.loads`` (and
+    so the API) accepts the literals."""
+    body = (
+        '{"signals": [{"timestamp": "2024-01-01T12:00:00Z", "symbol": "AAPL",'
+        ' "action": "buy", "entry_price": 100.0}],'
+        ' "start_date": "2024-01-01", "end_date": "2024-01-02", '
+        + fee_json
+        + "}"
+    )
+    response = viewer_client.post(
+        "/api/backtests/run-signals",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 400
+    assert "non-negative" in str(response.json()["detail"])
+
+
+def test_backtest_run_from_signals_discord_forwards_fee_fields(viewer_client, monkeypatch):
+    """The discord-history branch forwards the fee declaration to run-signals."""
+    import viewer.main as viewer_app_module
+
+    captured: dict[str, object] = {}
+
+    async def _fake_run_backtest_signals(payload):
+        captured["payload"] = payload
+        return {"task_id": "sigdisc1", "job_id": "sigdisc1", "status": "queued"}
+
+    monkeypatch.setattr(viewer_app_module, "run_backtest_signals", _fake_run_backtest_signals)
+
+    response = viewer_client.post(
+        "/api/backtests/run-from-signals",
+        json={
+            "signal_source": "discord-history",
+            "start_date": "2024-01-01",
+            "end_date": "2024-01-02",
+            "fee_rate": 0.001,
+            "fee_flat_per_trade": 2.0,
+        },
+    )
+
+    assert response.status_code == 202
+    forwarded = captured["payload"]
+    assert forwarded.fee_rate == 0.001
+    assert forwarded.fee_flat_per_trade == 2.0
+    assert forwarded.fees_zero is False
+
+
+def test_backtest_run_from_signals_csv_forwards_fee_rate(viewer_client, monkeypatch, tmp_path):
+    """The csv branch forwards fee_rate/fee_flat_per_trade, not only fees_zero."""
+    import viewer.main as viewer_app_module
+
+    csv_path = tmp_path / "ohlcv" / "signals.csv"
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    csv_path.write_text(
+        "\n".join(
+            [
+                "Symbol;Signal Price;Datum;Zeit;Signal Type",
+                "AAPL;173,79;2026-02-23;09:32:00-05:00;BUY",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    captured: dict[str, object] = {}
+
+    async def _fake_run_backtest_signals(payload):
+        captured["payload"] = payload
+        return {"task_id": "sigcsv03", "job_id": "sigcsv03", "status": "queued"}
+
+    monkeypatch.setattr(viewer_app_module, "run_backtest_signals", _fake_run_backtest_signals)
+
+    response = viewer_client.post(
+        "/api/backtests/run-from-signals",
+        json={
+            "signal_source": "csv",
+            "filepath": str(csv_path),
+            "start_date": "2026-02-23",
+            "end_date": "2026-02-24",
+            "fee_rate": 0.001,
+            "fee_flat_per_trade": 1.5,
+        },
+    )
+
+    assert response.status_code == 202
+    forwarded = captured["payload"]
+    assert forwarded.fee_rate == 0.001
+    assert forwarded.fee_flat_per_trade == 1.5
+    assert forwarded.fees_zero is False
+
+
+def test_backtest_run_from_signals_rejects_conflicting_fee_flags(viewer_client):
+    """fees_zero + fee_rate through run-from-signals is the same 400 conflict
+    the CLI enforces — the discord branch forwards before any signal gather."""
+    response = viewer_client.post(
+        "/api/backtests/run-from-signals",
+        json={
+            "signal_source": "discord-history",
+            "start_date": "2024-01-01",
+            "end_date": "2024-01-02",
+            "fees_zero": True,
+            "fee_rate": 0.001,
+        },
+    )
+
+    assert response.status_code == 400
+    assert "conflict" in str(response.json()["detail"]).lower()
+
+
+def test_backtest_run_signals_real_adapter_records_fees(viewer_client, tmp_path):
+    """#361 regression guard with the REAL ``SignalReplayAdapter``: the stubbed
+    tests are exactly why the missing fee wiring went unnoticed, so this runs
+    a fee_rate replay end to end through the endpoint on a tiny OHLCV fixture
+    and asserts the task completes with non-zero fees in the saved result."""
+    import viewer.main as viewer_app_module
+
+    periods = 72
+    base = 100.0
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range(
+                "2024-01-01T00:00:00Z", periods=periods, freq="1h", tz="UTC"
+            ),
+            "open": [base + i * 0.05 for i in range(periods)],
+            "high": [base + 0.4 + i * 0.05 for i in range(periods)],
+            "low": [base - 0.4 + i * 0.05 for i in range(periods)],
+            "close": [base + 0.2 + i * 0.05 for i in range(periods)],
+            "volume": [1000] * periods,
+        }
+    )
+    _write_store_ohlcv(tmp_path, "test_source", "AAPL", "1h", frame)
+
+    response = viewer_client.post(
+        "/api/backtests/run-signals",
+        json={
+            "signals": [
+                {
+                    "timestamp": "2024-01-01T10:00:00Z",
+                    "symbol": "AAPL",
+                    "action": "buy",
+                    "entry_price": 100.0,
+                    "stop_loss": 95.0,
+                    "take_profit": 200.0,
+                    "timeframe": "1h",
+                }
+            ],
+            "start_date": "2024-01-01",
+            "end_date": "2024-01-04",
+            "timeframe": "1h",
+            "auto_download": False,
+            "fee_rate": 0.001,
+        },
+    )
+
+    assert response.status_code == 202
+    task_id = response.json()["task_id"]
+    for _ in range(100):
+        task = viewer_app_module.DATA_TASKS[task_id]
+        if task["status"] in {"completed", "failed"}:
+            break
+        time.sleep(0.05)
+
+    task = viewer_app_module.DATA_TASKS[task_id]
+    assert task["status"] == "completed", task.get("error")
+    output_path = Path(task["result"]["output_path"])
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    # The declared cost model is recorded in the saved result's parameters...
+    assert saved["meta"]["parameters"]["fee_params"] == {"fee_rate": 0.001}
+    # ...and the run actually priced costs: not a silent zero-fee replay.
+    assert saved["trades"], "expected the replay to open a trade"
+    assert all((t.get("fees") or 0.0) > 0 for t in saved["trades"])
 
 
 def test_thread_bound_task_log_handler_emits_without_shadowing_handle(viewer_client, tmp_path):
@@ -3867,9 +5060,7 @@ def _close_prices_from_returns(returns: list[float], *, start_price: float = 100
 
 def test_backtest_capm_endpoint_returns_regression_payload(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
-    ohlcv_dir = tmp_path / "ohlcv" / "test_source" / "equities" / "SPY"
     backtests_dir.mkdir(parents=True, exist_ok=True)
-    ohlcv_dir.mkdir(parents=True, exist_ok=True)
 
     market_returns = [0.012, -0.008, 0.01, 0.003, -0.004, 0.009, 0.001, -0.002]
     alpha_daily = 0.0002
@@ -3886,7 +5077,7 @@ def test_backtest_capm_endpoint_returns_regression_payload(viewer_client, tmp_pa
             "volume": [1000] * (len(market_returns) + 1),
         }
     )
-    benchmark_df.to_parquet(ohlcv_dir / "1d.parquet", index=False)
+    _write_store_ohlcv(tmp_path, "test_source", "SPY", "1d", benchmark_df)
 
     result = BacktestResult(
         meta=BacktestMeta(
@@ -3921,9 +5112,7 @@ def test_backtest_capm_endpoint_returns_regression_payload(viewer_client, tmp_pa
 
 def test_backtest_capm_endpoint_uses_first_symbol_when_benchmark_missing(viewer_client, tmp_path):
     backtests_dir = tmp_path / "backtests"
-    ohlcv_dir = tmp_path / "ohlcv" / "test_source" / "equities" / "SPY"
     backtests_dir.mkdir(parents=True, exist_ok=True)
-    ohlcv_dir.mkdir(parents=True, exist_ok=True)
 
     market_returns = [0.01, -0.004, 0.006, 0.003, -0.002]
     closes = _close_prices_from_returns(market_returns)
@@ -3937,7 +5126,7 @@ def test_backtest_capm_endpoint_uses_first_symbol_when_benchmark_missing(viewer_
             "volume": [1000] * len(closes),
         }
     )
-    benchmark_df.to_parquet(ohlcv_dir / "1d.parquet", index=False)
+    _write_store_ohlcv(tmp_path, "test_source", "SPY", "1d", benchmark_df)
 
     result = BacktestResult(
         meta=BacktestMeta(
@@ -3969,6 +5158,7 @@ def test_backtest_capm_endpoint_uses_first_symbol_when_benchmark_missing(viewer_
 
 def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -3993,8 +5183,8 @@ def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
             }
         ],
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
 
     resp = viewer_client.get("/api/backtests")
 
@@ -4020,7 +5210,10 @@ def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
     assert item["sharpe_ratio"] == 7.777
     assert item["cagr"] == 3.45
     assert item["max_drawdown_pct"] == 23.45
-    assert item["net_profit"] == 0.0
+    # The metadata payload never carries total_pnl, so net_profit is
+    # honestly null rather than a fabricated 0.0; net_profit_pct still comes
+    # from the measured total_return.
+    assert item["net_profit"] is None
     assert item["net_profit_pct"] == 1.23
     assert item["psr"] == pytest.approx(0.8123, abs=1e-4)
     assert item["p_value"] == pytest.approx(0.012345, abs=1e-6)
@@ -4029,6 +5222,7 @@ def test_backtests_list_uses_persisted_runner_stats(viewer_client, monkeypatch):
 
 def test_backtests_list_filters_and_sorts_new_stat_fields(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -4070,8 +5264,8 @@ def test_backtests_list_filters_and_sorts_new_stat_fields(viewer_client, monkeyp
             },
         ],
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
 
     resp = viewer_client.get(
         "/api/backtests?sort=psr&order=desc&sharpe_min=-1&sharpe_max=0&psr_min=0.3&p_value_max=0.5"
@@ -4082,8 +5276,277 @@ def test_backtests_list_filters_and_sorts_new_stat_fields(viewer_client, monkeyp
     assert payload["items"][0]["id"] == "bt-a"
 
 
+def test_backtests_list_sorts_unmeasured_metrics_last_in_both_directions(
+    viewer_client, monkeypatch
+):
+    """A null sharpe_ratio is 'not measured', not a measured 0: it sorts after
+    every measured value ascending AND descending."""
+    import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
+
+    def _row(row_id: str, sharpe: float | None) -> dict:
+        return {
+            "id": row_id,
+            "engine": "vectorbt",
+            "strategy_name": row_id,
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "total_return": 0.10,
+            "cagr": 0.08,
+            "sharpe_ratio": sharpe,
+            "psr": 0.5,
+            "p_value": 0.2,
+            "max_drawdown": -0.10,
+            "trade_count": 5,
+            "created_at": "2026-03-07T15:00:00Z",
+        }
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "list_backtest_metadata_rows",
+        lambda: [
+            _row("bt-unknown", None),
+            _row("bt-neg", -0.5),
+            _row("bt-pos", 0.2),
+        ],
+    )
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+
+    desc = viewer_client.get("/api/backtests?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    assert [item["id"] for item in desc.json()["items"]] == [
+        "bt-pos",
+        "bt-neg",
+        "bt-unknown",
+    ]
+
+    asc = viewer_client.get("/api/backtests?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [item["id"] for item in asc.json()["items"]] == [
+        "bt-neg",
+        "bt-pos",
+        "bt-unknown",
+    ]
+
+
+def test_measured_sort_field_sets_cover_every_numeric_sort_field():
+    """A new numeric sort field must join the measured-last sets, or it would
+    sort an unmeasured ``None`` as a fabricated 0/string."""
+    import viewer.main as viewer_app_module
+
+    assert viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS == {
+        "trade_count",
+        "win_rate",
+        "total_return",
+        "sharpe_ratio",
+        "cagr",
+        "psr",
+        "p_value",
+        "max_drawdown",
+    }
+    assert viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS == {
+        "trade_count",
+        "total_return",
+        "sharpe_ratio",
+        "psr",
+        "p_value",
+        "cagr",
+        "max_drawdown",
+        "win_rate",
+    }
+    # The sort-key branches must treat every measured field numerically: a
+    # field added to a set but missed by its key function would fall through
+    # to the string branch and mis-classify nulls.
+    for field in viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS:
+        assert not isinstance(
+            viewer_app_module._backtest_sort_key({}, field), str
+        ), field
+    for field in viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS:
+        assert not isinstance(
+            viewer_app_module._portfolio_sort_key({}, field), str
+        ), field
+
+
+def test_measured_sort_fields_match_published_payload_keys():
+    """Every measured sort field must be a key its producer actually emits.
+
+    The allow-list pins above guard drift in the sets themselves; this pins
+    parity with the payloads the sort reads — a field the producer never
+    publishes would sort every row as unmeasured, and a published metric
+    missing from the set sorts its nulls as fabricated zeroes.
+    """
+    import viewer.main as viewer_app_module
+    from shared import database as shared_database
+
+    portfolio_summary = viewer_app_module._portfolio_summary_from_payload(
+        {
+            "id": "pf-parity",
+            "name": "parity",
+            "components": [],
+            "combined_stats": {},
+            "trades": [],
+        }
+    )
+    assert (
+        viewer_app_module._PORTFOLIO_MEASURED_SORT_FIELDS
+        <= set(portfolio_summary)
+    )
+
+    backtest_row = shared_database._backtest_metadata_payload(
+        SimpleNamespace(
+            id="bt-parity",
+            engine="vectorbt",
+            strategies=["Parity"],
+            notes="",
+            tags_json=[],
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+            stats={},
+            backtest_start=None,
+            backtest_end=None,
+            created_at=None,
+            equity_curve=[],
+        ),
+        3,
+    )
+    assert (
+        viewer_app_module._BACKTEST_MEASURED_SORT_FIELDS <= set(backtest_row)
+    )
+
+
+def test_portfolio_list_preserves_unmeasured_metrics_as_null(
+    viewer_client, monkeypatch, tmp_path
+):
+    """combined_stats nulls must reach the list payload as null.
+
+    ``_safe_float(stats.get(key), 0.0)`` used to publish a fabricated 0.0, so
+    an unmeasured Sharpe/CAGR sorted as a measured zero instead of last.
+    """
+    import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_state_module._PORTFOLIO_META_CACHE.clear()
+        viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "pf-unmeasured.json").write_text(
+        json.dumps(
+            {
+                "id": "pf-unmeasured",
+                "name": "Unmeasured",
+                "created_at": "2026-03-07T15:00:00Z",
+                "account_capital": 100000.0,
+                "components": [],
+                "trades": [],
+                "combined_stats": {
+                    "sharpe": None,
+                    "sortino": None,
+                    "cagr": None,
+                    "max_drawdown": None,
+                    "net_profit": None,
+                    "win_rate": None,
+                    "total_return": None,
+                    "psr": None,
+                    "p_value": None,
+                    "undefined_metrics": [
+                        "sharpe_ratio",
+                        "cagr",
+                        "max_drawdown_pct",
+                        "total_return",
+                        "total_pnl",
+                        "win_rate",
+                        "psr",
+                        "p_value",
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (portfolios_dir / "pf-measured.json").write_text(
+        json.dumps(
+            {
+                "id": "pf-measured",
+                "name": "Measured",
+                "created_at": "2026-03-08T15:00:00Z",
+                "account_capital": 100000.0,
+                "components": [],
+                "trades": [],
+                "combined_stats": {
+                    "sharpe": 0.5,
+                    "cagr": 0.1,
+                    "max_drawdown": -0.2,
+                    "net_profit": 1000.0,
+                    "win_rate": 0.6,
+                    "total_return": 0.1,
+                    "psr": 0.9,
+                    "p_value": 0.04,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    desc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    rows = desc.json()
+    assert [row["id"] for row in rows] == ["pf-measured", "pf-unmeasured"]
+
+    asc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [row["id"] for row in asc.json()] == ["pf-measured", "pf-unmeasured"]
+
+    unmeasured = next(row for row in rows if row["id"] == "pf-unmeasured")
+    for key in (
+        "sharpe_ratio",
+        "sharpe",
+        "cagr",
+        "max_drawdown",
+        "max_drawdown_pct",
+        "total_return",
+        "win_rate",
+        "net_profit",
+        "net_profit_pct",
+        "p_value",
+    ):
+        assert unmeasured[key] is None, key
+
+
+def test_backtests_run_returns_400_for_unloadable_strategy_meta(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A strategy whose STRATEGY_META cannot be loaded is a client-fixable
+    refusal (400), not a 500 — resolve_strategy_parameters now fails loud."""
+    import viewer.main as viewer_app_module
+
+    bad_strategy = tmp_path / "bad_meta_strategy.py"
+    bad_strategy.write_text("STRATEGY_META = object()\n", encoding="utf-8")
+    monkeypatch.setattr(
+        viewer_app_module, "_strategy_path", lambda _name: bad_strategy
+    )
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "bad_meta_strategy.py",
+            "engine": "native",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "parameters": {},
+        },
+    )
+    assert response.status_code == 400
+    assert "cannot load strategy metadata" in response.json()["detail"]
+
+
 def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -4129,10 +5592,10 @@ def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatc
             },
         ],
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     resp = viewer_client.get("/api/backtests/all")
     assert resp.status_code == 200
@@ -4159,6 +5622,7 @@ def test_backtests_all_returns_cached_metadata_payload(viewer_client, monkeypatc
 
 def test_backtests_all_can_include_equity_preview(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -4189,10 +5653,10 @@ def test_backtests_all_can_include_equity_preview(viewer_client, monkeypatch):
         "load_backtest_equity_preview_map",
         lambda backtest_ids, limit=50: {"with-preview": [100000.0, 100120.0, 100180.0]},
     )
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     response = viewer_client.get("/api/backtests/all?include_equity_preview=true&preview_limit=50")
     assert response.status_code == 200
@@ -4204,6 +5668,7 @@ def test_backtests_all_can_include_equity_preview(viewer_client, monkeypatch):
 
 def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -4240,10 +5705,10 @@ def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatc
 
     monkeypatch.setattr(viewer_app_module, "load_backtest_equity_preview_points", _fail_if_called)
 
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     response = viewer_client.get("/api/backtests/all?include_equity_preview=true&preview_limit=50")
     assert response.status_code == 200
@@ -4254,6 +5719,7 @@ def test_backtests_all_uses_cached_equity_preview_only(viewer_client, monkeypatc
 
 def test_backtests_all_uses_cached_preview_fallback_limit(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(
         viewer_app_module,
@@ -4285,10 +5751,10 @@ def test_backtests_all_uses_cached_preview_fallback_limit(viewer_client, monkeyp
         lambda backtest_ids, limit=50: {"fallback-preview": [100000.0, 100040.0, 100080.0]},
     )
 
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     response = viewer_client.get("/api/backtests/all?include_equity_preview=true&preview_limit=80")
     assert response.status_code == 200
@@ -4299,6 +5765,7 @@ def test_backtests_all_uses_cached_preview_fallback_limit(viewer_client, monkeyp
 
 def test_backtest_equity_preview_endpoint_uses_cache(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     calls = {"count": 0}
 
@@ -4338,10 +5805,10 @@ def test_backtest_equity_preview_endpoint_uses_cache(viewer_client, monkeypatch)
         ]
 
     monkeypatch.setattr(viewer_app_module, "load_backtest_equity_preview_points", _fake_preview_loader)
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     first = viewer_client.get("/api/backtests/preview-demo/equity-preview?limit=80")
     second = viewer_client.get("/api/backtests/preview-demo/equity-preview?limit=80")
@@ -4355,6 +5822,7 @@ def test_backtest_equity_preview_endpoint_uses_cache(viewer_client, monkeypatch)
 
 def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     strategy_file = tmp_path / "demo_strategy.py"
     strategy_file.write_text("STRATEGY_META = {}", encoding="utf-8")
@@ -4404,9 +5872,9 @@ def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monke
         "_cached_backtest_equity_preview_only",
         lambda backtest_id, limit=50: [100000.0, 100200.0, 100350.0] if backtest_id == "demo-latest" else [],
     )
-    with viewer_app_module._STRATEGIES_CACHE_LOCK:
-        viewer_app_module._STRATEGIES_CACHE["payload"] = []
-        viewer_app_module._STRATEGIES_CACHE["expires_at"] = 0.0
+    with viewer_state_module._STRATEGIES_CACHE_LOCK:
+        viewer_state_module._STRATEGIES_CACHE["payload"] = []
+        viewer_state_module._STRATEGIES_CACHE["expires_at"] = 0.0
 
     response = viewer_client.get("/api/strategies")
     assert response.status_code == 200
@@ -4420,6 +5888,7 @@ def test_strategies_endpoint_includes_latest_equity_preview(viewer_client, monke
 
 def test_backtests_cache_refreshes_when_sqlite_changes(viewer_client, monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     call_count = {"value": 0}
 
@@ -4486,11 +5955,11 @@ def test_backtests_cache_refreshes_when_sqlite_changes(viewer_client, monkeypatc
         lambda backtest_ids, limit=50: {"cache-mtime-demo": [100000.0, 100050.0]},
     )
 
-    with viewer_app_module._BACKTEST_META_CACHE_LOCK:
-        viewer_app_module._BACKTEST_META_CACHE.clear()
-        viewer_app_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
-    with viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        viewer_app_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+    with viewer_state_module._BACKTEST_META_CACHE_LOCK:
+        viewer_state_module._BACKTEST_META_CACHE.clear()
+        viewer_state_module._BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
+    with viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        viewer_state_module._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
 
     first = viewer_client.get("/api/backtests")
     assert first.status_code == 200
@@ -4704,7 +6173,14 @@ def test_create_portfolio_persists_p_value_and_psr(viewer_client, tmp_path):
             )
         ],
         equity_curve=_equity_curve_from_returns(
-            [0.010, 0.012, 0.009, 0.014, 0.011, 0.013, 0.008, 0.012, 0.010, 0.011, 0.009, 0.013]
+            # Weekend rows no longer count toward the PSR observation
+            # minimum (#229 trading-day filter), so the fixture needs
+            # comfortably more than ten trading-day returns.
+            [
+                0.010, 0.012, 0.009, 0.014, 0.011, 0.013, 0.008, 0.012,
+                0.010, 0.011, 0.009, 0.013, 0.010, 0.012, 0.009, 0.011,
+                0.013, 0.008, 0.012, 0.010,
+            ]
         ),
     )
     result.save(backtests_dir / "portfolio-source.trades.json")
@@ -4947,11 +6423,12 @@ def test_create_portfolio_allows_empty_components(viewer_client):
 
 def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, monkeypatch, tmp_path):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
-    with viewer_app_module._PORTFOLIO_META_CACHE_LOCK:
-        viewer_app_module._PORTFOLIO_META_CACHE.clear()
-        viewer_app_module._PORTFOLIO_META_CACHE_WARMED = False
+    with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_state_module._PORTFOLIO_META_CACHE.clear()
+        viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
 
     portfolios_dir = tmp_path / "portfolios"
     portfolios_dir.mkdir(parents=True, exist_ok=True)
@@ -5010,7 +6487,201 @@ def test_portfolio_contributions_fallback_to_backtest_metrics(viewer_client, mon
     assert row["return_contribution"] == pytest.approx(0.09, abs=1e-9)
     assert row["drawdown_contribution"] == pytest.approx(0.06, abs=1e-9)
     assert row["cagr"] == pytest.approx(0.24, abs=1e-9)
+    assert row["total_return"] == pytest.approx(0.18, abs=1e-9)
     assert row["trade_count"] == 1
+
+
+def test_portfolio_contributions_keep_unmeasured_metrics_null(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A component whose sharpe_ratio is undefined must not average in as 0."""
+    import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_state_module._PORTFOLIO_META_CACHE.clear()
+        viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "portfolio-contrib-unknown.json").write_text(
+        json.dumps(
+            {
+                "id": "portfolio-contrib-unknown",
+                "name": "Unknown Metrics",
+                "account_capital": 100000.0,
+                "components": [
+                    {
+                        "component_id": "component-unknown",
+                        "strategy_name": "Unknown Strat",
+                        "symbol": "AAPL",
+                        "timeframe": "1h",
+                        "weight": 1.0,
+                        "risk_config": {},
+                        "settings": {},
+                        "backtest_id": "unknown-backtest",
+                    }
+                ],
+                "trades": [],
+                "combined_stats": {"total_return": 0.1, "max_drawdown": 0.1},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_load_result",
+        lambda backtest_id: (
+            SimpleNamespace(stats={}, trades=[]) if backtest_id == "unknown-backtest" else None
+        ),
+    )
+    monkeypatch.setattr(
+        viewer_app_module.legacy_viewer,
+        "_canonical_stats_from_result",
+        lambda _result: {
+            "total_return": 0.1,
+            "max_drawdown_pct": 0.1,
+            "sharpe_ratio": None,
+            "undefined_metrics": ["sharpe_ratio"],
+            "psr": None,
+            "p_value": None,
+            "win_rate": 0.5,
+            "cagr": 0.2,
+        },
+    )
+
+    response = viewer_client.get(
+        "/api/portfolios/portfolio-contrib-unknown/contributions?group_by=strategy"
+    )
+    assert response.status_code == 200
+    row = response.json()[0]
+    assert row["sharpe_ratio"] is None
+    assert row["psr"] is None
+    assert row["p_value"] is None
+    assert row["cagr"] == pytest.approx(0.2, abs=1e-9)
+    assert row["win_rate"] == pytest.approx(50.0, abs=1e-9)
+
+
+def test_portfolio_contributions_without_backtest_publish_null_metrics(
+    viewer_client, monkeypatch, tmp_path
+):
+    """A component with no linked backtest has *unmeasured* metrics: the fold
+    must publish null, not the fabricated 0.0/1.0 defaults."""
+    import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
+
+    monkeypatch.setattr(viewer_app_module, "list_portfolio_records", lambda: [])
+    with viewer_state_module._PORTFOLIO_META_CACHE_LOCK:
+        viewer_state_module._PORTFOLIO_META_CACHE.clear()
+        viewer_state_module._PORTFOLIO_META_CACHE_WARMED = False
+
+    portfolios_dir = tmp_path / "portfolios"
+    portfolios_dir.mkdir(parents=True, exist_ok=True)
+    (portfolios_dir / "portfolio-contrib-unlinked.json").write_text(
+        json.dumps(
+            {
+                "id": "portfolio-contrib-unlinked",
+                "name": "Unlinked",
+                "account_capital": 100000.0,
+                "components": [
+                    {
+                        "component_id": "component-unlinked",
+                        "strategy_name": "Unlinked Strat",
+                        "symbol": "AAPL",
+                        "timeframe": "1h",
+                        "weight": 1.0,
+                        "risk_config": {},
+                        "settings": {},
+                    }
+                ],
+                "trades": [],
+                "combined_stats": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    response = viewer_client.get(
+        "/api/portfolios/portfolio-contrib-unlinked/contributions?group_by=strategy"
+    )
+    assert response.status_code == 200
+    row = response.json()[0]
+    for key in ("sharpe_ratio", "psr", "p_value", "max_drawdown", "cagr", "total_return"):
+        assert row[key] is None, key
+
+
+def test_contribution_payload_publishes_every_foldable_metric():
+    """``_FOLDABLE_CONTRIBUTION_METRICS`` and the payload keys must not drift.
+
+    The frontend ``NUMERIC_CONTRIBUTION_SORT_KEYS`` mirrors these published
+    fields; a metric folded but never published (or published under a new
+    name) would silently fall out of the measured-last sort contract.
+    """
+    import viewer.main as viewer_app_module
+
+    bucket = viewer_app_module._new_contribution_bucket(
+        normalized_group="strategy",
+        key="strategy",
+        component_id="component-1",
+        strategy_name="Strat",
+        symbol="",
+        timeframe="",
+    )
+    payload = viewer_app_module._portfolio_contribution_payload(
+        bucket,
+        group="strategy",
+        total_return=1.0,
+        total_drawdown=1.0,
+        total_pnl=1.0,
+    )
+    for metric in viewer_app_module._FOLDABLE_CONTRIBUTION_METRICS:
+        assert metric in payload, metric
+        # An empty bucket measured nothing: every folded metric is null.
+        assert payload[metric] is None, metric
+
+
+def test_portfolios_list_sorts_unmeasured_metrics_last_in_both_directions(
+    viewer_client, monkeypatch
+):
+    """A portfolio summary with sharpe_ratio null sorts after every measured
+    value ascending AND descending — never as a fabricated 0."""
+    import viewer.main as viewer_app_module
+
+    def _row(row_id: str, sharpe: float | None) -> dict:
+        return {
+            "id": row_id,
+            "name": row_id,
+            "created_at": "2026-03-07T15:00:00Z",
+            "sharpe_ratio": sharpe,
+        }
+
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_snapshot_portfolio_meta_cache",
+        lambda: [
+            _row("pf-unknown", None),
+            _row("pf-neg", -0.5),
+            _row("pf-pos", 0.2),
+        ],
+    )
+
+    desc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=desc")
+    assert desc.status_code == 200
+    assert [item["id"] for item in desc.json()] == [
+        "pf-pos",
+        "pf-neg",
+        "pf-unknown",
+    ]
+
+    asc = viewer_client.get("/api/portfolios?sort=sharpe_ratio&order=asc")
+    assert asc.status_code == 200
+    assert [item["id"] for item in asc.json()] == [
+        "pf-neg",
+        "pf-pos",
+        "pf-unknown",
+    ]
 
 
 def test_remove_empty_portfolios_endpoint_removes_only_empty(viewer_client, monkeypatch, tmp_path):
@@ -6848,8 +8519,166 @@ def test_verify_missing_download_coverage_uses_given_timeframe(monkeypatch):
     assert checked == ["1m"]
 
 
+def test_availability_index_resolves_legacy_symbol_spellings(monkeypatch):
+    """Catalog entries stored under legacy spellings still satisfy canonical
+    requests, and the widest entry wins the canonical key (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2020-12-31",
+            },
+            {
+                "symbol": "NAS100",
+                "timeframe": "1h",
+                "start": "2021-01-01",
+                "end": "2024-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    assert index[("NAS100", "1h")]["start"] == "2021-01-01"
+    for spelling in ("US100", "NAS100"):
+        result = viewer_app_module._data_check_result(
+            symbol=spelling, timeframe="1h", availability_index=index
+        )
+        assert result["available"] is True
+
+
+def test_availability_index_prefers_widest_alias_coverage(monkeypatch):
+    """Two legacy spellings for one canonical symbol must not let a
+    short-range alias hide the longer dataset (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2024-01-01",
+                "end": "2024-01-31",
+            },
+            {
+                "symbol": "USTEC",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2024-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    entry = index[("NAS100", "1h")]
+    assert entry["symbol"] == "USTEC"
+    assert entry["start"] == "2020-01-01"
+
+
+def test_availability_index_canonical_wins_span_ties(monkeypatch):
+    """Equal-coverage alias and canonical entries must resolve to the
+    canonical spelling regardless of catalog order (#488)."""
+    import viewer.main as viewer_app_module
+
+    monkeypatch.setattr(
+        viewer_app_module, "_cached_catalog_ohlcv_entries", lambda: []
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_aggregate_symbol_timeframe_entries",
+        lambda entries: [
+            {
+                "symbol": "US100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2021-12-31",
+            },
+            {
+                "symbol": "NAS100",
+                "timeframe": "1h",
+                "start": "2020-01-01",
+                "end": "2021-12-31",
+            },
+        ],
+    )
+
+    index = viewer_app_module._build_ohlcv_availability_index()
+    assert index[("NAS100", "1h")]["symbol"] == "NAS100"
+
+
+def test_verify_missing_download_coverage_resolves_alias_symbols(monkeypatch):
+    """The boundary-gap tolerance lookup must hit the canonical index key
+    even when the caller passes a legacy spelling (#488)."""
+    import viewer.main as viewer_app_module
+
+    index = {
+        ("NAS100", "1h"): {
+            "start": "2020-01-01",
+            "end": "2024-12-31",
+        }
+    }
+    monkeypatch.setattr(
+        viewer_app_module, "_build_ohlcv_availability_index", lambda: index
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_data_check_result",
+        lambda **kwargs: {"available": False},
+    )
+    monkeypatch.setattr(
+        viewer_app_module,
+        "_allow_small_backtest_boundary_gap",
+        lambda **kwargs: (True, "within tolerance"),
+    )
+
+    viewer_app_module._verify_missing_download_coverage(
+        symbol="US100",
+        timeframe="1h",
+        start="2019-12-30",
+        end="2025-01-02",
+    )
+
+
+def test_ensure_backtest_data_availability_canonicalizes_dukascopy_aliases(monkeypatch):
+    """Availability, download and verify must all key on the canonical
+    pipeline symbol, not the legacy spelling the caller passed (#488)."""
+    import viewer.main as viewer_app_module
+
+    seen: dict[str, object] = {}
+
+    def _fake_collect(**kwargs):
+        seen["symbol_list"] = list(kwargs["symbol_list"])
+        return []
+
+    monkeypatch.setattr(
+        viewer_app_module, "_collect_missing_backtest_data", _fake_collect
+    )
+
+    result = viewer_app_module._ensure_backtest_data_availability(
+        symbols=["US100", "NAS100", "AAPL"],
+        timeframe="1h",
+    )
+
+    assert result == []
+    assert seen["symbol_list"] == ["NAS100", "AAPL"]
+
+
 def test_resume_dispatches_backtest_recovery_to_bound_helper(monkeypatch):
     import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
 
     calls = []
     record = {
@@ -6858,7 +8687,7 @@ def test_resume_dispatches_backtest_recovery_to_bound_helper(monkeypatch):
         "status": "interrupted",
         "config_json": {"task_spec": {"version": 1, "kind": "backtest", "operation": "run"}},
     }
-    monkeypatch.setattr(viewer_app_module, "_LEGACY_HOOKS_INSTALLED", True)
+    monkeypatch.setattr(viewer_state_module, "_LEGACY_HOOKS_INSTALLED", True)
     monkeypatch.setattr(
         viewer_app_module,
         "list_background_task_records",
@@ -6893,7 +8722,7 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
                 "operation": "run",
                 "parameters": {
                     "strategy": "demo",
-                    "engine": "vectorbt",
+                    "engine": "native",
                     "symbols": ["AAPL"],
                     "timeframe": "1d",
                     "capital": 100000,
@@ -6921,7 +8750,7 @@ def test_backtest_recovery_builds_request_from_typed_spec(monkeypatch):
     assert len(started) == 1
     request = started[0][1]
     assert request.strategy == "demo"
-    assert request.engine == "vectorbt"
+    assert request.engine == "native"
     assert request.symbols == ["AAPL"]
     assert persisted[0]["status"] == "completed"
 
@@ -7457,12 +9286,12 @@ def test_singleflight_runtime_state_is_in_persisted_task_config():
 
 
 def test_task_status_evidence_mapping_is_exhaustive_and_fail_closed():
-    import viewer.main as viewer_app_module
+    import viewer.state as viewer_state_module
     from shared import database
     from viewer import core
 
     assert core.TASK_STATUS_VALUES == database.TASK_STATUS_VALUES
-    assert set(viewer_app_module._TASK_STATUS_WEIGHTS) == set(database.TASK_STATUS_VALUES)
+    assert set(viewer_state_module._TASK_STATUS_WEIGHTS) == set(database.TASK_STATUS_VALUES)
     assert set(database._TASK_STATUS_TO_EVIDENCE_STATUS) == set(database.TASK_STATUS_VALUES)
     assert database._task_status_to_evidence_status("completed") == "success"
     assert database._task_status_to_evidence_status("cleanup_pending") == "partial"
@@ -7979,3 +9808,517 @@ def test_deduplicate_portfolios_recheck_error_skips_item_and_reports_rest(
     assert payload["skipped_ids"] == ["c"]
     assert payload["items"][1] == {"id": "c", "status": "skipped", "reason": "recheck_failed"}
     assert "c" in alive
+
+
+def _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kwargs):
+    """Shared stubs for run-signals tests: capture adapter kwargs, return a
+    minimal completed BacktestResult from the fake adapter."""
+    monkeypatch.setattr(
+        viewer_app_module, "_ensure_backtest_data_availability", lambda **_kwargs: []
+    )
+    monkeypatch.setattr(viewer_app_module, "_upsert_backtest_meta_cache", lambda _backtest_id: None)
+    monkeypatch.setattr(
+        viewer_app_module.legacy_viewer,
+        "_load_ohlcv_df",
+        lambda symbol, timeframe: _tiny_replay_ohlcv_df(),
+    )
+
+    class _FakeSignalReplayAdapter:
+        def __init__(self, *args, **kwargs):
+            adapter_init_kwargs.update(kwargs)
+
+        def run(self, **kwargs):
+            return _completed_signal_replay_result("signal-replay-leverage", "manual")
+
+    monkeypatch.setattr(viewer_app_module, "SignalReplayAdapter", _FakeSignalReplayAdapter)
+
+
+def _leverage_replay_payload(**overrides):
+    payload = {
+        "signals": [
+            {
+                "timestamp": "2024-01-01T12:00:00Z",
+                "symbol": "AAPL",
+                "action": "buy",
+                "entry_price": 100.0,
+                "stop_loss": 98.0,
+                "take_profit": 104.0,
+                "timeframe": "1h",
+            }
+        ],
+        "start_date": "2024-01-01",
+        "end_date": "2024-01-02",
+        "timeframe": "1h",
+        "auto_download": False,
+        "fees_zero": True,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_backtest_run_signals_forwards_leverage_declarations(viewer_client, monkeypatch):
+    """#240: max_notional_per_trade / max_leverage on /api/backtests/run-signals
+    reach the SignalReplayAdapter (RiskConfig cap + max_leverage kwarg) and
+    the task's restart_config."""
+    import viewer.main as viewer_app_module
+
+    adapter_init_kwargs: dict[str, object] = {}
+    _stub_signal_replay_pipeline(viewer_app_module, monkeypatch, adapter_init_kwargs)
+
+    response = viewer_client.post(
+        "/api/backtests/run-signals",
+        json=_leverage_replay_payload(max_notional_per_trade=5.0, max_leverage=3.0),
+    )
+
+    assert response.status_code == 202
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed"
+
+    assert adapter_init_kwargs["max_leverage"] == 3.0
+    assert adapter_init_kwargs["risk_config"].max_notional_per_trade == 5.0
+    restart_config = viewer_app_module.DATA_TASKS[task_id]["restart_config"]
+    assert restart_config["max_notional_per_trade"] == 5.0
+    assert restart_config["max_leverage"] == 3.0
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_notional_per_trade", 0.0),
+        ("max_notional_per_trade", -1.0),
+        ("max_leverage", 0.0),
+        ("max_leverage", -2.5),
+    ],
+)
+def test_backtest_run_signals_rejects_nonpositive_leverage_fields(
+    viewer_client, field, value
+):
+    """#240: leverage declarations are validated at the boundary — a
+    non-positive or non-finite value is a 400, never a silently ignored
+    field."""
+    response = viewer_client.post(
+        "/api/backtests/run-signals",
+        json=_leverage_replay_payload(**{field: value}),
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_backtest_run_signals_rejects_nonfinite_leverage_field(viewer_client):
+    """#240: a NaN leverage declaration parses as a float but fails the
+    finite check — still a 400."""
+    body = json.dumps(_leverage_replay_payload(max_leverage=0.0))
+    body = body.replace('"max_leverage": 0.0', '"max_leverage": NaN')
+    response = viewer_client.post(
+        "/api/backtests/run-signals",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_backtest_run_accepts_position_pct_above_one(viewer_client, monkeypatch, tmp_path):
+    """#240: BacktestRunRequest.max_position_pct > 1 is accepted (the le=1.0
+    bound was lifted for leverage) and forwarded to the engine command,
+    which bounds it by max_leverage — 1x when unset."""
+    import viewer.main as viewer_app_module
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "demo_strategy.py").write_text(
+        "class DemoStrategy:\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(
+        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
+    )
+
+    captured_cmd: list[str] = []
+    saved_line = json.dumps({"message": f"Saved to: {tmp_path}/out.trades.json"}) + "\n"
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
+        return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
+
+    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy.py",
+            "engine": "native",
+            "symbols": ["AAPL"],
+            "timeframe": "1d",
+            "capital": 100000,
+            "max_position_pct": 5.0,
+            "max_leverage": 3.0,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    assert "--max-position-pct" in captured_cmd
+    assert "5.0" in captured_cmd[captured_cmd.index("--max-position-pct") + 1]
+    assert "--max-leverage" in captured_cmd
+    assert "3.0" in captured_cmd[captured_cmd.index("--max-leverage") + 1]
+
+
+def test_data_download_rejects_start_after_last_complete_day(viewer_client):
+    """A Dukascopy start beyond the last complete UTC day can never be
+    served; the API refuses it with a clear 400 (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    future_start = (
+        dukascopy_pipeline.last_complete_utc_day() + timedelta(days=2)
+    ).isoformat()
+    resp = viewer_client.post(
+        "/api/data/download",
+        json={
+            "source": "dukascopy",
+            "symbols": "EURUSD",
+            "timeframes": "h1",
+            "start": future_start,
+        },
+    )
+
+    assert resp.status_code == 400
+    message = resp.json().get("detail", "")
+    assert "last complete UTC day" in message
+
+
+def test_data_download_clamps_end_to_last_complete_day(viewer_client, monkeypatch):
+    """An end at today or later is clamped to the last complete UTC day in
+    the spawned pipeline command instead of failing the run on unpublished
+    bars (#488)."""
+    import viewer.main as viewer_app_module
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+
+    captured: dict[str, object] = {}
+
+    def fake_start(task_id: str, cmd: list[str], **kwargs) -> dict:
+        captured["cmd"] = cmd
+        return {"task_id": task_id, "status": "starting"}
+
+    monkeypatch.setattr(viewer_app_module, "_LEGACY_START_DATA_TASK", fake_start)
+
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    today = last_complete + timedelta(days=1)
+    for end in (today.isoformat(), (today + timedelta(days=30)).isoformat()):
+        resp = viewer_client.post(
+            "/api/data/download",
+            json={
+                "source": "dukascopy",
+                "symbols": "EURUSD",
+                "timeframes": "h1",
+                "start": "2026-01-01",
+                "end": end,
+            },
+        )
+        assert resp.status_code == 200
+        cmd = captured["cmd"]
+        # Inclusive last-complete day -> exclusive bound is the next day.
+        expected_exclusive = (
+            last_complete + timedelta(days=1)
+        ).isoformat()
+        assert cmd[cmd.index("--end") + 1] == expected_exclusive
+
+
+def test_collect_dukascopy_genesis_resolves_alias_symbols():
+    """``_collect_dukascopy_genesis`` must resolve legacy spellings against
+    the canonical-keyed index or coverage silently reports unavailable
+    (#488)."""
+    import viewer.main as viewer_app_module
+
+    genesis_index = {
+        "NAS100": {"h1": "2015-01-01", "d1": "2015-01-01"},
+        "EURUSD": {"h1": "2003-05-04"},
+    }
+    coverage = viewer_app_module._collect_dukascopy_genesis(
+        genesis_index, symbols=["US100", "EURUSD"], timeframes=["h1"]
+    )
+
+    assert coverage["US100"]["h1"]["available"] is True
+    assert coverage["US100"]["h1"]["start"] == "2015-01-01"
+    assert coverage["EURUSD"]["h1"]["available"] is True
+
+
+def test_run_backtest_canonicalizes_alias_symbols(viewer_client, monkeypatch, tmp_path):
+    """``/api/backtests/run`` must canonicalize Dukascopy alias spellings so
+    ``["US100", "NAS100"]`` runs once on the NAS100 dataset, not twice
+    (#488)."""
+    import viewer.main as viewer_app_module
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "demo_strategy.py").write_text(
+        "class DemoStrategy:\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(viewer_app_module, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module.legacy_viewer, "STRATEGIES_DIR", strategies_dir)
+    monkeypatch.setattr(viewer_app_module, "_dolthub_pull", lambda: None)
+    monkeypatch.setattr(
+        viewer_app_module, "_ensure_backtest_data_availability", lambda **kwargs: []
+    )
+
+    captured_cmd: list[str] = []
+    saved_line = json.dumps({"message": f"Saved to: {tmp_path}/out.trades.json"}) + "\n"
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured_cmd.extend(cmd)
+        return _ImmediateExitProc([saved_line, "PROGRESS:100.00:Completed\n"])
+
+    monkeypatch.setattr(viewer_app_module.subprocess, "Popen", fake_popen)
+
+    response = viewer_client.post(
+        "/api/backtests/run",
+        json={
+            "strategy": "demo_strategy.py",
+            "engine": "native",
+            "symbols": ["US100", "NAS100"],
+            "timeframe": "1d",
+            "capital": 100000,
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = _wait_for_viewer_task(viewer_app_module, task_id)
+    assert task["status"] == "completed", task.get("error")
+    symbols_idx = captured_cmd.index("--symbols")
+    # Everything after --symbols up to the next flag is the symbol list.
+    symbol_args = []
+    for arg in captured_cmd[symbols_idx + 1 :]:
+        if arg.startswith("--"):
+            break
+        symbol_args.append(arg)
+    assert symbol_args == ["NAS100"]
+
+
+def test_recovery_engine_set_excludes_removed_vectorbt():
+    """#484: stored engine="vectorbt" recovery specs must refuse, not run."""
+    import viewer.main as viewer_app_module
+
+    assert "vectorbt" not in viewer_app_module._RECOVERY_BACKTEST_ENGINES
+
+
+def _multi_source_etf_catalog(tmp_path: Path, *, segment_provenance: bool) -> dict:
+    """SPY held as equity by dolthub and etf by yfinance at 1d (#514)."""
+    base = tmp_path / "ohlcv"
+
+    def entry(source: str, asset_class: str, start: str, end: str, rows: int) -> dict:
+        path = base / source / "SPY" / "SPY_D1.parquet"
+        segment = {
+            "path": str(path),
+            "start": start,
+            "end": end,
+            "rows": rows,
+            "size_bytes": 100,
+        }
+        if segment_provenance:
+            segment["source"] = source
+            segment["asset_class"] = asset_class
+        return {
+            "symbol": "SPY",
+            "timeframe": "1d",
+            "source": source,
+            "asset_class": asset_class,
+            "path": str(path),
+            "files": [str(path)],
+            "start": start,
+            "end": end,
+            "row_count": rows,
+            "size_bytes": 100,
+            "segments": [segment],
+        }
+
+    return {
+        "ohlcv": [
+            entry("dolthub", "equity", "2011-01-03", "2026-03-02", 3816),
+            entry("yfinance", "etf", "2016-01-04", "2024-12-30", 2263),
+        ]
+    }
+
+
+def test_data_multi_source_etf_lands_in_etfs_with_per_source_details(
+    viewer_client, tmp_path
+):
+    """#514: a symbol held as equity by one source and etf by another must
+    categorise as an ETF (asset class wins over the merged 'mixed' label)
+    and list every source with its own range/rows/path — not 'Mixed'/Other."""
+    (tmp_path / "catalog.json").write_text(
+        json.dumps(_multi_source_etf_catalog(tmp_path, segment_provenance=True))
+    )
+
+    overview_resp = viewer_client.get("/api/data/overview")
+    assert overview_resp.status_code == 200
+    categories = {
+        category["name"]: category
+        for category in overview_resp.json()["categories"]
+    }
+    assert categories["ETFs"]["symbol_count"] == 1
+    assert "Equities" not in categories
+    assert "Other" not in categories
+
+    details_resp = viewer_client.get("/api/data/category/ETFs")
+    assert details_resp.status_code == 200
+    symbols = details_resp.json()["symbols"]
+    assert len(symbols) == 1
+    entry = symbols[0]
+    assert entry["symbol"] == "SPY"
+    assert entry["asset_class"] == "etf"
+    assert entry["asset_classes"] == ["equity", "etf"]
+    assert entry["sources"] == ["dolthub", "yfinance"]
+
+    details = {d["source"]: d for d in entry["source_details"]}
+    assert set(details) == {"dolthub", "yfinance"}
+    assert details["dolthub"]["start"] == "2011-01-03"
+    assert details["dolthub"]["end"] == "2026-03-02"
+    assert details["dolthub"]["rows"] == 3816
+    assert details["dolthub"]["path"].endswith("ohlcv/dolthub/SPY/SPY_D1.parquet")
+    assert details["yfinance"]["start"] == "2016-01-04"
+    assert details["yfinance"]["end"] == "2024-12-30"
+    assert details["yfinance"]["rows"] == 2263
+    # Per-source asset class comes from each segment's provenance (#514).
+    assert details["dolthub"]["asset_class"] == "equity"
+    assert details["yfinance"]["asset_class"] == "etf"
+
+
+def test_data_multi_source_details_resolve_source_from_store_path(
+    viewer_client, tmp_path
+):
+    """#514: catalogs written before segments carried provenance still get
+    per-source details — the store layout ``ohlcv/<source>/...`` supplies
+    the source when the segment record does not."""
+    (tmp_path / "catalog.json").write_text(
+        json.dumps(_multi_source_etf_catalog(tmp_path, segment_provenance=False))
+    )
+
+    details_resp = viewer_client.get("/api/data/category/ETFs")
+    assert details_resp.status_code == 200
+    entry = details_resp.json()["symbols"][0]
+    assert entry["asset_class"] == "etf"
+    details = {d["source"]: d for d in entry["source_details"]}
+    assert set(details) == {"dolthub", "yfinance"}
+    assert details["dolthub"]["rows"] == 3816
+    assert details["yfinance"]["rows"] == 2263
+
+
+def test_data_dolthub_repos_category_omits_pending_range(viewer_client, tmp_path):
+    """#514: Dolthub Repos carries no bar dates, so the overview must not
+    imply a pending range — start/end stay null for the UI to render '—'."""
+    (tmp_path / "dolthub" / "stocks").mkdir(parents=True)
+    payload = viewer_client.get("/api/data/overview")
+    assert payload.status_code == 200
+    categories = {
+        category["name"]: category
+        for category in payload.json()["categories"]
+    }
+    assert "Dolthub Repos" in categories
+    assert categories["Dolthub Repos"]["start"] is None
+    assert categories["Dolthub Repos"]["end"] is None
+
+
+def test_preferred_asset_class_demotes_generic_equity_labels() -> None:
+    """#514 pre-mortem: an asset class missing from the preference list still
+    beats a generic equity label when a symbol merges across sources. The
+    non-generic pick must not just be the alphabetical first — "futures"
+    sorts after "equity", so this also pins the demotion itself."""
+    import viewer.main as viewer_app_module
+
+    assert viewer_app_module._preferred_asset_class(["equity", "etf"]) == "etf"  # noqa: SLF001
+    assert viewer_app_module._preferred_asset_class(["equity", "bond"]) == "bond"  # noqa: SLF001
+    assert viewer_app_module._preferred_asset_class(["equity", "futures"]) == "futures"  # noqa: SLF001
+    assert (
+        viewer_app_module._preferred_asset_class(["equity", "stock"]) == "equity"  # noqa: SLF001
+    )
+    assert viewer_app_module._preferred_asset_class([]) == ""  # noqa: SLF001
+
+
+def test_data_merge_sentinel_never_surfaces_in_details_or_classes(
+    viewer_client, tmp_path
+):
+    """#514 mutation gap: a catalog carrying the literal ``"mixed"`` sentinel
+    (legacy or hand-edited) must not leak it into ``sources``,
+    ``asset_classes`` or ``source_details`` — the sentinel means "several
+    values", not a value. The top-level ``source`` field keeps the sentinel
+    by contract (the frontend documents it as synthetic)."""
+    base = tmp_path / "ohlcv"
+
+    def entry(
+        source: str, asset_class: str, seg_source: str, start: str, end: str, rows: int
+    ) -> dict:
+        path = base / source / "SPY" / "SPY_D1.parquet"
+        return {
+            "symbol": "SPY",
+            "timeframe": "1d",
+            "source": "mixed",
+            "asset_class": "mixed",
+            "asset_classes": ["mixed", asset_class],
+            "sources": ["mixed", source],
+            "path": str(path),
+            "files": [str(path)],
+            "start": start,
+            "end": end,
+            "row_count": rows,
+            "size_bytes": 100,
+            "segments": [
+                {
+                    "path": str(path),
+                    "source": seg_source,
+                    "asset_class": asset_class,
+                    "start": start,
+                    "end": end,
+                    "rows": rows,
+                    "size_bytes": 100,
+                }
+            ],
+        }
+
+    catalog = {
+        "ohlcv": [
+            entry("dolthub", "equity", "dolthub", "2011-01-03", "2026-03-02", 3816),
+            # Sentinel on the segment too: the store path must supply
+            # "yfinance" via the parse fallback.
+            entry("yfinance", "etf", "mixed", "2016-01-04", "2024-12-30", 2263),
+        ]
+    }
+    (tmp_path / "catalog.json").write_text(json.dumps(catalog))
+
+    details_resp = viewer_client.get("/api/data/category/ETFs")
+    assert details_resp.status_code == 200
+    symbols = details_resp.json()["symbols"]
+    assert len(symbols) == 1
+    entry = symbols[0]
+    assert entry["asset_class"] == "etf"
+    assert entry["asset_classes"] == ["equity", "etf"]
+    assert entry["sources"] == ["dolthub", "yfinance"]
+
+    details = {d["source"]: d for d in entry["source_details"]}
+    assert set(details) == {"dolthub", "yfinance"}
+    for detail in details.values():
+        assert detail.get("asset_class") != "mixed"
+
+
+def test_merge_sentinel_in_asset_classes_never_becomes_the_class() -> None:
+    """#514 mutation gap: a legacy or hand-edited catalog can carry the literal
+    ``"mixed"`` sentinel inside ``asset_classes``. It must be filtered before
+    the preference vote, or ``"mixed"`` itself would surface as the entry's
+    asset class (it is neither a preferred nor a generic-equity label, so it
+    would win the non-generic fallback)."""
+    import viewer.main as viewer_app_module
+
+    payload = viewer_app_module._aggregate_ohlcv_entry_payload(  # noqa: SLF001
+        {
+            "symbol": "SPY",
+            "timeframe": "1d",
+            "source": "mixed",
+            "asset_class": "mixed",
+            "asset_classes": ["mixed"],
+            "path": "/data/ohlcv/dolthub/SPY/SPY_D1.parquet",
+        }
+    )
+    assert payload.get("asset_class") != "mixed"

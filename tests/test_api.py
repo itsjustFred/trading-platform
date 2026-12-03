@@ -7,8 +7,6 @@ test instead of silently skipping the assertions (Cleanup 17-B, tests-a C1).
 
 from __future__ import annotations
 
-import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -22,9 +20,6 @@ from shared.models import (
     TradeExit,
 )
 from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, load_strategy_meta
-
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
 
 SEED_BACKTEST_ID = "seed-example-sma-20240101"
 
@@ -41,9 +36,8 @@ def _seed_benchmark_ohlcv(data_dir: Path) -> None:
     import pandas as pd
 
     import viewer.core as viewer_core
+    from shared import ohlcv_store
 
-    symbol_dir = data_dir / "ohlcv" / "AAPL"
-    symbol_dir.mkdir(parents=True, exist_ok=True)
     frame = pd.DataFrame(
         {
             "timestamp": pd.date_range("2024-01-01", periods=30, freq="1D", tz="UTC"),
@@ -54,7 +48,9 @@ def _seed_benchmark_ohlcv(data_dir: Path) -> None:
             "volume": 1000.0,
         }
     )
-    frame.to_parquet(symbol_dir / "1d.parquet", index=False)
+    ohlcv_store.write_frame(
+        data_dir, "test_source", "AAPL", "1d", frame, asset_class="equity"
+    )
     with viewer_core._OHLCV_DF_CACHE_LOCK:
         viewer_core._OHLCV_DF_CACHE.pop(("AAPL", "1d"), None)
 
@@ -111,6 +107,7 @@ def isolated_viewer(monkeypatch, tmp_path):
     """
     import shared.database as database
     import viewer.main as viewer_main_module
+    import viewer.state as state_module
 
     legacy_module = viewer_main_module.legacy_viewer
 
@@ -136,12 +133,12 @@ def isolated_viewer(monkeypatch, tmp_path):
     result.save(backtests_dir / f"{SEED_BACKTEST_ID}.trades.json")
     database.save_result_to_sqlite(result)
     _seed_benchmark_ohlcv(tmp_path)
-    viewer_main_module._BACKTEST_META_CACHE.clear()
+    state_module._BACKTEST_META_CACHE.clear()
 
     yield viewer_main_module
 
     engine.dispose()
-    viewer_main_module._BACKTEST_META_CACHE.clear()
+    state_module._BACKTEST_META_CACHE.clear()
     # The seeded AAPL parquet must not leak into other test modules through
     # the legacy viewer's per-(symbol, timeframe) frame cache.
     import viewer.core as viewer_core_teardown

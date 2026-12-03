@@ -28,7 +28,9 @@ STATE_PATH = MATRIX_DIR / "queue_state.json"
 LOCK_PATH = MATRIX_DIR / "queue.lock"
 MAX_WORKERS = os.environ.get("MATRIX_MAX_WORKERS", "2")
 TIMEOUT_SECONDS = os.environ.get("MATRIX_TIMEOUT_SECONDS", "3600")
-ENGINE = os.environ.get("MATRIX_ENGINE", "vectorbt")
+# #318 / ADR 0001 + #484: the native engine is the single strategy engine;
+# MATRIX_ENGINE remains as an explicit override for the frozen adapters.
+ENGINE = os.environ.get("MATRIX_ENGINE", "native").strip().lower()
 
 _LOCK_HANDLE = None
 
@@ -55,11 +57,46 @@ def strategy_slugs() -> list[str]:
     return sorted(dict.fromkeys(slugs))
 
 
+def engine_excluded_strategies(
+    strategies_dir: Path | None = None,
+) -> dict[str, str]:
+    """slug -> reason for strategies the configured ENGINE cannot run faithfully.
+
+    The dead-key set (``VECTORBT_ONLY_SIGNAL_KEYS``) is currently empty:
+    ``entry_stop`` stop-entry fills are honoured by the native engine since
+    #525, so every shipped strategy is queueable. ``atr*`` sizing keys are
+    NOT excluded either: the native engine sizes risk from them exactly like
+    the removed vectorbt adapter did. The exclusion machinery stays so a
+    future engine-unsupported signal key is refused loudly instead of
+    producing results dressed up as faithful.
+    """
+    _ensure_repo_on_path()
+    from shared.strategy_registry import (
+        engine_dead_signal_keys_for_path,
+        iter_strategy_files,
+        strategy_slug_for_path,
+    )
+
+    strategies_dir = strategies_dir or REPO / "strategies"
+    excluded: dict[str, str] = {}
+    for path in iter_strategy_files(strategies_dir):
+        if path.name.endswith("_context.py"):
+            continue
+        slug = strategy_slug_for_path(path, strategies_dir)
+        dead_keys = engine_dead_signal_keys_for_path(path)
+        if dead_keys:
+            excluded[slug] = (
+                f"emits engine-unsupported signal key(s) {sorted(dead_keys)}; "
+                f"engine {ENGINE!r} cannot execute them"
+            )
+    return excluded
+
+
 def load_state() -> dict:
     if STATE_PATH.exists():
         try:
             return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception:  # noqa: S110 - corrupt state file falls back to a fresh state
             pass
     return {
         "started_at": now_iso(),
@@ -141,8 +178,24 @@ def grid_summary(strategy: str) -> dict | None:
 
 
 def refresh_strategy_states(state: dict) -> None:
+    excluded = engine_excluded_strategies()
     rows = []
     for slug in strategy_slugs():
+        if slug in excluded:
+            rows.append(
+                {
+                    "strategy": slug,
+                    "status": "excluded",
+                    "error": excluded[slug],
+                    "ok": 0,
+                    "failed": 0,
+                    "skipped_existing": 0,
+                    "requested": 0,
+                    "trades": 0,
+                    "updated_at": now_iso(),
+                }
+            )
+            continue
         summary = grid_summary(slug)
         existing = next(
             (row for row in state.get("strategies", []) if row.get("strategy") == slug),
@@ -207,6 +260,16 @@ def next_pending_strategy(state: dict) -> str | None:
 def run_strategy(slug: str) -> dict:
     """Run one strategy matrix cell in a subprocess and return its result payload."""
     _ensure_repo_on_path()
+    excluded_reason = engine_excluded_strategies().get(slug)
+    if excluded_reason is not None:
+        return {
+            "strategy": slug,
+            "status": "failed",
+            "returncode": None,
+            "started_at": now_iso(),
+            "finished_at": now_iso(),
+            "error": excluded_reason,
+        }
     from runner.agent_process import build_backtest_child_env
 
     cmd = [
@@ -231,6 +294,7 @@ def run_strategy(slug: str) -> dict:
     try:
         proc = subprocess.run(
             cmd,
+            check=False,
             cwd=REPO,
             text=True,
             stdout=subprocess.PIPE,
@@ -266,13 +330,35 @@ def run_strategy(slug: str) -> dict:
         }
 
 
+def _validate_engine() -> None:
+    """Fail fast on an unknown MATRIX_ENGINE instead of mid-queue (#484)."""
+    _ensure_repo_on_path()
+    from shared.constants import VALID_ENGINES
+
+    if ENGINE not in VALID_ENGINES:
+        raise SystemExit(
+            f"MATRIX_ENGINE={ENGINE!r} is not a valid engine "
+            f"(valid: {', '.join(VALID_ENGINES)})"
+        )
+
+
 def main() -> int:
+    _validate_engine()
     if not acquire_lock():
         print("Matrix queue: another session is already running; skipping this tick.")
         return 0
 
     ran_any = False
     try:
+        excluded = engine_excluded_strategies()
+        if excluded:
+            print(
+                f"Matrix queue: ENGINE={ENGINE}; refusing to queue strategies "
+                "that no remaining engine can run faithfully "
+                "(#318/#484) — every engine ignores these signal keys:"
+            )
+            for slug, reason in sorted(excluded.items()):
+                print(f"  - {slug}: {reason}")
         while True:
             state = load_state()
             refresh_strategy_states(state)
@@ -310,6 +396,7 @@ def render_state(state: dict) -> str:
     failed = sum(1 for r in rows if r.get("status") == "failed")
     partial = sum(1 for r in rows if r.get("status") == "partial")
     pending = sum(1 for r in rows if r.get("status") == "pending")
+    excluded = sum(1 for r in rows if r.get("status") == "excluded")
     trades = sum(int(r.get("trades", 0)) for r in rows)
     cells_ok = sum(int(r.get("ok", 0)) for r in rows)
     cells_total = sum(int(r.get("requested", 0)) for r in rows)
@@ -323,7 +410,7 @@ def render_state(state: dict) -> str:
         f"Output: `{MATRIX_DIR}`",
         (
             f"Strategy progress: `{done}/{len(rows)}` done · failed `{failed}` · "
-            f"partial `{partial}` · pending `{pending}`"
+            f"partial `{partial}` · pending `{pending}` · excluded `{excluded}`"
         ),
         f"Cells: `{cells_ok}/{cells_total}` ok · Trade JSONs: `{trades}`",
         f"Current/last: `{current}`",
@@ -336,6 +423,8 @@ def render_state(state: dict) -> str:
             emoji = "✅"
         elif status == "failed":
             emoji = "❌"
+        elif status == "excluded":
+            emoji = "🚫"
         elif status == "partial":
             emoji = "⚠️"
         else:
@@ -343,6 +432,8 @@ def render_state(state: dict) -> str:
         suffix = f" · {r.get('trades', 0)} trades"
         if r.get("status") == "done":
             suffix += f" · {r.get('ok', 0)}/{r.get('requested', 0)} ok"
+        elif r.get("status") == "excluded" and r.get("error"):
+            suffix += f" · {r['error']}"
         lines.append(f"- {emoji} `{r.get('strategy')}` — {r.get('status')}{suffix}")
     return "\n".join(lines)
 

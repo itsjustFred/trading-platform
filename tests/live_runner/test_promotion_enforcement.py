@@ -4,17 +4,24 @@ Per point: a non-promoted deployment on real money is refused with a clear
 error, a promoted one passes, paper/demo passes without promotion, and an
 account whose type is unknown is treated as real money. The existing demo-only
 block is additionally pinned to still refuse real money for promoted code.
+
+The cTrader top-N deploy gets its own section (#261): `activate` there arms the
+rows it creates, with none of the activate path's fresh broker re-verification,
+so a non-demo account gets PAUSED rows that the response and the log name.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from textwrap import dedent
-from typing import Any
+from types import ModuleType
+from typing import Any, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,6 +33,7 @@ from live_runner.preflight import run_live_preflight
 from runner.promotion_gate import StrategyNotPromotedError
 from shared.models import LiveAccountConfig, LiveSignal
 from tests.test_promotion_gate import (
+    EVIDENCE_SUBDIR,
     STRATEGY_NAME,
     make_signal_bots_root,
     promote_ramjet_bot,
@@ -197,6 +205,9 @@ class _Adapter(BaseLiveAdapter):
     async def get_positions(self) -> list[dict[str, Any]]:
         return list(self.positions)
 
+    async def get_used_margin(self) -> float | None:
+        return 0.0
+
     async def get_pip_value(self, symbol: str):
         # #146: sizing needs a trusted broker pip value for entries.
         from live_runner.base_adapter import LivePipValue
@@ -253,6 +264,19 @@ def test_daemon_refuses_a_promoted_strategy_after_a_file_change(strategies_dir: 
     path.write_bytes(path.read_bytes() + b"\n")
     adapter = _Adapter(demo=False)
     with pytest.raises(StrategyNotPromotedError, match="changed"):
+        _submit(adapter)
+
+
+def test_daemon_refuses_a_promoted_strategy_after_an_evidence_change(
+    strategies_dir: Path, tmp_path: Path
+) -> None:
+    """The re-check opens the evidence files, so every enforcement point inherits it (#260)."""
+    evidence_dir = tmp_path / EVIDENCE_SUBDIR
+    promote_strategy_file(strategies_dir, evidence_dir=evidence_dir)
+    result = evidence_dir / "opt-1.json"
+    result.write_text(result.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    adapter = _Adapter(demo=False)
+    with pytest.raises(StrategyNotPromotedError, match="changed after the promotion"):
         _submit(adapter)
 
 
@@ -340,14 +364,16 @@ def _discovery(monkeypatch: pytest.MonkeyPatch, viewer, accounts: Any) -> None:
 def test_viewer_broker_reported_demo_flag_fails_closed(
     monkeypatch: pytest.MonkeyPatch, accounts: Any, expected: bool | None
 ) -> None:
+    import viewer.live_control as live_control
     import viewer.main as viewer
 
     _discovery(monkeypatch, viewer, accounts)
-    assert asyncio.run(viewer._broker_reported_demo_flag("a")) is expected
+    assert asyncio.run(live_control.broker_reported_demo_flag("a")) is expected
 
 
 def test_viewer_broker_verdict_is_fresh_not_the_30s_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """A broker that reclassifies the account must be seen at once, not after the cache TTL."""
+    import viewer.live_control as live_control
     import viewer.main as viewer
 
     answers = [[{"id": "a", "is_demo": True, "is_demo_asserted": True}]]
@@ -356,10 +382,16 @@ def test_viewer_broker_verdict_is_fresh_not_the_30s_cache(monkeypatch: pytest.Mo
     viewer._cached_live_accounts_payload(force_refresh=True)
 
     answers[0] = [{"id": "a", "is_demo": False, "is_demo_asserted": True}]
-    assert asyncio.run(viewer._broker_reported_demo_flag("a")) is False
+    assert asyncio.run(live_control.broker_reported_demo_flag("a")) is False
 
 
-def _top_n(monkeypatch: pytest.MonkeyPatch, *, is_demo: bool | None, dry_run: bool = True):
+def _top_n(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    is_demo: bool | None,
+    dry_run: bool = True,
+    activate: bool = False,
+):
     import viewer.main as viewer
 
     monkeypatch.setattr(viewer, "_seed_default_live_accounts", lambda: None)
@@ -393,7 +425,8 @@ def _top_n(monkeypatch: pytest.MonkeyPatch, *, is_demo: bool | None, dry_run: bo
     created: list[Any] = []
     monkeypatch.setattr(viewer, "create_live_deployment", lambda d: created.append(d) or d)
     response = TestClient(viewer.app).post(
-        "/api/live/deployments/ctrader/top5", json={"dry_run": dry_run}
+        "/api/live/deployments/ctrader/top5",
+        json={"dry_run": dry_run, "activate": activate},
     )
     return response, created
 
@@ -428,6 +461,116 @@ def test_viewer_top_n_dry_run_accepts_a_promoted_strategy_on_real_money(
     assert response.status_code == 200, response.text
 
 
+# --------------------------------------------------------------------------- #
+# Viewer: cTrader top-N `activate` never arms a non-demo account (#261)
+# --------------------------------------------------------------------------- #
+
+
+def test_viewer_top_n_activate_creates_paused_on_real_money(
+    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#261: the broker reporting a live account is a refuse-to-arm answer."""
+    promote_strategy_file(strategies_dir)
+    response, created = _top_n(monkeypatch, is_demo=False, dry_run=False, activate=True)
+    assert response.status_code == 200, response.text
+    assert [deployment.status for deployment in created] == ["PAUSED"]
+    [paused] = response.json()["paused_as_real_money"]
+    assert paused["strategy_name"] == STRATEGY_NAME
+    assert paused["account_id"] == "ct-1"
+    assert "non-demo" in paused["reason"]
+
+
+def test_viewer_top_n_activate_creates_paused_on_an_unknown_account(
+    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#261: an unanswered demo question fails closed, like the daemon's block."""
+    promote_strategy_file(strategies_dir)
+    response, created = _top_n(monkeypatch, is_demo=None, dry_run=False, activate=True)
+    assert response.status_code == 200, response.text
+    assert [deployment.status for deployment in created] == ["PAUSED"]
+    [paused] = response.json()["paused_as_real_money"]
+    assert paused["account_id"] == "ct-1"
+    assert "demo" in paused["reason"]
+
+
+@contextmanager
+def _viewer_log_records(viewer: ModuleType) -> Iterator[list[logging.LogRecord]]:
+    """Capture exactly what the viewer logger emits, and restore it afterwards.
+
+    The service loggers do not propagate (``shared.logging.get_logger``), so a
+    handler hung on the root logger - caplog's - sees nothing. One dedicated
+    handler on the viewer logger itself is both the accurate way to observe them
+    and immune to whatever handlers a session has already left around.
+    """
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Capture()
+    viewer.logger.addHandler(handler)
+    try:
+        yield records
+    finally:
+        viewer.logger.removeHandler(handler)
+
+
+def test_viewer_top_n_pause_on_real_money_is_logged_with_the_reason(
+    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#261: the operator is told, in the log as well as in the response."""
+    import viewer.main as viewer
+
+    promote_strategy_file(strategies_dir)
+    with _viewer_log_records(viewer) as records:
+        response, created = _top_n(monkeypatch, is_demo=False, dry_run=False, activate=True)
+    assert response.status_code == 200, response.text
+    assert [deployment.status for deployment in created] == ["PAUSED"]
+    [record] = [item for item in records if "PAUSED instead of ACTIVE" in item.getMessage()]
+    assert record.levelname == "WARNING"
+    assert STRATEGY_NAME in record.getMessage()
+    assert "live (non-demo)" in record.getMessage()
+    assert record.data["paused"][0]["account_id"] == "ct-1"
+
+
+def test_viewer_top_n_dry_run_reports_paused_not_active_for_real_money(
+    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preview must not show a deployment an `activate` would not get (#261)."""
+    promote_strategy_file(strategies_dir)
+    response, created = _top_n(monkeypatch, is_demo=False, dry_run=True, activate=True)
+    assert response.status_code == 200, response.text
+    assert created == []
+    assert response.json()["deployments"][0]["status"] == "PAUSED"
+
+
+def test_viewer_top_n_activate_creates_active_on_demo(
+    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#261: the demo path is unchanged - an activate on demo still arms it."""
+    import viewer.main as viewer
+
+    with _viewer_log_records(viewer) as records:
+        response, created = _top_n(monkeypatch, is_demo=True, dry_run=False, activate=True)
+    assert response.status_code == 200, response.text
+    assert [deployment.status for deployment in created] == ["ACTIVE"]
+    assert response.json()["paused_as_real_money"] == []
+    # ...and nothing claims a pause that did not happen.
+    assert not [item for item in records if "PAUSED instead of ACTIVE" in item.getMessage()]
+
+
+def test_viewer_top_n_without_activate_reports_nothing_paused(
+    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#261: nothing is reported as paused when PAUSED was requested already."""
+    promote_strategy_file(strategies_dir)
+    response, created = _top_n(monkeypatch, is_demo=False, dry_run=False, activate=False)
+    assert response.status_code == 200, response.text
+    assert [deployment.status for deployment in created] == ["PAUSED"]
+    assert response.json()["paused_as_real_money"] == []
+
+
 def _create(
     monkeypatch: pytest.MonkeyPatch,
     discovery: Any,
@@ -435,7 +578,7 @@ def _create(
     settings: dict | None = None,
     signal_processor: str | None = None,
 ):
-    """POST /api/live/deployments for an Alpaca Discord deployment of STRATEGY_NAME."""
+    """POST /api/live/deployments for an internal Alpaca deployment of STRATEGY_NAME."""
     import viewer.main as viewer
     from shared.models import Service, ServiceStatus, ServiceType
 
@@ -478,10 +621,8 @@ def _create(
             "account_id": "acc-1",
             "symbols": ["AAPL"],
             "timeframe": "1h",
-            "signal_source_type": "discord",
-            "signal_source_id": STRATEGY_NAME,
+            "signal_source_type": "internal",
             "signal_config": {
-                "channel_id": "1431465140905185452",
                 **({"signal_processor": signal_processor} if signal_processor else {}),
             },
             "settings": settings or {},
@@ -526,18 +667,7 @@ def test_viewer_create_accepts_a_promoted_signal_bot_on_real_money(
     assert len(created) == 1
 
 
-def test_viewer_create_refuses_a_discord_deployment_without_a_processor_on_real_money(
-    strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The raw channel signal is traded, not the same-named strategy file (#165)."""
-    promote_strategy_file(strategies_dir)
-    response, created = _create(monkeypatch, _LIVE, settings={"risk_per_trade_pct": 0.01})
-    assert response.status_code == 409, response.text
-    assert "raw channel signals" in response.json()["detail"]
-    assert created == []
-
-
-def _paused_discord_deployment(database_module, *, signal_processor: str | None = None) -> str:
+def _paused_internal_deployment(database_module, *, strategy_name: str = STRATEGY_NAME) -> str:
     database_module.ensure_live_account(
         "acc-1", "alpaca", is_demo=True, broker_login="PA3T0MQAGQ51"
     )
@@ -545,17 +675,15 @@ def _paused_discord_deployment(database_module, *, signal_processor: str | None 
     database_module.create_live_deployment(
         database_module.LiveDeploymentConfig(
             id=uuid.UUID(did),
-            strategy_name=STRATEGY_NAME,
+            strategy_name=strategy_name,
             account_id="acc-1",
             symbols=["AAPL"],
             timeframe="1h",
             status="PAUSED",
-            signal_source_type="discord",
-            signal_source="discord",
-            signal_config={
-                "channel_id": "1431465140905185452",
-                **({"signal_processor": signal_processor} if signal_processor else {}),
-            },
+            signal_source_type="internal",
+            signal_source="internal",
+            signal_config={},
+            settings={"internal_runner_enabled": True},
         )
     )
     return did
@@ -564,36 +692,44 @@ def _paused_discord_deployment(database_module, *, signal_processor: str | None 
 def _activate(monkeypatch: pytest.MonkeyPatch, did: str, *, broker_confirms_demo: bool):
     import viewer.main as viewer
 
-    async def _reverify(_account_id: str) -> bool:
+    broker_calls: list[str] = []
+
+    async def _reverify(account_id: str) -> bool:
+        broker_calls.append(account_id)
         return broker_confirms_demo
 
     monkeypatch.setattr(viewer, "_reverify_account_against_broker", _reverify)
-    return TestClient(viewer.app).put(
+    response = TestClient(viewer.app).put(
         f"/api/live/deployments/{did}/status",
         json={"status": "ACTIVE", "confirmation": {"confirmed_deployment_id": did}},
     )
+    return response, broker_calls
 
 
-def test_viewer_activation_on_demo_passes_without_promotion(
+def test_viewer_activation_of_an_internal_deployment_is_refused_before_the_broker(
+    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Internal has no viewer arm path (main's behaviour, kept by the Discord
+    removal): the 409 lands before the broker round-trip, so promotion and
+    demo state are never consulted."""
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    did = _paused_internal_deployment(database_module)
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=True)
+    assert response.status_code == 409, response.text
+    assert "no live evaluator" in response.json()["detail"]
+    assert broker_calls == []
+    assert database_module.get_live_deployment(did).status == "PAUSED"
+
+
+def test_viewer_activation_refusal_is_audited_without_broker_contact(
     strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database_module, _engine, _data_dir = isolated_db_sandbox
-    did = _paused_discord_deployment(database_module)
-    response = _activate(monkeypatch, did, broker_confirms_demo=True)
-    assert response.status_code == 200, response.text
-    assert database_module.get_live_deployment(did).status == "ACTIVE"
-
-
-def test_viewer_activation_on_unconfirmed_account_names_the_promotion_refusal(
-    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    database_module, _engine, _data_dir = isolated_db_sandbox
-    did = _paused_discord_deployment(database_module)
-    response = _activate(monkeypatch, did, broker_confirms_demo=False)
+    did = _paused_internal_deployment(database_module)
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=False)
     assert response.status_code == 409
-    detail = response.json()["detail"]
-    assert "refusing to activate" in detail
-    assert "Promotion gate refused" in detail
+    assert "no live evaluator" in response.json()["detail"]
+    assert broker_calls == []
     assert database_module.get_live_deployment(did).status == "PAUSED"
 
     from shared.database import list_live_control_audit
@@ -603,21 +739,23 @@ def test_viewer_activation_on_unconfirmed_account_names_the_promotion_refusal(
         for item in list_live_control_audit()
         if item.get("target_id") == did and not item.get("succeeded")
     ]
-    assert "Promotion gate refused" in entry["detail"]["promotion_gate"]
+    assert "no live evaluator" in entry["detail"]["reason"]
 
 
-def test_viewer_demo_only_block_still_refuses_a_promoted_signal_bot_on_real_money(
-    bots_root: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
+def test_viewer_activation_refusal_does_not_consult_promotion_state(
+    strategies_dir: Path, isolated_db_sandbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Promotion is necessary, not sufficient: the demo-only block stays (#165)."""
+    """Promotion is still enforced at create/top-N; on the arm path the source
+    gate fires first, so a promoted strategy changes nothing."""
     database_module, _engine, _data_dir = isolated_db_sandbox
-    promote_ramjet_bot()
-    did = _paused_discord_deployment(database_module, signal_processor="ramjet")
-    response = _activate(monkeypatch, did, broker_confirms_demo=False)
+    promote_strategy_file(strategies_dir)
+    did = _paused_internal_deployment(database_module)
+    response, broker_calls = _activate(monkeypatch, did, broker_confirms_demo=False)
     assert response.status_code == 409
     detail = response.json()["detail"]
-    assert "refusing to activate" in detail
+    assert "no live evaluator" in detail
     assert "Promotion gate" not in detail
+    assert broker_calls == []
     assert database_module.get_live_deployment(did).status == "PAUSED"
 
 
@@ -625,11 +763,17 @@ def test_viewer_activation_gate_uses_the_same_function(
     strategies_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The latent post-block check refuses real money on its own (no second copy)."""
-    import viewer.main as viewer
+    import viewer.live_control as live_control
 
     deployment = strategy_deployment()
-    assert viewer._promotion_gate_refusal(deployment, demo_flag=True) is None
-    assert "Promotion gate refused" in viewer._promotion_gate_refusal(deployment, demo_flag=None)
-    assert "Promotion gate refused" in viewer._promotion_gate_refusal(deployment, demo_flag=False)
+    assert live_control.promotion_gate_refusal(deployment, demo_flag=True) is None
+    assert (
+        "Promotion gate refused"
+        in live_control.promotion_gate_refusal(deployment, demo_flag=None)
+    )
+    assert (
+        "Promotion gate refused"
+        in live_control.promotion_gate_refusal(deployment, demo_flag=False)
+    )
     promote_strategy_file(strategies_dir)
-    assert viewer._promotion_gate_refusal(deployment, demo_flag=False) is None
+    assert live_control.promotion_gate_refusal(deployment, demo_flag=False) is None

@@ -42,9 +42,11 @@ from runner.backtest_grid import (
     run_backtest_grid,
 )
 from runner.engines.base import resolve_legacy_max_position_kwarg
+from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.slippage import assert_slippage_supported
 from shared.constants import DATA_DIR
 from shared.database import save_grid_result
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.strategy_registry import (
     StrategyEntry,
     find_strategy_entry,
@@ -74,7 +76,7 @@ def run_strategy_grid(
     timeframes: list[str],
     start: str,
     end: str,
-    engine_name: str = "vectorbt",
+    engine_name: str = "native",
     capital: float = 100_000.0,
     risk_per_trade_pct: float = 0.01,
     progress_callback: Callable[[float, str], None] | None = None,
@@ -114,6 +116,9 @@ def run_strategy_grid(
                     end_date=end,
                     initial_capital=capital,
                     risk_per_trade_pct=risk_per_trade_pct,
+                    # Frozen engines refuse next_open; declare the legacy
+                    # close fill they simulate so meta stays truthful.
+                    signal_exit_fill=default_signal_exit_fill_for_engine(getattr(engine, "name", "")),
                 )
                 result = engine.run(config, str(entry.file_path))
 
@@ -128,7 +133,7 @@ def run_strategy_grid(
                 # never read raw.
                 def _num_or_none(*keys: str) -> float | None:
                     for key in keys:
-                        value = stats.get(key)
+                        value = stats.get(key)  # noqa: B023 - helper is only called within this iteration
                         if value is None:
                             continue
                         try:
@@ -146,7 +151,8 @@ def run_strategy_grid(
                     "total_trades": _num_or_none("total_trades"),
                     "net_profit_pct": _derive_net_profit_pct(stats.get("total_return")),
                 }
-            except Exception as e:
+            except Exception as e:  # except-kind: loop-survival - error recorded in output
+                logger.exception("Matrix cell failed: %s/%s", symbol, timeframe)
                 results_matrix[symbol][timeframe] = {
                     "status": "error",
                     "error": str(e),
@@ -478,7 +484,7 @@ def run_backtest_matrix(
             continue
         try:
             meta = load_strategy_meta(path, strategies_dir)
-        except Exception as exc:
+        except Exception as exc:  # except-kind: loop-survival - meta failure recorded as skipped
             skipped_strategies.append(
                 {"strategy": slug, "status": "skipped_unavailable", "error": str(exc)}
             )
@@ -495,6 +501,13 @@ def run_backtest_matrix(
         )
     if not entries:
         raise ValueError("No matching strategies found")
+
+    # #130: fail fast when a declared slippage model cannot be honoured —
+    # each strategy may resolve to a different engine (``--engine`` empty
+    # means the strategy's own detected engine), and run_backtest_grid
+    # repeats the check per strategy as a second line of defence.
+    for entry in entries:
+        assert_slippage_supported(engine or entry.engine, params)
 
     all_rows: list[dict[str, Any]] = []
     all_daily_rows: list[dict[str, Any]] = []
@@ -575,7 +588,7 @@ def run_backtest_matrix(
                 entry = futures[future]
                 try:
                     handle_strategy_result(entry, future.result())
-                except Exception as exc:
+                except Exception as exc:  # except-kind: loop-survival - logged; failed row
                     logger.exception("Matrix strategy failed: %s", entry.slug)
                     all_rows.append(
                         {
@@ -593,7 +606,7 @@ def run_backtest_matrix(
             assert isinstance(entry, StrategyEntry)
             try:
                 handle_strategy_result(entry, _run_strategy_matrix_cell(**task))
-            except Exception as exc:
+            except Exception as exc:  # except-kind: loop-survival - logged; failed row
                 logger.exception("Matrix strategy failed: %s", entry.slug)
                 all_rows.append(
                     {
@@ -732,6 +745,7 @@ def main() -> None:
         "--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite"
     )
     args = parser.parse_args()
+    ensure_log_dir()
 
     summary = run_backtest_matrix(
         strategy_identifiers=args.strategy,

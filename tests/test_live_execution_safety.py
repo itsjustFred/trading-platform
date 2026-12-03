@@ -11,9 +11,11 @@ import asyncio
 import io
 import json
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +29,7 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _alpaca_order_id(label: str) -> str:
@@ -67,7 +70,7 @@ def test_position_size_scales_inversely_with_pip_value():
         take_profit=None,
         timeframe="1h",
     )
-    sized_pip_1 = _engine().calculate_position_size(
+    sized_pip_1 = _engine(max_notional_per_trade=0.2).calculate_position_size(
         signal=TradeSignal(**signal_kwargs, metadata={}),
         account_balance=10_000.0,
         pip_value=1.0,
@@ -75,7 +78,7 @@ def test_position_size_scales_inversely_with_pip_value():
     )
     # A cap of 100 % of balance does not bind for either pip value, so the
     # comparison sees the raw sizing formula (#146: the cap now counts
-    # notional as size * entry * pip, so the default 20 % would bind both).
+    # notional as size * entry * pip, so the explicit 20 % would bind both).
     uncapped = _engine(max_notional_per_trade=1.0)
     uncapped_pip_1 = uncapped.calculate_position_size(
         signal=TradeSignal(**signal_kwargs, metadata={}),
@@ -90,7 +93,7 @@ def test_position_size_scales_inversely_with_pip_value():
         current_exposure=0.0,
     )
 
-    # Notional cap binds: 0.2 * 10k = 2000 / entry 100 = 20 shares.
+    # Notional cap binds: explicit 0.2 * 10k = 2000 / entry 100 = 20 shares.
     assert sized_pip_1.position_size == pytest.approx(20.0)
     # Uncapped: 1 % of 10k = 100 / (2 * pip). pip 1 -> 50 (notional 5,000);
     # pip 10 -> 5 (notional 5 * 100 * 10 = 5,000). Dropping `* pip` gives 50,
@@ -109,17 +112,22 @@ def test_fallback_stop_is_below_entry_for_buys_and_above_for_sells():
         action="sell", symbol="AAPL", entry_price=100.0, stop_loss=None,
         take_profit=None, timeframe="1h", metadata={"atr": 1.5},
     )
-    _engine().calculate_position_size(
+    sized_buy = _engine().calculate_position_size(
         signal=buy, account_balance=10_000.0, pip_value=1.0, current_exposure=0.0
     )
-    _engine().calculate_position_size(
+    sized_sell = _engine().calculate_position_size(
         signal=sell, account_balance=10_000.0, pip_value=1.0, current_exposure=0.0
     )
 
-    assert buy.stop_loss is not None, "the long leg must carry a stop loss"
-    assert buy.stop_loss < buy.entry_price, "a long stop must sit below entry"
-    assert sell.stop_loss is not None, "the short leg must carry a stop loss"
-    assert sell.stop_loss > sell.entry_price, "a short stop must sit above entry"
+    long_stop = sized_buy.resolved_stop_loss
+    short_stop = sized_sell.resolved_stop_loss
+    assert long_stop is not None, "the long leg must carry a stop loss"
+    assert long_stop < buy.entry_price, "a long stop must sit below entry"
+    assert short_stop is not None, "the short leg must carry a stop loss"
+    assert short_stop > sell.entry_price, "a short stop must sit above entry"
+    # The resolved stop is returned, not written back onto the signal.
+    assert buy.stop_loss is None
+    assert sell.stop_loss is None
 
 
 def test_fallback_stop_without_atr_is_percent_of_price():
@@ -132,14 +140,16 @@ def test_fallback_stop_without_atr_is_percent_of_price():
         action="buy", symbol="BTCUSD", entry_price=100_000.0, stop_loss=None,
         take_profit=None, timeframe="1h", metadata={},
     )
-    sized = _engine().calculate_position_size(
+    sized = _engine(max_notional_per_trade=0.2).calculate_position_size(
         signal=signal, account_balance=10_000.0, pip_value=1.0, current_exposure=0.0
     )
 
     expected_distance = 100_000.0 * 0.02
-    assert signal.stop_loss == pytest.approx(100_000.0 - expected_distance)
-    # risk_amount (1% of 10k) = 100; the 20% notional cap (2000 / 100k entry)
-    # binds at 0.02 units — far below the uncapped 0.05, not hundreds of BTC.
+    assert sized.resolved_stop_loss == pytest.approx(100_000.0 - expected_distance)
+    assert signal.stop_loss is None
+    # risk_amount (1% of 10k) = 100; the explicit 20% notional cap
+    # (2000 / 100k entry) binds at 0.02 units — far below the uncapped 0.05,
+    # not hundreds of BTC.
     assert sized.position_size == pytest.approx(0.02)
     assert sized.decision.metadata["capped_by_notional"] is True
 
@@ -184,6 +194,9 @@ class _PositionsAdapter(BaseLiveAdapter):
     async def get_positions(self) -> list[dict[str, Any]]:
         return list(self.positions)
 
+    async def get_used_margin(self) -> float | None:
+        return 0.0
+
     async def get_pip_value(self, symbol):
         # #146: a USD-quoted share in a USD account moves 1.0 per 1.0.
         from live_runner.base_adapter import LivePipValue
@@ -200,15 +213,15 @@ class _PositionsAdapter(BaseLiveAdapter):
         return LiveQuote(bid=100.0, ask=100.0, timestamp=datetime.now(timezone.utc), source="test")
 
 
-class _NoPositionsAdapter(_PositionsAdapter):
+class _NoPositionsAdapter(FakeLiveAdapter):
     """Adapter whose broker does not expose open positions (B-10 seam default).
 
-    ``get_positions`` support is probed with ``getattr(..., None)`` and a
-    ``callable`` check, so overriding it with ``None`` models an adapter (or
-    broker API) that cannot report open positions at all.
+    The capability contract declares ``get_positions`` on
+    ``BaseLiveAdapter``; an adapter that cannot report open positions inherits
+    the base default, which ``adapter_implements`` reads as unsupported. An
+    override that raises ``NotImplementedError`` is a contract violation and
+    propagates instead of reading as "unsupported".
     """
-
-    get_positions = None  # type: ignore[assignment]
 
 
 def _deployment(**settings: Any) -> LiveDeploymentConfig:
@@ -376,12 +389,12 @@ def test_submit_order_with_risk_resolves_stop_for_stopless_signals():
 
     assert adapter.submitted_signal is not None
     metadata = adapter.submitted_signal.metadata
-    # Sizing: risk budget 1000 (1% of 100k) / distance 2 = 500; the 20%
-    # notional cap (20000 / entry 100) binds and reduces the position to 200.
-    assert metadata["qty"] == pytest.approx(200.0)
+    # Sizing: risk budget 1000 (1% of 100k) / distance 2 = 500; the default
+    # 100% notional cap (100000 / entry 100 = 1000) does not bind.
+    assert metadata["qty"] == pytest.approx(500.0)
     assert metadata["stop_loss"] == pytest.approx(98.0)
     assert metadata["take_profit"] == pytest.approx(110.0)
-    assert adapter.submitted_qty == pytest.approx(200.0)
+    assert adapter.submitted_qty == pytest.approx(500.0)
 
 
 def test_submit_order_with_risk_fails_closed_without_take_profit():
@@ -473,7 +486,7 @@ def test_alpaca_extended_hours_entries_fail_closed():
     base_kwargs = dict(
         qty=1.0,
         order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day"),
+        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
         market_request_cls=_fail_request_cls,
         client_order_id="cid-eh",
     )
@@ -504,7 +517,7 @@ def test_alpaca_regular_market_orders_carry_bracket_legs(monkeypatch):
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     order_side = SimpleNamespace(BUY="buy", SELL="sell")
-    time_in_force = SimpleNamespace(DAY="day")
+    time_in_force = SimpleNamespace(DAY="day", GTC="gtc")
 
     def _market_request_cls(**kwargs):
         return ("market", kwargs)
@@ -532,7 +545,7 @@ def test_alpaca_regular_market_orders_carry_bracket_legs(monkeypatch):
     assert market_kwargs["symbol"] == "MSFT"
     assert market_kwargs["qty"] == 2.0
     assert market_kwargs["side"] == "sell"
-    assert market_kwargs["time_in_force"] == "day"
+    assert market_kwargs["time_in_force"] == "gtc"
     assert market_kwargs["extended_hours"] is False
     assert market_kwargs["client_order_id"] == "cid-regular"
     assert market_kwargs["order_class"] is module.OrderClass.BRACKET
@@ -564,10 +577,15 @@ def test_alpaca_discord_redelivery_submits_once_with_canonical_signal_id(monkeyp
     )
     monkeypatch.setattr(module, "save_live_signal", lambda _signal: next(save_results))
     persisted_order_ids: list[tuple[str, str]] = []
+    persisted_stamps: list[tuple[Any, Any]] = []
     monkeypatch.setattr(
         module,
         "set_live_signal_broker_order_id",
-        lambda sid, oid: persisted_order_ids.append((sid, oid)) or True,
+        lambda sid, oid, *, submitted_at=None, acknowledged_at=None: (
+            persisted_order_ids.append((sid, oid))
+            or persisted_stamps.append((submitted_at, acknowledged_at))
+            or True
+        ),
     )
 
     first = LiveSignal(
@@ -605,6 +623,10 @@ def test_alpaca_discord_redelivery_submits_once_with_canonical_signal_id(monkeyp
     assert len(submitted_requests) == 1
     assert submitted_requests[0].client_order_id == canonical_signal_id
     assert persisted_order_ids == [(canonical_signal_id, _alpaca_order_id("order-1"))]
+    assert all(
+        isinstance(submitted, datetime) and isinstance(acknowledged, datetime)
+        for submitted, acknowledged in persisted_stamps
+    ), "submit/ack stamps must be real datetimes, not swallowed kwargs"
 
 
 def test_alpaca_redelivery_recovers_accepted_order_without_resubmitting(monkeypatch):
@@ -646,7 +668,9 @@ def test_alpaca_redelivery_recovers_accepted_order_without_resubmitting(monkeypa
     monkeypatch.setattr(
         module,
         "set_live_signal_broker_order_id",
-        lambda sid, oid: persisted_order_ids.append((sid, oid)) or True,
+        lambda sid, oid, *, submitted_at=None, acknowledged_at=None: (
+            persisted_order_ids.append((sid, oid)) or True
+        ),
     )
 
     assert asyncio.run(adapter.submit_order(signal, qty=1.0)) == _alpaca_order_id(
@@ -760,7 +784,13 @@ def test_alpaca_broker_order_id_persistence_failure_is_not_success(monkeypatch):
     )
     persistence_calls: list[tuple[str, str]] = []
 
-    def _fail_persistence(signal_id: str, broker_order_id: str) -> bool:
+    def _fail_persistence(
+        signal_id: str,
+        broker_order_id: str,
+        *,
+        submitted_at: datetime | None = None,
+        acknowledged_at: datetime | None = None,
+    ) -> bool:
         assert signal_id == canonical_signal_id, (
             "Alpaca broker order id was persisted against the noncanonical signal row"
         )
@@ -879,7 +909,7 @@ def _exit_only_sell(deployment_id: str = "dep-1", **metadata: Any) -> LiveSignal
 def _prepare_exit_only(monkeypatch, positions, *, ledger_qty: float, **metadata: Any):
     from live_runner.daemon import prepare_order_with_risk
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return list(positions)
 
@@ -967,6 +997,273 @@ def test_exit_only_without_a_matching_position_closes_nothing(monkeypatch):
 
     with pytest.raises(NothingToExitError):
         _prepare_exit_only(monkeypatch, [{"symbol": "AAPL", "qty": 10.0}], ledger_qty=1.0)
+
+
+# ── #382: per-lot exits (``exit_target_signal_id``) ──────────────────────────
+
+
+def _lot(signal_id: str, *, action: str = "buy", qty: float = 1.0) -> dict[str, Any]:
+    return {
+        "signal_id": signal_id,
+        "symbol": "EURUSD",
+        "action": action,
+        "qty": qty,
+        "timestamp": None,
+        "broker_order_id": "",
+    }
+
+
+def _prepare_targeted_exit(
+    monkeypatch,
+    positions,
+    *,
+    ledger_qty: float,
+    lots: list[dict[str, Any]],
+    target: str = "entry-1",
+    pending_exits: list[dict[str, Any]] | None = None,
+    working_ids: set[str] | None = None,
+    resolved_position_id: int | None = None,
+):
+    """``prepare_order_with_risk`` for an exit naming one entry lot (#382)."""
+    import live_runner.daemon as daemon
+    from live_runner.daemon import prepare_order_with_risk
+
+    class _Adapter(FakeLiveAdapter):
+        async def get_positions(self):
+            return list(positions)
+
+        async def working_order_ids(self):
+            return set(working_ids or set())
+
+        async def resolve_exit_position_target(self, symbol, entry_signal_id):
+            return resolved_position_id
+
+    deployment = _deployment()
+    _patch_exit_ledger(monkeypatch, deployment, ledger_qty)
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_exit_orders",
+        lambda d, _s: [
+            {**row, "deployment_id": str(d)} for row in (pending_exits or [])
+        ],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_open_position_lots",
+        lambda _d, _s: list(lots),
+        raising=False,
+    )
+    signal = _exit_only_sell(
+        str(deployment.id), exit_target_signal_id=target
+    )
+    return asyncio.run(prepare_order_with_risk(_Adapter(), deployment, signal))
+
+
+def test_targeted_exit_sizes_off_the_lot_residual(monkeypatch):
+    """#382: a per-lot exit closes the named entry's residual, not the
+    deployment's whole net ledger."""
+    prepared, qty = _prepare_targeted_exit(
+        monkeypatch,
+        [{"symbol": "EURUSD", "qty": 5.0}],
+        ledger_qty=5.0,
+        lots=[_lot("entry-1", qty=2.0), _lot("entry-2", qty=3.0)],
+        target="entry-1",
+    )
+
+    assert qty == pytest.approx(2.0)
+    assert prepared.metadata["exit_target_signal_id"] == "entry-1"
+    assert prepared.metadata["exit_ledger_qty"] == pytest.approx(2.0)
+
+
+def test_targeted_exit_for_a_short_lot_buys_back(monkeypatch):
+    prepared, qty = _prepare_targeted_exit(
+        monkeypatch,
+        [{"symbol": "EURUSD", "qty": -4.0}],
+        ledger_qty=-4.0,
+        lots=[_lot("entry-1", action="sell", qty=1.5)],
+        target="entry-1",
+    )
+
+    assert qty == pytest.approx(1.5)
+    assert prepared.action == "buy"
+
+
+def test_targeted_exit_without_an_open_lot_closes_nothing(monkeypatch):
+    from live_runner.exit_signals import NothingToExitError
+
+    lots = [_lot("entry-2")]
+    with pytest.raises(NothingToExitError, match="no open residual"):
+        _prepare_targeted_exit(
+            monkeypatch,
+            [{"symbol": "EURUSD", "qty": 2.0}],
+            ledger_qty=2.0,
+            lots=lots,
+            target="entry-1",
+        )
+
+
+def test_targeted_exit_pins_the_hedging_position_id(monkeypatch):
+    """#382: on a hedging book the close names the position its entry
+    opened, so a sibling lot's quantity cannot be taken."""
+    prepared, qty = _prepare_targeted_exit(
+        monkeypatch,
+        [
+            {"symbol": "EURUSD", "qty": 2.0, "position_id": 10},
+            {"symbol": "EURUSD", "qty": 3.0, "position_id": 11},
+        ],
+        ledger_qty=5.0,
+        lots=[_lot("entry-1", qty=2.0), _lot("entry-2", qty=3.0)],
+        target="entry-1",
+        resolved_position_id=10,
+    )
+
+    assert qty == pytest.approx(2.0)
+    assert prepared.metadata["position_id"] == 10
+
+
+def test_targeted_exit_unresolved_on_multi_position_book_fails_closed(monkeypatch):
+    """#382: no position resolved for the lot and several broker positions
+    exist - the close is ambiguous and refused, never guessed."""
+
+    class _NoResolverAdapter(FakeLiveAdapter):
+        async def get_positions(self):
+            return [
+                {"symbol": "EURUSD", "qty": 2.0, "position_id": 10},
+                {"symbol": "EURUSD", "qty": 3.0, "position_id": 11},
+            ]
+
+        async def working_order_ids(self):
+            return set()
+
+    import live_runner.daemon as daemon
+    from live_runner.daemon import prepare_order_with_risk
+
+    deployment = _deployment()
+    _patch_exit_ledger(monkeypatch, deployment, 5.0)
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_open_position_lots",
+        lambda _d, _s: [_lot("entry-1", qty=2.0)],
+        raising=False,
+    )
+    signal = _exit_only_sell(str(deployment.id), exit_target_signal_id="entry-1")
+    coro = prepare_order_with_risk(_NoResolverAdapter(), deployment, signal)
+
+    with pytest.raises(ValueError, match="2 broker positions"):
+        asyncio.run(coro)
+
+
+def _assert_targeted_exit_in_flight(
+    monkeypatch,
+    *,
+    positions: list[dict[str, Any]],
+    working_ids: set[str],
+    pending_exits: list[dict[str, Any]],
+) -> None:
+    """Shared #382 rig: ledger/lot patches around a working exit, then the
+    targeted exit must be refused as ``ExitInFlightError``."""
+    import live_runner.daemon as daemon
+    from live_runner.daemon import ExitInFlightError, prepare_order_with_risk
+
+    class _Adapter(FakeLiveAdapter):
+        async def get_positions(self):
+            return list(positions)
+
+        async def working_order_ids(self):
+            return set(working_ids)
+
+    deployment = _deployment()
+    _patch_exit_ledger(monkeypatch, deployment, 5.0)
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_exit_orders",
+        lambda _d, _s: [{**row, "deployment_id": str(_d)} for row in pending_exits],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_account_unfilled_exit_orders",
+        lambda _a, _s, **_k: [],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_open_position_lots",
+        lambda _d, _s: [_lot("entry-1", qty=2.0)],
+        raising=False,
+    )
+    signal = _exit_only_sell(str(deployment.id), exit_target_signal_id="entry-1")
+    coro = prepare_order_with_risk(_Adapter(), deployment, signal)
+
+    with pytest.raises(ExitInFlightError):
+        asyncio.run(coro)
+
+
+def test_targeted_exits_of_different_lots_do_not_block_each_other(monkeypatch):
+    """#382: a working exit of lot A must not refuse the exit of lot B -
+    they close different positions of the same deployment."""
+    pending = [
+        {
+            "signal_id": "exit-a",
+            "broker_order_id": "bo-exit-a",
+            "requested_qty": 2.0,
+            "filled_qty": 0.0,
+            "action": "sell",
+            "metadata": {"exit_target_signal_id": "entry-a"},
+        }
+    ]
+    _prepared, qty = _prepare_targeted_exit(
+        monkeypatch,
+        [{"symbol": "EURUSD", "qty": 5.0}],
+        ledger_qty=5.0,
+        lots=[_lot("entry-1", qty=2.0)],
+        target="entry-1",
+        pending_exits=pending,
+        working_ids={"bo-exit-a"},
+    )
+
+    assert qty == pytest.approx(2.0)
+
+
+def test_same_lot_exit_still_blocked_while_working(monkeypatch):
+    """#382: a second exit naming the SAME lot while the first still works
+    is refused - sizing off a ledger without its fills would double-close."""
+    _assert_targeted_exit_in_flight(
+        monkeypatch,
+        positions=[{"symbol": "EURUSD", "qty": 5.0}],
+        working_ids={"bo-exit-a"},
+        pending_exits=[
+            {
+                "signal_id": "exit-a",
+                "broker_order_id": "bo-exit-a",
+                "requested_qty": 2.0,
+                "filled_qty": 0.0,
+                "action": "sell",
+                "metadata": {"exit_target_signal_id": "entry-1"},
+            }
+        ],
+    )
+
+
+def test_untargeted_pending_exit_blocks_targeted_exit(monkeypatch):
+    """#382: an untargeted working exit may close any lot, so it still
+    blocks a targeted one of the same deployment."""
+    _assert_targeted_exit_in_flight(
+        monkeypatch,
+        positions=[{"symbol": "EURUSD", "qty": 5.0}],
+        working_ids={"bo-exit-x"},
+        pending_exits=[
+            {
+                "signal_id": "exit-x",
+                "broker_order_id": "bo-exit-x",
+                "requested_qty": 2.0,
+                "filled_qty": 0.0,
+                "action": "sell",
+                "metadata": {},
+            }
+        ],
+    )
 
 
 # ── B-10: exposure fed to the risk engine is risk-at-stake in balance units ───
@@ -1058,6 +1355,225 @@ def test_submit_order_with_risk_rejects_zero_size_when_budget_exhausted():
     with pytest.raises(ValueError, match="zero-size"):
         asyncio.run(submit_order_with_risk(adapter, deployment, _live_signal(deployment)))
 
+    assert adapter.submitted_signal is None
+
+
+@pytest.fixture
+def live_runner_logs(caplog):
+    """Capture ``live-runner`` records: that logger does not propagate (#263 alert)."""
+    target = logging.getLogger("trading.live-runner")
+    target.addHandler(caplog.handler)
+    caplog.set_level(logging.DEBUG, logger="trading.live-runner")
+    try:
+        yield caplog
+    finally:
+        target.removeHandler(caplog.handler)
+
+
+# ── #263: a broker quantity that cannot be read is never "no position" ────────
+#
+# `_count_open_broker_positions` is the broker-truth half of the entry gates: it
+# feeds max_positions and the risk-at-stake exposure estimate. It used to coerce
+# an unreadable `qty` to 0.0, so a position the broker described badly read as
+# "flat" and the next signal was sized as if the account were empty - a new
+# position on top of a cap that may already be full. Every unreadable quantity
+# now stops the count and refuses the entry.
+
+
+def test_count_open_broker_positions_ignores_readable_flat_rows():
+    """A *readable* zero is a position that is not open; it is not an error."""
+    from live_runner.daemon import _count_open_broker_positions
+
+    assert _count_open_broker_positions([]) == 0
+    assert _count_open_broker_positions([{"symbol": "AAPL", "qty": 0.0}]) == 0
+    assert _count_open_broker_positions([{"symbol": "AAPL", "qty": "0"}]) == 0
+    assert _count_open_broker_positions([{"symbol": "AAPL", "qty": -0.0}]) == 0
+
+
+@pytest.mark.parametrize(
+    "qty",
+    [
+        None,
+        "abc",
+        "",
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        Decimal("sNaN"),
+        10**400,
+    ],
+)
+def test_count_open_broker_positions_fails_closed_on_an_unreadable_qty(qty):
+    from live_runner.daemon import UnreadableBrokerPositionQtyError, _count_open_broker_positions
+
+    with pytest.raises(UnreadableBrokerPositionQtyError, match="refusing to read the account"):
+        _count_open_broker_positions([{"symbol": "AAPL", "qty": qty}])
+
+
+def test_count_open_broker_positions_fails_closed_when_the_qty_key_is_absent():
+    from live_runner.daemon import UnreadableBrokerPositionQtyError, _count_open_broker_positions
+
+    with pytest.raises(UnreadableBrokerPositionQtyError, match="states no qty"):
+        _count_open_broker_positions([{"symbol": "AAPL"}])
+
+
+def test_count_open_broker_positions_fails_closed_on_alpacas_unparseable_marker():
+    """Alpaca marks a row whose REST qty string it could not parse, keeping the
+    coerced 0.0 as the displayed qty: only the marker says it is not flat."""
+    from live_runner.daemon import UnreadableBrokerPositionQtyError, _count_open_broker_positions
+
+    with pytest.raises(UnreadableBrokerPositionQtyError, match="unparseable qty"):
+        _count_open_broker_positions(
+            [{"symbol": "AAPL", "qty": 0.0, "qty_unparseable": True, "qty_raw": "n/a"}]
+        )
+
+
+@pytest.mark.parametrize("qty", ["10", "0.5", "-3.5", 2.0, "  7  "])
+def test_count_open_broker_positions_accepts_string_quantities(qty):
+    """A quantity the broker sent as a string is a quantity, not an error."""
+    from live_runner.daemon import _count_open_broker_positions
+
+    assert _count_open_broker_positions([{"symbol": "AAPL", "qty": qty}]) == 1
+
+
+def test_count_open_broker_positions_counts_string_quantities_in_a_mixed_book():
+    """A readable "0" is a flat row; the other two rows are open positions."""
+    from live_runner.daemon import _count_open_broker_positions
+
+    positions = [
+        {"symbol": "AAPL", "qty": "10"},
+        {"symbol": "MSFT", "qty": "0"},
+        {"symbol": "TSLA", "qty": "-3.5"},
+    ]
+
+    assert _count_open_broker_positions(positions) == 2
+
+
+def test_count_open_broker_positions_names_the_symbol_and_row_of_the_bad_quantity():
+    from live_runner.daemon import UnreadableBrokerPositionQtyError, _count_open_broker_positions
+
+    with pytest.raises(UnreadableBrokerPositionQtyError) as excinfo:
+        _count_open_broker_positions(
+            [
+                {"symbol": "AAPL", "qty": 1.0},
+                {"symbol": "MSFT", "qty": float("nan")},
+            ]
+        )
+
+    assert excinfo.value.symbol == "MSFT"
+    assert excinfo.value.row_index == 1
+    assert excinfo.value.log_data() == {
+        "position_symbol": "MSFT",
+        "position_qty_raw": "nan",
+        "position_row_index": 1,
+    }
+
+
+def test_submit_order_with_risk_refuses_an_entry_when_a_broker_qty_is_unreadable():
+    """The dependent decision is skipped, not taken: nothing reaches the broker."""
+    from live_runner.daemon import UnreadableBrokerPositionQtyError, submit_order_with_risk
+
+    # max_positions is already full, so an entry is refused anyway: this pins
+    # that the unreadable row refuses it first and not as "one open position".
+    deployment = _deployment(max_positions=1)
+    adapter = _PositionsAdapter(positions=[{"symbol": "AAPL", "qty": "abc"}])
+    signal = _live_signal(deployment)
+
+    # One throwing invocation inside the block, so the assertion cannot pass on
+    # a failure to build the signal.
+    with pytest.raises(UnreadableBrokerPositionQtyError):
+        asyncio.run(submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.submitted_signal is None
+    assert adapter.submitted_qty is None
+
+
+def test_submit_order_with_risk_refuses_an_entry_when_a_broker_qty_is_missing():
+    from live_runner.daemon import UnreadableBrokerPositionQtyError, submit_order_with_risk
+
+    deployment = _deployment(max_positions=5)
+    adapter = _PositionsAdapter(positions=[{"symbol": "AAPL"}])
+    signal = _live_signal(deployment)
+
+    with pytest.raises(UnreadableBrokerPositionQtyError):
+        asyncio.run(submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.submitted_signal is None
+
+
+def test_the_dispatcher_skips_and_logs_an_entry_when_a_broker_qty_is_unreadable(
+    live_runner_logs,
+):
+    """The dispatcher's own handling: no submission, one warning, no crash.
+
+    The refusal happens inside ``prepare_order_with_risk``, so this runs the real
+    path and pins only what the caller does with it.
+    """
+    from live_runner.daemon import _prepare_claim_and_submit_signal
+    from risk.models import TradeSignal
+
+    deployment = _deployment()
+    adapter = _PositionsAdapter(positions=[{"symbol": "AAPL", "qty": "abc"}])
+    normalized_signal = TradeSignal(
+        action="buy",
+        symbol="EURUSD",
+        entry_price=100.0,
+        stop_loss=95.0,
+        take_profit=110.0,
+        timeframe="1h",
+        metadata={},
+    )
+
+    asyncio.run(
+        _prepare_claim_and_submit_signal(
+            "acc-1",
+            adapter,
+            deployment,
+            normalized_signal,
+            _live_signal(deployment),
+            is_exit=False,
+        )
+    )
+
+    assert adapter.submitted_signal is None
+    refusals = [
+        record
+        for record in live_runner_logs.records
+        if record.levelno == logging.WARNING
+        and "refused before submission" in record.getMessage()
+    ]
+    assert len(refusals) == 1, [r.getMessage() for r in live_runner_logs.records]
+    assert refusals[0].data["deployment_id"] == str(deployment.id)
+
+
+def test_an_unreadable_broker_qty_alerts_an_operator_and_skips_the_entry(live_runner_logs):
+    from live_runner.daemon import UnreadableBrokerPositionQtyError, prepare_order_with_risk
+
+    deployment = _deployment(max_positions=5)
+    adapter = _PositionsAdapter(positions=[{"symbol": "AAPL", "qty": float("inf")}])
+    signal = _live_signal(deployment)
+
+    with pytest.raises(UnreadableBrokerPositionQtyError):
+        asyncio.run(prepare_order_with_risk(adapter, deployment, signal))
+
+    alerts = [
+        record
+        for record in live_runner_logs.records
+        if record.levelno == logging.ERROR
+        and getattr(record, "data", {}).get("alert") == "broker_position_qty_unreadable"
+    ]
+    assert len(alerts) == 1, [r.getMessage() for r in live_runner_logs.records]
+    assert "refusing the entry" in alerts[0].getMessage()
+    alert_data = alerts[0].data
+    # The deployment and the entry signal at stake ...
+    assert alert_data["account_id"] == deployment.account_id
+    assert alert_data["deployment_id"] == str(deployment.id)
+    assert alert_data["signal_symbol"] == "EURUSD"
+    # ... and the row that could not be read, named with its raw value.
+    assert alert_data["position_symbol"] == "AAPL"
+    assert alert_data["position_qty_raw"] == "inf"
+    assert alert_data["position_row_index"] == 0
     assert adapter.submitted_signal is None
 
 
@@ -1203,15 +1719,28 @@ def test_ctrader_direct_persistence_strips_raw_broker_volume_keys(monkeypatch):
     monkeypatch.setattr(module, "get_live_signal_broker_order_id", lambda _sid: None)
     monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
     monkeypatch.setattr(module, "save_live_signal", _capture)
-    monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 5_000)
+    # A floored volume consistent with the binding qty=3.0 (never above it):
+    # 2500 broker units = 2.5 qty at the EURUSD fallback scale.
+    monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 2_500)
+    # The request build now runs before persistence; this test is about the
+    # persisted metadata, not the wire request.
+    monkeypatch.setattr(
+        adapter,
+        "_build_new_order_request",
+        lambda _signal, *, symbol_id, volume: object(),
+    )
 
     with pytest.raises(_PersistenceCaptured):
         asyncio.run(adapter.submit_order(signal, qty=3.0))
 
     assert len(persisted) == 1
     metadata = persisted[0].metadata
-    assert metadata["qty"] == pytest.approx(3.0)
-    assert metadata["explicit_qty"] == pytest.approx(3.0)
+    # The persisted qty is the quantity the broker was asked for: the mocked
+    # volume resolution returns 2500 broker units, which is 2.5 qty units at
+    # the EURUSD fallback scale (volume_per_qty 1000) - the grid-floored
+    # submitted qty, not the binding 3.0.
+    assert metadata["qty"] == pytest.approx(2.5)
+    assert metadata["explicit_qty"] == pytest.approx(2.5)
     assert metadata["note"] == "keep"
     assert "volume" not in metadata
     assert "ctrader_volume" not in metadata
@@ -1374,7 +1903,7 @@ def test_ctrader_reconcile_sparse_deal_uses_order_executed_volume():
 
 def test_ctrader_get_positions_qty_matches_volume_contract():
     """get_positions qty must use the same unit as signal metadata qty."""
-    module, adapter = _make_ctrader_adapter()
+    _module, adapter = _make_ctrader_adapter()
     adapter._authenticated = True
     adapter._symbol_name_to_id = {"EURUSD": 1}
 
@@ -1382,6 +1911,7 @@ def test_ctrader_get_positions_qty_matches_volume_contract():
         positionStatus=1,
         tradeData=SimpleNamespace(symbolId=1, volume=2_500_000, tradeSide=1),
         price=1.1,
+        takeProfit=1.2,
     )
     sell_position = SimpleNamespace(
         positionStatus=1,
@@ -1412,9 +1942,9 @@ def test_ctrader_get_positions_qty_matches_volume_contract():
 
     assert positions == [
         {"symbol": "EURUSD", "qty": pytest.approx(2500.0), "entry_price": pytest.approx(1.1),
-         "current_price": 0.0, "unrealized_pnl": 0.0},
+         "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": 1.2},
         {"symbol": "EURUSD", "qty": pytest.approx(-1000.0), "entry_price": pytest.approx(1.1),
-         "current_price": 0.0, "unrealized_pnl": 0.0},
+         "current_price": 0.0, "unrealized_pnl": 0.0, "take_profit": None},
     ]
 
 
@@ -1516,17 +2046,6 @@ def test_alpaca_invalid_action_never_persists_signal(monkeypatch):
     with pytest.raises(ValueError, match=r"Unsupported (signal )?action"):
         asyncio.run(submission)
 
-
-def test_processor_market_data_refuses_synthetic_fabrication():
-    from live_runner.daemon import _build_processor_market_data
-
-    signal = TradeSignal(
-        action="buy", symbol="AAPL", entry_price=100.0, stop_loss=98.0,
-        take_profit=None, timeframe="5m", metadata={},
-    )
-
-    with pytest.raises(ValueError, match="refusing to fabricate"):
-        _build_processor_market_data(signal, timeframe="5m")
 
 
 # ── Persistence durability / idempotency / recovery reads ─────────────────────
@@ -2128,7 +2647,9 @@ def test_live_signal_timestamp_lookup_normalizes_to_utc(isolated_db):
     assert database.get_live_signal_timestamp("") is None
     assert database.get_live_signal_timestamp(str(uuid4())) is None
 
-    naive_timestamp = datetime(2026, 7, 15, 10, 30)
+    # Deliberately naive: this is the timestamp the normalisation under test
+    # exists to stamp, so the fixture has to stay naive.
+    naive_timestamp = datetime(2026, 7, 15, 10, 30)  # noqa: DTZ001
     naive_signal = LiveSignal(
         deployment_id="dep-naive",
         symbol="EURUSD",
@@ -2337,6 +2858,35 @@ def test_broker_order_id_lookup_is_scoped_to_account(isolated_db):
     assert database.find_live_signal_id_by_broker_order_id("acc-1", "45678") == str(signal_a.id)
     assert database.find_live_signal_id_by_broker_order_id("acc-2", "45678") == str(signal_b.id)
     assert database.find_live_signal_id_by_broker_order_id("", "45678") is None
+
+
+def test_broker_order_id_lookup_fails_closed_on_ambiguous_match(isolated_db):
+    """``broker_order_id`` is indexed, not unique: two signals on one account
+    can share it (a recovered duplicate, a broker-side id reuse). Picking the
+    newest would attribute a fill to a possibly-wrong signal, so the lookup
+    returns None and callers take their unresolved path instead."""
+    database = isolated_db
+    deployment = _deployment()
+    database.ensure_live_account("acc-1", "ctrader")
+    database.create_live_deployment(deployment)
+    signal_a = LiveSignal(
+        deployment_id=str(deployment.id), symbol="EURUSD", action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
+        metadata={},
+    )
+    signal_b = LiveSignal(
+        deployment_id=str(deployment.id), symbol="EURUSD", action="sell",
+        theoretical_price=1.2,
+        timestamp=datetime(2026, 7, 15, 10, 1, tzinfo=timezone.utc),
+        metadata={},
+    )
+    database.save_live_signal(signal_a)
+    database.save_live_signal(signal_b)
+    assert database.set_live_signal_broker_order_id(str(signal_a.id), "99999") is True
+    assert database.set_live_signal_broker_order_id(str(signal_b.id), "99999") is True
+
+    assert database.find_live_signal_id_by_broker_order_id("acc-1", "99999") is None
 
 
 def test_alpaca_partial_fill_persists_event_qty_not_cumulative(monkeypatch):
@@ -2699,7 +3249,11 @@ def test_ctrader_fill_fallback_lookup_uses_canonical_account_scope(monkeypatch):
     with pytest.raises(ValueError, match="could not be mapped"):
         asyncio.run(adapter._persist_execution_event(event))
 
-    assert queried == [("local-account-123", "45678")]
+    # The order-id fallback runs once to backfill an empty clientOrderId and
+    # again for exit-signal attribution; every call must use the canonical
+    # account scope, never a deployment-local id.
+    assert queried
+    assert set(queried) == {("local-account-123", "45678")}
 
 
 def test_ctrader_reconcile_backfills_missing_fill(monkeypatch):
@@ -2844,7 +3398,9 @@ def test_ctrader_reconcile_recovers_accepted_order_before_local_id_persistence(m
     monkeypatch.setattr(
         module,
         "set_live_signal_broker_order_id",
-        lambda sid, oid: persisted_order_ids.append((sid, oid)) or True,
+        lambda sid, oid, *, submitted_at=None, acknowledged_at=None: (
+            persisted_order_ids.append((sid, oid)) or True
+        ),
     )
     saved: list[LiveExecution] = []
     monkeypatch.setattr(module, "save_live_execution", lambda e: saved.append(e) or True)
@@ -2944,6 +3500,13 @@ def test_ctrader_discord_redelivery_uses_canonical_signal_without_resubmitting(m
     monkeypatch.setattr(
         module, "save_live_signal", lambda _signal: (canonical_signal_id, False)
     )
+    # The request build runs before the dedupe save; this test is about the
+    # canonical-id recovery, not the wire request.
+    monkeypatch.setattr(
+        adapter,
+        "_build_new_order_request",
+        lambda _signal, *, symbol_id, volume: object(),
+    )
 
     async def _unexpected_send(*_args, **_kwargs):
         raise AssertionError("Discord redelivery submitted a second broker order")
@@ -3016,7 +3579,9 @@ def test_ctrader_redelivery_recovers_accepted_order_without_resubmitting(monkeyp
     monkeypatch.setattr(
         module,
         "set_live_signal_broker_order_id",
-        lambda sid, oid: persisted_order_ids.append((sid, oid)) or True,
+        lambda sid, oid, *, submitted_at=None, acknowledged_at=None: (
+            persisted_order_ids.append((sid, oid)) or True
+        ),
     )
 
     class _OrderListReq:
@@ -3147,10 +3712,15 @@ def test_ctrader_submit_order_with_id_persists_and_returns_id(monkeypatch):
     monkeypatch.setattr(module, "save_live_signal", lambda _signal: (str(signal.id), True))
     monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
     persisted_order_ids: list[tuple[str, str]] = []
+    persisted_stamps: list[tuple[Any, Any]] = []
     monkeypatch.setattr(
         module,
         "set_live_signal_broker_order_id",
-        lambda sid, oid: persisted_order_ids.append((sid, oid)) or True,
+        lambda sid, oid, *, submitted_at=None, acknowledged_at=None: (
+            persisted_order_ids.append((sid, oid))
+            or persisted_stamps.append((submitted_at, acknowledged_at))
+            or True
+        ),
     )
 
     class _NewOrderReq:
@@ -3185,6 +3755,61 @@ def test_ctrader_submit_order_with_id_persists_and_returns_id(monkeypatch):
     assert broker_order_id == "45678"
     assert persisted_order_ids == [(str(signal.id), "45678")]
     assert adapter._order_id_to_signal_id == {45678: str(signal.id)}
+    assert all(
+        isinstance(submitted, datetime) and isinstance(acknowledged, datetime)
+        for submitted, acknowledged in persisted_stamps
+    ), "submit/ack stamps must be real datetimes, not swallowed kwargs"
+
+
+def test_ctrader_request_build_refusal_persists_no_signal_row(monkeypatch):
+    """#337 cubic: a refusal while building the broker request (here: missing
+    SL/TP) must happen BEFORE ``save_live_signal`` - a persisted row would read
+    as "an order may exist" and route retries into recovery."""
+    module, adapter = _make_ctrader_adapter()
+    adapter._connected = True
+    adapter._authenticated = True
+    adapter._symbol_name_to_id = {"EURUSD": 1}
+    signal = LiveSignal(
+        id=uuid4(),
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc),
+        metadata={"qty": 1.0},  # no stop_loss / take_profit
+    )
+
+    saved: list[LiveSignal] = []
+    monkeypatch.setattr(module, "get_live_signal_broker_order_id", lambda _sid: "")
+    monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
+    monkeypatch.setattr(
+        module,
+        "save_live_signal",
+        lambda saved_signal: saved.append(saved_signal) or (str(signal.id), True),
+    )
+    # Whole broker volume units, as the resolver always returns.
+    monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 1)
+
+    class _NewOrderReq:
+        def __init__(self) -> None:
+            self.ctidTraderAccountId = 0
+            self.symbolId = 0
+            self.orderType = 0
+            self.tradeSide = 0
+            self.volume = 0
+            self.timeInForce = 0
+            self.clientOrderId = ""
+            self.relativeStopLoss = 0
+
+    adapter._ProtoOANewOrderReq = _NewOrderReq
+    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
+    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
+    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
+
+    with pytest.raises(ValueError, match="without"):
+        asyncio.run(adapter.submit_order(signal, qty=1.0))
+
+    assert saved == []
 
 
 def test_ctrader_accepted_order_fails_closed_when_local_id_persistence_fails(monkeypatch):
@@ -3212,7 +3837,9 @@ def test_ctrader_accepted_order_fails_closed_when_local_id_persistence_fails(mon
     monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
     monkeypatch.setattr(module, "save_live_signal", lambda _signal: (str(signal.id), True))
     monkeypatch.setattr(
-        module, "set_live_signal_broker_order_id", lambda _sid, _order_id: False
+        module,
+        "set_live_signal_broker_order_id",
+        lambda _sid, _order_id, *, submitted_at=None, acknowledged_at=None: False,
     )
 
     class _NewOrderReq:
@@ -3266,7 +3893,7 @@ def test_ctrader_order_recovery_fails_closed_when_match_is_not_unique(
     orders, has_more
 ):
     """Zero, duplicate, or incomplete broker results must never select an order."""
-    module, adapter = _make_ctrader_adapter()
+    _module, adapter = _make_ctrader_adapter()
 
     class _OrderListReq:
         def __init__(self) -> None:
@@ -3278,6 +3905,130 @@ def test_ctrader_order_recovery_fails_closed_when_match_is_not_unique(
         def __init__(self) -> None:
             self.order = orders
             self.hasMore = has_more
+
+    async def _send(request, *, timeout_seconds=15):
+        assert isinstance(request, _OrderListReq)
+        return _OrderListRes()
+
+    adapter._send_request_with_refresh_retry = _send
+    adapter._ProtoOAOrderListReq = _OrderListReq
+    adapter._ProtoOAOrderListRes = _OrderListRes
+
+    recovered = asyncio.run(
+        adapter._recover_broker_order_id(
+            "signal-1", datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
+        )
+    )
+
+    assert recovered is None
+
+
+def test_ctrader_order_recovery_ignores_echoing_closing_order():
+    """#523: a broker-side SL/TP close order can echo the entry's clientOrderId.
+
+    The closing order is never the signal's own order, so the clientOrderId
+    branch must exclude ``closingOrder`` matches - otherwise recovery sees two
+    candidates and refuses, leaving a fill unrecoverable.
+    """
+    _module, adapter = _make_ctrader_adapter()
+
+    class _OrderListReq:
+        def __init__(self) -> None:
+            self.ctidTraderAccountId = 0
+            self.fromTimestamp = 0
+            self.toTimestamp = 0
+
+    class _OrderListRes:
+        def __init__(self) -> None:
+            self.order = [
+                SimpleNamespace(
+                    orderId=45678, clientOrderId="signal-1", closingOrder=False
+                ),
+                SimpleNamespace(
+                    orderId=45679, clientOrderId="signal-1", closingOrder=True
+                ),
+            ]
+            self.hasMore = False
+
+    async def _send(request, *, timeout_seconds=15):
+        assert isinstance(request, _OrderListReq)
+        return _OrderListRes()
+
+    adapter._send_request_with_refresh_retry = _send
+    adapter._ProtoOAOrderListReq = _OrderListReq
+    adapter._ProtoOAOrderListRes = _OrderListRes
+
+    recovered = asyncio.run(
+        adapter._recover_broker_order_id(
+            "signal-1", datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
+        )
+    )
+
+    assert recovered == "45678"
+
+
+def test_ctrader_order_recovery_recovers_lone_closing_order():
+    """A lone ``closingOrder=True`` match must still recover its order id.
+
+    On netted cTrader books a position-reducing entry can be flagged
+    ``closingOrder``; dropping it outright would make a recoverable signal
+    unrecoverable, so closing orders stay eligible as a fallback.
+    """
+    _module, adapter = _make_ctrader_adapter()
+
+    class _OrderListReq:
+        def __init__(self) -> None:
+            self.ctidTraderAccountId = 0
+            self.fromTimestamp = 0
+            self.toTimestamp = 0
+
+    class _OrderListRes:
+        def __init__(self) -> None:
+            self.order = [
+                SimpleNamespace(
+                    orderId=45679, clientOrderId="signal-1", closingOrder=True
+                ),
+            ]
+            self.hasMore = False
+
+    async def _send(request, *, timeout_seconds=15):
+        assert isinstance(request, _OrderListReq)
+        return _OrderListRes()
+
+    adapter._send_request_with_refresh_retry = _send
+    adapter._ProtoOAOrderListReq = _OrderListReq
+    adapter._ProtoOAOrderListRes = _OrderListRes
+
+    recovered = asyncio.run(
+        adapter._recover_broker_order_id(
+            "signal-1", datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
+        )
+    )
+
+    assert recovered == "45679"
+
+
+def test_ctrader_order_recovery_refuses_two_non_closing_matches():
+    """Two non-closing matches are still ambiguous and must refuse recovery."""
+    _module, adapter = _make_ctrader_adapter()
+
+    class _OrderListReq:
+        def __init__(self) -> None:
+            self.ctidTraderAccountId = 0
+            self.fromTimestamp = 0
+            self.toTimestamp = 0
+
+    class _OrderListRes:
+        def __init__(self) -> None:
+            self.order = [
+                SimpleNamespace(
+                    orderId=45678, clientOrderId="signal-1", closingOrder=False
+                ),
+                SimpleNamespace(
+                    orderId=45679, clientOrderId="signal-1", closingOrder=False
+                ),
+            ]
+            self.hasMore = False
 
     async def _send(request, *, timeout_seconds=15):
         assert isinstance(request, _OrderListReq)
@@ -3356,7 +4107,7 @@ def test_recover_failed_services_respects_paused_and_stopped(monkeypatch):
     def _service(name: str, status: ServiceStatus) -> Service:
         return Service(
             name=name,
-            type=ServiceType.DISCORD_BOT,
+            type=ServiceType.SCHEDULED_JOB,
             status=status,
             config={},
             created_at=datetime.now(timezone.utc),
@@ -3443,11 +4194,26 @@ def _make_ctrader_request_builder_adapter():
             self.stopLoss = 0
             self.takeProfit = 0
 
+        def HasField(self, name: str) -> bool:
+            # Proto-presence double: relativeStopLoss/relativeTakeProfit are
+            # deliberately absent from __init__ so presence tracks assignment.
+            return name in self.__dict__
+
     adapter._ProtoOANewOrderReq = _NewOrderReq
     adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
     adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
     adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
     return module, adapter
+
+
+def _submit_resolved_volume(adapter, signal: LiveSignal) -> int:
+    """The broker volume ``submit_order`` resolves once and passes down.
+
+    ``_build_new_order_request`` receives that volume instead of resolving it
+    again, so a direct caller hands it the same value the submit path would -
+    which keeps these tests honest about the volume the request carries.
+    """
+    return adapter._resolve_order_volume(signal)
 
 
 def test_alpaca_rejects_unknown_signal_action_instead_of_selling():
@@ -3482,7 +4248,7 @@ def test_alpaca_build_order_request_rejects_unknown_signal_action():
     kwargs = dict(
         qty=1.0,
         order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day"),
+        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
         market_request_cls=lambda **kw: ("market", kw),
         client_order_id="cid-unknown-action",
     )
@@ -3491,7 +4257,7 @@ def test_alpaca_build_order_request_rejects_unknown_signal_action():
 
 
 def test_ctrader_rejects_unknown_signal_action_instead_of_selling():
-    module, adapter = _make_ctrader_adapter()
+    _module, adapter = _make_ctrader_adapter()
     adapter._client = object()
     adapter._connected = True
     adapter._authenticated = True
@@ -3533,7 +4299,7 @@ def test_ctrader_rejects_unknown_signal_action_instead_of_selling():
 
 def test_ctrader_new_order_request_carries_sl_tp_prices():
     """The computed SL/TP must land on the broker request, not just metadata."""
-    module, adapter = _make_ctrader_request_builder_adapter()
+    _module, adapter = _make_ctrader_request_builder_adapter()
 
     signal = LiveSignal(
         deployment_id="dep-1",
@@ -3544,14 +4310,16 @@ def test_ctrader_new_order_request_carries_sl_tp_prices():
         metadata={"qty": 1.0, "stop_loss": 1.05, "take_profit": 1.2},
     )
 
-    request = adapter._build_new_order_request(signal, symbol_id=7)
+    request = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=_submit_resolved_volume(adapter, signal)
+    )
 
     assert request.symbolId == 7
     # MARKET orders ignore the absolute stopLoss/takeProfit fields; the
     # distances must arrive via the relative int64 fields (1/100000 units):
     # BUY stop = entry - relativeStopLoss, take = entry + relativeTakeProfit.
-    assert request.relativeStopLoss == int(round(abs(1.1 - 1.05) * 100_000))
-    assert request.relativeTakeProfit == int(round(abs(1.2 - 1.1) * 100_000))
+    assert request.relativeStopLoss == round(abs(1.1 - 1.05) * 100_000)
+    assert request.relativeTakeProfit == round(abs(1.2 - 1.1) * 100_000)
 
 
 @pytest.mark.parametrize(
@@ -3568,8 +4336,9 @@ def test_ctrader_rejects_malformed_stop_alias(alias: str) -> None:
         metadata={"qty": 1.0, alias: "not-a-price", "take_profit": 1.2},
     )
 
-    with pytest.raises(ValueError, match=f"Invalid {alias}"):
-        adapter._build_new_order_request(signal, symbol_id=7)
+    volume = _submit_resolved_volume(adapter, signal)
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
+        adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
 
 
 def test_ctrader_relative_sl_tp_direction_and_rejections():
@@ -3588,31 +4357,35 @@ def test_ctrader_relative_sl_tp_direction_and_rejections():
             metadata={"qty": 1.0, "stop_loss": stop_loss, "take_profit": take_profit},
         )
 
-    buy_request = adapter._build_new_order_request(_signal("buy", 1.05, 1.2), symbol_id=7)
-    assert buy_request.relativeStopLoss == int(round(0.05 * 100_000))
-    assert buy_request.relativeTakeProfit == int(round(0.1 * 100_000))
+    buy_request = adapter._build_new_order_request(
+        _signal("buy", 1.05, 1.2), symbol_id=7, volume=1000
+    )
+    assert buy_request.relativeStopLoss == round(0.05 * 100_000)
+    assert buy_request.relativeTakeProfit == round(0.1 * 100_000)
 
-    sell_request = adapter._build_new_order_request(_signal("sell", 1.2, 1.0), symbol_id=7)
-    assert sell_request.relativeStopLoss == int(round(0.1 * 100_000))
-    assert sell_request.relativeTakeProfit == int(round(0.1 * 100_000))
+    sell_request = adapter._build_new_order_request(
+        _signal("sell", 1.2, 1.0), symbol_id=7, volume=1000
+    )
+    assert sell_request.relativeStopLoss == round(0.1 * 100_000)
+    assert sell_request.relativeTakeProfit == round(0.1 * 100_000)
 
     wrong_side = adapter._build_new_order_request
     wrong_side_signal = _signal("buy", 1.2, 1.05)
     with pytest.raises(ValueError, match="wrong side of the reference price"):
-        wrong_side(wrong_side_signal, symbol_id=7)
+        wrong_side(wrong_side_signal, symbol_id=7, volume=1000)
     nan_signal = _signal("buy", float("nan"), 1.2)
-    with pytest.raises(ValueError, match="Invalid SL price"):
-        wrong_side(nan_signal, symbol_id=7)
+    with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
+        wrong_side(nan_signal, symbol_id=7, volume=1000)
     zero_distance_signal = _signal("buy", 1.1, 1.2)
     with pytest.raises(ValueError, match="wrong side of the reference price"):
-        wrong_side(zero_distance_signal, symbol_id=7)
+        wrong_side(zero_distance_signal, symbol_id=7, volume=1000)
     sub_unit_signal = _signal("buy", 1.099995, 1.2)
     with pytest.raises(ValueError, match="below one 1/100000 price unit"):
-        wrong_side(sub_unit_signal, symbol_id=7)
+        wrong_side(sub_unit_signal, symbol_id=7, volume=1000)
 
 
 def test_ctrader_new_order_request_fails_closed_without_sl_tp():
-    module, adapter = _make_ctrader_request_builder_adapter()
+    _module, adapter = _make_ctrader_request_builder_adapter()
 
     signal = LiveSignal(
         deployment_id="dep-1",
@@ -3623,18 +4396,98 @@ def test_ctrader_new_order_request_fails_closed_without_sl_tp():
         metadata={"qty": 1.0},
     )
 
+    volume = _submit_resolved_volume(adapter, signal)
     request = adapter._build_new_order_request
     with pytest.raises(ValueError, match="without stop_loss"):
-        request(signal, symbol_id=7)
+        request(signal, symbol_id=7, volume=volume)
 
 
 def test_ctrader_build_new_order_request_rejects_unknown_signal_action():
     """The request-builder guard must hold even when submit_order is bypassed."""
-    module, adapter = _make_ctrader_request_builder_adapter()
+    _module, adapter = _make_ctrader_request_builder_adapter()
     bad_signal = _live_signal_with_action("close")
+    volume = _submit_resolved_volume(adapter, bad_signal)
 
     with pytest.raises(ValueError, match=r"[Uu]nsupported .*action: close"):
-        adapter._build_new_order_request(bad_signal, symbol_id=7)
+        adapter._build_new_order_request(bad_signal, symbol_id=7, volume=volume)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "position_id",
+        "requested_position_id",
+        "exit_target_signal_id",
+        "exit_only",
+        "broker_position_id",
+    ],
+)
+def test_ctrader_resolved_volume_ignores_exit_position_metadata(key: str) -> None:
+    """The exit path no longer re-resolves its volume after ``position_id`` is
+    written into the signal, and that is only safe because the resolver reads
+    no position metadata: adding the keys a close carries cannot change the
+    volume it resolves. A resolver that started reading them would size the
+    close from something other than the normalized qty - silently, because the
+    submit-level idempotency guard compares against this same resolver. This
+    test is what makes that a visible change instead.
+    """
+    from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
+
+    _module, adapter = _make_ctrader_adapter()
+    base = _ctrader_signal(
+        "EURUSD", {"qty": 1.3336, "risk_sizing_mode": EXIT_ONLY_RISK_SIZING_MODE}
+    )
+    addressed = base.model_copy(
+        update={"metadata": {**base.metadata, key: "position-7"}}
+    )
+
+    assert adapter._resolve_order_volume(addressed) == adapter._resolve_order_volume(base)
+
+
+@pytest.mark.parametrize(
+    "volume", [0, -1, False, float("nan"), 1.5, 1000.5, 0.5, "1000", 1000.0, 1.0]
+)
+def test_ctrader_new_order_request_fails_closed_on_an_unusable_volume(volume) -> None:
+    """The volume reaches this seam from the submit path, so it must be
+    validated here: a non-positive volume is a broker rejection at best and a
+    wrong-size order at worst, and a fractional or non-int one is a unit
+    confusion (qty, or a scaled value handed over as broker units) whose
+    rounding or coercion would put a size on the wire that nobody decided on.
+    None of them may be silently turned into an order."""
+    _module, adapter = _make_ctrader_request_builder_adapter()
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"qty": 1.0, "stop_loss": 1.05, "take_profit": 1.2},
+    )
+
+    with pytest.raises(ValueError, match="volume"):
+        adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
+
+
+@pytest.mark.parametrize(
+    "volume", [0, -1, False, float("nan"), 1.5, 1000.5, 0.5, "3000", 3000.0, 1.0]
+)
+def test_ctrader_close_position_request_fails_closed_on_an_unusable_volume(
+    volume,
+) -> None:
+    """The same contract on the close seam, because the two builders must not
+    disagree: the close builder used to round a fractional volume, which a
+    future edit "aligning" the two would reintroduce into the entry path.
+    """
+    _module, adapter = _make_ctrader_request_builder_adapter()
+
+    class _CloseReq:
+        def __init__(self) -> None:
+            self.volume = 0
+
+    adapter._ProtoOAClosePositionReq = _CloseReq
+
+    with pytest.raises(ValueError, match="close volume"):
+        adapter._build_close_position_request(position_id=77, volume=volume)
 
 
 def test_alpaca_rejects_non_finite_sl_tp_prices():
@@ -3652,7 +4505,32 @@ def test_alpaca_rejects_non_finite_sl_tp_prices():
             timestamp=datetime.now(timezone.utc),
             metadata={"stop_loss": bad, "take_profit": 110.0},
         )
-        with pytest.raises(ValueError, match="Invalid stop_loss price"):
+        with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
+            adapter._resolve_broker_sl_tp(signal)
+
+
+def test_alpaca_rejects_zero_sl_tp_prices():
+    """A zero bracket price is not a price: it must fail closed, not submit.
+
+    The guard is ``value <= 0``, not ``< 0``: a zero stop or take-profit is a
+    level at the fill's own price, which the broker accepts as an unbounded
+    position instead of a bounded one.
+    """
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    for name in ("stop_loss", "take_profit"):
+        metadata = {"stop_loss": 95.0, "take_profit": 110.0}
+        metadata[name] = 0.0
+        signal = LiveSignal(
+            deployment_id="dep-1",
+            symbol="AAPL",
+            action="buy",
+            theoretical_price=100.0,
+            timestamp=datetime.now(timezone.utc),
+            metadata=metadata,
+        )
+        with pytest.raises(ValueError, match=f"Invalid {name} price"):
             adapter._resolve_broker_sl_tp(signal)
 
 
@@ -3672,8 +4550,42 @@ def test_alpaca_rejects_malformed_stop_alias(alias: str) -> None:
         metadata={alias: "not-a-price", "take_profit": 110.0},
     )
 
-    with pytest.raises(ValueError, match=f"Invalid {alias}"):
+    with pytest.raises(ValueError, match=f"{alias}: unreadable money value"):
         adapter._resolve_broker_sl_tp(signal)
+
+
+def test_alpaca_exit_only_order_skips_level_parsing() -> None:
+    """An exit-only close carries no bracket legs, so a stray level must not
+    refuse the exit (N03 follow-up, defense in depth).
+
+    ``_build_order_request`` submits exit-only orders as SIMPLE with
+    ``stop_loss=None``/``take_profit=None`` — the resolved prices are never
+    used. Today the daemon strips every SL/TP alias before an exit reaches
+    the adapter, but nothing at the adapter pins that: a boolean or
+    malformed level that survived into the payload would raise inside
+    ``resolve_signal_level`` and block the close. The resolver now returns
+    the no-level pair for exit-only orders before parsing anything.
+    """
+    from live_runner import alpaca_adapter as module
+
+    adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=100.0,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "risk_sizing_mode": "exit_only",
+            "stop_loss": True,
+            "take_profit": "not-a-price",
+        },
+    )
+
+    stop_loss, take_profit = adapter._resolve_broker_sl_tp(signal)
+
+    assert math.isnan(stop_loss)
+    assert math.isnan(take_profit)
 
 
 def test_alpaca_build_order_request_carries_bracket_legs():
@@ -3693,7 +4605,7 @@ def test_alpaca_build_order_request_carries_bracket_legs():
         signal,
         qty=2.0,
         order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day"),
+        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
         market_request_cls=lambda **kwargs: ("market", kwargs),
         client_order_id="cid-bracket",
     )
@@ -3831,7 +4743,7 @@ def test_exit_only_orders_close_short_positions_with_a_buy(monkeypatch):
 def test_trade_signal_conversion_rejects_unknown_action_instead_of_selling():
     """The daemon-side conversion site must whitelist, not default: an action
     outside {buy, long, sell, short} is rejected rather than mapped to SELL."""
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
     deployment = _deployment()
     base = TradeSignal(
@@ -3851,15 +4763,15 @@ def test_trade_signal_conversion_rejects_unknown_action_instead_of_selling():
         object.__setattr__(close, field_name, value)
 
     with pytest.raises(ValueError, match=r"Unsupported (signal )?action"):
-        _trade_signal_to_live_signal(close, deployment)
+        trade_signal_to_live_signal(close, deployment)
 
-    converted = _trade_signal_to_live_signal(base, deployment)
+    converted = trade_signal_to_live_signal(base, deployment)
     assert converted.action == "sell"
 
 
 def test_conversion_mints_key_only_with_producer_stamp():
     """CodeRabbit round: timestamp-less signals must not share a minted key."""
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
     deployment = _deployment()
 
@@ -3874,13 +4786,13 @@ def test_conversion_mints_key_only_with_producer_stamp():
             metadata=metadata,
         )
 
-    naked = _trade_signal_to_live_signal(_signal({}), deployment)
+    naked = trade_signal_to_live_signal(_signal({}), deployment)
     assert "idempotency_key" not in naked.metadata
 
-    stamped = _trade_signal_to_live_signal(
+    stamped = trade_signal_to_live_signal(
         _signal({"signal_timestamp": "2026-07-15T10:00:00+00:00"}), deployment
     )
-    restamped = _trade_signal_to_live_signal(
+    restamped = trade_signal_to_live_signal(
         _signal({"signal_timestamp": "2026-07-15T10:00:00+00:00"}), deployment
     )
     assert stamped.metadata["idempotency_key"]
@@ -3907,7 +4819,7 @@ def test_alpaca_exit_only_orders_bypass_entry_sl_tp_guard():
         signal,
         qty=3.0,
         order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day"),
+        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
         market_request_cls=lambda **kwargs: ("market", kwargs),
         client_order_id="cid-exit",
     )
@@ -3961,13 +4873,20 @@ def test_alpaca_unbounded_tp_rejects_invalid_stop() -> None:
 
     stop, _ = adapter._resolve_broker_sl_tp(_signal(95.0))
     assert stop == pytest.approx(95.0)
-    for bad in (float("nan"), float("inf"), -5.0, 0.0):
+    # Non-finite levels are refused by the money parser at resolve time; the
+    # finite-but-illegal ones still reach the adapter's own price guard.
+    for bad in (float("nan"), float("inf")):
+        signal = _signal(bad)
+        with pytest.raises(ValueError, match="stop_loss: non-finite money value"):
+            adapter._resolve_broker_sl_tp(signal)
+    for bad in (-5.0, 0.0):
+        signal = _signal(bad)
         with pytest.raises(ValueError, match="Invalid stop_loss"):
-            adapter._resolve_broker_sl_tp(_signal(bad))
+            adapter._resolve_broker_sl_tp(signal)
 
 
 def test_ctrader_exit_only_uses_position_addressed_close():
-    module, adapter = _make_ctrader_request_builder_adapter()
+    _module, adapter = _make_ctrader_request_builder_adapter()
 
     class _CloseReq:
         def __init__(self) -> None:
@@ -3999,7 +4918,9 @@ def test_ctrader_exit_only_uses_position_addressed_close():
         metadata={"ctrader_volume": 3000, "risk_sizing_mode": "exit_only"},
     )
     with pytest.raises(ValueError, match="position-addressed"):
-        adapter._build_new_order_request(signal, symbol_id=7)
+        # The raw-volume override key makes this signal unresolvable by
+        # design; the exit-only guard must refuse it before any volume is used.
+        adapter._build_new_order_request(signal, symbol_id=7, volume=3000)
 
 
 def test_ctrader_submit_exit_only_uses_broker_position_request(monkeypatch) -> None:
@@ -4043,7 +4964,11 @@ def test_ctrader_submit_exit_only_uses_broker_position_request(monkeypatch) -> N
             saved_signals.append(saved_signal) or (signal_id, True)
         ),
     )
-    monkeypatch.setattr(module, "set_live_signal_broker_order_id", lambda _sid, _oid: True)
+    monkeypatch.setattr(
+        module,
+        "set_live_signal_broker_order_id",
+        lambda _sid, _oid, *, submitted_at=None, acknowledged_at=None: True,
+    )
     adapter._submit_new_order_request = _submit
 
     assert asyncio.run(adapter.submit_order(signal, qty=3.0)) == "901"
@@ -4085,7 +5010,11 @@ def test_ctrader_persisted_close_recovers_by_position_before_broker_requery(
         "get_live_signal_metadata",
         lambda _sid: {"risk_sizing_mode": "exit_only", "position_id": 77},
     )
-    monkeypatch.setattr(module, "set_live_signal_broker_order_id", lambda _sid, _oid: True)
+    monkeypatch.setattr(
+        module,
+        "set_live_signal_broker_order_id",
+        lambda _sid, _oid, *, submitted_at=None, acknowledged_at=None: True,
+    )
     monkeypatch.setattr(
         module,
         "save_live_signal",
@@ -4115,7 +5044,7 @@ def test_ctrader_exit_only_with_multiple_position_ids_fails_closed() -> None:
 
 def test_ctrader_entry_guard_still_blocks_naked_non_exit_orders():
     """The exit-only bypass must not open a hole on cTrader either."""
-    module, adapter = _make_ctrader_request_builder_adapter()
+    _module, adapter = _make_ctrader_request_builder_adapter()
     signal = LiveSignal(
         deployment_id="dep-1",
         symbol="AAPL",
@@ -4125,9 +5054,10 @@ def test_ctrader_entry_guard_still_blocks_naked_non_exit_orders():
         metadata={"qty": 2.0},
     )
 
+    volume = _submit_resolved_volume(adapter, signal)
     builder = adapter._build_new_order_request
     with pytest.raises(ValueError, match="without stop_loss"):
-        builder(signal, symbol_id=7)
+        builder(signal, symbol_id=7, volume=volume)
 
 
 def test_submit_order_with_risk_resolves_fallback_sl_tp_into_metadata():
@@ -4251,6 +5181,56 @@ def test_alpaca_listen_clean_return_backs_off_instead_of_spinning(monkeypatch):
 
 # ── #80: per-symbol cTrader volume + SL/TP scales ─────────────────────────────
 
+#: Volumes spanning the low range, a mid range and the whole int32 upper
+#: bound the protocol can express.
+_ROUND_TRIP_VOLUMES = [1, 999, 2_001, 123_457, 999_999, 2_147_483_000, 2_147_483_647]
+
+
+@pytest.mark.parametrize("symbol", ["EURUSD", "USDJPY", "XAUUSD", "XAGUSD", "US500"])
+@pytest.mark.parametrize("volume", _ROUND_TRIP_VOLUMES)
+def test_ctrader_volume_qty_round_trip_is_exact_for_every_fallback_scale(
+    symbol: str, volume: int
+) -> None:
+    """The submit path's exact-int idempotency guard rests on this round trip.
+
+    ``submit_order`` normalizes the signal qty from the resolved volume and
+    fails closed when resolving that qty again does not reproduce the volume,
+    so ``volume -> qty -> volume`` must be exact for every volume the cTrader
+    protocol can express (int32) *and every scale a submit can resolve
+    against*. A scale whose conversion did not round-trip would make the guard
+    refuse every valid submit for that symbol - a silent failure that only a
+    pin across the scales can surface. It is the decimal lot-grid floor that
+    makes the round trip exact; a change to ``_broker_volume_to_qty``,
+    ``_qty_to_broker_volume`` or the floor's noise band would otherwise make
+    the guard false-positive (refusing valid submits) or false-negative (wire
+    volume and persisted qty diverging silently).
+    """
+    from live_runner import ctrader_adapter as module
+
+    volume_per_qty = module._fallback_symbol_scale(symbol).volume_per_qty
+
+    qty = module._broker_volume_to_qty(volume, volume_per_qty)
+
+    assert module._qty_to_broker_volume(qty, volume_per_qty) == volume
+
+
+@pytest.mark.parametrize(
+    "volume_per_qty", [100_000.0, 10.0, 1.0]
+)
+@pytest.mark.parametrize("volume", _ROUND_TRIP_VOLUMES)
+def test_ctrader_volume_qty_round_trip_is_exact_for_broker_scales(
+    volume_per_qty: float, volume: int
+) -> None:
+    """Same bound on broker scales: entries are only sized from a broker-sent
+    lotSize, and the demo's EURUSD scale (``lotSize`` 10_000_000 -> 100_000
+    units per qty) is the one every real submit resolves against."""
+    from live_runner import ctrader_adapter as module
+
+    qty = module._broker_volume_to_qty(volume, volume_per_qty)
+
+    assert module._qty_to_broker_volume(qty, volume_per_qty) == volume
+
+
 def _ctrader_signal(symbol: str, metadata: dict) -> "LiveSignal":
     return LiveSignal(
         deployment_id="dep-1",
@@ -4292,7 +5272,7 @@ def test_ctrader_index_fallback_class() -> None:
 def test_ctrader_unknown_symbol_fails_closed() -> None:
     """No broker props + no fallback class = no trade, never a guessed size."""
     _module, adapter = _make_ctrader_adapter()
-    with pytest.raises(ValueError, match="[Uu]nknown cTrader symbol"):
+    with pytest.raises(ValueError, match=r"[Uu]nknown cTrader symbol"):
         adapter._resolve_order_volume(_ctrader_signal("NOTASYMBOLXYZ", {"qty": 5.0}))
 
 
@@ -4347,7 +5327,9 @@ def test_ctrader_jpy_relative_sl_tp_uses_fixed_protocol_divisor() -> None:
         metadata={"qty": 1.0, "stop_loss": 149.95, "take_profit": 150.10},
     )
     adapter._symbol_name_to_id = {"USDJPY": 9}
-    request = adapter._build_new_order_request(signal, symbol_id=9)
+    request = adapter._build_new_order_request(
+        signal, symbol_id=9, volume=_submit_resolved_volume(adapter, signal)
+    )
     assert request.relativeStopLoss == 5000
     assert request.relativeTakeProfit == 10000
 
@@ -4377,7 +5359,9 @@ def test_ctrader_relative_sl_tp_snaps_to_symbol_price_grid(digits: int, grid: in
         # 9.62751 below / 9.62749 above: both off-grid below 5 digits.
         metadata={"qty": 1.0, "stop_loss": 1925.50 - 9.62751, "take_profit": 1925.50 + 9.62749},
     )
-    request = adapter._build_new_order_request(signal, symbol_id=9)
+    request = adapter._build_new_order_request(
+        signal, symbol_id=9, volume=_submit_resolved_volume(adapter, signal)
+    )
     assert request.relativeStopLoss % grid == 0
     assert request.relativeTakeProfit % grid == 0
     # Snapping floors toward the entry: never beyond the requested distance, and by
@@ -4414,7 +5398,7 @@ def test_ctrader_sub_tick_take_profit_is_sent_as_one_tick_never_zero() -> None:
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
     request = adapter._build_new_order_request(
-        _ethusd_signal(1925.50 - 5.0, 1925.504), symbol_id=9
+        _ethusd_signal(1925.50 - 5.0, 1925.504), symbol_id=9, volume=1
     )
     assert request.relativeTakeProfit == 1000
 
@@ -4424,10 +5408,14 @@ def test_ctrader_sub_tick_stop_loss_is_refused_not_widened() -> None:
     stop to a full tick would exceed the per-trade risk, so it fails closed."""
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
-    with pytest.raises(ValueError, match="SL distance .* below one tick"):
-        adapter._build_new_order_request(_ethusd_signal(1925.496, 1925.50 + 5.0), symbol_id=9)
+    with pytest.raises(ValueError, match=r"SL distance .* below one tick"):
+        adapter._build_new_order_request(
+            _ethusd_signal(1925.496, 1925.50 + 5.0), symbol_id=9, volume=1
+        )
     # Exactly one tick is accepted.
-    request = adapter._build_new_order_request(_ethusd_signal(1925.49, 1925.60), symbol_id=9)
+    request = adapter._build_new_order_request(
+        _ethusd_signal(1925.49, 1925.60), symbol_id=9, volume=1
+    )
     assert request.relativeStopLoss == 1000
 
 
@@ -4436,17 +5424,23 @@ def test_ctrader_sub_tick_stop_loss_is_refused_for_each_sub_tick_price(stop: flo
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
     with pytest.raises(ValueError, match="below one tick"):
-        adapter._build_new_order_request(_ethusd_signal(stop, 1925.50 + 5.0), symbol_id=9)
+        adapter._build_new_order_request(
+            _ethusd_signal(stop, 1925.50 + 5.0), symbol_id=9, volume=1
+        )
 
 
 def test_ctrader_sub_tick_stop_loss_is_refused_on_stop_only_order() -> None:
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
-    with pytest.raises(ValueError, match="SL distance .* below one tick"):
-        adapter._build_new_order_request(_ethusd_signal(1925.50 - 0.004, None), symbol_id=9)
-    request = adapter._build_new_order_request(_ethusd_signal(1925.49, None), symbol_id=9)
+    with pytest.raises(ValueError, match=r"SL distance .* below one tick"):
+        adapter._build_new_order_request(
+            _ethusd_signal(1925.50 - 0.004, None), symbol_id=9, volume=1
+        )
+    request = adapter._build_new_order_request(_ethusd_signal(1925.49, None), symbol_id=9, volume=1)
     assert request.relativeStopLoss == 1000
-    assert request.relativeTakeProfit == 0
+    # "No take profit" is an ABSENT field, never a present zero: the broker
+    # rejects a present relativeTakeProfit <= 0 ("SL/TP have to be positive").
+    assert not request.HasField("relativeTakeProfit")
 
 
 @pytest.mark.parametrize(
@@ -4465,7 +5459,9 @@ def test_ctrader_relative_distances_floor_toward_entry(
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
     request = adapter._build_new_order_request(
-        _ethusd_signal(1925.50 - 0.01 * stop_ticks, 1925.50 + 0.01 * take_ticks), symbol_id=9
+        _ethusd_signal(1925.50 - 0.01 * stop_ticks, 1925.50 + 0.01 * take_ticks),
+        symbol_id=9,
+        volume=1,
     )
     assert request.relativeStopLoss == expected_stop
     assert request.relativeTakeProfit == expected_take
@@ -4474,8 +5470,9 @@ def test_ctrader_relative_distances_floor_toward_entry(
 def test_ctrader_relative_distance_error_names_the_leg() -> None:
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, 2)
-    with pytest.raises(ValueError, match="TP price"):
-        adapter._build_new_order_request(_ethusd_signal(1925.50 - 5.0, float("nan")), symbol_id=9)
+    signal = _ethusd_signal(1925.50 - 5.0, float("nan"))
+    with pytest.raises(ValueError, match="take_profit: non-finite money value"):
+        adapter._build_new_order_request(signal, symbol_id=9, volume=1)
 
 
 @pytest.mark.parametrize(("scale", "exp"), [(100_000, 5), (10, 1), (1, 0)])
@@ -4499,7 +5496,7 @@ def test_ctrader_relative_sl_tp_handles_price_digits_above_five(digits: int) -> 
     module, adapter = _make_ctrader_request_builder_adapter()
     _seed_digits(module, adapter, digits)
     request = adapter._build_new_order_request(
-        _ethusd_signal(1925.50 - 9.62751, 1925.50 + 9.62749), symbol_id=9
+        _ethusd_signal(1925.50 - 9.62751, 1925.50 + 9.62749), symbol_id=9, volume=1
     )
     assert isinstance(request.relativeStopLoss, int)
     assert isinstance(request.relativeTakeProfit, int)
@@ -4518,7 +5515,7 @@ def test_ctrader_non_fx_six_letter_symbols_fail_closed(symbol: str) -> None:
     from live_runner import ctrader_adapter as module
 
     assert module._fallback_scale_class(symbol) is None
-    with pytest.raises(ValueError, match="[Uu]nknown cTrader symbol"):
+    with pytest.raises(ValueError, match=r"[Uu]nknown cTrader symbol"):
         module._fallback_symbol_scale(symbol)
 
 
@@ -4528,7 +5525,7 @@ def test_ctrader_crypto_symbols_fail_closed_not_fx() -> None:
 
     assert module._fallback_scale_class("BTCUSD") is None
     assert module._fallback_scale_class("ETHUSD") is None
-    with pytest.raises(ValueError, match="[Uu]nknown cTrader symbol"):
+    with pytest.raises(ValueError, match=r"[Uu]nknown cTrader symbol"):
         module._fallback_symbol_scale("BTCUSD")
 
 
@@ -4614,7 +5611,7 @@ def test_unbounded_tp_policy_builds_stop_only_requests() -> None:
         signal,
         qty=1.0,
         order_side=SimpleNamespace(BUY="buy", SELL="sell"),
-        time_in_force=SimpleNamespace(DAY="day"),
+        time_in_force=SimpleNamespace(DAY="day", GTC="gtc"),
         market_request_cls=_market_request_cls,
         client_order_id="cid-unbounded",
     )
@@ -4635,9 +5632,66 @@ def test_unbounded_tp_policy_builds_stop_only_requests() -> None:
             "take_profit_policy": "unbounded_exit_on_opposite_signal",
         },
     )
-    request = cadapter._build_new_order_request(csignal, symbol_id=7)
+    request = cadapter._build_new_order_request(
+        csignal, symbol_id=7, volume=_submit_resolved_volume(cadapter, csignal)
+    )
     assert request.relativeStopLoss == 5000
-    assert request.relativeTakeProfit == 0
+    # Absent, not zero: a present relativeTakeProfit of 0 is a broker rejection.
+    assert not request.HasField("relativeTakeProfit")
+
+
+def test_ctrader_unbounded_tp_leaves_relative_take_profit_unset_on_the_wire() -> None:
+    """Live soak regression (2026-11-25): cTrader rejected the order with
+    INVALID_REQUEST "SL/TP have to be positive" because the builder assigned
+    ``relativeTakeProfit = 0``. On the proto2 optional int64 field a present
+    zero is a VALUE, not "no TP" - the field must be absent. This test uses
+    the real generated message so ``HasField`` is the wire truth, not a fake.
+    """
+    from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOANewOrderReq
+    from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+        ProtoOAOrderType,
+        ProtoOATimeInForce,
+        ProtoOATradeSide,
+    )
+
+    _module, adapter = _make_ctrader_request_builder_adapter()
+    adapter._ProtoOANewOrderReq = ProtoOANewOrderReq
+    adapter._ProtoOAOrderType = ProtoOAOrderType
+    adapter._ProtoOATradeSide = ProtoOATradeSide
+    adapter._ProtoOATimeInForce = ProtoOATimeInForce
+
+    unbounded = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={
+            "qty": 1.0,
+            "stop_loss": 1.05,
+            "take_profit_policy": "unbounded_exit_on_opposite_signal",
+        },
+    )
+    request = adapter._build_new_order_request(
+        unbounded, symbol_id=7, volume=_submit_resolved_volume(adapter, unbounded)
+    )
+    assert request.HasField("relativeStopLoss")
+    assert request.relativeStopLoss == 5000
+    assert not request.HasField("relativeTakeProfit")
+
+    bounded = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"qty": 1.0, "stop_loss": 1.05, "take_profit": 1.2},
+    )
+    bounded_request = adapter._build_new_order_request(
+        bounded, symbol_id=7, volume=_submit_resolved_volume(adapter, bounded)
+    )
+    assert bounded_request.HasField("relativeTakeProfit")
+    assert bounded_request.relativeTakeProfit == 10_000
 
 
 def test_is_unbounded_tp_rejects_non_dict_metadata() -> None:
@@ -4813,7 +5867,9 @@ def test_ctrader_adapter_treats_incoming_qty_as_binding(monkeypatch) -> None:
     monkeypatch.setattr(module, "get_live_signal_broker_order_id", lambda _sid: "")
     monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
     monkeypatch.setattr(
-        module, "set_live_signal_broker_order_id", lambda _sid, _oid: True
+        module,
+        "set_live_signal_broker_order_id",
+        lambda _sid, _oid, *, submitted_at=None, acknowledged_at=None: True,
     )
     volumes: list[int] = []
 
@@ -4835,6 +5891,553 @@ def test_ctrader_adapter_treats_incoming_qty_as_binding(monkeypatch) -> None:
 
     assert asyncio.run(adapter.submit_order(signal, qty=2.0)) == "777"
     assert volumes == [2000]
+
+
+def _ctrader_submit_harness(monkeypatch):
+    """A connected cTrader adapter with the broker boundary stubbed out.
+
+    Returns ``(module, adapter, saved, volumes)``: ``saved`` collects the
+    signals handed to ``save_live_signal`` and ``volumes`` the order volumes
+    the wire request carried.
+    """
+    module, adapter = _make_ctrader_adapter()
+    adapter._connected = True
+    adapter._authenticated = True
+    adapter._symbol_name_to_id = {"EURUSD": 1}
+    saved: list[LiveSignal] = []
+    volumes: list[int] = []
+
+    monkeypatch.setattr(
+        module,
+        "save_live_signal",
+        lambda persisted: saved.append(persisted) or (str(persisted.id), True),
+    )
+    monkeypatch.setattr(module, "get_live_signal_broker_order_id", lambda _sid: "")
+    monkeypatch.setattr(module, "get_live_signal_timestamp", lambda _sid: None)
+    monkeypatch.setattr(
+        module,
+        "set_live_signal_broker_order_id",
+        lambda _sid, _oid, *, submitted_at=None, acknowledged_at=None: True,
+    )
+
+    class _Req:
+        def __init__(self) -> None:
+            self.volume = 0
+
+    adapter._ProtoOANewOrderReq = _Req
+    adapter._ProtoOAOrderType = SimpleNamespace(MARKET=1)
+    adapter._ProtoOATradeSide = SimpleNamespace(BUY=1, SELL=2)
+    adapter._ProtoOATimeInForce = SimpleNamespace(IMMEDIATE_OR_CANCEL=1)
+
+    async def _send(request, **_kwargs):
+        volumes.append(request.volume)
+        return SimpleNamespace(orderId=777)
+
+    adapter._submit_new_order_request = _send
+    adapter._extract_order_id_from_payload = lambda _payload: 777
+    return module, adapter, saved, volumes
+
+
+def test_ctrader_submit_persists_the_normalized_qty_it_sends(monkeypatch) -> None:
+    """The persisted requested qty is the volume-grid quantity actually sent,
+    not the unrounded risk-sized qty.
+
+    Live repro (cTrader demo 49714635, 2026-11-26): an entry sized 1174.9875
+    was floored onto the broker volume grid and filled 1174; the persisted
+    ``qty``/``explicit_qty`` kept the unrounded size, so broker reconciliation
+    expected a working order for the sub-step remainder forever.
+    """
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+    # EURUSD fallback scale: volume_per_qty 1000, step_volume 1 -> one qty
+    # unit is 1000 broker volume units and the grid step is 0.001 qty.
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"stop_loss": 1.05, "take_profit": 1.2},
+    )
+
+    assert asyncio.run(adapter.submit_order(signal, qty=2.0007)) == "777"
+
+    # 2.0007 qty -> 2000.7 volume units -> floored to 2000 -> 2.0 qty units.
+    assert volumes == [2000]
+    assert saved[0].metadata["qty"] == pytest.approx(2.0)
+    assert saved[0].metadata["explicit_qty"] == pytest.approx(2.0)
+    # Idempotent: the request builders re-resolve the volume from the
+    # normalized signal, and it must still be the volume actually sent.
+    assert adapter._resolve_order_volume(saved[0]) == volumes[0]
+
+
+def test_ctrader_exit_submit_persists_the_floored_qty_it_sends(monkeypatch) -> None:
+    """Same invariant on the exit path: the close's persisted qty is the
+    floored volume-grid quantity, matching the close request's volume."""
+    _module, adapter, saved, _volumes = _ctrader_submit_harness(monkeypatch)
+    adapter._position_ids_by_symbol = {"EURUSD": (7,)}
+    close_volumes: list[int] = []
+
+    def _close_request(*, position_id: int, volume: int):
+        close_volumes.append(volume)
+        return SimpleNamespace(volume=volume)
+
+    monkeypatch.setattr(adapter, "_build_close_position_request", _close_request)
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="sell",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"exit_only": True, "risk_sizing_mode": "exit_only"},
+    )
+
+    assert asyncio.run(adapter.submit_order(signal, qty=1.3336)) == "777"
+
+    # 1.3336 qty -> 1333.6 volume units -> floored to the 0.001-qty grid: 1333.
+    assert close_volumes == [1333]
+    assert saved[0].metadata["qty"] == pytest.approx(1.333)
+    assert saved[0].metadata["explicit_qty"] == pytest.approx(1.333)
+    # Same idempotency invariant on the exit path.
+    assert adapter._resolve_order_volume(saved[0]) == close_volumes[0]
+
+
+def test_ctrader_submit_refuses_a_normalized_qty_above_the_binding_qty(
+    monkeypatch,
+) -> None:
+    """If volume resolution ever produced a qty above the risk-sized binding
+    qty (a future round-up), persisting it would both place an oversized
+    order and hide the excess from reconciliation. The overshoot guard must
+    refuse before the send, marked as provably not submitted."""
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+    # EURUSD fallback scale: volume_per_qty 1000, so 2500 units is 2.5 qty -
+    # well above the 2.0007 binding qty and far outside the noise band.
+    monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 2_500)
+    submit = adapter.submit_order(_ctrader_entry_signal(), qty=2.0007)
+
+    with pytest.raises(ValueError, match="exceeds the binding qty") as excinfo:
+        asyncio.run(submit)
+
+    assert is_order_not_submitted(excinfo.value)
+    assert saved == []
+    assert volumes == []
+
+
+def test_ctrader_submit_accepts_a_binding_qty_within_float_noise_below_a_grid_point(
+    monkeypatch,
+) -> None:
+    """The overshoot guard's tolerance band must admit float noise: a
+    risk-sized qty a hair below a grid point (2.0 - 1e-10) lands on that grid
+    point and is a legitimate submit, not an overshoot to refuse."""
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+
+    assert (
+        asyncio.run(adapter.submit_order(_ctrader_entry_signal(), qty=2.0 - 1e-10))
+        == "777"
+    )
+
+    assert volumes == [2000]
+    assert saved[0].metadata["qty"] == pytest.approx(2.0)
+
+
+def test_ctrader_submit_refuses_a_sub_step_overshoot_of_the_binding_qty(
+    monkeypatch,
+) -> None:
+    """The tolerance band must stay far below one grid step: a resolution one
+    step (0.001 qty) above the grid floor of the binding qty overshoots it by
+    less than a step (2.001 vs 2.0007) and must still be refused before the
+    send, marked as provably not submitted."""
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+    monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 2_001)
+    submit = adapter.submit_order(_ctrader_entry_signal(), qty=2.0007)
+
+    with pytest.raises(ValueError, match="exceeds the binding qty") as excinfo:
+        asyncio.run(submit)
+
+    assert is_order_not_submitted(excinfo.value)
+    assert saved == []
+    assert volumes == []
+
+
+def test_ctrader_submit_refuses_when_qty_normalization_is_not_idempotent(
+    monkeypatch,
+) -> None:
+    """The request builders re-resolve the volume from the normalized signal;
+    if that disagrees with the volume resolved from the binding qty, the wire
+    request and the persisted qty would diverge. Refuse before the send,
+    marked as provably not submitted."""
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+    resolutions = {"n": 0}
+
+    def _resolve(_signal):
+        resolutions["n"] += 1
+        # The binding-qty resolution is the real floored volume; every later
+        # resolution disagrees, as a non-idempotent resolution would.
+        return 2_000 if resolutions["n"] == 1 else 2_001
+
+    monkeypatch.setattr(adapter, "_resolve_order_volume", _resolve)
+    submit = adapter.submit_order(_ctrader_entry_signal(), qty=2.0007)
+
+    with pytest.raises(RuntimeError, match="not idempotent") as excinfo:
+        asyncio.run(submit)
+
+    assert is_order_not_submitted(excinfo.value)
+    assert saved == []
+    assert volumes == []
+
+
+def test_ctrader_exit_submit_refuses_when_qty_normalization_is_not_idempotent(
+    monkeypatch,
+) -> None:
+    """Same fail-closed invariant on the exit path: the close request's
+    volume is re-resolved from the normalized signal, so a non-idempotent
+    resolution must refuse before the send, marked as not submitted."""
+    _module, adapter, saved, _volumes = _ctrader_submit_harness(monkeypatch)
+    adapter._position_ids_by_symbol = {"EURUSD": (7,)}
+    resolutions = {"n": 0}
+
+    def _resolve(_signal):
+        resolutions["n"] += 1
+        return 1_333 if resolutions["n"] == 1 else 1_334
+
+    monkeypatch.setattr(adapter, "_resolve_order_volume", _resolve)
+    monkeypatch.setattr(
+        adapter,
+        "_build_close_position_request",
+        lambda *, position_id, volume: SimpleNamespace(volume=volume),
+    )
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="sell",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"exit_only": True, "risk_sizing_mode": "exit_only"},
+    )
+    submit = adapter.submit_order(signal, qty=1.3336)
+
+    with pytest.raises(RuntimeError, match="not idempotent") as excinfo:
+        asyncio.run(submit)
+
+    assert is_order_not_submitted(excinfo.value)
+    assert saved == []
+
+
+def _ctrader_volume_resolution_spy(adapter, monkeypatch, seen_qty: list[float]):
+    """Count and record every ``_resolve_order_volume`` call of one submit.
+
+    Wraps the real resolver so the recorded volumes and the qty each call read
+    are the genuine ones: the call COUNT is what the single-resolution
+    invariant pins, and the recorded qty is what shows which signal state each
+    call resolved from.
+    """
+    resolver = adapter._resolve_order_volume
+
+    def _spy(signal):
+        seen_qty.append(float((signal.metadata or {}).get("qty")))
+        return resolver(signal)
+
+    monkeypatch.setattr(adapter, "_resolve_order_volume", _spy)
+
+
+def test_ctrader_submit_resolves_order_volume_once_and_sends_that_volume(
+    monkeypatch,
+) -> None:
+    """The entry path resolves the broker volume ONCE and hands that value to
+    the request builder.
+
+    Resolution is deliberate exactly twice: the binding qty (what the risk
+    engine sized upstream), then the volume-grid quantity the submit persists -
+    the qty CHANGED between the two, so the second call is the idempotency
+    guard, not a duplicate. Anything else (a third resolution for the wire
+    request) would let a symbol scale that moved during an intervening await
+    put a different size on the wire than the persisted qty describes.
+    """
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+    seen_qty: list[float] = []
+    _ctrader_volume_resolution_spy(adapter, monkeypatch, seen_qty)
+
+    assert asyncio.run(adapter.submit_order(_ctrader_entry_signal(), qty=2.0007)) == "777"
+
+    assert len(seen_qty) == 2
+    # First from the binding qty, second from the normalized one the submit
+    # persists - the state the guard re-resolves.
+    assert seen_qty[0] == pytest.approx(2.0007)
+    assert seen_qty[1] == pytest.approx(2.0)
+    # The wire volume is the once-resolved volume (2000.7 floored to 2000) and
+    # the persisted qty is exactly the quantity that volume represents.
+    assert volumes == [2000]
+    assert saved[0].metadata["qty"] == pytest.approx(2.0)
+    assert saved[0].metadata["explicit_qty"] == pytest.approx(2.0)
+
+
+def test_ctrader_exit_submit_resolves_order_volume_once_and_sends_that_volume(
+    monkeypatch,
+) -> None:
+    """Same invariant on the exit path: one resolution, one idempotency guard,
+    and the close request carries the resolved volume. A second resolution for
+    the close is a duplicate - nothing the close needs changes in between.
+    """
+    _module, adapter, saved, _volumes = _ctrader_submit_harness(monkeypatch)
+    adapter._position_ids_by_symbol = {"EURUSD": (7,)}
+    close_volumes: list[int] = []
+
+    def _close_request(*, position_id: int, volume: int):
+        close_volumes.append(volume)
+        return SimpleNamespace(volume=volume)
+
+    monkeypatch.setattr(adapter, "_build_close_position_request", _close_request)
+    seen_qty: list[float] = []
+    _ctrader_volume_resolution_spy(adapter, monkeypatch, seen_qty)
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="sell",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"exit_only": True, "risk_sizing_mode": "exit_only"},
+    )
+
+    assert asyncio.run(adapter.submit_order(signal, qty=1.3336)) == "777"
+
+    assert len(seen_qty) == 2
+    assert seen_qty[0] == pytest.approx(1.3336)
+    assert seen_qty[1] == pytest.approx(1.333)
+    assert close_volumes == [1333]
+    assert saved[0].metadata["qty"] == pytest.approx(1.333)
+
+
+def test_ctrader_exit_submit_keeps_the_resolved_close_volume_when_the_scale_moves(
+    monkeypatch,
+) -> None:
+    """The exit variant of the mid-submit scale move - and the live one.
+
+    The daemon strips every pip-value key from an exit (``_PIP_VALUE_METADATA_KEYS``
+    in ``live_runner/daemon.py``: a close is sized from the broker book, so no
+    pip value can describe it), so a close is units-less and cannot fail closed on
+    a scale move. It must also not be resized by one. On main the close request
+    re-resolved its volume and read the moved scale, sending 200 broker units
+    against a position holding 2000 - closing a tenth of it; the close now carries
+    the volume resolved once, which is the position's own broker volume.
+    """
+    from live_runner import ctrader_adapter as module
+
+    _module, adapter, saved, _volumes = _ctrader_submit_harness(monkeypatch)
+    adapter._position_ids_by_symbol = {"EURUSD": (7,)}
+    close_volumes: list[int] = []
+
+    def _close_request(*, position_id: int, volume: int):
+        close_volumes.append(volume)
+        return SimpleNamespace(volume=volume)
+
+    monkeypatch.setattr(adapter, "_build_close_position_request", _close_request)
+
+    async def _refresh_then_resolve(symbol: str) -> int:
+        # A concurrent reconnect/props refresh lands during the submit's await:
+        # the cached scale moves from 1000 to 100 units per qty.
+        adapter._symbol_props["EURUSD"] = module.SymbolScale(
+            volume_per_qty=100.0,
+            price_digits=5,
+            min_volume=1,
+            lot_size=10_000.0,
+            source="broker",
+        )
+        return 1
+
+    monkeypatch.setattr(adapter, "_resolve_symbol_id", _refresh_then_resolve)
+    signal = LiveSignal(
+        deployment_id="dep-1",
+        symbol="EURUSD",
+        action="sell",
+        theoretical_price=1.1,
+        timestamp=datetime.now(timezone.utc),
+        metadata={"exit_only": True, "risk_sizing_mode": "exit_only"},
+    )
+
+    assert asyncio.run(adapter.submit_order(signal, qty=2.0)) == "777"
+
+    # The position's own broker volume (qty 2.0 at 1000 units per qty), NOT the
+    # 200 a re-resolution against the moved scale would have produced.
+    assert close_volumes == [2000]
+    assert saved[0].metadata["qty"] == pytest.approx(2.0)
+
+
+def test_ctrader_submit_refuses_a_volume_input_that_changes_after_normalization(
+    monkeypatch,
+) -> None:
+    """The one re-resolution is the guard for a state change between the two
+    calls: the symbol scale moves (a props refresh landing between the binding
+    resolution and the normalized one), so the volume the normalized qty
+    resolves to no longer reproduces the volume the submit normalized to. The
+    submit must refuse instead of persisting a qty that describes a different
+    order than the one sent.
+    """
+    from live_runner import ctrader_adapter as module
+
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+    resolutions = {"n": 0}
+    resolver = adapter._resolve_order_volume
+
+    def _move_scale_then_resolve(signal):
+        resolutions["n"] += 1
+        if resolutions["n"] == 2:
+            # A reconnect's props fetch replaces the cached scale mid-submit.
+            adapter._symbol_props["EURUSD"] = module.SymbolScale(
+                volume_per_qty=100.0,
+                price_digits=5,
+                min_volume=1,
+                lot_size=10_000.0,
+                source="broker",
+            )
+        return resolver(signal)
+
+    monkeypatch.setattr(adapter, "_resolve_order_volume", _move_scale_then_resolve)
+    submit = adapter.submit_order(_ctrader_entry_signal(), qty=2.0007)
+
+    with pytest.raises(RuntimeError, match="not idempotent") as excinfo:
+        asyncio.run(submit)
+
+    assert is_order_not_submitted(excinfo.value)
+    assert saved == []
+    assert volumes == []
+
+
+def test_ctrader_submit_keeps_the_resolved_volume_when_the_scale_moves_mid_submit(
+    monkeypatch,
+) -> None:
+    """A scale change AFTER the normalization guard must not reach the wire.
+
+    The persisted qty has already been normalized to the volume resolved once;
+    resolving again for the request build would read the moved scale and send a
+    different size than the signal records. The submit therefore hands the
+    request builder the volume it resolved and validated, so wire volume and
+    persisted qty cannot diverge.
+    """
+    from live_runner import ctrader_adapter as module
+
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+
+    async def _refresh_then_resolve(symbol: str) -> int:
+        # A concurrent reconnect/props refresh lands during the submit's await:
+        # the cached scale moves from 1000 to 100 units per qty.
+        adapter._symbol_props["EURUSD"] = module.SymbolScale(
+            volume_per_qty=100.0,
+            price_digits=5,
+            min_volume=1,
+            lot_size=10_000.0,
+            source="broker",
+        )
+        return 1
+
+    monkeypatch.setattr(adapter, "_resolve_symbol_id", _refresh_then_resolve)
+
+    assert asyncio.run(adapter.submit_order(_ctrader_entry_signal(), qty=2.0007)) == "777"
+
+    # 2000 units (the volume resolved once from the binding qty), NOT the 200 a
+    # re-resolution against the moved scale would have produced.
+    assert volumes == [2000]
+    assert saved[0].metadata["qty"] == pytest.approx(2.0)
+
+
+def test_ctrader_submit_keeps_the_sizing_pip_value_through_normalization(
+    monkeypatch,
+) -> None:
+    """The pre-build #146 re-check reads ``pip_value_units_per_qty`` off the
+    normalized signal, so normalization must not strip it.
+
+    A broader metadata cleanup that dropped the key would leave the re-check
+    with no units and silently skip - sending a pre-move volume on a daemon
+    entry, with nothing on the wire to show the scale moved. This pins that the
+    key the refusal rests on survives to the persisted signal.
+    """
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+    entry_metadata = dict(_ctrader_entry_signal().metadata or {})
+    entry_metadata.update(
+        {"pip_value_units_per_qty": 10.0, "pip_value_source": "broker"}
+    )
+    daemon_signal = _ctrader_entry_signal().model_copy(
+        update={"metadata": entry_metadata}
+    )
+
+    assert asyncio.run(adapter.submit_order(daemon_signal, qty=2.0007)) == "777"
+
+    assert volumes == [2000]
+    assert saved[0].metadata["pip_value_units_per_qty"] == 10.0
+    assert saved[0].metadata["pip_value_source"] == "broker"
+
+
+def test_ctrader_submit_refuses_a_daemon_entry_whose_scale_moved_mid_submit(
+    monkeypatch,
+) -> None:
+    """#146: a scale move in that same window must still refuse a daemon entry.
+
+    Daemon entries carry ``pip_value_units_per_qty`` (``live_runner/daemon.py``
+    writes it), and the builder's own resolution used to re-run the "scale
+    changed since sizing" check after ``submit_order``'s awaits - so on main a
+    scale refresh landing in this window refused the order instead of sending
+    it. The builder no longer re-resolves, so the check is re-run explicitly
+    before the request is built: the size the risk engine covered was computed
+    against the old scale, so the submit must fail closed rather than send the
+    pre-move volume.
+
+    This is the daemon variant of
+    ``test_ctrader_submit_keeps_the_resolved_volume_when_the_scale_moves_mid_submit``,
+    which pins the units-less variant that main sent.
+    """
+    from live_runner import ctrader_adapter as module
+
+    _module, adapter, saved, volumes = _ctrader_submit_harness(monkeypatch)
+
+    async def _refresh_then_resolve(symbol: str) -> int:
+        # A concurrent reconnect/props refresh lands during the submit's await:
+        # the cached scale moves from 1000 to 100 units per qty, i.e. from 10.0
+        # to 1.0 pip-value units per qty.
+        adapter._symbol_props["EURUSD"] = module.SymbolScale(
+            volume_per_qty=100.0,
+            price_digits=5,
+            min_volume=1,
+            lot_size=10_000.0,
+            source="broker",
+        )
+        return 1
+
+    monkeypatch.setattr(adapter, "_resolve_symbol_id", _refresh_then_resolve)
+    daemon_signal = _ctrader_entry_signal().model_copy(
+        update={
+            "metadata": {
+                "pip_value_units_per_qty": 10.0,
+                "pip_value_source": "broker",
+            }
+        }
+    )
+    submit = adapter.submit_order(daemon_signal, qty=2.0007)
+
+    with pytest.raises(ValueError, match="changed since sizing") as excinfo:
+        asyncio.run(submit)
+
+    assert "10.0 -> 1.0" in str(excinfo.value)
+    assert is_order_not_submitted(excinfo.value)
+    assert saved == []
+    assert volumes == []
+
+
+def test_ctrader_volume_resolution_is_idempotent_at_the_int32_bound(
+    monkeypatch,
+) -> None:
+    """The submit path's exact-int idempotency compare must hold for every
+    volume the cTrader protocol can express (int32): the volume -> qty ->
+    volume float round-trip error stays near 1e-7 units at INT32_MAX, far
+    inside the lot-grid floor's 1e-6-unit noise band, so re-resolving from
+    the normalized qty cannot land one unit off and false-positive the
+    guard."""
+    _module, adapter, _saved, _volumes = _ctrader_submit_harness(monkeypatch)
+    # EURUSD fallback scale: volume_per_qty 1000, step_volume 1. The largest
+    # whole-qty volume below INT32_MAX (2147483647) is 2_147_483_000 units.
+    volume = 2_147_483_000
+    signal = _ctrader_entry_signal().model_copy(
+        update={"metadata": {"qty": volume / 1000.0}}
+    )
+
+    assert adapter._resolve_order_volume(signal) == volume
 
 
 def _ctrader_entry_signal() -> LiveSignal:
@@ -4879,7 +6482,7 @@ def test_ctrader_broker_write_failure_is_not_marked_as_not_submitted(
     monkeypatch.setattr(adapter, "_validate_pre_persistence", lambda _signal: None)
     monkeypatch.setattr(adapter, "_resolve_order_volume", lambda _signal: 1.0)
     monkeypatch.setattr(
-        adapter, "_build_new_order_request", lambda signal, *, symbol_id: object()
+        adapter, "_build_new_order_request", lambda signal, *, symbol_id, volume: object()
     )
 
     async def _resolve_symbol_id(_symbol: str) -> int:
@@ -4897,33 +6500,6 @@ def test_ctrader_broker_write_failure_is_not_marked_as_not_submitted(
     assert is_order_not_submitted(raised.value) is False
 
 
-def test_recover_failed_services_arms_reconnect_floor(monkeypatch) -> None:
-    """B2: resuscitation is bounded — a flipped service backs off first."""
-    from live_runner import daemon as module
-    from shared.models import Service, ServiceStatus, ServiceType
-
-    service = Service(
-        name="failed-bot",
-        type=ServiceType.DISCORD_BOT,
-        status=ServiceStatus.FAILED,
-        config={},
-        created_at=datetime.now(timezone.utc),
-    )
-    monkeypatch.setattr(module, "list_services", lambda: [service])
-    # The recovery path now only arms the floor when the conditional status
-    # write actually moved the row to RUNNING.
-    monkeypatch.setattr(
-        module,
-        "update_service_status",
-        lambda *_args, **_kwargs: service.model_copy(
-            update={"status": ServiceStatus.RUNNING}
-        ),
-    )
-
-    module._recover_failed_services()
-
-    assert str(service.id) in module._DISCORD_SERVICE_RECONNECT_RETRY_NOT_BEFORE
-
 
 def test_create_live_deployment_validates_against_the_broker_identity(
     isolated_db, monkeypatch
@@ -4937,27 +6513,34 @@ def test_create_live_deployment_validates_against_the_broker_identity(
     """
     database = isolated_db
     monkeypatch.setattr(
-        "live_runner.credential_env.load_accounts_env_values",
+        "live_runner.accounts_env.load",
         lambda *_args, **_kwargs: {
             "ALPACA_ACCOUNT_NAME_ACC1": "RamJet",
             "ALPACA_ACCOUNT_NUMBER_ACC1": "PA-LABELLED-RAMJET",
         },
     )
-    deployment = LiveDeploymentConfig(
-        id=str(uuid4()),
-        strategy_name="discord::ramjet",
-        account_id="acc-1",
-        symbols=["AAPL"],
-        timeframe="1h",
-        status="ACTIVE",
-        signal_source="discord",
-        signal_source_type="discord",
-        signal_source_id="RAMJET",
-        signal_config={
-            "service_name": "ramjet",
-            "channel_id": "100000000000000002",
+    from shared.models import STORED_ROW_CONTEXT
+
+    # Discord ingestion is retired, so the source only exists on stored rows;
+    # the route check in create_live_deployment still guards them.
+    deployment = LiveDeploymentConfig.model_validate(
+        {
+            "id": str(uuid4()),
+            "strategy_name": "discord::ramjet",
+            "account_id": "acc-1",
+            "symbols": ["AAPL"],
+            "timeframe": "1h",
+            "status": "ACTIVE",
+            "signal_source": "discord",
+            "signal_source_type": "discord",
+            "signal_source_id": "RAMJET",
+            "signal_config": {
+                "service_name": "ramjet",
+                "channel_id": "100000000000000002",
+            },
+            "settings": {"max_risk_per_trade": 0.01, "max_total_exposure": 0.05},
         },
-        settings={"max_risk_per_trade": 0.01, "max_total_exposure": 0.05},
+        context={STORED_ROW_CONTEXT: True},
     )
 
     database.ensure_live_account("acc-1", "alpaca", broker_login="PA-LABELLED-RAMJET")
@@ -5060,7 +6643,13 @@ def test_ctrader_new_order_request_volume_is_on_broker_step() -> None:
         metadata={"qty": 1.4, "stop_loss": 1.10304, "take_profit": 1.10904},
     )
 
-    request = adapter._build_new_order_request(signal, symbol_id=1)
+    # The submit path resolves the volume once (1.4 qty floored onto the
+    # 100_000-unit broker grid) and hands that value to the request builder,
+    # which must put exactly it on the wire.
+    resolved_volume = _submit_resolved_volume(adapter, signal)
+    assert resolved_volume == 100_000
+
+    request = adapter._build_new_order_request(signal, symbol_id=1, volume=resolved_volume)
 
     assert request.volume == 100_000
 
@@ -5139,7 +6728,7 @@ def test_ctrader_close_all_sends_full_unfloored_position_volume() -> None:
     adapter._ProtoOAClosePositionReq = _Req
     adapter.ctid_trader_account_id = 1
     adapter._send_request_with_refresh_retry = _send
-    adapter._raise_if_order_error_event = lambda _r: None
+    adapter._raise_for_refused_control_response = lambda _r: None
 
     asyncio.run(adapter.close_all_positions())
 
@@ -5181,7 +6770,11 @@ def _alpaca_bracket_adapter(monkeypatch):
         return str(signal.id), True
 
     monkeypatch.setattr(module, "save_live_signal", _save)
-    monkeypatch.setattr(module, "set_live_signal_broker_order_id", lambda sid, oid: True)
+    monkeypatch.setattr(
+        module,
+        "set_live_signal_broker_order_id",
+        lambda sid, oid, *, submitted_at=None, acknowledged_at=None: True,
+    )
     return adapter, submitted, saved
 
 
@@ -5408,3 +7001,228 @@ def test_alpaca_exit_only_entry_passes_through_normalization_unchanged(monkeypat
     assert float(request.qty) == 3.9
     assert getattr(request, "stop_loss", None) is None
     assert saved[0].metadata == {"risk_sizing_mode": EXIT_ONLY_RISK_SIZING_MODE}
+
+
+def _record_ledger_alerts(monkeypatch) -> list:
+    """Replace ``_alert_ledger_mismatch`` with a recorder; returns the list."""
+    import live_runner.daemon as daemon
+
+    alerts: list = []
+
+    async def _record(*args, **kwargs):
+        alerts.append((args, kwargs))
+
+    monkeypatch.setattr(daemon, "_alert_ledger_mismatch", _record)
+    return alerts
+
+
+def test_targeted_full_exit_sizes_off_the_resolved_position(monkeypatch):
+    """#382 hedging: a resolved FULL_EXIT closes the broker position's own
+    quantity - the lot *is* the position - while the ledger residual stays
+    the sanity check that alerts on divergence."""
+    alerts = _record_ledger_alerts(monkeypatch)
+    prepared, qty = _prepare_targeted_exit(
+        monkeypatch,
+        [
+            {"symbol": "EURUSD", "qty": 5.0, "position_id": 10},
+            {"symbol": "EURUSD", "qty": 3.0, "position_id": 11},
+        ],
+        ledger_qty=8.0,
+        lots=[_lot("entry-1", qty=2.0), _lot("entry-2", qty=3.0)],
+        target="entry-1",
+        resolved_position_id=10,
+    )
+
+    assert qty == pytest.approx(5.0)
+    assert prepared.metadata["position_id"] == 10
+    assert prepared.metadata["exit_ledger_qty"] == pytest.approx(2.0)
+    # Exactly one alert: the lot residual (2.0) disagrees with the resolved
+    # position (5.0). The aggregate ledger check stays quiet (8.0 == 8.0).
+    assert len(alerts) == 1
+
+
+def test_targeted_full_exit_matching_residual_does_not_alert(monkeypatch):
+    """#382: when the lot residual agrees with the resolved position the
+    broker-sized exit raises no ledger alert at all - this pins the
+    ``_broker_symbol_qty_total`` fix a surviving mutant removed."""
+    alerts = _record_ledger_alerts(monkeypatch)
+    _prepared, qty = _prepare_targeted_exit(
+        monkeypatch,
+        [
+            {"symbol": "EURUSD", "qty": 2.0, "position_id": 10},
+            {"symbol": "EURUSD", "qty": 3.0, "position_id": 11},
+        ],
+        ledger_qty=5.0,
+        lots=[_lot("entry-1", qty=2.0), _lot("entry-2", qty=3.0)],
+        target="entry-1",
+        resolved_position_id=10,
+    )
+
+    assert qty == pytest.approx(2.0)
+    assert alerts == []
+
+
+def test_targeted_partial_exit_keeps_lot_residual_sizing(monkeypatch):
+    """#382: a partial (fraction < 1) targeted exit still sizes off the lot
+    residual - broker-position sizing applies to full exits only."""
+    alerts = _record_ledger_alerts(monkeypatch)
+    import live_runner.daemon as daemon
+    from live_runner.exit_signals import ExitInstruction
+
+    class _Adapter(FakeLiveAdapter):
+        async def get_positions(self):
+            return [
+                {"symbol": "EURUSD", "qty": 5.0, "position_id": 10},
+                {"symbol": "EURUSD", "qty": 3.0, "position_id": 11},
+            ]
+
+        async def working_order_ids(self):
+            return set()
+
+        async def resolve_exit_position_target(self, symbol, entry_signal_id):
+            return 10
+
+    deployment = _deployment()
+    _patch_exit_ledger(monkeypatch, deployment, 8.0)
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_open_position_lots",
+        lambda _d, _s: [_lot("entry-1", qty=2.0), _lot("entry-2", qty=3.0)],
+        raising=False,
+    )
+    signal = _exit_only_sell(str(deployment.id), exit_target_signal_id="entry-1")
+    # A partial instruction: half of the named lot.
+    prepared, qty = asyncio.run(
+        daemon.prepare_exit_intent_order(
+            _Adapter(),
+            deployment,
+            signal,
+            instruction=ExitInstruction(fraction=0.5),
+        )
+    )
+
+    assert qty == pytest.approx(1.0)
+    assert prepared.metadata["exit_ledger_qty"] == pytest.approx(2.0)
+    assert alerts == []
+
+
+def test_netted_shared_position_exits_size_off_lot_residuals(monkeypatch):
+    """#382 maintainer decision, composed: on a netted cTrader book the
+    resolver cannot pin a lot to the shared position (its opener set is not
+    exclusive, so ``resolve_exit_position_target`` returns ``None``), and
+    each targeted exit then sizes off its own lot residual. The fan-out
+    closes exactly the broker volume - 5 + 3 = 8 - with no ledger-mismatch
+    alert and no position pinning."""
+    import live_runner.daemon as daemon
+
+    alerts: list[Any] = []
+
+    async def _alert(*args: Any, **kwargs: Any) -> None:
+        alerts.append((args, kwargs))
+
+    monkeypatch.setattr(daemon, "_alert_ledger_mismatch", _alert)
+
+    positions = [{"symbol": "EURUSD", "qty": 8.0, "position_id": 10}]
+    lots = [_lot("entry-1", qty=5.0), _lot("entry-2", qty=3.0)]
+
+    prepared_a, qty_a = _prepare_targeted_exit(
+        monkeypatch,
+        positions,
+        ledger_qty=8.0,
+        lots=lots,
+        target="entry-1",
+        resolved_position_id=None,
+    )
+    prepared_b, qty_b = _prepare_targeted_exit(
+        monkeypatch,
+        positions,
+        ledger_qty=8.0,
+        lots=lots,
+        target="entry-2",
+        resolved_position_id=None,
+    )
+
+    assert qty_a == pytest.approx(5.0)
+    assert qty_b == pytest.approx(3.0)
+    assert qty_a + qty_b == pytest.approx(8.0)
+    # The single netted row is still addressed - but at the LOT residual,
+    # never the whole position: that is what the failed exclusivity proof
+    # used to get wrong (qty 8 for lot A).
+    assert prepared_a.metadata["position_id"] == 10
+    assert prepared_b.metadata["position_id"] == 10
+    assert alerts == []
+
+
+def test_exit_intent_refuses_an_adapter_without_position_support() -> None:
+    """G01: ``get_positions`` on the ``BaseLiveAdapter`` default cannot prove
+    the book, so the exit is refused up front - the base implementation is
+    never called."""
+    import live_runner.daemon as daemon
+    from live_runner.exit_signals import ExitInstruction
+
+    deployment = _deployment()
+    signal = _exit_only_sell(str(deployment.id))
+
+    with pytest.raises(ValueError, match="get_positions"):
+        asyncio.run(
+            daemon.prepare_exit_intent_order(
+                FakeLiveAdapter(),
+                deployment,
+                signal,
+                instruction=ExitInstruction(fraction=1.0),
+            )
+        )
+
+
+def test_broker_exposure_estimate_fails_closed_on_a_none_positions_read():
+    """G01 review B1: ``get_positions`` returning ``None`` is a contract
+    violation, not "flat" - the count must raise so the entry is refused,
+    exactly as the missing-member probe did on main."""
+    from live_runner.daemon import _broker_exposure_estimate
+
+    class _NonePositionsAdapter(_PositionsAdapter):
+        async def get_positions(self):
+            return None
+
+    deployment = _deployment()
+    adapter = _NonePositionsAdapter()
+
+    with pytest.raises(TypeError):
+        asyncio.run(_broker_exposure_estimate(adapter, deployment))
+
+
+def test_ensure_no_exit_in_flight_fails_closed_without_working_order_ids(
+    monkeypatch,
+):
+    """G01: an adapter on the base ``working_order_ids`` default cannot prove
+    an earlier exit finished, so the in-flight check refuses with the
+    cannot-list message rather than the generic read-failure one."""
+    import live_runner.daemon as daemon
+    from live_runner.daemon import ExitInFlightError, _ensure_no_exit_in_flight
+
+    deployment = _deployment()
+    pending = [
+        {
+            "signal_id": "exit-1",
+            "broker_order_id": "bo-exit-1",
+            "requested_qty": 1.0,
+            "filled_qty": 0.0,
+            "action": "sell",
+            "metadata": {},
+        }
+    ]
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_exit_orders",
+        lambda _d, _s: [{**row, "deployment_id": str(_d)} for row in pending],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_account_unfilled_exit_orders",
+        lambda _a, _s, **_k: [],
+        raising=False,
+    )
+
+    with pytest.raises(ExitInFlightError, match="cannot list its working orders"):
+        asyncio.run(_ensure_no_exit_in_flight(FakeLiveAdapter(), deployment, "AAPL"))

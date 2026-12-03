@@ -5,8 +5,35 @@ name: Agent Mutation Testing
 # system prompt of an opencode agent. Advisory only: it posts (and on later
 # pushes updates) one PR comment and never fails the PR because of its verdict.
 #
-# opencode's free Zen models need no login and no API key, so this workflow
-# holds no secret besides the default GITHUB_TOKEN of the posting job.
+# opencode's free Zen models (and Kilo's, see Configuration) need no login and
+# no API key, so this workflow holds no secret besides the default GITHUB_TOKEN
+# (and, only for an `nvidia/...` model, ACTIONS_NVIDIA_API_KEY - see Configuration)
+# of the posting job. Those
+# models do cap usage, and an exhausted cap must not read as a mutation-testing
+# result: the shared `agent-quota-probe` workflow pings the same model before
+# the agent job installs Python, the locked dependencies or anything else, and
+# a cap, rate limit or region refusal there skips the agent job - a grey
+# check, not a red one - while the post job comments "not run: quota" and
+# warns (decision of 2026-11-21, issue #296). The probe's reply is logged on
+# every path, its quota signature is grepped over stdout and stderr whatever
+# the exit status (opencode has been seen exiting 0 on the cap for this tiny
+# prompt), and `available=true` is only claimed when the reply actually
+# carries the OK token - every other outcome fails open so a genuine failure
+# still fails.
+#
+# The honest limit of the probe: it is a one-word ping, and a cap that is a
+# token budget can still pass it - the ping fits under a ceiling the real run
+# does not. Then the mid-run path below is the usual one: the agent step
+# reports the skip instead of failing and the run's check is green (a job
+# that ran cannot show skipped), with the comment saying "not run: quota".
+# Grey is only reachable on the pre-install skip - which is why the probe
+# still runs before Python and `uv sync`, not after.
+#
+# A quota error that only appears mid-run takes the
+# same path inside the agent step: the run reports the skip instead of
+# failing. Anything the probe cannot classify as quota still runs the agent
+# job, so a genuine failure - a broken install, a misconfigured model, a
+# crashed agent - still fails the run.
 #
 # Trust model:
 # - The rules (the skill) are read from the base branch, so a PR cannot weaken
@@ -20,18 +47,43 @@ name: Agent Mutation Testing
 #   never reported as a clean result.
 # - This workflow file itself is not pinned: on pull_request GitHub runs the
 #   PR's copy. Accepted, since only collaborators with write access can open
-#   same-repo PRs. Fork PRs are skipped.
+#   same-repo PRs. Fork PRs and drafts are skipped - a draft is tested when it
+#   is marked ready for review (`ready_for_review` is a trigger type).
 #
-# A run that failed for a transient reason (e.g. a model rate limit) is
-# restarted with "Re-run jobs" on the run page or `gh run rerun <run-id>`.
+# A run that failed for a transient reason other than quota (e.g. a provider
+# outage) is restarted with "Re-run jobs" on the run page or
+# `gh run rerun <run-id>`.
+#
+# The step bodies live in `scripts/agents/` (install_opencode.sh,
+# select_skill.sh, configure_agent.sh, run_agent.sh, quota_comment.py,
+# post_comment.py, parse_verdict.py) so all three agent workflows share one
+# tested copy; this file is only the stage-specific wiring.
 #
 # Configuration (Settings -> Secrets and variables -> Actions -> Variables):
 #   MUTATION_MODEL    opencode model, provider/model (default: opencode/inkling-2-small-free)
 #   MUTATION_VARIANT  reasoning variant offered by that model, e.g. low/high/max (default: max)
+#
+# A `kilo/<model>` value (e.g. kilo/reflection/beam-free) runs the stage on Kilo's
+# anonymous gateway instead of Zen: no key either, but a separate quota. The config
+# steps then enable opencode's built-in `kilo` provider. Kilo caps anonymous use per
+# IP ("Sign up for free to continue") and rate-limits busy free models upstream
+# (opencode retries those, then ends on "Provider returned error"); both take the
+# quota path like a Zen cap. Kilo's free models may train on prompts - this
+# repository is public. Variants are per model and not always the ones Kilo lists:
+# opencode 2.2.7 refused Ling 3.2 Flash's `thinking` and took `high`.
+#
+# A `nvidia/<model>` value (e.g. nvidia/stepfun-ai/step-5-preview) runs the stage on
+# NVIDIA's API with the ACTIONS_NVIDIA_API_KEY repository secret. Only the probe step
+# and the agent step receive it, and only for an `nvidia/...` model; every other model
+# runs with no secret, as before. The agent has a shell, so the key is reachable from
+# the agent's environment: accepted for a free-tier key on same-repo PRs (forks are
+# skipped and get no secrets). NVIDIA's free tier limits per key, not per IP, and the
+# key is shared with local use. A 429 ("Too Many Requests") takes the quota path
+# like a Zen cap - grey when the probe sees it, "not run: quota" when it hits mid-run.
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   group: agent-mutation-testing-${{ github.event.pull_request.number }}
@@ -39,6 +91,7 @@ concurrency:
 
 env:
   OPENCODE_VERSION: "2.2.7"
+  OPENCODE_SHA256: "89a6cee227b54bc011179c528a5e63176032462b1a5e21723b616801cddc2ca7"
   MODEL: ${{ vars.MUTATION_MODEL || 'opencode/inkling-2-small-free' }}
   VARIANT: ${{ vars.MUTATION_VARIANT || 'max' }}
   SKILL_PATH: .agents/skills/actions-mutation-testing/SKILL.md
@@ -49,6 +102,11 @@ jobs:
   resolve:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Drafts are not mutation-tested: the run resumes when the PR is marked
+    # ready for review, one of the pull_request types above. A skipped resolve
+    # skips every job that needs its outputs, so no install time or quota is
+    # spent on a draft.
+    if: ${{ github.event.pull_request.draft == false }}
     # Reads only the event payload; needs no token scope.
     permissions: {}
     outputs:
@@ -70,33 +128,81 @@ jobs:
             echo "same_repo=$(jq -r --arg r "$GITHUB_REPOSITORY" '.head.repo.full_name == $r' pr.json)"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agent-mutation-testing-meta
           path: meta.json
           retention-days: 1
 
-  mutate:
+  # Cheap quota probe: one minimal model call on the configured model, before
+  # the agent job installs Python, the locked dependencies or anything else.
+  # The probe itself is the shared reusable workflow
+  # `.github/workflows/agent-quota-probe.yml` - one copy for all three agent
+  # workflows. A positive quota/rate-limit/model-cap/region-refusal signature
+  # means the agent job is skipped (grey), and the post job reports
+  # "not run: quota". `available=true` is only claimed when the reply carries
+  # the OK token; any other outcome - including the probe itself failing -
+  # reports available=true so a real failure still fails.
+  quota-probe:
     needs: resolve
-    # Fork PRs are not mutation-tested.
-    if: ${{ needs.resolve.outputs.same_repo == 'true' }}
+    # Fork PRs are not mutation-tested, so they are not probed either.
+    if: ${{ needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' }}
+    uses: ./.github/workflows/agent-quota-probe.yml
+    with:
+      model: ${{ vars.MUTATION_MODEL || 'opencode/inkling-2-small-free' }}
+      variant: ${{ vars.MUTATION_VARIANT || 'max' }}
+      opencode-version: "2.2.7"
+      opencode-sha256: "89a6cee227b54bc011179c528a5e63176032462b1a5e21723b616801cddc2ca7"
+    secrets:
+      ACTIONS_NVIDIA_API_KEY: ${{ secrets.ACTIONS_NVIDIA_API_KEY }}
+
+  mutate:
+    needs: [resolve, quota-probe]
+    # Fork PRs are not mutation-tested. The probe's `available` output is the
+    # quota gate: only a positive "the model is capped" skips the agent - a
+    # probe that failed, was skipped or never ran leaves `available` empty,
+    # which is not 'false', so the agent job still runs and a genuine failure
+    # still fails. `!cancelled()` keeps the expression from implying
+    # `success()`, which would skip the agent on a failed probe - the
+    # fail-open case above.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available != 'false' }}
     runs-on: ubuntu-latest
     # The skill stops starting mutations at about 45 minutes of work.
     timeout-minutes: 75
     permissions:
       contents: read
+    outputs:
+      quota: ${{ steps.run.outputs.quota }}
     env:
       PR_NUMBER: ${{ needs.resolve.outputs.number }}
       BASE_SHA: ${{ needs.resolve.outputs.base }}
       HEAD_SHA: ${{ needs.resolve.outputs.head }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.head }}
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      # The shared scripts run with the agent's secrets in reach, so they are
+      # taken from the base branch when it has them - the same trust model as
+      # the rules ("read from the base branch"). This consolidation's own runs
+      # predate that: the base has no scripts/agents yet, so the head copy -
+      # the change under test - is the fallback. Once this is on main every
+      # PR's base has them and the head copy is never used.
+      - name: Materialise trusted agent scripts
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/agent-scripts"
+          mkdir -p "$dest"
+          if git cat-file -e "${BASE_SHA}:scripts/agents/run_agent.sh" 2>/dev/null; then
+            git archive "$BASE_SHA" scripts/agents | tar -x -C "$dest"
+          else
+            git archive HEAD scripts/agents | tar -x -C "$dest"
+          fi
+          echo "AGENT_SCRIPTS=$dest" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: agent-mutation-testing-meta
           path: ${{ runner.temp }}/mutation
@@ -119,7 +225,7 @@ jobs:
             echo "empty=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         if: steps.scope.outputs.empty == 'false'
         with:
           python-version: "3.12"
@@ -130,99 +236,30 @@ jobs:
           python -m pip install --only-binary=:all: uv==0.10.4
           uv sync --frozen --all-extras --no-install-project --no-build
 
-      - uses: actions/setup-node@v7
-        if: steps.scope.outputs.empty == 'false'
-        with:
-          node-version: 22
-
-      # --ignore-scripts keeps every dependency's lifecycle scripts from running;
-      # only @opencode/cli's own postinstall (it links the platform binary from
-      # the optional dependency) is then run explicitly.
       - name: Install opencode
         if: steps.scope.outputs.empty == 'false'
-        run: |
-          npm install -g --ignore-scripts "@opencode/cli@${OPENCODE_VERSION}"
-          (cd "$(npm root -g)/@opencode/cli" && node ./postinstall.mjs)
-          opencode --version
+        run: bash "$AGENT_SCRIPTS/scripts/agents/install_opencode.sh"
 
       # Rules: the base branch's skill if it has one. Otherwise (only while the
       # skill is not merged yet) the PR's own copy.
       - name: Select skill revision
         if: steps.scope.outputs.empty == 'false'
-        run: |
-          skill="$RUNNER_TEMP/mutation/skill.md"
-          if git cat-file -e "${BASE_SHA}:${SKILL_PATH}" 2>/dev/null; then
-            git show "${BASE_SHA}:${SKILL_PATH}" > "$skill"
-            echo "SKILL_SOURCE=base branch" >> "$GITHUB_ENV"
-          elif [ -f "$SKILL_PATH" ]; then
-            cp "$SKILL_PATH" "$skill"
-            echo "SKILL_SOURCE=this PR (not on the base branch yet)" >> "$GITHUB_ENV"
-          else
-            echo "::error::No mutation-testing skill found at base or PR head."
-            exit 1
-          fi
+        run: bash "$AGENT_SCRIPTS/scripts/agents/select_skill.sh" mutation "mutation-testing skill"
 
       # The agent lives in the global config, not in the checkout. Its system
       # prompt is the skill body (the skill's own frontmatter is dropped). It may
       # edit (to apply mutations); .env reads stay denied.
       - name: Configure mutation agent
         if: steps.scope.outputs.empty == 'false'
-        run: |
-          conf="$HOME/.config/opencode"
-          mkdir -p "$conf/agents"
-          printf '{"$schema":"https://opencode.ai/config.json","update":"disable"}\n' > "$conf/opencode.json"
-          model="$MODEL"
-          if [ -n "$VARIANT" ]; then model="${MODEL}#${VARIANT}"; fi
-          {
-            printf -- '---\n'
-            printf 'description: Automated PR mutation tester (CI only)\n'
-            printf 'mode: primary\n'
-            printf 'model: "%s"\n' "$model"
-            printf 'permissions:\n'
-            printf '  - { action: "*", resource: "*", effect: deny }\n'
-            printf '  - { action: read, resource: "*", effect: allow }\n'
-            printf '  - { action: glob, resource: "*", effect: allow }\n'
-            printf '  - { action: grep, resource: "*", effect: allow }\n'
-            printf '  - { action: shell, resource: "*", effect: allow }\n'
-            printf '  - { action: edit, resource: "*", effect: allow }\n'
-            printf '  - { action: external_directory, resource: "*", effect: allow }\n'
-            printf '  - { action: read, resource: "*.env", effect: deny }\n'
-            printf '  - { action: read, resource: "*.env.*", effect: deny }\n'
-            printf -- '---\n'
-            awk 'BEGIN { n = 0 } /^---$/ && n < 2 { n++; next } n >= 2' "$RUNNER_TEMP/mutation/skill.md"
-          } > "$conf/agents/pr-mutation.md"
-          if [ "$(awk 'BEGIN{n=0} /^---$/ && n<2 {n++; next} n>=2' "$conf/agents/pr-mutation.md" | tr -d '[:space:]' | wc -c)" -eq 0 ]; then
-            echo "::error::Mutation agent has an empty system prompt."
-            exit 1
-          fi
-          OPENCODE_DISABLE_PROJECT_CONFIG=1 opencode debug agents --standalone \
-            | jq -e '.[] | select(.id == "pr-mutation") | .model' > /dev/null
+        run: bash "$AGENT_SCRIPTS/scripts/agents/configure_agent.sh" mutation
 
       - name: Run mutation agent
+        id: run
         if: steps.scope.outputs.empty == 'false'
         env:
           OPENCODE_DISABLE_PROJECT_CONFIG: "1"
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/mutation/comment.md"
-          opencode run --standalone --archived --agent pr-mutation \
-            "Mutation-test PR #${PR_NUMBER}. Base ${BASE_SHA}, head ${HEAD_SHA}. PR metadata: $RUNNER_TEMP/mutation/meta.json. Scope file: $RUNNER_TEMP/mutation/scope.txt. Rules loaded from: ${SKILL_SOURCE}." \
-            > "$out.raw"
-          # opencode prints every assistant message; keep only the final comment,
-          # which starts at the last "**Summary:**" line. Drop a closing code
-          # fence the model may have wrapped around it.
-          start=$(grep -n '^\*\*Summary:' "$out.raw" | tail -n 1 | cut -d: -f1 || true)
-          if [ -z "$start" ]; then
-            echo "::error::Mutation output has no summary line; not posting."
-            cat "$out.raw"
-            exit 1
-          fi
-          tail -n "+${start}" "$out.raw" | sed -e '${/^```[[:space:]]*$/d}' > "$out"
-          if ! grep -v '^[[:space:]]*$' "$out" | tail -n 1 | grep -q '^\*\*Verdict:'; then
-            echo "::error::Mutation output does not end with a verdict line; not posting."
-            cat "$out.raw"
-            exit 1
-          fi
+          NVIDIA_API_KEY: ${{ startsWith(env.MODEL, 'nvidia/') && secrets.ACTIONS_NVIDIA_API_KEY || '' }}
+        run: bash "$AGENT_SCRIPTS/scripts/agents/run_agent.sh" mutation
 
       - name: No-scope comment
         if: steps.scope.outputs.empty == 'true'
@@ -253,47 +290,99 @@ jobs:
         run: |
           out="$RUNNER_TEMP/mutation/comment.md"
           skill_name=$(basename "$(dirname "$SKILL_PATH")")
+          # The analysed pair is written by the workflow, not the model, on
+          # every mutation comment - the quota-overwrite guard's head check
+          # must not depend on report text.
+          # shellcheck disable=SC2016 # backticks are literal markdown
+          printf '\n_Analysed base `%s` ... head `%s`._\n' "${BASE_SHA:0:8}" "${HEAD_SHA:0:8}" >> "$out"
           if [ "$SCOPE_EMPTY" = "true" ]; then
+            # shellcheck disable=SC2016 # backticks are literal markdown
             printf '\n\n---\n_Automated mutation testing: no agent run, empty scope (`%s` skill)_\n' "$skill_name" >> "$out"
           else
-            printf '\n\n---\n_Automated mutation testing using %s with `%s` skill_\n' \
-              "${MODEL#*/}${VARIANT:+ (${VARIANT})}" "$skill_name" >> "$out"
+            # Rules from the base branch, or the PR's own copy while the base has none: the
+            # source is printed, because a verdict produced by a PR's own rules must not
+            # read like one the base produced.
+            # shellcheck disable=SC2016 # backticks are literal markdown
+            printf '\n\n---\n_Automated mutation testing using %s with `%s` skill (rules from %s)_\n' \
+              "${MODEL#*/}${VARIANT:+ (${VARIANT})}" "$skill_name" "${SKILL_SOURCE}" >> "$out"
           fi
           { printf '# Mutation Testing Action\n\n'; cat "$out"; } > "$out.titled"
           mv "$out.titled" "$out"
           cat "$out" >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agent-mutation-testing
           path: ${{ runner.temp }}/mutation/comment.md
           retention-days: 14
 
+  # Posts the comment. Also runs for the quota skip the probe produced: the
+  # agent job is then `skipped` - the grey check the decision asks for - and
+  # this job is what still tells the PR why. `!cancelled()` keeps the
+  # expression from implying `success()`, so a quota skip still reaches the
+  # comment steps below. The checkout is the PR head's (same-repo PRs only,
+  # like the agent job): the posting logic is the shared, tested
+  # scripts/agents/post_comment.py.
   post:
-    needs: [resolve, mutate]
+    needs: [resolve, mutate, quota-probe]
+    if: ${{ !cancelled() && (needs.mutate.result == 'success' || (needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available == 'false')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Same trusted-copy rule as the agent job: the posting scripts run with
+      # GH_TOKEN in reach, so they come from the base branch's copy when it
+      # has one (this PR's own runs predate that and fall back to HEAD, the
+      # merge ref this checkout already is).
+      - name: Materialise trusted agent scripts
+        env:
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/agent-scripts"
+          mkdir -p "$dest"
+          if git cat-file -e "${BASE_SHA}:scripts/agents/post_comment.py" 2>/dev/null; then
+            git archive "$BASE_SHA" scripts/agents | tar -x -C "$dest"
+          else
+            git archive HEAD scripts/agents | tar -x -C "$dest"
+          fi
+          echo "AGENT_SCRIPTS=$dest" >> "$GITHUB_ENV"
+
+      # The probe-skip path has no agent artifact: the agent job never ran, so
+      # the "not run: quota" comment is written here instead. The mid-run quota
+      # path already wrote the same body into the artifact (the Finish comment
+      # step titled it), so this step is the probe path's alone.
+      - name: Write quota comment
+        if: needs.quota-probe.outputs.available == 'false'
+        env:
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+        run: |
+          python3 "$AGENT_SCRIPTS/scripts/agents/quota_comment.py" --stage mutation --when probe > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.mutate.result == 'success'
         with:
           name: agent-mutation-testing
 
       # One comment per PR, identified by a hidden marker and updated in place.
-      # Uses the REST API only.
+      # Uses the REST API only, through the shared post_comment.py: a result
+      # for a commit that is no longer the PR head does not overwrite the
+      # comment, and a "not run: quota" body never overwrites a real verdict
+      # for the same head.
       - name: Post or update mutation-testing comment
+        if: needs.mutate.result == 'success' || needs.quota-probe.outputs.available == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ needs.resolve.outputs.number }}
-        run: |
-          set -euo pipefail
-          marker='<!-- actions-mutation-testing -->'
-          { echo "$marker"; cat comment.md; } > body.md
-          existing=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1)
-          if [ -n "$existing" ]; then
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -F body=@body.md > /dev/null
-          else
-            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@body.md > /dev/null
-          fi
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          QUOTA_SKIP: ${{ needs.mutate.outputs.quota == 'true' || needs.quota-probe.outputs.available == 'false' }}
+        run: python3 "$AGENT_SCRIPTS/scripts/agents/post_comment.py" --stage mutation --marker '<!-- actions-mutation-testing -->'

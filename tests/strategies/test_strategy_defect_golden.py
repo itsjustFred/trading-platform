@@ -45,8 +45,7 @@ def _trend_frame(rows: int = 260, start: str = "2024-01-01", freq: str = "1h") -
                 price += 0.5
                 closes.append(price)
         else:
-            for _ in range(max(rows // 4, 1)):
-                closes.append(price)
+            closes.extend(price for _ in range(max(rows // 4, 1)))
     while len(closes) < rows:
         price -= 0.5
         closes.append(price)
@@ -87,8 +86,7 @@ def _call(module, df: pd.DataFrame, params: dict | None = None):
 def test_pine_and_conversion_strategies_return_four_tuple_contract(relative, name):
     """Pre-fix these strategies returned a 3-tuple (no drawings element).
 
-    The platform contract (vectorbt adapter ``_normalize_signal_output`` and
-    native engine ``_normalize_strategy_output``) documents
+    The platform contract (native engine ``_normalize_strategy_output``) documents
     ``(entries, exits, indicators_dict, drawings)``; every sibling strategy
     returns four elements. Old behaviour: ``len(output) == 3``.
     """
@@ -106,25 +104,6 @@ def test_pine_and_conversion_strategies_return_four_tuple_contract(relative, nam
     assert isinstance(drawings, list)
 
 
-def test_pine_strategies_4_tuple_output_flows_through_vectorbt_normalization():
-    """The 4-tuple must survive the adapter's normalization unchanged.
-
-    Old behaviour: the 3-tuple was silently patched up by the adapter's
-    len-3 branch, so the contract violation was invisible to the engines.
-    """
-    from runner.engines.vectorbt_adapter import _normalize_signal_output
-
-    module = _load_strategy_module(
-        "strategies/pine_supertrend_dema/pine_supertrend_dema.py", "pine_supertrend_dema_norm"
-    )
-    df = _trend_frame()
-    output = _call(module, df)
-    signals, indicators, drawings = _normalize_signal_output(
-        output, df.index, symbol="TEST"
-    )
-    assert list(signals.columns[:2]) == ["entries", "exits"]
-    assert len(signals) == len(df)
-    assert set(indicators) == set(output[2])
 
 
 @pytest.mark.parametrize(
@@ -141,7 +120,7 @@ def test_pine_strategies_4_tuple_output_flows_through_vectorbt_normalization():
 def test_every_strategy_module_returns_four_tuple_contract(relative):
     """Repo-wide arity contract (Pre-mortem strategies #2, PR #61).
 
-    ``vectorbt_adapter._normalize_signal_output`` and the native engine both
+    the native engine
     repair a len-3 output silently, so a refactor that drops ``drawings``
     from one strategy passes CI and only shows up as missing chart markers /
     empty annotation exports later. Pinning every module keeps the ambiguity
@@ -326,7 +305,7 @@ def test_post_vix_without_vix_data_emits_no_entries(monkeypatch):
     monkeypatch.setattr(module, "_load_vix_data", lambda start=None, end=None: None)
 
     df = _daily_frame()
-    entries, exits, indicators, _ = _call(module, df, {"sma_period": 5})
+    entries, _exits, indicators, _ = _call(module, df, {"sma_period": 5})
 
     assert not entries.any(), "no entries may be produced without VIX data"
     assert not bool(indicators["VIX_Data_Available"].iloc[0])
@@ -379,7 +358,7 @@ def test_post_vix_date_matching_is_not_quadratic(monkeypatch):
     import time
 
     started = time.perf_counter()
-    entries, _, indicators, _ = _call(module, df, {"sma_period": 5, "rsi_period": 3})
+    _entries, _, indicators, _ = _call(module, df, {"sma_period": 5, "rsi_period": 3})
     elapsed = time.perf_counter() - started
 
     assert elapsed < 5.0, f"VIX alignment took {elapsed:.2f}s — still quadratic?"
@@ -642,7 +621,7 @@ def test_ivb_candle_close_fallback_is_reported_in_indicators():
     params = dict(module.STRATEGY_META["parameters"])
     params["confirmation_timeframe"] = "15m"
 
-    entries, exits, indicators, _ = _call(module, df, params)
+    _entries, _exits, indicators, _ = _call(module, df, params)
 
     assert "signal_price_fallback_used" in indicators, (
         "the fallback must be surfaced as an indicator column"
@@ -689,7 +668,7 @@ def test_ivb_confirmation_semantics_are_stable_on_intraday_data():
         }
     )
 
-    entries, exits, indicators, _ = _call(module, df, params)
+    entries, _exits, indicators, _ = _call(module, df, params)
 
     entry_indices = entries[entries].index.tolist()
     assert entry_indices == [breakout_bar], (

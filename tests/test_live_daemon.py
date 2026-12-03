@@ -1,23 +1,20 @@
 import asyncio
-from dataclasses import dataclass
-from datetime import datetime, timezone
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import live_runner.daemon as daemon
-import live_runner.signal_sources.discord_source as discord_source_module
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
-from live_runner.signal_sources.discord_source import (
-    DiscordAuthenticationError,
-    DiscordSignalSource,
-    _is_discord_auth_error,
-)
+from live_runner.runtime import current_runtime
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 @dataclass(slots=True)
-class _FailingAdapter:
+class _FailingAdapter(FakeLiveAdapter):
     connect_calls: int = 0
     disconnect_calls: int = 0
     demo: bool = True
@@ -31,7 +28,7 @@ class _FailingAdapter:
 
 
 @dataclass(slots=True)
-class _TrackingAdapter:
+class _TrackingAdapter(FakeLiveAdapter):
     disconnect_calls: int = 0
 
     async def disconnect(self) -> None:
@@ -77,14 +74,18 @@ def test_ensure_adapter_for_active_account_keeps_adapter_after_connect_failure(m
 
 
 def test_ensure_adapter_for_active_account_blocks_ctrader_terminal_auth(monkeypatch):
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
 
     @dataclass(slots=True)
     class _TerminalFailAdapter:
         connect_calls: int = 0
         disconnect_calls: int = 0
         demo: bool = True
+
+        @property
+        def is_demo(self) -> bool:
+            return self.demo is True
 
         async def connect(self) -> None:
             self.connect_calls += 1
@@ -123,8 +124,8 @@ def test_ensure_adapter_for_active_account_blocks_ctrader_terminal_auth(monkeypa
     assert adapter.connect_calls == 1
     assert adapter.disconnect_calls == 1
     assert active_adapters == {}
-    assert "acc-ctrader" in daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS
-    assert "not authorized" in daemon._CTRADER_AUTH_BLOCKED_REASONS["acc-ctrader"].lower()
+    assert "acc-ctrader" in current_runtime().ctrader_auth_blocked_accounts
+    assert "not authorized" in current_runtime().ctrader_auth_blocked_reasons["acc-ctrader"].lower()
 
 
 def test_disconnect_inactive_adapters_removes_and_disconnects() -> None:
@@ -140,10 +141,10 @@ def test_disconnect_inactive_adapters_removes_and_disconnects() -> None:
 
 
 def test_disconnect_inactive_adapters_clears_stale_ctrader_block() -> None:
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.add("drop")
-    daemon._CTRADER_AUTH_BLOCKED_REASONS["drop"] = "old auth failure"
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_auth_blocked_accounts.add("drop")
+    current_runtime().ctrader_auth_blocked_reasons["drop"] = "old auth failure"
     drop_adapter = _TrackingAdapter()
     active_adapters = {"drop": drop_adapter}
 
@@ -151,8 +152,8 @@ def test_disconnect_inactive_adapters_clears_stale_ctrader_block() -> None:
 
     assert active_adapters == {}
     assert drop_adapter.disconnect_calls == 1
-    assert "drop" not in daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS
-    assert "drop" not in daemon._CTRADER_AUTH_BLOCKED_REASONS
+    assert "drop" not in current_runtime().ctrader_auth_blocked_accounts
+    assert "drop" not in current_runtime().ctrader_auth_blocked_reasons
 
 
 def test_resolve_ctrader_credentials_defaults_demo_true_when_unset() -> None:
@@ -212,9 +213,9 @@ def test_refresh_ctrader_blocked_state_survives_invalid_bool_config() -> None:
         LiveAccountConfig(id="acc-1", broker="ctrader", name="Broker One"),
         LiveAccountConfig(id="acc-2", broker="ctrader", name="Broker Two"),
     ]
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_account_credential_signatures.clear()
     try:
         assert daemon._refresh_ctrader_blocked_state_for_accounts(accounts, {}) == set()
         typo_env = {
@@ -231,22 +232,10 @@ def test_refresh_ctrader_blocked_state_survives_invalid_bool_config() -> None:
         # Stable across cycles: no rotation churn while the typo persists.
         assert daemon._refresh_ctrader_blocked_state_for_accounts(accounts, typo_env) == set()
     finally:
-        daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-        daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-        daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+        current_runtime().ctrader_auth_blocked_accounts.clear()
+        current_runtime().ctrader_auth_blocked_reasons.clear()
+        current_runtime().ctrader_account_credential_signatures.clear()
 
-
-def test_wait_for_candle_close_defaults_true_when_env_is_missing() -> None:
-    deployment = LiveDeploymentConfig(
-        strategy_name="fx_breakout",
-        account_id="ctrader-demo",
-        symbols=["EURUSD"],
-        timeframe="15m",
-        signal_source="discord",
-        signal_config={},
-    )
-
-    assert daemon._deployment_wait_for_candle_close(deployment, {}) is True
 
 def _deployment_with_signal_config(
     signal_config: dict[str, object],
@@ -258,46 +247,10 @@ def _deployment_with_signal_config(
         account_id="ctrader-demo",
         symbols=["EURUSD"],
         timeframe="15m",
-        signal_source="discord",
+        signal_source="internal",
         signal_config=signal_config,
         settings=settings or {},
     )
-
-def test_wait_for_candle_close_typo_raises_instead_of_silently_disabling() -> None:
-    """A typo'd boolean must not silently disable candle-close waiting (which
-    forces immediate market orders); the strict parser rejects it."""
-    deployment = _deployment_with_signal_config({"wait_candle_close": "ture"})
-
-    with pytest.raises(ValueError, match="wait_candle_close"):
-        daemon._deployment_wait_for_candle_close(deployment, {})
-
-    deployment = _deployment_with_signal_config({"wait_for_candle_close": "eanbled"})
-
-    with pytest.raises(ValueError, match="wait_for_candle_close"):
-        daemon._deployment_wait_for_candle_close(deployment, {})
-
-def test_wait_for_candle_close_env_typo_raises() -> None:
-    deployment = _deployment_with_signal_config({})
-
-    with pytest.raises(ValueError, match="DISCORD_WAIT_FOR_CANDLE_CLOSE"):
-        daemon._deployment_wait_for_candle_close(
-            deployment, {"DISCORD_WAIT_FOR_CANDLE_CLOSE": "yess"}
-        )
-
-def test_wait_for_candle_close_env_value_with_whitespace_is_recognized() -> None:
-    deployment = _deployment_with_signal_config({})
-
-    assert (
-        daemon._deployment_wait_for_candle_close(
-            deployment, {"DISCORD_WAIT_FOR_CANDLE_CLOSE": " false "}
-        )
-        is False
-    )
-
-def test_wait_for_candle_close_accepts_recognized_tokens() -> None:
-    for raw, expected in (("true", True), ("0", False), ("Yes", True), ("off", False)):
-        deployment = _deployment_with_signal_config({"wait_candle_close": raw})
-        assert daemon._deployment_wait_for_candle_close(deployment, {}) is expected
 
 def test_allow_short_typo_raises_instead_of_silently_disabling() -> None:
     """A typo'd allow_short must not silently turn shorts into exit-only."""
@@ -318,12 +271,31 @@ def test_allow_short_recognized_tokens() -> None:
     )
     assert daemon._deployment_allows_short(disabled) is False
 
+@pytest.mark.parametrize(
+    "configured,settings",
+    [
+        ({"allow_short": None}, {}),
+        ({}, {"allow_short": None}),
+    ],
+    ids=["signal_config-null", "settings-null"],
+)
+def test_allow_short_explicit_null_defaults_to_false(configured, settings) -> None:
+    """An explicit null is "not configured" and must mean "no shorts".
+
+    ``default=False`` is load-bearing: it is the value a null, a missing key
+    and every unconfigured deployment land on, so flipping it to True would
+    let a deployment short without ever asking for it.
+    """
+    deployment = _deployment_with_signal_config(configured, settings=settings)
+
+    assert daemon._deployment_allows_short(deployment) is False
+
 
 def test_ensure_adapter_skips_account_with_invalid_bool_config(monkeypatch) -> None:
     """A typo'd ALPACA_PAPER_ACC{N} raises ValueError inside adapter creation.
     The account must be skipped with an error log — not propagated, which would
     abort the whole deployment sync iteration every cycle."""
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
 
     account = LiveAccountConfig(
         id="acc-typo",
@@ -354,7 +326,7 @@ def test_ctrader_blocked_state_refresh_survives_demo_bool_typo() -> None:
     """A typo'd CTRADER_DEMO must not abort the whole deployment sync
     iteration: the signature refresh skips the account with a warning, so
     healthy accounts in the same iteration keep being served."""
-    daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+    current_runtime().ctrader_account_credential_signatures.clear()
     accounts = [
         LiveAccountConfig(id="acc-ctrader", broker="ctrader", name="Demo"),
         LiveAccountConfig(id="acc-alpaca", broker="alpaca", name="Paper"),
@@ -372,120 +344,7 @@ def test_ctrader_blocked_state_refresh_survives_demo_bool_typo() -> None:
     assert changed == set()
     # The account is recorded with the invalid signature marker so a later fix
     # of the typo still triggers the credential-change path.
-    assert "acc-ctrader" in daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES
-
-
-def _signal_with_metadata(metadata: dict[str, object] | None = None):
-    from risk import TradeSignal
-
-    return TradeSignal(
-        action="buy",
-        symbol="EURUSD",
-        entry_price=1.1,
-        stop_loss=None,
-        take_profit=None,
-        timeframe="15m",
-        metadata=metadata or {},
-    )
-
-
-def test_dispatch_drops_signal_when_matched_deployment_has_typo_bool(monkeypatch) -> None:
-    """A typo'd wait boolean drops the signal for the matched deployment. It must
-    NOT fall through to a sibling deployment on the same channel: that would leak
-    one strategy's signal into another strategy. Fail-closed beats fail-over."""
-    submitted: list[str] = []
-    bad = _deployment_with_signal_config({"wait_candle_close": "ture"})
-    good = _deployment_with_signal_config(
-        {"wait_candle_close": "true"},
-        settings={"signal_processor": "other"},
-    )
-
-    async def _record_submit(
-        account_id, adapter, deployment, *, trade_signal, signal_timeframe, wait_enabled
-    ):
-        submitted.append(deployment.strategy_name)
-
-    monkeypatch.setattr(daemon, "_submit_normalized_discord_signal", _record_submit)
-
-    asyncio.run(
-        daemon._dispatch_discord_trade_signal(
-            "acc-1",
-            adapter=object(),
-            deployments_for_channel=[bad, good],
-            trade_signal=_signal_with_metadata({"discord_channel_id": "chan"}),
-            accounts_env_values={},
-        )
-    )
-
-    assert submitted == []
-
-
-def test_dispatch_typo_bool_does_not_raise_to_listener_loop(monkeypatch) -> None:
-    bad = _deployment_with_signal_config({"wait_candle_close": "ture"})
-
-    async def _fail_submit(*args, **kwargs):
-        raise AssertionError("submission must never be attempted for a bad config")
-
-    monkeypatch.setattr(daemon, "_submit_normalized_discord_signal", _fail_submit)
-
-    # Must not raise; the listener loop keeps running.
-    asyncio.run(
-        daemon._dispatch_discord_trade_signal(
-            "acc-1",
-            adapter=object(),
-            deployments_for_channel=[bad],
-            trade_signal=_signal_with_metadata({}),
-            accounts_env_values={},
-        )
-    )
-
-
-def test_submit_skips_deployment_with_typo_allow_short(monkeypatch) -> None:
-    """A typo'd allow_short skips the deployment at signal-conversion time."""
-    deployment = _deployment_with_signal_config(
-        {"allow_short": "eanbled"},
-        settings={"allow_short": True},
-    )
-
-    class _NoSubmitAdapter:
-        async def get_positions(self):
-            raise AssertionError("must not be reached")
-
-        async def get_balance(self):
-            raise AssertionError("must not be reached")
-
-    from risk import TradeSignal
-
-    trade_signal = TradeSignal(
-        action="short",
-        symbol="EURUSD",
-        entry_price=1.1,
-        stop_loss=None,
-        take_profit=None,
-        timeframe="15m",
-        metadata={},
-    )
-
-    submitted: list[object] = []
-
-    def _fail_submit_with_risk(adapter, deployment_arg, live_signal):
-        submitted.append(live_signal)
-        raise AssertionError("submission must never be attempted for a bad config")
-
-    monkeypatch.setattr(daemon, "submit_order_with_risk", _fail_submit_with_risk)
-
-    asyncio.run(
-        daemon._submit_normalized_discord_signal(
-            "acc-1",
-            _NoSubmitAdapter(),
-            deployment,
-            trade_signal,
-            signal_timeframe="15m",
-            wait_enabled=False,
-        )
-    )
-
-    assert submitted == []
+    assert "acc-ctrader" in current_runtime().ctrader_account_credential_signatures
 
 
 def test_ctrader_auth_block_clears_for_all_accounts_when_shared_credentials_change() -> None:
@@ -499,67 +358,62 @@ def test_ctrader_auth_block_clears_for_all_accounts_when_shared_credentials_chan
         "CTRADER_ACCESS_TOKEN": "token",
         "DISCORD_BOT_TOKEN": "old",
     }
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_ACCOUNT_CREDENTIAL_SIGNATURES.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_account_credential_signatures.clear()
     assert daemon._refresh_ctrader_blocked_state_for_accounts(accounts, original) == set()
     daemon._block_ctrader_account("acc-1", CTraderAuthTerminalError("bad token"))
     daemon._block_ctrader_account("acc-2", CTraderAuthTerminalError("bad token"))
 
     unrelated_change = {**original, "DISCORD_BOT_TOKEN": "new"}
     assert daemon._refresh_ctrader_blocked_state_for_accounts(accounts, unrelated_change) == set()
-    assert daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS == {"acc-1", "acc-2"}
+    assert current_runtime().ctrader_auth_blocked_accounts == {"acc-1", "acc-2"}
 
     credential_change = {**unrelated_change, "CTRADER_ACCESS_TOKEN": "new-token"}
     assert daemon._refresh_ctrader_blocked_state_for_accounts(
         accounts, credential_change
     ) == {"acc-1", "acc-2"}
-    assert daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS == set()
+    assert current_runtime().ctrader_auth_blocked_accounts == set()
 
 
 def test_ctrader_deferred_error_does_not_block_account() -> None:
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
 
     daemon._block_ctrader_account("acc-1", RuntimeError("(15, 'Deferred')"))
 
-    assert "acc-1" not in daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS
-    assert "acc-1" not in daemon._CTRADER_AUTH_BLOCKED_REASONS
+    assert "acc-1" not in current_runtime().ctrader_auth_blocked_accounts
+    assert "acc-1" not in current_runtime().ctrader_auth_blocked_reasons
 
 
 def test_ctrader_transient_error_does_not_block_account() -> None:
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
 
     daemon._block_ctrader_account("acc-1", RuntimeError("Connection timeout"))
 
-    assert "acc-1" not in daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS
-    assert "acc-1" not in daemon._CTRADER_AUTH_BLOCKED_REASONS
+    assert "acc-1" not in current_runtime().ctrader_auth_blocked_accounts
+    assert "acc-1" not in current_runtime().ctrader_auth_blocked_reasons
 
 
 def test_rotate_changed_ctrader_adapters_disconnects_and_cancels_tasks() -> None:
     async def _run() -> None:
         adapter = _TrackingAdapter()
         sleeper = asyncio.create_task(asyncio.sleep(60))
-        discord_sleeper = asyncio.create_task(asyncio.sleep(60))
         active_adapters = {"acc-1": adapter}
         active_tasks = {"acc-1": sleeper}
-        active_discord_tasks = {"acc-1": discord_sleeper}
 
         await daemon._rotate_changed_ctrader_adapters(
             {"acc-1"},
             active_adapters,
             active_tasks,
-            active_discord_tasks,
         )
         await asyncio.sleep(0)
 
         assert active_adapters == {}
         assert active_tasks == {}
-        assert active_discord_tasks == {}
         assert adapter.disconnect_calls == 1
         assert sleeper.cancelled()
-        assert discord_sleeper.cancelled()
 
     asyncio.run(_run())
 
@@ -593,7 +447,6 @@ def test_rotate_changed_ctrader_adapters_awaits_listener_cancellation_cleanup() 
                 {"acc-1"},
                 {"acc-1": _BarrierAdapter()},
                 {"acc-1": listener},
-                {},
             )
         )
 
@@ -638,115 +491,11 @@ def test_connect_active_accounts_runs_concurrently(monkeypatch) -> None:
     assert set(started) == {"slow", "fast"}
 
 
-def test_discord_auth_error_detector_matches_improper_token_message() -> None:
-    assert _is_discord_auth_error(RuntimeError("Improper token has been passed"))
-
-
-def test_ctrader_pending_deferred_error_detector() -> None:
-    assert daemon._is_ctrader_pending_deferred_error(RuntimeError("(15, 'Deferred')"))
-    assert not daemon._is_ctrader_pending_deferred_error(RuntimeError("Connection timeout"))
-
-
-def test_discord_listener_retries_stop_on_auth_error(monkeypatch) -> None:
-    async def _raise_auth_error(*_args, **_kwargs):
-        raise DiscordAuthenticationError("Discord bot TEST auth failed: Invalid token")
-
-    monkeypatch.setattr(
-        daemon,
-        "_run_discord_signal_listener_for_account",
-        _raise_auth_error,
-    )
-    daemon._DISCORD_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._DISCORD_AUTH_BLOCKED_REASONS.clear()
-
-    asyncio.run(
-        daemon._run_discord_listener_with_retries(
-            "acc-1",
-            object(),
-            {},
-            accounts_env_values={},
-        )
-    )
-
-    assert "acc-1" in daemon._DISCORD_AUTH_BLOCKED_ACCOUNTS
-    assert "Invalid token" in daemon._DISCORD_AUTH_BLOCKED_REASONS["acc-1"]
-
-
-def test_discord_listener_retries_stop_on_missing_token(monkeypatch) -> None:
-    async def _raise_missing_token(*_args, **_kwargs):
-        raise ValueError("Missing DISCORD_BOT_TOKEN")
-
-    monkeypatch.setattr(
-        daemon,
-        "_run_discord_signal_listener_for_account",
-        _raise_missing_token,
-    )
-    daemon._DISCORD_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._DISCORD_AUTH_BLOCKED_REASONS.clear()
-
-    asyncio.run(
-        daemon._run_discord_listener_with_retries(
-            "acc-2",
-            object(),
-            {},
-            accounts_env_values={},
-        )
-    )
-
-    assert "acc-2" in daemon._DISCORD_AUTH_BLOCKED_ACCOUNTS
-    assert "Missing DISCORD_BOT_TOKEN" in daemon._DISCORD_AUTH_BLOCKED_REASONS["acc-2"]
-
-
-def test_discord_bot_listener_stops_on_terminal_auth_message(monkeypatch) -> None:
-    class _InvalidTokenSource:
-        is_paused = False
-
-        async def listen_signals(self):
-            if False:
-                yield None
-            raise RuntimeError("Improper token has been passed.")
-
-    updates: list[tuple[str, object]] = []
-    daemon._DISCORD_SERVICE_AUTH_BLOCKED_IDS.clear()
-    daemon._DISCORD_SERVICE_AUTH_BLOCKED_REASONS.clear()
-
-    def _capture_update(service_id: str, status: object, **_kwargs) -> None:
-        updates.append((service_id, status))
-
-    monkeypatch.setattr(daemon, "update_service_status", _capture_update)
-
-    service = SimpleNamespace(id="service-1", name="TEST_BOT")
-    asyncio.run(daemon._run_discord_bot_service_listener(service, _InvalidTokenSource()))
-
-    assert updates
-    assert updates[-1] == ("service-1", daemon.ServiceStatus.FAILED)
-    assert "service-1" in daemon._DISCORD_SERVICE_AUTH_BLOCKED_IDS
-    assert "improper token" in daemon._DISCORD_SERVICE_AUTH_BLOCKED_REASONS["service-1"].lower()
-
-
-def test_start_missing_discord_tasks_skips_blocked_accounts() -> None:
-    daemon._DISCORD_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._DISCORD_AUTH_BLOCKED_REASONS.clear()
-    daemon._DISCORD_AUTH_BLOCKED_ACCOUNTS.add("blocked-acc")
-    daemon._DISCORD_AUTH_BLOCKED_REASONS["blocked-acc"] = "auth failed"
-
-    discord_tasks: dict[str, asyncio.Task[None]] = {}
-    daemon._start_missing_discord_tasks(
-        adapters={"blocked-acc": object()},
-        discord_tasks=discord_tasks,
-        active_discord_account_ids={"blocked-acc"},
-        deployments_by_account={},
-        accounts_env_values={},
-    )
-
-    assert discord_tasks == {}
-
-
 def test_start_missing_tasks_skips_ctrader_auth_blocked_accounts() -> None:
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_REASONS.clear()
-    daemon._CTRADER_AUTH_BLOCKED_ACCOUNTS.add("blocked-ctrader")
-    daemon._CTRADER_AUTH_BLOCKED_REASONS["blocked-ctrader"] = "not authorized"
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_auth_blocked_accounts.add("blocked-ctrader")
+    current_runtime().ctrader_auth_blocked_reasons["blocked-ctrader"] = "not authorized"
 
     active_tasks: dict[str, asyncio.Task[None]] = {}
     daemon._start_missing_tasks(
@@ -758,360 +507,6 @@ def test_start_missing_tasks_skips_ctrader_auth_blocked_accounts() -> None:
     assert active_tasks == {}
 
 
-def test_discord_poll_does_not_claim_live_signal_before_deployment_routing(monkeypatch):
-    """The execution adapter is the sole authority for the persisted order intent.
-
-    Persisting at the source layer creates a canonical Discord signal with an empty
-    deployment id. The cTrader adapter then mistakes the first routed delivery for
-    crash recovery and fail-closes instead of submitting the first broker order.
-    """
-    source = DiscordSignalSource(
-        bot_name="ramjet",
-        token="test-token",
-        channel_ids={"channel-1"},
-        timeframe="1h",
-        trusted_author_ids={"author-1"},
-    )
-    message = {
-        "id": "discord-123",
-        "channel_id": "channel-1",
-        "timestamp": "2026-07-15T10:00:00Z",
-        "content": "RAM JET BUY AAPL @ 200.00",
-        "author": {"id": "author-1", "bot": True},
-    }
-
-    async def _fetch(_channel_id):
-        return [message]
-
-    def _forbid_source_persistence(*_args, **_kwargs):
-        pytest.fail("Discord source must not persist an execution intent before routing")
-
-    # Keep the guard effective if a future regression restores the former
-    # module-level import used by the removed source persistence helper.
-    monkeypatch.setattr(
-        discord_source_module,
-        "save_live_signal",
-        _forbid_source_persistence,
-        raising=False,
-    )
-    source._fetch_messages = _fetch
-
-    asyncio.run(source._poll_once("channel-1"))
-
-    queued = source._queue.get_nowait()
-    assert queued.metadata["discord_message_id"] == "discord-123"
-
-
-def test_stockkit_route_guard_rejects_mismatched_signal_metadata() -> None:
-    deployment = LiveDeploymentConfig(
-        strategy_name="discord::ramjet",
-        account_id="PA3T0MQAGQ51",
-        symbols=["AAPL"],
-        timeframe="1h",
-        status="ACTIVE",
-        signal_source="discord",
-        signal_source_type="discord",
-        signal_source_id="RAMJET",
-        signal_config={"signal_processor": "ramjet"},
-    )
-
-    # The broker-reported account number is what routing compares against; the
-    # local account id is a different identifier space and must not be used.
-    # Passing it here is what the daemon now does at dispatch time.
-    assert daemon._deployment_matches_stockkit_route(
-        deployment,
-        {"discord_bot_name": "RAMJET"},
-        account_broker_login="PA3T0MQAGQ51",
-    )
-    assert not daemon._deployment_matches_stockkit_route(
-        deployment,
-        {"discord_bot_name": "NITRO"},
-        account_broker_login="PA3T0MQAGQ51",
-    )
-    # Without a broker identity the check fails closed rather than comparing the
-    # local id, which could never match a broker account number.
-    assert not daemon._deployment_matches_stockkit_route(
-        deployment,
-        {"discord_bot_name": "RAMJET"},
-    )
-
-
-# ── Cleanup 15-A: PAUSE must stop live trading from stale snapshots ───────────
-
-
-class _SignalSubmittingAdapter:
-    # A double has to prove it is a demo account (`_adapter_is_demo`); without
-    # the flag it is real money and the promotion gate (#165) refuses entries.
-    demo = True
-
-    def __init__(self) -> None:
-        self.submitted: list[object] = []
-
-    async def connect(self) -> None:
-        return None
-
-    async def submit_order(self, signal, *, qty: float | None = None) -> str:
-        self.submitted.append(signal)
-        return "order-1"
-
-    async def get_balance(self):
-        return 100_000.0, 100_000.0
-
-    async def get_positions(self):
-        return []
-
-    async def get_pip_value(self, symbol):
-        # #146: a USD-quoted share in a USD account moves 1.0 per 1.0.
-        from live_runner.base_adapter import LivePipValue
-
-        return LivePipValue(
-            value=1.0, units_per_qty=1.0, conversion_rate=1.0,
-            quote_asset="USD", account_asset="USD", source="test",
-        )
-
-    async def get_quote(self, symbol):
-        # #125 entry-deviation gate: a quote at the signal entry passes.
-        from live_runner.base_adapter import LiveQuote
-
-        return LiveQuote(bid=200.0, ask=200.0, timestamp=datetime.now(timezone.utc), source="test")
-
-
-def _discord_deployment(status: str = "ACTIVE") -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
-        id="11111111-1111-1111-1111-111111111111",
-        strategy_name="discord::ramjet",
-        account_id="acc-1",
-        symbols=["AAPL"],
-        timeframe="1h",
-        status=status,
-        signal_source="discord",
-        signal_source_type="discord",
-        # A deployment without its own allowlist trusts nobody and never trades.
-        signal_config={"channel_id": "channel-1", "trusted_author_ids": ["bot-1"]},
-    )
-
-
-def test_active_discord_deployments_exclude_paused_and_stopped() -> None:
-    deployments = [
-        _discord_deployment("ACTIVE"),
-        _discord_deployment("PAUSED"),
-        _discord_deployment("STOPPED"),
-    ]
-
-    active = daemon._active_discord_deployments_for_account("acc-1", deployments)
-
-    assert [deployment.status for deployment in active] == ["ACTIVE"]
-
-
-def _trade_signal() -> object:
-    from risk import TradeSignal
-
-    return TradeSignal(
-        action="buy",
-        symbol="AAPL",
-        entry_price=200.0,
-        stop_loss=195.0,
-        take_profit=210.0,
-        timeframe="1h",
-        metadata={
-            "discord_channel_id": "channel-1",
-            # Fail-closed freshness (B2): real ingestion always stamps
-            # received_at; fixtures must carry a fresh stamp to dispatch.
-            "received_at": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-
-
-def test_paused_deployment_snapshot_is_rejected_at_dispatch(monkeypatch) -> None:
-    """A stale snapshot must not trade: PAUSE is checked against the DB at dispatch."""
-    adapter = _SignalSubmittingAdapter()
-    stale = _discord_deployment("PAUSED")
-
-    def _forbid_refresh(_deployment_id: str):
-        pytest.fail("paused deployment must be rejected before any DB refresh")
-
-    monkeypatch.setattr(daemon, "get_live_deployment", _forbid_refresh)
-    consulted: list[str] = []
-    monkeypatch.setattr(
-        daemon,
-        "_deployment_is_currently_active",
-        lambda deployment: consulted.append(str(deployment.id)) or False,
-    )
-
-    async def _no_wait(_signal, _timeframe):
-        return None
-
-    monkeypatch.setattr(daemon, "wait_for_candle_close", _no_wait)
-
-    asyncio.run(
-        daemon._dispatch_discord_trade_signal(
-            "acc-1",
-            adapter,
-            [stale],
-            _trade_signal(),
-            accounts_env_values={},
-        )
-    )
-
-    assert adapter.submitted == []
-    assert consulted == [str(stale.id)]
-
-
-def test_active_deployment_trades_after_status_recheck(monkeypatch) -> None:
-    adapter = _SignalSubmittingAdapter()
-    deployment = _discord_deployment("ACTIVE")
-
-    monkeypatch.setattr(
-        daemon,
-        "get_live_deployment",
-        lambda deployment_id: _discord_deployment("ACTIVE"),
-    )
-    # This test is about the status re-check, not the claim. The claim needs a
-    # real deployment row, which this unit-level fixture does not create.
-    monkeypatch.setattr(
-        daemon, "claim_live_deployment_submission", lambda *args, **kwargs: True
-    )
-    monkeypatch.setattr(
-        daemon, "release_live_deployment_submission", lambda *args, **kwargs: True
-    )
-
-    async def _no_wait(_signal, _timeframe):
-        return None
-
-    monkeypatch.setattr(daemon, "wait_for_candle_close", _no_wait)
-
-    asyncio.run(
-        daemon._dispatch_discord_trade_signal(
-            "acc-1",
-            adapter,
-            [deployment],
-            _trade_signal(),
-            accounts_env_values={},
-        )
-    )
-
-    assert len(adapter.submitted) == 1
-
-
-def test_deployment_paused_between_snapshot_and_dispatch_is_not_traded(
-    monkeypatch,
-) -> None:
-    """Snapshot says ACTIVE but the DB now says PAUSED: refuse to trade."""
-    adapter = _SignalSubmittingAdapter()
-    deployment = _discord_deployment("ACTIVE")
-
-    monkeypatch.setattr(
-        daemon,
-        "get_live_deployment",
-        lambda deployment_id: _discord_deployment("PAUSED"),
-    )
-
-    async def _no_wait(_signal, _timeframe):
-        return None
-
-    monkeypatch.setattr(daemon, "wait_for_candle_close", _no_wait)
-
-    asyncio.run(
-        daemon._dispatch_discord_trade_signal(
-            "acc-1",
-            adapter,
-            [deployment],
-            _trade_signal(),
-            accounts_env_values={},
-        )
-    )
-
-    assert adapter.submitted == []
-
-
-def test_stale_deployment_removed_from_db_is_not_traded(monkeypatch) -> None:
-    adapter = _SignalSubmittingAdapter()
-    deployment = _discord_deployment("ACTIVE")
-
-    monkeypatch.setattr(daemon, "get_live_deployment", lambda _deployment_id: None)
-
-    async def _no_wait(_signal, _timeframe):
-        return None
-
-    monkeypatch.setattr(daemon, "wait_for_candle_close", _no_wait)
-
-    asyncio.run(
-        daemon._dispatch_discord_trade_signal(
-            "acc-1",
-            adapter,
-            [deployment],
-            _trade_signal(),
-            accounts_env_values={},
-        )
-    )
-
-    assert adapter.submitted == []
-
-
-def test_deployment_with_unknown_status_is_not_traded(monkeypatch) -> None:
-    """Deny-by-default: a status outside ACTIVE/PAUSED/STOPPED must not trade.
-
-    Pins that _normalize_deployment_status's UNKNOWN fallback keeps
-    _deployment_is_currently_active fail-closed when a new status value
-    appears upstream before live_runner learns about it.
-    """
-    adapter = _SignalSubmittingAdapter()
-    deployment = _discord_deployment("ACTIVE")
-
-    monkeypatch.setattr(
-        daemon,
-        "get_live_deployment",
-        lambda deployment_id: _discord_deployment("MAINTENANCE"),
-    )
-
-    async def _no_wait(_signal, _timeframe):
-        return None
-
-    monkeypatch.setattr(daemon, "wait_for_candle_close", _no_wait)
-
-    asyncio.run(
-        daemon._dispatch_discord_trade_signal(
-            "acc-1",
-            adapter,
-            [deployment],
-            _trade_signal(),
-            accounts_env_values={},
-        )
-    )
-
-    assert adapter.submitted == []
-
-
-def test_deployment_paused_during_candle_close_wait_is_not_traded(monkeypatch) -> None:
-    """The pre-wait recheck passes, the deployment is paused during the
-    candle-close wait, and the post-wait recheck must refuse to trade."""
-    adapter = _SignalSubmittingAdapter()
-    deployment = _discord_deployment("ACTIVE")
-    statuses = iter(["ACTIVE", "PAUSED"])
-
-    def _status_after_each_recheck(_deployment_id):
-        return _discord_deployment(next(statuses))
-
-    monkeypatch.setattr(daemon, "get_live_deployment", _status_after_each_recheck)
-
-    async def _no_wait(_signal, _timeframe):
-        return None
-
-    monkeypatch.setattr(daemon, "wait_for_candle_close", _no_wait)
-
-    asyncio.run(
-        daemon._dispatch_discord_trade_signal(
-            "acc-1",
-            adapter,
-            [deployment],
-            _trade_signal(),
-            accounts_env_values={},
-        )
-    )
-
-    assert adapter.submitted == []
-
-
 def test_balance_polling_fans_out_across_accounts(monkeypatch) -> None:
     """B2: one slow broker must not serialize all balance snapshots."""
     import contextlib
@@ -1120,7 +515,7 @@ def test_balance_polling_fans_out_across_accounts(monkeypatch) -> None:
 
     completions: list[str] = []
 
-    class _SlowAdapter:
+    class _SlowAdapter(FakeLiveAdapter):
         _connected = True
 
         async def get_balance(self):
@@ -1128,12 +523,18 @@ def test_balance_polling_fans_out_across_accounts(monkeypatch) -> None:
             completions.append("slow")
             return 100_000.0, 100_000.0
 
-    class _FastAdapter:
+        async def get_equity(self):
+            return 100_000.0
+
+    class _FastAdapter(FakeLiveAdapter):
         _connected = True
 
         async def get_balance(self):
             completions.append("fast")
             return 100_000.0, 100_000.0
+
+        async def get_equity(self):
+            return 100_000.0
 
     monkeypatch.setattr(daemon_module, "save_live_balance", lambda _record: True)
 
@@ -1153,3 +554,583 @@ def test_balance_polling_fans_out_across_accounts(monkeypatch) -> None:
     # Gathered: fast completes while slow is still sleeping. Sequential
     # would order slow first (dict order) — or never reach fast at all.
     assert completions and completions[0] == "fast"
+
+
+# ── ACTIVE deployments nothing can trade (#242) ──────────────────────────────
+
+
+def _internal_deployment(
+    status: str = "ACTIVE",
+    *,
+    strategy_name: str = "internal::ramjet",
+    settings: dict | None = None,
+) -> LiveDeploymentConfig:
+    return LiveDeploymentConfig(
+        id="22222222-2222-2222-2222-222222222222",
+        strategy_name=strategy_name,
+        account_id="acc-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status=status,
+        signal_source="internal",
+        signal_source_type="internal",
+        signal_config={},
+        settings=settings or {},
+    )
+
+
+def _stored_discord_deployment(status: str = "ACTIVE") -> LiveDeploymentConfig:
+    """A discord deployment as the DB read path rehydrates it.
+
+    Discord signal ingestion was removed, so the model refuses the source on a
+    NEW deployment; stored rows still carry it and load through
+    ``STORED_ROW_CONTEXT`` - the daemon then skips them with a retired-source
+    warning.
+    """
+    from shared.models import STORED_ROW_CONTEXT
+
+    return LiveDeploymentConfig.model_validate(
+        {
+            "id": "33333333-3333-3333-3333-333333333333",
+            "strategy_name": "discord::nitro",
+            "account_id": "acc-1",
+            "symbols": ["AAPL"],
+            "timeframe": "1h",
+            "status": status,
+            "signal_source": "discord",
+            "signal_source_type": "discord",
+            "signal_config": {"channel_id": "channel-1"},
+        },
+        context={STORED_ROW_CONTEXT: True},
+    )
+
+
+def test_active_internal_deployment_logs_error_naming_it(monkeypatch) -> None:
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        daemon,
+        "logger",
+        SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
+    )
+
+    daemon._warn_untradeable_active_deployments([_internal_deployment()])
+
+    assert len(errors) == 1
+    msg, args, kwargs = errors[0]
+    assert "cannot trade" in msg
+    assert "22222222-2222-2222-2222-222222222222" in str(args)
+    assert "internal" in str(args)
+    data = kwargs["extra"]["data"]
+    assert data["deployment_id"] == "22222222-2222-2222-2222-222222222222"
+    assert data["signal_source"] == "internal"
+    # No opt-in flag: the reason names that, not a missing runner (#348).
+    assert "internal_runner_enabled" in data["untradeable_reason"]
+
+
+def test_active_internal_deployment_opted_in_with_resolvable_strategy_is_not_warned(
+    monkeypatch,
+) -> None:
+    """#348: an opted-in internal deployment whose strategy resolves trades."""
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        daemon,
+        "logger",
+        SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
+    )
+    deployment = _internal_deployment(
+        strategy_name="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+
+    daemon._warn_untradeable_active_deployments([deployment])
+
+    assert errors == []
+
+
+def test_active_internal_deployment_opted_in_with_unresolvable_strategy_warns(
+    monkeypatch,
+) -> None:
+    """Opted in but the strategy name resolves to nothing: still untradeable."""
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        daemon,
+        "logger",
+        SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
+    )
+    deployment = _internal_deployment(
+        strategy_name="risk_parity/risk_parity.py",
+        settings={"internal_runner_enabled": True},
+    )
+
+    daemon._warn_untradeable_active_deployments([deployment])
+
+    assert len(errors) == 1
+    data = errors[0][2]["extra"]["data"]
+    assert data["alert"] == "untradeable_active_deployment"
+    assert "risk_parity/risk_parity.py" in data["untradeable_reason"]
+    assert "cannot be resolved" in data["untradeable_reason"]
+
+
+def test_active_internal_source_with_non_internal_source_type_warns(
+    monkeypatch,
+) -> None:
+    """signal_source 'internal' + signal_source_type 'discord' is inert: the row
+    matches no runner, so the untradeable warning names the mismatch."""
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        daemon,
+        "logger",
+        SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
+    )
+    deployment = _internal_deployment(
+        strategy_name="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+    deployment.signal_source_type = "discord"
+
+    daemon._warn_untradeable_active_deployments([deployment])
+
+    assert len(errors) == 1
+    assert "signal_source_type" in errors[0][2]["extra"]["data"]["untradeable_reason"]
+
+
+def test_active_discord_and_non_active_deployments_are_not_warned(monkeypatch) -> None:
+    """Discord rows are owned by the retired-source warning, not the
+    untradeable-active alert, so this loop stays silent for them."""
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        daemon,
+        "logger",
+        SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
+    )
+
+    daemon._warn_untradeable_active_deployments(
+        [
+            _internal_deployment("PAUSED"),
+            _internal_deployment("STOPPED"),
+            _stored_discord_deployment("ACTIVE"),
+        ]
+    )
+
+    assert errors == []
+
+
+def test_active_unknown_signal_source_is_reported_as_untradeable(monkeypatch) -> None:
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        daemon,
+        "logger",
+        SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
+    )
+    unknown = _internal_deployment()
+    unknown.signal_source = "webhook"
+
+    daemon._warn_untradeable_active_deployments([unknown])
+
+    assert len(errors) == 1
+    assert "webhook" in str(errors[0][1])
+    # #242 asks for an alert, not a log line. In this daemon the alert is the ERROR
+    # record (Sentry's LoggingIntegration sends event_level=ERROR), so it is tagged.
+    assert errors[0][2]["extra"]["data"]["alert"] == "untradeable_active_deployment"
+
+
+def test_already_warned_reports_a_row_once_then_only_on_change(monkeypatch) -> None:
+    """The suppression the sync loop relies on, pinned at the function itself.
+
+    The loop tests drive it in situ; this is the contract in isolation, so a change
+    to the dedupe key cannot pass the loop tests and break here.
+    """
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        daemon,
+        "logger",
+        SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
+    )
+    already_warned: dict[str, str] = {}
+    deployment = _internal_deployment()
+
+    daemon._warn_untradeable_active_deployments([deployment], already_warned)
+    daemon._warn_untradeable_active_deployments([deployment], already_warned)
+
+    assert len(errors) == 1
+    reported_reason = errors[0][2]["extra"]["data"]["untradeable_reason"]
+    assert already_warned == {str(deployment.id): reported_reason}
+
+    # A different kind of untradeable (repointed to a source with no runner) is a
+    # new condition, not a repeat of the one already reported.
+    deployment.signal_source = "webhook"
+    daemon._warn_untradeable_active_deployments([deployment], already_warned)
+    daemon._warn_untradeable_active_deployments([deployment], already_warned)
+
+    assert len(errors) == 2
+    assert "webhook" in str(errors[1][1])
+
+
+def test_already_warned_forgets_a_row_that_is_no_longer_untradeable(monkeypatch) -> None:
+    """Stopping the row (or making it tradeable) must not silence a later repeat."""
+    errors: list[tuple] = []
+    monkeypatch.setattr(
+        daemon,
+        "logger",
+        SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
+    )
+    already_warned: dict[str, str] = {}
+    deployment = _internal_deployment()
+
+    daemon._warn_untradeable_active_deployments([deployment], already_warned)
+
+    deployment.status = "STOPPED"
+    daemon._warn_untradeable_active_deployments([deployment], already_warned)
+
+    assert already_warned == {}
+
+    deployment.status = "ACTIVE"
+    daemon._warn_untradeable_active_deployments([deployment], already_warned)
+
+    assert len(errors) == 2
+
+
+@dataclass
+class _RecordingLogger:
+    """The logger the daemon uses, keeping every level for an assertion."""
+
+    errors: list[tuple] = field(default_factory=list)
+    warnings: list[tuple] = field(default_factory=list)
+
+    def error(self, msg, *args, **kwargs) -> None:
+        self.errors.append((msg, args, kwargs))
+
+    def warning(self, msg, *args, **kwargs) -> None:
+        self.warnings.append((msg, args, kwargs))
+
+    def info(self, msg, *args, **kwargs) -> None:
+        pass
+
+    def debug(self, msg, *args, **kwargs) -> None:
+        pass
+
+
+def _run_ticks_recorder(deployments, ticks: int, *, accounts=None, adapters=None, tasks=None):
+    """Run the real deployment-sync loop for ``ticks`` ticks, returning the recorder.
+
+    Only the DB read is stubbed (``_load_db_accounts_and_deployments``) and the
+    enforcement ledger it seeds itself from; everything else -- the sync loop, the
+    warning call inside it, the status observation -- is the code that ships. The
+    loop is cancelled out of its sleep once ``ticks`` ticks have run.
+    """
+    recorder = _RecordingLogger()
+    original_load = daemon._load_db_accounts_and_deployments
+    original_sleep = daemon.asyncio.sleep
+    original_logger = daemon.logger
+    original_ledger = daemon.list_stopped_enforced_deployment_ids
+    ticks_run = {"count": 0}
+
+    async def _load_state():
+        return list(accounts or []), deployments
+
+    async def _sleep(_seconds: float) -> None:
+        ticks_run["count"] += 1
+        if ticks_run["count"] >= ticks:
+            raise asyncio.CancelledError
+
+    daemon._load_db_accounts_and_deployments = _load_state
+    daemon.asyncio.sleep = _sleep
+    daemon.logger = recorder
+    daemon.list_stopped_enforced_deployment_ids = lambda: set()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                daemon.sync_deployments_loop(
+                    adapters if adapters is not None else {},
+                    tasks if tasks is not None else {},
+                    accounts_env=Path("/nonexistent/accounts.env"),
+                    interval_seconds=0,
+                )
+            )
+    finally:
+        daemon._load_db_accounts_and_deployments = original_load
+        daemon.asyncio.sleep = original_sleep
+        daemon.logger = original_logger
+        daemon.list_stopped_enforced_deployment_ids = original_ledger
+    return recorder
+
+
+def _run_ticks(deployments, ticks: int):
+    return _run_ticks_recorder(deployments, ticks).errors
+
+
+def _untradeable_alerts(errors):
+    """Only the #242 alerts, not every ERROR the loop can log."""
+    return [
+        error
+        for error in errors
+        if error[2]["extra"]["data"].get("alert") == "untradeable_active_deployment"
+    ]
+
+
+@pytest.mark.parametrize("global_scope", [False, True], ids=["account", "global"])
+@pytest.mark.parametrize(
+    ("stored_reason", "expected_reason"),
+    [("not authorized", "not authorized"), ("  ", "authorization failed")],
+    ids=["stored", "blank"],
+)
+def test_an_auth_blocked_ctrader_halt_is_reported_unenforceable_every_tick(
+    isolated_db_sandbox, caplog, monkeypatch, global_scope, stored_reason, expected_reason
+) -> None:
+    """A terminal cTrader auth block removes the adapter, not the halt.
+
+    The entry gate still refuses from the database; the tick must also keep
+    saying the broker-side halt cannot be enforced instead of going quiet.
+    """
+    from shared.database import (
+        KILL_SWITCH_GLOBAL_SCOPE,
+        ensure_live_account,
+        set_live_kill_switch,
+    )
+
+    account = ensure_live_account(
+        "acc-ctrader-blocked",
+        "ctrader",
+        name="Blocked",
+        ctid="12345",
+        is_demo=True,
+    )
+    set_live_kill_switch(
+        KILL_SWITCH_GLOBAL_SCOPE if global_scope else account.id,
+        "flatten",
+        actor="operator",
+    )
+
+    current_runtime().ctrader_auth_blocked_accounts.clear()
+    current_runtime().ctrader_auth_blocked_reasons.clear()
+    current_runtime().ctrader_account_credential_signatures.clear()
+    current_runtime().ctrader_auth_blocked_accounts.add(account.id)
+    current_runtime().ctrader_auth_blocked_reasons[account.id] = stored_reason
+
+    connected_account_ids: list[set[str]] = []
+
+    async def _connect(account_ids, _lookup, _adapters, **_kwargs):
+        connected_account_ids.append(set(account_ids))
+
+    monkeypatch.setattr(daemon, "_connect_active_accounts", _connect)
+
+    live_logger = logging.getLogger("trading.live-runner")
+    live_logger.addHandler(caplog.handler)
+    caplog.set_level(logging.ERROR, logger="trading.live-runner")
+    try:
+        _run_ticks_recorder([], ticks=2, accounts=[account], adapters={}, tasks={})
+        with pytest.raises(daemon.LiveHaltError):
+            asyncio.run(daemon.refuse_entry_while_halted(account.id))
+    finally:
+        live_logger.removeHandler(caplog.handler)
+        current_runtime().ctrader_auth_blocked_accounts.clear()
+        current_runtime().ctrader_auth_blocked_reasons.clear()
+        current_runtime().ctrader_account_credential_signatures.clear()
+
+    reports = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and account.id in record.getMessage()
+        and "auth-blocked" in record.getMessage()
+    ]
+    assert len(reports) == 2
+    assert all("halted in 'flatten' mode" in record.getMessage() for record in reports)
+    assert all(expected_reason in record.getMessage() for record in reports)
+    # Reporting must not leak into retention: a terminal auth block keeps the
+    # account out of the connect set even while its halt is reported.
+    assert connected_account_ids
+    assert all(account.id not in ids for ids in connected_account_ids)
+
+
+def test_sync_loop_alerts_an_untradeable_active_deployment() -> None:
+    """#242 blocker: the warning has to be reached from the loop, not only unit-tested.
+
+    The rows the daemon trades come from this loop's DB read, so a helper nothing
+    calls leaves an ACTIVE internal deployment looking live in the log for ever.
+    """
+    deployment = _internal_deployment()
+
+    alerts = _untradeable_alerts(_run_ticks([deployment], ticks=2))
+
+    assert len(alerts) == 1
+    data = alerts[0][2]["extra"]["data"]
+    assert data["deployment_id"] == str(deployment.id)
+    assert data["account_id"] == "acc-1"
+    assert data["signal_source"] == "internal"
+    assert "internal_runner_enabled" in data["untradeable_reason"]
+
+
+def test_the_same_untradeable_row_is_not_alerted_on_every_tick() -> None:
+    """A loop that polls for days must not repeat a condition that has not changed."""
+    assert len(_untradeable_alerts(_run_ticks([_internal_deployment()], ticks=3))) == 1
+
+
+def test_a_stopped_or_paused_row_is_not_alerted() -> None:
+    assert _untradeable_alerts(_run_ticks([_internal_deployment("PAUSED")], ticks=2)) == []
+    assert _untradeable_alerts(_run_ticks([_internal_deployment("STOPPED")], ticks=2)) == []
+
+
+def test_a_retired_discord_row_is_not_alerted_as_untradeable() -> None:
+    assert _untradeable_alerts(_run_ticks([_stored_discord_deployment()], ticks=2)) == []
+
+
+def test_an_opted_in_internal_deployment_with_a_resolvable_strategy_is_not_alerted() -> None:
+    """#348: the internal strategy runner trades this row, so it is not untradeable."""
+    deployment = _internal_deployment(
+        strategy_name="example_sma",
+        settings={"internal_runner_enabled": True},
+    )
+    assert _untradeable_alerts(_run_ticks([deployment], ticks=2)) == []
+
+
+def test_activating_a_row_alerts_it_once() -> None:
+    """A row that becomes untradeable is a new condition, not a repeat of an old one."""
+    deployment = _internal_deployment("PAUSED")
+    assert _untradeable_alerts(_run_ticks([deployment], ticks=2)) == []
+
+    deployment.status = "ACTIVE"
+    alerts = _untradeable_alerts(_run_ticks([deployment], ticks=3))
+
+    assert len(alerts) == 1
+    assert alerts[0][2]["extra"]["data"]["signal_source"] == "internal"
+
+
+def test_repointing_a_row_alerts_the_change_and_the_stop() -> None:
+    deployment = _internal_deployment()
+    assert len(_untradeable_alerts(_run_ticks([deployment], ticks=2))) == 1
+
+    # Repointed to the source the daemon runs: the alert stops, and the row stays
+    # quiet afterwards rather than being re-reported a tick later.
+    deployment.signal_source = "discord"
+    deployment.signal_source_type = "discord"
+    assert _untradeable_alerts(_run_ticks([deployment], ticks=2)) == []
+
+    # Moved back to a source with no runner: alerted again, once.
+    deployment.signal_source = "internal"
+    deployment.signal_source_type = "internal"
+    assert len(_untradeable_alerts(_run_ticks([deployment], ticks=2))) == 1
+
+
+def test_retired_discord_warning_fires_once_per_deployment_per_process() -> None:
+    """M3: one WARNING per stored discord deployment, not one per sync tick."""
+    deployments = [
+        _stored_discord_deployment("PAUSED"),
+        _stored_discord_deployment("PAUSED").model_copy(
+            update={"id": "44444444-4444-4444-4444-444444444444"}
+        ),
+    ]
+
+    recorder = _run_ticks_recorder(deployments, ticks=3)
+
+    retired_warnings = [
+        w for w in recorder.warnings if "retired 'discord' signal source" in str(w[0])
+    ]
+    assert len(retired_warnings) == 2
+    warned_ids = {
+        w[2]["extra"]["data"]["deployment_id"] for w in retired_warnings
+    }
+    assert warned_ids == {str(d.id) for d in deployments}
+
+
+class _SpyAdapter(FakeLiveAdapter):
+    """Records every broker-facing call the sync loop can make.
+
+    The method names are the daemon's real mutation surface
+    (``cancel_open_orders``, ``close_all_positions`` gated on
+    ``supports_flatten``, ``cancel_orphaned_protections`` and the kill-switch
+    flatten): a regression that routes a retired row into enforcement calls
+    one of these and is caught here instead of raising AttributeError into a
+    log line.
+    """
+
+    demo = True
+    supports_flatten = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mutations: list[str] = []
+        self.listener_started = False
+
+    async def listen_executions(self) -> None:
+        self.listener_started = True
+
+    async def connect(self) -> None:
+        pass
+
+    async def disconnect(self) -> None:
+        pass
+
+    async def get_positions(self):
+        return []
+
+    async def working_order_ids(self):
+        return set()
+
+    async def submit_order(self, *args, **kwargs):
+        self.mutations.append("submit_order")
+
+    async def cancel_order(self, *args, **kwargs):
+        self.mutations.append("cancel_order")
+
+    async def flatten_positions(self, *args, **kwargs):
+        self.mutations.append("flatten_positions")
+
+    async def cancel_open_orders(self, *args, **kwargs):
+        self.mutations.append("cancel_open_orders")
+
+    async def close_all_positions(self, *args, **kwargs):
+        self.mutations.append("close_all_positions")
+
+    async def cancel_orphaned_protections(self, *args, **kwargs):
+        self.mutations.append("cancel_orphaned_protections")
+
+    async def cancel_working_orders(self, *args, **kwargs):
+        self.mutations.append("cancel_working_orders")
+
+    async def amend_protective_stop(self, *args, **kwargs):
+        self.mutations.append("amend_protective_stop")
+
+
+def test_paused_retired_discord_rows_get_no_broker_mutation_on_a_sync_tick() -> None:
+    """B1 core + B3: three stored discord rows (the real shape: PAUSED,
+    signal_source='discord', signal_source_type='discord', channel_id in
+    signal_config) on a sync tick place no order, do no cancel/flatten - the
+    account keeps its adapter and listener exactly as on main."""
+    from shared.models import LiveAccountConfig
+
+    deployments = [
+        _stored_discord_deployment("PAUSED"),
+        _stored_discord_deployment("PAUSED").model_copy(
+            update={"id": "55555555-5555-5555-5555-555555555555"}
+        ),
+        _stored_discord_deployment("PAUSED").model_copy(
+            update={"id": "66666666-6666-6666-6666-666666666666"}
+        ),
+    ]
+    account = LiveAccountConfig(
+        id="acc-1", broker="alpaca", name="Paper", broker_login="", is_demo=True
+    )
+    adapter = _SpyAdapter()
+    adapters = {"acc-1": adapter}
+
+    recorder = _run_ticks_recorder(
+        deployments, ticks=2, accounts=[account], adapters=adapters, tasks={}
+    )
+
+    assert adapter.mutations == []
+    # A failed enforcement attempt would surface as an ERROR log line even if
+    # the spy missed the call; assert the loop stayed quiet too.
+    failure_lines = [
+        entry
+        for entry in recorder.errors
+        if any(
+            token in str(entry[0]).lower()
+            for token in ("failed", "flatten", "cancel", "close")
+        )
+    ]
+    assert failure_lines == []
+    # The adapter and its execution listener are retained (same as main): the
+    # rows are recognised, listed and enforced like any other - they simply
+    # have no signal source left to dispatch from.
+    assert adapter.listener_started

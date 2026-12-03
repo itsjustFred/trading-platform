@@ -17,13 +17,15 @@ or is renamed, must not be reported as passed. The roster is compared by name fo
 
 from __future__ import annotations
 
-import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from tests.conftest import sandboxed_env
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GATE_SCRIPT = REPO_ROOT / "scripts" / "gate-tests.sh"
@@ -39,7 +41,12 @@ def _bash(body: str) -> subprocess.CompletedProcess[str]:
     """Source the runner library, run `body`, and return the result."""
     script = f'set -uo pipefail\n. "{GATE_LIB.as_posix()}"\n{body}\n'
     return subprocess.run(
-        ["bash", "-c", script], capture_output=True, text=True, cwd=str(REPO_ROOT), timeout=120
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        timeout=120,
+        env=sandboxed_env(),
     )
 
 
@@ -138,6 +145,7 @@ def test_the_declared_roster_is_not_empty() -> None:
         text=True,
         cwd=str(REPO_ROOT),
         timeout=120,
+        env=sandboxed_env(),
     )
     assert result.returncode == 0, result.stderr
     declared = [line for line in result.stdout.splitlines() if line.strip()]
@@ -181,6 +189,30 @@ def test_the_roster_check_reports_both_sides_at_once() -> None:
     assert "ran but was not declared: surprise" in result.stdout, result.stdout
 
 
+def _guarded_scripts_roster() -> list[str]:
+    """The GUARDED_SCRIPTS entries as written in `scripts/gate-tests.sh`."""
+    text = GATE_SCRIPT.read_text(encoding="utf-8")
+    match = re.search(r"GUARDED_SCRIPTS=\(\n(?P<body>.*?)\n\)", text, re.DOTALL)
+    assert match, "GUARDED_SCRIPTS array not found in gate-tests.sh"
+    return re.findall(r"^\s*(\S+\.py)\s*$", match.group("body"), re.MULTILINE)
+
+
+def test_guarded_scripts_roster_keeps_every_entry() -> None:
+    """The roster is the F-lint scope; a wholesale overwrite drops entries silently.
+
+    Restoring a file by copying an old version of this script once removed
+    `fetch_differential_slice.py` while re-adding `signal_archive_market_features.py`, and
+    nothing failed: ruff exits 0 on a shorter list, so the dropped script's lint coverage was
+    gone with a green gate. This pins both members and that every listed file exists, so the
+    roster can only change by editing this list deliberately.
+    """
+    roster = _guarded_scripts_roster()
+    assert "scripts/fetch_differential_slice.py" in roster
+    assert "scripts/signal_archive_market_features.py" in roster
+    missing = [entry for entry in roster if not (REPO_ROOT / entry).is_file()]
+    assert not missing, f"GUARDED_SCRIPTS lists files that do not exist: {missing}"
+
+
 @needs_bash
 @pytest.mark.timeout(600)  # runs every gate suite in subprocesses; matches their own timeout
 def test_full_roster(tmp_path: Path) -> None:
@@ -189,13 +221,13 @@ def test_full_roster(tmp_path: Path) -> None:
     The gate runner excludes this case when it runs the harness self-check, so there is no cycle:
     the script runs the unit cases above, and this case runs the script.
     """
-    env = dict(os.environ)
-    for name in ("BASE_URL", "PERMA_ALLOW_LIVE_VIEWER_WRITES"):
-        env.pop(name, None)
-    env["PYTHON"] = sys.executable
-    env["DATA_DIR"] = str(tmp_path)
-    env["TRADING_DATA_DIR"] = str(tmp_path)
-    env["LOG_DIR"] = str(tmp_path / "logs")
+    # The sandboxed environment for the runner and every gate it spawns: the allowlist drops
+    # BASE_URL and PERMA_ALLOW_LIVE_VIEWER_WRITES, and the data roots are the session sandbox's,
+    # which no gate can write the checkout's data through. The child does not share the
+    # sandbox: every gate that runs a suite runs it as its own pytest process, and that process
+    # must build the suite sandbox a standalone run builds - its own session, its own forced
+    # data roots - rather than inherit one it did not establish.
+    env = sandboxed_env(PYTHON=sys.executable, shares_sandbox=False)
     result = subprocess.run(
         ["bash", str(GATE_SCRIPT)],
         capture_output=True,

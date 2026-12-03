@@ -8,8 +8,9 @@ Behaviour with ``None`` stop-loss:
 - The adapter delegates to ``RiskEngine``, which synthesises a fallback
   stop distance (ATR-based if ``atr`` is present in metadata, otherwise
   ``fallback_stop_pct`` of the entry price).
-- The resolved stop is written back to the signal so that the caller can
-  inspect it in the resulting ``TradeRiskProfile``.
+- The resolved stop is returned on the sized order
+  (``SizedOrder.resolved_stop_loss``) and reflected in the resulting
+  ``TradeRiskProfile``; the input signal is left untouched.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from risk.config import effective_max_notional_per_trade
 from risk.engine import RiskEngine
 from risk.models import TradeSignal
 from shared.models import Trade
@@ -143,10 +145,18 @@ class RiskAdapter:
             account_balance=account_balance,
             pip_value=self.pip_value,
             current_exposure=current_exposure,
+            # #240: validation has no broker connection, so a configured cap
+            # above 1x fails closed to the 1x ceiling here — analysis-only,
+            # never a guessed leverage bound.
+            max_notional_per_trade=effective_max_notional_per_trade(
+                self.engine.config.max_notional_per_trade, None
+            ),
         )
 
-        # After sizing the signal may contain a fallback-resolved stop.
-        resolved_stop = signal.stop_loss
+        # The engine returns the stop it sized on: the trade's own stop, or
+        # the fallback it resolved (G03; it no longer writes it onto the
+        # signal).
+        resolved_stop = sized_order.resolved_stop_loss
         stop_distance = (
             self._stop_distance(signal.entry_price, resolved_stop)
             if resolved_stop is not None

@@ -37,13 +37,13 @@
 |------|-----|--------------|
 | `id` | `str` | Eindeutige ID |
 | `created_at` | `str` | ISO 8601 UTC |
-| `engine` | `str` | `vectorbt`, `lean`, `pynecore`, `stockkit` |
+| `engine` | `str` | `native`, `lean`, `pynecore` |
 | `strategies` | `list[str]` | Name der Strategie(n) |
 | `backtest_start` / `backtest_end` | `str` | Datums-String `YYYY-MM-DD` |
 | `initial_capital` | `float` | Default `100_000.0` |
 | `data` | `dict` | timeframes, symbols, universe, source |
 
-**Lücke:** `BacktestMeta` kennt kein Feld für die **externe Quelle** des Validierungs-Reports (z.B. MT5-XLSX-Dateipfad, HTML-URL). `ValidationReference` übernimmt diese Provenienz-Information.
+**Lücke:** `BacktestMeta` kennt kein Feld für die **externe Quelle** des Validierungs-Reports (z.B. MT5-HTML-Dateipfad oder Report-URL). `ValidationReference` übernimmt diese Provenienz-Information.
 
 #### `Trade` (dataclass)
 | Feld | Typ | Besonderheit |
@@ -147,7 +147,8 @@
 |--------|-------------|---------|
 | `total_trades`, `winners`, `losers`, `win_rate` | Trades | Direkt |
 | `profit_factor` | Trades | `gross_profit / gross_loss` |
-| `max_drawdown_pct` | Equity Curve | `_max_drawdown_pct_manual()` |
+| `max_drawdown_pct` | Equity Curve (mark-to-market, per bar) | `_max_drawdown_pct_manual()` |
+| `max_drawdown_realized_pct` (extras) | Trades (net PnL in Exit-Reihenfolge, Balance-Drawdown) | `_realized_max_drawdown_pct()` |
 | `sharpe_ratio` | Equity Curve | QuantStats oder `_sharpe_manual()` |
 | `sortino_ratio` | Equity Curve | QuantStats oder `_sortino_manual()` |
 | `calmar_ratio` | Equity Curve | `_safe_calmar_ratio()` |
@@ -189,7 +190,7 @@
 | `Trade` hat kein Feld für `magic_number`, `order_comment` | MT5-spezifische IDs gehen verloren | `Trade.meta` nutzen |
 | `BacktestResult` hat kein Feld für `balance_curve` | MT5 unterscheidet Balance vs. Equity | `equity_curve` nutzen; Balance ggf. in `raw_metadata` |
 | Kein `ValidationReference`-Modell | Zentrales Konzept fehlt | Neu erstellen |
-| Kein MT5-XLSX-Converter | Hauptdatenquelle nicht importierbar | Neu erstellen |
+| Kein MT5-HTML-Converter | Hauptdatenquelle nicht importierbar | Neu erstellen |
 | Kein gemeinsames Converter-Interface | Converter inkonsistent | `BaseConverter`-Protokoll oder `convert(source) -> ValidationReference` |
 
 ---
@@ -213,7 +214,7 @@
 |------------|------------|
 | `ValidationReference` (Pydantic-Model) | Zentrales Aggregat mit Pflichtfeldern und Provenienz-Informationen |
 | `ValidationResult` / `Deviation` | Ergebnis des Vergleichs mit einzelnen Abweichungen |
-| `MT5XLSXConverter` / `MT5HTMLConverter` | Neue Converter für primäre Datenquelle |
+| `MT5HTMLConverter` | Converter für die primäre MT5-Datenquelle (HTML) |
 | `BaseConverter` / `ConverterRegistry` | Gemeinsames Interface für alle Importer |
 | `ValidationEngine` | Orchestriert Laden, Paaren, Toleranzprüfung, Report |
 | `ToleranceConfig` | Toleranzregeln für Feldabweichungen |
@@ -221,10 +222,10 @@
 ### 4.3 Architektur-Skizze
 
 ```
-Externer Report (MT5-XLSX/HTML)
+Externer Report (MT5-HTML)
         │
         ▼
-   [Parser/Converter]  ← MT5XLSXConverter, MT5HTMLConverter
+   [Parser/Converter]  ← MT5HTMLConverter
         │
         ▼
 ValidationReference (Pydantic)

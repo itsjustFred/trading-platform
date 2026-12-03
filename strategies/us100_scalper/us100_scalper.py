@@ -7,8 +7,13 @@ Vectorized port of the MQL5 EA "us100 intrayday scalper single-symbol mql5.txt"
 - Midnight reference: H1 close into NY midnight (00:00 ET).
 - Breakout detect 00:00-08:00 ET: any high > midnight_close + buffer -> armed.
 - Entry window 08:00-16:00 ET: hourly buy-stop at prev-H1-close + entry
-  offset; fill approximated when the bar high touches the stop. One fill/day.
-- Protective stop at prev-H1-close - SL offset; EOD flatten at 16:00 ET.
+  offset; the native engine (#525) rests it as a pending stop order —
+  re-placed every signal bar, filled at the level on the first later bar
+  whose high reaches it (gap-through fills at the open), expiring at the
+  16:00 ET flatten. One fill/day.
+- Protective stop at prev-H1-close - SL offset; EOD flatten at 16:00 ET (market
+  exit filled at the 16:00 OPEN: the signal is raised on the bar before, because
+  signal exits fill at the next bar open).
 
 Session mapping: the MQL5 server hours (GMT+3) 07:00 / 07-15h / 15-23h / 23:00
 correspond to NY midnight / 00:00-08:00 ET / 08:00-16:00 ET / 16:00 ET; the
@@ -23,9 +28,12 @@ defaults below are the code values (30 / 25 / 30 points).
 import numpy as np
 import pandas as pd
 
+from shared.bar_timing import clock_exit_signal_mask, modal_bar_minutes
+from shared.strategy_markers import entry_exit_markers
+
 STRATEGY_META = {
     "name": "US100 Intraday Scalper",
-    "version": "1.0.0",
+    "version": "1.3.0",
     "source_url": "https://discord.com/channels/1230977283888648315/1453162378509418657/1453162378509418657",
     "notes": (
         "Long-only NQ scalper ported from 'us100 intrayday scalper "
@@ -35,14 +43,22 @@ STRATEGY_META = {
         "(entry 30pt / SL 25pt / buffer 30pt). MQL5 server hours map to ET: "
         "07:00 ref -> NY midnight, 07-15h detect -> 00:00-08:00 ET, 15-23h "
         "buy-stops -> 08:00-16:00 ET, 23:00 flatten -> 16:00 ET. "
-        "Approximations: buy-stop fills via bar-high touch; SL exits at bar "
-        "low touch; one fill per ET day. Fill pricing is engine-specific: "
-        "the native engine fills the touched buy-stop at the next open, "
-        "while the vectorbt engine (D2 strict) fills at the stop level "
-        "itself — gap-through fills at the stop, and no touch means no "
-        "fill (never a next-open fallback). EOD flatten books the bar "
-        "close; a missing post-16:00-ET bar books 'day_reset_flatten' on "
-        "the last bar of the ET day instead of dropping the position."
+        "Approximations: the buy-stop is a native pending stop order "
+        "(#525) — the strategy re-signals it every entry-window bar and the "
+        "engine fills the first later bar whose high reaches the level "
+        "(gap-through fills at the open); SL exits at bar-low touch via the "
+        "armed stop_loss plus the strategy's own exit signal; one fill per "
+        "ET day; the resting order expires at 16:00 ET (entry_expiry_time) "
+        "so it can never fill after the flatten. The strategy predicts the "
+        "fill with the engine's trigger side — ask_high on a two-sided "
+        "frame, the bar high otherwise — to keep its one-fill-per-day "
+        "state machine in sync. 1.1.0: the EOD flatten is a market "
+        "exit without an explicit price; its signal is raised on the bar "
+        "before 16:00 ET so it fills at the 16:00 open (next_open), instead "
+        "of the old 'book the signal-bar close' price hack; a missing "
+        "post-16:00-ET bar books 'day_reset_flatten' on the first bar of the "
+        "next ET day (no look-ahead: the last bar of the prior day cannot "
+        "know it is the last) instead of dropping the position."
     ),
     "parameters": {
         "reference_price": 25000.0,
@@ -103,20 +119,57 @@ def generate_signals(df: pd.DataFrame, params: dict):
         ts_ny = pd.Series(ts_ny, index=df.index)
     minutes_now = (ts_ny.dt.hour * 60 + ts_ny.dt.minute).to_numpy()
     et_day = ts_ny.dt.date.to_numpy()
+    # Signal exits fill at the NEXT bar's open: the EOD flatten is raised on the
+    # first bar whose end reaches 16:00 ET so it fills at the 16:00 open.
+    eod_signal = np.asarray(
+        clock_exit_signal_mask(minutes_now, modal_bar_minutes(ts_ny), _ENTRY_END)
+    )
 
     prev_h1 = _prev_h1_close(close, ts_ny)
     stop_level = prev_h1 + entry_points
     stop_loss_level = prev_h1 - stop_points
+
+    # #525: the engine triggers a resting buy stop on the ASK side of a
+    # two-sided frame (#472), so the fill prediction below must read
+    # ``ask_high`` there or `traded` desyncs from the engine's fills.
+    # One-sided frames (no ask columns) keep the canonical ``high``.
+    # Engine parity on partial-ask rows: where ``ask_high`` is missing the
+    # engine prices the ask as bid high + the row's quoted spread (the
+    # median positive ask-minus-bid diff), NOT the bare bid high — mirror
+    # that here or the prediction desyncs on NaN-ask bars.
+    if "ask_high" in df.columns:
+        ask_high = df["ask_high"].astype(float)
+        diffs = []
+        for field in ("open", "high", "low", "close"):
+            ask_col = f"ask_{field}"
+            if ask_col in df.columns:
+                diff = df[ask_col].astype(float) - df[field].astype(float)
+                diffs.append(diff.where(diff > 0))
+        row_spread = (
+            pd.concat(diffs, axis=1).median(axis=1)
+            if diffs
+            else pd.Series(0.0, index=df.index)
+        )
+        fill_high = ask_high.fillna(
+            df["high"].astype(float) + row_spread.fillna(0.0)
+        )
+    else:
+        fill_high = high
 
     entries = pd.Series(False, index=df.index)
     exits = pd.Series(False, index=df.index)
     direction = pd.Series(index=df.index, dtype="object")
     sl_price = pd.Series(np.nan, index=df.index)
     entry_stop = pd.Series(np.nan, index=df.index)
+    entry_expiry_time = pd.Series(np.nan, index=df.index, dtype=object)
     midnight_close = pd.Series(np.nan, index=df.index)
     armed = pd.Series(False, index=df.index)
     exit_price = pd.Series(np.nan, index=df.index)
     exit_reason = pd.Series(index=df.index, dtype="object")
+    # Predicted fill bars — drives the chart markers, not the engine: the
+    # engine fills the resting stop itself, this only mirrors its rule so
+    # the one-fill-per-day state machine and the markers stay in sync.
+    fill_marks = pd.Series(False, index=df.index)
 
     cur_day = None
     ref = np.nan
@@ -124,18 +177,22 @@ def generate_signals(df: pd.DataFrame, params: dict):
     traded = False
     in_trade = False
     active_sl = np.nan
+    pending_level = np.nan
+    pending_sl = np.nan
 
     for i in range(len(df)):
         if et_day[i] != cur_day:
             if in_trade:
                 # B-H1: day-reset flatten. The 16:00-ET exit never fired
                 # (no post-16:00 bar in the frame, e.g. a session-data gap).
-                # Book the exit on the last bar of the prior ET day at its
-                # close instead of silently dropping the open position
-                # (phantom trade: entry without exit).
-                exits.iloc[i - 1] = True
-                exit_price.iloc[i - 1] = float(close.iloc[i - 1])
-                exit_reason.iloc[i - 1] = "day_reset_flatten"
+                # Signal the flatten on THIS bar - the first bar of the new
+                # ET day - so the next-open fill lands one bar into the new
+                # day, the same convention as channel_breakout's
+                # session_day_start flatten. Marking the previous bar would
+                # be look-ahead: that bar's "signal" would depend on today's
+                # date, which live cannot know when the bar closed.
+                exits.iloc[i] = True
+                exit_reason.iloc[i] = "day_reset_flatten"
             cur_day = et_day[i]
             # H1 close into NY midnight: previous bar's close at the first bar
             # of the ET day (exactly iClose(H1,1) at 07:00 server on H1 data).
@@ -144,6 +201,8 @@ def generate_signals(df: pd.DataFrame, params: dict):
             traded = False
             in_trade = False
             active_sl = np.nan
+            pending_level = np.nan
+            pending_sl = np.nan
 
         midnight_close.iloc[i] = ref
         mins = int(minutes_now[i])
@@ -153,6 +212,27 @@ def generate_signals(df: pd.DataFrame, params: dict):
                 cond = True
         armed.iloc[i] = cond
 
+        # #525: the resting buy-stop fills on the first bar AFTER its signal
+        # bar whose high reaches the level — never on the signal bar itself.
+        # Predict that fill here (the engine's trigger side: ask_high on a
+        # two-sided frame, high otherwise) so `traded`/`in_trade` track the
+        # engine's position. The 16:00-ET bound mirrors entry_expiry_time:
+        # the order is dead by the flatten bar, so a late-day touch must not
+        # mark a fill.
+        if (
+            not in_trade
+            and not traded
+            and pd.notna(pending_level)
+            and mins < _ENTRY_END
+            and float(fill_high.iloc[i]) >= pending_level
+        ):
+            in_trade = True
+            traded = True
+            active_sl = pending_sl
+            pending_level = np.nan
+            pending_sl = np.nan
+            fill_marks.iloc[i] = True
+
         if in_trade:
             if float(low.iloc[i]) <= active_sl:
                 exits.iloc[i] = True
@@ -160,9 +240,8 @@ def generate_signals(df: pd.DataFrame, params: dict):
                 exit_reason.iloc[i] = "stop_loss"
                 in_trade = False
                 active_sl = np.nan
-            elif mins >= _ENTRY_END:
+            elif eod_signal[i]:
                 exits.iloc[i] = True
-                exit_price.iloc[i] = float(close.iloc[i])
                 exit_reason.iloc[i] = "time_exit_eod"
                 in_trade = False
                 active_sl = np.nan
@@ -174,20 +253,28 @@ def generate_signals(df: pd.DataFrame, params: dict):
             and not traded
             and pd.notna(stop_level.iloc[i])
         ):
-            entry_stop.iloc[i] = float(stop_level.iloc[i])
-            if float(high.iloc[i]) >= float(stop_level.iloc[i]):
-                entries.iloc[i] = True
-                direction.iloc[i] = "LONG"
-                active_sl = float(stop_loss_level.iloc[i])
-                sl_price.iloc[i] = active_sl
-                traded = True
-                in_trade = True
+            # Re-signal the buy-stop every entry-window bar: the engine keeps
+            # one pending order per side and cancel/replaces it, so the
+            # resting level tracks prev-H1-close + offset like the EA's
+            # hourly re-place. entry_expiry_time bounds the order to the
+            # 16:00 ET flatten — without it a late touch would fill a stop
+            # the EA had already cancelled.
+            level = float(stop_level.iloc[i])
+            sl = float(stop_loss_level.iloc[i])
+            entries.iloc[i] = True
+            direction.iloc[i] = "LONG"
+            entry_stop.iloc[i] = level
+            sl_price.iloc[i] = sl
+            expiry = ts_ny.iloc[i].normalize() + pd.Timedelta(hours=16)
+            entry_expiry_time.iloc[i] = expiry.tz_convert("UTC").isoformat()
+            pending_level = level
+            pending_sl = sl
 
     if in_trade and len(df) > 0:
         # B-H1 edge: the frame ends mid-day with an open position (no further
-        # bar to trigger the 16:00 EOD exit or a day-change flatten). Book the
-        # exit on the last bar at its close instead of dropping the position
-        # (phantom trade: entry without exit).
+        # bar to trigger the 16:00 EOD exit or a day-change flatten). Signal the
+        # exit on the last bar (the engine's end-of-data close takes it)
+        # instead of dropping the position (phantom trade: entry without exit).
         last = len(df) - 1
         # PM11: skip when the entry fired on this very bar — a same-bar flatten
         # would book a phantom round trip (entry at the stop level, exit at the
@@ -195,7 +282,6 @@ def generate_signals(df: pd.DataFrame, params: dict):
         # EOD exit picks it up instead.
         if not entries.iloc[last]:
             exits.iloc[last] = True
-            exit_price.iloc[last] = float(close.iloc[last])
             exit_reason.iloc[last] = "day_reset_flatten"
 
     _ = open_  # retained for OHLCV-shape parity; logic keys off high/low/close
@@ -204,6 +290,7 @@ def generate_signals(df: pd.DataFrame, params: dict):
         "buffer_level": midnight_close + buffer_points,
         "prev_h1_close": prev_h1,
         "entry_stop": entry_stop,
+        "entry_expiry_time": entry_expiry_time,
         "direction": direction,
         "sl_price": sl_price,
         "armed": armed,
@@ -211,35 +298,8 @@ def generate_signals(df: pd.DataFrame, params: dict):
         "exit_reason": exit_reason,
     }
 
-    drawings: list[dict] = []
-    if "timestamp" in df.columns:
-        entry_times = pd.to_datetime(
-            df.loc[entries[entries].index, "timestamp"], utc=True, errors="coerce"
-        ).dropna()
-        exit_times = pd.to_datetime(
-            df.loc[exits[exits].index, "timestamp"], utc=True, errors="coerce"
-        ).dropna()
-        for ts in entry_times.iloc[:200]:
-            drawings.append(
-                {
-                    "type": "marker",
-                    "time": ts.isoformat(),
-                    "position": "belowBar",
-                    "shape": "arrowUp",
-                    "color": "#22c55e",
-                    "text": "Scalp Long",
-                }
-            )
-        for ts in exit_times.iloc[:200]:
-            drawings.append(
-                {
-                    "type": "marker",
-                    "time": ts.isoformat(),
-                    "position": "aboveBar",
-                    "shape": "arrowDown",
-                    "color": "#ef4444",
-                    "text": "Exit",
-                }
-            )
+    # Mark the predicted FILL bars, not the order-placement bars: entries is
+    # now True on every re-signal bar while the stop rests.
+    drawings = entry_exit_markers(df, fill_marks, exits, entry_text="Scalp Long", limit=200)
 
     return entries, exits, indicators_dict, drawings

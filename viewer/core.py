@@ -19,7 +19,6 @@ import subprocess
 import threading
 import time
 import traceback
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -47,6 +46,7 @@ from runner.optimizer import (
     run_optimization as execute_optimization,  # noqa: F401 - re-exported for viewer/main.py and the API surface
 )
 from runner.stats import compute_stats, compute_stats_for_result
+from shared import ohlcv_store
 from shared.constants import (
     DATA_DIR,
     LOG_DIR,
@@ -54,6 +54,8 @@ from shared.constants import (
     OPTIMIZATIONS_DIR,
     normalize_timeframe,
 )
+from shared.indicators import core as indicators
+from shared.indicators import presets as indicator_presets
 from shared.logging import get_logger, redact_text, redact_value
 from shared.models import (  # noqa: F401 - re-exported for viewer/main.py and the API surface
     BacktestResult,
@@ -62,6 +64,7 @@ from shared.models import (  # noqa: F401 - re-exported for viewer/main.py and t
     Trade,
     resolve_defined_stat,
 )
+from shared.paths import PathContainmentError, safe_join
 from shared.strategy_registry import (
     DEFAULT_STRATEGIES_DIR,
     StrategyEntry,
@@ -87,8 +90,6 @@ def _log_safe(value: object) -> str:
 
 
 BACKTESTS_DIR = DATA_DIR / "backtests"
-REACT_DIST = Path(__file__).parent.parent / "frontend" / "dist"
-STATIC_DIR = REACT_DIST if REACT_DIST.exists() else Path(__file__).parent / "static"
 
 STRATEGIES_DIR = DEFAULT_STRATEGIES_DIR
 PORTFOLIOS_DIR = DATA_DIR / "portfolios"
@@ -101,8 +102,6 @@ NOT_FOUND_ERROR = "Not found"
 JSON_BODY_REQUIRED_ERROR = "JSON body required"
 CATALOG_FILE_NAME = "catalog.json"
 TASK_NOT_FOUND_ERROR = "Task not found"
-JFOREX_SDK_UNAVAILABLE_ERROR = "JForex SDK classes unavailable"
-JAVA_RUNTIME_UNAVAILABLE_ERROR = "Java/JVM runtime unavailable"
 ALL_LOGS_NAME = "ALL_LOGS"
 
 
@@ -225,13 +224,6 @@ _OHLCV_TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
 _OHLCV_MAX_MATCHES = 32
 _OHLCV_MAX_BYTES = 256 * 1024 * 1024
 _OHLCV_MAX_ROWS = 2_000_000
-_OHLCV_SOURCE_PRIORITY = {
-    "dukascopy": 0,
-    "yfinance": 1,
-    "huggingface": 2,
-    "alpaca": 3,
-    "dolthub": 4,
-}
 _OHLCV_DF_CACHE_LOCK = threading.RLock()
 _OHLCV_SOURCE_SIGNATURE = tuple[tuple[str, int, int], ...]
 _OHLCV_DF_CACHE: dict[
@@ -248,23 +240,76 @@ def _invalidate_ohlcv_cache(cache_key: tuple[str, str]) -> None:
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 
-def _load_result(backtest_id: str) -> BacktestResult | None:
-    path = BACKTESTS_DIR / f"{backtest_id}.trades.json"
-    if not path.exists():
+_SAFE_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _safe_asset_id(raw_id: object) -> str:
+    """Normalize a client-supplied asset id for file-backed operations.
+
+    Returns an empty string for ids that are blank or that could participate
+    in a path traversal (path separators, ``..`` segments). Ids are only ever
+    joined onto a fixed directory below, and the join is containment-checked
+    again by :func:`_contained_asset_path`.
+    """
+    normalized = str(raw_id or "").strip()
+    if not normalized:
+        return ""
+    if normalized in {".", ".."}:
+        return ""
+    if not _SAFE_ASSET_ID_RE.match(normalized):
+        return ""
+    return normalized
+
+
+def _contained_asset_path(base_dir: Path, asset_id: object, suffix: str) -> Path | None:
+    """Join ``asset_id`` onto ``base_dir`` if the result stays inside it.
+
+    The id must pass :func:`_safe_asset_id` (one path segment, no separators),
+    and :func:`shared.paths.safe_join` owns the containment decision: the
+    resolved candidate must stay inside the resolved base directory, and the
+    id-derived file must not be a symlink because callers rename and delete
+    what this returns. ``None`` means the caller never builds a path from raw
+    input. This is the single implementation of the id→path containment
+    contract (#222/#155, #230); ``viewer.main`` aliases it for the FastAPI
+    routes.
+    """
+    normalized = _safe_asset_id(asset_id)
+    if not normalized:
         return None
-    return BacktestResult.load(str(path))
+    try:
+        return safe_join(base_dir, f"{normalized}{suffix}", refuse_symlinks=True)
+    except PathContainmentError:
+        return None
 
 
-def _optimization_path(optimization_id: str) -> Path:
+def _contained_backtest_result_path(backtest_id: object) -> Path | None:
+    """The ``{id}.trades.json`` path for a client-supplied backtest id, or None.
+
+    Same contract as the viewer's asset-path containment (#222/#155): the id
+    must be a single safe path segment, and the resolved candidate must be a
+    direct child of the resolved ``BACKTESTS_DIR`` with no symlink in the way,
+    so an id can never resolve a read outside the backtests tree (#230).
+    """
+    return _contained_asset_path(BACKTESTS_DIR, backtest_id, ".trades.json")
+
+
+def _load_result(backtest_id: str) -> BacktestResult | None:
+    path = _contained_backtest_result_path(backtest_id)
+    if path is None or not path.exists():
+        return None
+    return BacktestResult.load(path, root=BACKTESTS_DIR)
+
+
+def _optimization_path(optimization_id: str) -> Path | None:
     normalized_id = str(optimization_id or "").strip()
     if normalized_id.endswith(".json"):
         normalized_id = normalized_id[:-5]
-    return OPTIMIZATIONS_DIR / f"{normalized_id}.json"
+    return _contained_asset_path(OPTIMIZATIONS_DIR, normalized_id, ".json")
 
 
 def _load_optimization_payload(optimization_id: str) -> dict[str, Any] | None:
     path = _optimization_path(optimization_id)
-    if not path.exists():
+    if path is None or not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -371,17 +416,18 @@ def _strategy_path(identifier: str) -> Path | None:
     normalized = str(identifier or "").strip()
     if not normalized:
         return None
-    # Reject anything with path separators or ".." segments before joining:
-    # the registry matcher normalizes identifiers aggressively (punctuation
-    # is stripped, so "../demo.py" can alias "demo.py"), and pathlib also
-    # drops the base when joining an absolute path. Only a bare relative
-    # file name inside STRATEGIES_DIR may pass this branch.
-    if "/" in normalized or "\\" in normalized or normalized in {".", ".."}:
+    # Only a bare file name is accepted here. The registry matcher normalizes
+    # identifiers aggressively (punctuation is stripped, so "../demo.py" can
+    # alias "demo.py"), and a value with a separator could select a file in a
+    # subdirectory the registry does not know about. Containment itself is
+    # safe_join's decision.
+    if "/" in normalized or "\\" in normalized:
         return None
-    candidate = (STRATEGIES_DIR / normalized).resolve()
+    try:
+        candidate = safe_join(STRATEGIES_DIR, normalized)
+    except PathContainmentError:
+        return None
     if not candidate.is_file():
-        return None
-    if not candidate.is_relative_to(STRATEGIES_DIR.resolve()):
         return None
     return candidate
 
@@ -611,32 +657,41 @@ def _trade_to_viewer(trade) -> dict:
 
 
 def _ohlcv_candidates(root: Path, symbol: str, timeframe: str) -> list[Path]:
-    normalized_symbol = symbol.casefold()
-    normalized_timeframe = normalize_timeframe(timeframe).casefold()
-    candidates: list[tuple[int, str, Path]] = []
-    for path in root.rglob("*.parquet"):
-        try:
-            relative = path.relative_to(root)
-            parts = relative.parts
-            if len(parts) < 2 or path.is_symlink() or not path.is_file():
-                continue
-            if parts[-2].casefold() != normalized_symbol:
-                continue
-            file_timeframe = path.stem
-            if normalize_timeframe(file_timeframe).casefold() != normalized_timeframe:
-                continue
-            source = parts[0].casefold()
-            priority = _OHLCV_SOURCE_PRIORITY.get(source, len(_OHLCV_SOURCE_PRIORITY))
-            candidates.append((priority, source, path))
-            if len(candidates) > _OHLCV_MAX_MATCHES:
-                return []
-        except (OSError, ValueError):
-            continue
-    if not candidates:
+    """Manifest-declared parquet segments for ``symbol``/``timeframe``.
+
+    Only the dataset ``find_dataset`` would select contributes files —
+    the same ``ohlcv_store.selection_rank`` the engines use — so the chart
+    can never disagree with a backtest about which source a symbol reads
+    (#471).
+    """
+    normalized_timeframe = normalize_timeframe(timeframe)
+    try:
+        entries = ohlcv_store.list_datasets(
+            root.parent, symbol=symbol, timeframe=normalized_timeframe
+        )
+    except Exception as exc:
+        logger.warning("Could not list OHLCV datasets for %s %s: %s", symbol, timeframe, exc)
         return []
-    candidates.sort(key=lambda item: (item[0], item[1], str(item[2])))
-    selected_source = candidates[0][1]
-    return [item[2] for item in candidates if item[1] == selected_source]
+    rank_symbol = str(symbol or "").strip().upper()
+    by_entry: dict[ohlcv_store.DatasetEntry, list[Path]] = {}
+    for entry in entries:
+        paths = [
+            path
+            for path in entry.segments
+            if path.is_file() and not path.is_symlink()
+        ]
+        if paths:
+            by_entry[entry] = paths
+    if not by_entry:
+        return []
+    best_entry = min(
+        by_entry,
+        key=lambda entry: ohlcv_store.selection_rank(entry, rank_symbol),
+    )
+    paths = sorted(set(by_entry[best_entry]))
+    if len(paths) > _OHLCV_MAX_MATCHES:
+        return []
+    return paths
 
 
 def _parquet_row_count(path: Path) -> int:
@@ -704,7 +759,7 @@ def _load_ohlcv_df(symbol: str, timeframe: str) -> pd.DataFrame | None:
         _invalidate_ohlcv_cache(cache_key)
         return None
 
-    ohlcv_root = (DATA_DIR / "ohlcv").resolve()
+    ohlcv_root = ohlcv_store.store_root(DATA_DIR).resolve()
     matches = _ohlcv_candidates(ohlcv_root, normalized_symbol, normalized_timeframe)
     if not matches or len(matches) > _OHLCV_MAX_MATCHES:
         _invalidate_ohlcv_cache(cache_key)
@@ -809,6 +864,37 @@ def _load_ohlcv_df(symbol: str, timeframe: str) -> pd.DataFrame | None:
     with _OHLCV_DF_CACHE_LOCK:
         _OHLCV_DF_CACHE[cache_key] = (signature, total_rows, merged)
     return merged.copy(deep=False)
+
+
+def ohlcv_asset_class(symbol: str, timeframe: str) -> str:
+    """Asset class of the OHLCV source ``_load_ohlcv_df`` would read (#130).
+
+    Uses the same candidate selection (source priority, match cap) so the
+    class matches the data actually loaded; ``""`` when the symbol cannot
+    be classified or the merged matches span more than one asset class —
+    the slippage model then records an explicit ``none``.
+    """
+    normalized_symbol = str(symbol or "").strip().upper()
+    normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
+    if (
+        _OHLCV_SYMBOL_RE.fullmatch(normalized_symbol) is None
+        or _OHLCV_TIMEFRAME_RE.fullmatch(normalized_timeframe) is None
+    ):
+        return ""
+    ohlcv_root = ohlcv_store.store_root(DATA_DIR).resolve()
+    matches = _ohlcv_candidates(ohlcv_root, normalized_symbol, normalized_timeframe)
+    if not matches or len(matches) > _OHLCV_MAX_MATCHES:
+        return ""
+    # ``_load_ohlcv_df`` merges every selected match, so the class is only
+    # well-defined when all of them agree on one asset class. Each stored
+    # path resolves back to its manifest dataset entry (#471).
+    asset_classes = set()
+    for path in matches:
+        entry = ohlcv_store.entry_for_path(DATA_DIR, path)
+        asset_classes.add(entry.asset_class if entry is not None else "")
+    if len(asset_classes) != 1:
+        return ""
+    return asset_classes.pop()
 
 
 def _infer_symbol_data_category(symbol: str) -> str:
@@ -1075,18 +1161,11 @@ def _parse_timeframe_list(raw_timeframes: str) -> list[str]:
 
 
 def _normalize_dukascopy_genesis_timeframe(timeframe: str) -> str:
-    normalized = timeframe.strip().lower()
-    aliases = {
-        "sec": "s1",
-        "1m": "m1",
-        "5m": "m5",
-        "15m": "m15",
-        "30m": "m30",
-        "1h": "h1",
-        "4h": "h4",
-        "1d": "d1",
-    }
-    return aliases.get(normalized, normalized)
+    # The spelling map lives in the pipeline package so the whitelist check in
+    # viewer/main.py cannot drift from it (#488).
+    from data_tools.dukascopy.convert import genesis_timeframe_spelling
+
+    return genesis_timeframe_spelling(timeframe)
 
 
 DUKASCOPY_COVERAGE_TIMEFRAMES: tuple[str, ...] = (
@@ -1101,6 +1180,80 @@ DUKASCOPY_COVERAGE_TIMEFRAMES: tuple[str, ...] = (
     "d1",
     "mn1",
 )
+
+
+def _genesis_claim_key(value: str) -> tuple[int, str]:
+    """Chronological sort key for a genesis date claim.
+
+    Parseable ISO values sort before unparseable ones, and parseable values
+    compare by day rather than lexically, so a differently padded or
+    datetime-shaped claim cannot mask an earlier date (#488).
+    """
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return (1, value.strip())
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return (0, parsed.date().isoformat())
+
+
+def _dukascopy_genesis_pairs(raw_value: object) -> list[tuple[str, str]] | None:
+    if isinstance(raw_value, dict):
+        return [
+            (_normalize_dukascopy_genesis_timeframe(str(timeframe)), str(genesis))
+            for timeframe, genesis in raw_value.items()
+            if str(genesis).strip()
+        ]
+    if str(raw_value).strip():
+        return [("default", str(raw_value))]
+    return None
+
+
+def _merge_dukascopy_genesis_claim(
+    target: dict[str, str], timeframe_key: str, genesis: str
+) -> None:
+    existing = target.get(timeframe_key)
+    if existing is None or _genesis_claim_key(genesis) < _genesis_claim_key(existing):
+        target[timeframe_key] = genesis
+
+
+def _apply_dukascopy_registry_floors(normalized: dict[str, dict[str, str]]) -> None:
+    # The genesis file only covers a handful of instruments, but the feed
+    # registry knows the ``start_tick`` floor for all ~1600 of them — and
+    # the pipeline cannot serve anything earlier for ANY timeframe, since
+    # every output derives from M1/tick data bounded by it. Merge the
+    # registry in so coverage lookups and the start-date guard see the
+    # full feed instead of reporting "Not found" for unlisted instruments
+    # (#489). A file claim later than the floor is kept (the file asserts
+    # narrower coverage); an earlier one clamps up to the floor.
+    from data_tools.dukascopy import instruments as dukascopy_instruments
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import genesis_timeframe_spelling
+
+    coverage_timeframes = {
+        genesis_timeframe_spelling(token)
+        for token in dukascopy_pipeline.TIMEFRAME_WHITELIST
+    }
+    for inst in dukascopy_instruments.registry():
+        if inst.start_tick is None:
+            continue
+        floor = inst.start_tick.isoformat()
+        floor_key = _genesis_claim_key(floor)
+        symbol_data = normalized.setdefault(inst.symbol, {})
+        for timeframe in coverage_timeframes:
+            existing = symbol_data.get(timeframe)
+            if existing is None:
+                symbol_data[timeframe] = floor
+                continue
+            existing_key = _genesis_claim_key(existing)
+            # Rank-0 claims are ISO-parseable dates and order
+            # chronologically; rank-1 (unparseable) claims cannot be
+            # ordered against the floor — they are garbage the API would
+            # echo back verbatim, so the registry floor replaces them
+            # (#489 pre-mortem).
+            if existing_key[0] != 0 or floor_key > existing_key:
+                symbol_data[timeframe] = floor
 
 
 def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
@@ -1120,19 +1273,27 @@ def _load_dukascopy_genesis() -> dict[str, dict[str, str]]:
         logger.warning("Invalid Dukascopy genesis payload in %s", genesis_path)
         return {}
 
+    from data_tools.dukascopy.convert import canonical_symbol
+
     normalized: dict[str, dict[str, str]] = {}
+
+    # Genesis files may still carry legacy spellings (US100); key the index
+    # by the canonical name the pipeline publishes so lookups by either
+    # spelling hit the same entry (#488). When spellings disagree on a
+    # timeframe, the earliest claimed date wins: genesis is a lower bound,
+    # so erring early only lets the pipeline's missing-day tracking report
+    # the real coverage, while a later date could falsely reject valid
+    # start dates.
     for raw_symbol, raw_value in data.items():
-        symbol = str(raw_symbol).upper()
-        if isinstance(raw_value, dict):
-            timeframe_map = {
-                _normalize_dukascopy_genesis_timeframe(str(timeframe)): str(genesis)
-                for timeframe, genesis in raw_value.items()
-                if str(genesis).strip()
-            }
-            if timeframe_map:
-                normalized[symbol] = dict(sorted(timeframe_map.items()))
-        elif str(raw_value).strip():
-            normalized[symbol] = {"default": str(raw_value)}
+        symbol = canonical_symbol(str(raw_symbol)) or str(raw_symbol).upper()
+        pairs = _dukascopy_genesis_pairs(raw_value)
+        if pairs is None:
+            continue
+        target = normalized.setdefault(symbol, {})
+        for timeframe_key, genesis in pairs:
+            _merge_dukascopy_genesis_claim(target, timeframe_key, genesis)
+
+    _apply_dukascopy_registry_floors(normalized)
     return normalized
 
 
@@ -1161,9 +1322,14 @@ def _collect_dukascopy_genesis(
         seen_timeframes.add(normalized)
         requested_timeframes.append(normalized)
 
+    from data_tools.dukascopy.convert import canonical_symbol
+
     coverage: dict[str, dict[str, dict[str, str | bool | None]]] = {}
     for symbol in requested_symbols:
-        symbol_data = genesis_index.get(symbol, {})
+        # The index is keyed by canonical names; resolve legacy spellings so
+        # coverage lookups hit the same entry the download guard uses (#488).
+        lookup = canonical_symbol(symbol) or symbol
+        symbol_data = genesis_index.get(lookup, {})
         timeframe_map: dict[str, dict[str, str | bool | None]] = {}
         for timeframe in requested_timeframes:
             raw_start = symbol_data.get(timeframe)
@@ -1207,7 +1373,7 @@ def _safe_float(value: object, default: float = 0.0) -> float:
 def _safe_int(value: object, default: int = 0) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -1305,6 +1471,10 @@ def _quick_stats_and_equity(
                 trades=trade_models,
                 initial_capital=initial_capital,
                 equity_curve=equity_points or None,
+                symbols=[
+                    str(getattr(trade, "symbol", "") or "")
+                    for trade in trade_models
+                ],
             )
         except (ValueError, TypeError, KeyError) as exc:
             logger.warning("Could not compute canonical quick stats: %s", exc)
@@ -1335,7 +1505,16 @@ def _quick_stats_and_equity(
     net_profit_pct = round(total_return_fraction * 100, 2)
 
     if "max_drawdown_pct" in derived_stats:
-        max_drawdown_pct = round(abs(_safe_float(derived_stats.get("max_drawdown_pct"))) * 100, 2)
+        # A present-but-null drawdown is *unmeasured* (named in
+        # undefined_metrics upstream), not a measured 0%: _safe_float would
+        # publish the fabricated flat curve the null convention exists to
+        # prevent. resolve via _defined_stat_value like cagr/sharpe below.
+        drawdown_value = _defined_stat_value(derived_stats, "max_drawdown_pct")
+        max_drawdown_pct = (
+            round(abs(drawdown_value) * 100, 2)
+            if drawdown_value is not None
+            else None
+        )
     else:
         peak = equity[0]
         max_dd = 0.0
@@ -1412,7 +1591,7 @@ def _downsample_numeric_minmax(values: list[float], *, limit: int) -> list[float
 
     sampled.append(float(values[-1]))
     if len(sampled) > normalized_limit:
-        sampled = sampled[: normalized_limit - 1] + [float(values[-1])]
+        sampled = [*sampled[: normalized_limit - 1], float(values[-1])]
     return sampled
 
 
@@ -1441,34 +1620,49 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         else None
     )
 
+    # A figure the producer named in `undefined_metrics` is unmeasured, not a
+    # measured zero: publish null so the client renders "—" (#256, the same
+    # rule #238 applied to the list payload). When trades exist the closed-trade
+    # sum is itself the measurement, so it stays a number even if the persisted
+    # endpoint figures were unmeasurable.
+    total_pnl_value = _defined_stat_value(raw, "total_pnl")
+    if result.trades:
+        net_profit = round(net_total, 2)
+        pnl_base = net_total
+    else:
+        net_profit = (
+            round(total_pnl_value, 2) if total_pnl_value is not None else None
+        )
+        pnl_base = total_pnl_value
+    initial_capital = result.meta.initial_capital or 100000
+
     # Persisted runner stats carry total_return as a FRACTION (the engine
     # definition is E_end / E_start - 1, see runner/stats.py) and
     # frontend/src/api/metricScale.ts declares it a "fraction" for this payload,
-    # so it is passed through unscaled. Fall back to the net figure when the
-    # engine did not record it.
-    total_return_fraction = _safe_float(raw.get("total_return"), float("nan"))
-    if not math.isfinite(total_return_fraction):
+    # so it is passed through unscaled. The net-figure fallback exists only for
+    # artifacts that never recorded the key: a `total_return` the producer
+    # declared undefined stays null rather than becoming a computed guess.
+    undefined_metrics = raw.get("undefined_metrics")
+    total_return_unmeasured = isinstance(
+        undefined_metrics, (list, tuple, set)
+    ) and "total_return" in undefined_metrics
+    total_return_measured = _safe_float(raw.get("total_return"), float("nan"))
+    if total_return_unmeasured:
+        total_return_fraction = None
+    elif math.isfinite(total_return_measured):
+        total_return_fraction = total_return_measured
+    else:
         total_return_fraction = (
-            (net_total if result.trades else _safe_float(raw.get("total_pnl"), 0.0))
-            / (result.meta.initial_capital or 100000)
+            pnl_base / initial_capital if pnl_base is not None else None
         )
 
     cagr_value = _defined_stat_value(raw, "cagr")
     stats = {
-        # Same rule as `avg_trade_pnl` below: a no-trade run's net profit comes
-        # from the persisted `total_pnl`, which is null when the curve's
-        # terminating point is unreadable (ruined) - `raw.get` would copy a NaN
-        # or a null straight into a payload the JSON response cannot render.
-        "net_profit": (
-            round(net_total, 2)
-            if result.trades
-            else _safe_float(raw.get("total_pnl"), 0.0)
-        ),
-        "net_profit_pct": round(
-            (net_total if result.trades else _safe_float(raw.get("total_pnl"), 0.0))
-            / (result.meta.initial_capital or 100000)
-            * 100,
-            2,
+        "net_profit": net_profit,
+        "net_profit_pct": (
+            round(pnl_base / initial_capital * 100, 2)
+            if pnl_base is not None
+            else None
         ),
         # Risk-adjusted ratios are named in `undefined_metrics` when the return
         # series was too short to compute them. `raw.get(key, 0)` published that
@@ -1477,10 +1671,12 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         "sortino": _defined_stat_value(raw, "sortino_ratio"),
         "calmar": _defined_stat_value(raw, "calmar_ratio"),
         # A non-finite/undefined drawdown (a ruined run whose terminating equity
-        # point is unreadable or NaN, see runner/stats.py) must not reach the
-        # response as NaN: `JSONResponse` refuses it, so the page would 500 one
-        # field after the fix. It resolves to 0.0 like the other absent figures.
-        "max_drawdown_pct": round(_safe_float(raw.get("max_drawdown_pct"), 0.0) * 100, 2),
+        # point is unreadable or NaN, see runner/stats.py) is unmeasured, so it
+        # publishes null rather than a 0.0 the page would grade as flat. It must
+        # not reach the response as NaN either: `JSONResponse` refuses it.
+        "max_drawdown_pct": _defined_stat_value(
+            raw, "max_drawdown_pct", scale=100.0, digits=2
+        ),
         "win_rate": round(
             (win_rate if net_pnls else _safe_float(raw.get("win_rate"), 0.0)) * 100,
             1,
@@ -1491,17 +1687,25 @@ def _stats_payload_from_result(result: BacktestResult) -> dict:
         "losers": losers if net_pnls else raw.get("losers", 0),
         "avg_winner": round(avg_winner, 2) if net_pnls else raw.get("avg_winner", 0),
         "avg_loser": round(avg_loser, 2) if net_pnls else raw.get("avg_loser", 0),
-        "avg_trade_pnl": round(
-            (net_total if result.trades else _safe_float(raw.get("total_pnl"), 0.0))
-            / max(len(net_pnls) if net_pnls else raw.get("total_trades", 1), 1),
-            2,
+        "avg_trade_pnl": (
+            round(
+                pnl_base
+                / max(len(net_pnls) if net_pnls else raw.get("total_trades", 1), 1),
+                2,
+            )
+            if pnl_base is not None
+            else None
         ),
         "avg_bars_held": raw.get("avg_holding_bars", 0),
         "max_consecutive_losses": raw.get("max_consecutive_losses", 0),
         "best_trade": best_trade,
         "worst_trade": worst_trade,
         "cagr": round(cagr_value * 100, 2) if cagr_value is not None else None,
-        "total_return": round(total_return_fraction, 6),
+        "total_return": (
+            round(total_return_fraction, 6)
+            if total_return_fraction is not None
+            else None
+        ),
         "expectancy": 0,  # computed below
     }
     # Expectancy
@@ -1613,32 +1817,16 @@ def _indicator_payload(
     }
 
 
-_PANDAS_TA_MISSING_WARNED = False
-
-
 def _compute_indicators(
     df: pd.DataFrame, indicator_list: list[dict], ohlcv_times: list[float]
 ) -> list[dict]:
-    """Compute indicator values from OHLCV DataFrame for given time range."""
-    try:
-        import pandas_ta as ta
-    except ImportError:
-        # Every indicator panel - RSI, ATR, Bollinger, MACD - is produced by this one import, and a
-        # missing `pandas_ta` therefore removes all of them at once while leaving the rest of the chart
-        # intact. That failure is invisible: the panels are simply absent.
-        #
-        # `pandas_ta` is declared in no dependency file, so a fresh install lands here, and the bare
-        # `return []` said nothing about why. Warned once rather than per call, because this runs per
-        # chart request.
-        global _PANDAS_TA_MISSING_WARNED
-        if not _PANDAS_TA_MISSING_WARNED:
-            _PANDAS_TA_MISSING_WARNED = True
-            logger.warning(
-                "pandas_ta is not installed, so no chart indicators can be computed; "
-                "RSI, ATR, Bollinger and MACD panels will be absent rather than wrong"
-            )
-        return []
+    """Compute indicator values from OHLCV DataFrame for given time range.
 
+    All series come from ``shared.indicators`` (issue #317): pandas_ta was
+    declared in no dependency file, so the panels it fed were absent in
+    every supported environment. Warm-up bars stay NaN per the indicator
+    contract — ``_indicator_to_points`` already skips them.
+    """
     results = []
     seen_names: set[str] = set()
     time_set = set(ohlcv_times)
@@ -1648,7 +1836,7 @@ def _compute_indicators(
         period = int(ind.get("period")) if ind.get("period") else None
         try:
             series_payloads = _compute_indicator_series(
-                ta, df, kind, period, time_set
+                df, kind, period, time_set
             )
             for label, data, pane, color, line_style in series_payloads:
                 if data and label not in seen_names:
@@ -1661,93 +1849,99 @@ def _compute_indicators(
 
 
 def _compute_indicator_series(
-    ta: Any,
     df: pd.DataFrame,
     kind: str,
     period: int | None,
     time_set: set[float],
 ) -> list[tuple[str, list[dict], str, str, int]]:
     """Compute one indicator kind; returns (label, points, pane, color, line_style)."""
+    close = df["close"]
     if kind == "SMA":
         p = period or 20
-        vals = ta.sma(df["close"], length=p)
-        if vals is None:
-            return []
+        vals = indicators.sma(close, p)
         return [(f"SMA({p})", _indicator_to_points(df, vals, time_set), "overlay", "#d29922", 0)]
     if kind == "EMA":
         p = period or 12
-        vals = ta.ema(df["close"], length=p)
-        if vals is None:
-            return []
+        vals = indicators.ema(close, p, seed="first", min_periods=p)
         return [(f"EMA({p})", _indicator_to_points(df, vals, time_set), "overlay", "#f97316", 0)]
     if kind == "RSI":
         p = period or 14
-        vals = ta.rsi(df["close"], length=p)
-        if vals is None:
-            return []
+        vals = indicators.rsi(close, p, min_periods=p, flat="mask")
         return [(f"RSI({p})", _indicator_to_points(df, vals, time_set), "panel", "#a78bfa", 0)]
     if kind == "ATR":
         p = period or 14
-        vals = ta.atr(df["high"], df["low"], df["close"], length=p)
-        if vals is None:
-            return []
+        vals = indicator_presets.atr_qc_wilder(df["high"], df["low"], close, p)
         return [(f"ATR({p})", _indicator_to_points(df, vals, time_set), "panel", "#fb923c", 0)]
     if kind == "BB":
-        return _compute_bollinger_series(ta, df, period or 20, time_set)
+        return _compute_bollinger_series(df, period or 20, time_set)
     if kind == "MACD":
-        return _compute_macd_series(ta, df, time_set)
+        return _compute_macd_series(df, time_set)
     if kind == "SUPERTREND":
-        return _compute_supertrend_series(ta, df, time_set)
+        return _compute_supertrend_series(df, time_set)
     return []
 
 
-def _compute_bollinger_series(
-    ta: Any, df: pd.DataFrame, p: int, time_set: set[float]
+def _compute_series_payloads(
+    df: pd.DataFrame,
+    specs: list[tuple[pd.Series, str, str, int]],
+    time_set: set[float],
+    pane: str,
 ) -> list[tuple[str, list[dict], str, str, int]]:
-    bb = ta.bbands(df["close"], length=p, std=2)
-    if bb is None:
-        return []
-    payloads = []
-    for col, label, color in [
-        (f"BBU_{p}_2.0", f"BB Upper ({p})", "#6366f1"),
-        (f"BBM_{p}_2.0", f"BB Mid ({p})", "#94a3b8"),
-        (f"BBL_{p}_2.0", f"BB Lower ({p})", "#6366f1"),
-    ]:
-        if col in bb.columns:
-            data = _indicator_to_points(df, bb[col], time_set)
-            payloads.append(
-                (label, data, "overlay", color, 2 if "Mid" not in label else 0)
-            )
-    return payloads
+    return [
+        (
+            label,
+            _indicator_to_points(df, series, time_set),
+            pane,
+            color,
+            line_style,
+        )
+        for series, label, color, line_style in specs
+    ]
+
+
+def _compute_bollinger_series(
+    df: pd.DataFrame, p: int, time_set: set[float]
+) -> list[tuple[str, list[dict], str, str, int]]:
+    bb = indicators.bbands(df["close"], p, std_mult=2.0)
+    return _compute_series_payloads(
+        df,
+        [
+            (bb.upper, f"BB Upper ({p})", "#6366f1", 2),
+            (bb.mid, f"BB Mid ({p})", "#94a3b8", 0),
+            (bb.lower, f"BB Lower ({p})", "#6366f1", 2),
+        ],
+        time_set,
+        "overlay",
+    )
 
 
 def _compute_macd_series(
-    ta: Any, df: pd.DataFrame, time_set: set[float]
+    df: pd.DataFrame, time_set: set[float]
 ) -> list[tuple[str, list[dict], str, str, int]]:
-    macd = ta.macd(df["close"])
-    if macd is None:
-        return []
-    payloads = []
-    for col, label, color in [
-        ("MACD_12_26_9", "MACD", "#3b82f6"),
-        ("MACDs_12_26_9", "Signal", "#f97316"),
-    ]:
-        if col in macd.columns:
-            data = _indicator_to_points(df, macd[col], time_set)
-            payloads.append((label, data, "panel", color, 0))
-    return payloads
+    result = indicators.macd(df["close"], 12, 26, 9)
+    return _compute_series_payloads(
+        df,
+        [
+            (result.macd, "MACD", "#3b82f6", 0),
+            (result.signal, "Signal", "#f97316", 0),
+        ],
+        time_set,
+        "panel",
+    )
 
 
 def _compute_supertrend_series(
-    ta: Any, df: pd.DataFrame, time_set: set[float]
+    df: pd.DataFrame, time_set: set[float]
 ) -> list[tuple[str, list[dict], str, str, int]]:
-    st = ta.supertrend(df["high"], df["low"], df["close"], length=7, multiplier=3.0)
-    if st is None:
-        return []
-    st_col = next((c for c in st.columns if c.startswith("SUPERT_")), None)
-    if not st_col:
-        return []
-    data = _indicator_to_points(df, st[st_col], time_set)
+    result = indicator_presets.supertrend_chart(
+        df["high"], df["low"], df["close"], 7, 3.0
+    )
+    # The overlay line is the active band: support in an uptrend, the
+    # ratcheted resistance in a downtrend — masked to ready bars so the
+    # warm-up never draws a fabricated line.
+    line = result.lower_band.where(result.trend == 1, result.upper_band)
+    line = line.where(result.ready)
+    data = _indicator_to_points(df, line, time_set)
     return [("SuperTrend", data, "overlay", "#22c55e", 0)]
 
 
@@ -1898,7 +2092,11 @@ def _signature_default_params(gen_sig_func: ast.FunctionDef) -> dict:
         if val is not None:
             kwargs_params[name] = val
     # also check kwonly args
-    for arg, default_node in zip(args_obj.kwonlyargs, args_obj.kw_defaults):
+    # `ast` pads `kw_defaults` with `None` for keyword-only arguments that have
+    # no default, so the two lists are the same length for any signature the
+    # parser can produce; `strict=True` makes a parser change visible here
+    # rather than silently mislabelling a default.
+    for arg, default_node in zip(args_obj.kwonlyargs, args_obj.kw_defaults, strict=True):
         if default_node is None:
             continue
         val = _constant_value(default_node)
@@ -2022,6 +2220,7 @@ def _dolthub_pull():
         try:
             subprocess.run(
                 ["dolt", "pull"],
+                check=False,
                 cwd=str(repo_path),
                 capture_output=True,
                 text=True,
@@ -2391,9 +2590,10 @@ def _download_request_key(identity: dict[str, Any]) -> str:
         ),
         "start": identity.get("start") or None,
         "end": identity.get("end") or None,
-        "price_type": str(identity.get("price_type") or "").strip().lower(),
-        "merge_tick": bool(identity.get("merge_tick")),
-        "merge_s1": bool(identity.get("merge_s1")),
+        # ``scope`` carries the pipeline's SCOPED_FETCH_PARAMS fields for
+        # dukascopy downloads (derived in ``viewer.main``); every other
+        # source collapses to ``{}`` (#488).
+        "scope": identity.get("scope") or {},
         "batch_size": int(identity.get("batch_size") or 0),
         "pause_ms": int(identity.get("pause_ms") or 0),
         "options": identity.get("options") or {},
@@ -2409,8 +2609,9 @@ _SINGLEFLIGHT_OWNER_CONTEXT = threading.local()
 #
 # - `_clear_singleflight_reservation` in this module POPS every key, releasing the lease
 #   in memory;
-# - `viewer/main.py::_task_snapshot_payload` COPIES every key into the persisted payload,
-#   so a held lease survives a restart and is not re-acquired by a second worker.
+# - `viewer/main.py`'s task-record builders COPY every `_SINGLEFLIGHT_PERSISTED_KEYS`
+#   entry into the persisted payload, so a held lease survives a restart and is
+#   not re-acquired by a second worker.
 #
 # A key present in the persisted set but missing from the cleared set is therefore the
 # bad direction: the field is written to disk and never released, so the reservation is
@@ -3179,670 +3380,6 @@ def _start_data_task(
     return {"task_id": task_id, "status": "starting"}
 
 
-def _start_dukascopy_task(
-    task_id: str,
-    cmd: list[str],
-    *,
-    symbols: list[str],
-    timeframes: list[str],
-    start: str | None,
-    end: str | None,
-    price_type: str,
-    merge_tick: bool,
-    merge_s1: bool,
-    batch_size: int,
-    pause_ms: int,
-    total_items: int,
-    name: str,
-    description: str,
-) -> dict[str, Any]:
-    from data_tools.downloaders.dukascopy_native import DownloadCancelled, DukascopyNativeDownloader
-
-    TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = _task_log_path(task_id)
-    record = _create_task_record(
-        task_id,
-        name=name,
-        description=description,
-        kind="data",
-        source="dukascopy",
-        total_items=total_items,
-        log_file=log_file,
-        control_mode="thread",
-        supports_control=True,
-    )
-    with DATA_TASKS_LOCK:
-        DATA_TASKS[task_id] = record
-
-    owner_token = (
-        str(record.get("owner_token") or _current_singleflight_owner_token() or "") or None
-    )
-
-    def _run_download() -> None:
-        command_display = redact_text(" ".join(str(part) for part in cmd))
-        pause_event = record["pause_event"]
-        stop_event = record["stop_event"]
-        downloader = DukascopyNativeDownloader()
-        refresh_needed = False
-
-        try:
-            with log_file.open("a", encoding="utf-8", buffering=1) as handle:
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    f"[{_task_timestamp()}] Starting command: {command_display}",
-                    stream="task",
-                )
-
-                if stop_event.is_set():
-                    _write_task_log_line(
-                        handle,
-                        task_id,
-                        f"[{_task_timestamp()}] Task cancelled before launch.",
-                        stream="task",
-                    )
-                    _mark_task_finished(task_id, status="cancelled", returncode=-9)
-                    return
-
-                completed_items = 0
-                failed_items = 0
-                first_error: str | None = None
-                total = max(total_items, 1)
-
-                def task_log(message: str, *, level: str = "info") -> None:
-                    _write_task_log_line(
-                        handle,
-                        task_id,
-                        message,
-                        stream="stdout",
-                        log_level=level,
-                        source="data-task",
-                    )
-
-                combinations = [(symbol, timeframe) for symbol in symbols for timeframe in timeframes]
-                for symbol, timeframe in combinations:
-                    if not _wait_for_task_resume(task_id):
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"[{_task_timestamp()}] Task cancelled while paused.",
-                            stream="task",
-                        )
-                        _mark_task_finished(task_id, status="cancelled", returncode=-9)
-                        return
-
-                    if stop_event.is_set():
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"[{_task_timestamp()}] Task cancelled by user.",
-                            stream="task",
-                        )
-                        _mark_task_finished(task_id, status="cancelled", returncode=-9)
-                        return
-
-                    _set_task_status(task_id, "running")
-                    item_label = f"{symbol} {timeframe}"
-                    base_completed = completed_items + failed_items
-
-                    def report_progress(pct: float, message: str) -> None:
-                        overall = ((base_completed + (max(0.0, min(pct, 100.0)) / 100.0)) / total) * 100.0
-                        _update_task_progress(
-                            task_id,
-                            percent=overall,
-                            current=f"{item_label}: {message}",
-                            total=total,
-                        )
-
-                    try:
-                        result = downloader.download(
-                            symbol,
-                            timeframe,
-                            DATA_DIR,
-                            start=start,
-                            end=end,
-                            price_type=price_type,
-                            merge_tick=merge_tick,
-                            merge_s1=merge_s1,
-                            batch_size=batch_size,
-                            pause_ms=pause_ms,
-                            pause_event=pause_event,
-                            stop_event=stop_event,
-                            report_progress=report_progress,
-                            log_callback=task_log,
-                        )
-                        refresh_needed = True
-                        completed_items += 1
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"✅ {result.symbol} {result.timeframe}: {result.rows} rows ({result.start} → {result.end}) → {result.path}",
-                            stream="stdout",
-                            source="data-task",
-                        )
-                    except DownloadCancelled:
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"[{_task_timestamp()}] Task cancelled by user.",
-                            stream="task",
-                        )
-                        _mark_task_finished(task_id, status="cancelled", returncode=-9)
-                        return
-                    except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                        failed_items += 1
-                        if first_error is None:
-                            first_error = f"{symbol} {timeframe}: {exc}"
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"❌ {symbol} {timeframe}: {exc}",
-                            stream="stdout",
-                            log_level="error",
-                            source="data-task",
-                        )
-                        _write_task_traceback(
-                            handle,
-                            task_id,
-                            traceback.format_exc(),
-                            source="data-task",
-                        )
-                        logger.exception(
-                            "Dukascopy download failed for %s %s: %s",
-                            symbol,
-                            timeframe,
-                            exc,
-                            extra={
-                                "data": {
-                                    "task_id": task_id,
-                                    "symbol": symbol,
-                                    "timeframe": timeframe,
-                                    "source": "data-task",
-                                    "downloader": "dukascopy-native",
-                                }
-                            },
-                        )
-
-                if refresh_needed and not _refresh_catalog_for_task(
-                    task_id,
-                    cache_invalidation_reason="post_download",
-                ):
-                    return
-
-                final_status = "failed" if failed_items > 0 else "completed"
-                returncode = 1 if failed_items > 0 else 0
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    f"Done: {completed_items} downloads completed.",
-                    stream="stdout",
-                    source="data-task",
-                )
-                _mark_task_finished(
-                    task_id,
-                    status=final_status,
-                    returncode=returncode,
-                    error=first_error if failed_items > 0 else None,
-                )
-        except Exception as exc:
-            _mark_task_finished(task_id, status="failed", returncode=1, error=str(exc))
-            with log_file.open("a", encoding="utf-8", buffering=1) as handle:
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    f"[{_task_timestamp()}] Task failed: {exc}",
-                    stream="stderr",
-                    log_level="error",
-                    source="data-task",
-                )
-                _write_task_traceback(
-                    handle,
-                    task_id,
-                    traceback.format_exc(),
-                    source="data-task",
-                )
-            logger.exception(
-                "Dukascopy task failed: %s",
-                exc,
-                extra={"data": {"task_id": task_id, "stream": "task", "source": "data-task"}},
-            )
-
-    def run_download() -> None:
-        previous_token = _current_singleflight_owner_token()
-        _set_singleflight_owner_token(owner_token)
-        try:
-            _run_download()
-        finally:
-            _set_singleflight_owner_token(previous_token)
-
-    thread = threading.Thread(target=run_download, daemon=True)
-    _update_task_fields(task_id, thread=thread)
-    thread.start()
-    return {"task_id": task_id, "status": "starting"}
-
-
-def _ensure_fallback_downloader(
-    fallback_downloader: Any,
-) -> Any:
-    """Create the native fallback downloader lazily."""
-    if fallback_downloader is None:
-        from data_tools.downloaders.dukascopy_native import DukascopyNativeDownloader
-
-        return DukascopyNativeDownloader()
-    return fallback_downloader
-
-
-@dataclass
-class _JForexRequest:
-    """Parameters for one JForex/native download attempt."""
-
-    symbol: str
-    timeframe: str
-    start: str | None
-    end: str | None
-    offer_side: str
-    query_timeout_seconds: int
-    merge_tick: bool
-    merge_s1: bool
-    batch_size: int
-    pause_ms: int
-    pause_event: Any
-    stop_event: Any
-    report_progress: Callable[[float, str], None]
-
-
-@dataclass
-class _JForexAttempt:
-    """Outcome of one JForex (or native-fallback) download attempt."""
-
-    download: Any = None
-    error: str | None = None
-    cancelled: bool = False
-    used_fallback: bool = False
-
-    @property
-    def failed(self) -> bool:
-        return self.error is not None
-
-
-def _attempt_jforex_download(
-    *,
-    jforex_downloader: Any,
-    get_fallback_downloader: Callable[[], Any],
-    request: _JForexRequest,
-    task_log: Callable[..., None],
-    fallback_enabled: bool,
-) -> _JForexAttempt:
-    """Run one JForex download with optional native fallback; never raises."""
-    from data_tools.downloaders.dukascopy_native import DownloadCancelled
-
-    try:
-        download = jforex_downloader.download(
-            request.symbol,
-            request.timeframe,
-            DATA_DIR,
-            start=request.start,
-            end=request.end,
-            offer_side=request.offer_side,
-            query_timeout_seconds=request.query_timeout_seconds,
-        )
-        return _JForexAttempt(download=download)
-    except DownloadCancelled:
-        return _JForexAttempt(cancelled=True)
-    except (ImportError, OSError, RuntimeError, ValueError, KeyError) as exc:
-        fallback_reason = _jforex_fallback_reason(exc) if fallback_enabled else None
-        if fallback_reason is None:
-            return _JForexAttempt(error=f"{request.symbol} {request.timeframe}: {exc}")
-        return _attempt_native_fallback(
-            get_fallback_downloader=get_fallback_downloader,
-            request=request,
-            task_log=task_log,
-            jforex_error=exc,
-            fallback_reason=fallback_reason,
-        )
-
-
-def _attempt_native_fallback(
-    *,
-    get_fallback_downloader: Callable[[], Any],
-    request: _JForexRequest,
-    task_log: Callable[..., None],
-    jforex_error: Exception,
-    fallback_reason: str,
-) -> _JForexAttempt:
-    """Run the Dukascopy-native fallback download for a failed JForex request."""
-    from data_tools.downloaders.dukascopy_native import DownloadCancelled
-
-    symbol = request.symbol
-    timeframe = request.timeframe
-    fallback_downloader = get_fallback_downloader()
-    task_log(
-        (
-            f"ℹ️ {symbol} {timeframe}: JForex not available (reason: {fallback_reason}), "
-            f"using HTTP downloader. Original error: {jforex_error}"
-        ),
-        level="info",
-    )
-    logger.warning(
-        "JForex download failed for %s %s; attempting native fallback: %s",
-        symbol,
-        timeframe,
-        jforex_error,
-        extra={
-            "data": {
-                "symbol": symbol,
-                "timeframe": timeframe,
-                "source": "data-task",
-                "downloader": "jforex",
-                "fallback": "dukascopy-native",
-            }
-        },
-    )
-    try:
-        download = fallback_downloader.download(
-            symbol,
-            timeframe,
-            DATA_DIR,
-            start=request.start,
-            end=request.end,
-            offer_side=request.offer_side,
-            merge_tick=request.merge_tick,
-            merge_s1=request.merge_s1,
-            batch_size=request.batch_size,
-            pause_ms=request.pause_ms,
-            pause_event=request.pause_event,
-            stop_event=request.stop_event,
-            report_progress=request.report_progress,
-            log_callback=task_log,
-        )
-    except DownloadCancelled:
-        return _JForexAttempt(cancelled=True)
-    except (OSError, RuntimeError, ValueError, KeyError) as fallback_exc:
-        task_log(
-            (
-                f"❌ {symbol} {timeframe}: JForex failed ({jforex_error}); "
-                f"native fallback also failed ({fallback_exc})"
-            ),
-            level="error",
-        )
-        logger.exception(
-            "Native fallback failed for %s %s after JForex failure",
-            symbol,
-            timeframe,
-            extra={
-                "data": {
-                    "symbol": symbol,
-                    "timeframe": timeframe,
-                    "source": "data-task",
-                    "downloader": "dukascopy-native",
-                }
-            },
-        )
-        return _JForexAttempt(
-            error=(
-                f"{symbol} {timeframe}: JForex failed ({jforex_error}); "
-                f"native fallback failed ({fallback_exc})"
-            )
-        )
-    return _JForexAttempt(download=download, used_fallback=True)
-
-
-def _start_jforex_task(
-    task_id: str,
-    cmd: list[str],
-    *,
-    source_label: str,
-    allow_native_fallback: bool | None = None,
-    symbols: list[str],
-    timeframes: list[str],
-    start: str | None,
-    end: str | None,
-    offer_side: str,
-    merge_tick: bool,
-    merge_s1: bool,
-    batch_size: int,
-    pause_ms: int,
-    query_timeout_seconds: int,
-    total_items: int,
-    name: str,
-    description: str,
-) -> dict[str, Any]:
-    from data_tools.downloaders.dukascopy_native import DukascopyNativeDownloader
-    from data_tools.downloaders.jforex_dl import JForexDownloader
-
-    TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = _task_log_path(task_id)
-    record = _create_task_record(
-        task_id,
-        name=name,
-        description=description,
-        kind="data",
-        source=source_label,
-        total_items=total_items,
-        log_file=log_file,
-        control_mode="thread",
-        supports_control=True,
-    )
-    with DATA_TASKS_LOCK:
-        DATA_TASKS[task_id] = record
-
-    owner_token = (
-        str(record.get("owner_token") or _current_singleflight_owner_token() or "") or None
-    )
-
-    def _run_download() -> None:
-        command_display = redact_text(" ".join(str(part) for part in cmd))
-        pause_event = record["pause_event"]
-        stop_event = record["stop_event"]
-        jforex_downloader = JForexDownloader()
-        fallback_downloader: DukascopyNativeDownloader | None = None
-        fallback_enabled = (
-            bool(allow_native_fallback)
-            if allow_native_fallback is not None
-            else str(source_label or "").strip().lower() == "dukascopy"
-        )
-        refresh_needed = False
-
-        def _get_fallback_downloader() -> DukascopyNativeDownloader:
-            nonlocal fallback_downloader
-            if fallback_downloader is None:
-                fallback_downloader = DukascopyNativeDownloader()
-            return fallback_downloader
-
-        try:
-            with log_file.open("a", encoding="utf-8", buffering=1) as handle:
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    f"[{_task_timestamp()}] Starting command: {command_display}",
-                    stream="task",
-                )
-
-                if stop_event.is_set():
-                    _write_task_log_line(
-                        handle,
-                        task_id,
-                        f"[{_task_timestamp()}] Task cancelled before launch.",
-                        stream="task",
-                    )
-                    _mark_task_finished(task_id, status="cancelled", returncode=-9)
-                    return
-
-                completed_items = 0
-                failed_items = 0
-                first_error: str | None = None
-                total = max(total_items, 1)
-
-                def task_log(message: str, *, level: str = "info") -> None:
-                    _write_task_log_line(
-                        handle,
-                        task_id,
-                        message,
-                        stream="stdout",
-                        log_level=level,
-                        source="data-task",
-                    )
-
-                combinations = [(symbol, timeframe) for symbol in symbols for timeframe in timeframes]
-                for symbol, timeframe in combinations:
-                    if not _wait_for_task_resume(task_id):
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"[{_task_timestamp()}] Task cancelled while paused.",
-                            stream="task",
-                        )
-                        _mark_task_finished(task_id, status="cancelled", returncode=-9)
-                        return
-
-                    if stop_event.is_set():
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"[{_task_timestamp()}] Task cancelled by user.",
-                            stream="task",
-                        )
-                        _mark_task_finished(task_id, status="cancelled", returncode=-9)
-                        return
-
-                    _set_task_status(task_id, "running")
-                    item_label = f"{symbol} {timeframe}"
-                    base_completed = completed_items + failed_items
-
-                    def report_progress(pct: float, message: str) -> None:
-                        overall = ((base_completed + (max(0.0, min(pct, 100.0)) / 100.0)) / total) * 100.0
-                        _update_task_progress(
-                            task_id,
-                            percent=overall,
-                            current=f"{item_label}: {message}",
-                            total=total,
-                        )
-
-                    used_native_backend = False
-
-                    outcome = _attempt_jforex_download(
-                        jforex_downloader=jforex_downloader,
-                        get_fallback_downloader=_get_fallback_downloader,
-                        request=_JForexRequest(
-                            symbol=symbol,
-                            timeframe=timeframe,
-                            start=start,
-                            end=end,
-                            offer_side=offer_side,
-                            query_timeout_seconds=query_timeout_seconds,
-                            merge_tick=merge_tick,
-                            merge_s1=merge_s1,
-                            batch_size=batch_size,
-                            pause_ms=pause_ms,
-                            pause_event=pause_event,
-                            stop_event=stop_event,
-                            report_progress=report_progress,
-                        ),
-                        task_log=task_log,
-                        fallback_enabled=fallback_enabled,
-                    )
-                    if outcome.cancelled:
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"[{_task_timestamp()}] Task cancelled by user.",
-                            stream="task",
-                        )
-                        _mark_task_finished(task_id, status="cancelled", returncode=-9)
-                        return
-                    if outcome.failed:
-                        failed_items += 1
-                        if first_error is None:
-                            first_error = outcome.error
-                        _write_task_log_line(
-                            handle,
-                            task_id,
-                            f"❌ {outcome.error}",
-                            stream="stdout",
-                            log_level="error",
-                            source="data-task",
-                        )
-                        continue
-                    if outcome.used_fallback:
-                        used_native_backend = True
-                    result = outcome.download
-
-                    refresh_needed = True
-                    completed_items += 1
-                    backend_suffix = (
-                        " (backend:native-http)"
-                        if used_native_backend
-                        else " (backend:jforex)"
-                    )
-                    _write_task_log_line(
-                        handle,
-                        task_id,
-                        (
-                            f"✅ {result.symbol} {result.timeframe}: {result.rows} rows "
-                            f"({result.start} → {result.end}) → {result.path}{backend_suffix}"
-                        ),
-                        stream="stdout",
-                        source="data-task",
-                    )
-
-                if refresh_needed and not _refresh_catalog_for_task(
-                    task_id,
-                    cache_invalidation_reason="post_download",
-                ):
-                    return
-
-                final_status = "failed" if failed_items > 0 else "completed"
-                returncode = 1 if failed_items > 0 else 0
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    f"Done: {completed_items} downloads completed.",
-                    stream="stdout",
-                    source="data-task",
-                )
-                _mark_task_finished(
-                    task_id,
-                    status=final_status,
-                    returncode=returncode,
-                    error=first_error if failed_items > 0 else None,
-                )
-        except Exception as exc:
-            _mark_task_finished(task_id, status="failed", returncode=1, error=str(exc))
-            with log_file.open("a", encoding="utf-8", buffering=1) as handle:
-                _write_task_log_line(
-                    handle,
-                    task_id,
-                    f"[{_task_timestamp()}] Task failed: {exc}",
-                    stream="stderr",
-                    log_level="error",
-                    source="data-task",
-                )
-                _write_task_traceback(
-                    handle,
-                    task_id,
-                    traceback.format_exc(),
-                    source="data-task",
-                )
-            logger.exception(
-                "JForex task failed: %s",
-                exc,
-                extra={"data": {"task_id": task_id, "stream": "task", "source": "data-task"}},
-            )
-
-    def run_download() -> None:
-        previous_token = _current_singleflight_owner_token()
-        _set_singleflight_owner_token(owner_token)
-        try:
-            _run_download()
-        finally:
-            _set_singleflight_owner_token(previous_token)
-
-    thread = threading.Thread(target=run_download, daemon=True)
-    _update_task_fields(task_id, thread=thread)
-    thread.start()
-    return {"task_id": task_id, "status": "starting"}
-
-
 def _queue_agent_task(task_id: str, payload: dict) -> dict:
     """Register the autonomous conversion agent before the worker thread launches."""
     TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -4063,11 +3600,6 @@ def _download_task_labels(source: str, symbols: list[str], timeframes: list[str]
             f"Download {symbol_label} {timeframe_label}",
             f"Dukascopy download for {symbol_label} on {timeframe_label}.",
         )
-    if source == "jforex":
-        return (
-            f"Download {symbol_label} {timeframe_label}",
-            f"JForex download for {symbol_label} on {timeframe_label}.",
-        )
     if source == "yfinance":
         return (
             f"Download {symbol_label}",
@@ -4101,41 +3633,6 @@ def _task_cache_invalidation_reason(source: str) -> str | None:
         "download",
     }:
         return "post_download"
-    return None
-
-
-def _jforex_fallback_reason(exc: Exception) -> str | None:
-    if isinstance(exc, ModuleNotFoundError):
-        missing_name = str(getattr(exc, "name", "") or "").lower()
-        if "jpype" in missing_name or "dukascopy" in missing_name:
-            return f"missing python module: {missing_name or 'unknown'}"
-
-    message = str(exc).lower()
-    availability_reason_by_fragment = {
-        "jpype is required": "JPype dependency missing",
-        "no module named 'jpype'": "JPype dependency missing",
-        "failed to import 'com.dukascopy'": JFOREX_SDK_UNAVAILABLE_ERROR,
-        "classnotfoundexception": JFOREX_SDK_UNAVAILABLE_ERROR,
-        "com.dukascopy": JFOREX_SDK_UNAVAILABLE_ERROR,
-        "failed to start jvm": "Java/JVM startup failed",
-        "could not resolve jforex sdk classpath": "JForex SDK classpath unavailable",
-        "jforex sdk classpath": "JForex SDK classpath unavailable",
-        "jvm shared library": JAVA_RUNTIME_UNAVAILABLE_ERROR,
-        "jvm dll not found": JAVA_RUNTIME_UNAVAILABLE_ERROR,
-        "no jvm shared library file": JAVA_RUNTIME_UNAVAILABLE_ERROR,
-        "nullpointerexception": "JForex runtime classloader failure",
-        "jforex sdk request execution failed": "JForex request execution failed",
-        "jforex connection timed out": "JForex connection timed out",
-        "jforex data request timed out": "JForex data request timed out",
-        "jforex history query failed": "JForex historical query failed",
-        "interval from [": "JForex historical interval invalid",
-        "not valid for period": "JForex historical interval invalid",
-        "dukascopy credentials": "Dukascopy credentials missing or invalid",
-    }
-    for fragment, reason in availability_reason_by_fragment.items():
-        if fragment in message:
-            return reason
-
     return None
 
 

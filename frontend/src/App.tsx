@@ -120,6 +120,9 @@ export default function App() {
             <Route path="/lab" element={<StrategyLabPage />} />
             <Route path="/tasks" element={<TaskHubPage />} />
             <Route path="/logging" element={<LoggingPage />} />
+            {/* "/logs" is the backend API prefix, not a page; redirect the
+                obvious guess to the canonical logging route (#489). */}
+            <Route path="/logs" element={<Navigate to="/logging" replace />} />
             </Routes>
           </Suspense>
         </ErrorBoundary>

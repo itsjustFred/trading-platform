@@ -32,6 +32,7 @@ import pytest
 
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
+from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
 
 ACCOUNT = "fixture-account"
@@ -66,7 +67,7 @@ def _persist_entry(
     broker_order_id: str = PARENT_ORDER_ID,
 ) -> str:
     """One entry signal of one deployment, already filled at the broker and recorded."""
-    signal = LiveSignal(
+    signal = make_live_signal(
         deployment_id=deployment_id,
         symbol=symbol,
         action=action,
@@ -243,7 +244,7 @@ def _ledger(database, deployment_id: str, symbol: str = "AAPL") -> float:
 
 def _entry_signal() -> LiveSignal:
     """A bracket entry signal of the kind every Alpaca entry carries."""
-    return LiveSignal(
+    return make_live_signal(
         deployment_id=DEP_ENTRY,
         symbol="AAPL",
         action="buy",
@@ -640,7 +641,7 @@ def test_a_still_open_leg_is_not_backfilled(database) -> None:
 
 
 def _deployment(deployment_id: str) -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
+    return make_live_deployment(
         id=UUID(deployment_id),
         broker="alpaca",
         strategy_name="fixture",
@@ -671,7 +672,7 @@ def _exit_signal() -> LiveSignal:
     from live_runner.exit_signals import ExitInstruction, exit_intent_metadata
 
     instruction = ExitInstruction(fraction=1.0, position_side="long")
-    return LiveSignal(
+    return make_live_signal(
         deployment_id=DEP_OTHER,
         symbol="AAPL",
         action="sell",
@@ -770,7 +771,7 @@ def test_a_ledger_that_matches_the_broker_again_raises_no_alert(database, caplog
 
     exit_adapter = _ExitAdapter([{"symbol": "AAPL", "qty": 10.0}])
     with caplog.at_level(logging.ERROR):
-        prepared, qty = _prepare_exit(exit_adapter, DEP_OTHER)
+        _prepared, qty = _prepare_exit(exit_adapter, DEP_OTHER)
 
     assert qty == pytest.approx(10.0)
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
@@ -825,7 +826,7 @@ def test_reconcile_falls_back_to_the_client_id_fetch_without_a_stored_order_id(
     database,
 ) -> None:
     """A signal persisted before its broker order id was stored still reconciles."""
-    signal = LiveSignal(
+    signal = make_live_signal(
         deployment_id=DEP_ENTRY,
         symbol="AAPL",
         action="buy",
@@ -1199,7 +1200,7 @@ REPROTECT_LONE_ID = "77777777-7777-4777-8777-777777777777"
 
 def _persist_exit_signal(database, *, deployment_id: str = DEP_ENTRY) -> str:
     """One persisted exit-only signal (the ``{exit}`` half of a reprotect id)."""
-    signal = LiveSignal(
+    signal = make_live_signal(
         deployment_id=deployment_id,
         symbol="AAPL",
         action="sell",
@@ -1658,3 +1659,73 @@ def test_the_reprotect_client_order_id_fits_alpacas_limit() -> None:
     coid = f"{uuid4()}-reprotect-{uuid4()}"
     assert len(coid) == 83
     assert len(coid) <= 128
+
+
+# ─── unreadable money fields fail closed (#280) ────────────────────────────────────────────────
+
+ORDER_B_ID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+LEG_B_ID = "cccccccc-dddd-4eee-8fff-000000000000"
+LEG_BAD_ID = "dddddddd-eeee-4fff-8aaa-111111111111"
+
+
+def test_an_unreadable_leg_quantity_skips_only_that_signal(database, caplog) -> None:
+    """A leg ``filled_qty`` nobody can read is skipped per signal, nothing more.
+
+    The parent fill booked earlier in the same reconcile call is kept, no leg
+    row is written for it, a WARNING is logged, and the next signal in the page
+    still reconciles (#280).
+    """
+    parent_bad = _persist_entry(database)
+    parent_good = _persist_entry(
+        database, deployment_id=DEP_OTHER, broker_order_id=ORDER_B_ID
+    )
+    bad_order = _parent_order(legs=[_leg(order_id=LEG_BAD_ID, filled_qty="junk")])
+    bad_order.filled_qty = 12.0  # two shares of the parent's own fill still unbooked
+    good_order = _parent_order(legs=[_leg(order_id=LEG_B_ID)])
+    good_order.id = ORDER_B_ID
+    adapter = _alpaca_adapter(
+        client=_FakeTradingClient({parent_bad: bad_order, parent_good: good_order})
+    )
+
+    with caplog.at_level(logging.WARNING):
+        recovered = asyncio.run(adapter.reconcile_executions())
+
+    assert recovered == 1
+    # The unreadable leg raised MoneyParseError inside the pass: the signal was
+    # skipped with a warning, its already-booked parent fill kept, and its leg
+    # wrote no row.
+    assert database.get_live_signal_filled_qty(parent_bad) == pytest.approx(12.0)
+    assert _close_execution_rows(database, parent_bad) == []
+    assert _ledger(database, DEP_ENTRY) == pytest.approx(12.0)
+    assert any(
+        "unreadable order data" in record.getMessage() for record in caplog.records
+    )
+    # The next signal in the page reconciled normally.
+    assert _ledger(database, DEP_OTHER) == pytest.approx(0.0)
+    assert [row[0] for row in _close_execution_rows(database, parent_good)] == [10.0]
+
+
+def test_a_leg_fill_with_an_unreadable_cumulative_persists_nothing(
+    database, caplog
+) -> None:
+    """The stream path fails closed too: an unreadable ``order.filled_qty`` on a
+    leg trade update writes no row, and ``_on_trade_update`` survives to
+    process the next update (#280)."""
+    parent = _persist_entry(database)
+    adapter = _alpaca_adapter()
+    adapter._register_bracket_legs(parent, _parent_order(legs=[_leg()]))
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(adapter._on_trade_update(_leg_fill_update(cumulative="junk")))
+
+    assert _close_execution_rows(database, parent) == []
+    assert _ledger(database, DEP_ENTRY) == pytest.approx(10.0)
+    assert any(
+        "Failed to process trade update" in record.getMessage()
+        for record in caplog.records
+    )
+
+    # The handler did not die: the next, readable update books normally.
+    asyncio.run(adapter._on_trade_update(_leg_fill_update(execution_id="exec-after")))
+
+    assert _ledger(database, DEP_ENTRY) == pytest.approx(0.0)

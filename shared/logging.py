@@ -16,17 +16,25 @@ Configuration via environment variables:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
 import sys
+import threading
+import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
 from shared.constants import LOG_DIR
+
+# Module-level so tests can inject a fake clock; replacements must stay
+# monotonic and thread-safe - the cool-down windows depend on both.
+_monotonic_clock = time.monotonic
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 LOG_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -103,8 +111,16 @@ _TOKEN_VALUE_RES = (
     re.compile(r"(?i)\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
 )
+# Discord webhook URLs carry the channel secret in the path
+# (/api/webhooks/<id>/<token>); a requests exception repr can embed the full
+# URL, so the token segment is redacted like any other credential.
+_WEBHOOK_URL_RE = re.compile(
+    r"(?i)(https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d+/)"
+    r"[^\s/?#\"']+"
+)
 
 _loggers: dict[str, logging.Logger] = {}
+_LOGGERS_LOCK = threading.RLock()
 _console_stream_name = "stdout"
 
 
@@ -142,6 +158,7 @@ def redact_text(value: object) -> str:
     redacted = _SENSITIVE_QUERY_RE.sub(r"\1[Filtered]", redacted)
     redacted = _SENSITIVE_ASSIGNMENT_RE.sub(r"\1[Filtered]", redacted)
     redacted = _PRIVATE_KEY_RE.sub("[Filtered private key]", redacted)
+    redacted = _WEBHOOK_URL_RE.sub(r"\1[Filtered]", redacted)
     for pattern in _TOKEN_VALUE_RES:
         redacted = pattern.sub("[Filtered]", redacted)
     return redacted
@@ -240,6 +257,128 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(entry, default=str)
 
 
+class _LazyRotatingFileHandler(RotatingFileHandler):
+    """A ``RotatingFileHandler`` that creates its directory and file on first write.
+
+    ``get_logger`` runs at module import time in most services, so opening the
+    log file there makes importing a module do disk I/O - which is what kept a
+    bare ``import live_runner.daemon`` (or ``--help`` before #310's CLI split)
+    from being side-effect free. ``delay=True`` already defers the ``open``;
+    this adds the ``mkdir`` to the same moment so the directory appears exactly
+    when the first record does. ``delay`` is forced to ``True`` inside
+    ``__init__`` and is not caller-configurable: an eager open here would
+    reintroduce the import-time I/O this class exists to remove (passing
+    ``delay`` at all raises ``TypeError`` on the duplicate keyword).
+
+    If ``_open`` fails (``LOG_DIR`` is a file or unwritable) the handler warns
+    once on stderr, drops records for a cool-down window, then retries the
+    open - at most one retry (and one fresh warning) per
+    ``_FAILURE_RETRY_COOLDOWN_SECONDS``, so a transient failure recovers on its own while
+    a permanent one cannot spam a traceback per record. The logger's console
+    ``StreamHandler`` is unaffected throughout and keeps emitting. Write
+    failures on an already-open stream are not handled here: they reach the
+    stdlib ``handleError`` exactly as a plain ``RotatingFileHandler`` would.
+    """
+
+    # One minute balances stderr/traceback spam against audit-trail gaps; the
+    # console StreamHandler keeps emitting every record during the window.
+    _FAILURE_RETRY_COOLDOWN_SECONDS = 60.0
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # ``delay`` is forced: without it RotatingFileHandler opens the file
+        # in __init__, restoring the import-time disk I/O this class removes.
+        # The only caller (``get_logger``) passes every option by keyword; a
+        # hypothetical caller passing ``delay`` positionally now fails loudly
+        # with a duplicate-keyword TypeError instead of silently opening
+        # eagerly, and the post-init assertion below catches any stdlib drift.
+        kwargs["delay"] = True
+        super().__init__(*args, **kwargs)
+        if not getattr(self, "delay", False):
+            # The forced ``kwargs["delay"] = True`` should always land; if a
+            # stdlib change stops honouring it the handler would open the
+            # file eagerly, so fail loudly here instead.
+            raise RuntimeError(
+                "_LazyRotatingFileHandler failed to force delay=True "
+                f"(got delay={getattr(self, 'delay', 'missing')!r})"
+            )
+        self._warned = False
+        self._open_failed = False
+        self._open_failed_at = 0.0
+        self._dropped = 0
+        self._had_open_failure = False
+
+    def _warn_once(self, message: str) -> None:
+        # stderr bypasses the logging system: a logger here could recurse back
+        # into this same handler; a dead stderr must not crash the money path.
+        if not self._warned:
+            self._warned = True
+            with contextlib.suppress(OSError):
+                sys.stderr.write(message)
+
+    def _open(self):
+        try:
+            Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+            stream = super()._open()
+        except OSError as exc:
+            # LOG_DIR pointing at a file or an unwritable path must not fail
+            # silently at first emit.
+            self._open_failed = True
+            self._open_failed_at = _monotonic_clock()
+            self._had_open_failure = True
+            dropped = self._dropped
+            self._dropped = 0
+            suffix = f" ({dropped} records dropped)" if dropped else ""
+            # ``_open`` retries at most once per cool-down window, so resetting
+            # the once-flag here cannot spam.
+            self._warned = False
+            self._warn_once(
+                f"cannot open log file {self.baseFilename}: {exc}{suffix}\n"
+            )
+            raise
+        if self._had_open_failure:
+            # Recovery after an outage: report how many records the cool-down
+            # windows dropped so the gap in the audit trail is visible. Reset
+            # ``_warned`` afterwards: the recovery ``_warn_once`` just set the
+            # flag, and without the reset the NEXT outage's first window would
+            # drop records silently for a whole cool-down.
+            self._had_open_failure = False
+            dropped = self._dropped
+            self._dropped = 0
+            if dropped:
+                self._warn_once(
+                    f"log file {self.baseFilename} recovered; {dropped} records "
+                    "were dropped during the outage\n"
+                )
+            self._warned = False
+        return stream
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # ``delay=True`` retries ``_open`` on every record while ``stream`` is
+        # None; once it has failed, drop records for a cool-down window and
+        # then allow one retry, so a transient failure recovers while a
+        # permanent one produces at most one warning+traceback per window.
+        if self._open_failed:
+            # Clamp the window: a zero/negative cool-down would retry (and
+            # re-warn) on every record.
+            window = max(float(self._FAILURE_RETRY_COOLDOWN_SECONDS), 1.0)
+            if _monotonic_clock() - self._open_failed_at < window:
+                self._dropped += 1
+                return
+            self._open_failed = False
+            self._warned = False
+        if self.stream is None:
+            # Open here so a failure is reported by _open's once-per-window
+            # stderr warning instead of propagating through handleError as a
+            # traceback on top of it. Handler.handle holds the per-handler
+            # lock, so this state is only mutated under it.
+            try:
+                self.stream = self._open()
+            except OSError:
+                self._dropped += 1
+                return
+        super().emit(record)
+
+
 def get_logger(service: str) -> logging.Logger:
     """
     Create or return a logger for the given service.
@@ -249,34 +388,84 @@ def get_logger(service: str) -> logging.Logger:
     - A StreamHandler writing JSON to stdout (stderr after
       route_console_logs_to_stderr())
     """
-    if service in _loggers:
-        return _loggers[service]
+    # RLock: ``get_alert_handler``/alert helpers may reenter ``get_logger``
+    # for the alerts service on the same thread.
+    with _LOGGERS_LOCK:
+        if service in _loggers:
+            return _loggers[service]
 
-    logger = logging.getLogger(f"trading.{service}")
-    logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
-    logger.propagate = False
+        logger = logging.getLogger(f"trading.{service}")
+        logger.propagate = False
 
-    formatter = JsonFormatter()
+        level = getattr(logging, LOG_LEVEL, logging.INFO)
+        formatter = JsonFormatter()
+        # File handler with rotation; the file itself is created on the
+        # first emitted record (see _LazyRotatingFileHandler), not at
+        # import time. ``delay`` is forced inside the handler's ``__init__``.
+        file_handler = _LazyRotatingFileHandler(
+            LOG_DIR / f"{service}.log",
+            maxBytes=MAX_BYTES,
+            backupCount=BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        file_handler.setLevel(level)
+        logger.addHandler(file_handler)
 
-    # File handler with rotation
+        # Console handler (stdout, or stderr after route_console_logs_to_stderr())
+        stream_handler = logging.StreamHandler(stream=getattr(sys, _console_stream_name))
+        stream_handler.setFormatter(formatter)
+        stream_handler.setLevel(level)
+        stream_handler._trading_console = True  # type: ignore[attr-defined]
+        logger.addHandler(stream_handler)
+
+        # Ops alert sink (shared/alerts.py): installed per-process by the
+        # entry point that wants alerting (today only the live daemon).
+        # Lazy import keeps this module free of an alerts -> logging ->
+        # alerts cycle.
+        from shared.alerts import get_alert_handler
+
+        alert_handler = get_alert_handler()
+        if alert_handler is not None:
+            if alert_handler not in logger.handlers:
+                logger.addHandler(alert_handler)
+            # LOG_LEVEL now lives on the output handlers above, so
+            # `data.alert` markers below it still reach the sink; file and
+            # console output is unchanged.
+            logger.setLevel(logging.DEBUG)
+        else:
+            logger.setLevel(level)
+
+        _loggers[service] = logger
+        return logger
+
+
+def ensure_log_dir() -> None:
+    """Create ``LOG_DIR`` (and parents) at the runtime boundary.
+
+    ``get_logger`` defers file creation to the first emitted record (G28),
+    which also deferred the old import-time ``mkdir`` - and with it the
+    fail-fast on a bad ``LOG_DIR``. Entry points call this via
+    ``initialize_runtime`` so misconfiguration still surfaces at startup,
+    before any trading logic runs, instead of silently dropping the first
+    records inside the open-retry cool-down.
+    """
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    file_handler = RotatingFileHandler(
-        LOG_DIR / f"{service}.log",
-        maxBytes=MAX_BYTES,
-        backupCount=BACKUP_COUNT,
-        encoding="utf-8",
-    )
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
+    # ``mkdir(exist_ok=True)`` passes on an existing-but-unwritable directory
+    # (read-only mount, wrong owner); probe writability so the fail-fast
+    # covers that case too instead of surfacing only as dropped records.
+    probe = LOG_DIR / f".ensure_log_dir_probe_{os.getpid()}"
+    try:
+        probe.touch()
+    finally:
+        with contextlib.suppress(OSError):
+            probe.unlink()
 
-    # Console handler (stdout, or stderr after route_console_logs_to_stderr())
-    stream_handler = logging.StreamHandler(stream=getattr(sys, _console_stream_name))
-    stream_handler.setFormatter(formatter)
-    stream_handler._trading_console = True  # type: ignore[attr-defined]
-    logger.addHandler(stream_handler)
 
-    _loggers[service] = logger
-    return logger
+def managed_service_loggers() -> list[logging.Logger]:
+    """Loggers created through :func:`get_logger`, for shared.alerts install/close."""
+    with _LOGGERS_LOCK:
+        return list(_loggers.values())
 
 
 def route_console_logs_to_stderr() -> None:
@@ -287,7 +476,10 @@ def route_console_logs_to_stderr() -> None:
     """
     global _console_stream_name
     _console_stream_name = "stderr"
-    for logger in _loggers.values():
-        for handler in logger.handlers:
-            if getattr(handler, "_trading_console", False):
-                handler.setStream(sys.stderr)
+    # ``_loggers`` is mutated under ``_LOGGERS_LOCK`` by ``get_logger``; take
+    # the same lock so a concurrent first-call cannot resize the dict mid-loop.
+    with _LOGGERS_LOCK:
+        for logger in _loggers.values():
+            for handler in logger.handlers:
+                if getattr(handler, "_trading_console", False):
+                    handler.setStream(sys.stderr)

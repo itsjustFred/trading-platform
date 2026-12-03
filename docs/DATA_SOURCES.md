@@ -5,26 +5,62 @@ how they are ingested, and where they land inside `$TRADING_DATA_DIR`.
 
 ## Canonical storage layout
 
-All normalized OHLCV data is stored as parquet under:
+All normalized OHLCV data is stored as parquet under the manifest-driven
+store (`shared/ohlcv_store.py`, #471):
 
 ```text
-$TRADING_DATA_DIR/ohlcv/{source}/{asset_class}/[{region}/]{symbol}/{timeframe}.parquet
+$TRADING_DATA_DIR/ohlcv/<source>/manifest.json
+$TRADING_DATA_DIR/ohlcv/<source>/<SYMBOL>/<SYMBOL>_<TF>.parquet
+$TRADING_DATA_DIR/ohlcv/<source>/<SYMBOL>/<SYMBOL>_<TF>_<segment>.parquet
 ```
+
+`<TF>` is the store's file token (`1h` → `H1`, `1d` → `D1`, `tick` → `TICK`).
+`asset_class`, `region`, and `source_symbol` are NOT path components — they
+live in the source's `manifest.json` entry for each symbol, next to the
+per-file `rows`/`first`/`last` statistics every reader resolves through
+`ohlcv_store.list_datasets` / `find_dataset` / `entry_for_path`. The store
+normalizes `asset_class` and `region` to lowercase on both read and write,
+so every consumer sees one spelling.
 
 Examples:
 
 ```text
-~/data/ohlcv/dukascopy/forex/EURUSD/1h.parquet
-~/data/ohlcv/yfinance/equity/US/AAPL/1d.parquet
-~/data/ohlcv/dolthub/equity/US/MSFT/1d.parquet
-~/data/ohlcv/huggingface/crypto/BTCUSD/1h.parquet
+~/data/ohlcv/dukascopy/manifest.json
+~/data/ohlcv/dukascopy/EURUSD/EURUSD_H1.parquet
+~/data/ohlcv/yfinance/AAPL/AAPL_D1.parquet
+~/data/ohlcv/dolthub/MSFT/MSFT_D1.parquet
+~/data/ohlcv/huggingface/BTCUSD/BTCUSD_H1.parquet
 ```
 
-The catalog builder reads that tree and writes `catalog.json`:
+Parquet files the manifest does not declare are ignored by every reader.
+A missing `manifest.json` reads as an empty store, but a corrupt or
+non-object one fails loudly, as does a manifest-declared parquet file
+that is absent from disk — silent gaps would produce wrong backtests.
+Trees written in the pre-#471
+`ohlcv/{source}/{asset_class}/[{region}/]{symbol}/{timeframe}.parquet` layout
+are converted once with `scripts/migrate_ohlcv_layout.py`.
+
+The catalog builder reads the manifest store and writes `catalog.json`:
 
 ```bash
 python -m data_tools.catalog_builder -o "$TRADING_DATA_DIR/catalog.json"
 ```
+
+### Operations notes
+
+- **Rebuild the catalog after store changes.** The viewer's Data page peeks
+  `catalog.json` first and only falls back to a live manifest scan when the
+  catalog is absent or its fingerprint check fails. After bulk downloads or
+  layout migrations, rerun the builder above or the listing shows stale
+  ranges/rows. A stray `catalog.json` once landed in the host DATA_DIR from
+  a test run (#514); the pytest sandbox now refuses writes into the real
+  DATA_DIR, but if the Data page ever disagrees with `ohlcv/*/manifest.json`,
+  check the catalog's mtime first.
+- **The frontend is a built bundle.** `trading-frontend.service`
+  (`scripts/setup_services.sh`) serves `frontend/dist` statically via
+  `npx serve`. Pulling frontend changes is not enough — rebuild on deploy
+  (`cd frontend && npm ci && npm run build`) or the UI keeps serving the
+  stale bundle until the service restarts on new files.
 
 ## Universe provenance (point-in-time / survivorship bias)
 
@@ -84,7 +120,7 @@ shape and the optimizer's `survivorship` view reports `bias_direction:
 
 | Source | Primary entrypoint | Current role | Typical asset classes |
 | --- | --- | --- | --- |
-| Dukascopy | `python -m data_tools.downloaders.jforex_dl` (fallback: `dukascopy_native`) | Main downloader path for FX, metals, indices, energy | `forex`, `metals`, `indices`, `energy` |
+| Dukascopy | `python -m data_tools.dukascopy update` (manual downloads run it without `--upload`) | Sole writer of `ohlcv/dukascopy`: two-sided bid/ask M1 plus M5–W1 rebuilt from M1 | `forex`, `metals`, `indices`, `energy` |
 | Dolthub | `python -m data_tools.dolthub_manager update` and `python -m data_tools.downloaders.dolthub_dl` | Repo sync plus targeted SQL exports | `equity`, `options`, fundamentals |
 | HuggingFace | `python -m data_tools.downloaders.huggingface_dl` | Direct parquet / dataset ingestion | `equity`, `crypto`, dataset-dependent |
 | HistData | `python -m data_tools.downloaders.histdata_dl` | Free historical FX import | `forex` |
@@ -93,56 +129,59 @@ shape and the optimizer's `survivorship` view reports `bias_direction:
 
 ## Dukascopy
 
-File: `data_tools/downloaders/dukascopy_native.py`
+On-demand Dukascopy downloads (viewer Data page, missing-data auto-download)
+run the in-repo pipeline described under
+[Dukascopy dataset pipeline](#dukascopy-dataset-pipeline-r2-mirror) —
+`python -m data_tools.dukascopy update` **without** `--upload`; only the
+weekly cron mirrors the dataset to R2. The pipeline is the only writer of
+`ohlcv/dukascopy`. A manual download may be scoped with `--symbols` and
+`--timeframes` (or the equivalent request fields): the pipeline then fetches
+only the requested instruments and only the bi5 data those timeframes need —
+hourly tick files for `tick`/`s1`, daily candles for everything else — and
+publishes just the requested outputs, leaving data outside the scope
+untouched. With no scope the run is the weekly behaviour: every candle
+timeframe for the requested (or all manifest) symbols.
 
-### What it uses
+`data_tools/dukascopy/native.py` remains only as a library for auxiliary
+tooling — `download_minute_candles`/`download_bi5_files` for
+`scripts/fetch_differential_slice.py` and tick harvesting. Its
+`DukascopyDownloader` store-writing class is no longer called by any
+module: `data_tools/download_grid_market_data.py` routes its fetches
+through `pipeline.update_dataset` like every other Dukascopy download,
+and derives only the store datasets the pipeline does not publish (30m
+resamples and requested-name alias copies). The retired JForex/JPype path
+(`data_tools/downloaders/jforex_dl.py`) and the viewer's native fallback have
+been removed (#488); `jforex` is still accepted as a request alias that
+routes to the same pipeline command.
 
-- `aiohttp` for async `.bi5` file downloads directly from `datafeed.dukascopy.com`
-- `data_tools/config/dukascopy_genesis.json` plus optional runtime overrides in
-  `$TRADING_DATA_DIR/dukascopy_genesis.json`
-- Source metadata in `$TRADING_DATA_DIR/source_meta.json`
+### What the pipeline serves
 
-### What it supports
-
-- Forex majors and crosses
-- Metals (`XAUUSD`, `XAGUSD`)
-- Indices (`US30`, `US500`, `USTEC`)
-- Energy (`UKOIL`, `USOIL`)
-- Tick, second, minute, hour, day, and monthly frames depending on instrument
-
-### Notable behavior
-
-- The viewer download API launches `jforex_dl` for source `dukascopy` and falls back to `dukascopy_native` when JForex/JPype/JVM is unavailable.
-- Once the JForex JVM is started it is never explicitly shut down: the process
-  exits and the OS reclaims it. JPype's interpreter-exit hook is disabled
-  (`jpype.config.onexit = False`, armed by `jforex_dl` immediately before it
-  starts the JVM) because an in-teardown JVM detach deadlocks in HotSpot's
-  `Threads::destroy_vm()` — this previously hung `pytest` after its summary until
-  CI's job timeout. The flag is process-global, so it is set at the JVM start
-  path rather than at import. A JVM started in one process cannot be restarted
-  after a shutdown, so treat the start as one-shot per interpreter.
-- It can merge bid/ask exports for `tick` and `s1` using `--merge-tick` or
-  `--merge-s1`.
-- Dukascopy coverage is exposed per timeframe in the API response
+- Every instrument in the feed registry
+  (`data_tools/config/dukascopy_instruments.json`, ~1600 entries — forex
+  majors and crosses, metals, energies, indices, equities/ETFs and crypto
+  CFDs) resolved by `data_tools/dukascopy/instruments.py`. Each entry
+  carries the canonical symbol, Dukascopy feed code, asset class, decimal
+  factor and first tick-history date; a manual download of a symbol the
+  weekly job never maintained creates its manifest entry with the right
+  `asset_class`. The legacy weekly-16 spellings in `CANONICAL_ALIASES`
+  (`US100`, `USTEC`, `US500`, `USOIL`, `UKOIL`) still resolve. Pairs the
+  feed does not list (e.g. `EURRUB`) are rejected with a 400 and fall
+  through to the generic vendors in auto-download routing.
+- Every timeframe the feed provides, in genesis spelling: `tick`, `s1`,
+  `m1`, `m5`, `m15`, `m30`, `h1`, `h4`, `d1`, `w1`, `mn1` (monthly). `tick`
+  and `s1` are built from the hourly `{HH}h_ticks.bi5` feed — tick keeps
+  the two-sided bid/ask prints with volumes, `s1` resamples them into
+  two-sided one-second bars — and publish as monthly segment files
+  (`<SYM>_TICK_YYYY_MM.parquet`, `<SYM>_S1_YYYY_MM.parquet`). `m30` and
+  `mn1` are resampled from M1 like the other higher timeframes (`MN1` is a
+  new store token in `shared/ohlcv_store.py`). A scoped run publishes only
+  the requested outputs; an unscoped run keeps the weekly candle set
+  (M1, M5, M15, H1, H4, D1, W1) and never touches tick data.
+- Dukascopy coverage is still exposed per timeframe in the API response
   (`coverage.<timeframe>.available/start`) so the UI can show explicit
-  availability rows like `tick ✅ seit 2003-05-04` and `h4 ❌ Not found`.
-- Requested start dates are validated only against known timeframe-specific
-  genesis entries before the job starts.
-- Bulk downloads can raise `--pipeline-batches` to keep multiple URL batches in
-  flight before the inter-batch pause is applied. This improves long M1/tick
-  jobs while preserving the existing throttling backoff.
-
-### Example
-
-```bash
-python -m data_tools.downloaders.dukascopy_native \
-  --symbols EURUSD,XAUUSD \
-  --timeframes h1,d1 \
-  --start 2024-01-01 \
-  --end 2024-12-31 \
-  --price-type bid \
-  --pipeline-batches 2
-```
+  availability rows; the genesis file lists historical first-availability
+  dates for the three instruments it covers and is used only to warn when
+  a requested start precedes known coverage.
 
 ## Dolthub
 
@@ -156,8 +195,8 @@ Files:
 1. **Repo sync/export path** (`dolthub_manager.py`)
    - Used by the viewer for source `dolthub`
    - Clones or updates repos under `$TRADING_DATA_DIR/dolthub/`
-   - Exports canonical parquet files under:
-     - `ohlcv/dolthub/equity/US/{symbol}/1d.parquet`
+   - Exports canonical parquet files under the manifest store:
+     - `ohlcv/dolthub/{SYMBOL}/{SYMBOL}_D1.parquet`
      - `fundamentals/dolthub/earnings/*.parquet`
      - `fundamentals/dolthub/rates/*.parquet`
 
@@ -220,7 +259,7 @@ File: `data_tools/downloaders/histdata_dl.py`
 
 - Imports free FX minute data from histdata.com
 - Resamples `1m` to higher frames locally after download
-- Writes into `ohlcv/histdata/forex/{symbol}/{timeframe}.parquet`
+- Writes into the manifest store as `ohlcv/histdata/{SYMBOL}/{SYMBOL}_<TF>.parquet`
 
 ### Example
 
@@ -259,7 +298,7 @@ The live downloader module is `data_tools/downloaders/yfinance_dl.py`
 and in some UI labels because the platform stores equity datasets under:
 
 ```text
-$TRADING_DATA_DIR/ohlcv/yfinance/equity/US/{symbol}/{timeframe}.parquet
+$TRADING_DATA_DIR/ohlcv/yfinance/{SYMBOL}/{SYMBOL}_<TF>.parquet
 ```
 
 Existing CSV archives are additionally populated through
@@ -273,16 +312,13 @@ labels 00/04/08/12/16/20 UTC) and keeps the provider's native bucket size in
 the `source_bucket_timeframe` column. Cross-source comparisons must resample
 all sources onto the same bucket convention first.
 
-### Offer-side semantics (Dukascopy tick)
+### Offer-side semantics (Dukascopy)
 
-Hourly Dukascopy tick files (`.bi5`) carry **both** offer sides per record, so
-the native downloader fetches each file once and splits bid/ask afterwards.
-For `tick` timeframes the `offer_side`/`price_type` value is therefore
-**informational only**: it is validated (`bid`, `ask`, `both`) but does not
-change which files are downloaded or which columns the output contains. This
-differs from the JForex engine, which rejects `offer_side='both'` for tick
-outputs because it queries one side per request. Bar (`m1`+) downloads use the
-side to pick the per-side URL set, so there `price_type` is load-bearing.
+The Dukascopy pipeline always fetches both offer sides and stores them as
+`bid_*`/`ask_*` columns on every timeframe, so `offer_side`/`price_type`,
+`merge_tick`/`merge_s1`, `batch_size` and `pause_ms` no longer affect
+Dukascopy downloads (#488). They remain accepted request fields for
+backwards compatibility but are ignored when building the pipeline command.
 
 ### What gets migrated
 
@@ -296,12 +332,147 @@ side to pick the per-side URL set, so there `price_type` is load-bearing.
 python -m data_tools.migrate_csv --execute
 ```
 
+## Dukascopy dataset pipeline (R2 mirror)
+
+Separate from the on-demand downloader above, `data_tools/dukascopy/` contains
+the incremental pipeline that maintains the canonical two-sided OHLCV dataset
+mirrored to the `tp-ohlcv` R2 bucket. The dataset is the `dukascopy` source of
+the shared OHLCV store (`shared/ohlcv_store.py`), so on disk it lives at
+`$DATA_DIR/ohlcv/dukascopy/`:
+
+```
+<data_root>/ohlcv/dukascopy/manifest.json
+<data_root>/ohlcv/dukascopy/<SYM>/<SYM>_<TF>.parquet     TF in TICK S1 M1 M5 M15 M30 H1 H4 D1 W1 MN1
+<data_root>/ohlcv/dukascopy/<SYM>/<SYM>_<TF>_YYYY_MM.parquet   TICK/S1 monthly segments
+```
+
+Each symbol entry in `manifest.json` records `asset_class`, `region`,
+`source_symbol`, `dukascopy_symbol`, `decimal_factor`, per-file
+`rows`/`first`/`last` under `files`, and `missing_days_bid` /
+`missing_days_ask`.
+
+### Layout
+
+- `data_tools/dukascopy/fetch.py` — daily `m1` `.bi5` candle download
+  (`BID`/`ASK`) into `<raw_dir>/<SYM>/<SIDE>/<YYYY>/<MM>/<DD>.bi5` over HTTPS;
+  every day in the fetch window is re-requested (the raw cache is scratch,
+  not final), and an empty body is only cached after a confirmation retry.
+  `fetch_tick_range` does the same for the hourly tick feed into
+  `<raw_dir>/<SYM>/ticks/<Y>/<M>/<D>/<HH>.bi5`.
+- `data_tools/dukascopy/instruments.py` — the full feed registry loaded from
+  `data_tools/config/dukascopy_instruments.json`: canonical symbol, feed
+  code, asset class, decimal factor and tick-history start per instrument,
+  plus alias/code/name resolution.
+- `data_tools/dukascopy/convert.py` — bi5 decode (candles and ticks),
+  flat-minute dropping, M1 → higher-timeframe resampling (W1 bins run
+  Sunday 00:00 UTC → Sunday, left-labelled; MN1 buckets calendar months),
+  tick → TICK/S1 frame building, and the outer bid/ask join into
+  `bid_*`/`ask_*` columns.
+- `data_tools/dukascopy/validate.py` — dataset contract enforced before
+  anything is published: UTC `timestamp`, strictly increasing unique bars,
+  no NaN in a fully-required column, `ask >= bid`, and
+  `low <= open, close <= high` on both sides. Minutes where exactly one side
+  traded (NaN on the other) are counted per symbol and reported, not failed.
+- `data_tools/dukascopy/calendar.py` — empirical market-closed calendar used
+  by gap validation: days inside the fetch window with no bars on either
+  side (or only one side) fail the run unless the market is closed
+  (weekend, holiday recurrence, year-end, …).
+- `data_tools/dukascopy/pipeline.py` — `update_dataset(data_root)`: reads
+  `last` from the source manifest via `shared.ohlcv_store`, fetches through
+  the last complete UTC day, appends M1 without seam duplicates, re-resamples
+  higher timeframes from the first affected bin, validates, then publishes
+  staged files atomically with `manifest.json` written last under the
+  per-source manifest lock. Stored M1 is normalised and re-validated before
+  it is split into sides, so minutes written by other store writers that
+  leave plain `open`..`volume` columns survive as one-sided bid rows instead
+  of being dropped; content that cannot be represented fails the run loudly.
+  `files` keys the pipeline does not own are kept in the published manifest. Leftover `*.tmp` publish files and
+  manifest/file drift are detected and repaired or fail loudly. `--full`
+  rebuilds every symbol from 2015-01-01, bypassing the stored M1 and raw
+  cache.
+- `data_tools/dukascopy/upload.py` — SigV4-signed S3 client for R2;
+  manifest-driven and idempotent: every listed object is HEAD-compared by
+  size and single-part ETag (MD5), missing/drifted objects are PUT and
+  re-verified, and `manifest.json` is always uploaded last.
+
+### CLI and scheduling
+
+```bash
+python -m data_tools.dukascopy update --data-dir /path/to/data [--upload] [--bootstrap]
+```
+
+`--symbols`, `--timeframes`, `--full`, `--start`, `--end`, `--raw-dir`,
+`--concurrency` are also supported. `--timeframes` takes genesis spellings
+(`tick,s1,m1,m5,m15,m30,h1,h4,d1,w1,mn1`); `tick`/`s1` scope the run to the
+hourly tick feed and the other candle timeframes to the daily bi5 feed, and
+either scope may be requested alone. `tick`/`s1` scopes require an explicit
+`--start`: without one the run would fetch every hourly tick file since the
+instrument's first tick. Tick/S1 monthly segment files are independent, so
+non-adjacent windows (e.g. January, then June) are allowed and leave the
+gap unfilled; for candle timeframes a `--start` after the last published
+bar extends the fetch back to the stored end, and an `--end` at or before
+the first published bar extends it forward through the first stored day,
+so the gap is covered in both directions and no timeframe publishes
+across a hole. The
+pipeline is intentionally **not** a scheduler job — it is run standalone (weekly, Sunday night UTC) so its
+multi-GB peak memory never lands in the live-trading daemon:
+
+```cron
+# /etc/cron.d/dukascopy — weekly Sunday 22:00 UTC
+0 22 * * 0  deploy  cd /opt/trading-platform && .venv/bin/python -m data_tools.dukascopy update --data-dir /mnt/block-volume-data --upload >> /var/log/dukascopy-update.log 2>&1
+```
+
+Failures and incomplete fetches emit `data.alert` records that reach the
+Discord ops webhook (`OPS_ALERT_WEBHOOK_URL`) when the alert sink is
+installed; `.env` is loaded via `shared.constants` before the sink is
+configured. Known limitation: an OOM-kill or SIGKILL sends **no** alert —
+the process dies before the alert path runs and there is no heartbeat.
+Check `/var/log/dukascopy-update.log` and the manifest's freshness if the
+weekly update seems to have stopped.
+
+### Cutover (one-time)
+
+The pipeline expects the canonical R2-format dataset — the tree mirrored to
+the `tp-ohlcv` bucket, with its own `manifest.json` — at
+`$DATA_DIR/ohlcv/dukascopy/`. On the production host that tree currently
+lives at `/mnt/block-volume-data/dukascopy/`, while
+`/mnt/block-volume-data/ohlcv/dukascopy/` still holds the old JForex
+layout (`forex/`, `indices/`, `metals/`, `energy/` — no manifest;
+`scripts/migrate_ohlcv_layout.py` does **not** convert this source). Before
+the first scheduled run:
+
+1. Move the old-layout directories out of `$DATA_DIR/ohlcv/dukascopy/`
+   (e.g. to `$DATA_DIR/ohlcv-legacy/dukascopy/`), or delete them once their
+   contents are confirmed superseded by the canonical tree. Then remove the
+   now-empty directory (`rmdir $DATA_DIR/ohlcv/dukascopy`); otherwise the
+   `mv` in step 2 nests the dataset as `ohlcv/dukascopy/dukascopy/`.
+2. Move the canonical dataset into place, e.g.
+   `mv /mnt/block-volume-data/dukascopy /mnt/block-volume-data/ohlcv/dukascopy`
+   (adjust for the actual `$DATA_DIR`).
+3. Run once **without** `--upload` and confirm the run reports `ok` and the
+   manifest verifies before enabling the cron above.
+4. Enable the weekly cron.
+
+As a guard, the pipeline refuses to run when the source dir already
+contains parquet files but `manifest.json` is missing or empty — that state
+means the cutover move has not happened, and a run would otherwise refetch
+the full history since 2015-01-01. `--bootstrap` is the explicit override
+for a deliberate full download; it is not part of the cron line.
+
+### R2 upload environment
+
+`R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`
+(`tp-ohlcv`), optional `R2_REGION` (default `auto`). Upload is only attempted
+with `--upload`.
+
 ## Viewer integration
 
 The FastAPI viewer uses these source names in `/api/data/download`:
 
-- `dukascopy` -> `python -m data_tools.downloaders.jforex_dl` with automatic fallback to `data_tools.downloaders.dukascopy_native`
-- `jforex` -> `python -m data_tools.downloaders.jforex_dl` with automatic fallback to `data_tools.downloaders.dukascopy_native`
+- `dukascopy` -> `python -m data_tools.dukascopy update` against `DATA_DIR`
+  without `--upload` (the in-repo pipeline; #488)
+- `jforex` -> same pipeline command; the retired spelling is normalised to
+  `dukascopy` at request time
 - `dolthub` -> `python -m data_tools.dolthub_manager update`
 - `yfinance` -> `python -m data_tools.downloaders.yfinance_dl`
   (`YFinanceDownloader`; CSV archives are additionally migrated via

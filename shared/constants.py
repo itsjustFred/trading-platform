@@ -7,6 +7,7 @@ configuration regardless of import order.
 
 import contextlib
 import os
+import re
 import shutil
 import sys
 from collections.abc import Sequence
@@ -14,19 +15,114 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from shared.paths import PathContainmentError, safe_join
+
 try:  # pragma: no cover - pwd is not available on Windows
     import pwd
 except ImportError:  # pragma: no cover - Windows
     pwd = None
 
-VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
+# STORE vocabulary only - includes ``mn1``, whose bars have no fixed
+# duration. Execution paths (live_runner, runner, risk, backtests) must
+# import ``VALID_TIMEFRAMES`` from ``shared.models`` instead, which
+# excludes the variable-duration tokens (#488); a test pins that split.
+# The distinct name is deliberate: ``STORE_TIMEFRAMES`` cannot be
+# mistaken for the execution vocabulary by a same-named import (#488).
+STORE_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "mn1")
 VALID_DIRECTIONS = ("LONG", "SHORT")
-VALID_ENGINES = ("native", "lean", "vectorbt", "pynecore")
+VALID_ENGINES = ("native", "lean", "pynecore")
 TIMEFRAME_ALIASES: dict[str, str] = {
     "m1": "1m",
     "h1": "1h",
     "d1": "1d",
+    "monthly": "mn1",
 }
+
+# Store timeframes whose bars have no fixed duration. Every execution-path
+# consumer reasons in fixed seconds — candle-close waits epoch-align bars,
+# staleness budgets, bar durations and embargoes are all constant-based —
+# so these are refused here until calendar-aware handling exists (#488).
+# Declared as a set so a future variable-duration timeframe (e.g. quarterly)
+# joins the exclusion by name, not by another hard-coded comparison.
+_VARIABLE_DURATION_TIMEFRAMES = frozenset({"mn1"})
+
+# Public spelling for execution-path modules that must refuse
+# variable-duration tokens BEFORE asking for a fixed bar length - e.g.
+# ``execution_timing.timeframe_seconds``, whose ``None`` means "no fixed
+# bar" and would otherwise read a monthly label as "no limit" (#488).
+VARIABLE_DURATION_TIMEFRAMES = _VARIABLE_DURATION_TIMEFRAMES
+
+# Fixed-duration store timeframes, enumerated explicitly: a future
+# variable-duration token must be named in ``_VARIABLE_DURATION_TIMEFRAMES``
+# — it cannot slip into the execution vocabulary merely by matching the
+# ``<n><unit>`` grammar (#488 pre-mortem).
+_FIXED_DURATION_TIMEFRAMES = frozenset(
+    {"tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"}
+)
+
+# Public spelling of the fixed-duration half of the classification, for
+# consumers (``shared.models``) that re-export the pair without reaching
+# into private names (#514 pre-mortem).
+FIXED_DURATION_TIMEFRAMES = _FIXED_DURATION_TIMEFRAMES
+
+_UNCLASSIFIED_TIMEFRAMES = tuple(
+    tf
+    for tf in STORE_TIMEFRAMES
+    if tf not in _VARIABLE_DURATION_TIMEFRAMES
+    and tf not in _FIXED_DURATION_TIMEFRAMES
+)
+if _UNCLASSIFIED_TIMEFRAMES:
+    raise ValueError(
+        "store timeframes with no execution classification: "
+        f"{_UNCLASSIFIED_TIMEFRAMES}; add each to "
+        "_VARIABLE_DURATION_TIMEFRAMES or _FIXED_DURATION_TIMEFRAMES"
+    )
+
+# A token in BOTH classes is a misclassification, not an unclassified one —
+# e.g. ``mn1`` added to the fixed set would leak into ``VALID_TIMEFRAMES``
+# and give live paths a fabricated bar length (#488 pre-mortem).
+_MISCLASSIFIED_TIMEFRAMES = (
+    _VARIABLE_DURATION_TIMEFRAMES & _FIXED_DURATION_TIMEFRAMES
+)
+if _MISCLASSIFIED_TIMEFRAMES:
+    raise ValueError(
+        "timeframes classified as both fixed and variable duration: "
+        f"{sorted(_MISCLASSIFIED_TIMEFRAMES)}"
+    )
+
+# Every fixed-duration token must actually parse as a ``<n><unit>`` bar (or
+# be the ``tick``/``s1`` specials): a variable-duration label added to the
+# fixed set only — never to ``_VARIABLE_DURATION_TIMEFRAMES`` — fails here
+# instead of leaking a fabricated bar length into the execution vocabulary
+# (#488 pre-mortem).
+_FIXED_BAR_RE = re.compile(r"^\d+[smhdw]$")
+_BAD_FIXED_TOKENS = tuple(
+    tf
+    for tf in _FIXED_DURATION_TIMEFRAMES
+    if tf not in {"tick", "s1"} and _FIXED_BAR_RE.match(tf) is None
+)
+if _BAD_FIXED_TOKENS:
+    raise ValueError(
+        "fixed-duration timeframes that do not parse as bar lengths: "
+        f"{_BAD_FIXED_TOKENS}; classify them in "
+        "_VARIABLE_DURATION_TIMEFRAMES instead"
+    )
+
+# Execution vocabulary, deliberately narrower than the store's
+# ``STORE_TIMEFRAMES``: monthly data is downloadable and analysable but
+# refused on the execution paths. This is the single definition
+# (``shared.models`` re-exports it) so the store and execution vocabularies
+# cannot drift into two sources of truth (#514).
+VALID_TIMEFRAMES = tuple(
+    tf
+    for tf in STORE_TIMEFRAMES
+    if tf not in _VARIABLE_DURATION_TIMEFRAMES
+)
+if set(VALID_TIMEFRAMES) & _VARIABLE_DURATION_TIMEFRAMES:
+    raise ValueError(
+        "variable-duration timeframes leaked into the execution "
+        f"vocabulary: {sorted(set(VALID_TIMEFRAMES) & _VARIABLE_DURATION_TIMEFRAMES)}"
+    )
 
 # The CLI spelling set, which is deliberately wider than TIMEFRAME_ALIASES above.
 #
@@ -34,32 +130,39 @@ TIMEFRAME_ALIASES: dict[str, str] = {
 # strict: an alias that is not there fails validation, which is the right answer for a
 # stored artifact. A command line is the opposite case - a person typing `--timeframes
 # m15` should be understood, not rejected. Both grid entry points therefore accepted
-# these thirteen spellings.
+# these fourteen spellings.
 #
-# This lived as an identical thirteen-entry literal in `runner/backtest_grid.py` and
+# This lived as an identical fourteen-entry literal in `runner/backtest_grid.py` and
 # `data_tools/download_grid_market_data.py`, with no test relating the two copies. That
 # is the same shape as the drifted hand-copied timeframe *list* already found in the
 # grid downloader and fixed by deriving it: two copies agree until the moment one is
 # edited, and then they disagree silently, with the disagreement only observable as a
 # grid that accepts a timeframe one entry point normalises and the other does not.
 #
-# Every value must be in VALID_TIMEFRAMES, and every key in TIMEFRAME_ALIASES must be
-# present here with the same target. `tests/test_grid_timeframe_set.py` asserts both.
+# Every value must be in STORE_TIMEFRAMES, and every key in TIMEFRAME_ALIASES
+# must be present here with the same target — the grid map *extends* the one
+# base map rather than duplicating it, so the two cannot drift (#514).
+# `tests/test_grid_timeframe_set.py` asserts both.
 GRID_TIMEFRAME_ALIASES: dict[str, str] = {
-    "m1": "1m",
+    **TIMEFRAME_ALIASES,
     "1min": "1m",
     "min1": "1m",
     "m5": "5m",
     "m15": "15m",
     "m30": "30m",
-    "h1": "1h",
     "hour1": "1h",
     "h4": "4h",
     "hour4": "4h",
-    "d1": "1d",
     "daily": "1d",
     "day": "1d",
 }
+
+# The label ``data_tools.catalog_builder`` writes into ``source`` /
+# ``asset_class`` when a re-merge sees an entry spanning several values.
+# It is a presentation sentinel, not a real value: producers must not
+# re-aggregate it and consumers (``viewer.main``) must treat it as "no
+# value". One constant so the two sides cannot drift (#514 pre-mortem).
+DATA_MERGE_SENTINEL = "mixed"
 
 
 def normalize_timeframe(timeframe: str | None) -> str:
@@ -202,9 +305,14 @@ def ensure_path_within_workspace(path: Path) -> Path:
     """Resolve ``path`` and reject anything outside the project workspace.
 
     Guards operator-facing CLI tools against LLM-supplied arguments that
-    escape the repository (python:S8707).
+    escape the repository (python:S8707). The path is resolved first, so a
+    relative value keeps its ``Path.resolve()`` meaning -- relative to the
+    process working directory, as it always has -- and the containment
+    decision is :func:`shared.paths.safe_join`'s. The workspace root itself is
+    accepted because callers name directories as well as files.
     """
     resolved = path.expanduser().resolve()
-    if not resolved.is_relative_to(PROJECT_ROOT):
-        raise ValueError(f"Path escapes the project workspace: {resolved}")
-    return resolved
+    try:
+        return safe_join(PROJECT_ROOT, resolved, allow_absolute=True, allow_base=True)
+    except PathContainmentError as exc:
+        raise ValueError(f"Path escapes the project workspace: {resolved}") from exc

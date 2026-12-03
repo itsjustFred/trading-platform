@@ -20,7 +20,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-import pandas as pd
 from pydantic import ValidationError
 
 from data_tools.auto_download import ensure_backtest_data
@@ -29,20 +28,27 @@ from runner.approval_gate import require_generated_strategy_approval
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import (
     BacktestConfig,
+    native_strategy_parameter_errors,
     resolve_legacy_max_position_kwarg,
     resolve_strategy_parameters,
 )
-from runner.engines.contract import resolve_intrabar_timeframe
+from runner.engines.contract import (
+    default_signal_exit_fill_for_engine,
+    resolve_intrabar_timeframe,
+)
+from runner.engines.registry import get_engine
 from runner.grid_identity import (
     GRID_IDENTITY_KEY,
     cell_identity,
     identity_from_result_meta,
     identity_matches,
 )
+from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
+from shared import ohlcv_store
 from shared.constants import DATA_DIR, GRID_TIMEFRAME_ALIASES, normalize_timeframe
 from shared.database import save_result_to_sqlite
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.models import BacktestResult, StrategyType
 from shared.strategy_registry import detect_strategy_type
 
@@ -220,27 +226,6 @@ def build_cli_command(
     return cmd
 
 
-def get_engine(name: str):
-    """Create an engine adapter without importing runner.cli."""
-    if name == "native":
-        from runner.engines.native_adapter import NativeAdapter
-
-        return NativeAdapter()
-    if name == "vectorbt":
-        from runner.engines.vectorbt_adapter import VectorbtAdapter
-
-        return VectorbtAdapter()
-    if name == "lean":
-        from runner.engines.lean_adapter import LeanAdapter
-
-        return LeanAdapter()
-    if name == "pynecore":
-        from runner.engines.pynecore_adapter import PyneCoreAdapter
-
-        return PyneCoreAdapter()
-    raise ValueError(f"Unknown engine: {name}")
-
-
 def _detect_date_range(symbol: str, timeframe: str, data_dir: str) -> tuple[str, str]:
     """Detect one symbol's covered period, or raise instead of fabricating one.
 
@@ -249,37 +234,27 @@ def _detect_date_range(symbol: str, timeframe: str, data_dir: str) -> tuple[str,
     resolve dates without importing runner.cli; both share the loud-failure
     contract (F19): no fabricated range may ever flow into a backtest.
     """
-    root = Path(data_dir) / "ohlcv" if data_dir else DATA_DIR / "ohlcv"
-    matches = sorted(
-        root.rglob(f"**/{symbol}/{timeframe}.parquet"),
-        key=lambda path: path.as_posix(),
-    )
-    if not matches:
-        matches = sorted(
-            root.rglob(f"**/{symbol}/*.parquet"),
-            key=lambda path: path.as_posix(),
-        )
-    if not matches:
+    data_root = Path(data_dir) if data_dir else DATA_DIR
+    ohlcv_root = ohlcv_store.store_root(data_root)
+    entries = ohlcv_store.list_datasets(data_root, symbol=symbol, timeframe=timeframe)
+    if not entries:
+        # Same fallback as the old scan: any timeframe stored for the symbol.
+        entries = ohlcv_store.list_datasets(data_root, symbol=symbol)
+    if not entries:
         raise ValueError(
-            f"No OHLCV data found for {symbol}/{timeframe} under {root}; "
+            f"No OHLCV data found for {symbol}/{timeframe} under {ohlcv_root}; "
             "refusing to fabricate a backtest date range"
         )
-    df = pd.read_parquet(matches[0])
-    df.columns = [str(c).lower() for c in df.columns]
-    if "timestamp" not in df.columns:
-        # Same contract as runner.cli._detect_date_range: a file without a
-        # readable timestamp column cannot contribute a date range.
+    entry = min(entries, key=lambda item: item.path.as_posix())
+    bounds = ohlcv_store.dataset_bounds(entry)
+    if bounds is None:
+        # Same contract as runner.cli._detect_date_range: a dataset without
+        # readable timestamp bounds cannot contribute a date range.
         raise ValueError(
-            f"OHLCV data for {symbol}/{timeframe} under {root} has no "
-            "timestamp column; refusing to fabricate a backtest date range"
+            f"OHLCV data for {symbol}/{timeframe} under {ohlcv_root} has no "
+            "valid timestamps; refusing to fabricate a backtest date range"
         )
-    ts = pd.to_datetime(df["timestamp"], utc=True, errors="coerce").dropna()
-    if ts.empty:
-        raise ValueError(
-            f"OHLCV data for {symbol}/{timeframe} under {root} has no valid "
-            "timestamps; refusing to fabricate a backtest date range"
-        )
-    return ts.min().strftime("%Y-%m-%d"), ts.max().strftime("%Y-%m-%d")
+    return bounds[0].strftime("%Y-%m-%d"), bounds[1].strftime("%Y-%m-%d")
 
 
 def _resolve_dates_for_equity(
@@ -451,8 +426,8 @@ def _validate_max_workers(max_workers: Any) -> int:
     """Validate the grid fan-out width (C3)."""
     try:
         workers = int(1 if max_workers is None else max_workers)
-    except (TypeError, ValueError):
-        raise ValueError(f"max_workers must be an integer, got {max_workers!r}.")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"max_workers must be an integer, got {max_workers!r}.") from exc
     if workers < 1:
         raise ValueError(f"max_workers must be >= 1, got {workers}.")
     if workers > 64:
@@ -620,6 +595,9 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         modeling_resolution=intrabar_resolution or "open_close",
         data_dir=data_dir,
         parameters=resolved_parameters,
+        # Frozen engines refuse next_open; declare the legacy close fill they
+        # simulate so the persisted meta stays truthful.
+        signal_exit_fill=default_signal_exit_fill_for_engine(request.engine),
     )
     engine_adapter = get_engine(request.engine)
     errors = engine_adapter.validate_config(config)
@@ -640,6 +618,21 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         else {}
     )
     backtest_result.meta.data = {**meta_data, GRID_IDENTITY_KEY: identity}
+    # #130: engines outside the slippage scope record an explicit "not
+    # modeled" note on every cell artifact — the same record `runner.cli
+    # run` writes — never silence. Slippage-capable engines (native)
+    # already recorded their per-symbol models and setdefault keeps them.
+    if request.engine not in SLIPPAGE_CAPABLE_ENGINES:
+        backtest_result.meta.data.setdefault(
+            "slippage",
+            {
+                "models": {},
+                "note": (
+                    f"engine '{request.engine}' does not apply a slippage "
+                    "model (#130 scope: native + signal replay)"
+                ),
+            },
+        )
     # Use the resolved dates for daily equity attachment
     attach_daily_equity(backtest_result, start=start_date, end=end_date)
     merge_canonical_stats(backtest_result)
@@ -649,8 +642,8 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
     if save_sqlite:
         try:
             save_result_to_sqlite(backtest_result)
-        except Exception as exc:
-            logger.warning("Could not persist grid cell to SQLite: %s", exc)
+        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
+            logger.warning("Could not persist grid cell to SQLite: %s", exc, exc_info=True)
 
     return {
         "grid_identity": identity["fingerprint"],
@@ -676,7 +669,7 @@ def run_one_backtest_in_process(request: CellRequest, cell: dict[str, Any] | Non
         result.update({"status": "ok", "returncode": 0})
     except ValidationError as exc:
         result.update({"status": "failed", "returncode": 2, "error": str(exc)})
-    except Exception as exc:
+    except Exception as exc:  # except-kind: loop-survival - failure recorded as a failed row
         result.update({"status": "failed", "returncode": 1, "error": f"{exc}\n{traceback.format_exc()[-4000:]}"})
 
     result["finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -766,6 +759,7 @@ def run_one_backtest(
     try:
         proc = subprocess.run(
             cmd,
+            check=False,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -839,6 +833,18 @@ def write_matrix_csv(output_dir: Path, rows: list[dict[str, Any]]) -> Path:
     return path
 
 
+def _assert_native_strategy_parameters(engine: str, strategy: str, params: dict[str, Any]) -> None:
+    if str(engine).strip().lower() != "native":
+        return
+    # Every grid cell runs with this same ``params`` dict (cells differ only by
+    # symbol/timeframe — there is no per-cell parameter sweep), so checking it
+    # once here refuses a trailing-stop request up front for the whole grid.
+    # ``NativeAdapter.run`` repeats the check per cell as a backstop.
+    parameter_errors = native_strategy_parameter_errors(strategy, params)
+    if parameter_errors:
+        raise ValueError("; ".join(parameter_errors))
+
+
 def run_backtest_grid(
     *,
     strategy: str,
@@ -846,7 +852,7 @@ def run_backtest_grid(
     timeframes: list[str] | None = None,
     start: str = GRID_START,
     end: str = "",
-    engine: str = "vectorbt",
+    engine: str = "native",
     capital: float = 100_000.0,
     risk_pct: float | None = 0.01,
     max_position_exposure_pct: float | None = None,
@@ -886,6 +892,11 @@ def run_backtest_grid(
     output_dir = output_dir or DEFAULT_OUTPUT_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
     params = dict(params or {})
+    # #130: an engine outside the slippage scope must refuse a declared
+    # model up front rather than run every cell gross while the user
+    # believes slippage was applied.
+    assert_slippage_supported(engine, params)
+    _assert_native_strategy_parameters(engine, strategy, params)
 
     summary: dict[str, Any] = {
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -947,7 +958,7 @@ def run_backtest_grid(
             for future in as_completed(futures):
                 try:
                     rows.append(future.result())
-                except Exception as exc:
+                except Exception as exc:  # except-kind: loop-survival - becomes a failed row
                     rows.append(
                         {
                             "status": "failed",
@@ -979,7 +990,7 @@ def main() -> None:
     parser.add_argument("--timeframes", default=",".join(GRID_TIMEFRAMES), help="Comma-separated timeframes")
     parser.add_argument("--start", default=GRID_START, help="Start date, default 2020-01-01")
     parser.add_argument("--end", default="", help="End date, empty lets runner.cli auto-detect")
-    parser.add_argument("--engine", default="vectorbt", help="Backtest engine")
+    parser.add_argument("--engine", default="native", help="Backtest engine")
     parser.add_argument("--capital", type=float, default=100_000.0, help="Initial capital")
     parser.add_argument("--risk-pct", type=float, default=0.01, help="Risk per trade, e.g. 0.01")
     # Sizing flags (Cleanup 16-E semantics): the canonical
@@ -1012,6 +1023,7 @@ def main() -> None:
     parser.add_argument("--subprocess", action="store_true", help="Run each grid cell via runner.cli subprocess instead of in-process")
     parser.add_argument("--skip-sqlite", action="store_true", help="Do not persist grid cells to SQLite")
     args = parser.parse_args()
+    ensure_log_dir()
 
     summary = run_backtest_grid(
         strategy=args.strategy,

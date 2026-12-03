@@ -15,11 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from data_tools.catalog_builder import build_catalog, merge_ohlcv_entries, parse_ohlcv_path
+from data_tools.catalog_builder import build_catalog, merge_ohlcv_entries
 from data_tools.file_fingerprint import fingerprint_matches
 from data_tools.path_safety import ensure_dataset_path_within
 from shared.constants import DATA_DIR
 from shared.logging import get_logger
+from shared.ohlcv_store import list_datasets
 
 logger = get_logger("data_tools.cache")
 
@@ -227,15 +228,14 @@ def _catalog_matches_disk(payload: dict[str, Any], data_dir: Path) -> bool:
         return True
 
     actual_paths: set[str] = set()
-    if ohlcv_root.exists():
-        for path in ohlcv_root.rglob("*.parquet"):
+    for dataset in list_datasets(data_dir):
+        for path in dataset.segments or (dataset.path,):
             try:
                 ensure_dataset_path_within(ohlcv_root, path)
             except ValueError:
                 continue
-            if parse_ohlcv_path(path, ohlcv_root) is None or not path.is_file():
-                continue
-            actual_paths.add(str(path.resolve(strict=False)))
+            if path.is_file():
+                actual_paths.add(str(path.resolve(strict=False)))
     return actual_paths == expected_paths
 
 
@@ -363,6 +363,36 @@ def get_catalog(
     return deepcopy(catalog)
 
 
+def peek_catalog_ohlcv_entries(
+    data_dir: Path | str | None = None,
+) -> list[dict[str, Any]] | None:
+    """Catalog OHLCV entries without ever triggering a catalog build.
+
+    Returns ``None`` when no usable catalog is already in memory or on disk —
+    callers (the viewer data listing) then fall back to the manifest store
+    scan, which is manifest-driven and does not need the full catalog
+    (fundamentals, universes, per-file parquet summaries). Building the
+    catalog on a read path costs seconds-to-minutes on large stores.
+    """
+    key = _cache_key(data_dir, False)
+    root = Path(key[0])
+
+    cached_catalog = _fresh_cached_catalog(key, root)
+    if cached_catalog is not None:
+        entries = cached_catalog.get("ohlcv", [])
+        return deepcopy(entries) if isinstance(entries, list) else None
+
+    catalog = _load_catalog_from_disk(root, include_validation=False)
+    if catalog is None:
+        return None
+    catalog = _normalize_catalog_payload(catalog, root)
+    with _CACHE_LOCK:
+        _CATALOG_CACHE.setdefault(key, catalog)
+        _OVERVIEW_CACHE.setdefault(key, _build_overview_metadata(catalog))
+    entries = catalog.get("ohlcv", [])
+    return deepcopy(entries) if isinstance(entries, list) else None
+
+
 def get_catalog_ohlcv_entries(
     data_dir: Path | str | None = None,
     *,
@@ -482,6 +512,7 @@ __all__ = [
     "get_catalog",
     "get_catalog_ohlcv_entries",
     "get_overview_metadata",
+    "peek_catalog_ohlcv_entries",
     "invalidate_cache",
     "invalidate_after_download",
     "invalidate_after_resample",

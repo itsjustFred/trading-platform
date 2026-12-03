@@ -24,23 +24,36 @@ with different semantics. It does not unify the three execution-timing models
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+import math
 from typing import Any, Mapping
 
 import pandas as pd
 
 from shared.models import VALID_TIMEFRAMES
+from shared.ohlcv_store import (
+    apply_date_filter,
+    normalize_ohlcv_frame,
+    parse_date_bound,
+)
 
 __all__ = [
     "apply_date_filter",
     "flag_missing_intrabar",
+    "normalize_ohlcv_frame",
     "parse_date_bound",
+    "resolve_protective_exit",
     "resolve_same_bar_exit",
-    "select_ohlcv_path",
-    "ohlcv_path_metadata",
     "normalize_intrabar_resolution",
     "resolve_intrabar_timeframe",
+    "normalize_exit_order_type",
+    "exit_order_type_is_present",
+    "usable_exit_price",
+    "exit_level_disposition",
+    "EXIT_LEVEL_IN_RANGE",
+    "EXIT_LEVEL_GAPPED",
+    "EXIT_LEVEL_UNREACHABLE",
+    "EXIT_ORDER_TYPE_MARKET",
+    "EXIT_ORDER_TYPE_LEVEL",
     "EngineStatsKeys",
     "TIMEFRAME_ORDER",
     "ONE_LOWER_SPELLINGS",
@@ -127,181 +140,137 @@ def resolve_intrabar_timeframe(base_timeframe: str, intrabar_resolution: str | N
     return normalized
 
 
-# ─── Date filter convention (F9) ────────────────────────────────────────────
+# ─── Explicit exit order type ───────────────────────────────────────────────
+
+#: ``exit_order_type`` spellings for signal exits. ``"market"`` fills at the
+#: signal-exit convention price (see ``signal_exit_fill``); ``"level"`` fills
+#: at the strategy's ``exit_price``.
+EXIT_ORDER_TYPE_MARKET = "market"
+EXIT_ORDER_TYPE_LEVEL = "level"
 
 
-def parse_date_bound(value: str, *, is_end: bool) -> pd.Timestamp:
-    """Parse a ``start_date``/``end_date`` value into an inclusive filter bound.
+def normalize_exit_order_type(value: Any) -> str | None:
+    """Canonical ``exit_order_type`` for one exit signal, or ``None``.
 
-    Decision Record (Cleanup 16-A, 2026-08-31): a date-only end boundary is
-    inclusive of the full day. Concretely:
-
-    - ``"2024-01-15"`` as a start bound → ``2024-01-15T00:00:00Z``;
-    - ``"2024-01-15"`` as an end bound → ``2024-01-15T23:59:59.999999Z``;
-    - a value carrying a time component (``"2024-01-15T14:30:00Z"``) is used
-      as-is; naive timestamps are interpreted as UTC.
-
-    Raises:
-        ValueError: If ``value`` is empty or not parseable as a timestamp.
+    Only the exact spellings ``market``/``level`` (case-insensitive, stripped)
+    are recognized. A missing/NA cell AND an unrecognized spelling both yield
+    ``None`` — callers distinguish them with :func:`exit_order_type_is_present`
+    to warn on typos while still applying the documented legacy fallback.
     """
-    raw = str(value or "").strip()
-    if not raw:
-        raise ValueError("Date filter value cannot be empty")
-
-    normalized = raw.replace("Z", "+00:00")
+    if value is None:
+        return None
     try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError as exc:
-        raise ValueError(f"Invalid date filter value: {value!r}") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    if is_end and "T" not in raw and ":" not in raw:
-        parsed = parsed + timedelta(days=1) - timedelta(microseconds=1)
-    return pd.Timestamp(parsed)
+        if bool(pd.isna(value)):
+            return None
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip().lower()
+    if text in {EXIT_ORDER_TYPE_MARKET, EXIT_ORDER_TYPE_LEVEL}:
+        return text
+    return None
 
 
-def apply_date_filter(
-    frame: pd.DataFrame,
-    *,
-    start: str | None,
-    end: str | None,
-    timestamp_column: str = "timestamp",
-) -> pd.DataFrame:
-    """Filter ``frame`` to the inclusive [start, end] window (see F9 above).
-
-    Empty/None bounds are treated as unbounded on that side. The frame must
-    carry a UTC-convertible ``timestamp`` column.
-
-    This must be the ONLY date filter applied to the frame. A caller that
-    pre-filters with a bare-date string comparison (``df[df["timestamp"] <=
-    end_date]``) truncates at midnight and reintroduces the F9 end-day
-    truncation bug before this helper ever sees the data.
-    """
-    if start:
-        frame = frame[
-            frame[timestamp_column] >= parse_date_bound(start, is_end=False)
-        ]
-    if end:
-        frame = frame[
-            frame[timestamp_column] <= parse_date_bound(end, is_end=True)
-        ]
-    return frame
-
-
-def ohlcv_path_metadata(path: str | Path) -> dict[str, str]:
-    """Split the documented OHLCV layout into source / asset class / region.
-
-    The layout is ``ohlcv/{source}/{asset_class}/[{region}/]{symbol}/
-    {timeframe}.parquet`` (docs/DATA_SOURCES.md), so the region is the
-    *optional* third element and only exists in the five-element form. The
-    four-element form has the symbol in that slot, so requiring five elements
-    is what keeps a symbol from being reported as a region -- which mattered
-    because :func:`select_ohlcv_path` matches a requested ``data_source``
-    against every value here, so a mislabelled region let a symbol string
-    select data.
-    """
-    resolved = Path(path)
-    parts = list(resolved.parts)
+def exit_order_type_is_present(value: Any) -> bool:
+    """True when the raw cell carries a non-empty value (recognized or not)."""
+    if value is None:
+        return False
     try:
-        root_index = next(
-            index for index, part in enumerate(parts) if part.lower() == "ohlcv"
-        )
-    except StopIteration:
-        return {"source": "", "asset_class": "", "region": ""}
-    tail = parts[root_index + 1 :]
-    source = tail[0].lower() if len(tail) >= 1 else ""
-    asset_class = tail[1].lower() if len(tail) >= 2 else ""
-    # 5 = source/asset_class/region/symbol/timeframe.parquet. Anything shorter
-    # has no region, and tail[2] is the symbol or the timeframe file itself.
-    region = tail[2].lower() if len(tail) >= 5 else ""
-    return {"source": source, "asset_class": asset_class, "region": region}
+        if bool(pd.isna(value)):
+            return False
+    except (TypeError, ValueError):
+        return True
+    return str(value).strip() != ""
 
 
-def select_ohlcv_path(
-    data_root: str | Path,
-    symbol: str,
-    timeframe: str,
+def usable_exit_price(value: Any) -> float | None:
+    """A positive finite ``exit_price``, or ``None`` when unusable."""
+    if value is None:
+        return None
+    try:
+        if bool(pd.isna(value)):
+            return None
+    except (TypeError, ValueError):
+        return None
+    try:
+        price = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+    return price
+
+
+#: ``exit_level_disposition`` outcomes for a level exit against the exit
+#: bar's traded range (see :func:`exit_level_disposition`).
+EXIT_LEVEL_IN_RANGE = "in_range"
+EXIT_LEVEL_GAPPED = "gapped"
+EXIT_LEVEL_UNREACHABLE = "unreachable"
+
+
+def exit_level_disposition(
     *,
-    data_source: str = "",
-) -> tuple[Path | None, list[Path]]:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = str(timeframe or "").strip().lower()
-    root = Path(data_root) / "ohlcv"
-    candidates = sorted(
-        root.rglob(f"**/{normalized_symbol}/{normalized_timeframe}.parquet")
+    direction: str,
+    level: float,
+    high: Any,
+    low: Any,
+) -> str:
+    """Classify a ``level`` exit against the exit bar's traded range.
+
+    A ``level`` exit is a resting limit order priced at ``level``. Against
+    the bar's traded ``[low, high]`` range (the ASK range for a SHORT exit
+    when ask-side data is enabled — callers supply the relevant extremes):
+
+    - :data:`EXIT_LEVEL_IN_RANGE` — ``low <= level <= high``: the bar traded
+      through the level, so the resting order fills AT the level.
+    - :data:`EXIT_LEVEL_GAPPED` — the level sits beyond the bar on the
+      *marketable* side (below ``low`` for a LONG exit, above ``high`` for a
+      SHORT exit): the order was immediately marketable, so under the
+      gap-through-level convention it fills at the bar's OPEN — never at a
+      price worse than the open for the strategy, and flagged
+      ``meta["exit_level_gapped"]``.
+    - :data:`EXIT_LEVEL_UNREACHABLE` — the level sits beyond the bar on the
+      *untraded* side (above ``high`` for a LONG exit, below ``low`` for a
+      SHORT exit): the order could never have filled. Callers fall back to
+      the market fill, warn once and flag the trade
+      ``meta["exit_level_unreachable"]`` — filling at the level anyway
+      would book a fantasy price.
+
+    Missing, non-finite or inverted (``low > high``) bar extremes fail
+    closed (``unreachable``).
+
+    ``level`` has limit-order semantics: an untraded-side level is
+    "unreachable" and callers fall back to the market fill. A strategy
+    whose ``exit_price`` is really a *stop* (e.g. a sell stop above the
+    whole bar after a gap down) should use the ``stop_loss`` legs
+    instead. Protective stop/TP legs fill AT their level whenever the
+    bar trades through them — including a gap-through bar, which still
+    fills at the level today (gap → open for protective exits is the
+    still-open #208 work, not current behaviour). That per-bar
+    trigger/fill-at-level behaviour is what a ``level`` exit — which
+    only exists on its signal bar and deliberately does not reproduce
+    it — cannot express.
+    ``direction`` must be exactly ``"LONG"`` or ``"SHORT"`` — an unknown
+    direction would invert the classification, so it raises ``ValueError``
+    like :func:`resolve_same_bar_exit`.
+    """
+    if direction not in ("LONG", "SHORT"):
+        raise ValueError(f"direction must be 'LONG' or 'SHORT', got {direction!r}")
+    try:
+        hi = float(high)
+        lo = float(low)
+    except (TypeError, ValueError, OverflowError):
+        return EXIT_LEVEL_UNREACHABLE
+    if not (math.isfinite(hi) and math.isfinite(lo)):
+        return EXIT_LEVEL_UNREACHABLE
+    if lo > hi:
+        # An inverted range is not a traded range at all: fail closed.
+        return EXIT_LEVEL_UNREACHABLE
+    if lo <= level <= hi:
+        return EXIT_LEVEL_IN_RANGE
+    marketable = (direction == "LONG" and level < lo) or (
+        direction == "SHORT" and level > hi
     )
-    if not candidates:
-        return None, []
-    requested_source = str(data_source or "").strip().lower()
-    if requested_source:
-        candidates = [
-            path
-            for path in candidates
-            if requested_source
-            in {
-                value
-                for value in ohlcv_path_metadata(path).values()
-                if value
-            }
-        ]
-        if not candidates:
-            raise ValueError(
-                f"No OHLCV candidate for {normalized_symbol}/{normalized_timeframe} "
-                f"matches data_source={data_source!r}"
-            )
-
-    metal_symbols = {"XAUUSD", "XAGUSD", "XAUEUR", "XAGEUR", "XAUGBP", "XAGGBP"}
-
-    def rank(path: Path) -> tuple[int, int, str]:
-        metadata = ohlcv_path_metadata(path)
-        asset_class = metadata["asset_class"]
-        if normalized_symbol in metal_symbols:
-            asset_rank = 0 if asset_class == "metals" else 1
-        elif len(normalized_symbol) == 6 and normalized_symbol.isalpha():
-            asset_rank = 0 if asset_class == "forex" else 1
-        else:
-            asset_rank = 0 if asset_class in {"equity", "equities", "stocks"} else 1
-        source_rank = {
-            "huggingface": 0,
-            "dukascopy": 1,
-            "yfinance": 2,
-            "alpaca": 3,
-        }.get(metadata["source"], 4)
-        return asset_rank, source_rank, str(path)
-
-    return min(candidates, key=rank), candidates
-
-
-# ─── OHLCV column normalization (bid_/ask_-prefixed feeds) ─────────────────
-
-
-def normalize_ohlcv_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    """Fill canonical ``open/high/low/close/volume`` from ``bid_*`` columns.
-
-    In-memory counterpart of
-    ``data_tools.download_grid_market_data.normalize_ohlcv_columns``
-    (which rewrites parquet files and drops non-OHLCV columns -- unsuitable
-    here because ``ask_*``/spread columns must survive for ask-side stop
-    monitoring). Dukascopy index/energy feeds store ``bid_open/bid_high/...``
-    (plus ``ask_*``) instead of, or alongside all-NaN, plain OHLC. Missing
-    values are filled per-value from the ``bid_`` counterpart (the bid side
-    is the conservative, MT5-chart equivalent series); existing non-null
-    canonical values always win. All other columns pass through untouched.
-
-    C-1: this helper is NON-MUTATING — it works on a copy and returns it.
-    Callers must use the return value; the input frame is never modified
-    in place.
-    """
-    frame = frame.copy()
-    for canonical in ("open", "high", "low", "close", "volume"):
-        bid_col = f"bid_{canonical}"
-        if bid_col not in frame.columns:
-            continue
-        if canonical not in frame.columns:
-            frame[canonical] = frame[bid_col].to_numpy()
-        else:
-            frame[canonical] = frame[canonical].fillna(frame[bid_col])
-    return frame
+    return EXIT_LEVEL_GAPPED if marketable else EXIT_LEVEL_UNREACHABLE
 
 
 # ─── Same-bar stop / take-profit priority (F8) ──────────────────────────────
@@ -354,6 +323,165 @@ def resolve_same_bar_exit(
     return None
 
 
+#: Accepted ``BacktestConfig.signal_exit_fill`` spellings.
+#:
+#: ``next_open`` (default, owner decision 2026-11-13): a signal exit produced on
+#: bar *N* fills at bar *N+1*'s open — exactly like market entries.
+#: ``close`` is an explicit legacy opt-in that fills on the SIGNAL bar itself
+#: (its close).
+#:
+#: ``open`` (fill at the OPEN of the signal bar) was REMOVED (issue #153): a
+#: signal exit computed from bar *N* (its close, high/low, an indicator) cannot
+#: be filled at bar *N*'s open - that price predates the information, a silent
+#: lookahead. Its only legitimate use (MT5 clock exits) is served by raising the
+#: signal one bar early under the default ``next_open``.
+SIGNAL_EXIT_FILL_NEXT_OPEN = "next_open"
+SIGNAL_EXIT_FILL_VALUES = frozenset({SIGNAL_EXIT_FILL_NEXT_OPEN, "close"})
+REMOVED_SIGNAL_EXIT_FILL_OPEN = "open"
+
+
+def normalize_signal_exit_fill(value: Any) -> str:
+    """Return the canonical ``signal_exit_fill`` or raise ``ValueError`` loudly.
+
+    The single gate for every engine (native, pynecore) and for
+    ``BacktestConfig``: unknown spellings and the removed ``open`` mode fail the
+    run instead of silently falling through to another fill convention.
+    """
+    normalized = str(value or "").strip().lower()
+    if normalized == REMOVED_SIGNAL_EXIT_FILL_OPEN:
+        raise ValueError(
+            "signal_exit_fill='open' was removed (issue #153): it fills a signal exit "
+            "at the OPEN of the bar the exit was computed from, a lookahead for any "
+            "exit derived from that bar. Use the default 'next_open'; for a "
+            "clock-scheduled exit (MT5 time exit) raise the signal one bar early so "
+            "the next bar's open is the intended exit minute (see "
+            "docs/cross-engine-backtest-contract.md)."
+        )
+    if normalized not in SIGNAL_EXIT_FILL_VALUES:
+        raise ValueError(
+            f"Invalid signal_exit_fill {value!r}, must be 'next_open' or 'close'"
+        )
+    return normalized
+
+#: Engines that do not simulate the platform's ``next_open`` signal-exit
+#: convention and REFUSE a ``next_open`` config (fail loud, not warn-and-run),
+#: so entry points that select one of these engines must declare the legacy
+#: ``close`` fill explicitly — the fill the engine actually simulates is then
+#: what the persisted meta records. ``lean`` covers the LEAN *run* path only:
+#: its fills come from LEAN itself, and the imported result records
+#: ``signal_exit_fill`` as unset ("not modelled by this platform") — see
+#: ``runner.converters.lean_converter``.
+FROZEN_SIGNAL_EXIT_ENGINES = frozenset({"pynecore", "lean"})
+
+
+def default_signal_exit_fill_for_engine(engine_name: str) -> str:
+    """The ``signal_exit_fill`` to declare when the caller did not choose one.
+
+    ``next_open`` on native (and any engine without a frozen guard); the
+    legacy ``close`` signal-bar fill on the frozen bar engines and on the
+    LEAN run path, matching the semantics they have always simulated. For
+    LEAN this is only the declared config value — the persisted result meta
+    records ``signal_exit_fill`` as unset because LEAN's own fill model is
+    not a platform convention.
+    """
+    if str(engine_name or "").strip().lower() in FROZEN_SIGNAL_EXIT_ENGINES:
+        return "close"
+    return SIGNAL_EXIT_FILL_NEXT_OPEN
+
+
+def level_gapped_at_open(
+    *,
+    direction: str,
+    kind: str,
+    level: float,
+    bar_open: float,
+) -> bool:
+    """True when a bar OPENS already beyond a protective level.
+
+    Owner decision 2026-11-13 (realism / MT5 + live-broker parity): a gap
+    through a stop-loss or take-profit fills at the bar's **open** — the
+    price actually available — never at the level the market skipped.
+
+    ``kind`` is ``"stop"`` or ``"tp"``. LONG stop: ``open <= level``; LONG
+    take-profit: ``open >= level``; SHORT mirrored. An open exactly AT the
+    level counts as a gap (the fill price is the same either way).
+    """
+    if direction not in ("LONG", "SHORT"):
+        raise ValueError(f"direction must be 'LONG' or 'SHORT', got {direction!r}")
+    if kind not in ("stop", "tp"):
+        raise ValueError(f"kind must be 'stop' or 'tp', got {kind!r}")
+    adverse_side_is_below = (direction == "LONG") == (kind == "stop")
+    if adverse_side_is_below:
+        return bar_open <= level
+    return bar_open >= level
+
+
+def level_fill_price(
+    *,
+    direction: str,
+    kind: str,
+    level: float,
+    bar_open: float,
+) -> float:
+    """Fill price of a protective level on a bar: the open on a gap, else the level.
+
+    Intrabar touches (the bar opens on the safe side and trades through the
+    level later) keep filling at the level; a bar that opens beyond the level
+    fills at its open. See :func:`level_gapped_at_open`.
+    """
+    if level_gapped_at_open(direction=direction, kind=kind, level=level, bar_open=bar_open):
+        return float(bar_open)
+    return float(level)
+
+
+def resolve_protective_exit(
+    *,
+    direction: str,
+    bar_open: float | None,
+    high: float,
+    low: float,
+    stop_price: float | None,
+    take_profit_price: float | None,
+    allow_gap: bool = True,
+) -> tuple[str | None, bool]:
+    """Classify one bar/step into ``(kind, gapped)`` with the gap checked FIRST.
+
+    Owner decision 2026-11-13: the open is the first event of a bar, so a bar
+    that opens beyond a protective level exits on that level at the open and
+    beats any later same-bar touch of the other level (a favourable gap
+    through the target is a target exit even when the bar later trades
+    through the stop). Order — the order #208 ports to native
+    ``TradeEngine._check_stops`` (which has no gap check on main yet): gap
+    through the stop, gap through the target, then the range-based
+    :func:`resolve_same_bar_exit` (stop-first tie-break).
+
+    ``bar_open`` is the open on the side the exits trigger on (the ask open
+    for an ask-triggered SHORT). ``allow_gap`` is False on the bar/step the
+    position was opened at: it cannot have been gapped through. Returns
+    ``(None, False)`` when neither level is hit.
+    """
+    if allow_gap and bar_open is not None and not pd.isna(bar_open):
+        if stop_price is not None and level_gapped_at_open(
+            direction=direction, kind="stop", level=float(stop_price), bar_open=float(bar_open)
+        ):
+            return "stop", True
+        if take_profit_price is not None and level_gapped_at_open(
+            direction=direction,
+            kind="tp",
+            level=float(take_profit_price),
+            bar_open=float(bar_open),
+        ):
+            return "tp", True
+    kind = resolve_same_bar_exit(
+        direction=direction,
+        high=high,
+        low=low,
+        stop_price=stop_price,
+        take_profit_price=take_profit_price,
+    )
+    return kind, False
+
+
 def flag_missing_intrabar(
     *,
     intrabar_resolution: str | None,
@@ -394,6 +522,16 @@ def flag_missing_intrabar(
         "intrabar_available": intrabar_coverage,
         "reason": reason,
     }
+
+
+# ─── Pending-entry stats keys (#525/#528) ───────────────────────────────────
+#
+# ``TradeEngine`` produces these on ``result.stats`` and ``NativeAdapter``
+# re-publishes them summed across symbols; the names live here once so a
+# rename on either side cannot silently zero the counts.
+PENDING_ENTRY_ORDERS_KEY = "pending_entry_orders"
+PENDING_ENTRY_FILL_BAR_FALLBACK_KEY = "pending_entry_fill_bar_fallback"
+PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 
 
 # ─── Stats key set (F5) ─────────────────────────────────────────────────────
@@ -460,6 +598,8 @@ class EngineStatsKeys:
         collision; the engine value under a canonical name is dropped.
         """
         merged: dict[str, Any] = dict(engine_specific or {})
-        for key, value in (canonical or {}).items():
-            merged[key] = value
+        # `dict.update` is the same operation as the per-item loop it replaces, and
+        # it keeps the precedence the docstring promises: canonical wins on a
+        # collision, the engine value under a canonical name is dropped.
+        merged.update(canonical or {})
         return merged

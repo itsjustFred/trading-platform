@@ -28,6 +28,9 @@ Thumbs.db
 .commandcode/
 .claude/worktrees/
 .claude/settings.json
+# ...except the project hook config: the PreToolUse guard in
+# scripts/agents/guard_shell.py must be shared, not per-machine local state.
+!.claude/settings.json
 .claude/settings.local.json
 CLAUDE.local.md
 .codex/
@@ -36,8 +39,8 @@ CLAUDE.local.md
 .cursor/
 .aider*
 .qodo/
-.pi/tau-instances/
-~/.pi/tau-instances/
+.pi/
+~/.pi/
 .playwright-mcp
 
 # Secrets / Environment (.env.example erlaubt)
@@ -61,6 +64,16 @@ logs/
 !tests/fixtures/*.csv
 !tests/fixtures/validation/quantconnect-reference/*.csv
 !tests/fixtures/*.json
+# The differential real-data slice is downloaded, not committed: the repo is public and
+# vendor market data is licensed to be queried, not redistributed through a cloneable
+# history. Listed *below* the negations above (later rules win) so a local copy produced
+# by `python -m scripts.fetch_differential_slice` cannot be committed by accident.
+tests/fixtures/differential/eurusd_15m_slice.csv
+
+# Committed parity fixtures: small (<1 MB each) trade lists the native engine is asserted
+# against (docs/reports/parity-reference-libraries.md). Market *data* stays out of the repo.
+!tests/parity/fixtures/*.csv
+!tests/parity/fixtures/*.json
 
 # Node
 node_modules/
@@ -72,6 +85,7 @@ frontend/public/matrix-grid-overview.json
 # Cache / temp
 .pytest_cache/
 .ruff_cache/
+/.cache/
 temp/
 tmp/
 

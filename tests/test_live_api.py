@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from live_runner.broker_order_conflicts import CONFLICT_SCAN_LIMIT
 from shared.models import (
     LiveAccount,
     LiveAccountConfig,
@@ -49,6 +50,23 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
         balance=10_000.0,
         equity=10_010.0,
     )
+    execution_row = {
+        "signal_id": signal_id,
+        "execution_id": "22222222-2222-2222-2222-222222222222",
+        "deployment_id": deployment_id,
+        "symbol": "AAPL",
+        "action": "buy",
+        "theoretical_price": 100.0,
+        "actual_price": 100.25,
+        "slippage": 0.25,
+        "slippage_bps": 25.0,
+        "filled_qty": 1.0,
+        "commission": 0.01,
+        "signal_timestamp": datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        "execution_timestamp": datetime(2026, 1, 1, 12, 0, 2, tzinfo=timezone.utc),
+        "broker_order_id": "broker-123",
+        "signal_metadata": {"qty": 1},
+    }
 
     monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
     # Creating a deployment now requires a KNOWN account: the endpoint refuses an
@@ -78,31 +96,11 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: accounts)
     monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: deployments)
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer_main_module.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (
             [balance] if _account_id == account_id else [],
-            [
-                {
-                    "signal_id": signal_id,
-                    "execution_id": "22222222-2222-2222-2222-222222222222",
-                    "deployment_id": deployment_id,
-                    "symbol": "AAPL",
-                    "action": "buy",
-                    "theoretical_price": 100.0,
-                    "actual_price": 100.25,
-                    "slippage": 0.25,
-                    "slippage_bps": 25.0,
-                    "filled_qty": 1.0,
-                    "commission": 0.01,
-                    "signal_timestamp": datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
-                    "execution_timestamp": datetime(2026, 1, 1, 12, 0, 2, tzinfo=timezone.utc),
-                    "broker_order_id": "broker-123",
-                    "signal_metadata": {"qty": 1},
-                }
-            ]
-            if _account_id == account_id
-            else [],
+            [execution_row] if _account_id == account_id else [],
         ),
     )
     monkeypatch.setattr(
@@ -114,25 +112,7 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
     monkeypatch.setattr(
         viewer_main_module,
         "list_live_signal_executions_for_deployments",
-        lambda _deployment_ids: [
-            {
-                "signal_id": signal_id,
-                "execution_id": "22222222-2222-2222-2222-222222222222",
-                "deployment_id": deployment_id,
-                "symbol": "AAPL",
-                "action": "buy",
-                "theoretical_price": 100.0,
-                "actual_price": 100.25,
-                "slippage": 0.25,
-                "slippage_bps": 25.0,
-                "filled_qty": 1.0,
-                "commission": 0.01,
-                "signal_timestamp": datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
-                "execution_timestamp": datetime(2026, 1, 1, 12, 0, 2, tzinfo=timezone.utc),
-                "broker_order_id": "broker-123",
-                "signal_metadata": {"qty": 1},
-            }
-        ],
+        lambda _deployment_ids: [execution_row],
     )
     monkeypatch.setattr(
         viewer_main_module,
@@ -140,7 +120,7 @@ def test_live_endpoints_return_expected_payloads(monkeypatch, isolated_db):
         lambda _account_id, _deployments: [_account_id, deployment_id],
     )
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer_main_module.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (
             [balance],
@@ -237,10 +217,10 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
         "symbol_filter": ["AAPL", "MSFT"],
         "timeframe": "1h",
         "status": "ACTIVE",
-        "signal_source_type": "discord",
+        "signal_source_type": "internal",
         "signal_source_id": "RAMJET",
-        "signal_source": "discord",
-        "signal_config": {"channel_id": "1431465140905185452", "wait_candle_close": True},
+        "signal_source": "internal",
+        "signal_config": {"wait_candle_close": True},
     }
 
     monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
@@ -348,11 +328,11 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
             "account_id": account_id,
             "symbols": ["AAPL", "MSFT"],
             "timeframe": "1h",
-            "signal_source_type": "discord",
+            "signal_source_type": "internal",
             "signal_source_id": "RAMJET",
             "symbol_filter": ["AAPL", "MSFT"],
-            "signal_source": "discord",
-            "signal_config": {"channel_id": "1431465140905185452", "wait_candle_close": True},
+            "signal_source": "internal",
+            "signal_config": {"wait_candle_close": True},
             "settings": {"risk_per_trade_pct": 0.01},
         },
     )
@@ -360,11 +340,10 @@ def test_live_deployments_crud_endpoints(monkeypatch, isolated_db):
     created = create_resp.json()
     assert created["id"] == deployment_id
     assert created["status"] == "ACTIVE"
-    assert created["signal_source_type"] == "discord"
-    assert created["signal_source_id"] == "RAMJET"
-    assert created["symbol_filter"] == ["AAPL", "MSFT"]
-    assert created["signal_source"] == "discord"
-    assert created["signal_config"]["channel_id"] == "1431465140905185452"
+    assert created["signal_source_type"] == "internal"
+    # symbol_filter was a Discord dispatch concept; internal deployments carry none.
+    assert created["symbol_filter"] == []
+    assert created["signal_source"] == "internal"
     assert created["settings"]["risk_per_trade_pct"] == 0.01
 
     update_resp = client.put(
@@ -401,6 +380,40 @@ def test_live_deployments_returns_empty_array(monkeypatch):
     assert response.json() == []
 
 
+def test_live_deployments_expose_the_entries_halt_marker(monkeypatch):
+    import viewer.main as viewer_main_module
+
+    deployment = LiveDeploymentConfig(
+        id="66666666-6666-6666-6666-666666666666",
+        strategy_name="halted_strategy",
+        account_id="acct-halt",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="ACTIVE",
+        signal_source="internal",
+        signal_config={},
+        settings={
+            "broker_reconciliation_entries_halted": {
+                "by": "broker_reconciliation",
+                "at": "2026-11-21T12:00:00+00:00",
+                "account_id": "acct-halt",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        viewer_main_module, "list_live_deployments", lambda: [deployment]
+    )
+
+    response = TestClient(viewer_main_module.app).get("/api/live/deployments")
+
+    assert response.status_code == 200
+    payload = response.json()[0]
+    assert payload["status"] == "ACTIVE"
+    assert payload["entries_halted"] is True
+    assert payload["entries_halted_by"] == "broker_reconciliation"
+    assert payload["entries_halted_at"] == "2026-11-21T12:00:00+00:00"
+
+
 def test_live_dashboard_endpoint_returns_telemetry(monkeypatch):
     import viewer.main as viewer_main_module
 
@@ -418,8 +431,8 @@ def test_live_dashboard_endpoint_returns_telemetry(monkeypatch):
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
     monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
     monkeypatch.setattr(
-        viewer_main_module,
-        "_live_account_stats_payload",
+        viewer_main_module.live_stats,
+        "live_account_stats_payload",
         lambda _account_id: {
             "account_id": _account_id,
             "current_equity": 10000.0,
@@ -442,6 +455,589 @@ def test_live_dashboard_endpoint_returns_telemetry(monkeypatch):
     assert payload["capital"]["total_equity"] == 10000.0
     assert payload["active_strategies"][0]["strategy_name"] == "live_strategy"
     assert payload["active_strategies"][0]["capital_allocation"] == 1.0
+
+
+def test_live_dashboard_passes_account_id_to_stats(monkeypatch):
+    import viewer.main as viewer_main_module
+
+    account = LiveAccountConfig(id="acct-1", broker="alpaca", name="Account One")
+    deployment = LiveDeploymentConfig(
+        id="55555555-5555-5555-5555-555555555555",
+        strategy_name="live_strategy",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="ACTIVE",
+    )
+    seen_account_ids: list[object] = []
+
+    def _stats(account_id):
+        seen_account_ids.append(account_id)
+        return {
+            "account_id": account_id,
+            "current_equity": 10000.0,
+            "current_balance": 9900.0,
+            "total_trades": 0,
+            "total_pnl": 0.0,
+        }
+
+    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
+    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
+    monkeypatch.setattr(
+        viewer_main_module.live_stats, "live_account_stats_payload", _stats
+    )
+
+    async def _fake_trades(_account_id):
+        return {"account_id": _account_id, "deployment_ids": [], "trades": []}
+
+    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _fake_trades)
+
+    response = TestClient(viewer_main_module.app).get("/api/live/dashboard")
+
+    assert response.status_code == 200
+    assert seen_account_ids == ["acct-1"]
+
+
+def _dashboard_fixture(monkeypatch, viewer_main_module, deployment) -> None:
+    """The stubs `get_live_dashboard` needs, so a conflict read is the only variable."""
+    account = LiveAccountConfig(id=str(deployment.account_id), broker="alpaca", name="acct")
+    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
+    monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
+    monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [deployment])
+    monkeypatch.setattr(
+        viewer_main_module.live_stats,
+        "live_account_stats_payload",
+        lambda _account_id: {
+            "account_id": _account_id,
+            "current_equity": 10000.0,
+            "current_balance": 9900.0,
+            "total_trades": 1,
+            "total_pnl": 25.0,
+        },
+    )
+
+    async def _fake_trades(_account_id):
+        return {"account_id": _account_id, "deployment_ids": [], "trades": []}
+
+    monkeypatch.setattr(viewer_main_module, "_live_trades_payload", _fake_trades)
+
+
+def test_live_deployments_reports_a_conflict_that_halted_a_deployment(monkeypatch):
+    """#126: the conflict is an API fact, not just a log line an operator has to find."""
+    import viewer.main as viewer_main_module
+
+    deployment = LiveDeploymentConfig(
+        id="55555555-5555-5555-5555-555555555555",
+        strategy_name="live_strategy",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="PAUSED",
+    )
+    conflict = {
+        "signal_id": "11111111-1111-1111-1111-111111111111",
+        "deployment_id": str(deployment.id),
+        "symbol": "AAPL",
+        "broker_order_id": "BRK-AAA",
+        "conflicting_broker_order_ids": ["BRK-BBB"],
+    }
+    conflicted_but_active = LiveDeploymentConfig(
+        id="77777777-7777-7777-7777-777777777777",
+        strategy_name="about_to_halt",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="ACTIVE",
+    )
+    monkeypatch.setattr(
+        viewer_main_module,
+        "list_live_deployments",
+        lambda: [deployment, LiveDeploymentConfig(
+            id="66666666-6666-6666-6666-666666666666",
+            strategy_name="other",
+            account_id="acct-1",
+            symbols=["AAPL"],
+            timeframe="1h",
+            status="ACTIVE",
+        ), conflicted_but_active],
+    )
+    scan_limits: list[int] = []
+
+    def _conflicts(*args, **kwargs):
+        # Record what the endpoint asked for: the fleet-wide read has to carry the
+        # shared scan limit, or a conflict older than the database's 200-row default
+        # would make this payload answer "no conflict" for a halted deployment.
+        scan_limits.append(args[0] if args else kwargs.get("limit"))
+        return {
+            str(deployment.id): [conflict],
+            str(conflicted_but_active.id): [conflict],
+        }
+
+    monkeypatch.setattr(
+        viewer_main_module, "deployments_with_broker_order_conflicts", _conflicts
+    )
+
+    client = TestClient(viewer_main_module.app)
+    payload = client.get("/api/live/deployments").json()
+
+    halted = payload[0]
+    assert halted["broker_order_conflicts"] == [conflict]
+    assert halted["halted_for_broker_order_conflict"] is True
+    # A deployment with no conflict is not reported as halted for one (the ledger was
+    # read for it, and it holds nothing)...
+    assert payload[1]["broker_order_conflicts"] == []
+    assert payload[1]["halted_for_broker_order_conflict"] is False
+    # ...and a conflict alone does not imply a halt: a still-ACTIVE deployment carrying
+    # one is a conflict the halt is about to land on, and saying otherwise would hide it.
+    assert payload[2]["broker_order_conflicts"] == [conflict]
+    assert payload[2]["halted_for_broker_order_conflict"] is False
+    assert scan_limits and scan_limits[0] == CONFLICT_SCAN_LIMIT, (
+        f"the deployments endpoint read the conflict ledger at {scan_limits[0]!r}, "
+        "not the shared scan limit, so an older conflict is invisible to operators"
+    )
+
+
+def test_arming_a_deployment_with_an_unresolved_conflict_is_refused(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """#311 blocker 2a: the resume path must not be the way out of a conflict halt.
+
+    The halt is re-asserted on the service-sync tick, but that tick is up to 60 s away
+    and an ACTIVE write opens entries and the submission claim *now*: an entry inside
+    that window is a live order on a deployment whose broker exposure the ledger cannot
+    explain. The operator endpoint refuses while the conflict is recorded, names the
+    conflicting ids and points at the resolve endpoint - the way out of the halt.
+    """
+    import uuid as _uuid
+
+    from fastapi.testclient import TestClient
+
+    import viewer.main as viewer_main_module
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    database_module.ensure_live_account("acc-conflict", "alpaca", is_demo=True)
+    deployment_id = str(_uuid.uuid4())
+    database_module.create_live_deployment(
+        database_module.LiveDeploymentConfig(
+            id=_uuid.UUID(deployment_id),
+            account_id="acc-conflict",
+            symbols=["EURUSD"],
+            timeframe="M15",
+            # A fresh deployment is created PAUSED, so this is the state a conflict
+            # halt is imposed on. Internal + opted in + a resolvable strategy is
+            # the only armable shape left now that Discord ingestion is retired.
+            status="PAUSED",
+            strategy_name="example_sma",
+            settings={"internal_runner_enabled": True},
+        )
+    )
+
+    # A duplicate delivery carrying a different broker order id: the conflict is
+    # recorded on the signal and the deployment is halted by the same transaction.
+    from shared.database import save_live_signal
+    from shared.models import LiveSignal
+
+    _signal = LiveSignal(
+        deployment_id=deployment_id,
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime(2026, 11, 21, tzinfo=timezone.utc),
+        metadata={"discord_message_id": "ord-1", "broker_order_id": "BRK-AAA"},
+    )
+    save_live_signal(_signal)
+    save_live_signal(_signal.model_copy(update={"metadata": {
+        "discord_message_id": "ord-1",
+        "broker_order_id": "BRK-BBB",
+    }}))
+    assert database_module.get_live_deployment(deployment_id).status == "PAUSED"
+
+    broker_round_trips: list[str] = []
+
+    async def _must_not_reverify(account_id: str) -> bool:
+        broker_round_trips.append(account_id)
+        return True
+
+    monkeypatch.setattr(
+        viewer_main_module, "_reverify_account_against_broker", _must_not_reverify
+    )
+
+    client = TestClient(viewer_main_module.app)
+    response = client.put(
+        f"/api/live/deployments/{deployment_id}/status",
+        # Confirmed, so the 409 is the conflict refusal and not the precondition.
+        json={
+            "status": "ACTIVE",
+            "confirmation": {"confirmed_deployment_id": deployment_id},
+        },
+    )
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "BRK-BBB" in detail
+    assert "broker-order-conflicts/resolve" in detail
+    # The row is untouched - no fail-open window at all.
+    assert database_module.get_live_deployment(deployment_id).status == "PAUSED"
+    # Refused before any broker round-trip: no account verification can lift a halt.
+    assert broker_round_trips == []
+
+    # The refusal is audited like every other refused live control.
+    from shared.database import list_live_control_audit
+
+    entries = [
+        entry
+        for entry in list_live_control_audit()
+        if entry.get("target_id") == deployment_id and not entry.get("succeeded")
+    ]
+    assert entries, "the refused activation must be audited"
+    assert "conflict" in (entries[0].get("detail") or {}).get("reason", "")
+
+    # Resolve the conflict and the same call is no longer refused for it: the conflict
+    # gate is the only thing that changed, so this keeps it from reading as "the
+    # deployment can never be armed".
+    from live_runner.broker_order_conflicts import resolve_broker_order_conflicts
+
+    resolve_broker_order_conflicts(deployment_id)
+    resumed = client.put(
+        f"/api/live/deployments/{deployment_id}/status",
+        json={
+            "status": "ACTIVE",
+            "confirmation": {"confirmed_deployment_id": deployment_id},
+        },
+    )
+    # The conflict gate is cleared, so the refusal now comes from the next gate:
+    # an internal deployment has no viewer arm path (arming internal deployments
+    # is a separate follow-up), which proves the conflict check no longer fires.
+    assert resumed.status_code == 409, resumed.text
+    assert "internal" in resumed.json()["detail"]
+
+
+def test_resolving_on_a_missing_deployment_is_a_404_and_is_audited(
+    isolated_db_sandbox,
+) -> None:
+    """The audited control must fail loudly, not 500, for a deployment that is gone."""
+    import uuid as _uuid
+
+    from fastapi.testclient import TestClient
+
+    import viewer.main as viewer_main_module
+
+    missing = str(_uuid.uuid4())
+    client = TestClient(viewer_main_module.app)
+    response = client.post(
+        f"/api/live/deployments/{missing}/broker-order-conflicts/resolve",
+        json={
+            "confirmed_deployment_id": missing,
+            "reason": "closed at the broker",
+        },
+    )
+
+    assert response.status_code == 404, response.text
+    from shared.database import list_live_control_audit
+
+    entries = [
+        entry
+        for entry in list_live_control_audit()
+        if entry.get("target_id") == missing and not entry.get("succeeded")
+    ]
+    assert entries, "a refused resolve has to name who tried and what they resolved"
+    assert "not found" in (entries[0].get("detail") or {}).get("reason", "")
+
+
+def test_resolving_reports_a_submission_lease_taken_before_the_call(
+    monkeypatch,
+) -> None:
+    """A lease the endpoint's own snapshot saw is still accounted for.
+
+    The endpoint inventories the submission leases *before* it clears anything, so a lease
+    that expires and is reaped between that snapshot and the drain's first poll is still
+    part of the ledger. Without the inventory the first poll finds nothing and reports a
+    clean resolution for a submission nobody observed - the outcome the operator then
+    resumes on.
+    """
+    from datetime import timedelta
+
+    import viewer.main as viewer_main_module
+    from shared.database import LiveDeploymentSubmissionClaim
+
+    deployment_id = "55555555-5555-5555-5555-555555555555"
+    monkeypatch.setattr(
+        viewer_main_module,
+        "get_live_deployment",
+        lambda _id: LiveDeploymentConfig(
+            id=deployment_id,
+            strategy_name="live_strategy",
+            account_id="acct-1",
+            symbols=["AAPL"],
+            timeframe="1h",
+            status="PAUSED",
+        ),
+    )
+    monkeypatch.setattr(
+        viewer_main_module, "resolve_broker_order_conflicts", lambda _id: []
+    )
+
+    # A lease that is already past its TTL and was never released: its order's outcome
+    # is unknown, so the drain cannot call it clean.
+    expired = LiveDeploymentSubmissionClaim(
+        token="tok-before-the-call",
+        expires_at=viewer_main_module.utcnow_naive() - timedelta(seconds=1),
+        expired=True,
+    )
+    reads: list[str] = []
+
+    def _inventory(_deployment_id):
+        reads.append("read")
+        # The first read is the endpoint's own snapshot; by the drain's first poll the
+        # lease has been reaped by a claim attempt.
+        return [expired] if len(reads) == 1 else []
+
+    monkeypatch.setattr(
+        viewer_main_module, "list_live_deployment_submission_claims", _inventory
+    )
+
+    client = TestClient(viewer_main_module.app)
+    response = client.post(
+        f"/api/live/deployments/{deployment_id}/broker-order-conflicts/resolve",
+        json={
+            "confirmed_deployment_id": deployment_id,
+            "reason": "closed at the broker",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["submission_drain_complete"] is False
+    assert payload["submission_drain_outcome"] == "INDETERMINATE"
+    assert "Verify the broker" in payload["warning"]
+    # The inventory was asked for before anything was cleared.
+    assert len(reads) >= 2
+
+
+def test_resolving_keeps_both_warnings_when_nothing_resolved_and_a_drain_did_not(
+    monkeypatch,
+) -> None:
+    """Two different facts about one call; neither overwrites the other.
+
+    The "verify the broker" warning is the one an operator must not lose, and it used to
+    be replaced by "no recorded conflict" exactly when the drain was not clean.
+    """
+    import viewer.main as viewer_main_module
+
+    deployment_id = "55555555-5555-5555-5555-555555555555"
+    monkeypatch.setattr(
+        viewer_main_module,
+        "get_live_deployment",
+        lambda _id: LiveDeploymentConfig(
+            id=deployment_id,
+            strategy_name="live_strategy",
+            account_id="acct-1",
+            symbols=["AAPL"],
+            timeframe="1h",
+            status="PAUSED",
+        ),
+    )
+    monkeypatch.setattr(
+        viewer_main_module, "list_live_deployment_submission_claims", lambda _id: []
+    )
+
+    async def _indeterminate_drain(_deployment_id, **_kwargs):
+        from viewer.live_control import LiveSubmissionDrainOutcome, LiveSubmissionDrainResult
+
+        return LiveSubmissionDrainResult(
+            outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
+            in_flight=0,
+            expired_unreleased=1,
+        )
+
+    monkeypatch.setattr(
+        viewer_main_module, "_drain_live_deployment_submissions", _indeterminate_drain
+    )
+    monkeypatch.setattr(
+        viewer_main_module, "resolve_broker_order_conflicts", lambda _id: []
+    )
+
+    client = TestClient(viewer_main_module.app)
+    response = client.post(
+        f"/api/live/deployments/{deployment_id}/broker-order-conflicts/resolve",
+        json={
+            "confirmed_deployment_id": deployment_id,
+            "reason": "closed at the broker",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    warning = response.json()["warning"]
+    assert "Verify the broker" in warning
+    assert "no recorded broker order id conflict" in warning
+
+
+def test_a_long_conflict_list_is_bounded_and_says_that_it_was_cut(monkeypatch) -> None:
+    """#311 nit: a bounded payload has to say it is bounded.
+
+    A deployment can carry more conflicts than one response should carry, and a silently
+    shortened list reads as "these are all of them" to an operator deciding whether to
+    resolve. The cut is reported, and the halt flag still answers from the whole list -
+    it is the presence of a conflict that halts a deployment, never the count.
+    """
+    from viewer.live_control import serialize_live_deployment_payload
+    from viewer.main import MAX_BROKER_ORDER_CONFLICT_ROWS
+
+    deployment = LiveDeploymentConfig(
+        id="55555555-5555-5555-5555-555555555555",
+        strategy_name="live_strategy",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="PAUSED",
+    )
+    every_conflict = [
+        {
+            "signal_id": f"{index}" * 8,
+            "deployment_id": str(deployment.id),
+            "symbol": "AAPL",
+            "broker_order_id": "BRK-AAA",
+            "conflicting_broker_order_ids": [f"BRK-{index}"],
+        }
+        for index in range(MAX_BROKER_ORDER_CONFLICT_ROWS + 5)
+    ]
+
+    payload = serialize_live_deployment_payload(deployment, every_conflict)
+
+    assert len(payload["broker_order_conflicts"]) == MAX_BROKER_ORDER_CONFLICT_ROWS
+    assert payload["broker_order_conflicts_truncated"] is True
+    assert payload["halted_for_broker_order_conflict"] is True
+
+    short = serialize_live_deployment_payload(deployment, every_conflict[:1])
+    assert short["broker_order_conflicts_truncated"] is False
+    # An unread ledger is still "unknown", not "none" - and not "a truncated none".
+    unread = serialize_live_deployment_payload(deployment)
+    assert unread["broker_order_conflicts"] is None
+    assert unread["broker_order_conflicts_truncated"] is False
+
+
+def test_an_unread_conflict_ledger_is_not_reported_as_confirmed_empty(monkeypatch) -> None:
+    """A create response never reads the ledger, so it must not answer for it."""
+    import viewer.live_control as live_control_module
+
+    deployment = LiveDeploymentConfig(
+        id="55555555-5555-5555-5555-555555555555",
+        strategy_name="live_strategy",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="ACTIVE",
+    )
+    payload = live_control_module.serialize_live_deployment_payload(deployment)
+
+    assert payload["broker_order_conflicts"] is None
+    assert payload["halted_for_broker_order_conflict"] is False
+
+
+def test_live_dashboard_reports_broker_order_conflicts(monkeypatch):
+    """The dashboard lists ACTIVE rows only, so a halted conflict would be invisible."""
+    import viewer.main as viewer_main_module
+
+    deployment = LiveDeploymentConfig(
+        id="55555555-5555-5555-5555-555555555555",
+        strategy_name="live_strategy",
+        account_id="acct-1",
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="PAUSED",
+    )
+    _dashboard_fixture(monkeypatch, viewer_main_module, deployment)
+    scan_limits: list[int] = []
+
+    def _conflicts(*args, **kwargs):
+        scan_limits.append(args[0] if args else kwargs.get("limit"))
+        return {
+            str(deployment.id): [
+                {
+                    "signal_id": "11111111-1111-1111-1111-111111111111",
+                    "deployment_id": str(deployment.id),
+                    "symbol": "AAPL",
+                    "broker_order_id": "BRK-AAA",
+                    "conflicting_broker_order_ids": ["BRK-BBB"],
+                }
+            ]
+        }
+
+    monkeypatch.setattr(
+        viewer_main_module, "deployments_with_broker_order_conflicts", _conflicts
+    )
+
+    client = TestClient(viewer_main_module.app)
+    payload = client.get("/api/live/dashboard").json()
+
+    conflicts = payload["broker_order_conflicts"]
+    assert conflicts["status"] == "error"
+    assert conflicts["deployment_ids"] == [str(deployment.id)]
+    assert conflicts["conflicts"][0]["conflicting_broker_order_ids"] == ["BRK-BBB"]
+    assert conflicts["truncated"] is False
+    # The halted deployment is not in `active_strategies` (it is not ACTIVE), which is
+    # exactly why the conflict is reported on its own.
+    assert payload["active_strategies"] == []
+    # Read once for the whole response, at the shared scan limit: a conflict older
+    # than the database's 200-row default would make the dashboard report a clean
+    # fleet while a deployment is halted.
+    assert scan_limits and scan_limits[0] == CONFLICT_SCAN_LIMIT, (
+        f"the dashboard read the conflict ledger at {scan_limits[0]!r}, not the "
+        "shared scan limit"
+    )
+
+
+def test_resolving_broker_order_conflicts_requires_confirmation_and_a_reason(
+    monkeypatch,
+):
+    """#126: clearing a conflict asserts something about the broker, so it is gated."""
+    import viewer.main as viewer_main_module
+
+    deployment_id = "55555555-5555-5555-5555-555555555555"
+    monkeypatch.setattr(
+        viewer_main_module,
+        "get_live_deployment",
+        lambda _id: LiveDeploymentConfig(
+            id=deployment_id,
+            strategy_name="live_strategy",
+            account_id="acct-1",
+            symbols=["AAPL"],
+            timeframe="1h",
+            status="PAUSED",
+        ),
+    )
+    monkeypatch.setattr(
+        viewer_main_module, "list_live_deployment_submission_claims", lambda _id: []
+    )
+    cleared: list[str] = []
+
+    def _clear(unused_id):
+        cleared.append(str(unused_id))
+        return []
+
+    monkeypatch.setattr(viewer_main_module, "resolve_broker_order_conflicts", _clear)
+    client = TestClient(viewer_main_module.app)
+    url = f"/api/live/deployments/{deployment_id}/broker-order-conflicts/resolve"
+
+    # No body at all reaches the confirmation gate (428); a body that names no
+    # deployment is malformed rather than unconfirmed (422).
+    assert client.post(url).status_code == 428
+    assert client.post(
+        url,
+        json={"confirmed_deployment_id": deployment_id, "reason": "closed at broker"},
+    ).status_code == 200
+    # A confirmation that names another deployment is refused before anything is
+    # cleared, and so is one that does not say what was reconciled.
+    assert client.post(
+        url,
+        json={"confirmed_deployment_id": "66666666-6666-6666-6666-666666666666", "reason": "x"},
+    ).status_code == 409
+    assert client.post(
+        url,
+        json={"confirmed_deployment_id": deployment_id, "reason": "   "},
+    ).status_code == 400
+    assert cleared == [deployment_id]
 
 
 def test_ctrader_top5_endpoint_dry_run(monkeypatch):
@@ -493,51 +1089,6 @@ def test_ctrader_top5_endpoint_dry_run(monkeypatch):
     assert payload["deployments"][0]["signal_config"]["source_backtest_id"] == "bt-1"
 
 
-def test_discord_stockkit_deployment_rejects_wrong_account(monkeypatch):
-    import viewer.main as viewer_main_module
-
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
-    monkeypatch.setattr(
-        viewer_main_module,
-        "list_services",
-        lambda *args, **kwargs: [
-            Service(
-                id="88888888-8888-8888-8888-888888888888",
-                name="RAMJET",
-                type=ServiceType.DISCORD_BOT,
-                status=ServiceStatus.RUNNING,
-                config={
-                    "token_env_key": "DISCORD_BOT_RAMJET_TOKEN",
-                    "channel_id": "1431465140905185452",
-                },
-                created_at=datetime.now(timezone.utc),
-            )
-        ],
-    )
-    monkeypatch.setattr(
-        viewer_main_module,
-        "_ensure_live_account_for_deployment",
-        lambda _account_id: {"id": _account_id, "broker": "alpaca", "name": "Wrong"},
-    )
-
-    client = TestClient(viewer_main_module.app)
-    response = client.post(
-        "/api/live/deployments",
-        json={
-            "strategy_name": "my_live_strategy",
-            "account_id": "wrong-account",
-            "symbols": ["AAPL"],
-            "timeframe": "1h",
-            "signal_source_type": "discord",
-            "signal_source_id": "RAMJET",
-            "signal_source": "discord",
-            "signal_config": {"channel_id": "1431465140905185452", "signal_processor": "ramjet"},
-        },
-    )
-
-    assert response.status_code == 400
-    assert "PA3T0MQAGQ51" in response.json()["detail"]
-
 
 def test_services_crud_and_logs_endpoints(monkeypatch):
     import viewer.main as viewer_main_module
@@ -552,9 +1103,8 @@ def test_services_crud_and_logs_endpoints(monkeypatch):
         return [service for service in payload if service.type == service_type]
 
     def _create_service(service: Service):
-        created = service.model_copy(update={"id": service_id})
-        services[service_id] = created
-        return created
+        services[str(service.id)] = service
+        return service
 
     def _get_service(value: str):
         return services.get(value)
@@ -608,7 +1158,9 @@ def test_services_crud_and_logs_endpoints(monkeypatch):
 
     client = TestClient(viewer_main_module.app)
 
-    create_response = client.post(
+    # discord_bot creation is refused (retired source), so the stored row the
+    # rest of this test exercises is seeded directly, as a pre-removal row.
+    retired_response = client.post(
         "/api/services",
         json={
             "name": "RAMJET",
@@ -620,18 +1172,47 @@ def test_services_crud_and_logs_endpoints(monkeypatch):
             },
         },
     )
+    assert retired_response.status_code == 400
+    assert "retired" in retired_response.json()["detail"]
+
+    services[service_id] = Service(
+        id=service_id,
+        name="RAMJET",
+        type=ServiceType.DISCORD_BOT,
+        status=ServiceStatus.RUNNING,
+        config={
+            "token_env_key": "DISCORD_BOT_RAMJET_TOKEN",
+            "channel_id": "1431465140905185452",
+        },
+        created_at=datetime.now(timezone.utc),
+    )
+
+    create_response = client.post(
+        "/api/services",
+        json={
+            "name": "weekly-refresh",
+            "type": "scheduled_job",
+            "status": "running",
+            "config": {"cron": "0 2 * * 1", "job_type": "refresh"},
+        },
+    )
     assert create_response.status_code == 201
     created = create_response.json()
-    assert created["id"] == service_id
-    assert created["name"] == "RAMJET"
-    assert created["type"] == "discord_bot"
+    assert created["name"] == "weekly-refresh"
+    assert created["type"] == "scheduled_job"
     assert created["status"] == "running"
+
+    # The retired discord_bot row is still listed, marked retired.
+    discord_list = client.get("/api/services", params={"type": "discord_bot"})
+    assert discord_list.status_code == 200
+    discord_rows = discord_list.json()
+    assert len(discord_rows) == 1
+    assert discord_rows[0]["retired"] is True
 
     list_response = client.get("/api/services")
     assert list_response.status_code == 200
     listed = list_response.json()
-    assert len(listed) == 1
-    assert listed[0]["name"] == "RAMJET"
+    assert {row["name"] for row in listed} == {"RAMJET", "weekly-refresh"}
 
     detail_response = client.get(f"/api/services/{service_id}")
     assert detail_response.status_code == 200
@@ -768,7 +1349,7 @@ def test_live_stats_endpoint_returns_defaults_for_missing_data(monkeypatch):
     import viewer.main as viewer_main_module
 
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer_main_module.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: ([], []),
     )
@@ -863,7 +1444,7 @@ def test_live_stats_endpoint_uses_realized_pnl_and_balance_drawdown(monkeypatch)
         },
     ]
     monkeypatch.setattr(
-        viewer_main_module,
+        viewer_main_module.live_stats,
         "load_live_account_stats_inputs",
         lambda _account_id: (balances, execution_rows),
     )
@@ -1008,16 +1589,19 @@ def test_live_signals_endpoint_returns_signal_log(monkeypatch):
         "list_live_deployments_for_account",
         lambda _account_id: (
             [
-                LiveDeploymentConfig(
-                    id=deployment_id,
-                    strategy_name="discord_scalper",
-                    account_id=account_id,
-                    symbols=["AAPL"],
-                    timeframe="1m",
-                    status="ACTIVE",
-                    signal_source="discord",
-                    signal_config={"wait_candle_close": True},
-                    settings={},
+                LiveDeploymentConfig.model_validate(
+                    {
+                        "id": deployment_id,
+                        "strategy_name": "discord_scalper",
+                        "account_id": account_id,
+                        "symbols": ["AAPL"],
+                        "timeframe": "1m",
+                        "status": "ACTIVE",
+                        "signal_source": "discord",
+                        "signal_config": {"wait_candle_close": True},
+                        "settings": {},
+                    },
+                    context={"stored_row": True},
                 )
             ]
             if _account_id == account_id
@@ -1593,6 +2177,7 @@ def test_arming_an_internal_source_deployment_is_refused_by_the_api(
 
 def test_a_submission_claim_expires_while_the_first_submit_is_still_running(
     isolated_db_sandbox,
+    monkeypatch,
 ):
     """A 30s TTL is shorter than a slow broker submit, and expiry deletes the row.
 
@@ -1625,7 +2210,6 @@ def test_a_submission_claim_expires_while_the_first_submit_is_still_running(
             symbols=["EURUSD"],
             timeframe="M15",
             status="ACTIVE",
-            signal_source_type="discord",
         )
     )
     assert created.status == "ACTIVE", (
@@ -1635,7 +2219,10 @@ def test_a_submission_claim_expires_while_the_first_submit_is_still_running(
 
     # The TTL is set by the *first* claim. A later caller's ttl_seconds only sizes
     # the lease it would take, so it cannot shorten the wait - which is why the
-    # first claim here uses a short TTL and the second a long one.
+    # first claim here uses a short TTL and the second a long one. A fake clock
+    # moves the lease past its TTL without a real sleep.
+    now = [database_module._utcnow_naive()]
+    monkeypatch.setattr(database_module, "_utcnow_naive", lambda: now[0])
     first = database_module.claim_live_deployment_submission(
         deployment_id, "token-first", ttl_seconds=0.3
     )
@@ -1652,9 +2239,7 @@ def test_a_submission_claim_expires_while_the_first_submit_is_still_running(
     # Past the TTL the row is deleted, so the second claim succeeds. That is what
     # makes the TTL load-bearing: whatever it is set to is the real upper bound on
     # a submission, and nothing else in the code enforces one.
-    import time
-
-    time.sleep(0.5)
+    now[0] += timedelta(seconds=0.31)
     assert database_module.claim_live_deployment_submission(
         deployment_id, "token-second", ttl_seconds=30.0
     ) is True, (
@@ -2157,7 +2742,6 @@ def test_the_migrations_apply_to_a_population_shaped_like_production(isolated_db
             symbols=["EURUSD"],
             timeframe="M15",
             status="STOPPED",
-            signal_source_type="discord",
         )
     )
 
@@ -2328,6 +2912,7 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
     Driven through the real HTTP route, because the gap was in the wiring between
     the endpoint and the helper, and a helper-only test cannot see wiring.
     """
+    import viewer.live_control as live_control_module
     import viewer.main as viewer_main_module
 
     recorded: list[dict] = []
@@ -2350,7 +2935,7 @@ def test_a_live_control_audit_row_records_who_asked(monkeypatch, isolated_db):
                 "action": action,
                 "target_id": target_id,
                 "succeeded": succeeded,
-                "actor": viewer_main_module._live_control_actor(request),
+                "actor": live_control_module.live_control_actor(request),
             }
         )
 
@@ -2414,7 +2999,6 @@ def _deployment_config(deployment_id: str, status: str):
         symbols=["AAPL"],
         timeframe="1h",
         status=status,
-        signal_source_type="discord",
         signal_source_id="RAMJET",
     )
 
@@ -2445,7 +3029,6 @@ def test_deleting_a_deployment_with_history_is_a_conflict_and_restores_the_statu
             symbols=["EURUSD"],
             timeframe="1h",
             status="ACTIVE",
-            signal_source_type="discord",
         )
     )
     with database_module.get_session() as session:
@@ -2510,7 +3093,6 @@ def test_a_refused_delete_keeps_the_stop_enforcement_stamp(
             symbols=["EURUSD"],
             timeframe="1h",
             status="STOPPED",
-            signal_source_type="discord",
         )
     )
     with database_module.get_session() as session:
@@ -2559,7 +3141,7 @@ def test_a_stopped_deployment_reports_open_exposure_until_enforcement_completes(
     payload must say so instead of letting the dashboard render a stop that
     partially happened.
     """
-    import viewer.main as viewer_main_module
+    import viewer.live_control as live_control_module
 
     def _deployment(status: str, enforced_at: datetime | None):
         return LiveDeploymentConfig(
@@ -2572,7 +3154,7 @@ def test_a_stopped_deployment_reports_open_exposure_until_enforcement_completes(
             stopped_enforced_at=enforced_at,
         )
 
-    pending = viewer_main_module._serialize_live_deployment_payload(
+    pending = live_control_module.serialize_live_deployment_payload(
         _deployment("STOPPED", None)
     )
     assert pending["status"] == "STOPPED"
@@ -2581,13 +3163,13 @@ def test_a_stopped_deployment_reports_open_exposure_until_enforcement_completes(
         "a STOPPED deployment with no completed sweep was reported as stopped"
     )
 
-    enforced = viewer_main_module._serialize_live_deployment_payload(
+    enforced = live_control_module.serialize_live_deployment_payload(
         _deployment("STOPPED", datetime(2026, 10, 1, 10, 0, tzinfo=timezone.utc))
     )
     assert enforced["exposure_may_be_open"] is False
     assert enforced["stopped_enforced_at"].startswith("2026-10-01T10:00")
 
-    active = viewer_main_module._serialize_live_deployment_payload(
+    active = live_control_module.serialize_live_deployment_payload(
         _deployment("ACTIVE", None)
     )
     assert active["exposure_may_be_open"] is False
@@ -2612,7 +3194,6 @@ def _repoint_fixture(database_module, *, status: str = "PAUSED"):
             symbols=["EURUSD"],
             timeframe="M15",
             status=status,
-            signal_source_type="discord",
         )
     )
     return deployment_id, TestClient(viewer_main_module.app), viewer_main_module
@@ -2702,12 +3283,15 @@ def test_a_repoint_is_refused_when_the_broker_cannot_confirm_the_target(
 
 def _expire_a_submission_lease(database_module, deployment_id: str) -> None:
     """Leave one lease behind whose TTL elapsed without a release."""
-    import time
-
     assert database_module.claim_live_deployment_submission(
         deployment_id, "token-expired", ttl_seconds=0.01
     ), "precondition: the lease must be taken while the deployment is ACTIVE"
-    time.sleep(0.05)
+    with database_module.get_session() as session:
+        claim = session.get(database_module.LiveDeploymentSubmissionClaimModel, "token-expired")
+        assert claim is not None, "precondition: the submission lease must exist"
+        claim.expires_at = database_module._utcnow_naive() - timedelta(seconds=1)
+        session.add(claim)
+        session.commit()
     database_module.update_live_deployment_status(deployment_id, "PAUSED")
 
 
@@ -2788,96 +3372,10 @@ def test_an_acknowledged_expired_lease_allows_the_repoint_and_is_audited(
     assert entries[0]["detail"].get("unreconciled_submissions_acknowledged") == 1
 
 
-def test_discord_deployment_routing_uses_the_configured_account_label(monkeypatch):
-    """The viewer must resolve the route's account number from `.accounts.env`.
-
-    `.accounts.env` is never installed into the process environment, so a
-    resolver left to `os.environ` falls back to the static table. That table goes
-    stale whenever a paper account is re-created, and the endpoint then rejects
-    correctly routed deployments with a 400.
-    """
-    import live_runner.credential_env as credential_env
-    import viewer.main as viewer_main_module
-
-    monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
-    # The promotion gate (#165) treats an account whose type discovery does not
-    # report as real money. This test is about a demo/paper account, so
-    # discovery says so.
-    monkeypatch.setattr(
-        viewer_main_module,
-        "_cached_live_accounts_payload",
-        lambda *args, **kwargs: [
-            {"id": "acc-1", "broker": "alpaca", "is_demo": True, "is_demo_asserted": True}
-        ],
-    )
-    monkeypatch.setattr(
-        viewer_main_module,
-        "list_services",
-        lambda *args, **kwargs: [
-            Service(
-                id="88888888-8888-8888-8888-888888888888",
-                name="RAMJET",
-                type=ServiceType.DISCORD_BOT,
-                status=ServiceStatus.RUNNING,
-                config={
-                    "token_env_key": "DISCORD_BOT_RAMJET_TOKEN",
-                    "channel_id": "100000000000000002",
-                },
-                created_at=datetime.now(timezone.utc),
-            )
-        ],
-    )
-    monkeypatch.setattr(
-        viewer_main_module,
-        "_ensure_live_account_for_deployment",
-        lambda account_id: {
-            "id": account_id,
-            "broker": "alpaca",
-            "name": "Labelled paper account",
-            "broker_login": "PA-LABELLED-RAMJET",
-        },
-    )
-    monkeypatch.setattr(
-        viewer_main_module,
-        "create_live_deployment",
-        lambda deployment: deployment,
-    )
-
-    client = TestClient(viewer_main_module.app)
-    payload = {
-        "strategy_name": "discord::ramjet",
-        "account_id": "acc-1",
-        "symbols": ["AAPL"],
-        "timeframe": "1h",
-        "signal_source_type": "discord",
-        "signal_source_id": "RAMJET",
-        "signal_source": "discord",
-        "signal_config": {"channel_id": "100000000000000002"},
-    }
-
-    monkeypatch.setattr(
-        credential_env,
-        "load_accounts_env_values",
-        lambda *_args, **_kwargs: {
-            "ALPACA_ACCOUNT_NAME_ACC1": "RamJet",
-            "ALPACA_ACCOUNT_NUMBER_ACC1": "PA-LABELLED-RAMJET",
-        },
-    )
-    assert client.post("/api/live/deployments", json=payload).status_code == 201
-
-    # Without the accounts-env the configured label is invisible and the stale
-    # static table rejects the same deployment.
-    monkeypatch.setattr(
-        credential_env, "load_accounts_env_values", lambda *_args, **_kwargs: {}
-    )
-    response = client.post("/api/live/deployments", json=payload)
-    assert response.status_code == 400
-    assert "must route to Alpaca account" in response.json()["detail"]
-
 
 def test_create_rejects_unsupported_trailing_override_with_400(monkeypatch):
     """#150 nit: the write-path trailing check must surface as a 400, not a 500."""
-    import live_runner.credential_env as credential_env
+    import live_runner.accounts_env as accounts_env_module
     import viewer.main as viewer_main_module
 
     monkeypatch.setattr(viewer_main_module, "_seed_default_live_accounts", lambda: None)
@@ -2916,22 +3414,19 @@ def test_create_rejects_unsupported_trailing_override_with_400(monkeypatch):
 
     client = TestClient(viewer_main_module.app)
     payload = {
-        "strategy_name": "discord::ramjet",
+        "strategy_name": "internal_strategy",
         "account_id": "acc-1",
         "symbols": ["AAPL"],
         "timeframe": "1h",
-        "signal_source_type": "discord",
-        "signal_source_id": "RAMJET",
-        "signal_source": "discord",
+        "signal_source": "internal",
         "signal_config": {
-            "channel_id": "100000000000000002",
             "signal_processor_config": {"trailing_mode": "supertrend_flip"},
         },
     }
 
     monkeypatch.setattr(
-        credential_env,
-        "load_accounts_env_values",
+        accounts_env_module,
+        "load",
         lambda *_args, **_kwargs: {
             "ALPACA_ACCOUNT_NAME_ACC1": "RamJet",
             "ALPACA_ACCOUNT_NUMBER_ACC1": "PA-LABELLED-RAMJET",
@@ -3101,8 +3596,8 @@ def test_live_dashboard_passes_unknown_totals_through_as_null(monkeypatch):
     monkeypatch.setattr(viewer_main_module, "list_live_accounts", lambda: [account])
     monkeypatch.setattr(viewer_main_module, "list_live_deployments", lambda: [])
     monkeypatch.setattr(
-        viewer_main_module,
-        "_live_account_stats_payload",
+        viewer_main_module.live_stats,
+        "live_account_stats_payload",
         lambda _account_id: {
             "account_id": _account_id,
             "current_equity": 10000.0,
@@ -3124,3 +3619,93 @@ def test_live_dashboard_passes_unknown_totals_through_as_null(monkeypatch):
     (row,) = response.json()["accounts"]
     assert row["total_trades"] is None
     assert row["total_pnl"] is None
+
+
+def _stored_discord_live_deployment(deployment_id: str) -> "LiveDeploymentConfig":
+    """A discord deployment as the DB read path rehydrates it (stored-row context)."""
+    from shared.models import STORED_ROW_CONTEXT
+
+    return LiveDeploymentConfig.model_validate(
+        {
+            "id": deployment_id,
+            "strategy_name": "discord::nitro",
+            "account_id": "acc-disc",
+            "symbols": ["AAPL"],
+            "timeframe": "1h",
+            "status": "PAUSED",
+            "signal_source": "discord",
+            "signal_source_type": "discord",
+            "signal_config": {"channel_id": "123456789012345678"},
+        },
+        context={STORED_ROW_CONTEXT: True},
+    )
+
+
+def test_arming_a_retired_discord_deployment_is_refused_without_broker_contact(
+    monkeypatch, isolated_db_sandbox
+):
+    """PUT /status ACTIVE on a stored discord row: 409 'retired', no broker call."""
+    import uuid as _uuid
+
+    from fastapi.testclient import TestClient
+
+    import viewer.main as viewer_main_module
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    database_module.ensure_live_account("acc-disc", "alpaca", is_demo=True)
+
+    broker_calls: list[str] = []
+
+    async def _must_not_reverify(account_id: str) -> bool:
+        broker_calls.append(account_id)
+        return True
+
+    monkeypatch.setattr(
+        viewer_main_module, "_reverify_account_against_broker", _must_not_reverify
+    )
+
+    deployment_id = str(_uuid.uuid4())
+    database_module.create_live_deployment(
+        _stored_discord_live_deployment(deployment_id)
+    )
+
+    client = TestClient(viewer_main_module.app)
+    response = client.put(
+        f"/api/live/deployments/{deployment_id}/status",
+        json={
+            "status": "ACTIVE",
+            "confirmation": {"confirmed_deployment_id": deployment_id},
+        },
+    )
+
+    assert response.status_code == 409
+    assert "retired" in response.json()["detail"]
+    assert broker_calls == []
+    assert database_module.get_live_deployment(deployment_id).status == "PAUSED"
+
+
+def test_creating_a_deployment_with_a_discord_signal_source_is_refused(isolated_db_sandbox):
+    """POST /api/live/deployments with signal_source_type 'discord' -> 400."""
+    from fastapi.testclient import TestClient
+
+    import viewer.main as viewer_main_module
+
+    database_module, _engine, _data_dir = isolated_db_sandbox
+    database_module.ensure_live_account("acc-1", "alpaca", is_demo=True)
+
+    client = TestClient(viewer_main_module.app)
+    response = client.post(
+        "/api/live/deployments",
+        json={
+            "strategy_name": "discord::nitro",
+            "account_id": "acc-1",
+            "symbols": ["AAPL"],
+            "timeframe": "1h",
+            "signal_source_type": "discord",
+            "signal_source": "discord",
+            "signal_config": {"channel_id": "123456789012345678"},
+        },
+    )
+
+    assert response.status_code == 400
+    assert "retired" in response.json()["detail"]

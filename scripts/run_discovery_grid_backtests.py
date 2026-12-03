@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the latest discovery grid trials as real vectorbt backtests.
+"""Run the latest discovery grid trials as real native backtests.
 
 The script intentionally does not depend on an LLM. It reads the discovery JSON,
 maps discovered strategies to executable repository strategies, waits for the
@@ -17,7 +17,27 @@ from typing import Any
 
 import pandas as pd
 
+# isort: split
+
+# --- import-origin guard ---
+# `shared` must resolve to this checkout, not the installed package. The mechanism lives in
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# the repo root, which would repair `import shared` and defeat the guard - so a direct run is
+# refused (exit 2) instead of mutating another tree's schema. See
+# tests/test_script_import_origin.py; run as:
+#     python -m scripts.run_discovery_grid_backtests
+import sys as _sys
+from pathlib import Path as _path
+
+_scripts_dir = str(_path(__file__).resolve().parent)
+if _scripts_dir not in _sys.path:
+    _sys.path.insert(0, _scripts_dir)
+import import_origin as _guard
+
+_guard.ensure_own_checkout("run_discovery_grid_backtests")
+# --- end import-origin guard ---
 from runner.agent_process import build_backtest_child_env
+from shared import ohlcv_store
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DISCOVERY_PATH = Path("/mnt/block-volume-data/discovered_strategies/discovery_20260618_0752.json")
@@ -38,7 +58,7 @@ def load_trials() -> list[dict[str, Any]]:
 
 
 def data_path(symbol: str, timeframe: str) -> Path:
-    return DATA_DIR / "ohlcv" / "yfinance" / "crypto" / "USDT" / symbol / f"{timeframe}.parquet"
+    return ohlcv_store.data_path(DATA_DIR, "yfinance", symbol, timeframe)
 
 
 def wait_for_data(symbol: str, timeframe: str, timeout_seconds: int = 1800) -> tuple[bool, str]:
@@ -50,7 +70,7 @@ def wait_for_data(symbol: str, timeframe: str, timeout_seconds: int = 1800) -> t
                 df = pd.read_parquet(path)
                 if len(df) > 0:
                     return True, str(path)
-            except Exception:
+            except Exception:  # noqa: S110 - unreadable parquet is retried until the deadline
                 pass
         time.sleep(10)
     return False, str(path)
@@ -128,7 +148,7 @@ def run_trial(trial: dict[str, Any]) -> dict[str, Any]:
         "runner.cli",
         "run",
         "--engine",
-        "vectorbt",
+        "native",
         "--strategy",
         str(PROJECT_ROOT / STRATEGY_PATHS[strategy]),
         "--symbols",
@@ -150,6 +170,7 @@ def run_trial(trial: dict[str, Any]) -> dict[str, Any]:
     with log_path.open("w", encoding="utf-8") as log:
         proc = subprocess.run(
             cmd,
+            check=False,
             cwd=PROJECT_ROOT,
             env=env,
             text=True,

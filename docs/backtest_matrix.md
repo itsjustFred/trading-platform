@@ -29,7 +29,7 @@ python -m data_tools.download_grid_market_data \
 
 ```bash
 python -m runner.cli matrix \
-  --engine vectorbt \
+  --engine native \
   --max-workers 6 \
   --timeout-seconds 3600 \
   --skip-sqlite
@@ -43,6 +43,10 @@ Useful options:
 - `--resume` rehydrates an existing cell JSON file, attaches daily equity/returns, recomputes stats, and skips rerunning the cell — but only when the cell's recorded **grid identity** still holds (see below). A cell that fails the check is recomputed, never reused.
 - `--subprocess` runs each grid cell through `runner.cli run` for isolation.
 - `--skip-sqlite` is recommended for large matrices to avoid SQLite write contention.
+
+## Queue runner
+
+`scripts/matrix_queue_runner.py` works through the same strategy × symbol × timeframe grid one cell at a time and writes resumable state to `data/backtests/matrix_runner_v2/` (status JSON for a status page). Its engine comes from `MATRIX_ENGINE` (default `native`). No shipped strategy is currently excluded: `entry_stop` stop-entry fills are honoured by the native engine since #525, so the dead-key set is empty; the exclusion machinery stays for future engine-unsupported signal keys. `atr*` sizing keys are not excluded: the native engine sizes risk from them exactly like the removed vectorbt adapter did.
 
 ## Grid identity: when a cached cell may be reused
 

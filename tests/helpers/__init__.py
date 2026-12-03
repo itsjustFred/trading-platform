@@ -1,14 +1,37 @@
-"""Shared deterministic fixtures for the Cleanup 16-D1 engine-behavior tests.
+"""Shared deterministic fixtures for the engine-behavior and strategy tests.
 
 Single source of the trend/consolidation OHLCV series, the bundled SMA
-crossover strategy, and the OHLCV-on-disk helpers used by
-``test_adapter_curve_semantics.py``, ``test_vectorbt_sizing_semantics.py``
-and ``tests/strategies/contract_sma.py``-style conformance tests.
+crossover strategy text, the OHLCV-on-disk parquet helpers, the
+``TP_TEST_OHLCV_DIR`` dataset-gate resolution used by
+``tests/strategies/conftest.py``, and ``with_zero_fees`` for engine contract
+tests.
 """
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pandas as pd
+
+#: Opt-in dataset root for locally run, dataset-backed tests (see the strategy
+#: data gate in ``tests/strategies/conftest.py``). Read-only by design, so
+#: pointing it at a real dataset cannot trip the repo data-dir guard.
+TEST_OHLCV_DIR_ENV = "TP_TEST_OHLCV_DIR"
+
+
+def resolve_ohlcv_root(data_dir: Path) -> Path:
+    """Directory holding ``<symbol>/<timeframe>.parquet`` shards.
+
+    The explicit ``TP_TEST_OHLCV_DIR`` opt-in when one is exported (what
+    ``AGENTS.md`` documents for local dataset-backed runs), else
+    ``<data_dir>/ohlcv``. The suite's ``DATA_DIR`` is a throwaway temp
+    directory (``tests/conftest.py``), so without the opt-in no local dataset
+    is visible and such a test must skip naming the variable.
+    """
+    override = str(os.environ.get(TEST_OHLCV_DIR_ENV, "")).strip()
+    return Path(override) if override else Path(data_dir) / "ohlcv"
+
 
 #: Crossover strategy shared by the sizing/curve regression tests.
 SMA_CROSSOVER_STRATEGY = """
@@ -54,13 +77,11 @@ def deterministic_ohlcv_frame(*, periods: int = 300, start: float = 100.0) -> pd
         for _ in range(30):
             price += 0.5
             closes.append(price)
-        for _ in range(20):
-            closes.append(price)
+        closes.extend(price for _ in range(20))
         for _ in range(30):
             price -= 0.5
             closes.append(price)
-        for _ in range(20):
-            closes.append(price)
+        closes.extend(price for _ in range(20))
     closes = closes[:periods]
     timestamps = pd.date_range("2024-01-01", periods=len(closes), freq="h", tz="UTC")
     return pd.DataFrame(
@@ -79,21 +100,42 @@ def write_ohlcv(
     data_dir, symbol: str, frame: pd.DataFrame, *, timeframe: str = "1h",
     source: str = "test_source", asset_class: str = "equities",
 ) -> None:
-    """Write ``frame`` as the OHLCV parquet for ``symbol`` under ``data_dir``."""
-    symbol_dir = data_dir / "ohlcv" / source / asset_class / symbol
-    symbol_dir.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(symbol_dir / f"{timeframe}.parquet", index=False)
+    """Write ``frame`` as the OHLCV dataset for ``symbol`` under ``data_dir``.
+
+    Routes through ``ohlcv_store.write_frame`` so fixtures land in the
+    manifest layout (``ohlcv/<source>/<SYMBOL>/<SYMBOL>_<TF>.parquet``).
+    The frame is normalised to the store's write contract first — sorted,
+    unique, UTC timestamps.
+    """
+    from shared import ohlcv_store
+
+    prepared = frame.copy()
+    prepared.columns = [str(column).lower() for column in prepared.columns]
+    if "timestamp" in prepared.columns:
+        prepared["timestamp"] = pd.to_datetime(
+            prepared["timestamp"], utc=True, errors="coerce"
+        )
+        prepared = prepared.dropna(subset=["timestamp"])
+        prepared = prepared.sort_values("timestamp").drop_duplicates(
+            subset=["timestamp"], keep="last"
+        )
+    ohlcv_store.write_frame(
+        data_dir, source, symbol, timeframe, prepared, asset_class=asset_class
+    )
 
 
 def with_zero_fees(payload: dict) -> dict:
-    """Merge an explicit no-cost fee declaration into engine-test params (#84).
+    """Merge an explicit no-cost declaration into engine-test params (#84, #130).
 
     Shared by engine contract/parity tests whose fixtures assert
-    gross-equivalent numbers: declaring ``fees="zero"`` keeps the numbers
-    identical while satisfying the mandatory fee-config gate.
+    gross-equivalent numbers: declaring ``fees="zero"`` and
+    ``slippage="none"`` keeps the numbers identical while satisfying the
+    mandatory cost-model gates. (The name predates #130; it now declares a
+    fully cost-free run, not just fees.)
     """
     merged = dict(payload)
     params = dict(merged.get("parameters") or {})
     params.setdefault("fees", "zero")
+    params.setdefault("slippage", "none")
     merged["parameters"] = params
     return merged

@@ -31,12 +31,8 @@ from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
 from runner.engines._shared import (
     resolve_bar_spread,
-)
-from runner.engines._shared import (
-    resolve_max_leverage as _resolve_max_leverage,
-)
-from runner.engines._shared import (
-    resolve_max_position_exposure_pct as _resolve_max_position_exposure_pct,
+    resolve_max_leverage,
+    resolve_max_position_exposure_pct,
 )
 from runner.engines._shared import (
     serialize_meta_value as _serialize_meta_value,
@@ -49,6 +45,7 @@ from runner.engines.base import (
 )
 from runner.fees import resolve_fee_model
 from runner.stats import compute_stats_for_result
+from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
@@ -115,9 +112,10 @@ def _apply_fill_parity(
       column is configured AND the entry bar is locatable — otherwise the
       engine price stands (default off = unchanged behavior).
     - Non-level exits (anything but stop_loss/take_profit/trailing_stop)
-      follow ``signal_exit_fill``: "close" (default) fills at the exit bar's
-      close, "open" at its open; SHORT open-exits pay the spread (ask).
-      Level exits keep the engine price (stop-market fills at the level).
+      follow the ``close`` fill: the recorded leg bar's close (the only
+      mode this frozen adapter accepts — ``next_open`` is refused and the
+      ``open`` mode was removed, issue #153). Level exits keep the engine
+      price (stop-market fills at the level).
     - Touched legs get their pnl recomputed from the new prices so
       trade.pnl stays consistent ahead of risk sizing.
 
@@ -129,7 +127,14 @@ def _apply_fill_parity(
     """
     if not trades or df is None or df.empty or "timestamp" not in df.columns:
         return
-    fill_at_open = str(getattr(config, "signal_exit_fill", "close") or "close").lower() == "open"
+    # Only the legacy "close" fill reaches this frozen adapter:
+    # _frozen_signal_exit_fill refuses "next_open" and normalize_signal_exit_fill
+    # rejects the removed "open" mode (issue #153), so non-level legs always
+    # re-price at the recorded leg bar's close. Normalizing here keeps the
+    # helper loud even when the config bypassed pydantic validation.
+    contract.normalize_signal_exit_fill(
+        getattr(config, "signal_exit_fill", "close") or "close"
+    )
     timestamp_series = df["timestamp"]
     for trade in trades:
         entry_idx = _locate_trade_bar(timestamp_series, trade.entry_time)
@@ -153,14 +158,9 @@ def _apply_fill_parity(
                 continue
             row = df.iloc[exit_idx]
             try:
-                if fill_at_open:
-                    base = float(row["open"])
-                else:
-                    base = float(row["close"])
+                base = float(row["close"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if fill_at_open and trade.direction == "SHORT":
-                base += _pyne_bar_spread(row, parameters)
             leg.price = round(base, 6)
         try:
             total = 0.0
@@ -242,6 +242,31 @@ def _pyne_cli_start_bound(start_date: str) -> str:
     return raw
 
 
+def _frozen_signal_exit_fill(config: BacktestConfig) -> BacktestConfig:
+    """Refuse the native-only ``next_open`` exit model on this frozen adapter.
+
+    ADR ``docs/adr/0002-native-single-strategy-engine.md``: frozen engines
+    keep their existing semantics until removal and get fail-loud guards, not
+    silent re-interpretation. ``next_open`` is the native default, so a
+    ``BacktestConfig`` that never touched the field would otherwise simulate
+    the legacy signal-bar fill while the persisted meta claimed otherwise —
+    refuse instead of warn-and-run.
+    """
+    # normalize first: a config that bypassed BacktestConfig validation still
+    # fails loudly on the removed "open" mode (issue #153) instead of silently
+    # keeping an unsupported fill.
+    mode = contract.normalize_signal_exit_fill(
+        getattr(config, "signal_exit_fill", "close") or "close"
+    )
+    if mode == contract.SIGNAL_EXIT_FILL_NEXT_OPEN:
+        raise ValueError(
+            "engine 'pynecore' does not implement signal_exit_fill='next_open'; "
+            "frozen engines keep their legacy signal-bar fill — pass "
+            "signal_exit_fill='close' explicitly, or run the native engine"
+        )
+    return config
+
+
 class PyneCoreAdapter(EngineAdapter):
     """Adapter for PyneCore-based Pine-style backtesting."""
 
@@ -256,6 +281,7 @@ class PyneCoreAdapter(EngineAdapter):
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
         require_generated_strategy_approval(strategy_path)
+        config = _frozen_signal_exit_fill(config)
         data_root = Path(config.data_dir) if config.data_dir else DATA_DIR
         resolved_parameters = resolve_strategy_parameters(strategy_path, config.parameters)
         # #84: missing fee/slippage config is a hard error, never silent gross.
@@ -277,8 +303,9 @@ class PyneCoreAdapter(EngineAdapter):
             # mirroring the native adapter); trades are gated to start_date
             # after parsing.
             load_start = _effective_load_start(config)
-            df = _load_ohlcv(
-                data_root, symbol, config.timeframe, load_start, config.end_date
+            df, entry = _load_ohlcv(
+                data_root, symbol, config.timeframe, load_start, config.end_date,
+                data_source=config.data_source or "",
             )
             if df is None or df.empty:
                 # Same rule as the native/vectorbt adapters (F24): a symbol with
@@ -293,11 +320,7 @@ class PyneCoreAdapter(EngineAdapter):
             trades, symbol_stats = self._run_pyne_for_symbol(
                 config, strategy_path, symbol, df, context_builder, trade_counter
             )
-            asset_class = _infer_asset_class(
-                Path(config.data_dir) if config.data_dir else DATA_DIR,
-                symbol,
-                config.timeframe,
-            )
+            asset_class = _infer_asset_class(entry)
             asset_classes[str(symbol).upper()] = asset_class
             trade_counter += len(trades)
             all_trades.extend(trades)
@@ -437,6 +460,7 @@ class PyneCoreAdapter(EngineAdapter):
         try:
             result = subprocess.run(
                 cmd,
+                check=False,
                 capture_output=True,
                 text=True,
                 cwd=str(tmpdir_path),
@@ -1038,42 +1062,24 @@ def _load_ohlcv(
     timeframe: str,
     start_date: str,
     end_date: str,
-) -> pd.DataFrame | None:
-    """Find and load OHLCV parquet for a symbol."""
-    ohlcv_root = data_root / "ohlcv"
-    matches = sorted(
-        ohlcv_root.rglob(f"**/{symbol}/{timeframe}.parquet"),
-        key=lambda path: path.as_posix(),
+    *,
+    data_source: str = "",
+) -> tuple[pd.DataFrame | None, ohlcv_store.DatasetEntry | None]:
+    """Find and load OHLCV data for a symbol via the manifest store."""
+    entry = ohlcv_store.find_dataset(
+        data_root, symbol, timeframe, data_source=data_source
     )
-    if not matches:
-        return None
+    if entry is None:
+        return None, None
 
-    df = pd.read_parquet(matches[0])
-    df.columns = [c.lower() for c in df.columns]
-    df = contract.normalize_ohlcv_frame(df)
-
-    if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-        # Conformance (Cleanup 16-A, F9): shared date-filter convention — a
-        # date-only end boundary is inclusive of the full day.
-        df = contract.apply_date_filter(df, start=start_date, end=end_date)
-
-    return df.reset_index(drop=True)
+    df = ohlcv_store.read_frame(entry, start=start_date, end=end_date)
+    return df, entry
 
 
-def _infer_asset_class(data_root: Path, symbol: str, timeframe: str) -> str:
-    matches = sorted(
-        (data_root / "ohlcv").rglob(f"**/{symbol}/{timeframe}.parquet"),
-        key=lambda path: path.as_posix(),
-    )
-    if not matches:
+def _infer_asset_class(entry: ohlcv_store.DatasetEntry | None) -> str:
+    if entry is None:
         return "unknown"
-    parts = matches[0].parts
-    try:
-        ohlcv_idx = parts.index("ohlcv")
-        return parts[ohlcv_idx + 2].lower()
-    except (ValueError, IndexError):
-        return "unknown"
+    return entry.asset_class or "unknown"
 
 
 def _normalize_trade_exits(trades: list[Trade]) -> None:
@@ -1159,7 +1165,7 @@ def _apply_risk_sizing(
     equity = float(config.initial_capital)
     if not math.isfinite(equity) or equity <= 0:
         raise ValueError("PyneCore initial capital must be finite and > 0")
-    max_leverage = _resolve_max_leverage(config.max_leverage)
+    max_leverage = resolve_max_leverage(config.max_leverage)
     if not math.isfinite(max_leverage) or max_leverage <= 0:
         raise ValueError("PyneCore max_leverage must be finite and > 0")
 
@@ -1208,7 +1214,7 @@ def _apply_risk_sizing(
     for trade, entry_time, _exit_time in ordered:
         _release_through(entry_time)
         symbol_class = class_by_symbol.get(str(trade.symbol).upper(), asset_class)
-        max_position_exposure_pct = _resolve_max_position_exposure_pct(
+        max_position_exposure_pct = resolve_max_position_exposure_pct(
             config.max_position_exposure_pct, symbol_class
         )
         if not 0 < max_position_exposure_pct <= 1:

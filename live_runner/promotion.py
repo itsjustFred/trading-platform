@@ -48,10 +48,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from runner.approval_gate import _sha256_of
+from runner.approval_gate import sha256_of
 from runner.promotion_gate import StrategyNotPromotedError, require_promoted
 from shared.models import LiveDeploymentConfig
-from shared.strategy_registry import DEFAULT_STRATEGIES_DIR, load_strategy_meta
+from shared.strategy_registry import (
+    DEFAULT_STRATEGIES_DIR,
+    is_ignored_strategy_dir_name,
+    load_strategy_meta,
+)
 
 SIGNAL_BOTS_ROOT = Path(__file__).resolve().parent.parent / "signal_bots"
 #: Repository root that the import closure of a signal bot is resolved against.
@@ -75,12 +79,13 @@ class PromotionTarget:
 
 
 def deployment_signal_processor_name(deployment: LiveDeploymentConfig) -> str:
-    """Registered processor id of a deployment, ``""`` when none is configured."""
-    configured = deployment.signal_config or {}
-    settings = deployment.settings or {}
-    return str(
-        configured.get("signal_processor") or settings.get("signal_processor") or ""
-    ).strip().lower()
+    """Registered processor id of a deployment, ``""`` when none is configured.
+
+    Delegates to the model's own property: deployment validation (#150 trailing
+    gates) and the daemon resolve the same id through the same definition, so
+    the promotion gate hashes the processor that is actually applied there.
+    """
+    return deployment.signal_processor_name
 
 
 def _module_file(name: str, repo_root: Path) -> Path | None:
@@ -187,7 +192,7 @@ def repository_import_closure(start: Path, *, repo_root: Path | None = None) -> 
                 resolved = init.resolve()
                 seen.add(resolved)
                 todo.append(resolved)
-                found[_repository_key(resolved, root)] = _sha256_of(resolved)
+                found[_repository_key(resolved, root)] = sha256_of(resolved)
     while todo:
         current = todo.pop()
         try:
@@ -209,12 +214,12 @@ def repository_import_closure(start: Path, *, repo_root: Path | None = None) -> 
                     if dotted not in resolved_names:
                         module = _module_file(dotted, root)
                         resolved_names[dotted] = module.resolve() if module else None
-                    resolved = resolved_names[dotted]
-                    if resolved is None or resolved in seen:
+                    resolved_module = resolved_names[dotted]
+                    if resolved_module is None or resolved_module in seen:
                         continue
-                    seen.add(resolved)
-                    todo.append(resolved)
-                    found[_repository_key(resolved, root)] = _sha256_of(resolved)
+                    seen.add(resolved_module)
+                    todo.append(resolved_module)
+                    found[_repository_key(resolved_module, root)] = sha256_of(resolved_module)
     return dict(sorted(found.items()))
 
 
@@ -250,7 +255,7 @@ def signal_bot_target(
     if not module_path.is_file():
         raise PromotionTargetError(f"signal processor module not found for '{name}'")
     try:
-        config_sha256 = _sha256_of(config_path)
+        config_sha256 = sha256_of(config_path)
     except OSError as exc:
         raise PromotionTargetError(
             f"signal processor config is unreadable for '{name}'"
@@ -280,15 +285,32 @@ def strategy_target(
     # directly named strategy directory, never a path.
     if not name or name in {".", ".."} or any(char in name for char in "/\\:\0"):
         raise PromotionTargetError(f"'{strategy_name}' is not a strategy name")
+    if is_ignored_strategy_dir_name(name):
+        # Discovery never lists strategies/<aux>/ material; promotion must not
+        # load it either.
+        raise PromotionTargetError(f"'{name}' is a reserved auxiliary directory name")
     path = root / name / f"{name}.py"
     if not path.is_file():
         # Relative on purpose: this text reaches API clients.
         raise PromotionTargetError(
             f"no strategy file for '{name}' (expected strategies/{name}/{name}.py)"
         )
+    # Mirror discovery containment: the file must resolve inside the
+    # strategies tree and outside every auxiliary dir, so a symlinked
+    # strategy directory cannot smuggle in code iter_strategy_files skips.
+    try:
+        resolved_parts = path.resolve().relative_to(root.resolve()).parts[:-1]
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PromotionTargetError(
+            f"strategy '{name}' does not resolve inside the strategies tree"
+        ) from exc
+    if any(is_ignored_strategy_dir_name(part) for part in resolved_parts):
+        raise PromotionTargetError(
+            f"'{name}' resolves into a reserved auxiliary directory"
+        )
     try:
         meta = load_strategy_meta(path, root)
-    except Exception as exc:
+    except Exception as exc:  # except-kind: money-decision
         raise PromotionTargetError(f"STRATEGY_META of '{name}' is unreadable: {exc}") from exc
     defaults = meta.get("parameters", {}) if isinstance(meta, Mapping) else None
     if not meta or not isinstance(defaults, Mapping):

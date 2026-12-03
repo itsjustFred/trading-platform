@@ -25,7 +25,7 @@ def test_build_cli_command_keeps_strategy_risk_and_symbol_cell(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=25000.0,
         risk_pct=0.0075,
         max_position_exposure_pct=None,
@@ -109,7 +109,7 @@ def test_subprocess_timeout_is_isolated_to_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -148,7 +148,7 @@ def test_subprocess_child_uses_filtered_environment(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -185,7 +185,7 @@ def test_subprocess_launch_failure_is_isolated_to_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -276,6 +276,75 @@ def test_in_process_uses_resolved_dates_for_daily_equity(monkeypatch, tmp_path):
     assert result["end"] == "2024-02-01"
 
 
+def test_native_grid_refuses_use_trailing_sl_before_running_cells(monkeypatch, tmp_path):
+    """A native grid whose params request trailing stops must fail fast.
+
+    The maintainer decision (2026-11-23) makes ``use_trailing_sl=true`` an
+    unsupported native configuration; the grid must refuse it up front instead
+    of dispatching cells that would each compute a fixed stop.
+    """
+    strategy = tmp_path / "custom_swings_supertrend.py"
+    strategy.write_text(
+        "STRATEGY_META = {'name': 'custom_swings_supertrend'}\n"
+        "def generate_signals(df, params):\n"
+        "    import pandas as pd\n"
+        "    return pd.Series(False, index=df.index), pd.Series(False, index=df.index), {}, []\n",
+        encoding="utf-8",
+    )
+
+    def fail_if_cell_runs(**kwargs):
+        raise AssertionError("grid cells must not run for a refused config")
+
+    monkeypatch.setattr(bg, "run_one_backtest", fail_if_cell_runs)
+
+    with pytest.raises(ValueError, match="trailing stops are not modelled by the native engine"):
+        run_backtest_grid(
+            strategy=str(strategy),
+            symbols=["AAPL"],
+            timeframes=["1d"],
+            start="2024-01-01",
+            end="2024-01-31",
+            engine="native",
+            params={"use_trailing_sl": True},
+            output_dir=tmp_path / "out",
+            save_sqlite=False,
+        )
+
+
+def test_native_grid_cell_refuses_use_trailing_sl(monkeypatch, tmp_path):
+    """A direct in-process native cell carries the same refusal."""
+    strategy = tmp_path / "custom_swings_supertrend.py"
+    strategy.write_text(
+        "STRATEGY_META = {'name': 'custom_swings_supertrend'}\n"
+        "def generate_signals(df, params):\n"
+        "    import pandas as pd\n"
+        "    return pd.Series(False, index=df.index), pd.Series(False, index=df.index), {}, []\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: [])
+
+    result = bg.run_one_backtest_in_process(
+        bg.CellRequest(
+            strategy=str(strategy),
+            symbol="AAPL",
+            timeframe="1d",
+            start="2024-01-01",
+            end="2024-01-31",
+            engine="native",
+            capital=10_000.0,
+            risk_pct=0.01,
+            params={"use_trailing_sl": True},
+            output_dir=tmp_path / "out",
+            data_dir=str(tmp_path / "data"),
+            skip_existing=False,
+            save_sqlite=False,
+        )
+    )
+
+    assert result["status"] == "failed"
+    assert "trailing stops are not modelled by the native engine" in result["error"]
+
+
 def test_subprocess_command_does_not_pass_grid_only_flags(tmp_path):
     """Regression (F3): runner.cli run has no --keep-indicators flag."""
     cmd = build_cli_command(
@@ -284,7 +353,7 @@ def test_subprocess_command_does_not_pass_grid_only_flags(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_pct=None,
@@ -310,7 +379,7 @@ def test_subprocess_command_forwards_keep_indicators(tmp_path):
         timeframe="1h",
         start="2025-01-01",
         end="2025-12-31",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_pct=None,
@@ -378,7 +447,7 @@ def test_missing_data_fails_only_that_cell(monkeypatch, tmp_path):
         timeframe="1h",
         start="",
         end="",
-        engine="vectorbt",
+        engine="native",
         capital=10000.0,
         risk_pct=0.01,
         max_position_exposure_pct=None,
@@ -400,25 +469,50 @@ def test_missing_data_fails_only_that_cell(monkeypatch, tmp_path):
 
 def test_detect_date_range_handles_case_insensitive_timestamp_column(tmp_path):
     """CodeRabbit (cycle 2, minor): a parquet whose timestamp column is cased
-    differently must still contribute its range (same contract as
-    runner.cli._detect_date_range); a file without any timestamp column fails
-    loudly instead of being projected into a KeyError."""
+    differently must still contribute its range; a manifest-declared file
+    without readable timestamp bounds fails loudly instead of being projected
+    into a KeyError."""
     import pandas as pd
 
+    from shared import ohlcv_store
+
     data_dir = tmp_path / "data"
-    cased = data_dir / "ohlcv" / "test" / "AAA" / "1d.parquet"
-    cased.parent.mkdir(parents=True, exist_ok=True)
     stamps = pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC")
-    pd.DataFrame({"Timestamp": stamps, "close": [1.0] * 5}).to_parquet(cased, index=False)
+    closes = [1.0] * 5
+    ohlcv_store.write_frame(
+        data_dir,
+        "test",
+        "AAA",
+        "1d",
+        pd.DataFrame(
+            {
+                "Timestamp": stamps,
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+            }
+        ),
+        asset_class="equities",
+    )
 
     start, end = bg._detect_date_range("AAA", "1d", str(data_dir))
     assert (start, end) == ("2024-01-01", "2024-01-05")
 
-    nots = data_dir / "ohlcv" / "test" / "BBB" / "1d.parquet"
-    nots.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({"px": [1.0, 2.0]}).to_parquet(nots, index=False)
+    # A manifest-declared file whose timestamps cannot be bounded at all:
+    # detection must refuse loudly, not crash or fabricate a range.
+    bbb_path = (
+        ohlcv_store.source_dir(data_dir, "test") / "BBB" / "BBB_D1.parquet"
+    )
+    bbb_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"px": [1.0, 2.0]}).to_parquet(bbb_path, index=False)
+    manifest = ohlcv_store.read_manifest(data_dir, "test")
+    manifest.setdefault("BBB", {"files": {}})["files"]["BBB_D1.parquet"] = {
+        "rows": 2
+    }
+    ohlcv_store.write_manifest(data_dir, "test", manifest)
 
-    with pytest.raises(ValueError, match="timestamp column"):
+    with pytest.raises(ValueError, match="valid timestamps"):
         bg._detect_date_range("BBB", "1d", str(data_dir))
 
 
@@ -449,30 +543,45 @@ def test_grid_tasks_carry_keep_indicators(tmp_path, monkeypatch):
 # ─── grid cell identity: a stale artifact is refused, never reused ───────────
 
 
-def _write_frame(path, *, periods: int = 5) -> None:
+def _write_frame(data_dir, source: str = "yfinance", *, periods: int = 5):
+    """One AAPL/1d dataset under ``data_dir`` via the manifest store."""
     import pandas as pd
+    from shared import ohlcv_store
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
-        {
-            "timestamp": pd.date_range("2024-01-01", periods=periods, freq="D", tz="UTC"),
-            "close": [float(index + 1) for index in range(periods)],
-        }
-    ).to_parquet(path, index=False)
+    closes = [float(index + 1) for index in range(periods)]
+    return ohlcv_store.write_frame(
+        data_dir,
+        source,
+        "AAPL",
+        "1d",
+        pd.DataFrame(
+            {
+                "timestamp": pd.date_range(
+                    "2024-01-01", periods=periods, freq="D", tz="UTC"
+                ),
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+                "volume": [1.0] * periods,
+            }
+        ),
+        asset_class="equity",
+        region="US",
+    )
 
 
 def _identity_fixture(tmp_path, *, periods: int = 5, stamp: bool = True):
     """A data dir, a strategy file and a persisted cell artifact for one cell.
 
-    Returns ``(request, artifact, parquet)``. When ``stamp`` is set the artifact
+    Returns ``(request, artifact, data_dir)``. When ``stamp`` is set the artifact
     carries the identity a real run would have written, so the reuse decision
     has something legitimate to accept.
     """
     from shared.models import BacktestMeta, BacktestResult
 
     data_dir = tmp_path / "data"
-    parquet = data_dir / "ohlcv" / "yfinance" / "equity" / "US" / "AAPL" / "1d.parquet"
-    _write_frame(parquet, periods=periods)
+    _write_frame(data_dir, periods=periods)
     output_dir = tmp_path / "out"
     output_dir.mkdir(parents=True, exist_ok=True)
     strategy = tmp_path / "demo.py"
@@ -513,7 +622,7 @@ def _identity_fixture(tmp_path, *, periods: int = 5, stamp: bool = True):
         result.meta.data = {**result.meta.data, "grid_identity": identity}
     artifact = output_dir / f"{bg.build_run_id(str(strategy), 'AAPL', '1d')}.trades.json"
     result.save(artifact)
-    return request, artifact, parquet
+    return request, artifact, data_dir
 
 
 def _cell_record(request) -> dict:
@@ -529,9 +638,9 @@ def test_resume_recomputes_when_the_underlying_frame_changed(tmp_path):
     the data fingerprint is the only thing that can catch it. Reusing here
     reports numbers from five bars as the answer for nine.
     """
-    request, _artifact, parquet = _identity_fixture(tmp_path)
+    request, _artifact, data_dir = _identity_fixture(tmp_path)
     # A different length, so this is not a mere mtime touch.
-    _write_frame(parquet, periods=9)
+    _write_frame(data_dir, periods=9)
 
     record = _cell_record(request)
 
@@ -632,6 +741,61 @@ def test_in_process_cell_stamps_its_identity(monkeypatch, tmp_path):
     assert stamped["data"] is not None, "the stamp must record the data it read"
     # The point of the stamp: the very next resume accepts it.
     assert _cell_record(request)["status"] == "skipped_existing"
+
+
+def test_in_process_out_of_scope_engine_stamps_not_modeled_slippage(
+    monkeypatch, tmp_path
+):
+    """#130: an in-process out-of-scope-engine cell must record the explicit 'not
+    modeled' slippage note on its artifact — never silence. Guards the
+    ``meta.data['slippage']`` setdefault in ``_run_backtest_in_process_body``."""
+    from dataclasses import replace
+
+    from shared.models import BacktestMeta, BacktestResult
+
+    request, artifact, _parquet = _identity_fixture(tmp_path, stamp=False)
+    request = replace(request, engine="pynecore")
+    artifact.unlink()
+    monkeypatch.setattr(bg, "require_generated_strategy_approval", lambda strategy: None)
+    monkeypatch.setattr(bg, "detect_strategy_type", lambda path: bg.StrategyType.MARKET_DATA)
+    monkeypatch.setattr(
+        bg, "resolve_strategy_parameters", lambda strategy, params: dict(params or {})
+    )
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: [])
+    monkeypatch.setattr(bg, "attach_daily_equity", lambda result, **kwargs: result)
+    monkeypatch.setattr(bg, "merge_canonical_stats", lambda result: None)
+
+    class FakeEngine:
+        def validate_config(self, config):
+            return []
+
+        def run(self, config, strategy):
+            return BacktestResult(
+                meta=BacktestMeta(
+                    id=bg.build_run_id(strategy, "AAPL", "1d"),
+                    created_at="2024-01-06T00:00:00+00:00",
+                    engine="pynecore",
+                    strategies=["demo"],
+                    backtest_start="2024-01-01",
+                    backtest_end="2024-01-05",
+                    initial_capital=10_000.0,
+                    data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+                ),
+                trades=[],
+                equity_curve=[],
+                stats={},
+            )
+
+    monkeypatch.setattr(bg, "get_engine", lambda engine: FakeEngine())
+
+    result = bg.run_one_backtest_in_process(request)
+
+    assert result["status"] == "ok"
+    slippage = json.loads(artifact.read_text(encoding="utf-8"))["meta"]["data"][
+        "slippage"
+    ]
+    assert slippage["models"] == {}
+    assert "does not apply a slippage model" in slippage["note"]
 
 
 def test_subprocess_cell_stamps_its_identity(monkeypatch, tmp_path):

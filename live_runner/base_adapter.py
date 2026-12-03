@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from collections.abc import Callable, Collection
+from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Iterator
+from operator import attrgetter
+from typing import TYPE_CHECKING, Any, Iterator
 
+from live_runner.account_order_lock import account_order_placement
+from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import LiveSignal
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 #: Marker in signal metadata (`risk_sizing_mode`) for exit-only flatten
 #: orders. Shared constant (pre-mortem PM1): producer (daemon) and consumers
@@ -54,12 +61,12 @@ def order_not_submitted() -> Iterator[None]:
     """
     try:
         yield
-    except BaseException as exc:
+    except BaseException as exc:  # except-kind: money-decision
         try:
             setattr(exc, _ORDER_NOT_SUBMITTED_ATTR, True)
-        except Exception:  # pragma: no cover - exotic exception types
-            # An exception that refuses attributes degrades to "outcome
-            # unknown", which is the safe default for every caller.
+        except Exception:  # pragma: no cover  # except-kind: money-decision  # noqa: S110
+            # An exception that refuses attributes (exotic exception types)
+            # degrades to "outcome unknown", the safe default for every caller.
             pass
         raise
 
@@ -67,6 +74,28 @@ def order_not_submitted() -> Iterator[None]:
 def is_order_not_submitted(exc: BaseException) -> bool:
     """Whether an adapter proved the failure happened before any broker write."""
     return bool(getattr(exc, _ORDER_NOT_SUBMITTED_ATTR, False))
+
+
+class BrokerOrderRejectedError(RuntimeError):
+    """The broker received the order request and definitively refused it.
+
+    Distinct from a pre-request failure marked by :func:`order_not_submitted`:
+    the request DID reach the broker, but the broker's correlated answer was
+    a refusal (cTrader ``ProtoOAOrderErrorEvent`` as the response payload),
+    not an acceptance - so nothing was opened (entry) or closed (exit) and
+    the outcome is as certain as a pre-request refusal. A caller may release
+    its submission lease and record the signal as rejected instead of holding
+    it for reconciliation.
+
+    Adapters raise this ONLY when the refusal is provably tied to the request
+    that was sent: a timeout, a transport failure, or an error event that
+    cannot be correlated to this order stays an ordinary exception (unknown
+    outcome), never this type.
+    """
+
+    def __init__(self, message: str, *, error_code: str = "") -> None:
+        self.error_code = str(error_code or "").strip()
+        super().__init__(message)
 
 
 def is_unbounded_tp(metadata: object) -> bool:
@@ -138,7 +167,7 @@ def money_digits_from_trader(trader: Any) -> int:
             pass
 
     try:
-        digits = int(raw)
+        digits = int(raw)  # type: ignore[call-overload]  # raw is validated by the surrounding try/except
     except (TypeError, ValueError, OverflowError):
         return _money_digits_fallback("moneyDigits is not an integer", raw)
     if isinstance(raw, bool) or not (0 <= digits <= MAX_MONEY_DIGITS):
@@ -151,13 +180,16 @@ def money_scale(money_digits: int) -> int:
     return 10**money_digits
 
 
-def commission_cost(signed_cash_flow: float) -> float:
+def commission_from_signed_cash_flow(signed_cash_flow: float) -> float:
     """``live_executions.commission`` convention: a charge is a POSITIVE cost.
 
     Net PnL is ``gross - commission`` everywhere (viewer, ``net_pnl``), so every adapter must
-    store what the fill cost as a positive number and a rebate as a negative one. A broker that
-    reports a signed cash flow (cTrader: ``ProtoOADeal.commission`` is negative for a charge)
-    is converted with this helper. ``0`` stays ``0.0`` (never ``-0.0``).
+    store what the fill cost as a positive number. A broker that reports a signed cash flow
+    (cTrader: ``ProtoOADeal.commission`` is negative for a charge) is converted with this
+    helper; ``0`` stays ``0.0`` (never ``-0.0``). This is the ONLY sanctioned way to turn a
+    broker-signed commission into the stored convention - the result still has to pass the
+    ``commission`` write guard (`shared.models.validate_commission_cost`), which refuses a
+    negative value, so a broker rebate (a positive cash flow here) cannot be stored.
 
     Raises ``ValueError`` on a non-finite value: ``0.0`` is a KNOWN zero fee, so garbage must not
     be turned into one. A caller that wants "unknown" handles it before calling (cTrader stores
@@ -240,6 +272,41 @@ def validate_live_quote_prices(
     return bid, ask
 
 
+#: How far a quote time may lie in the future before it is treated as a clock
+#: or feed fault rather than skew between our clock and the broker's (#125).
+LIVE_QUOTE_FUTURE_SKEW_SECONDS = 2.0
+
+#: Freshness verdicts of :func:`live_quote_time_rule`.
+QUOTE_TIME_RULE_MISSING = "quote_time_missing"
+QUOTE_TIME_RULE_INVALID = "quote_time_invalid"
+QUOTE_TIME_RULE_IN_FUTURE = "quote_time_in_future"
+QUOTE_TIME_RULE_STALE = "quote_stale"
+
+
+def live_quote_time_rule(
+    timestamp: object, *, now: datetime, max_age_seconds: float
+) -> tuple[str | None, float | None]:
+    """Freshness verdict and age in seconds for a quote time (#125).
+
+    Fails closed: a missing time, anything but a timezone-aware datetime, a
+    time beyond :data:`LIVE_QUOTE_FUTURE_SKEW_SECONDS` in the future, or a
+    quote older than ``max_age_seconds`` all reject. One implementation for
+    every layer that gates or sizes on a broker quote — the entry-deviation
+    gate, the pip-value conversion check and the pre-submit caps (#302) must
+    agree on what "current" means.
+    """
+    if timestamp is None:
+        return QUOTE_TIME_RULE_MISSING, None
+    if not isinstance(timestamp, datetime) or timestamp.utcoffset() is None:
+        return QUOTE_TIME_RULE_INVALID, None
+    age = (now - timestamp).total_seconds()
+    if -age > LIVE_QUOTE_FUTURE_SKEW_SECONDS:
+        return QUOTE_TIME_RULE_IN_FUTURE, age
+    if age > max_age_seconds:
+        return QUOTE_TIME_RULE_STALE, age
+    return None, age
+
+
 @dataclass(frozen=True)
 class LivePipValue:
     """What one qty unit of a symbol gains or loses per 1.0 price move (#146).
@@ -293,6 +360,12 @@ class ControlOutcome:
                       incomplete (the cancel was accepted), but such an order may still
                       fill in a cancel/fill race, so a STOPPED deployment must not be
                       stamped enforced while any remain. Empty for brokers with no such state.
+    ``unknown``       items whose outcome could not be classified - the request may or
+                      may not have landed (e.g. a response whose type this client cannot
+                      name). Its own bucket, deliberately not ``failed``: the broker did
+                      not refuse anything, it answered in a way that cannot be read. The
+                      item is retried like a failure but an operator can tell "the broker
+                      said no" from "we do not know".
 
     ``complete`` is the contract: a caller may only treat the account as stopped/flat when the
     sweep was complete. A partial sweep must be retried or escalated, never recorded as enforced.
@@ -304,23 +377,35 @@ class ControlOutcome:
     unidentified: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     pending_cancel: tuple[str, ...] = ()
+    unknown: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
-        """Whether every item the adapter could see was acted on successfully."""
-        return not self.unidentified and not self.failed
+        """Whether every item the adapter could see was acted on successfully.
+
+        Deliberately tolerates ``pending_cancel``; callers that must know
+        whether anything can still fill or rest should use ``outstanding``.
+        """
+        return not self.unidentified and not self.failed and not self.unknown
+
+    @property
+    def outstanding(self) -> bool:
+        """``not complete`` plus ``pending_cancel``: anything that may still fill."""
+        return bool(self.unidentified or self.failed or self.pending_cancel or self.unknown)
 
     def describe(self) -> str:
         """A one-line summary for logs and operator messages."""
-        if self.complete:
+        if not self.outstanding:
             return f"{self.completed} completed, nothing outstanding"
         return (
             f"{self.completed} completed, {len(self.unidentified)} unidentifiable "
-            f"{sorted(self.unidentified)}, {len(self.failed)} refused {sorted(self.failed)}"
+            f"{sorted(self.unidentified)}, {len(self.failed)} refused {sorted(self.failed)}, "
+            f"{len(self.pending_cancel)} pending cancel {sorted(self.pending_cancel)}, "
+            f"{len(self.unknown)} unknown {sorted(self.unknown)}"
         )
 
 
-def coerce_positive_live_qty(value: object, *, field_name: str = "qty") -> float:
+def coerce_positive_live_qty(value: Any, *, field_name: str = "qty") -> float:
     if isinstance(value, bool):
         raise ValueError(f"{field_name} must be numeric")
     try:
@@ -330,6 +415,52 @@ def coerce_positive_live_qty(value: object, *, field_name: str = "qty") -> float
     if not math.isfinite(parsed) or parsed <= 0:
         raise ValueError(f"{field_name} must be finite and positive")
     return parsed
+
+
+#: Values :meth:`BaseLiveAdapter.get_order_state` may return. ``None`` means
+#: "unknown" and always fails closed in the reconciler. ``ORDER_STATE_FILLED``
+#: distinguishes a fully executed order from other terminal outcomes so
+#: fill-aware workflows can tell "filled" from "died unfilled" without a
+#: second broker call.
+ORDER_STATE_WORKING = "working"
+ORDER_STATE_TERMINAL = "terminal"
+ORDER_STATE_FILLED = "filled"
+
+
+@dataclass(frozen=True)
+class BrokerOrderView:
+    """One working broker order, normalized for reconciliation (#303).
+
+    ``protection`` marks position-protection orders (bracket legs, attached
+    stop/target orders) so the reconciler does not mistake them for untracked
+    entry or exit orders.
+    """
+
+    order_id: str
+    client_order_id: str = ""
+    symbol: str = ""
+    side: str = ""
+    qty: float | None = None
+    order_type: str = ""
+    protection: bool = False
+
+
+@dataclass(frozen=True)
+class InstrumentSpec:
+    """The broker's trading grid for one symbol, to the extent known.
+
+    Every field is optional: ``None`` means "the adapter cannot say", never
+    a guessed value. ``qty_step`` is the smallest workable quantity
+    increment an exit is floored to, ``qty_tolerance`` the precision ledger
+    sums and broker positions agree to, ``price_tick`` the smallest price
+    increment and ``min_qty`` the smallest submittable quantity — all in the
+    adapter's own qty and price units.
+    """
+
+    qty_step: float | None = None
+    qty_tolerance: float | None = None
+    price_tick: float | None = None
+    min_qty: float | None = None
 
 
 @dataclass(frozen=True)
@@ -352,12 +483,54 @@ class ProtectiveStop:
 
 
 class BaseLiveAdapter(ABC):
-    """Abstract broker adapter for live order routing and fill streaming."""
+    """Abstract broker adapter for live order routing and fill streaming.
+
+    Capability contract: every optional member is declared on this class so
+    callers never probe with ``getattr``/``hasattr`` and mypy sees the whole
+    surface. The not-supported rule is uniform — a method that cannot be
+    provided raises ``NotImplementedError``, a query returns its documented
+    "cannot say" value, and ``supports_*`` properties return ``False``.
+    Implementations must never let ``NotImplementedError`` escape for any
+    other reason: a genuine failure raises a different exception, which
+    callers treat as unreadable rather than unsupported.
+    """
 
     #: Broker key as used by ``LiveAccountConfig.broker`` and by the per-broker
     #: trailing-mode table in ``shared.trailing``. Blank means "unknown", which
     #: every per-broker lookup treats as the fail-closed baseline.
     broker_name: str = ""
+
+    #: Connection/readiness state the daemon's readiness probe reads. ``None``
+    #: means "the adapter never reported it" and counts as ready - only a
+    #: literal ``False`` blocks (Alpaca has no ``_authenticated`` at all).
+    _connected: bool | None = None
+    _authenticated: bool | None = None
+
+    @property
+    def order_placement_account_id(self) -> str:
+        """The ``live_accounts.id`` whose broker book this adapter mutates.
+
+        Adapters name the broker account differently (Alpaca stores the live
+        account id directly; cTrader stores the cTrader trader id separately
+        from the configured account id), but the shared order-placement lock
+        must key on the same account the daemon's deployments use.
+        """
+        for attr in ("account_id", "account_config_id"):
+            value = getattr(self, attr, None)
+            if value:
+                return str(value)
+        return ""
+
+    def order_placement_lock(self) -> AbstractAsyncContextManager[None]:
+        """The shared per-account critical section for adapter-internal paths.
+
+        Adapter code that reads broker position/order state and then writes -
+        outside the daemon's submit chokepoints - takes this same lock so it
+        serialises with signal submissions and STOPPED/kill-switch flattens
+        (#362). It is not re-entrant: a path already inside the daemon's
+        ``submit_order`` call must not take it again.
+        """
+        return account_order_placement(self.order_placement_account_id)
 
     @abstractmethod
     async def connect(self) -> None:
@@ -381,6 +554,20 @@ class BaseLiveAdapter(ABC):
     async def get_balance(self) -> tuple[float, float]:
         """Return current account (balance, equity)."""
 
+    async def get_equity(self) -> float:
+        """Account equity including unrealized P&L, for the loss breaker (#301).
+
+        Defaults to ``get_balance()[1]``: adapters whose balance tuple already
+        carries true equity (Alpaca's ``account.equity``) need no override.
+        Adapters whose ``get_balance`` equity slot is really balance (cTrader,
+        per the #267 decision that sizing stays on realized balance) override
+        this so ONLY the breaker sees equity-with-unrealized-P&L. Sizing must
+        keep reading ``get_balance`` - this method exists so the breaker never
+        changes what sizing sees.
+        """
+        _, equity = await self.get_balance()
+        return float(equity)
+
     async def get_quote(self, symbol: str) -> LiveQuote:
         """Return the current broker bid/ask for ``symbol``.
 
@@ -402,16 +589,184 @@ class BaseLiveAdapter(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} cannot provide a pip value")
 
-    # ── Operator safety controls ──────────────────────────────────────────────────────────────
+    async def resolve_exit_position_target(
+        self, symbol: str, entry_signal_id: str
+    ) -> int | None:
+        """The broker position id that ``entry_signal_id``'s order opened (#382).
+
+        Per-lot exits name the entry signal they close; on a hedging broker
+        each entry is its own position, so the close must be pinned to that
+        position rather than sized off an ambiguous book. Adapters whose
+        positions carry no addressable id (netting books) return ``None`` and
+        the caller sizes the close off the single symbol position as before.
+        Implementations must return ``None`` only when no open position
+        resolves - never guess - and may raise when the lookup itself is
+        unreadable, which fails the exit closed.
+        """
+        return None
+
+    async def get_max_leverage(self, symbol: str) -> float | None:
+        """The broker's maximum leverage for this account and ``symbol``.
+
+        ``None`` means the broker maximum cannot be determined; callers must
+        treat that as 1x (fail safe), never guess a higher ceiling (#240).
+        """
+        return None
+
+    async def get_used_margin(self) -> float | None:
+        """Margin the broker already holds against open positions, account ccy.
+
+        The pre-submit leverage ceiling is MT5-style free margin — account
+        equity minus this figure, times the maximum leverage (#359, the live
+        half of the #347 backtest rule). ``None`` means it cannot be
+        determined; callers must treat that as unverifiable and refuse the
+        order (fail closed), never guess a lower figure — an understated used
+        margin would overstate free margin.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot report used margin"
+        )
+
+    # ── Capability surface probed by callers ────────────────────────────────────────────────
     #
-    # Status semantics built on top of these:
-    #   PAUSED  -> stop opening new positions; orders and positions are left untouched, and the
-    #              deployment can be resumed.
-    #   STOPPED -> stop opening new positions, cancel every open order, then flatten every open
-    #              position. Deliberately not implicit in PAUSED, so pausing never liquidates.
+    # The daemon, trailing stops, the internal strategy runner, pre-submit caps and
+    # reconciliation used to discover these members with ``getattr``/``callable``
+    # probes, each treating a missing one differently. They are declared here so
+    # mypy sees the whole contract. The not-supported rule is uniform: a method
+    # that cannot be provided raises ``NotImplementedError`` (the convention
+    # ``get_quote``/``list_protective_stops`` already use), a query returns its
+    # documented "cannot say" value, and ``supports_market_data_timeframe``
+    # returns ``True``.
     #
-    # Adapters that cannot honour a control leave it unsupported so the caller fails loudly
-    # instead of reading a silent no-op as "nothing was open".
+    # ``NotImplementedError`` therefore means exactly one thing: "this adapter
+    # does not provide the capability". An implementation must never let
+    # ``NotImplementedError`` escape for any other reason — a genuine failure
+    # raises a different exception, which callers treat as unreadable rather
+    # than unsupported.
+
+    async def disconnect(self) -> None:
+        """Release broker clients and streams.
+
+        The daemon treats an adapter that does not override this method as
+        already disconnected (``adapter_implements`` reads the inherited
+        default as "unsupported"). An override that raises
+        ``NotImplementedError`` is a contract violation and counts as a
+        failed disconnect, not a clean one.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot disconnect")
+
+    async def get_positions(self) -> list[dict[str, Any]]:
+        """Open positions as broker rows (``symbol``/``qty``/side fields).
+
+        Raises NotImplementedError when the broker cannot report positions;
+        every caller fails closed on that rather than reading the account as
+        flat.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot report positions")
+
+    async def working_order_ids(self) -> set[str]:
+        """Ids of every working order: broker order ids and client order ids.
+
+        Used to prove a previous exit finished before sizing the next one.
+        Raises NotImplementedError when the broker cannot list them; callers
+        fail closed rather than guess which orders are still working.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot list working orders"
+        )
+
+    @property
+    def is_demo(self) -> bool:
+        """Whether this adapter provably routes to a demo/paper account.
+
+        The flag's attribute name comes from the broker registry
+        (``shared.broker_facts.BrokerFacts.preflight_demo_field``): Alpaca
+        fills ``paper``, cTrader fills ``demo`` — the same field preflight
+        resolves, not a second copy of that knowledge. Fails closed on every
+        uncertainty: an unknown broker, a missing flag or a flag that is not
+        literally ``True`` all read as "not demo". An adapter whose broker is
+        not in the registry keeps the old probe's fallback: a literal ``True``
+        on either documented flag is the only proof accepted.
+        """
+        facts = find_broker_facts(self.broker_name)
+        if facts is not None:
+            return getattr(self, facts.preflight_demo_field, None) is True
+        return (
+            getattr(self, "demo", None) is True
+            or getattr(self, "paper", None) is True
+        )
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """The instrument's quantity/price grid for ``symbol``.
+
+        Raises NotImplementedError when the adapter cannot describe the
+        instrument; callers fail closed rather than guess a grid. Fields the
+        adapter does not know stay ``None`` — never an invented tick.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot describe instrument {symbol!r}"
+        )
+
+    def exit_qty_step(self, symbol: str) -> float:
+        """The instrument's smallest workable quantity step in qty units.
+
+        A property of the instrument, not of the order side: exit quantities
+        are floored to it before submission. Raises NotImplementedError when
+        the adapter cannot say; callers then leave the conversion to the
+        adapter's own submit path.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot report a quantity step"
+        )
+
+    def position_qty_tolerance(self, symbol: str) -> float:
+        """The quantity precision ledger sums and broker positions agree to.
+
+        Half of the instrument's smallest quantity step. Raises
+        NotImplementedError when the adapter cannot say; callers then use the
+        strict default, which never widens a match.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot report quantity precision"
+        )
+
+    async def get_market_data(
+        self,
+        symbol: str,
+        *,
+        timeframe: str,
+        limit: int = 200,
+    ) -> pd.DataFrame:
+        """Recent closed bars for ``symbol`` on ``timeframe`` as an OHLCV frame.
+
+        Raises NotImplementedError when the broker cannot serve market data;
+        callers fail closed rather than evaluate a strategy on guessed bars.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot serve market data"
+        )
+
+    def supports_market_data_timeframe(self, timeframe: str) -> bool:
+        """Whether :meth:`get_market_data` can serve ``timeframe``.
+
+        The default ``True`` preserves the pre-interface probe semantics: a
+        missing ``supports_market_data_timeframe`` used to mean "serves
+        everything". It is only meaningful on an adapter that overrides
+        ``get_market_data`` — every caller checks that override first, and an
+        adapter serving real bars should narrow this to the timeframes its
+        feed can actually provide. ``False`` means no retry can make the
+        broker serve it, so callers refuse the timeframe instead of polling
+        a feed that cannot answer.
+        """
+        return True
+
+    async def account_type(self) -> str | None:
+        """The account's proven type (``hedged``/``netted``/...) or ``None``.
+
+        ``None`` means "not proven" and is the fail-closed answer: only
+        adapters whose broker exposes the account type override this.
+        """
+        return None
 
     # ── Stop amendment (live trailing stops, issue #167) ──────────────────────────────────────
     #
@@ -435,6 +790,26 @@ class BaseLiveAdapter(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} cannot list protective stops")
 
+    async def list_reconciliation_orders(self) -> list[BrokerOrderView]:
+        """Every working order on the account, normalized for reconciliation.
+
+        Unlike :meth:`working_order_ids`, this view keeps the client order id and
+        marks position-protection orders so the reconciler can tell an untracked
+        entry/exit from a bracket leg or attached stop/target (#303).
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot list reconciliation orders")
+
+    async def get_order_state(self, order_id: str, *, client_order_id: str = "") -> str | None:
+        """Classify one order the ledger expects, by broker or client order id.
+
+        Returns ``"working"`` when the broker still has it open,
+        ``"terminal"`` when it reached a final state other than filled
+        (cancelled, expired, rejected), ``"filled"`` when it executed,
+        and ``None`` when the state cannot be determined - an unknown answer
+        must never suppress a reconciliation finding (#303).
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot look up order state")
+
     def round_stop_price(self, stop: ProtectiveStop, price: float) -> float:
         """Round a computed stop to a price the broker accepts.
 
@@ -454,6 +829,17 @@ class BaseLiveAdapter(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} cannot amend protective stops")
 
+    # ── Operator safety controls ──────────────────────────────────────────────────────────────
+    #
+    # Status semantics built on top of these:
+    #   PAUSED  -> stop opening new positions; orders and positions are left untouched, and the
+    #              deployment can be resumed.
+    #   STOPPED -> stop opening new positions, cancel every open order, then flatten every open
+    #              position. Deliberately not implicit in PAUSED, so pausing never liquidates.
+    #
+    # Adapters that cannot honour a control leave it unsupported so the caller fails loudly
+    # instead of reading a silent no-op as "nothing was open".
+
     @property
     def supports_cancel_orders(self) -> bool:
         """Whether :meth:`cancel_open_orders` is implemented for this broker."""
@@ -471,6 +857,25 @@ class BaseLiveAdapter(ABC):
         silent no-op for "nothing was open".
         """
         raise NotImplementedError(f"{type(self).__name__} cannot cancel open orders")
+
+    async def cancel_orders(
+        self, order_refs: Collection[str], *, symbol: str
+    ) -> ControlOutcome:
+        """Cancel the working orders ``order_refs`` names on ``symbol``.
+
+        ``order_refs`` carries broker order ids and client order ids (the
+        persisted signal id) of orders the caller owns - the internal
+        strategy runner uses it to retire one deployment's still-working
+        entry orders before a strategy exit (#382). The adapter cancels
+        exactly the working orders it can match on either id, on the named
+        symbol, and nothing else: other deployments' orders and position
+        protections are never touched. Raises NotImplementedError when the
+        broker cannot cancel a named subset, so a caller cannot mistake a
+        silent no-op for "the orders are gone".
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot cancel named orders"
+        )
 
     async def close_all_positions(self) -> ControlOutcome:
         """Flatten every open position for this account.
@@ -495,6 +900,70 @@ class BaseLiveAdapter(ABC):
         """Fill in commissions the broker reports only after the fill. Returns the rows updated.
 
         A no-op by default: a broker that states its fee on the fill has nothing to backfill.
-        Alpaca posts crypto fees end of day and overrides this (#124).
+        Alpaca reports crypto fees only as ``CFEE`` activities posted in batches after the
+        fill, and overrides this (#124).
         """
         return 0
+
+
+def adapter_implements(
+    adapter: BaseLiveAdapter, member: Callable[..., Any]
+) -> bool:
+    """Whether ``adapter`` provides its own callable ``member``.
+
+    ``member`` must be the ``BaseLiveAdapter`` attribute being probed (e.g.
+    ``BaseLiveAdapter.get_market_data``): passing the base function means
+    mypy checks the name, so a typo is a type error instead of a silently
+    ``False`` probe.
+
+    ``False`` covers every case the old ``getattr`` + ``callable`` probes
+    treated as "not supported": the attribute is missing, is not callable,
+    or is still the ``BaseLiveAdapter`` default — detected by comparing the
+    bound method's ``__func__`` against the base function, so plain
+    overrides, mixin overrides, decorated overrides and ``unittest.mock``
+    doubles all classify correctly. A ``super()``-delegating override counts
+    as implemented; the call then raises ``NotImplementedError`` and the
+    caller's fail-closed branch applies anyway. For method members only —
+    a data attribute or property is never callable and reports ``False``.
+    """
+    name = member.__name__
+    try:
+        bound = attrgetter(name)(adapter)
+    except AttributeError:
+        return False
+    if not callable(bound):
+        return False
+    return getattr(bound, "__func__", bound) is not member
+
+
+@dataclass(frozen=True)
+class QtyToleranceRead:
+    """The outcome of one ``position_qty_tolerance`` adapter read.
+
+    ``status`` is ``"reported"`` (``raw`` holds what the adapter returned),
+    ``"unsupported"`` (the documented ``NotImplementedError`` default) or
+    ``"error"`` (``error`` holds any other exception). The three stay
+    distinct so each caller keeps its own fail-closed policy and logging.
+    """
+
+    status: str
+    raw: object = None
+    error: Exception | None = None
+
+
+def read_adapter_qty_tolerance(
+    adapter: BaseLiveAdapter, symbol: str
+) -> QtyToleranceRead:
+    """Ask ``adapter`` for its quantity precision, classified once.
+
+    The daemon's exit sizing and the broker reconciler each carried a copy
+    of this read with a different fail-closed policy; the read itself —
+    including which exceptions mean "cannot say" — lives here so the two
+    cannot drift.
+    """
+    try:
+        return QtyToleranceRead("reported", adapter.position_qty_tolerance(symbol))
+    except NotImplementedError:
+        return QtyToleranceRead("unsupported")
+    except Exception as exc:  # except-kind: money-decision
+        return QtyToleranceRead("error", error=exc)
