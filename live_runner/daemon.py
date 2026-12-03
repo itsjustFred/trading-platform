@@ -81,6 +81,7 @@ from live_runner.deployment_policy import (
     normalize_signal_source,
     untradeable_signal_source_reason,
 )
+from live_runner.deployment_validation import validate_deployment
 from live_runner.exit_signals import (
     DEFAULT_QTY_TOLERANCE,
     EXIT_POSITION_SIDE_KEY,
@@ -4855,45 +4856,182 @@ async def _enforce_one_stopped_deployment(
     )
     return True
 
+
+def deployment_entry_quarantine_reason(deployment_id: object) -> str | None:
+    """The validation reason a stored deployment is quarantined for, or None.
+
+    Read by the entry gate's ``deployment_quarantine`` step through the
+    ``daemon`` module attribute, like every other gate seam. The registry
+    itself lives on ``DaemonRuntime`` (G28): ``deployment_entry_quarantine``
+    is rebuilt every sync tick by ``_load_db_accounts_and_deployments`` and
+    holds ``deployment_id`` -> reason for rows that failed
+    :func:`validate_deployment`.
+
+    G05 quarantine: a row that fails validation is NEVER dropped - it stays
+    in ``deployment_snapshot``, the enforcement sets and the
+    adapter-retention sets exactly as on main, so STOP/PAUSE enforcement,
+    strategy exits, trailing amendments, breaker scopes and reconciliation
+    keep working for it. Only its ENTRIES are refused, by the entry gate's
+    ``deployment_quarantine`` step, with this reason.
+    """
+    return current_runtime().deployment_entry_quarantine.get(str(deployment_id))
+
+
+def _alert_quarantined_deployments(
+    quarantined: Mapping[str, str],
+    deployments: Sequence[LiveDeploymentConfig],
+) -> None:
+    """ERROR + ``data.alert`` once per quarantined row per reason.
+
+    Mirrors ``_warn_untradeable_active_deployments``: the same reason for the
+    same row is not repeated on every sync tick, but a row whose reason
+    changes - or that leaves quarantine and relapses - is reported again.
+    The dedup map is ``DaemonRuntime.quarantine_alerted``.
+    """
+    alerted = current_runtime().quarantine_alerted
+    by_id = {str(deployment.id): deployment for deployment in deployments}
+    for deployment_id, reason in quarantined.items():
+        if alerted.get(deployment_id) == reason:
+            continue
+        deployment = by_id.get(deployment_id)
+        logger.error(
+            "ALERT: stored live deployment failed validation and is quarantined "
+            "for entries: %s. The row stays managed - STOP/PAUSE enforcement, "
+            "exits and reconciliation keep working - but no entry signal it "
+            "makes will be submitted until the row is fixed or retired.",
+            reason,
+            extra={
+                "data": {
+                    "alert": "deployment_entry_quarantine",
+                    "deployment_id": deployment_id,
+                    "account_id": (
+                        deployment.account_id if deployment is not None else None
+                    ),
+                    "strategy_name": (
+                        deployment.strategy_name if deployment is not None else None
+                    ),
+                    "status": (
+                        deployment.status if deployment is not None else None
+                    ),
+                    "reason": reason,
+                }
+            },
+        )
+        alerted[deployment_id] = reason
+    # A row that left quarantine (fixed, retired or deleted) alerts again if
+    # it ever comes back, instead of staying quiet on a stale reason. The
+    # comprehension snapshots the keys first: entries are deleted while
+    # iterating.
+    for deployment_id in [k for k in alerted if k not in quarantined]:
+        del alerted[deployment_id]
+
+
 async def _load_db_accounts_and_deployments(
+    *,
+    accounts_env_values: Mapping[str, str] | None = None,
 ) -> tuple[list[LiveAccountConfig], list[LiveDeploymentConfig]]:
     accounts_task = asyncio.to_thread(list_live_accounts)
     deployments_task = asyncio.to_thread(list_live_deployments)
     accounts, deployments = await asyncio.gather(accounts_task, deployments_task)
-    # #150: a stored deployment whose trailing override live cannot run is still
-    # loaded (so it stays listed, stoppable and enforceable), but every signal
-    # it produces is refused by the live gates. Say so loudly at load time. The
-    # same holds for a mode that only comes from the bot's own config default:
-    # it is not visible in the deployment's config, so the processor that would
-    # emit it is built here and asked (its config file is a few KB).
-    account_brokers = {account.id: account.broker for account in accounts}
+    # G05: every stored deployment goes through the one validator. A row that
+    # fails is QUARANTINED, never dropped (review B1): it stays in the
+    # returned list - snapshot, enforcement sets and adapter retention treat
+    # it exactly as on main - and only its entries are refused, by the entry
+    # gate, with the validation reason logged once per row per reason.
+    # Retired ``discord`` rows are the exception: they are recognised, not
+    # invalid, so they keep the legacy trailing-mode check and their single
+    # retirement WARNING exactly as before.
+    account_lookup = {account.id: account for account in accounts}
+    quarantined: dict[str, str] = {}
+    managed_deployments: list[LiveDeploymentConfig] = []
     for deployment in deployments:
+        managed_deployments.append(deployment)
+        if normalize_signal_source(deployment.signal_source) == RETIRED_DISCORD_SIGNAL_SOURCE:
+            _check_stored_trailing_mode(deployment, account_lookup)
+            continue
         try:
-            validate_live_deployment_trailing_mode(
+            validate_deployment(
                 deployment,
-                context=f"live deployment '{deployment.strategy_name}' ({deployment.id})",
-                broker=account_brokers.get(deployment.account_id, ANY_BROKER),
-                timeframe=_deployment_signal_timeframe(deployment),
-            )
-        except ValueError as exc:
-            logger.error(
-                "Stored live deployment has an unsupported trailing mode; its entry "
-                "signals will be refused: %s",
-                exc,
-                extra={"data": {"deployment_id": str(deployment.id)}},
+                account_lookup.get(deployment.account_id),
+                accounts_env_values=accounts_env_values,
             )
         except Exception as exc:  # except-kind: loop-survival
-            # Anything else reading the deployment's trailing mode can raise. It
-            # must not cost the whole deployment list its sync tick: the
-            # signal-time gates still refuse every signal this deployment makes,
-            # so a stored row is surfaced here and traded nowhere.
-            logger.exception(
-                "Stored live deployment's trailing mode could not be checked; its entry "
-                "signals will be refused: %s",
-                exc,
-                extra={"data": {"deployment_id": str(deployment.id)}},
-            )
-    return accounts, deployments
+            # Quarantine, not skip: dropping the row would also drop its STOP
+            # enforcement, exits, breaker scopes and reconciliation - the
+            # pre-G05 daemon managed every stored row. Entries are refused by
+            # ``deployment_entry_quarantine_reason`` in the entry gate.
+            if isinstance(exc, ValueError):
+                # A refused rule: the reason IS the validation message.
+                reason = str(exc) or type(exc).__name__
+            else:
+                # A defect in the validator or its inputs is not a config
+                # refusal. Quarantine fail-closed all the same, but attribute
+                # it separately so the operator does not read a code bug as
+                # "invalid deployment data" and go edit the wrong thing.
+                logger.error(
+                    "validate_deployment raised an unexpected error for "
+                    "stored live deployment %s; quarantining its entries "
+                    "anyway",
+                    deployment.id,
+                    exc_info=True,
+                    extra={
+                        "data": {
+                            "alert": "deployment_validation_internal_error",
+                            "deployment_id": str(deployment.id),
+                            "account_id": deployment.account_id,
+                            "strategy_name": deployment.strategy_name,
+                        }
+                    },
+                )
+                reason = (
+                    f"internal validation error ({type(exc).__name__}): {exc}"
+                )
+            quarantined[str(deployment.id)] = reason
+            continue
+    # Rebuild the quarantine registry atomically on the runtime: no await
+    # between the clear and the update, so the entry gate never reads a
+    # half-built map.
+    quarantine = current_runtime().deployment_entry_quarantine
+    quarantine.clear()
+    quarantine.update(quarantined)
+    _alert_quarantined_deployments(quarantined, deployments)
+    return accounts, managed_deployments
+
+
+def _check_stored_trailing_mode(
+    deployment: LiveDeploymentConfig,
+    account_lookup: Mapping[str, LiveAccountConfig],
+) -> None:
+    """The pre-G05 load-path check kept for retired ``discord`` rows only."""
+    try:
+        validate_live_deployment_trailing_mode(
+            deployment,
+            context=f"live deployment '{deployment.strategy_name}' ({deployment.id})",
+            broker=(
+                account_lookup[deployment.account_id].broker
+                if deployment.account_id in account_lookup
+                else ANY_BROKER
+            ),
+            timeframe=_deployment_signal_timeframe(deployment),
+        )
+    except ValueError as exc:
+        logger.error(
+            "Stored live deployment has an unsupported trailing mode; its entry "
+            "signals will be refused: %s",
+            exc,
+            extra={"data": {"deployment_id": str(deployment.id)}},
+        )
+    except Exception as exc:  # except-kind: loop-survival
+        # Anything else reading the deployment's trailing mode can raise. It
+        # must not cost the whole deployment list its sync tick: the
+        # signal-time gates still refuse every signal this deployment makes,
+        # so a stored row is surfaced here and traded nowhere.
+        logger.exception(
+            "Stored live deployment's trailing mode could not be checked; its entry "
+            "signals will be refused: %s",
+            exc,
+            extra={"data": {"deployment_id": str(deployment.id)}},
+        )
 
 
 def _warn_retired_discord_deployments(
@@ -5318,7 +5456,9 @@ async def sync_deployments_loop(
             # entry gate asks for it on every order. Never raises - an
             # unreadable state answers 'halted in entries mode'.
             await asyncio.to_thread(halt_state.refresh)
-            accounts, deployments = await _load_db_accounts_and_deployments()
+            accounts, deployments = await _load_db_accounts_and_deployments(
+                accounts_env_values=accounts_env_values
+            )
             # #242: an ACTIVE row nothing can trade gets a broker adapter and an
             # execution listener, so it looks live in the log and the dashboard.
             _warn_untradeable_active_deployments(
