@@ -511,11 +511,25 @@ def test_db_write_path_repeats_the_deployment_rules(isolated_db_sandbox) -> None
     with pytest.raises(ValueError, match="loss_breaker_daily_loss_fraction"):
         database.create_live_deployment(bad_breaker)
 
+    bad_gate = _stored_deployment(
+        _deployment_spec(settings={"max_entry_deviation_sl_fraction": 25})
+    )
+    with pytest.raises(ValueError, match="max_entry_deviation_sl_fraction"):
+        database.create_live_deployment(bad_gate)
+
     marked_route = _stored_deployment(
         _deployment_spec(signal_config={"stockkit_route": "nitro"})
     )
     with pytest.raises(ValueError, match="stockkit_route"):
         database.create_live_deployment(marked_route)
+
+    no_symbols = _stored_deployment(_deployment_spec(symbols=[]))
+    with pytest.raises(ValueError, match="symbol"):
+        database.create_live_deployment(no_symbols)
+
+    no_timeframe = _stored_deployment(_deployment_spec(timeframe="   "))
+    with pytest.raises(ValueError, match="timeframe"):
+        database.create_live_deployment(no_timeframe)
 
 
 def test_resolve_signal_source_columns() -> None:

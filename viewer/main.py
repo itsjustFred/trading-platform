@@ -13711,7 +13711,17 @@ async def resume_live_kill_switch(
     }
 
 
-@app.put("/api/live/deployments/{deployment_id}/account")
+@app.put(
+    "/api/live/deployments/{deployment_id}/account",
+    responses={
+        400: {
+            "description": (
+                "Unknown target account, deployment failed validation, or "
+                "confirmation missing/incorrect"
+            )
+        },
+    },
+)
 async def update_live_deployment_account_endpoint(
     deployment_id: str,
     payload: LiveDeploymentAccountUpdateRequest,
