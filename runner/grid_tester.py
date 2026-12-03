@@ -14,8 +14,7 @@ from uuid import uuid4
 
 from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
-from runner.engines.base import BacktestConfig
-from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.constants import DATA_DIR
 from shared.database import get_grid_results
 from shared.strategy_registry import find_strategy_entry
@@ -54,17 +53,22 @@ def _run_grid_cell(
     """Run a single grid cell and classify it as success / no_trades / error."""
     try:
         require_generated_strategy_approval(strategy_path)
-        config = BacktestConfig(
-            strategy_name=strategy_slug,
-            symbols=[symbol],
-            timeframe=timeframe,
-            start_date=start,
-            end_date=end,
-            initial_capital=capital,
-            risk_per_trade_pct=risk_per_trade_pct,
-            # Frozen engines refuse next_open; declare the legacy close fill
-            # they simulate so the persisted meta stays truthful.
-            signal_exit_fill=default_signal_exit_fill_for_engine(getattr(engine, "name", "")),
+        # Shared request->config builder (#556); ``signal_exit_fill`` stays
+        # unset so the builder declares the engine default — the legacy
+        # close fill on frozen engines, next_open on native.
+        config = build_backtest_config(
+            EngineRunRequest(
+                engine_name=str(getattr(engine, "name", "") or "native"),
+                strategy_path=strategy_path,
+                strategy_name=strategy_slug,
+                symbols=(symbol,),
+                timeframe=timeframe,
+                start_date=start,
+                end_date=end,
+                initial_capital=capital,
+                risk_per_trade_pct=risk_per_trade_pct,
+            ),
+            engine=engine,
         )
         validate = getattr(engine, "validate_config", None)
         if callable(validate):
