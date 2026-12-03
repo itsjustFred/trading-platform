@@ -122,6 +122,18 @@ def test_missing_dataset_raises(tmp_path):
         _hash(tmp_path)
 
 
+def test_source_pin_never_resolves_another_source_by_asset_class(tmp_path):
+    # ``find_dataset``'s ``data_source`` filter also matches asset class and
+    # region; a pin names one exact source, so a different source whose asset
+    # class happens to equal the pinned source name must not satisfy it.
+    write_ohlcv(
+        tmp_path, "XAUUSD", _frame(), timeframe="1h",
+        source="othersrc", asset_class="testsrc",
+    )
+    with pytest.raises(LookupError, match="no testsrc dataset"):
+        _hash(tmp_path)
+
+
 def test_empty_window_raises(tmp_path):
     write_ohlcv(tmp_path, "XAUUSD", _frame(), timeframe="1h", source="testsrc")
     with pytest.raises(LookupError, match="no rows"):

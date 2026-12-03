@@ -74,7 +74,7 @@ __all__ = [
 
 _U32 = struct.Struct("<I")
 _U8 = struct.Struct("<B")
-_NULL_STRING = 0xFFFFFFFF
+_NULL_STRING = 0xFFFFFFFF  # u32 length sentinel for a missing string
 # IEEE-754 quiet NaN, sign 0, exponent all-ones, quiet bit set, payload 0.
 _CANONICAL_NAN_BITS = np.uint64(0x7FF8000000000000)
 
@@ -99,6 +99,10 @@ def slice_frame(
     entry = ohlcv_store.find_dataset(
         data_root, symbol, timeframe, data_source=source
     )
+    # ``data_source`` also matches asset class and region; a pin names one
+    # exact source, so any other source's dataset is a miss.
+    if entry is not None and entry.source != ohlcv_store.source_name(source):
+        entry = None
     if entry is None:
         raise LookupError(
             f"no {source} dataset for {symbol}/{timeframe} under {data_root}"
