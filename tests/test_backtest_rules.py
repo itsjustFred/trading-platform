@@ -361,6 +361,80 @@ def test_round_up_mode_and_no_rule_agree_above_the_minimum():
     assert plain._calculate_position_size(**kwargs) == pytest.approx(0.1)
 
 
+def test_volume_step_override_resolves_minimum_from_spec():
+    # Overrides are per-field: a step-only override keeps the spec
+    # minimum, and the grid floor still applies.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 65.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={"broker_volume": {"mode": "refuse", "volume_step": 0.05}},
+    )
+    rule = engine._broker_volume
+    assert rule is not None
+    assert (rule.min_volume, rule.volume_step) == (0.01, 0.05)
+
+    # raw 0.13 -> floor to the 0.05 step -> 0.10, above the 0.01 minimum.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == pytest.approx(0.10)
+    assert engine._broker_volume_refusals == 0
+
+
+def test_asset_class_fallback_resolves_through_the_engine():
+    # GBPUSD has no exact spec entry; the manifest asset class the
+    # adapter passes to the engine supplies the forex-class typical.
+    engine = TradeEngine(
+        BacktestConfig(
+            strategy_name="test",
+            symbols=["GBPUSD"],
+            timeframe="1m",
+            start_date="2024-01-01",
+            end_date="2024-01-02",
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            parameters={"fees": "zero", "slippage": "none"},
+            rules={"broker_volume": {"mode": "refuse"}},
+        ),
+        symbol="GBPUSD",
+        asset_class="forex",
+    )
+    rule = engine._broker_volume
+    assert rule is not None
+    assert (rule.min_volume, rule.volume_step) == (0.01, 0.01)
+
+
+def test_round_up_mode_skips_a_size_a_cap_pulled_below_the_minimum():
+    # round_up raises BEFORE the caps (like the fixed-risk branch), so a
+    # notional cap that binds afterwards can still land below the broker
+    # minimum — the engine skips rather than trade under the minimum.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 50.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={
+            "broker_volume": {"mode": "round_up", "min_volume": 0.5}
+        },
+        max_position_exposure_pct=0.0004,
+    )
+
+    # Pre-cap raise: 0.1 -> 0.5; exposure cap = 100_000 * 0.0004 / 100 =
+    # 0.4 notional-share units -> post-cap 0.4 < 0.5 -> skip, no refusal.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 0
+
+
 def test_rule_grid_floor_matches_shared_lot_grid():
     # The engine's floor IS shared.lot_grid.floor_qty_to_step (live's
     # floor): spot-check a non-dyadic step through the engine path.

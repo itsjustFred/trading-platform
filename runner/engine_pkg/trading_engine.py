@@ -932,7 +932,7 @@ class TradeEngine:
         risk budget. The count lands on
         ``result.stats["broker_volume_refusals"]``.
         """
-        rule = self._broker_volume
+        assert self._broker_volume is not None  # callers hold the rule
         self._broker_volume_refusals += 1
         logger.warning(
             "Refusing %s %s entry: risk-sized volume %.6g is below the "
@@ -940,7 +940,7 @@ class TradeEngine:
             self.symbol,
             direction,
             shares,
-            rule.min_volume if rule is not None else 0.0,
+            self._broker_volume.min_volume,
         )
         return 0.0
 
@@ -1019,8 +1019,9 @@ class TradeEngine:
             min_lot = _sizing_value("min_lot", self.config.parameters.get("min_lot"), 0.0)
             max_lot = _sizing_value("max_lot", self.config.parameters.get("max_lot"), 0.0)
             # #431 ``broker_volume`` rule: the resolved broker grid replaces
-            # the strategy lot metadata for the volume floor/ceiling on this
-            # run. ``refuse`` mode never raises a sub-minimum size — the
+            # the strategy lot metadata for the volume floor and minimum on
+            # this run (`max_lot` is untouched — the rule sets no ceiling).
+            # ``refuse`` mode never raises a sub-minimum size — the
             # entry is refused below, like live; ``round_up`` keeps the
             # legacy raise-to-minimum.
             volume_rule = self._broker_volume
@@ -1306,7 +1307,9 @@ class TradeEngine:
             if lot_step > 0:
                 capped = _floor_to_lot_grid(capped, lot_step)
             if volume_rule.min_volume > 0 and capped < volume_rule.min_volume:
-                if math.isclose(capped, volume_rule.min_volume, rel_tol=1e-9):
+                if lot_step > 0 and math.isclose(
+                    capped, volume_rule.min_volume, rel_tol=1e-9
+                ):
                     capped = volume_rule.min_volume
                 elif volume_rule.mode == "refuse":
                     return self._broker_volume_refuse(capped, direction)

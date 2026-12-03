@@ -126,7 +126,7 @@ documented here.
   "Rule sets") can replace that raise with live parity: `mode: refuse`
   floors the sized volume onto the broker step grid and skips — counting
   in `stats["broker_volume_refusals"]` — any entry below the broker
-  minimum, exactly as the live `_resolve_submit_volume` refusal does;
+  minimum, exactly as the live `_resolve_order_volume` refusal does;
   `mode: round_up` is the same raise as `min_lot`.
 - **signal replay / live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
