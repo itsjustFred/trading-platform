@@ -1563,7 +1563,19 @@ async def prepare_exit_intent_order(
                 str(deployment.id),
                 signal.symbol,
             )
-        except Exception:  # except-kind: money-decision
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Open-lot ledger read failed while self-targeting an "
+                "untargeted exit on a hedging book; the exit stays "
+                "untargeted and is refused below",
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "symbol": signal.symbol,
+                        "error": str(exc),
+                    }
+                },
+            )
             probe = None
         if probe is not None and len(probe) == 1:
             candidate = str(probe[0].get("signal_id") or "").strip()

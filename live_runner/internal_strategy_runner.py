@@ -178,6 +178,11 @@ INTERNAL_RUNNER_TICK_SECONDS = 15
 #: the request (Alpaca: 1000). A strategy needing deeper history than the feed
 #: serves is a documented limitation, not silently truncated further.
 INTERNAL_RUNNER_BAR_LIMIT = 1000
+#: The lot/position orphan guard observes once per runner tick; an
+#: observation gap beyond a few ticks means the guard could not observe
+#: (no open lots, a stalled pass), so the grace episode restarts rather
+#: than counting stale passes.
+_LOT_MAP_GRACE_MAX_GAP_SECONDS = INTERNAL_RUNNER_TICK_SECONDS * 4
 #: Grace past the bar close during which a just-closed signal may still be
 #: submitted. Covers feed publication delay and tick scheduling jitter; the
 #: entry-deviation gate (#125) still bounds how far the fill may drift. The
@@ -642,9 +647,13 @@ class InternalStrategyRunner:
         # flag (#422): entries stay blocked from the first observation, the
         # flag waits out the passes-and-seconds window so a broker close
         # still in flight to the ledger cannot halt the account. Keys are
-        # ``(deployment_id, SYMBOL)``.
+        # ``(deployment_id, SYMBOL)``. The guard runs every tick, so a gap
+        # beyond a few ticks restarts the episode; an unprovable pass
+        # (a broker read that raises) neither advances nor resets it.
         self._lot_map_grace: UnresolvedFlagGrace[tuple[str, str]] = (
-            UnresolvedFlagGrace()
+            UnresolvedFlagGrace(
+                max_gap_seconds=_LOT_MAP_GRACE_MAX_GAP_SECONDS
+            )
         )
 
     # ── strategy resolution ──────────────────────────────────────────────
@@ -1072,6 +1081,7 @@ class InternalStrategyRunner:
             return True
         blocked = False
         unresolved_symbols: set[str] = set()
+        unprovable_symbols: set[str] = set()
         for symbol, lots in pending.items():
             resolved: dict[str, int] = {}
             unresolved: list[str] = []
@@ -1104,6 +1114,7 @@ class InternalStrategyRunner:
                     error=str(exc),
                 )
                 blocked = True
+                unprovable_symbols.add(symbol)
                 continue
             position_owners: dict[int, str] = {}
             duplicate: str | None = None
@@ -1173,10 +1184,14 @@ class InternalStrategyRunner:
                     }
                 },
             )
-        # Symbols that resolved (or could not be proven) this pass end their
-        # grace episode; only the still-mismatched ones keep counting.
+        # Symbols that resolved this pass end their grace episode; the
+        # still-mismatched ones keep counting. An unprovable pass neither
+        # advances nor resets the episode - a flapping broker read must not
+        # restart the grace for a mismatch already proven on earlier passes.
         self._lot_map_grace.discard_where(
-            lambda key: key[0] == deployment_id and key[1] not in unresolved_symbols
+            lambda key: key[0] == deployment_id
+            and key[1] not in unresolved_symbols
+            and key[1] not in unprovable_symbols
         )
         return blocked
 

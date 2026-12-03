@@ -11,6 +11,14 @@ condition has been observed on at least ``min_passes`` consecutive
 observations spanning at least ``min_seconds``. A condition that clears
 inside the grace writes nothing.
 
+Whether an observation gap restarts the episode is the caller's choice
+(``max_gap_seconds``). The daemon observes a refused exit once per bar -
+on any timeframe above M1 that is far more than ``min_seconds`` apart -
+so it passes ``None``: per-bar spacing must not starve the flag. The
+orphan guard observes every runner tick and bounds the gap to a few
+ticks, so passes separated by an unobserved stretch (no open lots, a
+stalled pass) cannot count toward a stale episode.
+
 State is per process and in memory only - no table, no extra broker reads.
 A restart re-observes from scratch, which is the safe direction: the flag is
 delayed, never skipped permanently, because a condition that truly persists
@@ -43,8 +51,13 @@ class UnresolvedFlagGrace(Generic[KT]):
     consecutive observations spanning at least ``min_seconds`` of wall time,
     ``True`` from then on while the observations continue. ``discard`` and
     ``discard_where`` clear keys whose condition resolved (or can no longer
-    be proven), restarting the grace for the next episode; an observation
-    gap longer than ``min_seconds`` also starts a new episode.
+    be proven), restarting the grace for the next episode.
+
+    ``max_gap_seconds`` restarts the episode when the gap since the
+    previous observation exceeds it - for callers that observe on a fixed
+    cadence and must not count stale passes. ``None`` (the default) never
+    resets on a gap, for callers whose observations are inherently spaced
+    further apart than ``min_seconds``.
     """
 
     def __init__(
@@ -52,10 +65,12 @@ class UnresolvedFlagGrace(Generic[KT]):
         *,
         min_passes: int = 2,
         min_seconds: float = 60.0,
+        max_gap_seconds: float | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._min_passes = int(min_passes)
         self._min_seconds = float(min_seconds)
+        self._max_gap_seconds = max_gap_seconds
         self._clock = clock if clock is not None else time.monotonic
         self._observations: dict[KT, _UnresolvedObservation] = {}
 
@@ -64,9 +79,12 @@ class UnresolvedFlagGrace(Generic[KT]):
         now = float(self._clock())
         observation = self._observations.get(key)
         if (
-            observation is None
-            or now - observation.last_seen > self._min_seconds
+            observation is not None
+            and self._max_gap_seconds is not None
+            and now - observation.last_seen > self._max_gap_seconds
         ):
+            observation = None
+        if observation is None:
             self._observations[key] = _UnresolvedObservation(now, now, 1)
             return False
         observation.last_seen = now

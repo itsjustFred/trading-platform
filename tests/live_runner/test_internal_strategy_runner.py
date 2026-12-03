@@ -2943,11 +2943,16 @@ def _lot_map_grace_clock(runner: InternalStrategyRunner) -> list[float]:
 
     Returns the mutable ``[now]`` so a test can fast-forward past the
     60 s / 2-observation window between ``run_once`` passes (#422 S2).
+    The tick-cadence gap bound matches the runner's own grace.
     """
+    import live_runner.internal_strategy_runner as runner_mod
     from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 
     now = [1_000.0]
-    runner._lot_map_grace = UnresolvedFlagGrace(clock=lambda: now[0])
+    runner._lot_map_grace = UnresolvedFlagGrace(
+        max_gap_seconds=runner_mod._LOT_MAP_GRACE_MAX_GAP_SECONDS,
+        clock=lambda: now[0],
+    )
     return now
 
 
@@ -3233,6 +3238,61 @@ def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
 
     now[0] += 60.0
     _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=160))
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
+@pytest.mark.parametrize("unprovable", ["resolver", "positions"])
+def test_lot_position_map_unprovable_pass_keeps_the_grace_episode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unprovable: str,
+) -> None:
+    """#422 review: a pass whose broker read fails is unproven, not
+    resolved - it must neither advance the grace (no ``observe``) nor
+    reset the episode (no ``discard``). Entries stay blocked either way,
+    and the next proven mismatch continues the episode rather than
+    restarting it."""
+    flags = _two_symbol_lot_setup(
+        monkeypatch, {"N1": ["entry-a", "entry-b"]}
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
+    deployment = _deployment(
+        symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
+    )
+    # entry-b resolves to no position: a proven mismatch on N1.
+    adapter = _PositionMappingAdapter(mapping={"entry-a": 101})
+
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    # One unprovable tick 15 s later: entries stay blocked, nothing flags,
+    # and the episode is left untouched.
+    now[0] += 15.0
+    if unprovable == "resolver":
+        adapter._resolver_error = RuntimeError("order list unreadable")
+    else:
+        adapter.positions_error = RuntimeError("positions unreadable")
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=85))
+    assert sent == []
+    assert flags == []
+
+    # Proven mismatches on the following ticks continue the same episode:
+    # the flag lands once the condition has spanned 60 s of wall time.
+    adapter._resolver_error = None
+    adapter.positions_error = None
+    for step in range(1, 5):
+        now[0] += 15.0
+        _guard_pass(
+            runner,
+            [deployment],
+            adapter,
+            BASE + timedelta(seconds=85 + 15 * step),
+        )
+        assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
 

@@ -1485,6 +1485,47 @@ def test_hedged_targeted_unresolved_flag_waits_for_a_sustained_condition(
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
+def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
+    monkeypatch, live_runner_logs
+):
+    """#422 review: the daemon observes the refusal once per bar, so on any
+    timeframe above M1 consecutive observations are minutes apart. The
+    grace must not treat that gap as a new episode: the 2nd refused bar
+    ≥60 s after the first writes exactly one ``lot_position_unresolved``
+    flag."""
+    flags = _hedged_reconciliation_flags(monkeypatch)
+    now = _unresolved_grace_clock()
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}],
+        resolved_position_id=None,
+    )
+    signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
+    ledgers = {deployment_id: 2.0}
+    lots = [_lot("entry-a", qty=2.0)]
+
+    def attempt() -> None:
+        _prepare_hedged_exit_unresolved(
+            monkeypatch,
+            adapter,
+            deployment,
+            signal,
+            ledgers=ledgers,
+            lots=lots,
+        )
+
+    attempt()
+    assert flags == []
+
+    # An M15 bar later: far beyond min_seconds, but the episode continues.
+    now[0] += 900.0
+    attempt()
+
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+    assert len(_lot_position_unresolved_alerts(live_runner_logs)) == 2
+
+
 def test_hedged_untargeted_exit_never_falls_back_to_the_single_symbol_row(
     monkeypatch, live_runner_logs
 ):
@@ -1569,7 +1610,11 @@ def test_hedged_untargeted_exit_with_two_open_lots_is_refused(
         lots=[_lot("entry-a", qty=2.0), _lot("entry-b", qty=3.0)],
     )
 
-    assert len(_lot_position_unresolved_alerts(live_runner_logs)) == 1
+    alerts = _lot_position_unresolved_alerts(live_runner_logs)
+    assert len(alerts) == 1
+    # The exit stayed untargeted: the daemon must not have self-targeted a
+    # lot out of the two open ones (a ``len(probe) >= 1`` mutant would).
+    assert alerts[0].data["target_signal_id"] is None
     assert flags == []
 
 

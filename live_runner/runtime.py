@@ -75,6 +75,9 @@ class DaemonRuntime:
         # Grace before the daemon writes a durable ``lot_position_unresolved``
         # flag (#422): in-memory, per process, reset with the runtime. Keys
         # are ``(account_id, SYMBOL, deployment_id, target_signal_id)``.
+        # The daemon observes a refused exit once per bar - far more than
+        # ``min_seconds`` apart on any timeframe above M1 - so there is no
+        # gap reset: the 2nd refused bar at least 60 s after the first flags.
         self.unresolved_flag_grace: UnresolvedFlagGrace[
             tuple[str, str, str, str]
         ] = UnresolvedFlagGrace()
