@@ -145,6 +145,7 @@ from live_runner.exit_signals import (
     SIGNAL_INTENT_EXIT,
     exit_intent_metadata,
 )
+from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.promotion import (
     STRATEGY_PARAMETERS_KEY,
     deployment_signal_processor_name,
@@ -177,6 +178,11 @@ INTERNAL_RUNNER_TICK_SECONDS = 15
 #: the request (Alpaca: 1000). A strategy needing deeper history than the feed
 #: serves is a documented limitation, not silently truncated further.
 INTERNAL_RUNNER_BAR_LIMIT = 1000
+#: The lot/position orphan guard observes once per runner tick; an
+#: observation gap beyond a few ticks means the guard could not observe
+#: (no open lots, a stalled pass), so the grace episode restarts rather
+#: than counting stale passes.
+_LOT_MAP_GRACE_MAX_GAP_SECONDS = INTERNAL_RUNNER_TICK_SECONDS * 4
 #: Grace past the bar close during which a just-closed signal may still be
 #: submitted. Covers feed publication delay and tick scheduling jitter; the
 #: entry-deviation gate (#125) still bounds how far the fill may drift. The
@@ -394,14 +400,83 @@ async def _multi_lot_cap_refusal(
 async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
     """The adapter's proven account type, or ``None`` when it cannot say.
 
-    Only ``CTraderLiveAdapter`` exposes ``account_type``; any other adapter
-    routed here by name returns ``None``, which the caller treats as "not
-    proven hedging" - the fail-closed direction.
+    ``BaseLiveAdapter.account_type`` is the fail-closed probe: the base
+    default answers ``None`` and a raising override is unreadable, never
+    hedging. Kept as the runner's local name for the tri-state the cap
+    refusal message reports (``netted`` vs ``unreadable``).
     """
     try:
         return await adapter.account_type()
     except Exception:  # except-kind: money-decision
         return None
+
+
+def _deployment_may_hold_positions(deployment: LiveDeploymentConfig) -> bool:
+    """Whether the deployment can still have exposure at the broker.
+
+    ACTIVE and PAUSED deployments hold whatever they opened; a STOPPED one
+    holds only until its enforcement sweep is stamped done.
+    """
+    if str(deployment.status or "").strip().upper() == "STOPPED":
+        return deployment.stopped_enforced_at is None
+    return True
+
+
+def _account_symbol_coverage(
+    deployments: Iterable[LiveDeploymentConfig],
+) -> dict[str, dict[str, Any]]:
+    """Per account, which deployments may hold positions on each symbol.
+
+    Returns ``{account_id: {"explicit": {SYMBOL: {deployment ids}},
+    "wildcard": {deployment ids}}}`` - the sibling set the #422 hedged exit
+    pinning and the extended orphan guard reason about. ``"*"`` is tracked
+    separately because it covers every symbol on the account.
+    """
+    coverage: dict[str, dict[str, Any]] = {}
+    for deployment in deployments:
+        if not _deployment_may_hold_positions(deployment):
+            continue
+        account_id = str(deployment.account_id or "").strip()
+        if not account_id:
+            continue
+        try:
+            symbols = normalize_symbols(deployment.symbols)
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Deployment symbols are unreadable; it cannot be counted as "
+                "a sibling for the shared-symbol guard",
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "account_id": account_id,
+                        "error": str(exc),
+                    }
+                },
+            )
+            continue
+        entry = coverage.setdefault(
+            account_id, {"explicit": {}, "wildcard": set()}
+        )
+        deployment_id = str(deployment.id)
+        for symbol in symbols:
+            if symbol == "*":
+                entry["wildcard"].add(deployment_id)
+            else:
+                entry["explicit"].setdefault(symbol, set()).add(deployment_id)
+    return coverage
+
+
+def _symbol_shared_with_sibling(
+    coverage: Mapping[str, Any] | None, deployment_id: str, symbol: str
+) -> bool:
+    """Whether another position-holding deployment covers ``symbol``."""
+    if not coverage:
+        return False
+    covering = set(coverage["explicit"].get(str(symbol).strip().upper(), ())) | set(
+        coverage["wildcard"]
+    )
+    covering.discard(deployment_id)
+    return bool(covering)
 
 
 def _adapter_calendar_source(adapter: BaseLiveAdapter) -> str:
@@ -570,6 +645,18 @@ class InternalStrategyRunner:
         self._calendars: dict[tuple[str, str], venue_calendar.VenueCalendar | None] = {}
         # Throttled one-shot logs: (key, category) already reported.
         self._reported: set[tuple[str, str]] = set()
+        # Grace before a proven lot/position mismatch may write its durable
+        # flag (#422): entries stay blocked from the first observation, the
+        # flag waits out the passes-and-seconds window so a broker close
+        # still in flight to the ledger cannot halt the account. Keys are
+        # ``(deployment_id, SYMBOL)``. The guard runs every tick, so a gap
+        # beyond a few ticks restarts the episode; an unprovable pass
+        # (a broker read that raises) neither advances nor resets it.
+        self._lot_map_grace: UnresolvedFlagGrace[tuple[str, str]] = (
+            UnresolvedFlagGrace(
+                max_gap_seconds=_LOT_MAP_GRACE_MAX_GAP_SECONDS
+            )
+        )
 
     # ── strategy resolution ──────────────────────────────────────────────
 
@@ -917,23 +1004,31 @@ class InternalStrategyRunner:
         adapter: BaseLiveAdapter,
         deployment: LiveDeploymentConfig,
         open_lots: Mapping[str, list[dict[str, Any]]],
+        *,
+        shared_symbols: Iterable[str] = (),
     ) -> bool:
-        """Whether the multi-lot symbols' lots fail to map 1:1 onto positions.
+        """Whether the watched symbols' lots fail to map 1:1 onto positions.
 
         #382 hedging orphan guard: an unattributed broker close is consumed
         from the lots' residuals oldest-first, which on a hedging N>1 book can
         credit the wrong lot - its ledger then says closed while its broker
         position stays open (or the reverse). Before entries are allowed to
-        add another lot, every open lot of a multi-lot symbol must resolve to
+        add another lot, every open lot of a watched symbol must resolve to
         its own broker position through ``resolve_exit_position_target``: a
         lot that resolves to nothing, or two lots that resolve to the same
         position, means the ledger and the book disagree.
 
+        A symbol is watched when it has more than one open lot - where FIFO
+        can misattribute - or when it is in ``shared_symbols`` (#422 NEW-3:
+        on a proven-hedging book another deployment also holds the symbol, so
+        even a single lot's vanished position must not go undetected). The
+        caller passes ``shared_symbols`` only for a proven-hedging account;
+        on every other book the single-lot skip stands.
+
         Returns ``True`` when entries must be disabled for this deployment
         (exits still flow). Only adapters that override the base
         ``resolve_exit_position_target`` can prove the mapping; on every
-        other adapter - and on symbols with at most one lot, where FIFO
-        cannot misattribute - this is a no-op. An unreadable position book or
+        other adapter this is a no-op. An unreadable position book or
         order list cannot prove the mapping either, so it fails closed the
         same way without raising the reconciliation alert: unproven is not
         the same as mismatched.
@@ -943,14 +1038,20 @@ class InternalStrategyRunner:
             adapter, BaseLiveAdapter.resolve_exit_position_target
         ):
             return False
+        shared = {str(symbol).strip().upper() for symbol in shared_symbols}
         pending = {
             str(symbol).upper(): lots
             for symbol, lots in open_lots.items()
-            if lots and len(lots) > 1
+            if lots and (len(lots) > 1 or str(symbol).upper() in shared)
         }
-        if not pending:
-            return False
         deployment_id = str(deployment.id)
+        if not pending:
+            # Nothing watched this pass: any mismatch episode tracked for
+            # this deployment is over (its lots closed or went single).
+            self._lot_map_grace.discard_where(
+                lambda key: key[0] == deployment_id
+            )
+            return False
         try:
             # The resolver reads the position-id map ``get_positions``
             # refreshes; a stale map would report every lot unpositioned.
@@ -978,6 +1079,8 @@ class InternalStrategyRunner:
             )
             return True
         blocked = False
+        unresolved_symbols: set[str] = set()
+        unprovable_symbols: set[str] = set()
         for symbol, lots in pending.items():
             resolved: dict[str, int] = {}
             unresolved: list[str] = []
@@ -1010,6 +1113,7 @@ class InternalStrategyRunner:
                     error=str(exc),
                 )
                 blocked = True
+                unprovable_symbols.add(symbol)
                 continue
             position_owners: dict[int, str] = {}
             duplicate: str | None = None
@@ -1037,39 +1141,57 @@ class InternalStrategyRunner:
             mismatch = "; ".join(reasons) if reasons else None
             if mismatch is None:
                 continue
+            unresolved_symbols.add(symbol)
+            blocked = True
             marker = (deployment_id, f"lot_position_map_mismatch:{symbol}")
-            if marker not in self._reported:
-                self._reported.add(marker)
-                await asyncio.to_thread(
-                    flag_live_ledger_reconciliation,
-                    account_id=str(deployment.account_id),
-                    symbol=symbol,
-                    cause="lot_position_map_mismatch",
-                    detail={
+            # #422: entries stay blocked from the first proven observation,
+            # but the durable flag - which carries no deal_id and so no
+            # booked close can ever supersede - waits out the grace so a
+            # broker close still in flight to the ledger cannot halt the
+            # account's entries on a race-window blip.
+            if not self._lot_map_grace.observe((deployment_id, symbol)):
+                continue
+            if marker in self._reported:
+                continue
+            self._reported.add(marker)
+            await asyncio.to_thread(
+                flag_live_ledger_reconciliation,
+                account_id=str(deployment.account_id),
+                symbol=symbol,
+                cause="lot_position_map_mismatch",
+                detail={
+                    "deployment_id": deployment_id,
+                    "resolved_lots": sorted(resolved),
+                    "unresolved_lots": sorted(unresolved),
+                    "reason": mismatch,
+                },
+            )
+            logger.error(
+                "ALERT: internal deployment open lots do not map 1:1 "
+                "onto the symbol's broker positions; a broker-side "
+                "close was likely consumed from the wrong lot. Entries "
+                "are disabled until the ledgers are reconciled",
+                extra={
+                    "data": {
+                        "alert": "lot_position_map_mismatch",
+                        "account_id": str(deployment.account_id),
                         "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "reason": mismatch,
                         "resolved_lots": sorted(resolved),
                         "unresolved_lots": sorted(unresolved),
-                        "reason": mismatch,
-                    },
-                )
-                logger.error(
-                    "ALERT: internal deployment open lots do not map 1:1 "
-                    "onto the symbol's broker positions; a broker-side "
-                    "close was likely consumed from the wrong lot. Entries "
-                    "are disabled until the ledgers are reconciled",
-                    extra={
-                        "data": {
-                            "alert": "lot_position_map_mismatch",
-                            "account_id": str(deployment.account_id),
-                            "deployment_id": deployment_id,
-                            "symbol": symbol,
-                            "reason": mismatch,
-                            "resolved_lots": sorted(resolved),
-                            "unresolved_lots": sorted(unresolved),
-                        }
-                    },
-                )
-            blocked = True
+                    }
+                },
+            )
+        # Symbols that resolved this pass end their grace episode; the
+        # still-mismatched ones keep counting. An unprovable pass neither
+        # advances nor resets the episode - a flapping broker read must not
+        # restart the grace for a mismatch already proven on earlier passes.
+        self._lot_map_grace.discard_where(
+            lambda key: key[0] == deployment_id
+            and key[1] not in unresolved_symbols
+            and key[1] not in unprovable_symbols
+        )
         return blocked
 
     def _symbol_calendar(
@@ -1113,6 +1235,7 @@ class InternalStrategyRunner:
         open_entries: dict[str, int],
         max_open_per_symbol: int,
         open_lots: dict[str, list[dict[str, Any]]] | None = None,
+        hedged_book: bool = False,
     ) -> None:
         state_key = (str(deployment.id), symbol)
         calendar = self._symbol_calendar(adapter, symbol)
@@ -1356,15 +1479,19 @@ class InternalStrategyRunner:
             }
             if bool(exits.iloc[position]):
                 lots = list((open_lots or {}).get(symbol.upper(), ()))
-                if len(lots) > 1:
-                    # #382: the strategy's exits signal closes every open
+                if len(lots) > 1 or (hedged_book and lots):
+                    # #382/#422: the strategy's exits signal closes every open
                     # position of this deployment and symbol — the same
                     # all-positions close the native engine performs. Emit one
                     # targeted exit per filled lot so each order names the
                     # entry it closes (stable idempotency per lot) and a
-                    # hedging broker can address the right position. Lots that
-                    # are still unfilled working orders have no position to
-                    # close and are not listed here.
+                    # hedging broker can address the right position - on a
+                    # proven-hedging book that is EVERY filled lot, a single
+                    # one included, because an untargeted exit there can never
+                    # prove which position is its own. On every other book a
+                    # single lot keeps the untargeted shape. Lots that are
+                    # still unfilled working orders have no position to close
+                    # and are not listed here.
                     for lot in lots:
                         target_signal_id = str(lot.get("signal_id") or "")
                         if not target_signal_id:
@@ -1666,6 +1793,11 @@ class InternalStrategyRunner:
         now: datetime | None = None,
     ) -> None:
         """One evaluation pass over every eligible ACTIVE internal deployment."""
+        deployments = list(deployments)
+        # #422: which (account, symbol) pairs more than one position-holding
+        # deployment covers - the shared hedged symbols whose exits must be
+        # pinned and whose single lots the orphan guard must prove.
+        symbol_coverage = _account_symbol_coverage(deployments)
         for deployment in deployments:
             if not _deployment_is_active_internal(deployment):
                 continue
@@ -1834,6 +1966,11 @@ class InternalStrategyRunner:
                             error=str(exc),
                         )
                         max_open_per_symbol = 0
+            # #422: on a proven-hedging book every exit is pinned to the
+            # position its entry opened, so the lots are needed for exits
+            # even at cap 1 - the untargeted fallback cannot prove a position
+            # there. Unreadable or non-hedging accounts keep the #382 shape.
+            hedged_book = (await _adapter_account_type(adapter)) == "hedged"
             # #382: when more than one position lot may be open for a symbol -
             # or when entries are disabled so the counts were never read - a
             # strategy exit must close every lot: one targeted exit per filled
@@ -1843,8 +1980,10 @@ class InternalStrategyRunner:
             # the single untargeted intent (the hedging adapter then fails
             # closed rather than guess, and the netting adapter still closes
             # the aggregate).
-            need_lots = max_open_per_symbol == 0 or any(
-                count > 1 for count in open_entries.values()
+            need_lots = (
+                hedged_book
+                or max_open_per_symbol == 0
+                or any(count > 1 for count in open_entries.values())
             )
             if need_lots:
                 open_lots = {}
@@ -1869,8 +2008,21 @@ class InternalStrategyRunner:
                         )
                         open_lots = None
                         break
+            shared_symbols = (
+                {
+                    symbol
+                    for symbol in symbols
+                    if _symbol_shared_with_sibling(
+                        symbol_coverage.get(str(deployment.account_id)),
+                        deployment_id,
+                        symbol,
+                    )
+                }
+                if hedged_book
+                else ()
+            )
             if open_lots and await self._lot_position_map_blocks_entries(
-                adapter, deployment, open_lots
+                adapter, deployment, open_lots, shared_symbols=shared_symbols
             ):
                 # #382 orphan guard: the lots and the broker positions
                 # disagree, so a new lot could entrench the misattribution.
@@ -1892,6 +2044,7 @@ class InternalStrategyRunner:
                         open_entries=open_entries,
                         max_open_per_symbol=max_open_per_symbol,
                         open_lots=open_lots,
+                        hedged_book=hedged_book,
                     )
                 except asyncio.CancelledError:
                     raise

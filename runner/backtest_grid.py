@@ -588,7 +588,6 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
     config = build_backtest_config(
         EngineRunRequest(
             engine_name=request.engine,
-            strategy_path=strategy,
             strategy_name=Path(strategy).stem,
             symbols=(symbol,),
             timeframe=normalized_timeframe,

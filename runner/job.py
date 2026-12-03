@@ -301,6 +301,11 @@ class JobSpec(BaseModel):
     max_position_exposure_pct: float | None = Field(None, gt=0.0)
     max_leverage: float | None = Field(None, gt=0.0)
     modeling_resolution: str = "open_close"
+    #: Signal-exit fill convention (#153/#208). ``None`` leaves the choice to
+    #: the shared builder, which declares the engine's default (``next_open``
+    #: on native, the legacy ``close`` on the frozen engines); an explicit
+    #: value passes through to ``BacktestConfig`` like every other engine knob.
+    signal_exit_fill: Literal["next_open", "close"] | None = None
     fees: str | dict[str, Any] | None = None
     slippage: Literal["none", "zero", "spread", "bps", "auto"] | None = None
     slippage_bps: float | None = Field(None, ge=0.0)
@@ -889,7 +894,6 @@ def run_job(
     engine, config = build_engine_run(
         EngineRunRequest(
             engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
-            strategy_path=str(strategy_path),
             strategy_name=job.strategy,
             symbols=(symbol,),
             timeframe=timeframe,
@@ -901,6 +905,7 @@ def run_job(
             max_position_exposure_pct=job.max_position_exposure_pct,
             max_leverage=job.max_leverage,
             modeling_resolution=job.modeling_resolution,
+            signal_exit_fill=job.signal_exit_fill,
             data_dir=str(data_root),
             data_source=job.data.source,
             parameters=parameters,

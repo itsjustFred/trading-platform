@@ -212,7 +212,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   failure on every pass and nothing is amended.
 - Real-money accounts are never amended: the loop only receives connected demo/paper adapters,
   the same hard block that applies to orders.
-**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20)**
+**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20 and 2026-12-03)**
 
 Probe on a paper account (endpoint host checked as `paper-api.alpaca.markets`): 1 share of `F`
 as a market bracket entry (stop 3 % below, take profit 5 % above), then listings, a replace and a
@@ -254,8 +254,12 @@ clean-up.
 - The orphan sweep re-reads the working book after its cancels, as the flatten does, and reports
   anything it cancelled that is still resting as a failure so the sweep is incomplete: Alpaca
   keeps a cancel it accepted listed as `pending_cancel` until it settles, and a leg that is
-  still listed can still fill. A verification it cannot make is a failure too. (An accepted
-  cancel that left the leg resting is *not* reported as `pending_cancel` here, unlike the
+  still listed can still fill. The re-read is bounded - up to 7 reads 0.5 s apart (~3 s,
+  `live_runner/alpaca_adapter.py::_CANCEL_VERIFY_ATTEMPTS`) - because paper keeps an accepted
+  cancel listed for ~0.5-1.0 s, so a single immediate re-read reports legs already on their
+  way out and refuses every bracket flatten (#569). A verification it cannot make is a
+  failure too. (An accepted cancel that left the leg resting is *not* reported as
+  `pending_cancel` here, unlike the
   entry-cancel sweep: the daemon gates the STOPPED stamp on this sweep being `complete`, and
   `pending_cancel` does not make an outcome incomplete, so it would be read as a clean sweep.)
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
@@ -296,6 +300,21 @@ clean-up.
   recorded (filled-parent) shape are pinned by `tests/test_alpaca_adapter.py`, which reproduces
   it. Re-run the sweep check at the next regular session to confirm on the live shape
   (tracked in #322).
+- Paper run of the filled-bracket shape (2026-12-03, regular session, soak account with one
+  deployment and no SPY exposure, symbol SPY qty 1 market brackets TP +5 % / SL -5 %, driven
+  through the real `AlpacaLiveAdapter` on main `5423e05f`; account verified flat with no open
+  orders before and after; #322). Confirmed again: parent `filled`, take-profit leg `new`,
+  stop leg `held`; `status=open` (flat and nested) does not list the held stop leg while
+  `status=all`, `nested=true` under the filled parent does; the held leg's `submitted_at`
+  carries microsecond precision; cancelling the take profit cancels the stop leg at once and
+  both read back `canceled` with `filled_qty == 0`; a refused close restores a stop at the
+  leg's own price, sized from the live position. **`close_all_positions()` failed on both
+  runs** with `refused ['SPY:orders-still-working:<TP leg id>']`: the verify re-read ran once,
+  immediately after the cancels, while an accepted cancel stays listed as `new` for ~0.5-1.0 s
+  on paper - every bracket flatten was refused and a stop restored instead. That fails closed
+  (the position keeps a stop), but a STOPPED deployment or a kill-switch FLATTEN could not
+  flatten Alpaca. Fixed by the bounded verify re-read (#569); the flatten still needs
+  re-verification on paper after that fix.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
@@ -332,7 +351,37 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   more than one filled lot is open the runner emits one targeted exit per
   lot (`exit_target_signal_id` names the entry it closes), so a hedging
   broker can pin each close to the position its entry opened and a netting
-  broker still nets the aggregate. Anything else — 0, negatives,
+  broker still nets the aggregate. On a *proven-hedging* cTrader account
+  (`account_type() == "hedged"` - unreadable or anything else keeps the
+  netted shape) **every** filled lot gets a targeted exit, a single lot
+  included (#422): an untargeted close on a hedging book cannot prove which
+  position is its own, so `prepare_exit_intent_order` refuses it rather
+  than size off "the single row on the symbol" - which on a shared hedged
+  book can be a sibling deployment's position. The daemon still self-targets
+  an untargeted exit when the deployment has exactly one open lot, so the
+  common lone-lot case does not depend on the runner's lot read at all.
+  Any hedging exit that reaches the refusal while the ledger still claims a
+  lot raises `LotPositionUnresolvedError` (a `NothingToExitError`, recorded
+  by the submit path as a *refused* exit, not an ignore) and logs an ERROR
+  `ALERT: ...` record with `alert=lot_position_unresolved`. The durable
+  `ledger_reconciliation_required` flag with that cause is written only for
+  a *targeted* exit whose position cannot be resolved, and only after the
+  lot has stayed unresolved through an in-memory grace (at least 2
+  consecutive refused bars spanning 60 s of wall time — the daemon
+  observes once per bar, so on any timeframe above M1 the observations
+  are minutes apart and that gap does not restart the count): a broker
+  SL/TP close already
+  booked nowhere yet resolves inside that window, and because neither this
+  flag nor `lot_position_map_mismatch` carries a `deal_id` the booked-close
+  resolver could never supersede it - one race-window blip would otherwise
+  halt entries account-wide until `scripts.live_loss_breaker
+  resolve-ledger-flag` is run. An untargeted refusal is "unproven", not
+  "proven mismatched", so it alerts but never flags; a genuinely flat
+  deployment's stray exit signal still ignores quietly.
+  A resolved pinned exit reserves quantity only against other deployments'
+  working exits pinned to the SAME broker `position_id` - a sibling's
+  working exit on its own position is irrelevant to this close - and the
+  daemon never stamps an unpinned `position_id` on a hedging book. Anything else — 0, negatives,
   non-integers, booleans, or values above 5 — fails closed: **entries are
   disabled for the deployment but exits keep flowing** — a bad cap must
   never suppress an exit on an open position. Open positions are counted
@@ -350,8 +399,26 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   capped at the engine maximum of 5. If the ledger, the broker's
   working-order list or its positions cannot be read, entries fail closed
   the same way — exits still evaluate; if the per-lot ledger cannot be
-  read, exits fall back to a single untargeted close (a hedging broker
-  then refuses the ambiguous close rather than guess).
+  read, exits fall back to a single untargeted close (on a hedging account
+  the daemon targets the deployment's single open lot itself when exactly
+  one exists; otherwise the close is refused with the
+  `lot_position_unresolved` ERROR alert described above, rather than guess
+  which position it is). The #382 orphan guard —
+  every open lot of a multi-lot symbol must resolve 1:1 to its own broker
+  position before entries are allowed — extends on a proven-hedging book to
+  single-lot symbols another position-holding deployment on the same
+  account also covers (#422): a lone lot whose position vanished must not
+  go undetected just because FIFO cannot misattribute it. Entries are
+  blocked from the first proven observation, but the durable
+  `lot_position_map_mismatch` flag obeys the same passes-and-seconds grace
+  as `lot_position_unresolved` (2 consecutive passes spanning 60 s,
+  in-memory per process): the guard runs every 15 s tick, and a broker
+  SL/TP close that left `get_positions` but is not booked yet would
+  otherwise flag a mismatch that the booking itself resolves seconds
+  later. Because the guard observes every tick, a gap beyond a few ticks
+  (no open lots, a stalled pass) restarts the episode, while a pass whose
+  broker read fails neither advances nor resets it — entries stay blocked
+  either way.
   **Account-shape refusals (cap > 1):** the cap above 1 is refused —
   entries disabled, exits still evaluated — on Alpaca accounts until
   #350 lands (a netted book cannot prove a per-lot exit against

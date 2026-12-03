@@ -65,8 +65,8 @@ _guard.ensure_own_checkout("regenerate_backtests")
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
 from runner.cli import get_engine
-from runner.engines.base import BacktestConfig, resolve_strategy_parameters
-from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.engines.base import resolve_strategy_parameters
+from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.stats import compute_stats_for_result
 from shared import ohlcv_store
 from shared.database import (
@@ -491,19 +491,24 @@ def _run_strategy(
     parameters = {**parameters, "fees": "zero"}
 
     try:
-        config = BacktestConfig(
-            strategy_name=strategy_name,
-            symbols=[entry["symbol"]],
-            timeframe=entry["timeframe"],
-            start_date=entry["start"],
-            end_date=entry["end"],
-            initial_capital=100_000.0,
-            modeling_resolution="open_close",
-            data_dir=str(data_dir),
-            parameters=parameters,
-            # Frozen engines (pynecore here) refuse next_open; declare
-            # the legacy close fill they simulate so meta stays truthful.
-            signal_exit_fill=default_signal_exit_fill_for_engine(engine_name),
+        # Shared request->config builder (#556): ``signal_exit_fill`` stays
+        # unset so the builder declares the engine's fill — next_open on
+        # native, the legacy close fill the frozen engines (pynecore here)
+        # simulate and refuse to deviate from, so meta stays truthful.
+        config = build_backtest_config(
+            EngineRunRequest(
+                engine_name=engine_name,
+                strategy_name=strategy_name,
+                symbols=(entry["symbol"],),
+                timeframe=entry["timeframe"],
+                start_date=entry["start"],
+                end_date=entry["end"],
+                initial_capital=100_000.0,
+                modeling_resolution="open_close",
+                data_dir=str(data_dir),
+                parameters=parameters,
+            ),
+            engine=engine,
         )
     except ValidationError as exc:
         raise BacktestRunError(f"{strategy_name}: invalid config ({exc})") from exc
