@@ -48,6 +48,13 @@ _RUNTIME: DaemonRuntime | None = None
 # Guards the check-then-set in ``ensure_runtime``.
 _RUNTIME_LOCK = threading.Lock()
 
+#: Wall-clock bound on the gap between two observations of the same
+#: unresolved lot before the grace episode restarts (#551): the daemon
+#: sees a refused exit once per bar, so per-bar spacing never resets, but
+#: a refusal gone stale by more than a day - e.g. across a long broker
+#: read outage - must not flag together with a fresh one.
+_UNRESOLVED_FLAG_MAX_GAP_SECONDS = 24 * 60 * 60
+
 
 class DaemonRuntime:
     """One daemon process's mutable state.
@@ -76,11 +83,15 @@ class DaemonRuntime:
         # flag (#422): in-memory, per process, reset with the runtime. Keys
         # are ``(account_id, SYMBOL, deployment_id, target_signal_id)``.
         # The daemon observes a refused exit once per bar - far more than
-        # ``min_seconds`` apart on any timeframe above M1 - so there is no
-        # gap reset: the 2nd refused bar at least 60 s after the first flags.
+        # ``min_seconds`` apart on any timeframe above M1 - so per-bar
+        # spacing never resets the episode; only a gap beyond
+        # ``_UNRESOLVED_FLAG_MAX_GAP_SECONDS`` does (#551): the 2nd refused
+        # bar at least 60 s after the first flags.
         self.unresolved_flag_grace: UnresolvedFlagGrace[
             tuple[str, str, str, str]
-        ] = UnresolvedFlagGrace()
+        ] = UnresolvedFlagGrace(
+            max_gap_seconds=_UNRESOLVED_FLAG_MAX_GAP_SECONDS
+        )
 
     # -- cTrader auth block ----------------------------------------------------
 

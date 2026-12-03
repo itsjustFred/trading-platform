@@ -350,7 +350,10 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   lot has stayed unresolved through an in-memory grace (at least 2
   consecutive refused bars spanning 60 s of wall time — the daemon
   observes once per bar, so on any timeframe above M1 the observations
-  are minutes apart and that gap does not restart the count): a broker
+  are minutes apart and that gap does not restart the count; only a gap
+  beyond 24 h does, so a refusal gone stale across a long broker read
+  outage starts a fresh episode instead of flagging together with a new
+  one): a broker
   SL/TP close already
   booked nowhere yet resolves inside that window, and because neither this
   flag nor `lot_position_map_mismatch` carries a `deal_id` the booked-close
@@ -396,7 +399,8 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   in-memory per process): the guard runs every 15 s tick, and a broker
   SL/TP close that left `get_positions` but is not booked yet would
   otherwise flag a mismatch that the booking itself resolves seconds
-  later. Because the guard observes every tick, a gap beyond a few ticks
+  later. The gap bound is deliberately generous (300 s) so slow runner
+  passes cannot starve the flag; only an unobserved stretch beyond it
   (no open lots, a stalled pass) restarts the episode, while a pass whose
   broker read fails neither advances nor resets it — entries stay blocked
   either way.

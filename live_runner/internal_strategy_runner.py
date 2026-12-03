@@ -179,10 +179,13 @@ INTERNAL_RUNNER_TICK_SECONDS = 15
 #: serves is a documented limitation, not silently truncated further.
 INTERNAL_RUNNER_BAR_LIMIT = 1000
 #: The lot/position orphan guard observes once per runner tick; an
-#: observation gap beyond a few ticks means the guard could not observe
+#: observation gap beyond this bound means the guard could not observe
 #: (no open lots, a stalled pass), so the grace episode restarts rather
-#: than counting stale passes.
-_LOT_MAP_GRACE_MAX_GAP_SECONDS = INTERNAL_RUNNER_TICK_SECONDS * 4
+#: than counting stale passes. The bound is deliberately generous: a
+#: ``run_once`` pass can itself take tens of seconds on top of the tick
+#: sleep, so a tight multiple of the tick would let slow passes starve
+#: the flag entirely (#551).
+_LOT_MAP_GRACE_MAX_GAP_SECONDS = max(4 * INTERNAL_RUNNER_TICK_SECONDS, 300)
 #: Grace past the bar close during which a just-closed signal may still be
 #: submitted. Covers feed publication delay and tick scheduling jitter; the
 #: entry-deviation gate (#125) still bounds how far the fill may drift. The

@@ -14,10 +14,11 @@ inside the grace writes nothing.
 Whether an observation gap restarts the episode is the caller's choice
 (``max_gap_seconds``). The daemon observes a refused exit once per bar -
 on any timeframe above M1 that is far more than ``min_seconds`` apart -
-so it passes ``None``: per-bar spacing must not starve the flag. The
-orphan guard observes every runner tick and bounds the gap to a few
-ticks, so passes separated by an unobserved stretch (no open lots, a
-stalled pass) cannot count toward a stale episode.
+so its bound is a day: per-bar spacing must not starve the flag, but a
+refusal gone stale by more than that must not count toward a fresh
+episode. The orphan guard observes every runner tick and bounds the gap
+to a few minutes, so passes separated by an unobserved stretch (no open
+lots, a stalled pass) cannot count toward a stale episode.
 
 State is per process and in memory only - no table, no extra broker reads.
 A restart re-observes from scratch, which is the safe direction: the flag is

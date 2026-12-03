@@ -1317,14 +1317,14 @@ def _unresolved_grace_clock() -> list[float]:
 
     Returns the mutable ``[now]`` so a test can fast-forward past the
     60 s / 2-observation window between ``prepare_exit_intent_order`` calls.
+    Only the clock is patched - the grace keeps the runtime's own
+    ``max_gap_seconds``, so the 24 h stale-refusal bound is exercised
+    (#551).
     """
-    from live_runner.ledger.flag_grace import UnresolvedFlagGrace
     from live_runner.runtime import current_runtime
 
     now = [1_000.0]
-    current_runtime().unresolved_flag_grace = UnresolvedFlagGrace(
-        clock=lambda: now[0]
-    )
+    current_runtime().unresolved_flag_grace._clock = lambda: now[0]
     return now
 
 
@@ -1525,6 +1525,52 @@ def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
 
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
     assert len(_lot_position_unresolved_alerts(live_runner_logs)) == 2
+
+
+def test_hedged_targeted_unresolved_stale_refusal_restarts_the_grace(
+    monkeypatch, live_runner_logs
+):
+    """#551: the daemon's grace bounds the gap between observations at 24 h.
+    A refusal stale by more than that - e.g. the lot unresolved, then dark
+    across a long broker read outage, then unresolved again - is a new
+    episode, not a continuation: the next refusal blocks and alerts but
+    writes no flag until the condition persists for another full window."""
+    flags = _hedged_reconciliation_flags(monkeypatch)
+    now = _unresolved_grace_clock()
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}],
+        resolved_position_id=None,
+    )
+    signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
+    ledgers = {deployment_id: 2.0}
+    lots = [_lot("entry-a", qty=2.0)]
+
+    def attempt() -> None:
+        _prepare_hedged_exit_unresolved(
+            monkeypatch,
+            adapter,
+            deployment,
+            signal,
+            ledgers=ledgers,
+            lots=lots,
+        )
+
+    attempt()
+    assert flags == []
+
+    # A refusal more than 24 h after the first is a new episode: blocked
+    # and alerted, but no durable flag on this observation.
+    now[0] += 24 * 60 * 60 + 1
+    attempt()
+    assert flags == []
+
+    # The restarted episode earns the flag after 60 s of consecutive
+    # refused bars.
+    now[0] += 60.0
+    attempt()
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
 def test_hedged_untargeted_exit_never_falls_back_to_the_single_symbol_row(
