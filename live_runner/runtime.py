@@ -28,11 +28,19 @@ What lives here and why:
   to an injected coordinator for the run and restores ``shutdown`` after,
   exactly as the module-level ``_SHUTDOWN``/``_ACTIVE_SHUTDOWN`` pair did.
 * ``exit_locks`` - per event loop, account and symbol exit locks.
+* ``deployment_entry_quarantine`` / ``quarantine_alerted`` - the G05
+  quarantine registry: ``deployment_id`` -> the validation reason a stored
+  row failed, rebuilt every sync tick by ``_load_db_accounts_and_deployments``;
+  and ``deployment_id`` -> the reason already alerted at ERROR, so a row
+  reports once per reason instead of every tick. Entries are refused by the
+  entry gate's ``deployment_quarantine`` step; the row itself stays managed.
 * ``unresolved_flag_grace`` - the in-memory grace before a durable
   ``lot_position_unresolved`` reconciliation flag may be written (#422).
 
 The containers are mutated in place, never rebound, so a reader that fetches
-``runtime.ctrader_auth_blocked_accounts`` once per call sees every update.
+``runtime.ctrader_auth_blocked_accounts`` once per call sees every update -
+``deployment_entry_quarantine`` is cleared and re-updated with no await
+between, so the entry gate never reads a half-built map.
 """
 
 from __future__ import annotations
@@ -58,6 +66,11 @@ class DaemonRuntime:
     ``active_shutdown`` starts equal to ``shutdown`` - the state
     ``_ACTIVE_SHUTDOWN`` had before ``run_daemon`` swaps in an injected
     coordinator for the duration of a run.
+    ``deployment_entry_quarantine`` maps a stored deployment id to the reason
+    it failed validation (rebuilt each sync tick); ``quarantine_alerted`` maps
+    it to the reason already reported at ERROR, for once-per-reason dedup.
+    ``unresolved_flag_grace`` is the in-memory grace before a durable
+    ``lot_position_unresolved`` reconciliation flag may be written (#422).
     """
 
     def __init__(self, *, shutdown: ShutdownCoordinator | None = None) -> None:
@@ -72,6 +85,9 @@ class DaemonRuntime:
         self.exit_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]
         ] = weakref.WeakKeyDictionary()
+        # G05 quarantine (see module docstring): deployment_id -> reason.
+        self.deployment_entry_quarantine: dict[str, str] = {}
+        self.quarantine_alerted: dict[str, str] = {}
         # Grace before the daemon writes a durable ``lot_position_unresolved``
         # flag (#422): in-memory, per process, reset with the runtime. Keys
         # are ``(account_id, SYMBOL, deployment_id, target_signal_id)``.

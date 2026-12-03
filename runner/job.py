@@ -425,8 +425,18 @@ class JobSpec(BaseModel):
 
 
 def _canonical_job_payload(job: JobSpec) -> str:
-    """Deterministic JSON of a single-job spec (dedupe keys and digests)."""
-    payload = job.model_dump(mode="python", by_alias=True)
+    """Deterministic JSON of a single-job spec (dedupe keys and digests).
+
+    Top-level ``None`` values — unset optional fields — are excluded: a spec
+    that omits an optional field and one that sets it later must not move
+    every existing job's output-dir digest (#566).
+    """
+    # Excluding ``None`` changed digests once; #565-era job dirs get new names and are recomputed.
+    payload = {
+        key: value
+        for key, value in job.model_dump(mode="python", by_alias=True).items()
+        if value is not None
+    }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 

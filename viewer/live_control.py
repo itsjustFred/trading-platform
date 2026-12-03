@@ -455,45 +455,6 @@ def require_promotion_gate(
         raise HTTPException(status_code=409, detail=refusal)
 
 
-def validate_live_deployment_route(
-    deployment: LiveDeploymentConfig, account_payload: dict[str, Any]
-) -> None:
-    """Run the shared routing check, mapping its refusal onto a 400.
-
-    The accounts-env values are loaded here rather than left to the shared
-    resolver's ``os.environ`` fallback: ``.accounts.env`` is never installed into
-    the environment, so without them the per-route account number resolves empty
-    and the check cannot run at all. ``account_broker_login`` is the
-    *broker-reported* number, not the local account id - they are different
-    identifier spaces, and comparing the local id would reject every correctly
-    routed deployment.
-    """
-    from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
-    from live_runner.accounts_env import load as load_accounts_env_values
-
-    try:
-        accounts_env_values = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
-    except Exception as exc:
-        # Same fallback the database layer uses: validation still runs and fails
-        # closed for a route it can no longer resolve, but it is not silent.
-        _main().logger.warning(
-            "Could not load the accounts env for StockKit route validation: %s", exc
-        )
-        accounts_env_values = {}
-    try:
-        _main().validate_stockkit_deployment_route(
-            deployment,
-            account_broker_login=str(
-                account_payload.get("broker_login") or account_payload.get("ctid") or ""
-            ),
-            accounts_env_values=accounts_env_values,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400, detail=_main()._public_value_error_detail(exc)
-        ) from exc
-
-
 class LiveSubmissionDrainOutcome(str, Enum):
     """What a PAUSE can honestly claim about orders that were already at the broker."""
 
