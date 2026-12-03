@@ -430,6 +430,13 @@ class TradeEngine:
         self._broker_volume_units: BrokerVolumeGrid | None = None
         self._broker_volume = self._resolve_broker_volume_rule()
         self._broker_volume_refusals = 0
+        # The grid the most recent ``_calculate_position_size`` applied, in
+        # that call's quantity unit (``_broker_volume`` on the fixed-risk
+        # branch, ``_broker_volume_units`` on the pct path, ``None`` when no
+        # rule bound or the size was refused/rejected). Order creators copy
+        # it onto ``order._applied_volume_grid`` so the fill-time quantity —
+        # not a later sizing call — decides the stamped grid.
+        self._last_volume_grid: BrokerVolumeGrid | None = None
 
     def _emit_progress(self, percent: float, message: str) -> None:
         if self._progress_callback is None:
@@ -1174,6 +1181,7 @@ class TradeEngine:
         # the grid in its own sizing unit.
         volume_rule = None if pending_estimate else self._broker_volume
         pct_rule = None if pending_estimate else self._broker_volume_units
+        self._last_volume_grid = None
 
         if risk_amount > 0 and stop_loss_price is not None:
             # #170: the tick pair and the broker grid only apply to the
@@ -1406,6 +1414,7 @@ class TradeEngine:
                         lot_step,
                     )
                     return 0.0
+                self._last_volume_grid = volume_rule
                 return max(shares, 0.0)
 
         if self._risk_enabled:
@@ -1550,6 +1559,7 @@ class TradeEngine:
                         pct_rule.min_volume,
                     )
                     return 0.0
+        self._last_volume_grid = pct_rule
         return capped
 
     @staticmethod
@@ -2037,6 +2047,7 @@ class TradeEngine:
         order._sizing_stop_loss = exposure_stop
         order._sizing_only_stop = stop_loss is None and sizing_only_stop is not None
         order._atr_sizing_distance = atr_distance
+        order._applied_volume_grid = self._last_volume_grid
         # A-M4 (D5): fixed-amount sizing is absolute-$ (not equity
         # proportional) only while the declared amount fits the exposure
         # budget unclamped — a clamp-bound quantity is a function of the
@@ -2107,6 +2118,19 @@ class TradeEngine:
             # protocol sized this position with; the aggregate-exposure sum
             # prefers it over re-measuring |entry - stop|.
             position_meta["sizing_risk_per_unit"] = float(sizing_risk_per_unit)
+        # #431: stamp the broker-volume grid the surviving quantity was
+        # sized against, in the quantity's own unit, so the multi-symbol
+        # shared-equity replay can re-floor the re-scaled volume instead of
+        # publishing an off-grid size. Recorded on the order at each
+        # sizing call — the last one wins, matching the quantity that
+        # actually reached the fill.
+        applied_volume_grid = getattr(order, "_applied_volume_grid", None)
+        if applied_volume_grid is not None:
+            position_meta["broker_volume"] = {
+                "mode": applied_volume_grid.mode,
+                "min_volume": applied_volume_grid.min_volume,
+                "volume_step": applied_volume_grid.volume_step,
+            }
         # A-M4 (D5): transient proportionality flag from _create_order
         # (fixed-amount sizing must not be re-scaled by the shared replay).
         position_meta["equity_proportional_sizing"] = bool(
@@ -2643,6 +2667,7 @@ class TradeEngine:
                         stop_distance=order.stop_distance,
                         exclude_order=order,
                     )
+                    order._applied_volume_grid = self._last_volume_grid
                     # F21 (D2): the quantity was just recomputed from the
                     # fill-time ledger, so that is now the basis to record.
                     order._sizing_equity = float(self._sizing_equity)
@@ -2717,6 +2742,7 @@ class TradeEngine:
                             stop_distance=order.stop_distance,
                             exclude_order=order,
                         )
+                        order._applied_volume_grid = self._last_volume_grid
                         # F21 (D2): same as the LIMIT/STOP re-size above — the
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.
@@ -2770,6 +2796,7 @@ class TradeEngine:
                             stop_distance=order.stop_distance,
                             exclude_order=order,
                         )
+                        order._applied_volume_grid = self._last_volume_grid
                         # F21 (D2): same as the re-size paths above — the
                         # surviving quantity is the fill-time one, so the
                         # fill-time basis is the one to record.

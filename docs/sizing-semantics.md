@@ -121,7 +121,10 @@ documented here.
   risk budget — pre-existing behaviour shared with the pct path. For the
   shared-equity replay, an unclamped fixed-risk
   quantity stays absolute-$ while a clamp-bound one is marked
-  equity-proportional and re-scaled.
+  equity-proportional and re-scaled; a re-scaled ruled quantity is
+  re-floored onto the grid stamped on `trade.meta["broker_volume"]` (a
+  `refuse`-mode trade landing below the minimum is dropped, counted on
+  `meta.data["shared_equity"]["broker_volume_dropped"]`).
   The `rules.broker_volume` run rule (#431, `docs/backtest_job_spec.md`
   "Rule sets") can replace that raise with live parity: `mode: refuse`
   floors the sized volume onto the broker step grid and skips — counting

@@ -187,7 +187,17 @@ once in `broker_volume_refusals` and once in
 `pending_entry_orders.skipped` (the fill produced no trade). The
 resolved grid and its per-field provenance are published on
 `result.meta.data["rules"]["broker_volume"][symbol]` so two ruled runs
-are comparable from the result alone.
+are comparable from the result alone. Every ruled position also carries
+the applied grid on `trade.meta["broker_volume"]` (in the quantity's own
+unit): on a multi-symbol run the shared-equity replay re-scales
+percent-sized quantities by the running portfolio equity — a raw ratio
+that can land off the broker grid — so it re-floors the re-scaled volume
+onto the stamped grid. A `refuse`-mode trade that lands below the minimum
+after the re-scale is dropped (the broker never would have booked it) and
+counted on `meta.data["shared_equity"]["broker_volume_dropped"]` — these
+drops are NOT in `broker_volume_refusals`, which only counts
+sizing-time refusals; `round_up` lifts a sub-minimum re-scaled volume to
+the minimum like the sizing path's pre-cap raise.
 
 **Default is unchanged**: with no `rules` section the engine behaves
 exactly as before this field existed — no grid floor, no minimum raise

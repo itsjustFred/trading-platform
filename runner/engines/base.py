@@ -434,6 +434,12 @@ class EngineAdapter(ABC):
     #: a ruled request on an engine that cannot honour it, so a declared
     #: broker rule can never be silently ignored into wrong results.
     supports_rules: bool = False
+    #: The ``BacktestRuleSet`` field names this adapter actually implements
+    #: (#431). ``build_backtest_config`` refuses a rule set carrying a
+    #: configured rule outside this set — a sibling rule (e.g. a future
+    #: ``loss_breaker``) must fail loudly on engines that do not apply it
+    #: rather than pass the coarse ``supports_rules`` gate untouched.
+    supported_rule_names: frozenset[str] = frozenset()
 
     @property
     @abstractmethod

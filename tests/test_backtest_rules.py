@@ -1139,3 +1139,140 @@ def test_native_adapter_sums_broker_volume_refusals_across_symbols(tmp_path):
     grids = result.meta.data["rules"]["broker_volume"]
     assert set(grids) == {"AAA", "BBB"}
     assert grids["AAA"]["min_volume"] == pytest.approx(10_000_000.0)
+
+
+# ─── Shared-equity replay grid (#431) ────────────────────────────────────────
+
+
+def _replay_trade(
+    trade_id: int,
+    symbol: str,
+    quantity: float,
+    entry_time: str,
+    exit_time: str,
+    *,
+    exit_price: float,
+    grid: dict | None = None,
+):
+    from shared.models import Trade, TradeExit
+
+    # LONG mark-to-market PnL the replay will re-derive from the legs:
+    # (exit - entry) * qty. ``net_pnl`` left None so the replay's own
+    # re-pricing is what reaches the shared-equity ledger.
+    pnl = (exit_price - 100.0) * quantity
+    meta = {
+        "equity_at_entry": 100_000.0,
+        "equity_proportional_sizing": True,
+    }
+    if grid is not None:
+        meta["broker_volume"] = grid
+    return Trade(
+        id=trade_id,
+        symbol=symbol,
+        direction="LONG",
+        entry_time=entry_time,
+        entry_price=100.0,
+        quantity=quantity,
+        exits=[
+            TradeExit(
+                time=exit_time,
+                price=exit_price,
+                quantity=quantity,
+                pnl=pnl,
+            )
+        ],
+        pnl=pnl,
+        meta=meta,
+    )
+
+
+def _replay_pair(grid: dict, *, first_pnl: float):
+    """A losing first trade then a ruled second trade sized at 100k equity.
+
+    The first trade exits at ``100 + first_pnl / 1000`` on 1000 units so
+    its realized PnL is exactly ``first_pnl``; the replay then re-scales
+    the second trade's 2000 units by the shared equity that remains.
+    """
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00",
+        exit_price=100.0 + first_pnl / 1000.0,
+    )
+    second = _replay_trade(
+        2, "BBB", 2000.0, "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+00:00", exit_price=100.25, grid=grid,
+    )
+    return replay_shared_equity([first, second], 100_000.0)
+
+
+def test_replay_refloor_keeps_the_rescaled_volume_on_the_broker_grid():
+    # #431 (pre-mortem): the shared-equity re-scale is a raw equity ratio —
+    # without a re-floor it publishes a volume off the broker grid. A
+    # 2000-unit trade re-scaled to 1800 on a 1000-step grid lands on 1000.
+    trades, _, summary = _replay_pair(
+        {"mode": "refuse", "min_volume": 1000.0, "volume_step": 1000.0},
+        first_pnl=-10_000.0,
+    )
+    assert len(trades) == 2
+    assert trades[1].quantity == pytest.approx(1000.0)
+    assert trades[1].exits[0].quantity == pytest.approx(1000.0)
+    assert summary["broker_volume_dropped"] == 0
+
+
+def test_replay_refuse_drops_a_trade_rescaled_below_the_minimum():
+    # Same re-scale to 800 units — below the 1000 minimum. ``refuse`` is
+    # live parity: the broker never books it, so the replay drops the
+    # trade (and its PnL) instead of publishing a rejected volume.
+    trades, _, summary = _replay_pair(
+        {"mode": "refuse", "min_volume": 1000.0, "volume_step": 1000.0},
+        first_pnl=-60_000.0,
+    )
+    assert [t.id for t in trades] == [1]
+    assert summary["broker_volume_dropped"] == 1
+
+
+def test_replay_round_up_lifts_a_rescaled_sub_minimum_to_the_minimum():
+    # ``round_up`` mirrors the sizing path's pre-cap raise: a re-scaled
+    # sub-minimum volume is lifted to the (grid-aligned) minimum.
+    trades, _, summary = _replay_pair(
+        {"mode": "round_up", "min_volume": 1000.0, "volume_step": 1000.0},
+        first_pnl=-60_000.0,
+    )
+    assert len(trades) == 2
+    assert trades[1].quantity == pytest.approx(1000.0)
+    assert summary["broker_volume_dropped"] == 0
+
+
+def test_ruled_trade_meta_stamps_the_applied_grid():
+    # The replay can only re-floor a quantity whose grid it knows — every
+    # ruled position carries the applied grid (mode/min/step, in the
+    # quantity's own unit) on ``meta["broker_volume"]``.
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"sl_price": 99.0}},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 500.0,
+                "volume_step": 100.0,
+            }
+        },
+    )
+    assert result.trades
+    stamp = result.trades[0].meta["broker_volume"]
+    assert stamp == {
+        "mode": "refuse",
+        "min_volume": 500.0,
+        "volume_step": 100.0,
+    }
+
+
+def test_unruled_trade_meta_carries_no_broker_volume_stamp():
+    result = _run_entries(
+        _ohlcv_frame(_flat_bars(8)),
+        {0: {"sl_price": 99.0}},
+    )
+    assert result.trades
+    assert "broker_volume" not in result.trades[0].meta

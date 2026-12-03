@@ -8,6 +8,7 @@ from typing import Any
 import pandas as pd
 
 from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE
+from shared.lot_grid import floor_qty_to_step
 from shared.models import EquityPoint, Trade
 
 
@@ -326,6 +327,10 @@ def replay_shared_equity(
     Trades flagged ``equity_proportional_sizing=False`` (native
     fixed-amount sizing is absolute-$) keep their quantity — exposure is
     still summed and PnL still credited, only the re-scale is skipped.
+    Proportional trades carrying ``meta["broker_volume"]`` (#431) are
+    re-floored onto that grid after the re-scale; a ``refuse``-mode trade
+    that lands below the minimum is dropped and counted on
+    ``summary["broker_volume_dropped"]``.
     Single-symbol runs must NOT call this (identity modulo rounding — the
     adapters skip the replay when ``len(symbols) == 1``).
     """
@@ -348,6 +353,14 @@ def replay_shared_equity(
     )
     released_idx = 0
     pending_pnl: dict[int, float] = {}
+    # #431: proportional trades sized under ``rules.broker_volume`` carry
+    # the resolved grid in ``meta["broker_volume"]``; the re-scale below
+    # must land back on it or the replay publishes a volume the broker
+    # rejects. ``refuse``-mode trades that re-scale below the minimum are
+    # dropped (the broker never would have booked them); ``round_up``
+    # lifts them to the minimum like the sizing path does pre-cap.
+    broker_volume_dropped = 0
+    kept: list[Trade] = []
 
     def _release_through(cutoff: str) -> None:
         nonlocal released_idx, open_notional, open_risk, shared
@@ -372,8 +385,27 @@ def replay_shared_equity(
         if proportional and basis > 0:
             unit_coeff = orig_qty / basis
             new_qty = unit_coeff * shared
+            # #431: a ruled trade's re-scaled volume must stay on the
+            # broker grid the sizing path enforced — the replay's equity
+            # re-scale is a raw ratio, exactly like the leverage/exposure
+            # cap the sizing path re-floors. ``refuse`` drops a trade
+            # that lands below the minimum (live never books it);
+            # ``round_up`` lifts it, mirroring the pre-cap raise.
+            volume_grid = (trade.meta or {}).get("broker_volume")
+            if orig_qty > 0 and isinstance(volume_grid, dict):
+                grid_step = float(volume_grid.get("volume_step") or 0.0)
+                grid_min = float(volume_grid.get("min_volume") or 0.0)
+                if grid_step > 0:
+                    new_qty = floor_qty_to_step(new_qty, grid_step)
+                    if grid_min > 0 and new_qty < grid_min:
+                        if volume_grid.get("mode") == "round_up":
+                            new_qty = grid_min
+                        else:
+                            broker_volume_dropped += 1
+                            continue
         else:
             new_qty = orig_qty
+        kept.append(trade)
         scale = (new_qty / orig_qty) if orig_qty > 0 else 0.0
 
         direction = str(trade.direction or "LONG").upper()
@@ -427,22 +459,25 @@ def replay_shared_equity(
             peak_exposure_pct = max(peak_exposure_pct, open_notional / shared)
 
     # Credit exits that fall after the last entry (no later entry releases
-    # them) so the returned shared state is exact.
+    # them) so the returned shared state is exact. ``by_exit`` still lists
+    # dropped trades, but their ledger/pnl pops miss — a refused trade
+    # never opened exposure and never realized PnL.
     _release_through("~")
 
-    if not ordered:
-        return ordered, [], {
+    if not kept:
+        return [], [], {
             "shared_equity": True,
             "symbols_traded": [],
             "peak_open_notional_usd": 0.0,
             "peak_exposure_pct": 0.0,
+            "broker_volume_dropped": broker_volume_dropped,
         }
-    first_time = start_time or str(ordered[0].entry_time)
+    first_time = start_time or str(kept[0].entry_time)
     equity_curve: list[EquityPoint] = [
         EquityPoint(time=first_time, equity=round(float(initial_capital), 2))
     ]
     running = float(initial_capital)
-    for trade in sorted(ordered, key=lambda t: str(t.last_exit_time or t.entry_time)):
+    for trade in sorted(kept, key=lambda t: str(t.last_exit_time or t.entry_time)):
         net = (
             float(trade.net_pnl)
             if trade.net_pnl is not None
@@ -460,8 +495,13 @@ def replay_shared_equity(
 
     summary = {
         "shared_equity": True,
-        "symbols_traded": sorted({t.symbol for t in ordered}),
+        "symbols_traded": sorted({t.symbol for t in kept}),
         "peak_open_notional_usd": round(peak_notional, 2),
         "peak_exposure_pct": round(peak_exposure_pct, 6),
+        # #431: proportional ruled trades the replay dropped because the
+        # re-scaled volume fell below the broker minimum (refuse mode) —
+        # reported here since ``broker_volume_refusals`` only counts
+        # sizing-time refusals.
+        "broker_volume_dropped": broker_volume_dropped,
     }
-    return ordered, equity_curve, summary
+    return kept, equity_curve, summary

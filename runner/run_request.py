@@ -96,14 +96,34 @@ def build_backtest_config(
         if isinstance(request.rules, Mapping)
         else request.rules
     )
-    if rules is not None and not getattr(engine, "supports_rules", False):
-        # #431: a declared rule set must never be silently ignored — an
-        # engine that cannot apply it would book results the run did not
-        # ask for. Only the native engine supports rules today.
-        raise ValueError(
-            f"engine {engine_label!r} does not apply backtest rules "
-            "(rules.broker_volume); only 'native' does"
+    if rules is not None:
+        configured_rules = {
+            name
+            for name in type(rules).model_fields
+            if getattr(rules, name) is not None
+        }
+        if configured_rules and not getattr(engine, "supports_rules", False):
+            # #431: a declared rule set must never be silently ignored — an
+            # engine that cannot apply it would book results the run did not
+            # ask for. Only the native engine supports rules today.
+            raise ValueError(
+                f"engine {engine_label!r} does not apply backtest rules "
+                f"({', '.join(sorted(configured_rules))}); only 'native' does"
+            )
+        # The coarse flag alone is not enough: ``BacktestRuleSet`` will grow
+        # sibling rules (``loss_breaker``, drawdown, …) before every engine
+        # implements them, and a configured-but-unimplemented rule would
+        # pass the gate above while touching no sizing or exit path. Each
+        # configured rule must be one the engine declares it applies.
+        unsupported = configured_rules - set(
+            getattr(engine, "supported_rule_names", ())
         )
+        if unsupported:
+            raise ValueError(
+                f"engine {engine_label!r} does not implement backtest rule(s) "
+                f"{', '.join(sorted(unsupported))} — refusing a run whose "
+                "declared rules would be silently ignored"
+            )
     if request.signal_exit_fill is None:
         signal_exit_fill = default_signal_exit_fill_for_engine(engine_label)
     else:

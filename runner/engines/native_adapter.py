@@ -141,6 +141,10 @@ def _load_intrabar_data(
 class NativeAdapter(EngineAdapter):
     #: #431: ``TradeEngine`` resolves and enforces ``config.rules``.
     supports_rules: bool = True
+    #: The only ``BacktestRuleSet`` field implemented today; a configured
+    #: sibling rule fails in ``build_backtest_config`` until an engine
+    #: actually applies it.
+    supported_rule_names: frozenset[str] = frozenset({"broker_volume"})
 
     @property
     def name(self) -> str:
