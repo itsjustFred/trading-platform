@@ -137,7 +137,10 @@ one of the two — or neither — is a configuration error raised at engine
 construction: live always has the pair, and a minimum without a step
 could book off-grid sizes live would floor. A ruled request on an engine
 that cannot apply rules (anything but `native` today) is refused by the
-shared config builder rather than silently ignored.
+shared config builder rather than silently ignored. The strategy's
+`max_lot` ceiling is still applied, but floored on the rule's grid — a
+`max_lot` below `volume_step` floors to 0 and the engine warns at
+startup.
 
 **Default is unchanged**: with no `rules` section the engine behaves
 exactly as before this field existed — no grid floor, no minimum raise

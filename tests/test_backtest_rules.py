@@ -115,6 +115,18 @@ def test_broker_volume_rule_overrides_beat_spec():
     assert (rule.min_volume, rule.volume_step) == (0.05, 0.02)
 
 
+def test_min_volume_override_keeps_the_spec_step():
+    # Overrides are per-field both ways: a minimum-only override keeps
+    # the spec's volume step.
+    engine = _engine(
+        {"fixed_risk_amount": 500.0},
+        rules={"broker_volume": {"mode": "refuse", "min_volume": 0.05}},
+    )
+    rule = engine._broker_volume
+    assert rule is not None
+    assert (rule.min_volume, rule.volume_step) == (0.05, 0.01)
+
+
 def test_broker_volume_rule_falls_back_to_strategy_lot_params():
     # A symbol with no spec and no overrides still resolves through the
     # strategy's own min_lot/lot_step sizing parameters.

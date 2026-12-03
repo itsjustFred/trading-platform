@@ -918,8 +918,21 @@ class TradeEngine:
                 f"grid for {self.symbol!r} (asset_class "
                 f"{self._slippage_asset_class!r}): got min_volume="
                 f"{min_volume}, volume_step={volume_step} — set "
-                "min_volume/volume_step on the rule or run a symbol with "
-                "a known instrument spec"
+                "min_volume/volume_step on the rule, pass asset_class to "
+                "the engine, or run a symbol with a known instrument spec"
+            )
+        # A strategy ``max_lot`` below the broker step floors to 0 on the
+        # rule's grid, which zeroes every sized entry — warn at resolution
+        # rather than let the contradictory config surface as all-skips.
+        max_lot = _sizing_value("max_lot", params.get("max_lot"), 0.0)
+        if 0 < max_lot < volume_step:
+            logger.warning(
+                "rules.broker_volume: strategy max_lot %.6g is below the "
+                "broker volume_step %.6g for %s — max_lot floors to 0 on "
+                "the rule's grid and every sized entry will be skipped",
+                max_lot,
+                volume_step,
+                self.symbol,
             )
         return BrokerVolumeGrid(
             mode=rule.mode, min_volume=min_volume, volume_step=volume_step
