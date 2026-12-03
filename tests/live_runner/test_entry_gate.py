@@ -38,12 +38,13 @@ from shared.database import (
     set_live_kill_switch,
 )
 from shared.models import LiveDeploymentConfig, LiveSignal
+from tests.helpers.adapter import FakeLiveAdapter
 
 ACCOUNT = "acc-entry-gate"
 DEPLOYMENT_ID = "22222222-2222-2222-2222-222222222222"
 
 
-class _Adapter:
+class _Adapter(FakeLiveAdapter):
     """Provably-demo adapter double: flat account, fresh quote, records submits."""
 
     def __init__(

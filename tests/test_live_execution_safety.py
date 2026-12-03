@@ -29,6 +29,7 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _alpaca_order_id(label: str) -> str:
@@ -215,12 +216,14 @@ class _PositionsAdapter(BaseLiveAdapter):
 class _NoPositionsAdapter(_PositionsAdapter):
     """Adapter whose broker does not expose open positions (B-10 seam default).
 
-    ``get_positions`` support is probed with ``getattr(..., None)`` and a
-    ``callable`` check, so overriding it with ``None`` models an adapter (or
-    broker API) that cannot report open positions at all.
+    The capability contract declares ``get_positions`` on
+    ``BaseLiveAdapter``; an adapter that cannot report open positions raises
+    ``NotImplementedError``, which the callers treat exactly like the old
+    missing-method probe.
     """
 
-    get_positions = None  # type: ignore[assignment]
+    async def get_positions(self) -> list[dict[str, Any]]:
+        raise NotImplementedError
 
 
 def _deployment(**settings: Any) -> LiveDeploymentConfig:
@@ -908,7 +911,7 @@ def _exit_only_sell(deployment_id: str = "dep-1", **metadata: Any) -> LiveSignal
 def _prepare_exit_only(monkeypatch, positions, *, ledger_qty: float, **metadata: Any):
     from live_runner.daemon import prepare_order_with_risk
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return list(positions)
 
@@ -1027,7 +1030,7 @@ def _prepare_targeted_exit(
     import live_runner.daemon as daemon
     from live_runner.daemon import prepare_order_with_risk
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return list(positions)
 
@@ -1125,7 +1128,7 @@ def test_targeted_exit_unresolved_on_multi_position_book_fails_closed(monkeypatc
     """#382: no position resolved for the lot and several broker positions
     exist - the close is ambiguous and refused, never guessed."""
 
-    class _NoResolverAdapter:
+    class _NoResolverAdapter(FakeLiveAdapter):
         async def get_positions(self):
             return [
                 {"symbol": "EURUSD", "qty": 2.0, "position_id": 10},
@@ -1165,7 +1168,7 @@ def _assert_targeted_exit_in_flight(
     import live_runner.daemon as daemon
     from live_runner.daemon import ExitInFlightError, prepare_order_with_risk
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return list(positions)
 
@@ -7068,7 +7071,7 @@ def test_targeted_partial_exit_keeps_lot_residual_sizing(monkeypatch):
     import live_runner.daemon as daemon
     from live_runner.exit_signals import ExitInstruction
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return [
                 {"symbol": "EURUSD", "qty": 5.0, "position_id": 10},
@@ -7150,3 +7153,78 @@ def test_netted_shared_position_exits_size_off_lot_residuals(monkeypatch):
     assert prepared_a.metadata["position_id"] == 10
     assert prepared_b.metadata["position_id"] == 10
     assert alerts == []
+
+
+def test_exit_intent_refuses_an_adapter_without_position_support() -> None:
+    """G01: ``get_positions`` on the ``BaseLiveAdapter`` default cannot prove
+    the book, so the exit is refused up front - the base implementation is
+    never called."""
+    import live_runner.daemon as daemon
+    from live_runner.exit_signals import ExitInstruction
+
+    deployment = _deployment()
+    signal = _exit_only_sell(str(deployment.id))
+
+    with pytest.raises(ValueError, match="get_positions"):
+        asyncio.run(
+            daemon.prepare_exit_intent_order(
+                FakeLiveAdapter(),
+                deployment,
+                signal,
+                instruction=ExitInstruction(fraction=1.0),
+            )
+        )
+
+
+def test_broker_exposure_estimate_fails_closed_on_a_none_positions_read():
+    """G01 review B1: ``get_positions`` returning ``None`` is a contract
+    violation, not "flat" - the count must raise so the entry is refused,
+    exactly as the missing-member probe did on main."""
+    from live_runner.daemon import _broker_exposure_estimate
+
+    class _NonePositionsAdapter(_PositionsAdapter):
+        async def get_positions(self):
+            return None
+
+    deployment = _deployment()
+    adapter = _NonePositionsAdapter()
+
+    with pytest.raises(TypeError):
+        asyncio.run(_broker_exposure_estimate(adapter, deployment))
+
+
+def test_ensure_no_exit_in_flight_fails_closed_without_working_order_ids(
+    monkeypatch,
+):
+    """G01: an adapter on the base ``working_order_ids`` default cannot prove
+    an earlier exit finished, so the in-flight check refuses with the
+    cannot-list message rather than the generic read-failure one."""
+    import live_runner.daemon as daemon
+    from live_runner.daemon import ExitInFlightError, _ensure_no_exit_in_flight
+
+    deployment = _deployment()
+    pending = [
+        {
+            "signal_id": "exit-1",
+            "broker_order_id": "bo-exit-1",
+            "requested_qty": 1.0,
+            "filled_qty": 0.0,
+            "action": "sell",
+            "metadata": {},
+        }
+    ]
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_exit_orders",
+        lambda _d, _s: [{**row, "deployment_id": str(_d)} for row in pending],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_account_unfilled_exit_orders",
+        lambda _a, _s, **_k: [],
+        raising=False,
+    )
+
+    with pytest.raises(ExitInFlightError, match="cannot list its working orders"):
+        asyncio.run(_ensure_no_exit_in_flight(FakeLiveAdapter(), deployment, "AAPL"))

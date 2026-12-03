@@ -414,7 +414,8 @@ def test_daemon_ignores_metadata_position_count_when_broker_cannot_report():
     the engine, so a payload count of 999 rejected and a 0 bypassed)."""
 
     class _NoPositions(_GateAdapter):
-        get_positions = None  # type: ignore[assignment]
+        async def get_positions(self):
+            raise NotImplementedError
 
     deployment = _deployment(max_positions=1)
     adapter = _NoPositions(quote=_at_entry())

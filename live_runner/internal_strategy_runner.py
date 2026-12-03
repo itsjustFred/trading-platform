@@ -135,7 +135,11 @@ from typing import Any
 import pandas as pd
 
 from live_runner.account_order_lock import account_order_placement
-from live_runner.base_adapter import UNBOUNDED_TP_POLICY, BaseLiveAdapter
+from live_runner.base_adapter import (
+    UNBOUNDED_TP_POLICY,
+    BaseLiveAdapter,
+    adapter_implements,
+)
 from live_runner.exit_signals import (
     FULL_EXIT,
     SIGNAL_INTENT_EXIT,
@@ -242,8 +246,7 @@ def _deployment_symbols(deployment: LiveDeploymentConfig) -> list[str]:
 
 
 def _adapter_serves_bars(adapter: BaseLiveAdapter, timeframe: str) -> bool:
-    get_market_data = getattr(adapter, "get_market_data", None)
-    if not callable(get_market_data):
+    if not adapter_implements(adapter, "get_market_data"):
         return False
     serves = getattr(adapter, "supports_market_data_timeframe", None)
     if callable(serves) and not serves(timeframe):
@@ -396,11 +399,8 @@ async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
     routed here by name returns ``None``, which the caller treats as "not
     proven hedging" - the fail-closed direction.
     """
-    getter = getattr(adapter, "account_type", None)
-    if not callable(getter):
-        return None
     try:
-        return await getter()
+        return await adapter.account_type()
     except Exception:  # except-kind: money-decision
         return None
 
@@ -723,8 +723,9 @@ class InternalStrategyRunner:
         and is reported once per deployment.
         """
         deployment_id = str(deployment.id)
-        getter = getattr(adapter, "working_order_ids", None)
-        if not callable(getter):
+        try:
+            return {str(order_id) for order_id in await adapter.working_order_ids()}
+        except NotImplementedError:
             self._report_once(
                 deployment_id,
                 "working_orders",
@@ -735,8 +736,6 @@ class InternalStrategyRunner:
                 adapter=type(adapter).__name__,
             )
             return None
-        try:
-            return {str(order_id) for order_id in await getter()}
         except Exception as exc:  # except-kind: money-decision
             self._report_once(
                 deployment_id,
@@ -844,8 +843,9 @@ class InternalStrategyRunner:
         that only blocks entries.
         """
         deployment_id = str(deployment.id)
-        getter = getattr(adapter, "get_positions", None)
-        if not callable(getter):
+        try:
+            positions = await adapter.get_positions()
+        except NotImplementedError:
             self._report_once(
                 deployment_id,
                 "broker_positions",
@@ -856,8 +856,6 @@ class InternalStrategyRunner:
                 adapter=type(adapter).__name__,
             )
             return None
-        try:
-            positions = await getter()
         except Exception as exc:  # except-kind: money-decision
             self._report_once(
                 deployment_id,
@@ -941,10 +939,8 @@ class InternalStrategyRunner:
         same way without raising the reconciliation alert: unproven is not
         the same as mismatched.
         """
-        resolver = getattr(adapter, "resolve_exit_position_target", None)
-        if resolver is None or getattr(resolver, "__func__", resolver) is (
-            BaseLiveAdapter.resolve_exit_position_target
-        ):
+        resolver = adapter.resolve_exit_position_target
+        if not adapter_implements(adapter, "resolve_exit_position_target"):
             return False
         pending = {
             str(symbol).upper(): lots
@@ -954,8 +950,11 @@ class InternalStrategyRunner:
         if not pending:
             return False
         deployment_id = str(deployment.id)
-        get_positions = getattr(adapter, "get_positions", None)
-        if not callable(get_positions):
+        try:
+            # The resolver reads the position-id map ``get_positions``
+            # refreshes; a stale map would report every lot unpositioned.
+            await adapter.get_positions()
+        except NotImplementedError:
             self._report_once(
                 deployment_id,
                 "lot_position_map",
@@ -966,10 +965,6 @@ class InternalStrategyRunner:
                 adapter=type(adapter).__name__,
             )
             return True
-        try:
-            # The resolver reads the position-id map ``get_positions``
-            # refreshes; a stale map would report every lot unpositioned.
-            await get_positions()
         except Exception as exc:  # except-kind: money-decision
             self._report_once(
                 deployment_id,
@@ -1174,11 +1169,11 @@ class InternalStrategyRunner:
                     return
             elif moment_ts < nominal_next_close:
                 return
-        # ``get_market_data`` is a duck-typed adapter capability (not on
-        # ``BaseLiveAdapter``), resolved the same way ``_adapter_serves_bars``
-        # and the trailing-stop manager probe it.
-        get_market_data = getattr(adapter, "get_market_data", None)
-        if not callable(get_market_data):
+        # ``get_market_data`` resolves the same way ``_adapter_serves_bars``
+        # and the trailing-stop manager probe it: the base default raises
+        # ``NotImplementedError``, which is the "cannot serve" branch.
+        get_market_data = adapter.get_market_data
+        if not adapter_implements(adapter, "get_market_data"):
             self._report_once(
                 state_key[0],
                 f"market_data:{state_key[1]}",

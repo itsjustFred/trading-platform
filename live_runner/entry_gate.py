@@ -325,25 +325,20 @@ class EntryGate:
             self._breaker_scopes_enabled and not self._breaker_config_invalid
         ):
             return
-        get_equity = getattr(self.adapter, "get_equity", None)
-        if get_equity is not None:
-            try:
-                self._breaker_equity = float(await get_equity())
-            except Exception as exc:  # except-kind: money-decision
-                raise daemon.LossBreakerBreachError(
-                    f"Refusing a live entry: account equity for "
-                    f"'{self.deployment.account_id}' could not be read ({exc!r}); the "
-                    "loss breaker cannot measure a loss without it.",
-                    scope=daemon.account_loss_breaker_scope(
-                        self.deployment.account_id
-                    ),
-                    account_id=self.deployment.account_id,
-                    deployment_id=str(self.deployment.id),
-                    state_unreadable=True,
-                ) from exc
-        else:
-            _, broker_equity = await self.adapter.get_balance()
-            self._breaker_equity = float(broker_equity)
+        try:
+            self._breaker_equity = float(await self.adapter.get_equity())
+        except Exception as exc:  # except-kind: money-decision
+            raise daemon.LossBreakerBreachError(
+                f"Refusing a live entry: account equity for "
+                f"'{self.deployment.account_id}' could not be read ({exc!r}); the "
+                "loss breaker cannot measure a loss without it.",
+                scope=daemon.account_loss_breaker_scope(
+                    self.deployment.account_id
+                ),
+                account_id=self.deployment.account_id,
+                deployment_id=str(self.deployment.id),
+                state_unreadable=True,
+            ) from exc
 
     async def _step_loss_breaker_pnl(self) -> None:
         # The deployment scope measures the deployment's own P&L: the gate

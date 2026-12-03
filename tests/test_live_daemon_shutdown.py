@@ -67,6 +67,7 @@ from risk import TradeSignal
 from shared.database import get_live_deployment, list_live_deployment_submission_claims
 from shared.models import LiveDeploymentConfig
 from tests.conftest import sandboxed_env
+from tests.helpers.adapter import FakeLiveAdapter
 
 ACCOUNT_ID = "acc-1"
 DEPLOYMENT_ID = "22222222-2222-2222-2222-222222222222"
@@ -80,7 +81,7 @@ needs_real_signals = pytest.mark.skipif(
 )
 
 
-class _GateAdapter:
+class _GateAdapter(FakeLiveAdapter):
     """Broker stand-in whose order submission can be held open and observed.
 
     ``submit_order`` records its two persistence steps (the broker accepting the

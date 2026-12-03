@@ -47,7 +47,11 @@ from typing import Any
 
 import pandas as pd
 
-from live_runner.base_adapter import BaseLiveAdapter, ProtectiveStop
+from live_runner.base_adapter import (
+    BaseLiveAdapter,
+    ProtectiveStop,
+    adapter_implements,
+)
 from live_runner.shutdown import BrokerMutationGate
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from risk import RiskEngine, TradeSignal
@@ -98,7 +102,9 @@ TRAILING_BAR_GRACE_SECONDS = 900
 EntrySignalLoader = Callable[[list[str], list[str]], dict[str, dict[str, Any]]]
 
 
-def adapter_live_trailing_modes(adapter: Any) -> frozenset[str]:
+def adapter_live_trailing_modes(
+    adapter: BaseLiveAdapter | None,
+) -> frozenset[str]:
     """Trailing modes the live path executes through this adapter instance.
 
     The per-broker table in ``shared.trailing`` AND the adapter's own
@@ -116,7 +122,9 @@ def adapter_live_trailing_modes(adapter: Any) -> frozenset[str]:
     return live_supported_trailing_modes(broker, supports_stop_amendment=can_amend)
 
 
-def adapter_live_trailing_timeframes(adapter: Any) -> frozenset[str]:
+def adapter_live_trailing_timeframes(
+    adapter: BaseLiveAdapter | None,
+) -> frozenset[str]:
     """Signal timeframes the live path can trail on through this adapter instance.
 
     The per-broker table in ``shared.trailing`` AND the adapter's own market-data
@@ -279,7 +287,7 @@ class LiveTrailingStopManager:
             account_id: adapter
             for account_id, adapter in adapters.items()
             if account_id in active_by_account
-            and getattr(adapter, "supports_stop_amendment", False) is True
+            and adapter.supports_stop_amendment is True
         }
         # Accounts that left the eligible set keep no state: their positions
         # are no longer ours to trail, and a later return starts from the
@@ -441,13 +449,14 @@ class LiveTrailingStopManager:
 
     @staticmethod
     async def _read_positions(adapter: BaseLiveAdapter) -> dict[str, Mapping[str, Any]]:
-        get_positions = getattr(adapter, "get_positions", None)
-        if not callable(get_positions):
+        try:
+            rows = await adapter.get_positions()
+        except NotImplementedError:
             raise _TrailingFailure(
                 f"{type(adapter).__name__} cannot report positions to trail"
-            )
+            ) from None
         positions: dict[str, Mapping[str, Any]] = {}
-        for row in await get_positions():
+        for row in rows:
             symbol = _normalize_symbol(row.get("symbol"))
             if symbol:
                 positions[symbol] = row
@@ -736,8 +745,8 @@ class LiveTrailingStopManager:
 
     @staticmethod
     def _market_data_source(adapter: BaseLiveAdapter, timeframe: str) -> Callable[..., Any]:
-        get_market_data = getattr(adapter, "get_market_data", None)
-        if not callable(get_market_data):
+        get_market_data = adapter.get_market_data
+        if not adapter_implements(adapter, "get_market_data"):
             raise _TrailingFailure(
                 f"{type(adapter).__name__} provides no market data to trail on",
                 permanent=True,

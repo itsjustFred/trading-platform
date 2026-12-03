@@ -42,6 +42,7 @@ from live_runner.base_adapter import (
     BaseLiveAdapter,
     BrokerOrderView,
     ProtectiveStop,
+    adapter_implements,
 )
 from live_runner.exit_signals import DEFAULT_QTY_TOLERANCE, usable_qty_tolerance
 from shared import constants as shared_constants
@@ -453,16 +454,16 @@ def _position_qty_tolerance(
     *,
     include_adapter_default: bool = False,
 ) -> float:
-    method = getattr(adapter, "position_qty_tolerance", None)
     precision: float | None = None
-    if callable(method):
-        try:
-            precision = usable_qty_tolerance(method(symbol))
-        except Exception as exc:  # except-kind: money-decision
-            logger.warning(
-                "Adapter could not report quantity precision; using strict default",
-                extra={"data": {"symbol": symbol, "error": str(exc)}},
-            )
+    try:
+        precision = usable_qty_tolerance(adapter.position_qty_tolerance(symbol))
+    except NotImplementedError:
+        pass
+    except Exception as exc:  # except-kind: money-decision
+        logger.warning(
+            "Adapter could not report quantity precision; using strict default",
+            extra={"data": {"symbol": symbol, "error": str(exc)}},
+        )
     if configured is not None:
         configured_tolerance = usable_qty_tolerance(configured)
         # An explicit tolerance may tighten the check but must never loosen it
@@ -505,18 +506,17 @@ async def _broker_state(
     adapter: BaseLiveAdapter, *, pending: set[asyncio.Task[Any]] | None = None
 ) -> BrokerStateSnapshot:
     """Read positions, working orders and protective stops; any failure is unreadable."""
-    get_positions = getattr(adapter, "get_positions", None)
-    if not callable(get_positions):
-        return BrokerStateSnapshot(
-            error="positions unreadable: adapter cannot report positions"
-        )
     try:
         positions = tuple(
             await _shielded_read(
-                get_positions(),
+                adapter.get_positions(),
                 BROKER_READ_TIMEOUT_SECONDS,
                 pending,
             )
+        )
+    except NotImplementedError:
+        return BrokerStateSnapshot(
+            error="positions unreadable: adapter cannot report positions"
         )
     except TimeoutError:
         return BrokerStateSnapshot(
@@ -546,18 +546,17 @@ async def _broker_state(
 
     stops: tuple[ProtectiveStop, ...] = ()
     stops_supported = False
-    list_stops = getattr(adapter, "list_protective_stops", None)
     # Only adapters that declare stop-amendment capability feed the
     # reconciler's protective-stop view: cTrader declares no
     # ``supports_stop_amendment``, so every cTrader account reconciles exactly
     # as before (#168 review: no silent capability leak).
-    if callable(list_stops) and (
-        getattr(adapter, "supports_stop_amendment", False) is True
-    ):
+    if adapter.supports_stop_amendment is True:
         try:
             stops = tuple(
                 await _shielded_read(
-                    list_stops(), BROKER_READ_TIMEOUT_SECONDS, pending
+                    adapter.list_protective_stops(),
+                    BROKER_READ_TIMEOUT_SECONDS,
+                    pending,
                 )
             )
             stops_supported = True
@@ -595,11 +594,10 @@ def _instrument_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     working order. ``None`` when the adapter cannot say: the expectation then
     stays, because an unknown grid must never hide a real remainder.
     """
-    method = getattr(adapter, "exit_qty_step", None)
-    if not callable(method):
-        return None
     try:
-        step = float(method(symbol))
+        step = float(adapter.exit_qty_step(symbol))
+    except NotImplementedError:
+        return None
     except Exception as exc:  # except-kind: money-decision - keeps the expectation (fail closed)
         # One misbehaving adapter/symbol must not abort the whole account
         # pass: an unusable step keeps the expectation (fail closed).
@@ -972,8 +970,8 @@ class BrokerReconciliationManager:
         """
         if not any(f.kind == "missing_working_order" for f in findings):
             return findings
-        lookup = getattr(adapter, "get_order_state", None)
-        if not callable(lookup):
+        lookup = adapter.get_order_state
+        if not adapter_implements(adapter, "get_order_state"):
             return findings
         kept: list[ReconciliationFinding] = []
         terminal_ids: list[str] = []

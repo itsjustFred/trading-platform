@@ -398,12 +398,22 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     # tests/fakes) must fail here rather than slip past a vacuous subset
     # check. Adding
     # a broker fake is a deliberate act — update this set with it.
-    assert test_modules == {"test_alpaca", "test_ctrader", "test_ctrader_reconcile_scan"}
+    assert test_modules == {
+        "test_adapter_contract",
+        "test_alpaca",
+        "test_ctrader",
+        "test_ctrader_reconcile_scan",
+    }
     # The gated leaf set is exactly the contract modules: helper stems
     # (conftest, the fake modules themselves) must not join it — they are
     # covered by the ``fakes`` path segment instead, and a common helper
     # name would over-gate unrelated modules.
-    assert set(FAKES_TEST_MODULES) == {"test_alpaca", "test_ctrader", "test_ctrader_reconcile_scan"}
+    assert set(FAKES_TEST_MODULES) == {
+        "test_adapter_contract",
+        "test_alpaca",
+        "test_ctrader",
+        "test_ctrader_reconcile_scan",
+    }
     # Pin the pattern itself: dropping the fakes entry while keeping
     # is_money_path green for other modules would silently un-gate them.
     assert any("fakes" in p.pattern for p in MUST_NOT_SKIP_PATTERNS)
@@ -413,6 +423,7 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
         module_pattern.search(module)
         for module_pattern, _reason in ALLOWED_SKIPS
         for module in (
+            "tests.fakes.test_adapter_contract",
             "tests.fakes.test_alpaca",
             "tests.fakes.test_ctrader",
             "tests.fakes.test_ctrader_reconcile_scan",

@@ -1179,6 +1179,9 @@ def test_prepared_order_keeps_the_trailing_config_that_gets_persisted() -> None:
         supports_stop_amendment = True  # type: ignore[assignment]
         demo = True  # promotion gate (#165): provably demo, so the gate passes through
 
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            return True
+
         async def get_balance(self) -> tuple[float, float]:
             return (100_000.0, 100_000.0)
 
@@ -1773,3 +1776,47 @@ def test_persisted_removed_mode_entry_is_not_trailed(
     assert live.client.stop_prices() == [98.0]
     assert not surfaced, "a persisted removed-mode row must not fail every pass"
 
+
+
+# ── G01: capability defaults on the trailing path ───────────────────────────
+
+
+def test_trailing_timeframes_respect_the_adapters_serve_flag() -> None:
+    """``adapter_live_trailing_timeframes`` intersects the broker table with
+    ``supports_market_data_timeframe``: an adapter that cannot serve a
+    timeframe never schedules it."""
+    adapter = SimpleNamespace(
+        broker_name="alpaca",
+        supports_market_data_timeframe=lambda timeframe: timeframe == "1m",
+    )
+
+    assert trailing_stops.adapter_live_trailing_timeframes(adapter) == {"1m"}
+
+
+def test_read_positions_fails_closed_on_the_base_default() -> None:
+    """``get_positions`` on the ``BaseLiveAdapter`` default cannot prove the
+    book, so the trailing pass fails rather than reading the account flat."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    with pytest.raises(
+        trailing_stops._TrailingFailure, match="cannot report positions"
+    ):
+        asyncio.run(LiveTrailingStopManager._read_positions(FakeLiveAdapter()))
+
+
+def test_market_data_source_refuses_an_adapter_without_the_override() -> None:
+    """An adapter that claims every timeframe but inherits the base
+    ``get_market_data`` fails permanently up front instead of calling a
+    method that can only raise ``NotImplementedError``."""
+    from tests.helpers.adapter import FakeLiveAdapter
+
+    class _ClaimsFeedNoOverride(FakeLiveAdapter):
+        broker_name = "alpaca"
+
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            return True
+
+    with pytest.raises(
+        trailing_stops._TrailingFailure, match="provides no market data"
+    ):
+        LiveTrailingStopManager._market_data_source(_ClaimsFeedNoOverride(), "1m")

@@ -385,10 +385,9 @@ async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
     margin) lands here too and fails closed the same way.
     """
     try:
-        method = getattr(adapter, "get_used_margin", None)
-        if not callable(method):
-            return None
-        value = await method()
+        value = await adapter.get_used_margin()
+    except NotImplementedError:
+        return None
     except Exception as exc:  # except-kind: money-decision
         logger.debug(
             "Used-margin lookup raised; treating it as unknown (refuse)",
@@ -413,12 +412,9 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     of the instrument, not of the order side. An adapter without one leaves
     its own submit-time conversion to floor the clamped quantity.
     """
-    method = getattr(adapter, "exit_qty_step", None)
-    if not callable(method):
-        return None
     try:
-        step = float(method(symbol))
-    except (TypeError, ValueError, OverflowError):
+        step = float(adapter.exit_qty_step(symbol))
+    except (NotImplementedError, TypeError, ValueError, OverflowError):
         return None
     return step if math.isfinite(step) and step > 0 else None
 
