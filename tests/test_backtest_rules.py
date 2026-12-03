@@ -59,30 +59,26 @@ def test_refusals_key_present_when_rule_configured():
 # ─── Instrument spec table ───────────────────────────────────────────────────
 
 
-def test_instrument_volume_spec_exact_symbol_wins():
-    # EURUSD is both an exact entry and forex-class; the MT5-verified
-    # 0.01/0.01 grid is what live-parity runs should see.
-    spec = instrument_volume_spec("EURUSD", "forex")
-    assert spec is not None
-    assert spec.min_volume == 0.01
-    assert spec.volume_step == 0.01
-
-
-def test_instrument_volume_spec_asset_class_fallback():
-    spec = instrument_volume_spec("GBPUSD", "forex")
+def test_instrument_volume_spec_exact_mt5_verified_symbols():
+    # The table is MT5-verified only (MT5_MIN_LOTS/MT5_LOT_STEPS in the
+    # parity-artifact script): forex 0.01/0.01, indices 1.0/1.0.
+    spec = instrument_volume_spec("EURUSD")
     assert spec is not None
     assert (spec.min_volume, spec.volume_step) == (0.01, 0.01)
-    # Indices carry the MT5-verified 1.0/1.0 typical.
-    spec = instrument_volume_spec("US30", "indices")
-    assert spec is not None
-    assert (spec.min_volume, spec.volume_step) == (1.0, 1.0)
+    for symbol in ("USATECH.IDX", "USA500.IDX"):
+        spec = instrument_volume_spec(symbol)
+        assert spec is not None
+        assert (spec.min_volume, spec.volume_step) == (1.0, 1.0)
 
 
-def test_instrument_volume_spec_unknown_fails_closed():
-    # Crypto/equity grids vary per broker — no typical is guessed.
-    assert instrument_volume_spec("BTCUSD", "crypto") is None
-    assert instrument_volume_spec("PARITY", "equities") is None
-    assert instrument_volume_spec("", "") is None
+def test_instrument_volume_spec_has_no_asset_class_fallback():
+    # Deliberately exact-match only: an unverified "typical" grid would
+    # fake live parity, so GBPUSD/forex and friends resolve to None and
+    # the rule must carry explicit overrides instead.
+    assert instrument_volume_spec("GBPUSD") is None
+    assert instrument_volume_spec("NAS100") is None
+    assert instrument_volume_spec("BTCUSD") is None
+    assert instrument_volume_spec("") is None
 
 
 # ─── Rule resolution ─────────────────────────────────────────────────────────
@@ -490,27 +486,26 @@ def test_volume_step_override_resolves_minimum_from_spec():
     assert engine._broker_volume_refusals == 0
 
 
-def test_asset_class_fallback_resolves_through_the_engine():
-    # GBPUSD has no exact spec entry; the manifest asset class the
-    # adapter passes to the engine supplies the forex-class typical.
-    engine = TradeEngine(
-        BacktestConfig(
-            strategy_name="test",
-            symbols=["GBPUSD"],
-            timeframe="1m",
-            start_date="2024-01-01",
-            end_date="2024-01-02",
-            initial_capital=100_000.0,
-            risk_per_trade_pct=0.01,
-            parameters={"fees": "zero", "slippage": "none"},
-            rules={"broker_volume": {"mode": "refuse"}},
-        ),
-        symbol="GBPUSD",
-        asset_class="forex",
-    )
-    rule = engine._broker_volume
-    assert rule is not None
-    assert (rule.min_volume, rule.volume_step) == (0.01, 0.01)
+def test_unlisted_symbol_without_overrides_fails_closed():
+    # GBPUSD has no MT5-verified spec entry and the rule declares no
+    # overrides — construction must fail rather than guess a grid, even
+    # though the engine knows the manifest asset class.
+    with pytest.raises(ValueError, match="incomplete broker volume grid"):
+        TradeEngine(
+            BacktestConfig(
+                strategy_name="test",
+                symbols=["GBPUSD"],
+                timeframe="1m",
+                start_date="2024-01-01",
+                end_date="2024-01-02",
+                initial_capital=100_000.0,
+                risk_per_trade_pct=0.01,
+                parameters={"fees": "zero", "slippage": "none"},
+                rules={"broker_volume": {"mode": "refuse"}},
+            ),
+            symbol="GBPUSD",
+            asset_class="forex",
+        )
 
 
 def test_round_up_mode_skips_a_size_a_cap_pulled_below_the_minimum():

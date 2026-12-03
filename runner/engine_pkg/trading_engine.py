@@ -891,45 +891,68 @@ class TradeEngine:
         if rule is None:
             return None
         params = self.config.parameters or {}
-        spec = instrument_volume_spec(self.symbol, self._slippage_asset_class)
+        spec = instrument_volume_spec(self.symbol)
+        sources: list[str] = []
 
         def _resolve(
-            override: float | None, spec_value: float | None, param_name: str
+            override: float | None,
+            spec_value: float | None,
+            param_name: str,
+            field_name: str,
         ) -> float:
             if override is not None:
+                sources.append(f"{field_name}=override")
                 return float(override)
             if spec_value is not None:
+                sources.append(f"{field_name}=spec")
                 return float(spec_value)
+            sources.append(f"{field_name}=param:{param_name}")
             return _sizing_value(param_name, params.get(param_name), 0.0)
 
         min_volume = _resolve(
             rule.min_volume,
             spec.min_volume if spec is not None else None,
             "min_lot",
+            "min_volume",
         )
         volume_step = _resolve(
             rule.volume_step,
             spec.volume_step if spec is not None else None,
             "lot_step",
+            "volume_step",
         )
         if min_volume <= 0 or volume_step <= 0:
             raise ValueError(
                 "rules.broker_volume resolves an incomplete broker volume "
-                f"grid for {self.symbol!r} (asset_class "
-                f"{self._slippage_asset_class!r}): got min_volume="
-                f"{min_volume}, volume_step={volume_step} — set "
-                "min_volume/volume_step on the rule, pass asset_class to "
-                "the engine, or run a symbol with a known instrument spec"
+                f"grid for {self.symbol!r}: got min_volume={min_volume}, "
+                f"volume_step={volume_step} — set min_volume/volume_step "
+                "on the rule, set the strategy's min_lot/lot_step "
+                "parameters, or run an MT5-verified symbol "
+                "(EURUSD, USATECH.IDX, USA500.IDX)"
             )
+        # Provenance is part of the contract: two ruled runs must be
+        # comparable, so the resolved grid and where each field came from
+        # is logged for every ruled engine.
+        logger.info(
+            "rules.broker_volume resolved for %s: mode=%s min_volume=%.6g "
+            "volume_step=%.6g (%s)",
+            self.symbol,
+            rule.mode,
+            min_volume,
+            volume_step,
+            ", ".join(sources),
+        )
         # A strategy ``max_lot`` below the broker step floors to 0 on the
-        # rule's grid, which zeroes every sized entry — warn at resolution
-        # rather than let the contradictory config surface as all-skips.
+        # rule's grid on the fixed-risk path, which zeroes every sized
+        # entry there — warn at resolution rather than let the
+        # contradictory config surface as all-skips.
         max_lot = _sizing_value("max_lot", params.get("max_lot"), 0.0)
         if 0 < max_lot < volume_step:
             logger.warning(
                 "rules.broker_volume: strategy max_lot %.6g is below the "
-                "broker volume_step %.6g for %s — max_lot floors to 0 on "
-                "the rule's grid and every sized entry will be skipped",
+                "broker volume_step %.6g for %s — on the fixed-risk path "
+                "max_lot floors to 0 on the rule's grid and every sized "
+                "entry will be skipped",
                 max_lot,
                 volume_step,
                 self.symbol,
@@ -1314,11 +1337,13 @@ class TradeEngine:
         )
         if volume_rule is not None:
             # Post-cap the size can sit off the broker grid again (a cap
-            # that bound is a raw equity/price ratio): re-floor the final
-            # volume to the broker grid, then apply the minimum to it —
-            # ``refuse`` counts and skips it, ``round_up`` skips rather
-            # than raise above the cap that just bound.
-            if lot_step > 0:
+            # that bound is a raw equity/price ratio): re-floor the
+            # cap-reduced volume to the broker grid (an uncapped size may
+            # legitimately sit off-grid — e.g. round_up raised it to an
+            # off-grid minimum — and must stay untouched), then apply the
+            # minimum to the final volume — ``refuse`` counts and skips
+            # it, ``round_up`` skips rather than raise above the cap.
+            if capped < shares and lot_step > 0:
                 capped = _floor_to_lot_grid(capped, lot_step)
             if volume_rule.min_volume > 0 and capped < volume_rule.min_volume:
                 if lot_step > 0 and math.isclose(

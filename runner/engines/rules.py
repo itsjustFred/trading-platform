@@ -27,6 +27,15 @@ strategy ``min_lot``/``lot_step`` parameter -> unresolved. A rule that
 resolves to no minimum AND no step — or only one of the two — is a
 config error, not a silent no-op: live always has the pair, and a
 minimum without a step could book off-grid sizes live would floor.
+
+The instrument spec table is deliberately tiny and MT5-verified only —
+values reverse-engineered from the Dukascopy-demo MT5 tester specs in
+``scripts/regenerate_mt5_parity_artifacts.py`` (``MT5_MIN_LOTS`` /
+``MT5_LOT_STEPS``). There is NO asset-class fallback: an unverified
+"typical" grid would fake live parity on exactly the runs the rule
+exists to check, so every other symbol must carry explicit
+``min_volume``/``volume_step`` overrides (or strategy ``min_lot`` /
+``lot_step`` parameters, which are the strategy's own declared grid).
 """
 
 from __future__ import annotations
@@ -76,55 +85,34 @@ class InstrumentVolumeSpec:
     """Symbol-typical broker volume grid, in engine sizing units.
 
     NOT broker-authoritative: live reads the broker's own symbol props
-    (``live_runner`` ``SymbolScale``); these are documented typicals used
-    only when a ``broker_volume`` rule does not override them, so exotic
-    instruments can always be pinned explicitly per run.
+    (``live_runner`` ``SymbolScale``); these are MT5-verified typicals
+    used only when a ``broker_volume`` rule does not override them.
     """
 
     min_volume: float
     volume_step: float
 
 
-#: Symbol-typical grids for the instruments the platform's backtests
-#: actually trade. Values follow the MT5 parity tables
-#: (``scripts/regenerate_mt5_parity_artifacts.py`` — Dukascopy-demo MT5
-#: tester specs, in MT5 "lots" = the engine's sizing unit under the MT5
-#: tick convention) where they exist; everything else falls back to the
-#: per-asset-class typicals below.
+#: Symbol-typical grids for the instruments whose specs are verified
+#: against the MT5 tester (``MT5_MIN_LOTS``/``MT5_LOT_STEPS`` in
+#: ``scripts/regenerate_mt5_parity_artifacts.py`` — Dukascopy-demo,
+#: min == step on all three). Every other symbol fails closed: a
+#: ``broker_volume`` rule on it must carry explicit overrides.
 _INSTRUMENT_VOLUME_SPECS: dict[str, InstrumentVolumeSpec] = {
     "EURUSD": InstrumentVolumeSpec(min_volume=0.01, volume_step=0.01),
-    "NAS100": InstrumentVolumeSpec(min_volume=1.0, volume_step=1.0),
-    "SP500": InstrumentVolumeSpec(min_volume=1.0, volume_step=1.0),
-}
-
-#: Asset-class typicals for symbols without an exact entry. Only classes
-#: with a defensible retail-broker typical are listed: crypto and equity
-#: grids vary too much per broker, so they stay unresolved and a
-#: ``broker_volume`` rule on them must carry explicit overrides (the
-#: engine fails closed otherwise).
-_CLASS_VOLUME_SPECS: dict[str, InstrumentVolumeSpec] = {
-    "forex": InstrumentVolumeSpec(min_volume=0.01, volume_step=0.01),
-    "metals": InstrumentVolumeSpec(min_volume=0.01, volume_step=0.01),
-    "indices": InstrumentVolumeSpec(min_volume=1.0, volume_step=1.0),
-    "energy": InstrumentVolumeSpec(min_volume=0.01, volume_step=0.01),
-    "commodity": InstrumentVolumeSpec(min_volume=0.01, volume_step=0.01),
+    "USATECH.IDX": InstrumentVolumeSpec(min_volume=1.0, volume_step=1.0),
+    "USA500.IDX": InstrumentVolumeSpec(min_volume=1.0, volume_step=1.0),
 }
 
 
-def instrument_volume_spec(
-    symbol: str, asset_class: str = ""
-) -> InstrumentVolumeSpec | None:
-    """The symbol-typical volume grid for ``symbol``, or ``None``.
+def instrument_volume_spec(symbol: str) -> InstrumentVolumeSpec | None:
+    """The MT5-verified volume grid for ``symbol``, or ``None``.
 
-    Exact symbol match first, then the manifest asset class. ``None``
-    means "no typical known" — callers fail closed rather than guess a
-    broker minimum.
+    Exact symbol match only — ``None`` means "no verified typical", and
+    callers fail closed rather than guess a broker minimum.
     """
     key = str(symbol or "").strip().upper()
-    spec = _INSTRUMENT_VOLUME_SPECS.get(key)
-    if spec is not None:
-        return spec
-    return _CLASS_VOLUME_SPECS.get(str(asset_class or "").strip().lower())
+    return _INSTRUMENT_VOLUME_SPECS.get(key)
 
 
 @dataclass(frozen=True)

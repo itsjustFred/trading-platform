@@ -128,14 +128,17 @@ a risk-sized volume against the broker's volume grid:
   too — see `docs/sizing-semantics.md`).
 
 The minimum and step resolve per symbol, in order: the rule's explicit
-`min_volume`/`volume_step` overrides → the symbol-typical instrument
-spec table in `runner/engines/rules.py::instrument_volume_spec` (exact
-symbol first, then asset class; MT5-verified forex/index typicals, no
-spec for crypto/equities where grids vary per broker) → the strategy's
-own `min_lot`/`lot_step` sizing parameters. A rule that resolves only
-one of the two — or neither — is a configuration error raised at engine
-construction: live always has the pair, and a minimum without a step
-could book off-grid sizes live would floor. A ruled request on an engine
+`min_volume`/`volume_step` overrides → the MT5-verified instrument spec
+table in `runner/engines/rules.py::instrument_volume_spec` (exact symbol
+match only — today `EURUSD`, `USATECH.IDX`, `USA500.IDX`, values from the
+Dukascopy-demo MT5 tester specs) → the strategy's own
+`min_lot`/`lot_step` sizing parameters. There is deliberately NO
+asset-class fallback: an unverified "typical" grid would fake live
+parity, so every other symbol needs explicit overrides or strategy lot
+parameters. A rule that resolves only one of the two — or neither — is a
+configuration error raised at engine construction: live always has the
+pair, and a minimum without a step could book off-grid sizes live
+would floor. A ruled request on an engine
 that cannot apply rules (anything but `native` today) is refused by the
 shared config builder rather than silently ignored. The strategy's
 `max_lot` ceiling is still applied, but floored on the rule's grid — a
