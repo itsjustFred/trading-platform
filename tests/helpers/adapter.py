@@ -19,8 +19,10 @@ class FakeLiveAdapter(BaseLiveAdapter):
 
     Every optional capability inherits the base default: unsupported methods
     raise ``NotImplementedError``, ``account_type`` returns ``None`` and
-    ``supports_market_data_timeframe`` returns ``False``. ``get_balance``
-    returns ``(balance, equity)`` from the constructor.
+    ``supports_market_data_timeframe`` returns ``False`` — including
+    ``disconnect``, which callers map ``NotImplementedError`` to "already
+    disconnected". ``get_balance`` returns ``(balance, equity)`` from the
+    constructor.
     """
 
     def __init__(self, balance: float = 0.0, equity: float | None = None) -> None:
@@ -40,6 +42,3 @@ class FakeLiveAdapter(BaseLiveAdapter):
 
     async def get_balance(self) -> tuple[float, float]:
         return (self._balance, self._equity)
-
-    async def disconnect(self) -> None:
-        return None

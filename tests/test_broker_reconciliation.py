@@ -1471,3 +1471,74 @@ def test_filled_expected_order_is_not_a_finding(isolated_db, tmp_path) -> None:
 
     assert report[ACCOUNT_ID].ok is True
     assert report[ACCOUNT_ID].findings == ()
+
+
+# ── G01: NotImplementedError capability branches ────────────────────────────
+#
+# ``BaseLiveAdapter`` declares the capability surface; an adapter that cannot
+# provide a member raises ``NotImplementedError`` and every caller maps that
+# to its fail-closed branch. These pin those branches.
+
+
+def test_broker_state_reports_positions_unsupported() -> None:
+    """An adapter that cannot list positions yields an unreadable snapshot,
+    never a flat book."""
+    import live_runner.broker_reconciliation as recon
+
+    adapter = FakeAdapter(positions_error=NotImplementedError("no positions"))
+
+    snapshot = asyncio.run(recon._broker_state(adapter))
+
+    assert snapshot.error == "positions unreadable: adapter cannot report positions"
+
+
+def test_unusable_qty_step_keeps_the_expectation() -> None:
+    """``exit_qty_step`` on the base default is "cannot say": the remainder
+    expectation stays rather than being floored to a guessed grid."""
+    import live_runner.broker_reconciliation as recon
+
+    assert recon._instrument_qty_step(FakeAdapter(), "AAPL") is None
+
+
+def test_missing_position_precision_never_widens_past_the_strict_default() -> None:
+    """An adapter on the base ``position_qty_tolerance`` default cannot say
+    the instrument's precision, so only the strict default applies - an
+    explicit tolerance may tighten but never loosen past it."""
+    from live_runner.broker_reconciliation import _position_qty_tolerance
+    from live_runner.exit_signals import DEFAULT_QTY_TOLERANCE, usable_qty_tolerance
+
+    adapter = FakeLiveAdapter()  # inherits every base default
+
+    assert _position_qty_tolerance(adapter, "AAPL", None) == pytest.approx(
+        usable_qty_tolerance(DEFAULT_QTY_TOLERANCE)
+    )
+    assert _position_qty_tolerance(adapter, "AAPL", 0.5) == pytest.approx(0.5)
+    assert _position_qty_tolerance(
+        adapter, "AAPL", 0.5, include_adapter_default=True
+    ) == pytest.approx(usable_qty_tolerance(DEFAULT_QTY_TOLERANCE))
+
+
+def test_missing_order_state_capability_keeps_findings_untouched(tmp_path) -> None:
+    """An adapter on the base ``get_order_state`` default cannot classify a
+    missing order, so the finding is kept exactly as raised - no lookup is
+    even attempted and no ``broker_order_state`` detail is stamped."""
+    import live_runner.broker_reconciliation as recon
+
+    findings = [
+        recon.ReconciliationFinding(
+            kind="missing_working_order",
+            detail={"broker_order_id": "ord-1", "signal_id": "sig-1"},
+        )
+    ]
+    summary: dict = {}
+    manager = BrokerReconciliationManager(report_path=tmp_path / "report.json")
+
+    kept = asyncio.run(
+        manager._resolve_terminal_missing_orders(
+            ACCOUNT_ID, FakeAdapter(), findings, summary, set()
+        )
+    )
+
+    assert kept == findings
+    assert "broker_order_state" not in kept[0].detail
+    assert "expected_orders_terminal_at_broker" not in summary

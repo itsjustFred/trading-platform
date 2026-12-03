@@ -7153,3 +7153,24 @@ def test_netted_shared_position_exits_size_off_lot_residuals(monkeypatch):
     assert prepared_a.metadata["position_id"] == 10
     assert prepared_b.metadata["position_id"] == 10
     assert alerts == []
+
+
+def test_exit_intent_refuses_an_adapter_without_position_support() -> None:
+    """G01: ``get_positions`` on the ``BaseLiveAdapter`` default cannot prove
+    the book, so the exit is refused up front - the base implementation is
+    never called."""
+    import live_runner.daemon as daemon
+    from live_runner.exit_signals import ExitInstruction
+
+    deployment = _deployment()
+    signal = _exit_only_sell(str(deployment.id))
+
+    with pytest.raises(ValueError, match="get_positions"):
+        asyncio.run(
+            daemon.prepare_exit_intent_order(
+                FakeLiveAdapter(),
+                deployment,
+                signal,
+                instruction=ExitInstruction(fraction=1.0),
+            )
+        )
