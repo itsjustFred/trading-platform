@@ -710,56 +710,93 @@ async def _list_halted_pending_entry_orders(
     return orders
 
 
-async def _cancel_pending_entry_orders_by_symbol(
+async def _cancel_pending_symbol_group(
+    adapter: BaseLiveAdapter,
+    symbol: str,
+    refs: set[str],
+    context: Mapping[str, Any],
+) -> tuple[bool, bool]:
+    """One symbol group's cancel; ``(attempted, clean)``."""
+    try:
+        outcome = await adapter.cancel_orders(refs, symbol=symbol)
+    except Exception as exc:  # except-kind: money-decision
+        logger.exception(
+            "Pending-entry cancel failed; it may still fill",
+            extra={"data": {**context, "symbol": symbol, "error": str(exc)}},
+        )
+        return False, False
+    if not outcome.outstanding:
+        return True, True
+    logger.error(
+        "Pending-entry cancel left refs unsettled; retrying next sweep",
+        extra={
+            "data": {
+                **context,
+                "symbol": symbol,
+                "unidentified": list(outcome.unidentified),
+                "failed": list(outcome.failed),
+                "pending_cancel": list(outcome.pending_cancel),
+                "unknown": list(outcome.unknown),
+            }
+        },
+    )
+    return True, False
+
+
+async def sweep_pending_entry_cancels(
     account_id: str,
     adapter: BaseLiveAdapter,
-    by_symbol: dict[str, set[str]],
-) -> bool:
-    """Cancel the grouped pending refs under the account order lock."""
+    by_symbol: Mapping[str, set[str]],
+    *,
+    deployment_id: str | None = None,
+) -> tuple[bool, bool]:
+    """Cancel pending-entry refs grouped by symbol under the account order lock.
+
+    Shared by every sweep that retires resting pendings by name (#527 review):
+    the ``entries``-mode kill switch and the tripped-loss-breaker poll. Returns
+    ``(attempted, clean)``: ``attempted`` is True once at least one symbol
+    group's ``cancel_orders`` returned; ``clean`` is False when any group
+    raised, the order lock could not be taken, the adapter cannot cancel named
+    orders, or any outcome left refs outstanding. Every group is attempted
+    even after a failure — a halted account or tripped breaker wants every
+    resting pending retired, not just the first.
+    """
+    attempted = False
+    clean = True
+    context: dict[str, Any] = {"account_id": account_id}
+    if deployment_id is not None:
+        context["deployment_id"] = deployment_id
     try:
         async with account_order_placement(account_id):
             for symbol, refs in sorted(by_symbol.items()):
-                outcome = await adapter.cancel_orders(refs, symbol=symbol)
-                if outcome.outstanding:
-                    logger.error(
-                        "Pending-entry cancel left refs unsettled for a "
-                        "halted account; retrying next tick",
-                        extra={
-                            "data": {
-                                "account_id": account_id,
-                                "symbol": symbol,
-                                "unidentified": list(outcome.unidentified),
-                                "failed": list(outcome.failed),
-                                "pending_cancel": list(outcome.pending_cancel),
-                                "unknown": list(outcome.unknown),
-                            }
-                        },
-                    )
-                    return False
+                group_attempted, group_clean = await _cancel_pending_symbol_group(
+                    adapter, symbol, refs, context
+                )
+                attempted |= group_attempted
+                clean &= group_clean
     except AccountOrderLockTimeoutError as exc:
         logger.exception(
-            "Kill-switch pending-entry cancel refused: the account's "
-            "order-placement lock could not be acquired in time",
-            extra={"data": {"account_id": account_id, "reason": str(exc)}},
+            "Pending-entry cancel refused: the account's order-placement "
+            "lock could not be acquired in time",
+            extra={"data": {**context, "reason": str(exc)}},
         )
-        return False
+        return attempted, False
     except NotImplementedError as exc:
         logger.exception(
             "Adapter cannot cancel named orders (%r); resting pending "
-            "entries of the halted account may still fill",
+            "entries may still fill",
             exc,
-            extra={"data": {"account_id": account_id}},
+            extra={"data": context},
         )
-        return False
+        return attempted, False
     except Exception as exc:  # except-kind: money-decision
         logger.exception(
-            "Failed to cancel pending entries of a halted account; "
-            "retrying next tick (%r)",
+            "Failed to cancel pending entries; retrying next sweep (%r)",
             exc,
-            extra={"data": {"account_id": account_id}},
+            extra={"data": context},
         )
-        return False
-    return True
+        return attempted, False
+    return attempted, clean
 
 
 async def _cancel_pending_entry_orders(
@@ -786,9 +823,10 @@ async def _cancel_pending_entry_orders(
     except Exception:  # except-kind: money-decision
         working = None
     by_symbol = pending_cancel_targets_by_symbol(orders, working)
-    return await _cancel_pending_entry_orders_by_symbol(
+    _attempted, clean = await sweep_pending_entry_cancels(
         account_id, adapter, by_symbol
     )
+    return clean
 
 
 async def enforce_live_kill_switch(

@@ -2990,9 +2990,9 @@ def test_tripped_loss_breaker_cancels_resting_pending_entries(
     """Entries are refused while a scope is breached, but a pending entry
     resting from BEFORE the breach would keep live exposure — the balance
     poll cancels it by name."""
-    from live_runner.base_adapter import ControlOutcome
     from tests.builders import make_live_signal
     from tests.conftest import seed_live_deployments
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
 
     database, _engine, _data_dir = isolated_db_sandbox
     account_id = "acc-breaker-pending"
@@ -3029,21 +3029,9 @@ def test_tripped_loss_breaker_cancels_resting_pending_entries(
         DAY1,
     )
 
-    class _PendingAdapter(FakeLiveAdapter):
-        def __init__(self) -> None:
-            super().__init__()
-            self.working = {signal_id, "bo-pending", "other-working"}
-            self.cancelled: list[set[str]] = []
-
-        async def working_order_ids(self):
-            return set(self.working)
-
-        async def cancel_orders(self, order_refs, *, symbol):
-            self.cancelled.append(set(order_refs))
-            self.working -= set(order_refs)
-            return ControlOutcome(completed=len(order_refs))
-
-    adapter = _PendingAdapter()
+    adapter = PendingCancelRecordingAdapter(
+        {signal_id, "bo-pending", "other-working"}
+    )
     asyncio.run(
         daemon._cancel_pending_entries_for_tripped_loss_breakers(
             account_id, adapter, [deployment]
@@ -3059,9 +3047,9 @@ def test_untripped_loss_breaker_leaves_pending_entries(
 ) -> None:
     """No breached scope, no cancel: a healthy account's resting pendings
     are untouched."""
-    from live_runner.base_adapter import ControlOutcome
     from tests.builders import make_live_signal
     from tests.conftest import seed_live_deployments
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
 
     database, _engine, _data_dir = isolated_db_sandbox
     account_id = "acc-breaker-healthy"
@@ -3088,19 +3076,7 @@ def test_untripped_loss_breaker_leaves_pending_entries(
         account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
     )
 
-    class _PendingAdapter(FakeLiveAdapter):
-        def __init__(self) -> None:
-            super().__init__()
-            self.cancelled: list[set[str]] = []
-
-        async def working_order_ids(self):
-            return {signal_id, "bo-pending"}
-
-        async def cancel_orders(self, order_refs, *, symbol):
-            self.cancelled.append(set(order_refs))
-            return ControlOutcome(completed=len(order_refs))
-
-    adapter = _PendingAdapter()
+    adapter = PendingCancelRecordingAdapter({signal_id, "bo-pending"})
     asyncio.run(
         daemon._cancel_pending_entries_for_tripped_loss_breakers(
             account_id, adapter, [deployment]

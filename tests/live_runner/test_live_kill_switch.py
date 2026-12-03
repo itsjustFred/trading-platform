@@ -536,6 +536,7 @@ def test_entries_mode_cancels_resting_pending_entries(
     working order alone."""
     from tests.builders import make_live_signal
     from tests.conftest import seed_live_deployments
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
 
     database, _engine, _data_dir = isolated_db_sandbox
     deployment = _deployment(account)
@@ -558,22 +559,11 @@ def test_entries_mode_cancels_resting_pending_entries(
     assert created
     assert database.set_live_signal_broker_order_id(signal_id, "bo-pending")
 
-    class _PendingSweepAdapter(_SweepAdapter):
-        def __init__(self) -> None:
-            super().__init__()
-            self.working = {signal_id, "bo-pending", "other-working"}
-            self.cancelled: list[set[str]] = []
-
-        async def working_order_ids(self):
-            return set(self.working)
-
-        async def cancel_orders(self, order_refs, *, symbol):
-            self.cancelled.append(set(order_refs))
-            self.working -= set(order_refs)
-            return ControlOutcome(completed=len(order_refs))
+    adapter = PendingCancelRecordingAdapter(
+        {signal_id, "bo-pending", "other-working"}
+    )
 
     set_live_kill_switch(account, "entries", actor="operator")
-    adapter = _PendingSweepAdapter()
 
     report = asyncio.run(
         enforce_live_kill_switch(

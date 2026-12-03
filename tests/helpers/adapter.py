@@ -10,7 +10,7 @@ subclass (or assign a stub), exactly like a real adapter would.
 
 from __future__ import annotations
 
-from live_runner.base_adapter import BaseLiveAdapter
+from live_runner.base_adapter import BaseLiveAdapter, ControlOutcome
 from shared.models import LiveSignal
 
 
@@ -58,3 +58,28 @@ class FakeLiveAdapter(BaseLiveAdapter):
 
     async def get_balance(self) -> tuple[float, float]:
         return (self._balance, self._equity)
+
+
+class PendingCancelRecordingAdapter(FakeLiveAdapter):
+    """FakeLiveAdapter that answers the working-order/cancel probes.
+
+    ``working`` seeds the broker-side working id set (signal ids and broker
+    order ids); ``cancel_orders`` records each call, removes the refs from
+    the working set and returns a clean ``ControlOutcome``. Tests for the
+    pending-entry sweeps (kill switch, loss breaker, runner supersede)
+    share this double.
+    """
+
+    def __init__(self, working: set[str] | frozenset[str] | None = None) -> None:
+        super().__init__()
+        self.working = set(working or ())
+        self.cancelled: list[set[str]] = []
+
+    async def working_order_ids(self) -> set[str]:
+        return set(self.working)
+
+    async def cancel_orders(self, order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        self.cancelled.append(refs)
+        self.working -= refs
+        return ControlOutcome(completed=len(refs))

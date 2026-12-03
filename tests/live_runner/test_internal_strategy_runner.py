@@ -3924,17 +3924,28 @@ def test_explicit_expiry_time_wins_over_bar_count_when_earlier(tmp_path: Path) -
     assert sent[0].metadata["pending_entry_expiry_time"] == "2026-01-05T16:00:00+00:00"
 
 
-def test_partially_filled_pending_remainder_is_still_expired(isolated_db) -> None:
-    """A resting LIMIT can partially fill; the unfilled remainder still rests
-    at the broker (GTC) and must stay visible to expiry, supersede and the
-    #382 exit cancel."""
+def _persist_pending_with_fill(
+    database,
+    deployment_id: str,
+    *,
+    filled_qty: float,
+    expiry_time: str | None = None,
+) -> str:
+    """A persisted pending LIMIT with ``filled_qty`` of 10 already filled."""
     from shared.models import LiveExecution
     from tests.builders import make_live_signal
     from tests.conftest import seed_live_deployments
 
-    database, _engine, _dir = isolated_db
-    deployment_id = str(uuid.uuid4())
     seed_live_deployments(database, [deployment_id], account_id="acct-1")
+    metadata: dict[str, Any] = {
+        "idempotency_key": uuid.uuid4().hex,
+        "qty": 10.0,
+        "explicit_qty": 10.0,
+        "pending_entry_order_type": "limit",
+        "pending_entry_level": 99.0,
+    }
+    if expiry_time is not None:
+        metadata["pending_entry_expiry_time"] = expiry_time
     signal = make_live_signal(
         id=uuid.uuid4(),
         deployment_id=deployment_id,
@@ -3942,26 +3953,37 @@ def test_partially_filled_pending_remainder_is_still_expired(isolated_db) -> Non
         action="buy",  # type: ignore[arg-type]
         theoretical_price=99.0,
         timestamp=BASE - timedelta(minutes=5),
-        metadata={
-            "idempotency_key": uuid.uuid4().hex,
-            "qty": 10.0,
-            "explicit_qty": 10.0,
-            "pending_entry_order_type": "limit",
-            "pending_entry_level": 99.0,
-            "pending_entry_expiry_time": (BASE - timedelta(minutes=1)).isoformat(),
-        },
+        metadata=metadata,
     )
-    signal_id, _ = database.save_live_signal(signal)
-    database.set_live_signal_broker_order_id(signal_id, "bo-partial")
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    broker_order_id = f"bo-{filled_qty}"
+    assert database.set_live_signal_broker_order_id(signal_id, broker_order_id)
     database.save_live_execution(
         LiveExecution(
             signal_id=uuid.UUID(signal_id),
             actual_price=99.0,
-            filled_qty=3.0,  # 3 of 10 filled, 7 still resting
+            filled_qty=filled_qty,
             commission=0.0,
             timestamp=BASE - timedelta(minutes=4),
-            broker_order_id="bo-partial",
+            broker_order_id=broker_order_id,
         )
+    )
+    return signal_id
+
+
+def test_partially_filled_pending_remainder_is_still_expired(isolated_db) -> None:
+    """A resting LIMIT can partially fill; the unfilled remainder still rests
+    at the broker (GTC) and must stay visible to expiry, supersede and the
+    #382 exit cancel."""
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    # 3 of 10 filled, 7 still resting.
+    signal_id = _persist_pending_with_fill(
+        database,
+        deployment_id,
+        filled_qty=3.0,
+        expiry_time=(BASE - timedelta(minutes=1)).isoformat(),
     )
     pending = database.list_live_deployment_pending_entry_orders(deployment_id, "AAPL")
     refs = database.list_live_deployment_unfilled_entry_order_refs(deployment_id, "AAPL")
@@ -3969,44 +3991,13 @@ def test_partially_filled_pending_remainder_is_still_expired(isolated_db) -> Non
         f"remainder invisible to expiry/supersede (pending={pending}, exit refs={refs})"
     )
     assert signal_id in refs
-    assert "bo-partial" in refs
+    assert "bo-3.0" in refs
 
 
 def test_fully_filled_pending_is_not_listed(isolated_db) -> None:
     """Once the persisted fill covers the requested quantity the remainder is
     provably gone: the row drops out of the pending view again."""
-    from shared.models import LiveExecution
-    from tests.builders import make_live_signal
-    from tests.conftest import seed_live_deployments
-
     database, _engine, _dir = isolated_db
     deployment_id = str(uuid.uuid4())
-    seed_live_deployments(database, [deployment_id], account_id="acct-1")
-    signal = make_live_signal(
-        id=uuid.uuid4(),
-        deployment_id=deployment_id,
-        symbol="AAPL",
-        action="buy",  # type: ignore[arg-type]
-        theoretical_price=99.0,
-        timestamp=BASE - timedelta(minutes=5),
-        metadata={
-            "idempotency_key": uuid.uuid4().hex,
-            "qty": 10.0,
-            "explicit_qty": 10.0,
-            "pending_entry_order_type": "limit",
-            "pending_entry_level": 99.0,
-        },
-    )
-    signal_id, _ = database.save_live_signal(signal)
-    database.set_live_signal_broker_order_id(signal_id, "bo-full")
-    database.save_live_execution(
-        LiveExecution(
-            signal_id=uuid.UUID(signal_id),
-            actual_price=99.0,
-            filled_qty=10.0,
-            commission=0.0,
-            timestamp=BASE - timedelta(minutes=4),
-            broker_order_id="bo-full",
-        )
-    )
+    _persist_pending_with_fill(database, deployment_id, filled_qty=10.0)
     assert database.list_live_deployment_pending_entry_orders(deployment_id, "AAPL") == []

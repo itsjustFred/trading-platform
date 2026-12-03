@@ -115,6 +115,7 @@ from live_runner.kill_switch import (
     enforce_live_kill_switch,
     read_kill_switch_state,
     refuse_entry_while_halted,  # noqa: F401 - entry gate delegates via daemon attrs
+    sweep_pending_entry_cancels,
 )
 from live_runner.loss_breaker import (
     LossBreakerBreachError,
@@ -3771,42 +3772,9 @@ async def _cancel_pending_entries_for_one_deployment(
         )
         return False
     by_symbol = pending_cancel_targets_by_symbol(orders, working)
-    attempted = False
-    for symbol, refs in sorted(by_symbol.items()):
-        try:
-            async with account_order_placement(account_id):
-                outcome = await adapter.cancel_orders(refs, symbol=symbol)
-        except Exception as exc:  # except-kind: money-decision
-            logger.exception(
-                "Loss breaker could not cancel a resting pending entry; "
-                "it may still fill",
-                extra={
-                    "data": {
-                        "account_id": account_id,
-                        "deployment_id": deployment_id,
-                        "symbol": symbol,
-                        "error": str(exc),
-                    }
-                },
-            )
-            continue
-        attempted = True
-        if outcome.outstanding:
-            logger.error(
-                "Loss breaker left pending entry refs unsettled; they "
-                "may still fill",
-                extra={
-                    "data": {
-                        "account_id": account_id,
-                        "deployment_id": deployment_id,
-                        "symbol": symbol,
-                        "unidentified": list(outcome.unidentified),
-                        "failed": list(outcome.failed),
-                        "pending_cancel": list(outcome.pending_cancel),
-                        "unknown": list(outcome.unknown),
-                    }
-                },
-            )
+    attempted, _clean = await sweep_pending_entry_cancels(
+        account_id, adapter, by_symbol, deployment_id=deployment_id
+    )
     return attempted
 
 
