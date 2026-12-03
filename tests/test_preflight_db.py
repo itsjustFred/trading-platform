@@ -110,6 +110,33 @@ def _seed(
     return str(created.id)
 
 
+def _seed_stored_row(
+    database, *, symbols=("AAPL",), timeframe="1h"
+) -> str:
+    """Write a deployment row the write path would now refuse.
+
+    G05: ``create_live_deployment`` rejects empty symbols/timeframe, so a row
+    like this can only exist as legacy data - which is exactly what the DB
+    preflight read-side check exists to catch. Insert it directly.
+    """
+    database.ensure_live_account("alpaca-paper", "alpaca", name="alpaca-paper")
+    deployment = _config(
+        strategy_name="equity_momentum",
+        account_id="alpaca-paper",
+        symbols=list(symbols),
+        timeframe=timeframe,
+        status="ACTIVE",
+        signal_source="internal",
+        signal_source_id="",
+        signal_config={},
+    )
+    database.init_db()
+    with database.get_session() as session:
+        session.add(database.LiveDeploymentModel.from_live_deployment(deployment))
+        session.commit()
+    return str(deployment.id)
+
+
 def _db_path(database) -> Path:
     return Path(database.DB_PATH)
 
@@ -170,7 +197,7 @@ def test_active_db_deployment_missing_from_yaml_is_an_error(isolated_db) -> None
 
 def test_active_db_deployment_without_symbols_is_an_error(isolated_db) -> None:
     database = isolated_db[0]
-    _seed(database, symbols=())
+    _seed_stored_row(database, symbols=())
 
     report = run_db_preflight([], db_path=_db_path(database))
 
@@ -179,7 +206,7 @@ def test_active_db_deployment_without_symbols_is_an_error(isolated_db) -> None:
 
 def test_active_db_deployment_without_timeframe_is_an_error(isolated_db) -> None:
     database = isolated_db[0]
-    _seed(database, timeframe="")
+    _seed_stored_row(database, timeframe="")
 
     report = run_db_preflight([], db_path=_db_path(database))
 
