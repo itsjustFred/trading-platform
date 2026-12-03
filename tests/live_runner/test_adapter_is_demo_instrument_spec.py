@@ -230,10 +230,11 @@ def test_round_exit_qty_refuses_a_step_reader_that_raises_not_implemented() -> N
         def exit_qty_step(self, symbol: str) -> float:
             raise NotImplementedError("scale lookup is broken")
 
+    adapter = _BrokenStepAdapter()
     # Before the fix this returned the UNROUNDED qty, submitting an exit the
     # instrument grid cannot represent.
     with pytest.raises(NotImplementedError):
-        daemon._round_exit_qty_to_adapter_step(_BrokenStepAdapter(), "AAPL", 1.5)
+        daemon._round_exit_qty_to_adapter_step(adapter, "AAPL", 1.5)
 
 
 def test_adapter_qty_step_is_none_when_the_adapter_cannot_say() -> None:
@@ -253,9 +254,10 @@ def test_adapter_qty_step_refuses_a_step_reader_that_raises_not_implemented() ->
         def exit_qty_step(self, symbol: str) -> float:
             raise NotImplementedError("scale lookup is broken")
 
+    adapter = _BrokenStepAdapter()
     # Before the fix this returned None, silently skipping the step floor.
     with pytest.raises(NotImplementedError):
-        _adapter_qty_step(_BrokenStepAdapter(), "AAPL")
+        _adapter_qty_step(adapter, "AAPL")
 
 
 def test_disconnect_adapter_without_disconnect_is_a_noop_success() -> None:
@@ -299,9 +301,8 @@ def test_broker_exposure_estimate_refuses_a_positions_reader_that_raises() -> No
         async def get_positions(self):
             raise NotImplementedError("position read is broken")
 
+    adapter = _BrokenPositionsAdapter()
     # Before the fix this returned (None, 0.0), unbinding max_positions and
     # max_total_exposure for an adapter that claimed the capability.
     with pytest.raises(NotImplementedError):
-        asyncio.run(
-            daemon._broker_exposure_estimate(_BrokenPositionsAdapter(), _deployment())
-        )
+        asyncio.run(daemon._broker_exposure_estimate(adapter, _deployment()))
