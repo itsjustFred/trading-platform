@@ -64,6 +64,9 @@ ROOT = Path(__file__).resolve().parents[1]
 STRATEGIES_DIR = ROOT / "strategies"
 GOLDEN_GLOB = "strategies/*/reference/native_golden.json"
 _SHA256_LEN = 64
+_GOLDEN_TOP_LEVEL_KEYS = frozenset(
+    {"version", "strategy", "job", "slice", "expected", "regenerated"}
+)
 
 
 def discover_goldens(root: Path = ROOT) -> list[Path]:
@@ -87,6 +90,9 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
     for key in ("version", "strategy", "job", "slice", "expected"):
         if key not in golden:
             _fail(path, f"missing top-level key {key!r}")
+    unknown = sorted(set(golden) - _GOLDEN_TOP_LEVEL_KEYS)
+    if unknown:
+        _fail(path, f"unknown top-level key(s): {', '.join(unknown)}")
     if golden["version"] != 1:
         _fail(path, "version must be 1")
     strategy = golden["strategy"]
@@ -150,10 +156,11 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
 
 
 def _validate_regenerated_block(golden: dict[str, Any], path: Path) -> None:
-    regenerated = golden.get("regenerated")
-    if regenerated is None:
+    if "regenerated" not in golden:
         return
-    regen = _require_mapping(regenerated, path=path, what="regenerated")
+    regen = _require_mapping(
+        golden["regenerated"], path=path, what="regenerated"
+    )
     if not isinstance(regen.get("reason"), str) or not regen["reason"].strip():
         _fail(path, "regenerated.reason must be a non-empty string")
     if not isinstance(regen.get("date"), str) or not regen["date"].strip():
@@ -262,14 +269,16 @@ def canonical_golden_text(payload: dict[str, Any]) -> str:
 def _normalized_reason(reason: str | None, *, check: bool) -> str | None:
     """Strip ``reason``; ``None`` means writing was requested without one."""
     reason = (reason or "").strip()
-    if check or reason:
+    if check:
         return reason
-    print(
-        "error: --reason \"<why the golden is being regenerated>\" is "
-        "required when writing goldens (not needed with --check)",
-        file=sys.stderr,
-    )
-    return None
+    if not reason:
+        print(
+            "error: --reason \"<why the golden is being regenerated>\" is "
+            "required when writing goldens (not needed with --check)",
+            file=sys.stderr,
+        )
+        return None
+    return reason
 
 
 def regenerate(
@@ -322,6 +331,7 @@ def regenerate(
                 )
             )
             continue
+        validate_golden(new_payload, path)
         write_text_atomically(path, new_text)
         print(f"updated {path}")
     if check and diffs:

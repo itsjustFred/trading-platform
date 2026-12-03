@@ -196,3 +196,179 @@ def test_main_requires_reason_when_writing(tmp_path: Path) -> None:
 def test_ci_requirements_cover_exactly_the_golden_slices() -> None:
     req = requirements.requirements(ROOT)
     assert req == {"symbols": ["EURUSD", "XAUUSD"], "timeframes": ["1h"]}
+
+
+def test_requirements_handles_missing_symbols_timeframes(
+    tmp_path: Path,
+) -> None:
+    path = (
+        tmp_path / "strategies" / "bare" / "reference" / "native_golden.json"
+    )
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"job": {}}), encoding="utf-8")
+    assert requirements.requirements(tmp_path) == {
+        "symbols": [],
+        "timeframes": [],
+    }
+
+
+def test_requirements_github_output_format(capsys: pytest.CaptureFixture[str]) -> None:
+    assert requirements.main(["--github-output"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("symbols=")
+    assert lines[1].startswith("timeframes=")
+
+
+def test_golden_rejects_invalid_slice_sha256(tmp_path: Path) -> None:
+    for bad in ("abc", "g" * 64, "A" * 64):
+        payload = _fake_golden_payload()
+        payload["slice"]["sha256"] = bad
+        with pytest.raises(
+            ValueError, match="sha256 must be a lowercase sha256 hex digest"
+        ):
+            gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_slice_source_mismatch(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["slice"]["source"] = "other_source"
+    with pytest.raises(
+        ValueError, match=r"slice\.source must equal job\.data\.source"
+    ):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_multi_job_spec(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["job"]["params"] = [{}, {}]
+    manifest_dir = tmp_path / "ohlcv" / "dukascopy"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="must expand to exactly one job"):
+        gen.job_spec_for_golden(payload, tmp_path)
+
+
+def test_golden_rejects_multiple_symbols_or_timeframes(tmp_path: Path) -> None:
+    for key, extra in (("symbols", "EURUSD"), ("timeframes", "4h")):
+        payload = _fake_golden_payload()
+        payload["job"][key] = [payload["job"][key][0], extra]
+        with pytest.raises(ValueError, match="exactly one"):
+            gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_non_dict_params(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["job"]["params"] = "oops"
+    with pytest.raises(ValueError, match=r"job\.params must be a mapping"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_canonical_golden_text_sorts_keys() -> None:
+    text = gen.canonical_golden_text({"b": 1, "a": {"d": 4, "c": 3}})
+    assert text.index('"a"') < text.index('"b"')
+    assert text.index('"c"') < text.index('"d"')
+
+
+def test_discover_goldens_returns_sorted_paths(tmp_path: Path) -> None:
+    for name in ("mango", "apple", "kiwi"):
+        path = (
+            tmp_path
+            / "strategies"
+            / name
+            / "reference"
+            / "native_golden.json"
+        )
+        path.parent.mkdir(parents=True)
+        path.write_text("{}", encoding="utf-8")
+    paths = gen.discover_goldens(tmp_path)
+    assert [p.parent.parent.name for p in paths] == ["apple", "kiwi", "mango"]
+
+
+def test_regenerate_strategy_filter_strips_whitespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+    assert (
+        gen.regenerate(data_root=tmp_path, check=True, only=" fake_strategy ")
+        == 0
+    )
+
+
+def test_golden_rejects_empty_data_source(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["job"]["data"]["source"] = ""
+    with pytest.raises(
+        ValueError, match=r"job\.data\.source must be a non-empty string"
+    ):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_empty_slice_fields(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["slice"]["symbol"] = ""
+    with pytest.raises(ValueError, match=r"slice\.symbol must be non-empty"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_wrong_expected_types(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["expected"] = {"trades": {}, "stats": []}
+    with pytest.raises(ValueError, match=r"expected\.trades must be a list"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+    payload["expected"] = {"trades": [], "stats": []}
+    with pytest.raises(ValueError, match=r"expected\.stats must be a mapping"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_regenerate_check_prints_diff_on_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+
+    def _drifted(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["expected"]["stats"] = {"drifted": True}
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _drifted)
+    assert gen.regenerate(data_root=tmp_path, check=True) == 1
+    out = capsys.readouterr().out
+    assert "--- " in out and "+++ " in out and "@@" in out
+    assert "native_golden.json" in out
+
+
+def test_golden_rejects_null_regenerated_block(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["regenerated"] = None
+    with pytest.raises(ValueError, match=r"regenerated must be a mapping"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_unknown_top_level_keys(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["unexpected"] = {"nested": True}
+    with pytest.raises(ValueError, match=r"unknown top-level key"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_regenerate_validates_new_payload_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    golden_path = _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+
+    def _invalid(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["version"] = 2
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _invalid)
+    before = golden_path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="version must be 1"):
+        gen.regenerate(data_root=tmp_path, check=False, reason="why")
+    assert golden_path.read_text(encoding="utf-8") == before
