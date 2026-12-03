@@ -16,7 +16,6 @@ from pydantic import ValidationError
 
 from live_runner import daemon
 from shared.models import LiveDeploymentConfig, LiveSignal
-from tests.helpers.adapter import FakeLiveAdapter
 from shared.trailing import (
     KNOWN_TRAILING_MODES,
     LIVE_ANY_BROKER_TRAILING_MODES,
@@ -33,6 +32,7 @@ from shared.trailing import (
     validate_trailing_mode,
     validate_trailing_sl_config,
 )
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _prepare_order(signal: LiveSignal):

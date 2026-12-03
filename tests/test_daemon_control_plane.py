@@ -17,7 +17,6 @@ from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import ControlOutcome, LiveQuote, order_not_submitted
 from live_runner.runtime import current_runtime
 from live_runner.shutdown import ShutdownCoordinator
-from tests.helpers.adapter import FakeLiveAdapter
 from shared.database import (
     clear_live_deployment_stopped_enforced,
     get_live_deployment,
@@ -33,6 +32,7 @@ from shared.models import (
     ServiceStatus,
     ServiceType,
 )
+from tests.helpers.adapter import FakeLiveAdapter
 
 DEPLOYMENT_ID = "11111111-1111-1111-1111-111111111111"
 ACCOUNT_ID = "acc-1"

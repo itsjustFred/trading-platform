@@ -30,7 +30,6 @@ from live_runner.pre_submit_caps import _adapter_qty_step
 from shared.models import LiveDeploymentConfig
 from tests.helpers.adapter import FakeLiveAdapter
 
-
 # ── is_demo ────────────────────────────────────────────────────────────────
 #
 # The property must answer exactly what the old ``_adapter_is_demo`` probes
