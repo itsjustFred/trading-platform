@@ -36,6 +36,7 @@ from live_runner.base_adapter import BaseLiveAdapter, LivePipValue, LiveQuote
 from risk import RiskConfig, RiskEngine, TradeSignal
 from shared.models import LiveDeploymentConfig, LiveSignal
 from tests.builders import make_live_deployment, make_live_signal
+from tests.helpers.adapter import FakeLiveAdapter
 
 pb = pytest.importorskip("ctrader_open_api.messages.OpenApiMessages_pb2")
 model = pytest.importorskip("ctrader_open_api.messages.OpenApiModelMessages_pb2")
@@ -693,8 +694,8 @@ def test_daemon_refuses_an_entry_when_the_adapter_has_no_pip_value(caplog):
     assert "Pip value unavailable" in caplog.text
 
 
-def test_daemon_refuses_an_adapter_without_the_method():
-    class _NoMethod:
+def test_daemon_refuses_an_adapter_that_cannot_provide_pip_value():
+    class _NoMethod(FakeLiveAdapter):
         demo = True  # promotion gate (#165): provably demo, so the gate passes through
 
         async def get_balance(self) -> tuple[float, float]:
@@ -705,7 +706,7 @@ def test_daemon_refuses_an_adapter_without_the_method():
 
     deployment = _deployment()
 
-    with pytest.raises(ValueError, match="has no get_pip_value"):
+    with pytest.raises(ValueError, match="no trusted pip value"):
         _prepare(_NoMethod(), deployment, _equity_signal(deployment))
 
 

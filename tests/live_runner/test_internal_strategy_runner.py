@@ -21,6 +21,7 @@ from live_runner.internal_strategy_runner import (
 )
 from risk.models import TradeSignal
 from shared.models import LiveDeploymentConfig
+from tests.helpers.adapter import FakeLiveAdapter
 
 # Monday 10:00 ET — squarely inside the NYSE regular session, so equity
 # symbols resolve to trading bars under the venue calendar.
@@ -42,12 +43,13 @@ def _bars(count: int = 30, *, last_open: datetime = BASE, step_seconds: int = 60
     )
 
 
-class FakeAdapter:
+class FakeAdapter(FakeLiveAdapter):
     """Minimal BaseLiveAdapter stand-in: bars only, no broker."""
 
     demo = True
 
     def __init__(self, frame: pd.DataFrame | None = None, *, serve_bars: bool = True) -> None:
+        super().__init__()
         self.frame = frame if frame is not None else _bars()
         self.serve_bars = serve_bars
         self.calls: list[tuple[str, str, int]] = []
@@ -229,6 +231,52 @@ def test_restart_reemits_identical_idempotency_key(tmp_path: Path) -> None:
 
     assert len(sent_a) == len(sent_b) == 1
     assert sent_a[0].metadata["idempotency_key"] == sent_b[0].metadata["idempotency_key"]
+
+
+def _run_one_entry(
+    tmp_path: Path, module: Any, deployment: LiveDeploymentConfig
+) -> list[TradeSignal]:
+    """Run the runner once over ``_entry_strategy``-shaped bars; return intents."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=module)
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": FakeAdapter()}, now=BASE + timedelta(seconds=70)
+        )
+    )
+    return sent
+
+
+def test_emitted_entry_metadata_passes_the_unknown_level_keys_matcher(
+    tmp_path: Path,
+) -> None:
+    """N3: the internal runner is the only live entry producer, so its
+    ACTUAL emitted metadata - run through the real daemon conversion, not a
+    hand-built dict - must never trip the N08 matcher. Covers both emitted
+    shapes: resolved SL/TP and the fallback-stop/unbounded-TP variant."""
+    import live_runner.daemon as daemon
+    from risk.signal_levels import unknown_level_keys
+
+    deployment = _deployment()
+
+    sent = _run_one_entry(tmp_path, _module_with(_entry_strategy), deployment)
+    assert len(sent) == 1
+    live = daemon.trade_signal_to_live_signal(sent[0], deployment)
+    assert unknown_level_keys(live.metadata) == ()
+
+    def no_levels(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        return entries, exits, {}, []
+
+    sent = _run_one_entry(tmp_path, _module_with(no_levels), deployment)
+    assert len(sent) == 1
+    assert sent[0].metadata["internal_stop_source"] == "fallback_pct"
+    assert sent[0].metadata["take_profit_policy"]
+    live = daemon.trade_signal_to_live_signal(sent[0], deployment)
+    assert unknown_level_keys(live.metadata) == ()
 
 
 def test_signal_exit_becomes_reduce_only_exit_intent(tmp_path: Path) -> None:
@@ -3182,3 +3230,70 @@ def test_plain_market_entry_signal_still_submits(tmp_path: Path) -> None:
 
     assert len(sent) == 1
     assert sent[0].action == "buy"
+
+
+# ── G01: NotImplementedError capability branches ────────────────────────────
+
+
+def test_adapter_serves_bars_requires_a_real_get_market_data_override() -> None:
+    """An adapter that claims every timeframe but inherits the base
+    ``get_market_data`` (which raises) serves no bars: the capability probe
+    is the override itself, not the supports flag."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    class _ClaimsTimeframesNoFeed(FakeLiveAdapter):
+        def supports_market_data_timeframe(self, timeframe: str) -> bool:
+            return True
+
+    assert runner_mod._adapter_serves_bars(_ClaimsTimeframesNoFeed(), "1m") is False
+
+
+def test_working_order_ids_unsupported_disables_entries(tmp_path: Path) -> None:
+    """``working_order_ids`` on the base default cannot prove which unfilled
+    entries are dead, so the runner reports ``None`` (entries disabled)."""
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    deployment = _deployment()
+
+    assert (
+        asyncio.run(runner._working_order_ids(FakeLiveAdapter(), deployment)) is None
+    )
+
+
+def test_broker_held_symbols_unsupported_disables_entries(tmp_path: Path) -> None:
+    """``get_positions`` on the base default cannot prove the book, so the
+    runner reports ``None`` (entries disabled, exits still flow)."""
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    deployment = _deployment()
+
+    assert (
+        asyncio.run(runner._broker_held_symbols(FakeLiveAdapter(), deployment)) is None
+    )
+
+
+def test_lot_position_map_is_a_noop_without_the_resolver(tmp_path: Path) -> None:
+    """An adapter on the base ``resolve_exit_position_target`` default cannot
+    map lots to positions, so multi-lot symbols do not block entries here -
+    the per-lot exit path fails closed on its own instead."""
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    deployment = _deployment()
+    open_lots = {
+        "AAPL": [
+            {"signal_id": "entry-1", "qty": 1.0},
+            {"signal_id": "entry-2", "qty": 2.0},
+        ]
+    }
+
+    assert (
+        asyncio.run(
+            runner._lot_position_map_blocks_entries(
+                FakeLiveAdapter(), deployment, open_lots
+            )
+        )
+        is False
+    )

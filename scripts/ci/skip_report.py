@@ -47,7 +47,12 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 #: the glob, carries no ``fakes`` path segment, and would lose money-path
 #: protection silently — so a missing directory fails the import loudly.
 _FAKES_TEST_DIR = Path(__file__).resolve().parents[2] / "tests" / "fakes"
-_FAKES_FLOOR = {"test_alpaca", "test_ctrader"}
+_FAKES_FLOOR = {
+    "test_adapter_contract",
+    "test_alpaca",
+    "test_ctrader",
+    "test_ctrader_reconcile_scan",
+}
 if not _FAKES_TEST_DIR.is_dir():
     raise RuntimeError(
         "tests/fakes is missing: broker-fake contract tests lost their "
@@ -177,6 +182,9 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # engines, signal replay and the optimizer.
         r"^tests\.test_notional_cap_default",
         # Backtest runners/reporting and portfolio-level money metrics.
+        # test_job_spec drives run_job end-to-end through the native engine,
+        # so a silent skip would hide engine breakage behind spec plumbing.
+        r"^tests\.test_job_spec",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",

@@ -34,10 +34,7 @@ from live_runner.account_order_lock import (
     account_order_lock,
     account_order_placement,
 )
-from live_runner.account_routing import (
-    ctrader_account_identifier,
-    validate_live_account_routes,
-)
+from live_runner.account_routing import validate_live_account_routes
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
     parse_bool_env,
@@ -51,7 +48,6 @@ from live_runner.accounts_env import (
 from live_runner.accounts_env import (
     resolve_path as resolve_accounts_env_path,
 )
-from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     EXIT_REPROTECTION_METADATA_KEY,
@@ -64,16 +60,20 @@ from live_runner.base_adapter import (
     BrokerOrderRejectedError,
     LivePipValue,
     LiveQuote,
+    adapter_implements,
     coerce_positive_live_qty,  # noqa: F401 - entry gate delegates via daemon attrs
     is_order_not_submitted,
     is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
     live_quote_time_rule,
     order_not_submitted,
+    read_adapter_qty_tolerance,
     validate_live_quote_prices,
 )
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
-from live_runner.ctrader_adapter import CTraderAuthTerminalError, CTraderLiveAdapter
+from live_runner.brokers import find_broker_spec
+from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
+from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
     RETIRED_DISCORD_SIGNAL_SOURCE,
@@ -179,6 +179,10 @@ from risk.live import (
     resolve_live_levels,
 )
 from risk.models import realized_risk_amount, realized_risk_percent
+from risk.signal_levels import (
+    UnknownSignalLevelKeysError,
+    unknown_level_keys,  # noqa: F401 - entry gate delegates via daemon attrs
+)
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
 from shared.constants import normalize_timeframe
@@ -333,11 +337,9 @@ def _is_ctrader_pending_deferred_error(exc: BaseException) -> bool:
 
 
 def _adapter_is_ready(adapter: BaseLiveAdapter) -> bool:
-    connected = getattr(adapter, "_connected", None)
-    authenticated = getattr(adapter, "_authenticated", None)
-    if connected is False:
+    if adapter._connected is False:
         return False
-    if authenticated is False:
+    if adapter._authenticated is False:
         return False
     return True
 
@@ -346,25 +348,16 @@ def _adapter_is_demo(adapter: BaseLiveAdapter) -> bool:
     """Whether this adapter provably routes to a demo/paper account.
 
     Fail closed on every uncertainty: an unknown adapter type, a missing flag,
-    or a flag that is not literally ``True`` is not demo. cTrader calls it
-    ``demo`` and Alpaca ``paper``.
+    or a flag that is not literally ``True`` is not demo. The adapter's own
+    ``is_demo`` property resolves the flag through the broker registry
+    (Alpaca ``paper``, cTrader ``demo``).
 
     Deliberately reads the adapter and not ``LiveAccountConfig.is_demo``: the
     account row's flag is not populated by ``ensure_live_account``, so gating on
     it would reject every account. The adapter is also the object that actually
     sends orders, so its own flag is the closer one to the risk.
     """
-    if isinstance(adapter, AlpacaLiveAdapter):
-        return getattr(adapter, "paper", None) is True
-    if isinstance(adapter, CTraderLiveAdapter):
-        return getattr(adapter, "demo", None) is True
-    # Unknown adapter types still have to prove it, so a double or a future
-    # adapter cannot slip through by being unrecognised. Only a literal True on
-    # either documented flag counts.
-    return (
-        getattr(adapter, "demo", None) is True
-        or getattr(adapter, "paper", None) is True
-    )
+    return adapter.is_demo is True
 
 
 def _trailing_eligible_adapters(
@@ -449,16 +442,7 @@ def _recover_failed_services() -> list[Service]:
 def _resolve_ctrader_credentials(
     env_values: Mapping[str, str],
 ) -> tuple[str, str, str, str, bool] | None:
-    app_id = str(env_values.get("CTRADER_APP_ID", "")).strip()
-    app_secret = str(env_values.get("CTRADER_APP_SECRET", "")).strip()
-    access_token = str(env_values.get("CTRADER_ACCESS_TOKEN", "")).strip()
-    refresh_token = str(env_values.get("CTRADER_REFRESH_TOKEN", "")).strip()
-    if not app_id or not app_secret or not access_token:
-        return None
-    raw_demo_value = env_values.get("CTRADER_DEMO")
-    demo_value = raw_demo_value.strip() if isinstance(raw_demo_value, str) else None
-    demo = parse_bool_env("CTRADER_DEMO", demo_value, default=True)
-    return app_id, app_secret, access_token, refresh_token, demo
+    return _resolve_ctrader_credentials_impl(env_values)
 
 
 def _ctrader_credentials_signature(env_values: Mapping[str, str]) -> str:
@@ -938,14 +922,11 @@ async def _check_entry_deviation(
         "max_entry_deviation_sl_fraction": max_fraction,
         "max_entry_quote_age_seconds": max_age,
     }
-    get_quote = getattr(adapter, "get_quote", None)
     try:
-        if not callable(get_quote):
-            raise NotImplementedError(f"{type(adapter).__name__} has no get_quote")
         # Bounded here as well as in the adapters: a stalled broker call must
         # not stall dispatch. A late quote would fail the freshness rule anyway.
         quote = await asyncio.wait_for(
-            get_quote(signal.symbol), timeout=ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS
+            adapter.get_quote(signal.symbol), timeout=ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS
         )
     except Exception as exc:  # except-kind: money-decision
         logger.warning(
@@ -1091,12 +1072,9 @@ async def _resolve_live_pip_value(
             f"currency ({reason})."
         )
 
-    get_pip_value = getattr(adapter, "get_pip_value", None)
     try:
-        if not callable(get_pip_value):
-            raise NotImplementedError(f"{type(adapter).__name__} has no get_pip_value")
         resolved = await asyncio.wait_for(
-            get_pip_value(signal.symbol), timeout=PIP_VALUE_FETCH_TIMEOUT_SECONDS
+            adapter.get_pip_value(signal.symbol), timeout=PIP_VALUE_FETCH_TIMEOUT_SECONDS
         )
     except Exception as exc:  # except-kind: money-decision
         raise _refuse(f"{type(exc).__name__}: {exc}") from exc
@@ -1166,17 +1144,16 @@ def _position_qty_tolerance(adapter: BaseLiveAdapter, symbol: str) -> float:
     An adapter that cannot say (no method, an error, a nonsensical value) gets
     the strict default: an unknown precision must never widen the match.
     """
-    method = getattr(adapter, "position_qty_tolerance", None)
-    if not callable(method):
+    read = read_adapter_qty_tolerance(adapter, symbol)
+    if read.status == "unsupported":
         return DEFAULT_QTY_TOLERANCE
-    try:
-        raw = method(symbol)
-    except Exception as exc:  # except-kind: money-decision
+    if read.status == "error":
         logger.warning(
             "Could not read the instrument quantity precision; using the strict default",
-            extra={"data": {"symbol": symbol, "error": str(exc)}},
+            extra={"data": {"symbol": symbol, "error": str(read.error)}},
         )
         return DEFAULT_QTY_TOLERANCE
+    raw = read.raw
     tolerance = usable_qty_tolerance(raw)
     if tolerance == DEFAULT_QTY_TOLERANCE and raw != DEFAULT_QTY_TOLERANCE:
         logger.warning(
@@ -1193,13 +1170,15 @@ def _round_exit_qty_to_adapter_step(
     """``qty`` floored to the adapter's exit quantity step for ``symbol``.
 
     An adapter that names no step is left to its own conversion (both real
-    adapters name one and floor exits again themselves). Raises
+    adapters name one and floor exits again themselves). An adapter that
+    claims the step but cannot report it — a contract violation, not
+    "unsupported" — propagates its ``NotImplementedError`` so the exit is
+    refused rather than submitted unrounded. Raises
     :class:`ExitBelowStepError` when less than one step remains.
     """
-    method = getattr(adapter, "exit_qty_step", None)
-    if not callable(method):
+    if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return float(qty)
-    step = float(method(symbol))
+    step = float(adapter.exit_qty_step(symbol))
     rounded = floor_qty_to_step(qty, step)
     if rounded <= 0.0:
         raise ExitBelowStepError(
@@ -1299,15 +1278,16 @@ async def _ensure_no_exit_in_flight(
     pending = [*own, *others]
     if not pending:
         return []
-    working_order_ids = getattr(adapter, "working_order_ids", None)
-    if not callable(working_order_ids):
+    try:
+        working = {
+            str(order_id) for order_id in await adapter.working_order_ids()
+        }
+    except NotImplementedError:
         raise ExitInFlightError(
             f"Refusing exit for {symbol}: a previous exit on this account is not "
             "known to be finished and this broker adapter cannot list its working "
             "orders to prove it."
-        )
-    try:
-        working = {str(order_id) for order_id in await working_order_ids()}
+        ) from None
     except Exception as exc:  # except-kind: money-decision
         raise ExitInFlightError(
             f"Refusing exit for {symbol}: a previous exit on this account is not "
@@ -1488,8 +1468,7 @@ async def prepare_exit_intent_order(
     # is what this order may take, and on a hedging broker the order is pinned
     # to the position that entry opened.
     target_signal_id = str(metadata.get("exit_target_signal_id") or "").strip()
-    get_positions = getattr(adapter, "get_positions", None)
-    if not callable(get_positions):
+    if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
         raise ValueError("Exit signal requires a broker adapter with get_positions support")
     # One exit at a time per deployment, symbol and lot: a second exit sized
     # while the first is still working would size off a ledger without its
@@ -1500,7 +1479,7 @@ async def prepare_exit_intent_order(
         signal.symbol,
         target_signal_id=target_signal_id or None,
     )
-    positions = list(await get_positions())
+    positions = list(await adapter.get_positions())
     ledgers = await asyncio.to_thread(
         get_account_net_filled_qty_by_deployment, deployment.account_id, signal.symbol
     )
@@ -1544,11 +1523,11 @@ async def prepare_exit_intent_order(
         # On a hedging broker each lot is its own position: resolve which one
         # this entry opened so the close cannot take a sibling's quantity.
         # Netting adapters return None and the single broker row sizes it.
-        resolver = getattr(adapter, "resolve_exit_position_target", None)
-        if callable(resolver):
-            resolved = await resolver(signal.symbol, target_signal_id)
-            if resolved is not None:
-                exit_position_id = int(resolved)
+        resolved = await adapter.resolve_exit_position_target(
+            signal.symbol, target_signal_id
+        )
+        if resolved is not None:
+            exit_position_id = int(resolved)
         if exit_position_id is not None:
             sizing_positions = [
                 position
@@ -1909,18 +1888,16 @@ async def _broker_exposure_estimate(
     states no readable quantity (#263): an unknown row must not be read as
     flat, so the caller cannot size an entry against it.
     """
-    open_positions_count: int | None = None
-    broker_exposure = 0.0
-    get_positions = getattr(adapter, "get_positions", None)
-    if callable(get_positions):
-        positions = await get_positions()
-        open_positions_count = _count_open_broker_positions(positions)
-        # Conservative estimate: each open position was sized at max_risk_per_trade.
-        risk_config = _risk_config_for_deployment(deployment)
-        broker_exposure = min(
-            open_positions_count * risk_config.max_risk_per_trade,
-            risk_config.max_total_exposure,
-        )
+    if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
+        return None, 0.0
+    positions = await adapter.get_positions()
+    open_positions_count = _count_open_broker_positions(positions)
+    # Conservative estimate: each open position was sized at max_risk_per_trade.
+    risk_config = _risk_config_for_deployment(deployment)
+    broker_exposure = min(
+        open_positions_count * risk_config.max_risk_per_trade,
+        risk_config.max_total_exposure,
+    )
     return open_positions_count, broker_exposure
 
 
@@ -2847,6 +2824,19 @@ async def _prepare_claim_and_submit_signal_locked(
         )
         _record_loss_breaker_refusal(decision, exc)
         return SUBMIT_OUTCOME_REFUSED
+    except UnknownSignalLevelKeysError as exc:
+        # N08: the entry gate refused a signal whose metadata carries
+        # SL/TP-shaped keys outside the alias allowlist. The gate already
+        # logged the ERROR alert (account, signal id, keys); here the refusal
+        # is recorded like every other pre-submission one - persisted
+        # rejection at stage "prepare" and the refused outcome. Nothing was
+        # sent to the broker.
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused("unknown_level_keys", detail=str(exc))
+        return SUBMIT_OUTCOME_REFUSED
     except Exception as exc:  # except-kind: money-decision
         if is_exit:
             # A refused exit leaves this deployment's position open: an operator
@@ -3312,66 +3302,18 @@ def _create_adapter_for_account(
     # C1: an explicitly passed (even empty) mapping wins over os.environ —
     # a falsy-but-present mapping must not fall through to process env.
     env_values = accounts_env_values if accounts_env_values is not None else os.environ
-    if account.broker == "alpaca":
-        credentials = resolve_alpaca_credentials(
-            account_id=account.id,
-            broker_login=account.broker_login,
-            env=env_values,
+    adapter_factory = find_broker_spec(account.broker)
+    if adapter_factory is None:
+        logger.warning(
+            "Broker not implemented in daemon",
+            extra={"data": {"account_id": account.id, "broker": account.broker}},
         )
-        if credentials is None:
-            logger.warning(
-                "Missing Alpaca credentials for account",
-                extra={"data": {"account_id": account.id}},
-            )
-            return None
-        api_key, secret_key, paper = credentials
-        try:
-            return AlpacaLiveAdapter(
-                api_key=api_key,
-                secret_key=secret_key,
-                paper=paper,
-                account_id=account.id,
-            )
-        except Exception as exc:  # except-kind: money-decision
-            logger.warning(
-                "Could not initialize alpaca adapter",
-                extra={"data": {"account_id": account.id, "error": str(exc)}},
-            )
-            return None
-    if account.broker == "ctrader":
-        ctrader_credentials = _resolve_ctrader_credentials(env_values)
-        if ctrader_credentials is None:
-            logger.warning(
-                "Missing cTrader credentials for account",
-                extra={"data": {"account_id": account.id}},
-            )
-            return None
-        app_id, app_secret, access_token, refresh_token, demo = ctrader_credentials
-        account_identifier = ctrader_account_identifier(account)
-        try:
-            return CTraderLiveAdapter(
-                app_id=app_id,
-                app_secret=app_secret,
-                access_token=access_token,
-                refresh_token=refresh_token,
-                account_id=account_identifier,
-                demo=demo,
-                account_config_id=account.id,
-                accounts_env_path=_accounts_env_file(accounts_env_path or None),
-                connect_max_attempts=1,
-            )
-        except Exception as exc:  # except-kind: money-decision
-            logger.warning(
-                "Could not initialize ctrader adapter",
-                extra={"data": {"account_id": account.id, "error": str(exc)}},
-            )
-            return None
-
-    logger.warning(
-        "Broker not implemented in daemon",
-        extra={"data": {"account_id": account.id, "broker": account.broker}},
+        return None
+    return adapter_factory(
+        account,
+        env_values=env_values,
+        accounts_env_path=accounts_env_path,
     )
-    return None
 
 
 async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:
@@ -3399,11 +3341,10 @@ async def _disconnect_adapter(
     path only wants the log, while the shutdown counts it as a failed phase (a
     session that did not close is not a clean stop).
     """
-    disconnect_method = getattr(adapter, "disconnect", None)
-    if not callable(disconnect_method):
+    if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
         return True
     try:
-        result = disconnect_method()
+        result = adapter.disconnect()
         if inspect.isawaitable(result):
             await result
     except Exception as exc:  # except-kind: loop-survival
@@ -3568,17 +3509,13 @@ async def _poll_adapter_balance(
         # The breaker observes equity-with-unrealized-P&L through the adapter's
         # separate equity path (``get_equity``), NOT the balance snapshot's
         # equity slot: on cTrader that slot is realized balance by design
-        # (#267 - sizing stays on balance). An adapter without ``get_equity``
-        # (a test double) falls back to the tuple's equity slot. A failed
-        # equity read is logged distinctly here and skips only the breaker
-        # observation - the entry gate re-checks and fails closed.
-        get_equity = getattr(adapter, "get_equity", None)
+        # (#267 - sizing stays on balance). The base ``get_equity`` falls back
+        # to the tuple's equity slot, so an adapter that cannot split the two
+        # still reports the same figure the snapshot did. A failed equity read
+        # is logged distinctly here and skips only the breaker observation -
+        # the entry gate re-checks and fails closed.
         try:
-            breaker_equity = (
-                float(await get_equity())
-                if get_equity is not None
-                else float(equity)
-            )
+            breaker_equity = float(await adapter.get_equity())
         except Exception as exc:  # except-kind: loop-survival
             logger.warning(
                 "Loss breaker equity read failed; skipping breaker observation "

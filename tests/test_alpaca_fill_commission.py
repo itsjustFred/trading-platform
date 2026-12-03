@@ -44,6 +44,7 @@ from shared.models import (
     LiveSignal,
 )
 from tests.builders import make_live_signal
+from tests.helpers.adapter import FakeLiveAdapter
 
 ACCOUNT = "alpaca-acc-124"
 DEPLOYMENT = "dep-alpaca-124"
@@ -2171,7 +2172,7 @@ def test_daemon_backfill_pass_calls_ready_adapters_and_survives_failures():
 
     calls: list[str] = []
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         def __init__(self, name: str, *, connected: bool = True, fail: bool = False):
             self.name = name
             self._connected = connected
@@ -3073,7 +3074,7 @@ def test_daemon_backfill_pass_times_out_a_hung_adapter(monkeypatch):
 
     calls: list[str] = []
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         _connected = True
 
         def __init__(self, name: str, *, hang: bool = False):

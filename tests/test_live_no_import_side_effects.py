@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import sandboxed_env
+from tests.helpers.adapter import FakeLiveAdapter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -333,7 +334,7 @@ def test_an_exit_survives_a_broken_log_dir(
     )
     deployment_id = str(deployment.id)
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return [{"symbol": "EURUSD", "qty": -0.5}]
 

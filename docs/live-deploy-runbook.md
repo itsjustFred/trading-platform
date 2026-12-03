@@ -94,8 +94,10 @@ live daemon installs the sink today; other entry points are unaffected.
 
 ## Live Trailing Stops
 
-Central definition: `shared/trailing.py` (`LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER`). Execution:
-`live_runner/trailing_stops.py`.
+Per-broker facts (supported modes and timeframes): `shared/broker_facts.py::BROKER_FACTS`,
+one `BrokerFacts` per broker; the adapter factories keyed by the same names live in
+`live_runner/brokers/__init__.py::BROKERS`. The validation contract stays in
+`shared/trailing.py`. Execution: `live_runner/trailing_stops.py`.
 
 | Broker  | `none` | `percent` |
 |---------|--------|-----------|
@@ -146,8 +148,9 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   or a retry is due. A bar that is not published yet is re-requested with backoff (15 s doubling
   to 5 min), but only for up to 15 minutes after the boundary (at most one bar): after that the
   feed is treated as closed (night, weekend, holiday) and the next bar boundary tries again.
-- Timeframes: only `1m`, `5m`, `15m`, `30m` and `1h` can be trailed (`LIVE_TRAILING_TIMEFRAMES_BY_BROKER`
-  in `shared/trailing.py`). Their bars are stamped on UTC-aligned boundaries, which is what the
+- Timeframes: only `1m`, `5m`, `15m`, `30m` and `1h` can be trailed
+  (`shared/broker_facts.py::BROKER_FACTS`, the `alpaca` entry's
+  `trailing_timeframes`). Their bars are stamped on UTC-aligned boundaries, which is what the
   manager's wake-up slots and the "closed at open + length" rule assume. `1d` is NOT trailable
   yet: Alpaca stamps equity daily bars at New-York midnight (05:00Z/04:00Z), so the trail would run
   a session late versus replay. `4h`/`1w` are not served by the adapter at all. Per #150 such an
@@ -436,7 +439,13 @@ carrying more than one take-profit level — or a single partial (`tp_pct` /
 full-size TP and emitting only the first would silently drop the native
 partial-exit ladder. Entries carrying engine sizing-only stop fields
 (`sizing_sl_price`/`sizing_stop`/`sizing_sl`/`stop_distance`) are likewise
-skipped — the live path cannot reproduce the engine's sizing math. A
+skipped — the live path cannot reproduce the engine's sizing math. Any other
+SL/TP-shaped signal-metadata key outside the alias allowlist (`sl`,
+`stopLoss`, `take_profit_price`, `tp2`, ...) is refused by the entry gate
+with an ERROR alert naming the keys (N08) — the resolver would otherwise
+ignore it, so a missing stop would be replaced by the 2% fallback stop
+(sizing and risk on the wrong distance) and a missing TP would be refused
+by the SL/TP guard anyway. A
 `signal_processor` configuration is refused outright: processors belong to
 the retired Discord pipeline and archive replay, never the internal path. An entry with no TP
 level is emitted with the unbounded-TP policy above; an entry with no stop

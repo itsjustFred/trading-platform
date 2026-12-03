@@ -1446,7 +1446,12 @@ def register_file(
         import pyarrow.parquet as pq
 
         columns = [str(c) for c in pq.ParquetFile(str(target)).schema_arrow.names]
-    except Exception:  # noqa: BLE001 - schema is advisory; rows/bounds already guard
+    except Exception as exc:  # noqa: BLE001 - schema is advisory; rows/bounds already guard
+        logger.warning(
+            "register_file could not read parquet schema for %s: %s",
+            target,
+            exc,
+        )
         columns = []
     with manifest_update_lock(data_root, src):
         # See write_frame: the cached manifest payload must not be mutated.

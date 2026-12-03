@@ -32,6 +32,10 @@ after the caps: the caps' own broker reads are a halt window of theirs.
 Exits never reach this gate: ``prepare_order_with_risk`` returns early for
 exit orders, and every post-broker step is invoked under the same
 ``is_exit`` conditions as before.
+
+N08 (2026-12-02) added ``_step_unknown_level_keys`` to the pre-broker group:
+the one behaviour change since the move, refusing entries whose metadata
+carries SL/TP-shaped keys outside the alias allowlist.
 """
 
 from __future__ import annotations
@@ -95,6 +99,7 @@ class EntryGate:
     # and a test pins that every ``_step_*`` method appears exactly once.
     _STEP_NAMES: ClassVar[tuple[str, ...]] = (
         "_step_entry_halt",
+        "_step_unknown_level_keys",
         "_step_trailing_config",
         "_step_trailing_timeframe",
         "_step_promotion_gate",
@@ -185,6 +190,34 @@ class EntryGate:
             deployment_id=str(self.deployment.id),
             symbol=self.signal.symbol,
         )
+
+    def _step_unknown_level_keys(self) -> None:
+        # N08 (maintainer decision 2026-12-02): an SL/TP-shaped metadata key
+        # outside the alias allowlist is silently ignored by the level
+        # resolver — the publisher's stop is replaced by the fallback stop
+        # (sizing and risk run on the wrong distance), a missing TP is
+        # refused later by the SL/TP guard, and a second spelling beside an
+        # allowlisted key is dropped. Refuse it here - before any broker
+        # read - and alert at ERROR; the daemon records the refusal like
+        # every other pre-submission one. Exits never reach this gate.
+        unknown = daemon.unknown_level_keys(self._metadata)
+        if not unknown:
+            return
+        daemon.logger.error(
+            "ALERT: entry signal carries SL/TP-shaped metadata keys outside "
+            "the alias allowlist; refusing the entry",
+            extra={
+                "data": {
+                    "alert": "unknown_signal_level_keys",
+                    "account_id": self.deployment.account_id,
+                    "deployment_id": str(self.deployment.id),
+                    "signal_id": str(self.signal.id),
+                    "symbol": self.signal.symbol,
+                    "unknown_level_keys": list(unknown),
+                }
+            },
+        )
+        raise daemon.UnknownSignalLevelKeysError(unknown)
 
     def _step_trailing_config(self) -> None:
         # #150 fail closed: an entry signal carrying a trailing config this
@@ -292,25 +325,20 @@ class EntryGate:
             self._breaker_scopes_enabled and not self._breaker_config_invalid
         ):
             return
-        get_equity = getattr(self.adapter, "get_equity", None)
-        if get_equity is not None:
-            try:
-                self._breaker_equity = float(await get_equity())
-            except Exception as exc:  # except-kind: money-decision
-                raise daemon.LossBreakerBreachError(
-                    f"Refusing a live entry: account equity for "
-                    f"'{self.deployment.account_id}' could not be read ({exc!r}); the "
-                    "loss breaker cannot measure a loss without it.",
-                    scope=daemon.account_loss_breaker_scope(
-                        self.deployment.account_id
-                    ),
-                    account_id=self.deployment.account_id,
-                    deployment_id=str(self.deployment.id),
-                    state_unreadable=True,
-                ) from exc
-        else:
-            _, broker_equity = await self.adapter.get_balance()
-            self._breaker_equity = float(broker_equity)
+        try:
+            self._breaker_equity = float(await self.adapter.get_equity())
+        except Exception as exc:  # except-kind: money-decision
+            raise daemon.LossBreakerBreachError(
+                f"Refusing a live entry: account equity for "
+                f"'{self.deployment.account_id}' could not be read ({exc!r}); the "
+                "loss breaker cannot measure a loss without it.",
+                scope=daemon.account_loss_breaker_scope(
+                    self.deployment.account_id
+                ),
+                account_id=self.deployment.account_id,
+                deployment_id=str(self.deployment.id),
+                state_unreadable=True,
+            ) from exc
 
     async def _step_loss_breaker_pnl(self) -> None:
         # The deployment scope measures the deployment's own P&L: the gate
