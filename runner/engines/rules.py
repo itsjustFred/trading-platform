@@ -21,12 +21,12 @@ instead of upsizing it):
 
 ``min_volume``/``volume_step`` are optional overrides in the engine's
 sizing unit (the same unit the ``min_lot``/``lot_step`` strategy
-parameters use — lots under the MT5 tick convention). Each resolves
-independently: rule override -> symbol-typical instrument spec ->
-strategy ``min_lot``/``lot_step`` parameter -> unresolved. A rule that
-resolves to no minimum AND no step — or only one of the two — is a
-config error, not a silent no-op: live always has the pair, and a
-minimum without a step could book off-grid sizes live would floor.
+parameters use). Each resolves independently: rule override ->
+symbol-typical instrument spec -> strategy ``min_lot``/``lot_step``
+parameter -> unresolved. A rule that resolves to no minimum AND no step —
+or only one of the two — is a config error, not a silent no-op: live
+always has the pair, and a minimum without a step could book off-grid
+sizes live would floor.
 
 The instrument spec table is deliberately tiny and MT5-verified only —
 values reverse-engineered from the Dukascopy-demo MT5 tester specs in
@@ -36,11 +36,20 @@ values reverse-engineered from the Dukascopy-demo MT5 tester specs in
 exists to check, so every other symbol must carry explicit
 ``min_volume``/``volume_step`` overrides (or strategy ``min_lot`` /
 ``lot_step`` parameters, which are the strategy's own declared grid).
+
+The spec table is also LOT-denominated only: its values are lots under
+the MT5 tick convention, which is the engine's sizing unit only on the
+fixed-risk branch with ``tick_value``/``tick_size`` declared. On the pct
+path — and on fixed-risk with the default ``tick_value``/``tick_size`` —
+the quantity is in base units, where a 0.01-lot minimum would enforce
+nothing while claiming live parity. The engine therefore consults the
+table only for lot-denominated runs; every other run must carry explicit
+overrides or strategy lot parameters.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -82,11 +91,14 @@ class BacktestRuleSet(BaseModel):
 
 @dataclass(frozen=True)
 class InstrumentVolumeSpec:
-    """Symbol-typical broker volume grid, in engine sizing units.
+    """Symbol-typical broker volume grid, in LOTS (the MT5 tick convention).
 
     NOT broker-authoritative: live reads the broker's own symbol props
     (``live_runner`` ``SymbolScale``); these are MT5-verified typicals
-    used only when a ``broker_volume`` rule does not override them.
+    used only when a ``broker_volume`` rule does not override them, and
+    only on runs whose sizing unit is lots — the engine suppresses the
+    table everywhere else rather than enforce a lot grid on a
+    base-unit quantity.
     """
 
     min_volume: float
@@ -122,3 +134,7 @@ class BrokerVolumeGrid:
     mode: BrokerVolumeMode
     min_volume: float
     volume_step: float
+    #: Per-field provenance — ``"override"``, ``"spec"`` or
+    #: ``"param:<name>"`` — recorded into ``result.meta.data["rules"]`` so
+    #: two ruled runs' grids are comparable from the result alone (#431).
+    sources: dict[str, str] = field(default_factory=dict)

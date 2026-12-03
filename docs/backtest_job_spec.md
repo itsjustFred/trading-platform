@@ -94,10 +94,13 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 
 ## Rule sets (`rules`)
 
-`rules` is an optional mapping on the spec (and on `EngineRunRequest` /
-`BacktestConfig`, so every entry point can set it) that switches on
-maintainer-decided run rules without changing the engine's defaults —
-the shape #431 chose for live-parity and later prop-firm rules. The model
+`rules` is an optional mapping on the spec — and on `EngineRunRequest` /
+`BacktestConfig` — that switches on maintainer-decided run rules without
+changing the engine's defaults — the shape #431 chose for live-parity and
+later prop-firm rules. Today only the job-spec entry points
+(`run_job`/`run_jobs`) forward it; the optimizer, walk-forward, grid,
+matrix, grid_tester and `runner.cli` builders do not yet — that wiring is
+follow-up work on #431. The model
 is `runner/engines/rules.py::BacktestRuleSet`; unknown rule names and
 unknown keys are rejected at load, same as every other spec field.
 
@@ -137,7 +140,14 @@ Dukascopy-demo MT5 tester specs) → the strategy's own
 `min_lot`/`lot_step` sizing parameters. There is deliberately NO
 asset-class fallback: an unverified "typical" grid would fake live
 parity, so every other symbol needs explicit overrides or strategy lot
-parameters. A rule that resolves only one of the two — or neither — is a
+parameters. The spec table is also **lot-denominated only**: its values
+are lots under the MT5 tick convention, which is the engine's sizing
+unit only on the fixed-risk branch with `tick_value`/`tick_size`
+declared. On the pct path — and on fixed-risk with the default
+`tick_value`/`tick_size` — the quantity is in base units, where a
+0.01-lot minimum would enforce nothing, so the table is suppressed and
+the run must carry explicit overrides or strategy lot parameters instead.
+A rule that resolves only one of the two — or neither — is a
 configuration error raised at engine construction: live always has the
 pair, and a minimum without a step could book off-grid sizes live
 would floor. A ruled request on an engine
@@ -145,11 +155,23 @@ that cannot apply rules (anything but `native` today) is refused by the
 shared config builder rather than silently ignored. The strategy's
 `max_lot` ceiling is still applied, but floored on the rule's grid — a
 `max_lot` below `volume_step` floors to 0 and the engine warns at
-startup. Known limitation: a pending order created without a stop price
-(`stop_distance`-only sizing) is sized on the pct path as an *estimate*
-and the rule applies to that estimate — an estimate-time refusal skips
-order creation even though the fill-time fixed-risk size might have
-cleared the minimum; the refusal is still counted.
+startup.
+
+Only a real sub-minimum volume is refused and counted: a positive
+post-cap size below the minimum, or a positive risk-accepted size the
+broker grid floored to 0. A RiskEngine rejection (`missing_stop`,
+`max_positions`, …) returns before the rule runs — `round_up` cannot
+resurrect it at the minimum and `refuse` does not count it — and a zero
+produced by the leverage/free-margin clamp is a margin rejection, not a
+broker-volume refusal. A pending entry's creation-time size is only an
+estimate: the rule does not apply to it, and binds at the fill re-size
+instead — so an estimate that would have been refused can no longer
+skip order creation. A fill-time refusal is counted **twice by design**:
+once in `broker_volume_refusals` and once in
+`pending_entry_orders.skipped` (the fill produced no trade). The
+resolved grid and its per-field provenance are published on
+`result.meta.data["rules"]["broker_volume"][symbol]` so two ruled runs
+are comparable from the result alone.
 
 **Default is unchanged**: with no `rules` section the engine behaves
 exactly as before this field existed — no grid floor, no minimum raise

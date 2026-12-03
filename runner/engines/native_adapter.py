@@ -205,6 +205,10 @@ class NativeAdapter(EngineAdapter):
         # #431: broker_volume refusals, summed across symbols like the
         # pending-entry counters so multi-symbol runs report the total.
         broker_volume_refusals = 0
+        # #431/S-6: each engine publishes its resolved rule grids under
+        # ``meta.data["rules"][<rule>][symbol]``; merge them here so the
+        # adapter result carries every symbol's grid and provenance.
+        merged_rules: dict[str, dict[str, Any]] = {}
 
         for symbol_index, symbol in enumerate(config.symbols):
             # warmup_start extends the
@@ -267,6 +271,10 @@ class NativeAdapter(EngineAdapter):
                 asset_class=asset_class,
             )
             symbol_result = engine.run(data, strategy_module.generate_signals)
+            for rule_name, per_symbol in (
+                (symbol_result.meta.data.get("rules") or {}).items()
+            ):
+                merged_rules.setdefault(rule_name, {}).update(per_symbol)
             # #472: the fill basis is a property of the DATA, not the
             # slippage model — on a two-sided frame buys fill at the ask and
             # SHORT stops/TPs trigger on the ask whatever the resolved model
@@ -435,6 +443,11 @@ class NativeAdapter(EngineAdapter):
             require_explicit_column_roles=config.require_explicit_column_roles,
             parameters=resolved_parameters,
         )
+        # Published only when a rule is configured — same condition the
+        # per-symbol engines use — so rule-free runs keep byte-identical
+        # meta (golden fixtures pin that).
+        if merged_rules:
+            meta.data["rules"] = merged_rules
 
         result = BacktestResult(
             meta=meta,
