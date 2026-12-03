@@ -633,6 +633,44 @@ def test_regenerate_confirmed_run_restores_corpus_when_all_runs_fail(
     assert (backtests_dir / "bt-seed.trades.json").exists()
 
 
+def test_regenerate_failed_auto_restore_warns_with_backup_dir(
+    isolated_db, monkeypatch, tmp_path, capsys
+):
+    """A failing auto-restore must name the kept backup, not fail silently."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    monkeypatch.setattr(script, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(script, "BACKTESTS_DIR", backtests_dir)
+    backup_dir = tmp_path / "backup"
+
+    def failing_run(*_args, **_kwargs):
+        raise script.BacktestRunError("demo_strategy: run failed (boom)")
+
+    monkeypatch.setattr(script, "_run_strategy", failing_run)
+    monkeypatch.setattr(
+        script, "iter_strategy_files", lambda _root: [Path("strategies/demo/demo_strategy.py")]
+    )
+    monkeypatch.setattr(script, "detect_strategy_type", lambda _p, _root: object())
+    monkeypatch.setattr(script, "load_strategy_meta", lambda _p, _root: {"tags": {}})
+    monkeypatch.setattr(
+        script, "_build_symbol_index", lambda _d: {"EURUSD": {"1h": [tmp_path / "x.parquet"]}}
+    )
+    monkeypatch.setattr(script, "_read_parquet_date_range", lambda _p: ("2024-01-01", "2024-02-01"))
+
+    def broken_restore(*_args, **_kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(script, "restore_backups", broken_restore)
+
+    with pytest.raises(RuntimeError, match="database is locked"):
+        script.regenerate(
+            dry_run=False, assume_yes=True, strategies=[], backup_dir=backup_dir
+        )
+
+    assert str(backup_dir) in capsys.readouterr().out
+
+
 def test_regenerate_refuses_backup_dir_inside_backtests_dir(isolated_db, monkeypatch, tmp_path):
     from scripts import regenerate_backtests as script
 

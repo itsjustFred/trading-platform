@@ -150,7 +150,7 @@ def test_engine_equivalence_cost_declaration_overrides_case_params(
 # ─── scripts/intraday_volatility_breakout_audit/run_native_window.py ──────────
 
 
-def _write_ivb_references(tmp_path: Path) -> tuple[Path, Path]:
+def _write_ivb_references(tmp_path: Path, spread: str = "10") -> tuple[Path, Path]:
     """Synthetic MT5-style inputs for one audit case (``eurusd``).
 
     Returns ``(references_dir, ref_dir)``: the tester M1 CSV export and the
@@ -171,7 +171,7 @@ def _write_ivb_references(tmp_path: Path) -> tuple[Path, Path]:
             drift = 1.08500 + 0.00002 * minute * (1 if day_offset % 2 == 0 else -1)
             rows.append(
                 f"{stamp:%Y.%m.%d}\t{stamp:%H:%M:%S}\t{drift:.5f}\t{drift + 0.00010:.5f}"
-                f"\t{drift - 0.00010:.5f}\t{drift + 0.00002:.5f}\t100\t0\t10\t0"
+                f"\t{drift - 0.00010:.5f}\t{drift + 0.00002:.5f}\t100\t0\t{spread}\t0"
             )
     (case_dir / "EURUSD_M1_2026.01.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
@@ -213,6 +213,26 @@ def test_run_native_window_runs_on_synthetic_references(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "eurusd" in proc.stdout
+
+
+def test_run_native_window_refuses_unpriced_spread(tmp_path: Path) -> None:
+    """A feed whose spread column is all zeros must refuse, not audit a
+    zero-cost run as if the spread were priced through ``spread_price_col``."""
+    references, ref_dir = _write_ivb_references(tmp_path, spread="0")
+    proc = _run_script(
+        [
+            "scripts/intraday_volatility_breakout_audit/run_native_window.py",
+            "--ref-dir",
+            str(ref_dir),
+            "--references",
+            str(references),
+            "--symbols",
+            "eurusd",
+        ],
+        timeout=900,
+    )
+    assert proc.returncode != 0
+    assert "spread" in (proc.stderr + proc.stdout).lower()
 
 
 # ─── scripts/regenerate_backtests.py ─────────────────────────────────────────

@@ -594,24 +594,24 @@ def _count_sqlite_backtests() -> int:
 def _engine_declares_sizing(engine_name: str, parameters: dict[str, Any]) -> bool:
     """Whether the engine would size without ``config.risk_per_trade_pct``.
 
-    Mirrors the native engine's rule: only a positive ``fixed_risk_amount``
-    parameter (either spelling, resolved like ``_configured_risk_amount``)
-    counts — ``0.0``/absent is the documented "off" idiom, and unusable values
-    are config errors the engine names itself. ``risk_per_trade_pct`` inside
-    ``parameters`` is intentionally ignored by the engine (strategy parameters
-    must not rewrite engine risk policy), and the frozen engines size solely
-    from ``config.risk_per_trade_pct``, so neither declares sizing here.
+    Mirrors the native engine's rule via ``_configured_risk_amount``: only a
+    positive ``fixed_risk_amount`` counts — ``0.0``/absent is the documented
+    "off" idiom. ``risk_per_trade_pct`` inside ``parameters`` is intentionally
+    ignored by the engine (strategy parameters must not rewrite engine risk
+    policy), and the frozen engines size solely from
+    ``config.risk_per_trade_pct``, so neither declares sizing here.
     """
     if engine_name != "native":
         return False
-    raw = parameters.get("fixed_risk_amount")
-    if raw is None:
-        raw = parameters.get("Fixed_Risk_Amount")
-    if raw is None or isinstance(raw, bool):
-        return False
+    # Share the engine's own fixed-risk resolution (#170) so accepted
+    # spellings and validation can never drift apart; an unusable declared
+    # value is a config error the engine names itself at run time, so it
+    # counts as "no usable sizing" here and the 1% fallback still applies.
+    from runner.engine_pkg.trading_engine import _configured_risk_amount  # noqa: PLC2701
+
     try:
-        return float(raw) > 0
-    except (TypeError, ValueError, OverflowError):
+        return _configured_risk_amount(parameters) > 0
+    except ValueError:
         return False
 
 
@@ -765,7 +765,19 @@ def _restore_empty_run(
     resolved_backup_dir: Path, outcome: RegenerationOutcome
 ) -> RegenerationOutcome:
     """Put the previous corpus back when not a single strategy regenerated."""
-    restored_sqlite, restored_json = restore_backups(resolved_backup_dir, data_dir=DATA_DIR)
+    try:
+        restored_sqlite, restored_json = restore_backups(
+            resolved_backup_dir, data_dir=DATA_DIR
+        )
+    except Exception as exc:
+        # The purge already ran: never let a failed restore fail silently —
+        # name the kept backup so the corpus can be recovered by hand.
+        print(
+            "⛔ Corpus restore FAILED "
+            f"({exc}). The purge already ran — restore manually from the kept "
+            f"backup: {resolved_backup_dir}"
+        )
+        raise
     outcome.restored = True
     print(
         "⚠️  No strategy regenerated successfully — previous corpus restored from backup "
