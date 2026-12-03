@@ -108,6 +108,27 @@ def _dotenv_value(env_file: Path, key: str) -> str | None:
     return str(value) if value else None
 
 
+def _expand_user(raw: str) -> Path:
+    """Expand a leading ``~`` against the account's home, not ``$HOME``.
+
+    ``$HOME`` is sandboxed before a sandboxed child imports this module, so the
+    plain ``expanduser`` would resolve the host's ``DATA_DIR=~/data`` inside the
+    child's own sandbox - the guard would protect the sandbox and leave the real
+    store unguarded (#559). ``pwd`` names the account's real home on posix;
+    where it is unavailable the environment answer is the only one there is.
+    """
+    if raw == "~" or raw.startswith("~/"):
+        try:
+            import pwd
+
+            home = pwd.getpwuid(os.getuid()).pw_dir
+        except (ImportError, KeyError, OSError, AttributeError):
+            home = ""
+        if home:
+            return Path(home + raw[1:])
+    return Path(raw).expanduser()
+
+
 def _real_data_dirs() -> frozenset[Path]:
     """Every DATA_DIR a checkout run could resolve to outside the sandbox.
 
@@ -126,7 +147,7 @@ def _real_data_dirs() -> frozenset[Path]:
         except OSError:
             roots.add((main_root / "data").absolute())
     if raw:
-        configured = Path(raw).expanduser()
+        configured = _expand_user(raw)
         if not configured.is_absolute():
             configured = (main_root or PROJECT_ROOT) / configured
         try:
@@ -227,6 +248,11 @@ CHILD_SESSION_ROOT_ENV_VAR = "TP_TEST_SESSION_ROOT"
 CHILD_REPO_ROOT_ENV_VAR = "TP_TEST_REPO_ROOT"
 CHILD_NONCE_ENV_VAR = "TP_TEST_CHILD_NONCE"
 CHILD_NONCE_FILE_NAME = "child-nonce"
+#: The host's real DATA_DIRs, resolved by the parent before the child's HOME was
+#: sandboxed, handed to the child so its write guard protects the same roots
+#: (#559). Recomputing them in the child would expand ``DATA_DIR=~/data``
+#: against the sandbox HOME and guard the sandbox instead of the real store.
+REAL_DATA_DIRS_ENV_VAR = "TP_TEST_REAL_DATA_DIRS"
 #: The names ``sandboxed_env()`` applied as overrides for one child, so the child's own sweeps
 #: keep what the parent chose for it - and, because the marker must be genuine, a caller cannot
 #: use the name to push a variable past the top level's sweeps.
@@ -237,6 +263,7 @@ CHILD_MARKER_ENV_VARS = frozenset(
         CHILD_SESSION_ROOT_ENV_VAR,
         CHILD_REPO_ROOT_ENV_VAR,
         CHILD_NONCE_ENV_VAR,
+        REAL_DATA_DIRS_ENV_VAR,
         CHILD_ENV_OVERRIDES_ENV_VAR,
     }
 )
@@ -313,6 +340,17 @@ else:
     # holders are all waited on or killed.
     #
     _register_parent_only_session_cleanup()
+# A sandboxed child's real DATA_DIRs are the parent's, resolved before the child's HOME (and
+# its view of ``~``) was sandboxed: recomputing them here would expand the host's
+# ``DATA_DIR=~/data`` against the sandbox HOME, guard the child's own sandbox and leave the
+# real store unguarded (#559). The handoff is trusted only with genuine markers - a caller
+# can spell the variable, but not the nonce that proves ``sandboxed_env()`` built this env.
+if _child_markers_are_genuine(os.environ):
+    _handed_data_dirs = os.environ.get(REAL_DATA_DIRS_ENV_VAR)
+    if _handed_data_dirs:
+        _REAL_DATA_DIRS = frozenset(
+            Path(entry) for entry in _handed_data_dirs.split(os.pathsep) if entry
+        )
 TEST_DATA_DIR = _SESSION_ROOT / "data"
 TEST_LOG_DIR = _SESSION_ROOT / "logs"
 # Where a caller that names no accounts-env file resolves to. It deliberately does not exist: a
@@ -648,6 +686,10 @@ def sandboxed_env(
     else:
         env.pop("USERPROFILE", None)
     caller_pythonpath = overrides.pop("PYTHONPATH", None)
+    # The real-DATA_DIR handoff is derived state like the nonce, never a choice
+    # the naming test gets to make: an override here could only weaken the
+    # child's guard, so it is dropped rather than honoured.
+    overrides.pop(REAL_DATA_DIRS_ENV_VAR, None)
     pythonpath: list[str] = []
     if shares_sandbox:
         # The shim goes first, always: ``sitecustomize`` is the first one Python finds on
@@ -686,6 +728,9 @@ def sandboxed_env(
     env[CHILD_SESSION_ROOT_ENV_VAR] = str(_SESSION_ROOT)
     env[CHILD_REPO_ROOT_ENV_VAR] = str(PROJECT_ROOT)
     env[CHILD_NONCE_ENV_VAR] = _CHILD_NONCE
+    # The real DATA_DIRs as *this* process resolved them - in a child, the set it
+    # adopted from its own parent, so the roots propagate unchanged down the tree.
+    env[REAL_DATA_DIRS_ENV_VAR] = os.pathsep.join(str(root) for root in _REAL_DATA_DIRS)
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
         # of building its own. The xdist identity belongs to the worker xdist started, never

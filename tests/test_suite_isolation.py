@@ -678,6 +678,65 @@ def test_writes_under_tmp_path_are_not_refused(tmp_path: Path) -> None:
     assert probe.read_text() == "{}"
 
 
+def test_a_sandboxed_child_guards_the_real_data_dir_not_its_own_sandbox(
+    tmp_path: Path,
+) -> None:
+    """#559: the child's HOME is the sandbox, so the host's ``DATA_DIR=~/data``
+    must not re-resolve inside it.
+
+    Before the fix the child recomputed the real roots with its sandboxed
+    ``HOME``: ``~/data`` expanded to the child's own ``tmp_path/data``, the
+    guard refused the child's sandboxed DATA_DIR writes (the golden CLI
+    failure), and the host's real store was left unguarded in the child.
+    The roots are resolved once in the parent and handed over, so the child
+    guards exactly the same set - and may still write under its own DATA_DIR.
+    """
+    data_dir = tmp_path / "data"
+    probe = (
+        "import os\n"
+        "import uuid\n"
+        "from pathlib import Path\n"
+        "import tp_test_conftest as conftest\n"
+        # The regression itself: a write under the child's own DATA_DIR must
+        # not be refused as 'inside the real DATA_DIR'.
+        "target = Path(os.environ['DATA_DIR']) / 'child-writes-here'\n"
+        "target.mkdir(parents=True)\n"
+        "(target / 'f').write_text('ok')\n"
+        # The handoff: the child guards the parent's roots verbatim, so the
+        # real store stays protected without the child ever resolving '~'. A
+        # write into any of them must still be refused; if one ever is not,
+        # the probe file is removed again before the child fails the test.
+        "roots = sorted(str(p) for p in conftest._REAL_DATA_DIRS)\n"
+        "for root in roots:\n"
+        "    attempt = Path(root) / f'pytest-child-probe-{uuid.uuid4().hex}'\n"
+        "    try:\n"
+        "        attempt.write_text('{}')\n"
+        "    except conftest.SuiteHermeticityViolation:\n"
+        "        pass\n"
+        "    else:\n"
+        "        try:\n"
+        "            attempt.unlink()\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "        raise SystemExit(f'child wrote into real DATA_DIR root {root}')\n"
+        "print(os.pathsep.join(roots))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(_PROJECT_ROOT),
+        env=sandboxed_env(DATA_DIR=str(data_dir), HOME=str(tmp_path)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    child_roots = frozenset(
+        Path(entry) for entry in completed.stdout.strip().splitlines()[-1].split(os.pathsep)
+    )
+    assert child_roots == suite_conftest._REAL_DATA_DIRS
+
+
 # --- the integration suite must not discover over HTTP while importing ------------------------ #
 
 
