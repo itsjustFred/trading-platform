@@ -1311,6 +1311,31 @@ def _hedged_reconciliation_flags(monkeypatch) -> list[dict[str, Any]]:
     return flags
 
 
+def _unresolved_grace_clock() -> list[float]:
+    """Install a manually advanced clock on the daemon's flag grace (#422).
+
+    Returns the mutable ``[now]`` so a test can fast-forward past the
+    60 s / 2-observation window between ``prepare_exit_intent_order`` calls.
+    """
+    from live_runner.ledger.flag_grace import UnresolvedFlagGrace
+    from live_runner.runtime import current_runtime
+
+    now = [1_000.0]
+    current_runtime().unresolved_flag_grace = UnresolvedFlagGrace(
+        clock=lambda: now[0]
+    )
+    return now
+
+
+def _lot_position_unresolved_alerts(caplog) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.levelno == logging.ERROR
+        and getattr(record, "data", {}).get("alert") == "lot_position_unresolved"
+    ]
+
+
 def _prepare_hedged_exit(
     monkeypatch,
     adapter: _HedgedAdapter,
@@ -1353,15 +1378,19 @@ def _prepare_hedged_exit(
 
 
 def test_hedged_exit_whose_position_vanished_never_takes_a_siblings_row(
-    monkeypatch,
+    monkeypatch, live_runner_logs
 ):
-    """#422 NEW-1: A's ledger still holds the lot but its broker position is
+    """#422 NEW-1/B1: A's ledger still holds the lot but its broker position is
     gone, and B holds the only position on the symbol. The targeted exit
-    resolves to nothing, so it must be ignored and flagged - never sized
-    off B's row and never pinned to B's ``positionId``."""
-    from live_runner.exit_signals import NothingToExitError
+    resolves to nothing, so it is refused with an ERROR alert and recorded
+    as a refused exit - never sized off B's row and never pinned to B's
+    ``positionId``. The durable flag waits out the unresolved grace so a
+    close still in flight to the ledger cannot halt the account on a
+    race-window blip."""
+    from live_runner.exit_signals import LotPositionUnresolvedError
 
     flags = _hedged_reconciliation_flags(monkeypatch)
+    now = _unresolved_grace_clock()
     deployment = _deployment()
     deployment_id = str(deployment.id)
     adapter = _HedgedAdapter(
@@ -1371,7 +1400,25 @@ def test_hedged_exit_whose_position_vanished_never_takes_a_siblings_row(
     signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
     lots = [_lot("entry-a", qty=2.0)]
 
-    with pytest.raises(NothingToExitError):
+    with pytest.raises(LotPositionUnresolvedError):
+        _prepare_hedged_exit(
+            monkeypatch,
+            adapter,
+            deployment,
+            signal,
+            ledgers={deployment_id: 2.0, "dep-b": 3.0},
+            lots=lots,
+        )
+
+    alerts = _lot_position_unresolved_alerts(live_runner_logs)
+    assert len(alerts) == 1
+    assert alerts[0].data["target_signal_id"] == "entry-a"
+    assert alerts[0].data["deployment_id"] == deployment_id
+    # First observation: blocked and alerted, but no durable flag yet.
+    assert flags == []
+
+    now[0] += 60.0
+    with pytest.raises(LotPositionUnresolvedError):
         _prepare_hedged_exit(
             monkeypatch,
             adapter,
@@ -1385,13 +1432,74 @@ def test_hedged_exit_whose_position_vanished_never_takes_a_siblings_row(
     assert flags[0]["symbol"] == "EURUSD"
 
 
-def test_hedged_untargeted_exit_never_falls_back_to_the_single_symbol_row(
+def test_hedged_targeted_unresolved_flag_waits_for_a_sustained_condition(
     monkeypatch,
 ):
-    """#422 NEW-1: an untargeted exit on a hedging book cannot prove which
-    position is its own, so even a single broker row on the symbol is not
-    enough - it may be a sibling deployment's."""
-    from live_runner.exit_signals import NothingToExitError
+    """#422 S2: a second observation inside the grace still writes nothing,
+    and an episode that resolves inside the grace restarts counting - the
+    flag needs the condition to persist, not merely to recur."""
+    from live_runner.exit_signals import LotPositionUnresolvedError
+
+    flags = _hedged_reconciliation_flags(monkeypatch)
+    now = _unresolved_grace_clock()
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    positions = [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}]
+    # Lot residual and ledgers agree with the broker row so the resolved
+    # mid-episode run exits cleanly without an unrelated mismatch flag.
+    lots = [_lot("entry-a", qty=3.0)]
+    ledgers = {deployment_id: 3.0}
+    signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
+
+    unresolved = _HedgedAdapter(positions, resolved_position_id=None)
+    resolved = _HedgedAdapter(positions, resolved_position_id=11)
+
+    with pytest.raises(LotPositionUnresolvedError):
+        _prepare_hedged_exit(
+            monkeypatch, unresolved, deployment, signal,
+            ledgers=ledgers, lots=lots,
+        )
+    # A second observation 10 s later is still inside the grace.
+    now[0] += 10.0
+    with pytest.raises(LotPositionUnresolvedError):
+        _prepare_hedged_exit(
+            monkeypatch, unresolved, deployment, signal,
+            ledgers=ledgers, lots=lots,
+        )
+    assert flags == []
+
+    # The lot resolves (its position is found again) 20 s later: the episode
+    # ends, so the next unresolved run must earn the whole grace anew.
+    now[0] += 20.0
+    _prepare_hedged_exit(
+        monkeypatch, resolved, deployment, signal,
+        ledgers=ledgers, lots=lots,
+    )
+    now[0] += 30.0
+    with pytest.raises(LotPositionUnresolvedError):
+        _prepare_hedged_exit(
+            monkeypatch, unresolved, deployment, signal,
+            ledgers=ledgers, lots=lots,
+        )
+    assert flags == []
+
+    now[0] += 60.0
+    with pytest.raises(LotPositionUnresolvedError):
+        _prepare_hedged_exit(
+            monkeypatch, unresolved, deployment, signal,
+            ledgers=ledgers, lots=lots,
+        )
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+
+
+def test_hedged_untargeted_exit_never_falls_back_to_the_single_symbol_row(
+    monkeypatch, live_runner_logs
+):
+    """#422 NEW-1/S1: an untargeted exit on a hedging book cannot prove which
+    position is its own - with no single open lot to self-target it is
+    refused with an ERROR alert but writes NO durable flag: "unproven" is
+    not "proven mismatched"."""
+    from live_runner.exit_signals import LotPositionUnresolvedError
 
     flags = _hedged_reconciliation_flags(monkeypatch)
     deployment = _deployment()
@@ -1400,25 +1508,126 @@ def test_hedged_untargeted_exit_never_falls_back_to_the_single_symbol_row(
         [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}]
     )
     signal = _exit_only_sell(deployment_id)
+    ledgers = {deployment_id: 2.0, "dep-b": 3.0}
 
-    with pytest.raises(NothingToExitError):
+    # Repeated observations still never flag: the untargeted refusal is
+    # "unproven", not "proven mismatched".
+    for _ in range(2):
+        with pytest.raises(LotPositionUnresolvedError):
+            _prepare_hedged_exit(
+                monkeypatch,
+                adapter,
+                deployment,
+                signal,
+                ledgers=ledgers,
+            )
+
+    alerts = _lot_position_unresolved_alerts(live_runner_logs)
+    assert len(alerts) == 2
+    assert all(alert.data["target_signal_id"] is None for alert in alerts)
+    assert flags == []
+
+
+def test_hedged_untargeted_exit_self_targets_the_single_open_lot(monkeypatch):
+    """#422 S1: an untargeted exit on a hedging book whose deployment has
+    exactly one open lot is pinned by the daemon itself - the same target
+    the runner would have stamped - so the common lone-lot case does not
+    depend on the runner's lot read."""
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [{"symbol": "EURUSD", "qty": 2.0, "position_id": 10}],
+        resolved_position_id=10,
+    )
+    signal = _exit_only_sell(deployment_id)
+    lots = [_lot("entry-a", qty=2.0)]
+
+    prepared, qty = _prepare_hedged_exit(
+        monkeypatch,
+        adapter,
+        deployment,
+        signal,
+        ledgers={deployment_id: 2.0},
+        lots=lots,
+    )
+
+    assert qty == pytest.approx(2.0)
+    assert prepared.action == "sell"
+    assert prepared.metadata["position_id"] == 10
+    assert prepared.metadata["exit_target_signal_id"] == "entry-a"
+
+
+def test_hedged_untargeted_exit_with_two_open_lots_is_refused(
+    monkeypatch, live_runner_logs
+):
+    """#422 S1: two open lots mean the daemon cannot pick the exit's own
+    position - the untargeted exit is refused with the ERROR alert and no
+    durable flag."""
+    from live_runner.exit_signals import LotPositionUnresolvedError
+
+    flags = _hedged_reconciliation_flags(monkeypatch)
+    deployment = _deployment()
+    deployment_id = str(deployment.id)
+    adapter = _HedgedAdapter(
+        [
+            {"symbol": "EURUSD", "qty": 2.0, "position_id": 10},
+            {"symbol": "EURUSD", "qty": 3.0, "position_id": 11},
+        ]
+    )
+    signal = _exit_only_sell(deployment_id)
+    lots = [_lot("entry-a", qty=2.0), _lot("entry-b", qty=3.0)]
+
+    with pytest.raises(LotPositionUnresolvedError):
         _prepare_hedged_exit(
             monkeypatch,
             adapter,
             deployment,
             signal,
-            ledgers={deployment_id: 2.0, "dep-b": 3.0},
+            ledgers={deployment_id: 5.0},
+            lots=lots,
         )
 
-    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+    assert len(_lot_position_unresolved_alerts(live_runner_logs)) == 1
+    assert flags == []
+
+
+def test_exit_with_raising_account_type_keeps_untargeted_sizing(monkeypatch):
+    """#422 S3: an ``account_type()`` that raises is unproven, not hedging -
+    the untargeted exit keeps the netted single-row sizing and the
+    single-row ``position_id`` stamp, exactly like an adapter with no
+    ``account_type`` at all."""
+    from live_runner.daemon import prepare_order_with_risk
+
+    class _Adapter:
+        async def account_type(self):
+            raise RuntimeError("account type endpoint down")
+
+        async def get_positions(self):
+            return [{"symbol": "EURUSD", "qty": 2.0, "position_id": 10}]
+
+        async def working_order_ids(self):
+            return set()
+
+    deployment = _deployment()
+    _patch_exit_ledger(monkeypatch, deployment, 2.0)
+    signal = _exit_only_sell(str(deployment.id))
+
+    prepared, qty = asyncio.run(
+        prepare_order_with_risk(_Adapter(), deployment, signal)
+    )
+
+    assert qty == pytest.approx(2.0)
+    assert prepared.action == "sell"
+    assert prepared.metadata["position_id"] == 10
 
 
 def test_hedged_exit_with_nothing_of_its_own_is_ignored_without_a_flag(
-    monkeypatch,
+    monkeypatch, live_runner_logs
 ):
     """Control: a flat deployment's exit on a hedged book is the ordinary
-    nothing-to-close ignore - no reconciliation flag for a non-event."""
-    from live_runner.exit_signals import NothingToExitError
+    nothing-to-close ignore - a plain ``NothingToExitError``, no ERROR
+    alert and no reconciliation flag for a non-event."""
+    from live_runner.exit_signals import LotPositionUnresolvedError, NothingToExitError
 
     flags = _hedged_reconciliation_flags(monkeypatch)
     deployment = _deployment()
@@ -1428,7 +1637,7 @@ def test_hedged_exit_with_nothing_of_its_own_is_ignored_without_a_flag(
     )
     signal = _exit_only_sell(deployment_id)
 
-    with pytest.raises(NothingToExitError):
+    with pytest.raises(NothingToExitError) as raised:
         _prepare_hedged_exit(
             monkeypatch,
             adapter,
@@ -1437,6 +1646,8 @@ def test_hedged_exit_with_nothing_of_its_own_is_ignored_without_a_flag(
             ledgers={deployment_id: 0.0, "dep-b": 3.0},
         )
 
+    assert not isinstance(raised.value, LotPositionUnresolvedError)
+    assert _lot_position_unresolved_alerts(live_runner_logs) == []
     assert flags == []
 
 

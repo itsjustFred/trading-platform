@@ -145,6 +145,7 @@ from live_runner.exit_signals import (
     SIGNAL_INTENT_EXIT,
     exit_intent_metadata,
 )
+from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.promotion import (
     STRATEGY_PARAMETERS_KEY,
     deployment_signal_processor_name,
@@ -637,6 +638,14 @@ class InternalStrategyRunner:
         self._calendars: dict[tuple[str, str], venue_calendar.VenueCalendar | None] = {}
         # Throttled one-shot logs: (key, category) already reported.
         self._reported: set[tuple[str, str]] = set()
+        # Grace before a proven lot/position mismatch may write its durable
+        # flag (#422): entries stay blocked from the first observation, the
+        # flag waits out the passes-and-seconds window so a broker close
+        # still in flight to the ledger cannot halt the account. Keys are
+        # ``(deployment_id, SYMBOL)``.
+        self._lot_map_grace: UnresolvedFlagGrace[tuple[str, str]] = (
+            UnresolvedFlagGrace()
+        )
 
     # ── strategy resolution ──────────────────────────────────────────────
 
@@ -1026,9 +1035,14 @@ class InternalStrategyRunner:
             for symbol, lots in open_lots.items()
             if lots and (len(lots) > 1 or str(symbol).upper() in shared)
         }
-        if not pending:
-            return False
         deployment_id = str(deployment.id)
+        if not pending:
+            # Nothing watched this pass: any mismatch episode tracked for
+            # this deployment is over (its lots closed or went single).
+            self._lot_map_grace.discard_where(
+                lambda key: key[0] == deployment_id
+            )
+            return False
         get_positions = getattr(adapter, "get_positions", None)
         if not callable(get_positions):
             self._report_once(
@@ -1057,6 +1071,7 @@ class InternalStrategyRunner:
             )
             return True
         blocked = False
+        unresolved_symbols: set[str] = set()
         for symbol, lots in pending.items():
             resolved: dict[str, int] = {}
             unresolved: list[str] = []
@@ -1116,39 +1131,53 @@ class InternalStrategyRunner:
             mismatch = "; ".join(reasons) if reasons else None
             if mismatch is None:
                 continue
+            unresolved_symbols.add(symbol)
+            blocked = True
             marker = (deployment_id, f"lot_position_map_mismatch:{symbol}")
-            if marker not in self._reported:
-                self._reported.add(marker)
-                await asyncio.to_thread(
-                    flag_live_ledger_reconciliation,
-                    account_id=str(deployment.account_id),
-                    symbol=symbol,
-                    cause="lot_position_map_mismatch",
-                    detail={
+            # #422: entries stay blocked from the first proven observation,
+            # but the durable flag - which carries no deal_id and so no
+            # booked close can ever supersede - waits out the grace so a
+            # broker close still in flight to the ledger cannot halt the
+            # account's entries on a race-window blip.
+            if not self._lot_map_grace.observe((deployment_id, symbol)):
+                continue
+            if marker in self._reported:
+                continue
+            self._reported.add(marker)
+            await asyncio.to_thread(
+                flag_live_ledger_reconciliation,
+                account_id=str(deployment.account_id),
+                symbol=symbol,
+                cause="lot_position_map_mismatch",
+                detail={
+                    "deployment_id": deployment_id,
+                    "resolved_lots": sorted(resolved),
+                    "unresolved_lots": sorted(unresolved),
+                    "reason": mismatch,
+                },
+            )
+            logger.error(
+                "ALERT: internal deployment open lots do not map 1:1 "
+                "onto the symbol's broker positions; a broker-side "
+                "close was likely consumed from the wrong lot. Entries "
+                "are disabled until the ledgers are reconciled",
+                extra={
+                    "data": {
+                        "alert": "lot_position_map_mismatch",
+                        "account_id": str(deployment.account_id),
                         "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "reason": mismatch,
                         "resolved_lots": sorted(resolved),
                         "unresolved_lots": sorted(unresolved),
-                        "reason": mismatch,
-                    },
-                )
-                logger.error(
-                    "ALERT: internal deployment open lots do not map 1:1 "
-                    "onto the symbol's broker positions; a broker-side "
-                    "close was likely consumed from the wrong lot. Entries "
-                    "are disabled until the ledgers are reconciled",
-                    extra={
-                        "data": {
-                            "alert": "lot_position_map_mismatch",
-                            "account_id": str(deployment.account_id),
-                            "deployment_id": deployment_id,
-                            "symbol": symbol,
-                            "reason": mismatch,
-                            "resolved_lots": sorted(resolved),
-                            "unresolved_lots": sorted(unresolved),
-                        }
-                    },
-                )
-            blocked = True
+                    }
+                },
+            )
+        # Symbols that resolved (or could not be proven) this pass end their
+        # grace episode; only the still-mismatched ones keep counting.
+        self._lot_map_grace.discard_where(
+            lambda key: key[0] == deployment_id and key[1] not in unresolved_symbols
+        )
         return blocked
 
     def _symbol_calendar(

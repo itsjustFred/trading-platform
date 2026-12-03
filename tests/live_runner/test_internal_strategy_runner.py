@@ -3000,18 +3000,35 @@ def _two_symbol_lot_setup(
     return flags
 
 
+def _lot_map_grace_clock(runner: InternalStrategyRunner) -> list[float]:
+    """Swap the runner's durable-flag grace for a manually advanced clock.
+
+    Returns the mutable ``[now]`` so a test can fast-forward past the
+    60 s / 2-observation window between ``run_once`` passes (#422 S2).
+    """
+    from live_runner.ledger.flag_grace import UnresolvedFlagGrace
+
+    now = [1_000.0]
+    runner._lot_map_grace = UnresolvedFlagGrace(clock=lambda: now[0])
+    return now
+
+
 def test_lot_position_map_mismatch_disables_entries_and_flags_reconciliation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#382 orphan guard: a ledger-open lot with no broker position (the
     shape an unattributed close consumed from the wrong lot leaves) fails
-    the deployment's entries closed and raises the reconciliation flag."""
+    the deployment's entries closed from the first observation; the
+    durable reconciliation flag waits out the unresolved grace (#422 S2)
+    so a broker close still in flight to the ledger cannot halt the
+    account on a race-window blip."""
     flags = _two_symbol_lot_setup(
         monkeypatch, {"N1": ["entry-a", "entry-b"]}
     )
     path = _strategy_file(tmp_path, META)
     sent, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
     deployment = _deployment(
         symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
     )
@@ -3021,6 +3038,16 @@ def test_lot_position_map_mismatch_disables_entries_and_flags_reconciliation(
     asyncio.run(
         runner.run_once(
             [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert sent == []
+    assert flags == []
+
+    now[0] += 60.0
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=85)
         )
     )
 
@@ -3063,13 +3090,15 @@ def test_lot_position_map_duplicate_position_is_a_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two lots resolving to the same broker position cannot both be right -
-    on a hedging book each entry is its own position."""
+    on a hedging book each entry is its own position. Entries block on the
+    first observation; the flag waits out the grace."""
     flags = _two_symbol_lot_setup(
         monkeypatch, {"N1": ["entry-a", "entry-b"]}
     )
     path = _strategy_file(tmp_path, META)
     sent, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
     deployment = _deployment(
         symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
     )
@@ -3082,7 +3111,15 @@ def test_lot_position_map_duplicate_position_is_a_mismatch(
             [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
         )
     )
+    assert sent == []
+    assert flags == []
 
+    now[0] += 60.0
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=85)
+        )
+    )
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
@@ -3180,12 +3217,14 @@ def test_hedged_shared_symbol_single_lot_map_is_guarded(
     """#422 NEW-3: on a shared hedged symbol even ONE open lot must map onto
     a broker position - a vanished position must not slip through just
     because the deployment holds a single lot while a sibling also trades
-    the symbol."""
+    the symbol. Entries block on the first observation; the durable flag
+    waits out the unresolved grace (#422 S2)."""
     deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
     deployment_b = _deployment(symbols=["N1"], status="PAUSED")
     flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
     path = _strategy_file(tmp_path, META)
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
     # entry-a resolves to no open position: proven mismatch.
     adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
 
@@ -3198,9 +3237,86 @@ def test_hedged_shared_symbol_single_lot_map_is_guarded(
     )
 
     assert sent == []
+    assert flags == []
+
+    now[0] += 60.0
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=85),
+        )
+    )
+
+    assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
     assert flags[0]["symbol"] == "N1"
     assert (str(deployment_a.id), "lot_position_map_mismatch:N1") in runner._reported
+
+
+def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 S2: the race the grace exists for - a broker close whose deal is
+    still in flight to the ledger. The lot resolves again inside the grace,
+    so entries unblock and no durable flag is ever written; a later
+    mismatch starts the grace over."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    deployment_b = _deployment(symbols=["N1"], status="PAUSED")
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+    assert sent == []
+    assert flags == []
+
+    # The close deal lands before the grace elapses: the lot maps again,
+    # entries flow, and the episode is forgotten. The feed advances one bar
+    # so the entry is not suppressed as already acted on.
+    adapter._mapping = {"entry-a": 55}
+    adapter.frame = _bars(last_open=BASE + timedelta(seconds=60))
+    now[0] += 30.0
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=130),
+        )
+    )
+    assert flags == []
+    assert len(sent) == 1
+    assert sent[0][1].symbol == "N1"
+
+    # A fresh mismatch must earn the whole grace again.
+    adapter._mapping = {}
+    now[0] += 30.0
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=145),
+        )
+    )
+    assert flags == []
+
+    now[0] += 60.0
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=160),
+        )
+    )
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
 
 def test_hedged_unshared_symbol_single_lot_map_is_not_guarded(
@@ -3234,13 +3350,66 @@ def test_netted_shared_symbol_single_lot_map_is_not_guarded(
 ) -> None:
     """Control: the shared-symbol extension is hedged-only - on a netted or
     unproven book a single lot keeps the #382 skip (a netted position is
-    shared by design and resolves to no exclusive pin anyway)."""
-    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    shared by design and resolves to no exclusive pin anyway). N2's two
+    open lots make the guard itself run, so the empty N1 resolver calls
+    prove the skip is deliberate, not a guard that never fired."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    deployment_a = _deployment(
+        symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
+    )
     deployment_b = _deployment(symbols=["N1"], status="PAUSED")
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    # Reach the guard: N2 carries two open lots (guarded on every book),
+    # while N1's shared single lot must stay skipped on a netted account.
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_entry_counts_by_symbol",
+        lambda deployment_id, working_order_ids=None, broker_held_symbols=None: {
+            "N1": 1,
+            "N2": 2,
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_position_lots",
+        _symbol_lots({"N1": ["entry-a"], "N2": ["entry-x", "entry-y"]}),
+    )
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    adapter = _PositionMappingAdapter(
+        mapping={"entry-x": 55, "entry-y": 56}, acct_type="netted"
+    )
+
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    # The guard ran - it resolved N2's lots - and never touched N1's.
+    assert adapter.resolver_calls == [("N2", "entry-x"), ("N2", "entry-y")]
+    assert flags == []
+    assert len(sent) == 1
+    assert sent[0][1].symbol == "N1"
+
+
+def test_stopped_enforced_deployment_is_not_a_shared_symbol_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 S3: a STOPPED deployment whose enforcement sweep is stamped done
+    can hold nothing at the broker, so it does not make N1 shared - the
+    single lot keeps the #382 skip even on a hedging book."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    deployment_b = _deployment(symbols=["N1"], status="STOPPED").model_copy(
+        update={"stopped_enforced_at": datetime.now(timezone.utc)}
+    )
     flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
     path = _strategy_file(tmp_path, META)
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
-    adapter = _PositionMappingAdapter(mapping={}, acct_type="netted")
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
 
     asyncio.run(
         runner.run_once(
@@ -3254,6 +3423,44 @@ def test_netted_shared_symbol_single_lot_map_is_not_guarded(
     assert flags == []
     assert len(sent) == 1
     assert sent[0][1].symbol == "N1"
+
+
+def test_stopped_unenforced_deployment_is_a_shared_symbol_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 S3: a STOPPED deployment whose sweep has NOT run may still hold
+    the symbol at the broker, so it counts as a sibling: the single lot is
+    guarded and flags once the unresolved grace elapses."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    deployment_b = _deployment(symbols=["N1"], status="STOPPED")
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert sent == []
+    assert flags == []
+
+    now[0] += 60.0
+    asyncio.run(
+        runner.run_once(
+            [deployment_a, deployment_b],
+            {"acct-1": adapter},
+            now=BASE + timedelta(seconds=85),
+        )
+    )
+
+    assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
 
 def test_retired_discord_deployments_are_never_evaluated(tmp_path: Path) -> None:
