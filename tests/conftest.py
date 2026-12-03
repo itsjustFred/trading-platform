@@ -514,6 +514,7 @@ _SANDBOX_ENV_ALLOWLIST = frozenset(
         "COMSPEC",
         "DATA_DIR",
         "DIFFERENTIAL_REAL_SLICE_CSV",
+        "FAIL_ON_MISSING_DATA",
         "LANG",
         "LANGUAGE",
         "LOG_DIR",

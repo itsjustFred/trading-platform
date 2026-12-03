@@ -213,6 +213,29 @@ def test_regenerate_write_records_reason_in_golden(
         "reason": "re-baseline after data fix",
         "date": "2026-01-09",
     }
+    # The same reason with moved content is a new re-baseline: the date
+    # must reflect today, not the earlier stamp.
+    _freeze_clock(monkeypatch, "2026-02-01")
+
+    def _moved(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["job"]["initial_capital"] = 200000.0
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _moved)
+    assert (
+        gen.regenerate(
+            data_root=tmp_path,
+            check=False,
+            reason="re-baseline after data fix",
+        )
+        == 0
+    )
+    payload = json.loads(golden_path.read_text(encoding="utf-8"))
+    assert payload["regenerated"] == {
+        "reason": "re-baseline after data fix",
+        "date": "2026-02-01",
+    }
 
 
 def test_regenerate_check_needs_no_reason(

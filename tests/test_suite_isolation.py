@@ -1381,6 +1381,9 @@ def test_the_documented_test_opt_ins_are_on_the_allowlist() -> None:
         "DIFFERENTIAL_REAL_SLICE_CSV",  # CI's differential slice cache
         "REQUIRE_REAL_DATA_SLICE",  # CI turns a missing slice into a failure
         "PLAYWRIGHT_BROWSERS_PATH",  # a browser install outside the sandbox HOME
+        # ohlcv-data-tests.yml: turns the strategies dataset gate's skips
+        # into failures for the native-golden step.
+        "FAIL_ON_MISSING_DATA",
     )
     for name in opt_ins:
         assert suite_conftest._is_allowlisted_env(name), (

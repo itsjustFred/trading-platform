@@ -51,7 +51,12 @@ def _data_root() -> Path:
 
 
 def test_data_root_skips_without_dataset(monkeypatch: pytest.MonkeyPatch) -> None:
+    import conftest as strategies_gate
+
     monkeypatch.delenv(TEST_OHLCV_DIR_ENV, raising=False)
+    # Pin the lenient branch: the strict CI step exports
+    # FAIL_ON_MISSING_DATA=1, under which the gate fails instead of skipping.
+    monkeypatch.setattr(strategies_gate, "FAIL_ON_MISSING_DATA", False)
     with pytest.raises(pytest.skip.Exception, match="no local OHLCV dataset"):
         _data_root()
 

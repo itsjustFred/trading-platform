@@ -95,6 +95,28 @@ def test_ohlcv_golden_modules_are_strict_gated() -> None:
             "it would run without FAIL_ON_MISSING_DATA=1"
         )
 
+    # And a dedicated step must actually execute each module under the
+    # strict flag: --ignore plus --also-money-path alone would stay green
+    # while the goldens ran nowhere with data.
+    steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+    ]
+    for stem in stems:
+        target = f"tests/strategies/{stem}.py"
+        strict_steps = [
+            step
+            for step in steps
+            if target in str(step.get("run", ""))
+            and "FAIL_ON_MISSING_DATA" in str(step.get("env", {}))
+        ]
+        assert strict_steps, (
+            f"no workflow step runs {target} with "
+            "FAIL_ON_MISSING_DATA set: the golden would never execute "
+            "against the synced dataset"
+        )
+
 
 def test_ci_cancels_only_superseded_pr_runs() -> None:
     workflow = _workflow("ci.yml")

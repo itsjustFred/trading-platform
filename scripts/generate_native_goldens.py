@@ -325,10 +325,17 @@ def regenerate(
         )
         old_text = path.read_text(encoding="utf-8")
         if not check:
-            previous = json.loads(old_text).get("regenerated")
+            old_payload = json.loads(old_text)
+            previous = old_payload.get("regenerated")
             previous = previous if isinstance(previous, dict) else {}
+            content_unchanged = {
+                k: v for k, v in new_payload.items() if k != "regenerated"
+            } == {
+                k: v for k, v in old_payload.items() if k != "regenerated"
+            }
             keep_date = (
-                previous.get("reason") == reason
+                content_unchanged
+                and previous.get("reason") == reason
                 and isinstance(previous.get("date"), str)
             )
             new_payload["regenerated"] = {
