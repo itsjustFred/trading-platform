@@ -426,7 +426,8 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   later. The gap bound is deliberately generous
   (`live_runner/internal_strategy_runner.py::_LOT_MAP_GRACE_MAX_GAP_SECONDS`,
   300 s) so slow runner passes cannot starve the flag; only an
-  unobserved stretch beyond it (no open lots, a stalled pass) restarts
+  unobserved stretch beyond it (no open lots, a stalled pass, or a
+  broker read outage longer than the bound) restarts
   the episode - logged as a warning - while a pass whose broker read
   fails neither advances nor resets it — entries stay blocked either
   way.

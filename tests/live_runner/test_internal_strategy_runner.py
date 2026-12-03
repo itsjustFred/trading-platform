@@ -3367,8 +3367,9 @@ def test_lot_position_map_flag_survives_slow_runner_passes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#551: the gap bound is generous enough that slow ``run_once`` passes
-    cannot starve the flag - observations 50 s apart still count toward one
-    episode, and the flag lands once 60 s of wall time has passed."""
+    cannot starve the flag - observations 90 s apart are beyond main's
+    4-tick (60 s) bound but inside the new one, so they still count toward
+    one episode and the flag lands once 60 s of wall time has passed."""
     runner, adapter, now, flags, sent, deployment = _proven_mismatch_guard_rig(
         tmp_path, monkeypatch
     )
@@ -3378,15 +3379,17 @@ def test_lot_position_map_flag_survives_slow_runner_passes(
     assert sent == []
     assert flags == []
 
-    # Two more proven mismatches 50 s apart: the second is still inside the
-    # 60 s window, the third spans it.
-    now[0] += 50.0
-    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=120))
+    # Two more proven mismatches 90 s apart: each gap is beyond the old
+    # 60 s bound but inside the new one, and the second observation
+    # already spans the 60 s grace window.
+    now[0] += 90.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=160))
     assert sent == []
-    assert flags == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
-    now[0] += 50.0
-    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=170))
+    # A further slow pass keeps the same episode: still exactly one flag.
+    now[0] += 90.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=250))
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 

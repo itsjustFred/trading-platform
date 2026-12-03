@@ -48,13 +48,13 @@ _RUNTIME: DaemonRuntime | None = None
 # Guards the check-then-set in ``ensure_runtime``.
 _RUNTIME_LOCK = threading.Lock()
 
-#: Floor for the daemon grace's observation-gap bound (#551): one week of
-#: market-closure slack - weekends and holiday closures on session-based
-#: feeds - so a persistent condition observed on consecutive bars is never
-#: reset. Callers pass a per-observation bound of one signal-timeframe bar
-#: plus this margin; the instance bound is the floor that keeps the grace
+#: Market-closure slack - weekends and holiday closures on session-based
+#: feeds - added to a per-observation gap bound (#551): one week is enough
+#: that a persistent condition observed on consecutive bars is never reset.
+#: Callers pass a per-observation bound of one signal-timeframe bar plus
+#: this margin; the instance bound is the fallback that keeps the grace
 #: bounded even if a call site omits the override.
-_LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS = 7 * 24 * 60 * 60
+LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS = 7 * 24 * 60 * 60
 
 
 class DaemonRuntime:
@@ -89,11 +89,12 @@ class DaemonRuntime:
         # per-bar spacing never resets the episode, but a refusal gone
         # stale by far more than a bar does - the 2nd refused bar at least
         # 60 s after the first flags. The instance bound is the market
-        # margin alone, a floor for any call site that omits the override.
+        # margin alone, the fallback for any call site that omits the
+        # override.
         self.unresolved_flag_grace: UnresolvedFlagGrace[
             tuple[str, str, str, str]
         ] = UnresolvedFlagGrace(
-            max_gap_seconds=_LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS
+            max_gap_seconds=LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS
         )
 
     # -- cTrader auth block ----------------------------------------------------

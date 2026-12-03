@@ -1620,13 +1620,14 @@ def test_hedged_targeted_unresolved_flags_across_a_market_closure_gap(
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
-def test_daemon_unresolved_grace_floor_restarts_a_stale_gap():
+def test_daemon_unresolved_grace_fallback_restarts_a_stale_gap():
     """#551: the runtime grace's instance bound - the market-closure margin
-    - is the floor for any ``observe`` call that omits the per-observation
-    override. A gap beyond it restarts the episode even with no override
-    passed, so a stale first observation cannot pair with a fresh one."""
+    - is the fallback for any ``observe`` call that omits the
+    per-observation override. A gap beyond it restarts the episode even
+    with no override passed, so a stale first observation cannot pair
+    with a fresh one."""
     from live_runner.runtime import (
-        _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
+        LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
         current_runtime,
     )
 
@@ -1636,8 +1637,8 @@ def test_daemon_unresolved_grace_floor_restarts_a_stale_gap():
 
     assert grace.observe(key) is False
 
-    now[0] += _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + 1.0
-    # Beyond the floor this observation is a first pass again, not a
+    now[0] += LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + 1.0
+    # Beyond the fallback this observation is a first pass again, not a
     # flag-eligible continuation.
     assert grace.observe(key) is False
 
@@ -1647,13 +1648,14 @@ def test_daemon_unresolved_grace_floor_restarts_a_stale_gap():
 
 def test_lot_unresolved_gap_bound_is_finite_for_every_execution_timeframe():
     """#551: the daemon's per-observation gap bound must never collapse to
-    the instance floor for a recognised execution timeframe - every label
-    in ``VALID_TIMEFRAMES`` yields a finite bound - while a store-only
-    label like ``mn1`` (unknown cadence) disables the reset entirely."""
+    the instance fallback for a recognised execution timeframe - every
+    label in ``VALID_TIMEFRAMES`` yields a finite bound - while a
+    store-only label like ``mn1`` (unknown cadence) disables the reset
+    entirely."""
     import math
 
     from live_runner.daemon import _lot_unresolved_gap_bound_seconds
-    from live_runner.runtime import _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS
+    from live_runner.runtime import LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS
     from shared.models import VALID_TIMEFRAMES
 
     deployment = _deployment()
@@ -1662,7 +1664,7 @@ def test_lot_unresolved_gap_bound_is_finite_for_every_execution_timeframe():
             deployment.model_copy(update={"timeframe": timeframe})
         )
         assert math.isfinite(bound), timeframe
-        assert bound >= _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS, timeframe
+        assert bound >= LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS, timeframe
 
     assert _lot_unresolved_gap_bound_seconds(
         deployment.model_copy(update={"timeframe": "mn1"})

@@ -138,7 +138,7 @@ from live_runner.promotion import (
     is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 from live_runner.runtime import (
-    _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
+    LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
     current_runtime,
     ensure_runtime,
 )
@@ -1398,7 +1398,7 @@ def _lot_unresolved_gap_bound_seconds(
         # which is finite and would still starve a deployment whose bars
         # are spaced wider than the market-closure margin.
         return float("inf")
-    return _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + (bar_seconds or 0)
+    return LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + (bar_seconds or 0)
 
 
 def _reserved_by_other_exits(
