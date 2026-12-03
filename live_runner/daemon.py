@@ -4477,7 +4477,7 @@ def _check_stored_trailing_mode(
         # must not cost the whole deployment list its sync tick: the
         # signal-time gates still refuse every signal this deployment makes,
         # so a stored row is surfaced here and traded nowhere.
-        logger.error(
+        logger.exception(
             "Stored live deployment's trailing mode could not be checked; its entry "
             "signals will be refused: %s",
             exc,
