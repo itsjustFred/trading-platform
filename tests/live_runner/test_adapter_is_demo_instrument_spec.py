@@ -108,8 +108,9 @@ def test_is_demo_on_the_real_adapters() -> None:
 
 
 def test_base_instrument_spec_raises_not_implemented() -> None:
+    adapter = FakeLiveAdapter()
     with pytest.raises(NotImplementedError):
-        FakeLiveAdapter().instrument_spec("AAPL")
+        adapter.instrument_spec("AAPL")
 
 
 def test_alpaca_instrument_spec_reports_the_fractional_share_grid() -> None:
@@ -302,7 +303,8 @@ def test_broker_exposure_estimate_refuses_a_positions_reader_that_raises() -> No
             raise NotImplementedError("position read is broken")
 
     adapter = _BrokenPositionsAdapter()
+    deployment = _deployment()
     # Before the fix this returned (None, 0.0), unbinding max_positions and
     # max_total_exposure for an adapter that claimed the capability.
     with pytest.raises(NotImplementedError):
-        asyncio.run(daemon._broker_exposure_estimate(adapter, _deployment()))
+        asyncio.run(daemon._broker_exposure_estimate(adapter, deployment))
