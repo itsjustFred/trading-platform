@@ -68,9 +68,8 @@ from runner.engines.base import (
     BacktestConfig,
     resolve_strategy_parameters,
 )
-from runner.engines.contract import default_signal_exit_fill_for_engine
-from runner.engines.registry import get_engine
 from runner.fees import resolve_fee_model
+from runner.run_request import EngineRunRequest, build_engine_run
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
@@ -858,28 +857,27 @@ def run_job(
             "market_data strategies only (same restriction as runner.cli run)"
         )
 
-    engine = get_engine(_ENGINE_REGISTRY_NAMES[job.engine])
     parameters = _engine_parameters(job, strategy_path)
-    assert_slippage_supported(engine.name, parameters)
-
-    config = BacktestConfig(
-        strategy_name=job.strategy,
-        symbols=[symbol],
-        timeframe=timeframe,
-        start_date=job.range.start.isoformat(),
-        end_date=job.range.end.isoformat(),
-        initial_capital=job.initial_capital,
-        risk_per_trade_pct=job.risk_per_trade_pct,
-        max_position_exposure_pct=job.max_position_exposure_pct,
-        max_leverage=job.max_leverage,
-        modeling_resolution=job.modeling_resolution,
-        # run_job only implements the platform (native) engine, whose signal
-        # exits fill next-bar-open — declare it explicitly like cmd_run does.
-        signal_exit_fill=default_signal_exit_fill_for_engine(engine.name),
-        data_dir=str(data_root),
-        data_source=job.data.source,
-        parameters=parameters,
+    engine, config = build_engine_run(
+        EngineRunRequest(
+            engine_name=_ENGINE_REGISTRY_NAMES[job.engine],
+            strategy_path=str(strategy_path),
+            strategy_name=job.strategy,
+            symbols=(symbol,),
+            timeframe=timeframe,
+            start_date=job.range.start.isoformat(),
+            end_date=job.range.end.isoformat(),
+            initial_capital=job.initial_capital,
+            risk_per_trade_pct=job.risk_per_trade_pct,
+            max_position_exposure_pct=job.max_position_exposure_pct,
+            max_leverage=job.max_leverage,
+            modeling_resolution=job.modeling_resolution,
+            data_dir=str(data_root),
+            data_source=job.data.source,
+            parameters=parameters,
+        )
     )
+    assert_slippage_supported(engine.name, parameters)
     errors = engine.validate_config(config)
     if errors:
         raise JobSpecError("; ".join(errors))

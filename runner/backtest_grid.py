@@ -27,15 +27,11 @@ from runner.agent_process import build_backtest_child_env
 from runner.approval_gate import require_generated_strategy_approval
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import (
-    BacktestConfig,
     native_strategy_parameter_errors,
     resolve_legacy_max_position_kwarg,
     resolve_strategy_parameters,
 )
-from runner.engines.contract import (
-    default_signal_exit_fill_for_engine,
-    resolve_intrabar_timeframe,
-)
+from runner.engines.contract import resolve_intrabar_timeframe
 from runner.engines.registry import get_engine
 from runner.grid_identity import (
     GRID_IDENTITY_KEY,
@@ -43,6 +39,7 @@ from runner.grid_identity import (
     identity_from_result_meta,
     identity_matches,
 )
+from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from shared import ohlcv_store
@@ -582,24 +579,31 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         log_callback=logger.info,
     )
 
-    config = BacktestConfig(
-        strategy_name=Path(strategy).stem,
-        symbols=[symbol],
-        timeframe=normalized_timeframe,
-        start_date=start_date,
-        end_date=end_date,
-        initial_capital=request.capital,
-        risk_per_trade_pct=request.risk_pct,
-        max_position_exposure_pct=request.max_position_exposure_pct,
-        max_leverage=request.max_leverage,
-        modeling_resolution=intrabar_resolution or "open_close",
-        data_dir=data_dir,
-        parameters=resolved_parameters,
-        # Frozen engines refuse next_open; declare the legacy close fill they
-        # simulate so the persisted meta stays truthful.
-        signal_exit_fill=default_signal_exit_fill_for_engine(request.engine),
-    )
     engine_adapter = get_engine(request.engine)
+    # Shared request->config builder (#556): identical mapping to the one
+    # run_job and runner.cli run use. ``signal_exit_fill`` stays unset so the
+    # builder declares the engine's default — the legacy close fill on the
+    # frozen engines, next_open on native — keeping the persisted meta
+    # truthful exactly like the inline construction did.
+    config = build_backtest_config(
+        EngineRunRequest(
+            engine_name=request.engine,
+            strategy_path=strategy,
+            strategy_name=Path(strategy).stem,
+            symbols=(symbol,),
+            timeframe=normalized_timeframe,
+            start_date=start_date,
+            end_date=end_date,
+            initial_capital=request.capital,
+            risk_per_trade_pct=request.risk_pct,
+            max_position_exposure_pct=request.max_position_exposure_pct,
+            max_leverage=request.max_leverage,
+            modeling_resolution=intrabar_resolution or "open_close",
+            data_dir=data_dir,
+            parameters=resolved_parameters,
+        ),
+        engine=engine_adapter,
+    )
     errors = engine_adapter.validate_config(config)
     if errors:
         raise ValueError("; ".join(errors))

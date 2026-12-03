@@ -266,6 +266,7 @@ files = ["risk", "live_runner", "shared/models.py", "shared/market_calendar.py",
 check_untyped_defs = true
 warn_unused_ignores = true
 no_implicit_optional = true
+strict_equality = true
 ignore_missing_imports = true
 # Imported-but-unchecked modules are followed so signatures resolve, but their
 # own errors are not reported (they are outside `files`).
