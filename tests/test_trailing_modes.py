@@ -32,6 +32,7 @@ from shared.trailing import (
     validate_trailing_mode,
     validate_trailing_sl_config,
 )
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _prepare_order(signal: LiveSignal):
@@ -394,9 +395,45 @@ def test_deployment_override_check_ignores_unrelated_shapes() -> None:
 # ── signal time, live path ───────────────────────────────────────────────────
 
 
-_ALPACA_LIKE = SimpleNamespace(broker_name="alpaca", supports_stop_amendment=True)
-_CTRADER_LIKE = SimpleNamespace(broker_name="ctrader", supports_stop_amendment=False)
-_ALPACA_WITHOUT_AMEND = SimpleNamespace(broker_name="alpaca", supports_stop_amendment=False)
+class _BrokerAdapter(FakeLiveAdapter):
+    """A FakeLiveAdapter carrying the broker identity a trailing test needs."""
+
+    broker_name = ""
+    _amends_stops = False
+    _served_timeframes: frozenset[str] | None = None
+
+    @property
+    def supports_stop_amendment(self) -> bool:
+        return self._amends_stops
+
+    def supports_market_data_timeframe(self, timeframe: str) -> bool:
+        if self._served_timeframes is None:
+            return True
+        return timeframe in self._served_timeframes
+
+
+class _AlpacaAdapter(_BrokerAdapter):
+    broker_name = "alpaca"
+    _amends_stops = True
+
+
+class _AlpacaWithoutAmendAdapter(_BrokerAdapter):
+    broker_name = "alpaca"
+
+
+class _CTraderAdapter(_BrokerAdapter):
+    broker_name = "ctrader"
+
+
+class _AlpacaDemoAdapter(_AlpacaAdapter):
+    """Provably demo through the same ``is_demo`` the promotion gate reads."""
+
+    paper = True
+
+
+_ALPACA_LIKE = _AlpacaAdapter()
+_CTRADER_LIKE = _CTraderAdapter()
+_ALPACA_WITHOUT_AMEND = _AlpacaWithoutAmendAdapter()
 
 
 class _UntouchableAdapter:
@@ -410,7 +447,9 @@ class _UntouchableDemoAdapter(_UntouchableAdapter):
     """Provably demo, so the promotion gate may read the flag (#165); every other
     broker access still fails, which is what the mode-none test relies on."""
 
-    demo = True
+    @property
+    def is_demo(self) -> bool:
+        return True
 
 
 def _live_signal(metadata: dict) -> LiveSignal:
@@ -491,7 +530,7 @@ def test_order_preparation_lets_percent_through_on_a_trailing_adapter(monkeypatc
     )
     deployment = _deployment()
     # Provably demo, so the promotion gate (#165) lets the order reach sizing.
-    adapter = SimpleNamespace(broker_name="alpaca", supports_stop_amendment=True, demo=True)
+    adapter = _AlpacaDemoAdapter()
     preparation = daemon.prepare_order_with_risk(adapter, deployment, signal)
     with pytest.raises(RuntimeError, match="stop after the gate"):
         asyncio.run(preparation)
@@ -629,12 +668,11 @@ deployments:
         parse_live_deployments_config(config)
 
 
-_ALPACA_SERVING = SimpleNamespace(
-    broker_name="alpaca",
-    supports_stop_amendment=True,
-    supports_market_data_timeframe=lambda timeframe: timeframe
-    in {"1m", "5m", "15m", "30m", "1h", "1d"},
-)
+class _AlpacaServingAdapter(_AlpacaAdapter):
+    _served_timeframes = frozenset({"1m", "5m", "15m", "30m", "1h", "1d"})
+
+
+_ALPACA_SERVING = _AlpacaServingAdapter()
 
 
 @pytest.mark.parametrize("timeframe", _UNTRAILABLE)

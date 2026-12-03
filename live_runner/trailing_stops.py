@@ -115,8 +115,8 @@ def adapter_live_trailing_modes(
     if adapter is None:
         return live_supported_trailing_modes(None, supports_stop_amendment=False)
     try:
-        broker = getattr(adapter, "broker_name", "")
-        can_amend = getattr(adapter, "supports_stop_amendment", False) is True
+        broker = adapter.broker_name
+        can_amend = adapter.supports_stop_amendment is True
     except Exception:  # except-kind: money-decision
         return live_supported_trailing_modes(None, supports_stop_amendment=False)
     return live_supported_trailing_modes(broker, supports_stop_amendment=can_amend)
@@ -133,10 +133,12 @@ def adapter_live_trailing_timeframes(
     if adapter is None:
         return frozenset()
     try:
-        timeframes = live_trailing_timeframes(getattr(adapter, "broker_name", ""))
-        serves = getattr(adapter, "supports_market_data_timeframe", None)
-        if callable(serves):
-            timeframes = frozenset(item for item in timeframes if serves(item))
+        timeframes = live_trailing_timeframes(adapter.broker_name)
+        timeframes = frozenset(
+            item
+            for item in timeframes
+            if adapter.supports_market_data_timeframe(item)
+        )
     except Exception:  # except-kind: money-decision
         return frozenset()
     return timeframes
@@ -746,13 +748,12 @@ class LiveTrailingStopManager:
     @staticmethod
     def _market_data_source(adapter: BaseLiveAdapter, timeframe: str) -> Callable[..., Any]:
         get_market_data = adapter.get_market_data
-        if not adapter_implements(adapter, "get_market_data"):
+        if not adapter_implements(adapter, BaseLiveAdapter.get_market_data):
             raise _TrailingFailure(
                 f"{type(adapter).__name__} provides no market data to trail on",
                 permanent=True,
             )
-        serves = getattr(adapter, "supports_market_data_timeframe", None)
-        if (callable(serves) and not serves(timeframe)) or str(
+        if (not adapter.supports_market_data_timeframe(timeframe)) or str(
             timeframe
         ).strip().lower() not in adapter_live_trailing_timeframes(adapter):
             # No retry can make the broker serve this timeframe.

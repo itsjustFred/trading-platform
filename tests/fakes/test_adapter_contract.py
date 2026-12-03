@@ -70,6 +70,7 @@ ALPACA_OVERRIDES = frozenset(
         "get_positions",
         "get_quote",
         "get_used_margin",
+        "instrument_spec",
         "list_protective_stops",
         "list_reconciliation_orders",
         "listen_executions",
@@ -93,6 +94,7 @@ ALPACA_INHERITED = frozenset(
     {
         "account_type",
         "get_equity",
+        "is_demo",
         "order_placement_account_id",
         "order_placement_lock",
         "resolve_exit_position_target",
@@ -119,6 +121,7 @@ CTRADER_OVERRIDES = frozenset(
         "get_positions",
         "get_quote",
         "get_used_margin",
+        "instrument_spec",
         "list_reconciliation_orders",
         "listen_executions",
         "position_qty_tolerance",
@@ -140,6 +143,7 @@ CTRADER_INHERITED = frozenset(
     {
         "amend_protective_stop",
         "backfill_commissions",
+        "is_demo",
         "list_protective_stops",
         "order_placement_account_id",
         "order_placement_lock",
@@ -243,9 +247,15 @@ def test_base_default_async_capability_raises_not_implemented(call: Any) -> None
     [
         lambda a: a.exit_qty_step("AAPL"),
         lambda a: a.position_qty_tolerance("AAPL"),
+        lambda a: a.instrument_spec("AAPL"),
         lambda a: a.round_stop_price(_STOP, 90.0),
     ],
-    ids=["exit_qty_step", "position_qty_tolerance", "round_stop_price"],
+    ids=[
+        "exit_qty_step",
+        "position_qty_tolerance",
+        "instrument_spec",
+        "round_stop_price",
+    ],
 )
 def test_base_default_sync_capability_raises_not_implemented(call: Any) -> None:
     with pytest.raises(NotImplementedError):

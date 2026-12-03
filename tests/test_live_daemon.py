@@ -83,6 +83,10 @@ def test_ensure_adapter_for_active_account_blocks_ctrader_terminal_auth(monkeypa
         disconnect_calls: int = 0
         demo: bool = True
 
+        @property
+        def is_demo(self) -> bool:
+            return self.demo is True
+
         async def connect(self) -> None:
             self.connect_calls += 1
             raise CTraderAuthTerminalError(

@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 import pytest
 
@@ -33,6 +32,7 @@ from shared.models import (
     ServiceStatus,
     ServiceType,
 )
+from tests.helpers.adapter import FakeLiveAdapter
 
 DEPLOYMENT_ID = "11111111-1111-1111-1111-111111111111"
 ACCOUNT_ID = "acc-1"
@@ -54,6 +54,10 @@ class _ControlAdapter:
     submitted: list[tuple[object, float | None]] = field(default_factory=list)
     disconnect_calls: int = 0
 
+    @property
+    def is_demo(self) -> bool:
+        return self.demo is True
+
     async def cancel_open_orders(self) -> ControlOutcome:
         self.calls.append("cancel")
         return self.cancel
@@ -72,11 +76,6 @@ class _ControlAdapter:
 
     async def get_balance(self) -> tuple[float, float]:
         return 100_000.0, 100_000.0
-
-    async def get_positions(self) -> list[dict]:
-        # Plain-class double: ``NotImplementedError`` reproduces what the old
-        # missing-member probe returned - "cannot report positions".
-        raise NotImplementedError
 
     async def get_equity(self) -> float:
         return 100_000.0
@@ -704,14 +703,39 @@ def test_demo_gate_requires_a_literal_true_flag() -> None:
     would accept `paper=False`, which is exactly the live account this gate
     exists to refuse.
     """
-    assert daemon._adapter_is_demo(SimpleNamespace()) is False
-    assert daemon._adapter_is_demo(SimpleNamespace(paper=False)) is False
-    assert daemon._adapter_is_demo(SimpleNamespace(demo=False)) is False
-    assert daemon._adapter_is_demo(SimpleNamespace(paper=None)) is False
-    assert daemon._adapter_is_demo(SimpleNamespace(paper=True)) is True
-    assert daemon._adapter_is_demo(SimpleNamespace(demo=True)) is True
-    # The real adapter goes through its own branch, which a SimpleNamespace
-    # double never reaches; `paper=False` must stay "not demo" there too.
+    # An adapter that cannot say reads as "not demo"; the flag-name probes
+    # below exercise the base ``is_demo`` fallback for an unregistered broker.
+    assert daemon._adapter_is_demo(FakeLiveAdapter()) is False
+
+    class _FlagAdapter(FakeLiveAdapter):
+        pass
+
+    for flags, expected in [
+        ({"paper": False}, False),
+        ({"demo": False}, False),
+        ({"paper": None}, False),
+        ({"paper": True}, True),
+        ({"demo": True}, True),
+    ]:
+        adapter = _FlagAdapter()
+        for name, value in flags.items():
+            setattr(adapter, name, value)
+        assert daemon._adapter_is_demo(adapter) is expected
+
+    # A registered broker reads only its preflight demo field: ``demo=True``
+    # on an Alpaca-shaped adapter is not proof, ``paper`` is.
+    class _AlpacaDemoFlagOnly(FakeLiveAdapter):
+        broker_name = "alpaca"
+        demo = True
+
+    class _AlpacaPaperFlag(FakeLiveAdapter):
+        broker_name = "alpaca"
+        paper = True
+
+    assert daemon._adapter_is_demo(_AlpacaDemoFlagOnly()) is False
+    assert daemon._adapter_is_demo(_AlpacaPaperFlag()) is True
+    # The real adapter resolves the same field; `paper=False` must stay
+    # "not demo" there too.
     assert (
         daemon._adapter_is_demo(
             AlpacaLiveAdapter(api_key="k", secret_key="s", paper=False)

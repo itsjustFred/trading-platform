@@ -43,6 +43,7 @@ from live_runner.base_adapter import (
     BrokerOrderView,
     ProtectiveStop,
     adapter_implements,
+    read_adapter_qty_tolerance,
 )
 from live_runner.exit_signals import DEFAULT_QTY_TOLERANCE, usable_qty_tolerance
 from shared import constants as shared_constants
@@ -454,15 +455,14 @@ def _position_qty_tolerance(
     *,
     include_adapter_default: bool = False,
 ) -> float:
+    read = read_adapter_qty_tolerance(adapter, symbol)
     precision: float | None = None
-    try:
-        precision = usable_qty_tolerance(adapter.position_qty_tolerance(symbol))
-    except NotImplementedError:
-        pass
-    except Exception as exc:  # except-kind: money-decision
+    if read.status == "reported":
+        precision = usable_qty_tolerance(read.raw)
+    elif read.status == "error":
         logger.warning(
             "Adapter could not report quantity precision; using strict default",
-            extra={"data": {"symbol": symbol, "error": str(exc)}},
+            extra={"data": {"symbol": symbol, "error": str(read.error)}},
         )
     if configured is not None:
         configured_tolerance = usable_qty_tolerance(configured)
@@ -594,10 +594,10 @@ def _instrument_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     working order. ``None`` when the adapter cannot say: the expectation then
     stays, because an unknown grid must never hide a real remainder.
     """
+    if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
+        return None
     try:
         step = float(adapter.exit_qty_step(symbol))
-    except NotImplementedError:
-        return None
     except Exception as exc:  # except-kind: money-decision - keeps the expectation (fail closed)
         # One misbehaving adapter/symbol must not abort the whole account
         # pass: an unusable step keeps the expectation (fail closed).
@@ -971,7 +971,7 @@ class BrokerReconciliationManager:
         if not any(f.kind == "missing_working_order" for f in findings):
             return findings
         lookup = adapter.get_order_state
-        if not adapter_implements(adapter, "get_order_state"):
+        if not adapter_implements(adapter, BaseLiveAdapter.get_order_state):
             return findings
         kept: list[ReconciliationFinding] = []
         terminal_ids: list[str] = []
