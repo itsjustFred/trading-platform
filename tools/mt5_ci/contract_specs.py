@@ -32,7 +32,7 @@ class ContractSpec:
     currency_base: str
     currency_profit: str
     currency_margin: str
-    calc_mode: str  # forex | cfd | cfdindex
+    calc_mode: str  # forex | cfd | cfdindex | cfdleverage
 
     @property
     def custom_symbol(self) -> str:
@@ -93,13 +93,18 @@ _FOREX = {
     "calc_mode": "forex",
 }
 
+# Indices/metals must use CFDLEVERAGE, not plain CFD: SYMBOL_CALC_MODE_CFD
+# computes margin as lots*contract_size*price*margin_rate with NO leverage
+# term, so tester.ini's Leverage=100 would be ignored and every order above
+# deposit/contract-size notional would be refused. CFDLEVERAGE divides by
+# the account leverage, matching the native side's max_leverage cap (#564).
 _INDEX = {
     "contract_size": 1.0,
     "tick_value": 0.001,  # point(0.001) * 1 unit = 0.001 account ccy per lot
     "volume_min": 0.01,
     "volume_step": 0.01,
     "volume_max": 100.0,
-    "calc_mode": "cfd",
+    "calc_mode": "cfdleverage",
     "currency_base": "USD",
     "currency_profit": "USD",
     "currency_margin": "USD",
@@ -165,7 +170,7 @@ _CONTRACT_SPECS: dict[str, ContractSpec] = {
             currency_base="XAU",
             currency_profit="USD",
             currency_margin="USD",
-            calc_mode="cfd",
+            calc_mode="cfdleverage",
         ),
     )
 }

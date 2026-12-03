@@ -132,8 +132,13 @@ def build_section(
     source: str = "dukascopy",
     initial_capital: float = 100_000.0,
     max_pairs: int = 50,
+    include_header: bool = True,
 ) -> tuple[str, dict[str, Any]]:
-    """Compare every run and return (markdown section, JSON payload)."""
+    """Compare every run and return (markdown section, JSON payload).
+
+    ``include_header=False`` drops the ``##`` title and informational line —
+    ``build_comment`` supplies those once for the whole comment.
+    """
     native = Path(native_root)
     mt5 = Path(mt5_root)
     native_manifest = _read_manifest(native, side="native")
@@ -208,12 +213,14 @@ def build_section(
             "parity across asset classes is not covered"
         )
 
-    lines = [
-        f"## MT5 ↔ native parity — `{strategy}`",
-        "",
-        "_Informational only: trade differences are reported, never gated._",
-        "",
-    ]
+    lines: list[str] = []
+    if include_header:
+        lines = [
+            f"## MT5 ↔ native parity — `{strategy}`",
+            "",
+            "_Informational only: trade differences are reported, never gated._",
+            "",
+        ]
     if warnings:
         lines += ["**Soft warnings**", ""]
         lines += [f"- {warning}" for warning in warnings]
@@ -268,6 +275,7 @@ def build_comment(
                 source=source,
                 initial_capital=initial_capital,
                 max_pairs=max_pairs,
+                include_header=False,
             )
         except ParityCompareError as exc:
             breakage.append({"strategy": strategy, "error": str(exc)})
@@ -275,8 +283,17 @@ def build_comment(
                 f"### `{strategy}`\n\n**Run breakage**: {exc}\n"
             )
             continue
+        except Exception as exc:  # noqa: BLE001 - the comment must still render
+            # A malformed artifact (empty CSV, bad parquet, ...) is breakage
+            # too: report it in the comment instead of dying before the
+            # upsert and leaving a stale comment looking current.
+            breakage.append({"strategy": strategy, "error": str(exc)})
+            lines.append(
+                f"### `{strategy}`\n\n**Run breakage**: {exc}\n"
+            )
+            continue
         results.append(payload)
-        lines.append(section)
+        lines.append(f"### `{strategy}`\n\n{section}")
     if breakage:
         lines.insert(
             3,

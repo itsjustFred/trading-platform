@@ -282,10 +282,27 @@ def summarise(report: Path) -> dict[str, Any]:
     return summary
 
 
+_BOOL_WORDS = {"true": True, "1": True, "false": False, "0": False}
+
+
 def _values_match(expected: str, actual: str) -> bool:
-    """Compare an input value, numerically when both sides are numbers."""
+    """Compare an input value, tolerating bool spellings and numeric format.
+
+    A .set file may store a bool input as ``1``/``0`` while the report
+    renders ``true``/``false`` (or vice versa); both spellings mean the
+    same applied value.
+    """
     if expected.strip() == actual.strip():
         return True
+    expected_bool = _BOOL_WORDS.get(expected.strip().lower())
+    actual_bool = _BOOL_WORDS.get(actual.strip().lower())
+    if (
+        expected_bool is not None
+        and actual_bool is not None
+        and ("true" in expected.lower() or "false" in expected.lower()
+             or "true" in actual.lower() or "false" in actual.lower())
+    ):
+        return expected_bool == actual_bool
     expected_number = parse_number(expected)
     actual_number = parse_number(actual)
     return (
@@ -356,17 +373,60 @@ def _check_inputs(
     return failures
 
 
+def _export_row_count(path: Path) -> int | None:
+    """Data rows in a TradeExport CSV (header + one row per closed position).
+
+    Returns None when the file is empty — a zero-byte export is breakage,
+    not "zero trades".
+    """
+    try:
+        text = path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    return max(len(lines) - 1, 0)
+
+
+def _check_export(
+    summary: dict[str, Any], trades_csv: Path | None
+) -> list[str]:
+    """Assert the exported deal rows match the report's trade count.
+
+    A broken TradeExport injection still yields a normal-looking report;
+    the only tell is ``te_trades.csv`` holding fewer rows than the report
+    claims (or being empty/absent).
+    """
+    if trades_csv is None:
+        return []
+    reported = summary.get("total_trades_value")
+    rows = _export_row_count(trades_csv)
+    if rows is None:
+        return [f"trades export {trades_csv} is empty or unreadable"]
+    if reported is None:
+        return ["report has no Total Trades field to compare the export against"]
+    if int(reported) != rows:
+        return [
+            f"trades export has {rows} rows but the report totals "
+            f"{int(reported)} trades — TradeExport likely broke mid-run"
+        ]
+    return []
+
+
 def check(
     summary: dict[str, Any],
     expect_expert: str | None,
     expect_symbol: str | None,
     min_trades: int,
     expect_inputs: Sequence[str] = (),
+    trades_csv: Path | None = None,
 ) -> list[str]:
     """Return a list of human-readable failures (empty means the run is valid)."""
     failures = _check_expert(summary, expect_expert)
     failures += _check_symbol_and_trades(summary, expect_symbol, min_trades)
     failures += _check_inputs(summary, expect_inputs)
+    failures += _check_export(summary, trades_csv)
     return failures
 
 
@@ -401,6 +461,13 @@ def main(argv: list[str] | None = None) -> int:
         help="assert the tester loaded this ExpertParameters input (repeatable)",
     )
     parser.add_argument(
+        "--trades-csv",
+        type=Path,
+        default=None,
+        help="TradeExport te_trades.csv; its row count must equal the "
+        "report's Total Trades (catches a broken export injection)",
+    )
+    parser.add_argument(
         "--root",
         action="append",
         default=[],
@@ -415,6 +482,11 @@ def main(argv: list[str] | None = None) -> int:
         json_out = (
             resolve_cli_path(args.json_out, roots, "--json-out") if args.json_out else None
         )
+        trades_csv = (
+            resolve_cli_path(args.trades_csv, roots, "--trades-csv")
+            if args.trades_csv
+            else None
+        )
     except ValueError as exc:
         print(f"inspect_report: {exc}", file=sys.stderr)
         return 2
@@ -425,7 +497,12 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = summarise(report_path)
     failures = check(
-        summary, args.expect_expert, args.expect_symbol, args.min_trades, args.expect_input
+        summary,
+        args.expect_expert,
+        args.expect_symbol,
+        args.min_trades,
+        args.expect_input,
+        trades_csv,
     )
 
     printable = dict(summary)

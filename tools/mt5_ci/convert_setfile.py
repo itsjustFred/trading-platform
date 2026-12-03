@@ -114,6 +114,33 @@ def convert(text: str) -> list[str]:
     return lines
 
 
+def parse_inputs(text: str) -> dict[str, str]:
+    """Return ``{name: value}`` for every ``[TesterInputs]`` entry.
+
+    Values are the *plain* values (optimisation ranges already dropped by
+    :func:`convert`), so the dict is what the MT5 tester will actually apply
+    and what the native side must be configured with for a parity run.
+    """
+    inputs: dict[str, str] = {}
+    for line in convert(text):
+        if line.startswith(";"):
+            continue
+        key, sep, value = line.partition("=")
+        if sep:
+            value = value.strip()
+            # .set files may quote string inputs; the tester applies the
+            # unquoted value.
+            if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            inputs[key.strip()] = value
+    return inputs
+
+
+def read_inputs(path: Path) -> dict[str, str]:
+    """Decode a setfile from disk and return its ``[TesterInputs]`` map."""
+    return parse_inputs(decode_setfile(path.read_bytes()))
+
+
 def write_setfile(lines: list[str], output: Path) -> None:
     """Write the .set file as ASCII without a BOM and with CRLF line endings."""
     payload = "\r\n".join(lines) + "\r\n"

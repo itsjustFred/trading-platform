@@ -157,6 +157,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $installer = Join-Path $env:RUNNER_TEMP 'mt5setup.exe'
           Invoke-WebRequest -Uri 'https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe' -OutFile $installer -UseBasicParsing
+          # The installer executes with the runner's privileges: require a
+          # valid Authenticode signature from MetaQuotes before running it.
+          $sig = Get-AuthenticodeSignature -FilePath $installer
+          if ($sig.Status -ne 'Valid') { throw "mt5setup.exe signature status is $($sig.Status), expected Valid" }
+          if ($sig.SignerCertificate.Subject -notmatch 'MetaQuotes') { throw "mt5setup.exe signer is not MetaQuotes: $($sig.SignerCertificate.Subject)" }
           Start-Process -FilePath $installer -ArgumentList '/auto' -Wait
           Get-Process -Name terminal64 -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep -Seconds 3
@@ -322,15 +327,36 @@ jobs:
             [System.IO.File]::WriteAllText($iniPath, ($iniLines -join "`r`n") + "`r`n", [System.Text.ASCIIEncoding]::new())
             Copy-Item -Path $iniPath -Destination (Join-Path $runDir 'tester.ini') -Force
             Get-ChildItem -Path $env:MT5_HOME -Recurse -Include '*.htm','*.html','*.xml' -ErrorAction SilentlyContinue | Remove-Item -Force
+            # TradeExport writes fixed names into the tester agent's sandbox;
+            # a stale file from a previous run must never be picked up.
+            Get-ChildItem -Path (Join-Path $env:MT5_HOME 'Tester') -Recurse -Include 'te_trades.csv','te_trace.csv' -ErrorAction SilentlyContinue | Remove-Item -Force
             $proc = Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -PassThru -ArgumentList @('/portable', "/config:`"$iniPath`"")
             if (-not $proc.WaitForExit(2400000)) { $proc.Kill(); Start-Sleep -Seconds 2; throw "tester timed out for run $idx" }
             $report = Get-ChildItem -Path $env:MT5_HOME -Recurse -Include '*.htm','*.html' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if (-not $report) { throw "tester produced no report for run $idx" }
             Copy-Item -Path $report.FullName -Destination (Join-Path $runDir 'report.html') -Force
-            python tools/mt5_ci/inspect_report.py --report $report.FullName --expect-expert $env:EA_NAME --expect-symbol $custom --min-trades 0 --json-out (Join-Path $runDir 'report_summary.json') --root "$env:GITHUB_WORKSPACE" --root "$env:MT5_HOME"
-            if ($LASTEXITCODE -ne 0) { throw "report assertion failed for run $idx ($LASTEXITCODE)" }
             $trades = Get-ChildItem -Path (Join-Path $env:MT5_HOME 'Tester') -Recurse -Filter 'te_trades.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if (-not $trades) { throw "TradeExport produced no te_trades.csv for run $idx" }
+            # --trades-csv makes a short/empty export breakage here, and the
+            # setfile inputs (when parity.yaml declares one) are asserted
+            # against the values the tester actually applied.
+            $inspectArgs = @(
+              '--report', $report.FullName,
+              '--expect-expert', $env:EA_NAME,
+              '--expect-symbol', $custom,
+              '--min-trades', '0',
+              '--json-out', (Join-Path $runDir 'report_summary.json'),
+              '--trades-csv', $trades.FullName,
+              '--root', "$env:GITHUB_WORKSPACE",
+              '--root', "$env:MT5_HOME"
+            )
+            if ($plan.setfile_inputs) {
+              foreach ($prop in $plan.setfile_inputs.PSObject.Properties) {
+                $inspectArgs += @('--expect-input', "$($prop.Name)=$($prop.Value)")
+              }
+            }
+            python tools/mt5_ci/inspect_report.py @inspectArgs
+            if ($LASTEXITCODE -ne 0) { throw "report assertion failed for run $idx ($LASTEXITCODE)" }
             Copy-Item -Path $trades.FullName -Destination (Join-Path $runDir 'te_trades.csv') -Force
             $trace = Get-ChildItem -Path (Join-Path $env:MT5_HOME 'Tester') -Recurse -Filter 'te_trace.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if ($trace) { Copy-Item -Path $trace.FullName -Destination (Join-Path $runDir 'te_trace.csv') -Force }
@@ -339,8 +365,10 @@ jobs:
           $manifest = [ordered]@{ strategy=$env:STRATEGY; runs=$artifactRuns }
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path 'parity/mt5/artifact/manifest.json' -Encoding utf8
 
-      - name: Collect MT5 diagnostics on failure
-        if: failure()
+      - name: Collect MT5 tester and journal logs
+        # Always: a 0-trade run is exactly when the journal is needed to
+        # tell "no signals" from "orders refused". Logs carry deal/price
+        # info only — no OHLCV bars, no secrets (R2 creds never touch disk).
         shell: pwsh
         run: |
           $diag = 'parity/mt5/artifact/diag'

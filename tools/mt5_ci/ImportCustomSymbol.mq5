@@ -14,7 +14,7 @@
 // Parameters are read from a key=value file in MQL5\Files so the
 // workflow never has to quote arguments through a .ini ScriptParameters
 // line. The default name matches what
-// .github/workflows/mt5-backtest.yml writes.
+// .github/workflows/backtest-mt5.yml writes.
 input string InpParamsFile = "mt5_ci_import.txt"; // Params file in MQL5\Files
 input string InpStatusFile = "mt5_ci_import_status.txt"; // Status file in MQL5\Files
 
@@ -170,6 +170,8 @@ void SetProperties(const string symbol, const string &keys[], const string &valu
       calc_mode = SYMBOL_CALC_MODE_CFD;
    else if(calc_mode_name == "cfdindex")
       calc_mode = SYMBOL_CALC_MODE_CFDINDEX;
+   else if(calc_mode_name == "cfdleverage")
+      calc_mode = SYMBOL_CALC_MODE_CFDLEVERAGE;
 
    CustomSymbolSetInteger(symbol, SYMBOL_DIGITS, digits);
    CustomSymbolSetDouble(symbol, SYMBOL_POINT, point);

@@ -77,6 +77,17 @@ def test_contract_spec_bridge_params() -> None:
     assert mt5["calc_mode"] == "forex"
 
 
+def test_index_and_metal_specs_use_cfdleverage() -> None:
+    """SYMBOL_CALC_MODE_CFD ignores the tester Leverage, so index/metal
+    custom symbols must use CFDLEVERAGE or MT5 refuses every order whose
+    notional exceeds the deposit (#564)."""
+    for symbol in ("NAS100", "SP500", "US30", "XAUUSD"):
+        assert contract_spec(symbol).mt5_params()["calc_mode"] == "cfdleverage"
+    # FX keeps the forex calc mode (leverage already applies there).
+    assert contract_spec("EURUSD").mt5_params()["calc_mode"] == "forex"
+    assert contract_spec("USDJPY").mt5_params()["calc_mode"] == "forex"
+
+
 def test_contract_spec_rejects_unknown_symbol() -> None:
     with pytest.raises(KeyError, match="no MT5 contract spec"):
         contract_spec("NOTASYM")

@@ -154,6 +154,9 @@ def test_write_platform_specs_shape(tmp_path: Path) -> None:
     assert spec["symbols"] == ["EURUSD"]
     assert spec["timeframes"] == ["H1"]
     assert spec["range"] == {"from": "2024-01-02", "to": "2024-01-31"}
+    # Indicator warmup: WARMUP_DAYS before range.from, trading still gated
+    # to the run window (same contract as runner.cli --warmup-start).
+    assert spec["warmup_start"] == "2023-12-03"
     assert spec["data"] == {"source": "dukascopy", "manifest_sha": "abc123"}
     assert spec["fills"] == "bid_ask"
     assert spec["initial_capital"] == mt5_parity.TESTER_DEPOSIT
@@ -180,8 +183,13 @@ runs:
     symbol = plan["symbols"][0]
     assert symbol["symbol"] == "EURUSD"
     assert symbol["custom_symbol"] == contract_spec("EURUSD").custom_symbol
-    assert symbol["from"] == "2024-01-05"
+    # The export window reaches WARMUP_DAYS before the earliest run so the
+    # tester's indicators are warm at FromDate; the run window itself is
+    # unchanged in plan["runs"].
+    assert symbol["from"] == "2023-12-06"
     assert symbol["to"] == "2024-01-25"
+    assert plan["warmup_days"] == mt5_parity.WARMUP_DAYS
+    assert plan["runs"][0]["from"] == "2024-01-10"
     assert symbol["params"] == contract_spec("EURUSD").mt5_params()
     assert plan["ea"] == "DemoEA.mq5"
     assert plan["ea_path"] == "strategies/demo/mt5/DemoEA.mq5"
@@ -189,11 +197,113 @@ runs:
     assert [run["mt5_period"] for run in plan["runs"]] == [16385, 15]
 
 
-def test_write_mt5_plan_includes_setfile(tmp_path: Path) -> None:
+def _setfile_bytes() -> bytes:
+    """A Strategy-Tester .set body: UTF-16LE+BOM, [Tester] + [TesterInputs]."""
+    text = (
+        "[Tester]\r\nExpert=demo\\DemoEA\r\n\r\n"
+        "[TesterInputs]\r\n"
+        "ATR_Period=5||5||1||50||N\r\n"
+        "Use_Candle_Close=false||false||0||true||N\r\n"
+        "Confirmation_Timeframe=15||15||1||49153||N\r\n"
+        "Regime_Filter_Mode=0||0||0||1||N\r\n"
+        "Trade_Direction=0||0||0||2||N\r\n"
+        "Entry_Time=16:30||16:30||0||23:59||N\r\n"
+    )
+    return b"\xff\xfe" + text.encode("utf-16-le")
+
+
+def _write_parity_with_setfile(tmp_path: Path) -> Path:
     mt5_dir = tmp_path / "strategies" / "demo" / "mt5"
     mt5_dir.mkdir(parents=True)
     (mt5_dir / "DemoEA.mq5").write_text("// ea\n", encoding="utf-8")
-    (mt5_dir / "demo.set").write_text("x=1\n", encoding="utf-8")
+    (mt5_dir / "demo.set").write_bytes(_setfile_bytes())
+    path = mt5_dir / "parity.yaml"
+    path.write_text(
+        """
+version: 1
+ea: DemoEA.mq5
+setfile: demo.set
+reason: test
+runs:
+  - {symbol: EURUSD, tf: H1, from: "2024-01-02", to: "2024-01-31"}
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_write_mt5_plan_includes_setfile(tmp_path: Path) -> None:
+    config = mt5_parity.load_parity(_write_parity_with_setfile(tmp_path))
+    plan = mt5_parity.write_mt5_plan(config, out_path=tmp_path / "plan.json")
+    # Paths are repo-relative: the plan is consumed on the Windows runner.
+    assert plan["setfile"] == "strategies/demo/mt5/demo.set"
+    assert plan["ea_path"] == "strategies/demo/mt5/DemoEA.mq5"
+    # The .set values the tester must apply, for inspect_report --expect-input.
+    assert plan["setfile_inputs"]["ATR_Period"] == "5"
+    assert plan["setfile_inputs"]["Use_Candle_Close"] == "false"
+    assert plan["setfile_inputs"]["Confirmation_Timeframe"] == "15"
+
+
+def test_load_parity_parses_setfile_inputs(tmp_path: Path) -> None:
+    config = mt5_parity.load_parity(_write_parity_with_setfile(tmp_path))
+    assert config.setfile_inputs["Regime_Filter_Mode"] == "0"
+    assert config.setfile_inputs["Entry_Time"] == "16:30"
+
+
+def test_load_parity_rejects_unparseable_setfile(tmp_path: Path) -> None:
+    mt5_dir = tmp_path / "strategies" / "demo" / "mt5"
+    mt5_dir.mkdir(parents=True)
+    (mt5_dir / "DemoEA.mq5").write_text("// ea\n", encoding="utf-8")
+    (mt5_dir / "demo.set").write_text("not a setfile\n", encoding="utf-8")
+    path = mt5_dir / "parity.yaml"
+    path.write_text(
+        """
+version: 1
+ea: DemoEA.mq5
+setfile: demo.set
+reason: test
+runs:
+  - {symbol: EURUSD, tf: H1, from: "2024-01-02", to: "2024-01-31"}
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(mt5_parity.ParityError, match="setfile"):
+        mt5_parity.load_parity(path)
+
+
+def test_setfile_inputs_reach_native_params(tmp_path: Path) -> None:
+    config = mt5_parity.load_parity(_write_parity_with_setfile(tmp_path))
+    out = tmp_path / "specs"
+    mt5_parity.write_platform_specs(
+        config, manifest_sha="abc123", source="dukascopy", out_dir=out
+    )
+    spec = yaml.safe_load((out / "run_000.yaml").read_text(encoding="utf-8"))
+    params = spec["params"]
+    # EA input names pass through (the native strategy accepts them as
+    # aliases) with MT5 value encodings translated.
+    assert params["ATR_Period"] == "5"
+    assert params["Use_Candle_Close"] is False
+    assert params["Confirmation_Timeframe"] == "15m"  # PERIOD_M15 code 15
+    assert params["Entry_Time"] == "16:30"
+    # Numeric enums already speak the native normaliser's language.
+    assert params["Regime_Filter_Mode"] == "0"
+    assert params["Trade_Direction"] == "0"
+    # The contract bridge still wins and is always present.
+    for key, value in contract_spec("EURUSD").native_params().items():
+        assert params[key] == pytest.approx(value)
+
+
+def test_setfile_timeframe_name_and_period_prefix(tmp_path: Path) -> None:
+    mt5_dir = tmp_path / "strategies" / "demo" / "mt5"
+    mt5_dir.mkdir(parents=True)
+    (mt5_dir / "DemoEA.mq5").write_text("// ea\n", encoding="utf-8")
+    (mt5_dir / "demo.set").write_bytes(
+        b"\xff\xfe"
+        + (
+            "[TesterInputs]\r\n"
+            "Confirmation_Timeframe=PERIOD_M15||PERIOD_M15||0||49153||N\r\n"
+        ).encode("utf-16-le")
+    )
     path = mt5_dir / "parity.yaml"
     path.write_text(
         """
@@ -207,10 +317,36 @@ runs:
         encoding="utf-8",
     )
     config = mt5_parity.load_parity(path)
-    plan = mt5_parity.write_mt5_plan(config, out_path=tmp_path / "plan.json")
-    # Paths are repo-relative: the plan is consumed on the Windows runner.
-    assert plan["setfile"] == "strategies/demo/mt5/demo.set"
-    assert plan["ea_path"] == "strategies/demo/mt5/DemoEA.mq5"
+    assert mt5_parity._setfile_native_params(config)["Confirmation_Timeframe"] == "15m"
+
+
+def test_setfile_unknown_timeframe_is_loud(tmp_path: Path) -> None:
+    mt5_dir = tmp_path / "strategies" / "demo" / "mt5"
+    mt5_dir.mkdir(parents=True)
+    (mt5_dir / "DemoEA.mq5").write_text("// ea\n", encoding="utf-8")
+    (mt5_dir / "demo.set").write_bytes(
+        b"\xff\xfe"
+        + "[TesterInputs]\r\nConfirmation_Timeframe=42||42||0||49153||N\r\n".encode(
+            "utf-16-le"
+        )
+    )
+    path = mt5_dir / "parity.yaml"
+    path.write_text(
+        """
+version: 1
+ea: DemoEA.mq5
+setfile: demo.set
+reason: test
+runs:
+  - {symbol: EURUSD, tf: H1, from: "2024-01-02", to: "2024-01-31"}
+""",
+        encoding="utf-8",
+    )
+    config = mt5_parity.load_parity(path)
+    with pytest.raises(mt5_parity.ParityError, match="Confirmation_Timeframe"):
+        mt5_parity.write_platform_specs(
+            config, manifest_sha="x", source="dukascopy", out_dir=tmp_path / "s"
+        )
 
 
 def test_discover_parity_files_maps_changed_paths(tmp_path: Path) -> None:

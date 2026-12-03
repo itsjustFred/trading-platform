@@ -37,7 +37,7 @@ import sys
 #     python -m scripts.mt5_parity
 import sys as _sys
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from pathlib import Path as _path
 from typing import Any
@@ -53,6 +53,7 @@ _guard.ensure_own_checkout("mt5_parity")
 # --- end import-origin guard ---
 import shared  # noqa: F401,E402
 from shared import ohlcv_store  # noqa: E402
+from tools.mt5_ci import convert_setfile  # noqa: E402
 from tools.mt5_ci.contract_specs import contract_spec  # noqa: E402
 
 
@@ -87,6 +88,14 @@ _SUPPORTED_MODEL = 1
 TESTER_DEPOSIT = 100_000.0
 TESTER_LEVERAGE = 100.0
 
+#: Calendar days of extra history both sides get before ``range.from``.
+#: The custom symbol is built from M1 bars only, so without a prefix the
+#: tester has no bars before FromDate to warm its indicators on and can
+#: shift the effective start forward; the native side gets the same window
+#: through the job spec's ``warmup_start`` (trading still starts at
+#: ``range.from`` on both sides).
+WARMUP_DAYS = 30
+
 
 @dataclass(frozen=True)
 class ParityRun:
@@ -119,6 +128,7 @@ class ParityConfig:
     ea_rel: str
     setfile_path: Path | None
     setfile_rel: str
+    setfile_inputs: dict[str, str]
     model: int
     reason: str
     runs: list[ParityRun] = field(default_factory=list)
@@ -255,6 +265,14 @@ def load_parity(path: str | Path) -> ParityConfig:
     strategy = strategy_dir.name
 
     ea_rel, ea_path, setfile_path, setfile_rel = _load_ea_files(raw, mt5_dir)
+    setfile_inputs: dict[str, str] = {}
+    if setfile_path is not None:
+        try:
+            setfile_inputs = convert_setfile.read_inputs(setfile_path)
+        except (OSError, convert_setfile.SetfileError) as exc:
+            raise ParityError(
+                f"cannot parse setfile {setfile_rel}: {exc}"
+            ) from exc
     model, reason = _load_model_reason(raw, parity_path)
 
     runs_raw = raw.get("runs")
@@ -270,6 +288,7 @@ def load_parity(path: str | Path) -> ParityConfig:
         ea_rel=ea_rel,
         setfile_path=setfile_path,
         setfile_rel=setfile_rel,
+        setfile_inputs=setfile_inputs,
         model=model,
         reason=reason,
         runs=runs,
@@ -331,8 +350,87 @@ def fetch_plan(config: ParityConfig, *, source: str = "dukascopy") -> dict[str, 
     }
 
 
-def _platform_params(run: ParityRun) -> dict[str, float]:
-    return contract_spec(run.symbol).native_params()
+#: MT5 enum spellings a .set file may carry, mapped to the values the native
+#: strategy normalisers accept. Numeric enum values (``0``/``1``/``2``)
+#: already work on the native side and pass through untouched.
+_SETFILE_ENUM_VALUES: dict[str, dict[str, str]] = {
+    "Regime_Filter_Mode": {
+        "REGIME_LOW_VOLATILITY": "low",
+        "REGIME_HIGH_VOLATILITY": "high",
+    },
+    "Trade_Direction": {
+        "TRADE_BOTH": "both",
+        "TRADE_LONG_ONLY": "long_only",
+        "TRADE_SHORT_ONLY": "short_only",
+    },
+}
+
+_MT5_PERIOD_CODES = {code: tf for tf, code in MT5_PERIODS.items()}
+
+
+def _setfile_timeframe(value: str) -> str:
+    """Translate an MT5 ``ENUM_TIMEFRAMES`` .set value to a platform tf.
+
+    .set files store the enum as its numeric code (``PERIOD_M15`` == 15,
+    ``PERIOD_H1`` == 16385); names like ``PERIOD_M15`` and bare tokens like
+    ``M15`` are accepted too.
+    """
+    text = value.strip()
+    token = ""
+    if text.upper().startswith("PERIOD_"):
+        token = text.upper()[len("PERIOD_") :]
+    elif text.isdigit():
+        token = _MT5_PERIOD_CODES.get(int(text), "")
+    else:
+        token = text.upper()
+    try:
+        return ohlcv_store.platform_timeframe(token)
+    except ValueError as exc:
+        raise ParityError(
+            f"setfile Confirmation_Timeframe {value!r} is not a known "
+            "MT5 period"
+        ) from exc
+
+
+def _setfile_native_value(key: str, value: str) -> Any:
+    """Coerce one .set value into the spelling the native side expects.
+
+    The native strategy reads EA input names as aliases but not MT5 value
+    encodings: ``bool("false")`` is ``True`` in Python, ``PERIOD_M15`` is
+    not a pandas frequency, and ``REGIME_LOW_VOLATILITY`` is not a regime
+    mode — so the encodings are translated here, once, for every run.
+    """
+    text = value.strip()
+    lowered = text.lower()
+    if lowered in ("true", "false"):
+        return lowered == "true"
+    if key == "Confirmation_Timeframe":
+        return _setfile_timeframe(text)
+    enum_map = _SETFILE_ENUM_VALUES.get(key)
+    if enum_map is not None:
+        return enum_map.get(text.upper(), text)
+    return text
+
+
+def _setfile_native_params(config: ParityConfig) -> dict[str, Any]:
+    """The parity.yaml ``setfile`` inputs translated for the native engine."""
+    return {
+        key: _setfile_native_value(key, value)
+        for key, value in config.setfile_inputs.items()
+    }
+
+
+def _warmup_start(run: ParityRun) -> str:
+    return (run.start - timedelta(days=WARMUP_DAYS)).isoformat()
+
+
+def _platform_params(config: ParityConfig, run: ParityRun) -> dict[str, Any]:
+    # The contract bridge wins over any setfile key of the same name: the
+    # sizing convention is not a strategy parameter.
+    return {
+        **_setfile_native_params(config),
+        **contract_spec(run.symbol).native_params(),
+    }
 
 
 def write_platform_specs(
@@ -346,7 +444,10 @@ def write_platform_specs(
 
     ``params`` carries the contract-spec sizing bridge so the native engine's
     quantity units, lot grid and leverage cap match the MT5 custom symbol
-    (Deposit/Leverage/Currency are mirrored into the spec as well).
+    (Deposit/Leverage/Currency are mirrored into the spec as well), plus the
+    parity.yaml ``setfile`` inputs translated to native spellings when one is
+    declared. ``warmup_start`` gives the native engine the same pre-run
+    history the custom symbol carries.
     """
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)  # NOSONAR
@@ -356,10 +457,11 @@ def write_platform_specs(
             "version": 1,
             "strategy": config.strategy,
             "engine": "platform",
-            "params": _platform_params(run),
+            "params": _platform_params(config, run),
             "symbols": [run.symbol],
             "timeframes": [run.timeframe],
             "range": {"from": run.start.isoformat(), "to": run.end.isoformat()},
+            "warmup_start": _warmup_start(run),
             "data": {"source": source, "manifest_sha": manifest_sha},
             "fills": "bid_ask",
             "initial_capital": TESTER_DEPOSIT,
@@ -394,17 +496,21 @@ def write_mt5_plan(config: ParityConfig, *, out_path: str | Path) -> dict[str, A
     by_symbol: dict[str, dict[str, Any]] = {}
     for run in config.runs:
         spec = contract_spec(run.symbol)
+        # The custom symbol carries WARMUP_DAYS of extra M1 history before
+        # the earliest run so the tester's indicators are warm at FromDate;
+        # the tester window itself stays run.from..run.to.
+        warm_from = (run.start - timedelta(days=WARMUP_DAYS)).isoformat()
         entry = by_symbol.setdefault(
             run.symbol,
             {
                 "symbol": run.symbol,
                 "custom_symbol": spec.custom_symbol,
-                "from": run.start.isoformat(),
+                "from": warm_from,
                 "to": run.end.isoformat(),
                 "params": spec.mt5_params(),
             },
         )
-        entry["from"] = min(entry["from"], run.start.isoformat())
+        entry["from"] = min(entry["from"], warm_from)
         entry["to"] = max(entry["to"], run.end.isoformat())
 
     # Paths in the plan are repo-relative: the plan is generated on the Linux
@@ -418,6 +524,11 @@ def write_mt5_plan(config: ParityConfig, *, out_path: str | Path) -> dict[str, A
         "setfile": (
             f"{mt5_repo_dir}/{config.setfile_rel}" if config.setfile_rel else ""
         ),
+        # The .set values the MT5 run must actually apply; the tester loop
+        # feeds them to inspect_report --expect-input so a silently ignored
+        # ExpertParameters file is breakage, not a quiet default run.
+        "setfile_inputs": dict(config.setfile_inputs),
+        "warmup_days": WARMUP_DAYS,
         "model": config.model,
         "deposit": TESTER_DEPOSIT,
         "leverage": TESTER_LEVERAGE,

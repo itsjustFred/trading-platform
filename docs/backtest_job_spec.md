@@ -41,6 +41,7 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `modeling_resolution` | intrabar modeling (`open_close` default; see `runner.engines.base::VALID_RESOLUTIONS`) |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
+| `warmup_start` | optional ISO date before `range.from` that extends the loaded data window for indicator warmup; trading is still gated to `range.from`..`range.to` (same contract as `runner.cli --warmup-start`) |
 
 Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 

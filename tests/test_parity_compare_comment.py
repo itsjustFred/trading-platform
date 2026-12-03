@@ -146,6 +146,10 @@ def test_build_comment_reports_runs_without_failing_on_differences(
     assert payload["breakage"] == []
     assert len(payload["strategies"]) == 1
     assert len(payload["strategies"][0]["runs"]) == 1
+    # The comment header is emitted once for the whole comment, not
+    # duplicated per strategy section.
+    assert comment.count("## MT5 ↔ native parity") == 1
+    assert "### `demo`" in comment
 
 
 def test_build_comment_warns_on_thin_runs(tmp_path: Path) -> None:
@@ -220,3 +224,40 @@ def test_run_index_mismatch_is_breakage(tmp_path: Path) -> None:
     )
     assert len(payload["breakage"]) == 1
     assert "disagree on run indexes" in payload["breakage"][0]["error"]
+
+
+def test_empty_mt5_export_is_breakage_not_a_crash(tmp_path: Path) -> None:
+    """A zero-byte te_trades.csv used to escape as an uncaught
+    EmptyDataError, killing parity_compare before the comment upsert —
+    leaving a stale comment looking current. It must be breakage."""
+    root = tmp_path / "artifacts"
+    _write_native(root / "parity-platform-demo", {0: [_native_row()] * 3})
+    mt5_root = root / "parity-mt5-demo"
+    run_dir = mt5_root / "run_000"
+    run_dir.mkdir(parents=True)
+    (run_dir / "te_trades.csv").write_bytes(b"")
+    (mt5_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "strategy": "demo",
+                "runs": [
+                    {
+                        "index": 0,
+                        "symbol": "EURUSD",
+                        "tf": "H1",
+                        "from": "2024-01-02",
+                        "to": "2024-01-31",
+                        "trades": "run_000/te_trades.csv",
+                        "report": "run_000/report.html",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    comment, payload = parity_compare.build_comment(
+        artifacts_root=root, strategies=["demo"]
+    )
+    assert len(payload["breakage"]) == 1
+    assert payload["breakage"][0]["strategy"] == "demo"
+    assert "Run breakage" in comment

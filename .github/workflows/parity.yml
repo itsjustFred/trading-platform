@@ -23,14 +23,26 @@ on:
 permissions:
   contents: read
 
+# One run per PR, newest wins: an older run that finishes late must not
+# overwrite the comment a newer run already posted.
+concurrency:
+  group: parity-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   discover:
     name: discover parity targets
     # Same-repo PRs only, and only while the strategy-integration label is on.
+    # labeled/unlabeled events for OTHER labels must not re-run the Windows
+    # tester — only events on strategy-integration itself do.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository
       && contains(github.event.pull_request.labels.*.name, 'strategy-integration')
       && github.actor != 'dependabot[bot]'
+      && (
+        (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+        || github.event.label.name == 'strategy-integration'
+      )
     runs-on: ubuntu-latest
     outputs:
       strategies: ${{ steps.discover.outputs.strategies }}
@@ -149,6 +161,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          # If the compare step died before writing a comment, still post a
+          # breakage note — a stale comment looking current is worse.
+          if [ ! -s parity_comment.md ]; then
+            printf '## MT5 ↔ native parity\n\n**Breakage**: the parity comparison failed before it could render a comment (compare exit %s). See the run log.\n' "${{ steps.compare.outputs.exit_code }}" > parity_comment.md
+          fi
           marker='<!-- mt5-parity-check -->'
           { printf '%s\n\n' "$marker"; cat parity_comment.md; \
             printf '\n\n_Run: %s_\n' "$RUN_URL"; } > comment.md
