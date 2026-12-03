@@ -102,8 +102,9 @@ def validate_deployment(
     )
     # No status check here: ``LiveDeploymentConfig.status`` is a ``Literal``
     # the model enforces on construction for every path that builds one
-    # (YAML parse, stored-row rehydration, API payloads), so a bad status
-    # cannot reach this function. The write boundary,
+    # (YAML parse, API payloads), so a bad status fails at model rehydration
+    # - ``LiveDeploymentModel.to_live_deployment()`` for stored rows - before
+    # it can reach this function. The write boundary,
     # ``shared.database._validate_deployment_write_rules``, keeps one
     # defensive copy for rows assembled without the model.
     if not normalize_symbols(deployment.symbols):

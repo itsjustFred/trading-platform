@@ -12931,6 +12931,9 @@ async def deploy_top_ctrader_strategies(payload: CTraderTopDeployRequest) -> dic
     created: list[dict[str, Any]] = []
     for deployment in plan:
         try:
+            # No explicit validate_deployment here: create_live_deployment
+            # runs the same rule functions inside the DB write path, and the
+            # validation matrix test pins the two compositions against drift.
             created_deployment = await asyncio.to_thread(create_live_deployment, deployment)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc

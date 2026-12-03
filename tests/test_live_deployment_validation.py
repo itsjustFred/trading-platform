@@ -453,6 +453,22 @@ def test_accounts_env_values_reach_the_validator_at_every_entry_point(
     )
     assert any("LOSS_BREAKER_DAILY_LOSS_FRACTION" in text for text in errors)
 
+    # The DB write paths read the same accounts env through
+    # ``shared.database._stockkit_route_env`` - pin it to the malformed map
+    # so a dropped env argument accepts the deployment instead of leaking
+    # the real file.
+    import shared.database as database_module
+
+    monkeypatch.setattr(
+        database_module, "_stockkit_route_env", lambda: dict(env)
+    )
+    db_refusal = _db_create(database, spec)
+    assert db_refusal is not None
+    assert "LOSS_BREAKER_DAILY_LOSS_FRACTION" in db_refusal
+    db_refusal = _db_repoint(database, spec)
+    assert db_refusal is not None
+    assert "LOSS_BREAKER_DAILY_LOSS_FRACTION" in db_refusal
+
 
 def test_daemon_quarantines_deployment_when_validator_raises_unexpectedly(
     monkeypatch, isolated_db_sandbox
