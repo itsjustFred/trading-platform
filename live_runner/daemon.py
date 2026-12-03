@@ -1371,10 +1371,13 @@ def _lot_unresolved_gap_bound_seconds(
     signal timeframe, so the bound is one bar plus a market-closure
     margin: per-bar spacing (including weekends and holidays) never
     resets the episode, but a refusal stale by far more than a bar does.
-    An unrecognised timeframe label falls back to the margin alone - the
-    bound only decides when an episode restarts, so the safe direction is
-    a moderate bound, not a raised error on the exit path; the fallback
-    is logged because the deployment's real cadence is then unknown.
+    An unrecognised timeframe label widens rather than narrows: the
+    deployment's real cadence is unknown and could exceed the margin
+    alone (e.g. a monthly bar), so the gap check is disabled for it -
+    the pre-#551 behaviour for that deployment only - and the fallback
+    is logged. ``None`` from ``timeframe_seconds`` means "no bar"
+    (``tick``/empty): observations are event-driven and frequent, so the
+    margin alone is already a generous bound.
     """
     try:
         bar_seconds = timeframe_seconds(
@@ -1383,7 +1386,7 @@ def _lot_unresolved_gap_bound_seconds(
     except ValueError:
         logger.warning(
             "Unrecognised signal timeframe for the unresolved-flag gap "
-            "bound; falling back to the market-closure margin",
+            "bound; disabling the gap reset for this deployment",
             extra={
                 "data": {
                     "deployment_id": str(deployment.id),
@@ -1391,7 +1394,7 @@ def _lot_unresolved_gap_bound_seconds(
                 }
             },
         )
-        bar_seconds = None
+        return float("inf")
     return _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + (bar_seconds or 0)
 
 

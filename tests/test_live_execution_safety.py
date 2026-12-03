@@ -1487,7 +1487,7 @@ def test_hedged_targeted_unresolved_flag_waits_for_a_sustained_condition(
 
 
 def _targeted_unresolved_refusal_rig(
-    monkeypatch, *, timeframe: str = "1h"
+    monkeypatch, *, timeframe: str = "1h", signal_config: dict | None = None
 ) -> tuple[list[dict[str, Any]], list[float], Any, LiveDeploymentConfig]:
     """Shared rig for the targeted-unresolved grace tests (#422/#551):
     captured flags, the grace clock, an ``attempt`` callable that runs one
@@ -1496,8 +1496,13 @@ def _targeted_unresolved_refusal_rig(
     flags = _hedged_reconciliation_flags(monkeypatch)
     now = _unresolved_grace_clock()
     deployment = _deployment()
+    updates: dict[str, Any] = {}
     if timeframe != "1h":
-        deployment = deployment.model_copy(update={"timeframe": timeframe})
+        updates["timeframe"] = timeframe
+    if signal_config is not None:
+        updates["signal_config"] = signal_config
+    if updates:
+        deployment = deployment.model_copy(update=updates)
     deployment_id = str(deployment.id)
     adapter = _HedgedAdapter(
         [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}],
@@ -1593,6 +1598,27 @@ def test_hedged_targeted_unresolved_stale_refusal_restarts_the_grace(
     # refused bars.
     now[0] += 60.0
     attempt()
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+
+
+def test_hedged_targeted_unresolved_unknown_cadence_never_resets(
+    monkeypatch, live_runner_logs
+):
+    """#551: a deployment whose signal timeframe has no fixed bar length
+    (``mn1`` is a store timeframe but not an execution one) has an unknown
+    observation cadence that could exceed any flat bound, so the gap check
+    is disabled for it rather than narrowed below its spacing: refused
+    bars weeks apart still count as one episode and the flag lands."""
+    flags, now, attempt, _deployment_config = _targeted_unresolved_refusal_rig(
+        monkeypatch, signal_config={"timeframe": "mn1"}
+    )
+
+    attempt()
+    assert flags == []
+
+    now[0] += 20 * 24 * 60 * 60
+    attempt()
+
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
