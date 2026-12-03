@@ -222,6 +222,18 @@ def test_range_order_validated(store):
         JobSpec.model_validate(payload)
 
 
+def test_warmup_start_validated(store):
+    _data_root, sha = store
+    spec = _spec(sha, warmup_start="2023-12-01")
+    assert spec.warmup_start == "2023-12-01"
+    # Empty stays empty (feature off).
+    assert _spec(sha).warmup_start == ""
+    with pytest.raises(ValidationError, match="warmup_start"):
+        _spec(sha, warmup_start="not-a-date")
+    with pytest.raises(ValidationError, match="must not be after"):
+        _spec(sha, warmup_start="2025-01-01")
+
+
 def test_range_order_allows_single_day(store):
     """``from == to`` is a valid one-day range — only ``from > to`` is
     rejected. Kills the mutant that flipped the comparison to ``>=`` and
@@ -514,6 +526,7 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
         max_position_exposure_pct=0.2,
         max_leverage=3.0,
         modeling_resolution="15m",
+        warmup_start="2023-12-01",
         fees={"rate": 0.001, "flat_per_trade": 0.25},
         slippage="bps",
         slippage_bps=5.0,
@@ -531,6 +544,7 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert config.max_position_exposure_pct == 0.2
     assert config.max_leverage == 3.0
     assert config.modeling_resolution == "15m"
+    assert config.warmup_start == "2023-12-01"
     # The pinned source is what the engine reads — not "every source wins".
     assert config.data_source == "testsrc"
     parameters = config.parameters

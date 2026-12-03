@@ -290,6 +290,11 @@ class JobSpec(BaseModel):
     symbols: list[str] = Field(min_length=1)
     timeframes: list[str] = Field(min_length=1)
     range: JobDateRange
+    #: Optional ISO date before ``range.from`` that extends the loaded data
+    #: window for indicator warmup; trading is still gated to
+    #: ``range.from``..``range.to`` (same contract as ``runner.cli
+    #: --warmup-start``).
+    warmup_start: str = ""
     data: JobData
     fills: Literal["bid_ask"] = FILLS_BID_ASK
     initial_capital: float = Field(100_000.0, gt=0)
@@ -342,6 +347,29 @@ class JobSpec(BaseModel):
             "params must be a mapping or a list of mappings, got "
             f"{type(value).__name__}"
         )
+
+    @field_validator("warmup_start")
+    @classmethod
+    def _warmup_start_is_iso_date(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        try:
+            date.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"warmup_start must be an ISO date (YYYY-MM-DD), got {value!r}"
+            ) from exc
+        return text
+
+    @model_validator(mode="after")
+    def _warmup_not_after_range_start(self) -> "JobSpec":
+        if self.warmup_start and date.fromisoformat(self.warmup_start) > self.range.start:
+            raise ValueError(
+                f"warmup_start ({self.warmup_start}) must not be after "
+                f"range.from ({self.range.start.isoformat()})"
+            )
+        return self
 
     @field_validator("symbols", mode="before")
     @classmethod
@@ -877,6 +905,7 @@ def run_job(
             timeframe=timeframe,
             start_date=job.range.start.isoformat(),
             end_date=job.range.end.isoformat(),
+            warmup_start=job.warmup_start,
             initial_capital=job.initial_capital,
             risk_per_trade_pct=job.risk_per_trade_pct,
             max_position_exposure_pct=job.max_position_exposure_pct,
