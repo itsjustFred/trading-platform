@@ -67,6 +67,7 @@ __all__ = [
     "segment_for_path",
     "selection_rank",
     "source_dir",
+    "source_name",
     "store_root",
     "store_signature",
     "tf_token",
@@ -195,6 +196,15 @@ def _safe_component(value: str, *, what: str) -> str:
     if not text or not _SAFE_COMPONENT_RE.fullmatch(text) or ".." in text:
         raise ValueError(f"Invalid OHLCV {what}: {value!r}")
     return text
+
+
+def source_name(source: str) -> str:
+    """The normalized source directory name (``Dukascopy`` → ``dukascopy``).
+
+    Public twin of the private validation every store path applies, for
+    callers that need the on-disk/R2 source spelling without a ``data_root``.
+    """
+    return _source_name(source)
 
 
 def _source_name(source: str) -> str:

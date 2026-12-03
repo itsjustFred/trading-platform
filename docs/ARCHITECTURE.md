@@ -91,7 +91,10 @@ wall-clock timeout.
 - Reference-parity fixtures spec: `docs/reports/parity-reference-libraries.md`.
 - Grid/matrix backtest docs: `docs/backtest_grid.md`, `docs/backtest_matrix.md`.
 - Versioned backtest job specs and the shared `run_job` entry point:
-  `docs/backtest_job_spec.md` (`runner/job.py`).
+  `docs/backtest_job_spec.md` (`runner/job.py`). Every engine
+  `BacktestConfig` is built through the one request→config builder,
+  `runner/run_request.py` (`EngineRunRequest`), shared by `run_job` and the
+  CLI/grid/matrix/walk-forward/optimizer runners (#556).
 - Frontend↔backend contract: `frontend/src/api/client.ts` and `types.ts` mirror
   `viewer/main.py`/`viewer/core.py` — keep them in sync when fields change.
 - `trading-frontend.service` serves the built `frontend/dist` bundle, not the
