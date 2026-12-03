@@ -895,6 +895,29 @@ def test_job_dir_name_digest_is_16_hex(store):
     assert re.fullmatch(r"[0-9a-f]{16}", digest), name
 
 
+def test_job_payload_excludes_unset_optional_fields(store):
+    """Unset optional spec fields must not enter the canonical payload:
+    ``None``-valued keys would change every job's output-dir digest whenever
+    a new optional field is added to ``JobSpec`` (#566)."""
+    _data_root, sha = store
+    job = expand_jobs(_spec(sha))[0]
+    payload = json.loads(rjob._canonical_job_payload(job))
+    assert payload, "canonical payload must not be empty"
+    assert all(value is not None for value in payload.values())
+
+
+def test_job_payload_keeps_explicit_falsy_values(store):
+    """Only ``None`` is "unset": an explicit ``0.0`` must stay in the digest
+    payload, or adding/removing it would silently move the job dir."""
+    _data_root, sha = store
+    job = expand_jobs(
+        _spec(sha, risk_per_trade_pct=0.0, slippage="bps", slippage_bps=0.0)
+    )[0]
+    payload = json.loads(rjob._canonical_job_payload(job))
+    assert payload["risk_per_trade_pct"] == 0.0
+    assert payload["slippage_bps"] == 0.0
+
+
 def test_run_jobs_dedupes_identical_jobs_across_specs(store, tmp_path):
     """Two specs that expand to the same single job must run once — the
     second would otherwise overwrite the first's output directory while

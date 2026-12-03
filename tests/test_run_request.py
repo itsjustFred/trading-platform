@@ -360,3 +360,41 @@ def test_engine_equivalence_config_matches_legacy_kwargs():
         **cfg_kwargs,
     )
     assert config.model_dump() == legacy.model_dump()
+
+
+def test_request_field_set_matches_backtest_config_fields():
+    """Every ``BacktestConfig`` field must exist on ``EngineRunRequest``
+    (minus ``engine_name``): a new config field the request lacks would be
+    silently defaulted by the builder at every call site (#566)."""
+    import dataclasses
+
+    config_fields = set(BacktestConfig.model_fields)
+    request_fields = {field.name for field in dataclasses.fields(EngineRunRequest)}
+    assert request_fields - {"engine_name"} == config_fields
+
+
+@pytest.mark.parametrize("blank", ["", "   ", 0, "invalid"])
+def test_blank_signal_exit_fill_fails_loudly(blank):
+    """Only ``None`` means "the engine's declared default": a blank or
+    non-string fill must fail loudly like the optimizer's snapshot guard,
+    not silently resolve to ``next_open`` (#566)."""
+    with pytest.raises(ValueError, match="signal_exit_fill"):
+        build_backtest_config(_minimal_request(signal_exit_fill=blank))
+
+
+def test_build_backtest_config_normalizes_explicit_signal_exit_fill(monkeypatch):
+    """The builder — not just ``BacktestConfig`` — must run the shared gate so
+    an explicit fill is normalized before the config is built (#566)."""
+    import runner.run_request as run_request
+
+    calls = []
+    real_normalize = run_request.normalize_signal_exit_fill
+
+    def spy(value):
+        calls.append(value)
+        return real_normalize(value)
+
+    monkeypatch.setattr(run_request, "normalize_signal_exit_fill", spy)
+    config = build_backtest_config(_minimal_request(signal_exit_fill="Close"))
+    assert calls == ["Close"]
+    assert config.signal_exit_fill == "close"

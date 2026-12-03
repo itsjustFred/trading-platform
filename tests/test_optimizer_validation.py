@@ -405,6 +405,14 @@ def test_runtime_config_accepts_zero_risk_sizing(tmp_path: Path):
     assert runtime["risk_per_trade_pct"] == 0.0
 
 
+def test_runtime_config_rejects_risk_above_one(tmp_path: Path):
+    result = _base_result(tmp_path)
+    result.meta.risk_per_trade_pct = 1.5
+
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        optimizer_module._runtime_config_from_base_result(result)
+
+
 # ─── Mutation hardening: penalty margin + empty-study guard ─────────────────
 
 
@@ -1016,6 +1024,20 @@ class TestLegacySignalExitFill:
         result.meta.signal_exit_fill = ""
 
         with pytest.raises(ValueError, match="signal_exit_fill"):
+            optimizer_module._runtime_config_from_base_result(result)
+
+    def test_non_string_stored_signal_exit_fill_fails_loudly(self, tmp_path: Path):
+        """A corrupt non-string runtime value fails loudly too — and the
+        message says the value is unusable rather than claiming it is
+        "empty" (#566)."""
+        result = _base_result(tmp_path)
+        result.meta.signal_exit_fill = None
+        result.meta.data = {
+            **(result.meta.data or {}),
+            "signal_exit_fill": 0,
+        }
+
+        with pytest.raises(ValueError, match="non-string"):
             optimizer_module._runtime_config_from_base_result(result)
 
 

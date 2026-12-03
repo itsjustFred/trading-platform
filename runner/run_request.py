@@ -23,7 +23,10 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from runner.engines.base import BacktestConfig, EngineAdapter
-from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.engines.contract import (
+    default_signal_exit_fill_for_engine,
+    normalize_signal_exit_fill,
+)
 from runner.engines.registry import get_engine
 from runner.engines.rules import BacktestRuleSet
 
@@ -101,10 +104,13 @@ def build_backtest_config(
             f"engine {engine_label!r} does not apply backtest rules "
             "(rules.broker_volume); only 'native' does"
         )
-    signal_exit_fill = (
-        str(request.signal_exit_fill or "").strip().lower()
-        or default_signal_exit_fill_for_engine(engine_label)
-    )
+    if request.signal_exit_fill is None:
+        signal_exit_fill = default_signal_exit_fill_for_engine(engine_label)
+    else:
+        # Only ``None`` means "the engine's declared default": a blank or
+        # non-string value must fail loudly (the optimizer's snapshot guard
+        # does the same), not silently resolve to the default (#566).
+        signal_exit_fill = normalize_signal_exit_fill(request.signal_exit_fill)
     return BacktestConfig(
         strategy_name=request.strategy_name,
         symbols=list(request.symbols),
