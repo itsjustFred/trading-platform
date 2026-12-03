@@ -1486,14 +1486,12 @@ def test_hedged_targeted_unresolved_flag_waits_for_a_sustained_condition(
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
-def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
-    monkeypatch, live_runner_logs
-):
-    """#422 review: the daemon observes the refusal once per bar, so on any
-    timeframe above M1 consecutive observations are minutes apart. The
-    grace must not treat that gap as a new episode: the 2nd refused bar
-    ≥60 s after the first writes exactly one ``lot_position_unresolved``
-    flag."""
+def _targeted_unresolved_refusal_rig(
+    monkeypatch,
+) -> tuple[list[dict[str, Any]], list[float], Any]:
+    """Shared rig for the targeted-unresolved grace tests (#422/#551):
+    captured flags, the grace clock, and an ``attempt`` callable that runs
+    one refused ``prepare_exit_intent_order`` for entry-a on EURUSD."""
     flags = _hedged_reconciliation_flags(monkeypatch)
     now = _unresolved_grace_clock()
     deployment = _deployment()
@@ -1515,6 +1513,19 @@ def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
             ledgers=ledgers,
             lots=lots,
         )
+
+    return flags, now, attempt
+
+
+def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
+    monkeypatch, live_runner_logs
+):
+    """#422 review: the daemon observes the refusal once per bar, so on any
+    timeframe above M1 consecutive observations are minutes apart. The
+    grace must not treat that gap as a new episode: the 2nd refused bar
+    ≥60 s after the first writes exactly one ``lot_position_unresolved``
+    flag."""
+    flags, now, attempt = _targeted_unresolved_refusal_rig(monkeypatch)
 
     attempt()
     assert flags == []
@@ -1535,27 +1546,7 @@ def test_hedged_targeted_unresolved_stale_refusal_restarts_the_grace(
     across a long broker read outage, then unresolved again - is a new
     episode, not a continuation: the next refusal blocks and alerts but
     writes no flag until the condition persists for another full window."""
-    flags = _hedged_reconciliation_flags(monkeypatch)
-    now = _unresolved_grace_clock()
-    deployment = _deployment()
-    deployment_id = str(deployment.id)
-    adapter = _HedgedAdapter(
-        [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}],
-        resolved_position_id=None,
-    )
-    signal = _exit_only_sell(deployment_id, exit_target_signal_id="entry-a")
-    ledgers = {deployment_id: 2.0}
-    lots = [_lot("entry-a", qty=2.0)]
-
-    def attempt() -> None:
-        _prepare_hedged_exit_unresolved(
-            monkeypatch,
-            adapter,
-            deployment,
-            signal,
-            ledgers=ledgers,
-            lots=lots,
-        )
+    flags, now, attempt = _targeted_unresolved_refusal_rig(monkeypatch)
 
     attempt()
     assert flags == []
