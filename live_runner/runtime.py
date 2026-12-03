@@ -63,9 +63,9 @@ class DaemonRuntime:
     def __init__(self, *, shutdown: ShutdownCoordinator | None = None) -> None:
         self.pending_cancel_passes: dict[str, int] = {}
         # Deployment ids that already emitted the shared-account STOPPED
-        # refusal this episode (#422): the refusal is permanent until the
-        # account proves hedged, so the ERROR logs once per STOPPED episode
-        # instead of every tick.
+        # refusal this episode (#422): the refusal repeats every tick while
+        # the account stays unproven, so the ERROR logs once per STOPPED
+        # episode instead of every tick.
         self.shared_account_stop_refusals: set[str] = set()
         self.ctrader_auth_blocked_accounts: set[str] = set()
         self.ctrader_auth_blocked_reasons: dict[str, str] = {}

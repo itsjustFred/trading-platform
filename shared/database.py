@@ -4746,7 +4746,7 @@ def list_live_deployment_signal_symbols(deployment_id: str) -> set[str]:
                 LiveSignalModel.deployment_id == normalized_deployment_id
             )
         ).all()
-    return {str(symbol).strip().upper() for symbol in rows if str(symbol or "").strip()}
+    return {str(symbol).strip() for symbol in rows if str(symbol or "").strip()}
 
 
 def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
