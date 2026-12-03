@@ -3202,7 +3202,14 @@ def _shared_symbol_guard_setup(
     )
     sent: list[Any] = []
 
-    async def submit(adapter: Any, deployment: LiveDeploymentConfig, signal: TradeSignal) -> str:
+    async def submit(
+        adapter: Any,
+        deployment: LiveDeploymentConfig,
+        signal: TradeSignal,
+        pre_submit: Any = None,
+    ) -> str:
+        if pre_submit is not None and not await pre_submit():
+            return "refused"
         sent.append((deployment.id, signal))
         return "submitted"
 
