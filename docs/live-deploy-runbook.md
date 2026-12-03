@@ -355,7 +355,10 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   spacing does — one bar plus a week of market-closure margin
   (`live_runner/daemon.py::_lot_unresolved_gap_bound_seconds`), so a
   refusal gone stale across a long broker read outage starts a fresh
-  episode instead of flagging together with a new one): a broker
+  episode instead of flagging together with a new one; a signal
+  timeframe label outside the execution vocabulary has no known bar
+  spacing, so the gap reset is disabled for that deployment rather than
+  narrowed below it — logged as a warning): a broker
   SL/TP close already
   booked nowhere yet resolves inside that window, and because neither this
   flag nor `lot_position_map_mismatch` carries a `deal_id` the booked-close
