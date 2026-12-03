@@ -58,7 +58,7 @@ from live_runner.brokers.ctrader import (
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
-from live_runner.pending_entries import pending_entry_spec
+from live_runner.pending_entries import PendingEntrySpec, pending_entry_spec
 from live_runner.reconciliation.ctrader_scan import CTraderBrokerCloseScan
 from risk.signal_levels import (
     SL_METADATA_KEYS,
@@ -4480,25 +4480,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if pending is None:
             request.orderType = self._ProtoOAOrderType.MARKET
         else:
-            # #527: defence in depth — the gate already refuses an
-            # unsupported pending type, but the wire request must never be
-            # built for a type this adapter did not declare.
-            if pending.order_type not in self.pending_entry_order_types:
-                raise ValueError(
-                    f"cTrader cannot carry protective SL/TP on a "
-                    f"{pending.order_type} pending entry "
-                    f"(signal_id={signal.id}, symbol={signal.symbol}); "
-                    "refusing to submit."
-                )
-            request.orderType = (
-                self._ProtoOAOrderType.STOP
-                if pending.order_type == "stop"
-                else self._ProtoOAOrderType.LIMIT
-            )
-            if pending.order_type == "stop":
-                request.stopPrice = pending.level
-            else:
-                request.limitPrice = pending.level
+            self._apply_pending_order_type(request, signal, pending)
         request.tradeSide = (
             self._ProtoOATradeSide.BUY if signal.action == "buy" else self._ProtoOATradeSide.SELL
         )
@@ -4551,6 +4533,32 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             # is absent, so it is only ever assigned a positive distance.
             request.relativeTakeProfit = relative_take
         return request
+
+    def _apply_pending_order_type(
+        self, request: Any, signal: LiveSignal, pending: PendingEntrySpec
+    ) -> None:
+        """Set ``orderType`` and the trigger price on a pending entry request (#527).
+
+        Defence in depth — the gate already refuses an unsupported pending
+        type, but the wire request must never be built for a type this
+        adapter did not declare.
+        """
+        if pending.order_type not in self.pending_entry_order_types:
+            raise ValueError(
+                f"cTrader cannot carry protective SL/TP on a "
+                f"{pending.order_type} pending entry "
+                f"(signal_id={signal.id}, symbol={signal.symbol}); "
+                "refusing to submit."
+            )
+        request.orderType = (
+            self._ProtoOAOrderType.STOP
+            if pending.order_type == "stop"
+            else self._ProtoOAOrderType.LIMIT
+        )
+        if pending.order_type == "stop":
+            request.stopPrice = pending.level
+        else:
+            request.limitPrice = pending.level
 
     def _resolve_relative_sl_tp(
         self, signal: LiveSignal, stop_loss: float, take_profit: float | None

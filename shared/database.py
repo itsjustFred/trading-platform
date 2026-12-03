@@ -4668,29 +4668,23 @@ def get_live_deployment_net_filled_qty(deployment_id: str, symbol: str) -> float
     return net
 
 
-def list_live_deployment_unfilled_entry_order_refs(
-    deployment_id: str, symbol: str | None = None
-) -> set[str]:
-    """Order references of this deployment's entries that have no fills yet (#360).
+def _unfilled_entry_signal_rows(
+    normalized_deployment_id: str, normalized_symbol: str
+) -> tuple[list[Any], dict[str, float]]:
+    """Entry-signal rows and their filled quantities for one deployment.
 
-    Returns every broker order id *and* signal id (the broker's client order
-    id is the canonical signal id) carried by entry signals whose persisted
-    fill quantity is at most ``_EXIT_FILL_TOLERANCE``. Only the broker can say
-    whether such an order is still working or dead, so the caller asks for the
-    working-order list only when this set is non-empty. ``symbol`` narrows
-    the refs to one symbol's entries (#382: a strategy exit retires only that
-    symbol's still-working entries).
+    Shared by :func:`list_live_deployment_unfilled_entry_order_refs` and
+    :func:`list_live_deployment_pending_entry_orders` (#360/#527): the same
+    "unfilled entry" query — entry signals whose persisted fill quantity is
+    at most ``_EXIT_FILL_TOLERANCE`` — feeding each caller's own row filter.
     """
-    normalized_deployment_id = str(deployment_id or "").strip()
-    if not normalized_deployment_id:
-        raise ValueError("A deployment id is required for the unfilled entry refs")
-    normalized_symbol = str(symbol or "").strip().upper()
     init_db()
     with get_session() as session:
         statement = select(
             LiveSignalModel.id,
             LiveSignalModel.symbol,
             LiveSignalModel.broker_order_id,
+            LiveSignalModel.action,
             LiveSignalModel.source,
             LiveSignalModel.metadata_json,
         ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
@@ -4708,10 +4702,35 @@ def list_live_deployment_unfilled_entry_order_refs(
             .where(LiveSignalModel.deployment_id == normalized_deployment_id)
             .group_by(LiveExecutionModel.signal_id)
         ).all()
-    filled_by_signal = {str(signal_id): float(filled or 0.0) for signal_id, filled in fill_rows}
+    filled_by_signal = {
+        str(signal_id): float(filled or 0.0) for signal_id, filled in fill_rows
+    }
+    return signal_rows, filled_by_signal
+
+
+def list_live_deployment_unfilled_entry_order_refs(
+    deployment_id: str, symbol: str | None = None
+) -> set[str]:
+    """Order references of this deployment's entries that have no fills yet (#360).
+
+    Returns every broker order id *and* signal id (the broker's client order
+    id is the canonical signal id) carried by entry signals whose persisted
+    fill quantity is at most ``_EXIT_FILL_TOLERANCE``. Only the broker can say
+    whether such an order is still working or dead, so the caller asks for the
+    working-order list only when this set is non-empty. ``symbol`` narrows
+    the refs to one symbol's entries (#382: a strategy exit retires only that
+    symbol's still-working entries).
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the unfilled entry refs")
+    normalized_symbol = str(symbol or "").strip().upper()
+    signal_rows, filled_by_signal = _unfilled_entry_signal_rows(
+        normalized_deployment_id, normalized_symbol
+    )
 
     refs: set[str] = set()
-    for signal_id, symbol, broker_order_id, source, metadata in signal_rows:
+    for signal_id, symbol, broker_order_id, _action, source, metadata in signal_rows:
         if not str(symbol or "").strip():
             continue
         metadata_dict = metadata if isinstance(metadata, dict) else {}
@@ -4761,31 +4780,9 @@ def list_live_deployment_pending_entry_orders(
     if not normalized_deployment_id:
         raise ValueError("A deployment id is required for the pending entry orders")
     normalized_symbol = str(symbol or "").strip().upper()
-    init_db()
-    with get_session() as session:
-        statement = select(
-            LiveSignalModel.id,
-            LiveSignalModel.symbol,
-            LiveSignalModel.broker_order_id,
-            LiveSignalModel.action,
-            LiveSignalModel.source,
-            LiveSignalModel.metadata_json,
-        ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
-        if normalized_symbol:
-            statement = statement.where(
-                func.upper(LiveSignalModel.symbol) == normalized_symbol
-            )
-        signal_rows = session.exec(statement).all()
-        fill_rows = session.exec(
-            select(
-                LiveExecutionModel.signal_id,
-                func.coalesce(func.sum(LiveExecutionModel.filled_qty), 0.0),
-            )
-            .join(LiveSignalModel, LiveExecutionModel.signal_id == LiveSignalModel.id)
-            .where(LiveSignalModel.deployment_id == normalized_deployment_id)
-            .group_by(LiveExecutionModel.signal_id)
-        ).all()
-    filled_by_signal = {str(signal_id): float(filled or 0.0) for signal_id, filled in fill_rows}
+    signal_rows, filled_by_signal = _unfilled_entry_signal_rows(
+        normalized_deployment_id, normalized_symbol
+    )
 
     orders: list[LivePendingEntryOrder] = []
     for signal_id, row_symbol, broker_order_id, action, source, metadata in signal_rows:

@@ -4778,8 +4778,9 @@ def test_alpaca_pending_stop_is_refused_loudly():
         symbol="AAPL",
     )
 
+    kwargs = _alpaca_request_kwargs()
     with pytest.raises(ValueError, match="cannot carry protective SL/TP"):
-        adapter._build_order_request(signal, **_alpaca_request_kwargs())
+        adapter._build_order_request(signal, **kwargs)
 
 
 def test_alpaca_pending_entry_refuses_non_equity_symbol():
@@ -4793,8 +4794,9 @@ def test_alpaca_pending_entry_refuses_non_equity_symbol():
         symbol="BTCUSD",
     )
 
+    kwargs = _alpaca_request_kwargs()
     with pytest.raises(ValueError, match="US-equity"):
-        adapter._build_order_request(signal, **_alpaca_request_kwargs())
+        adapter._build_order_request(signal, **kwargs)
 
 
 def test_alpaca_pending_order_types_declares_limit_only():

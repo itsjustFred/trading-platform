@@ -147,6 +147,7 @@ from live_runner.exit_signals import (
     is_exit_order,
 )
 from live_runner.pending_entries import (
+    PendingEntrySpec,
     is_pending_entry_signal,
     pending_entry_spec,
 )
@@ -908,7 +909,7 @@ class InternalStrategyRunner:
             async with account_order_placement(str(deployment.account_id)):
                 return await adapter.cancel_orders(refs, symbol=symbol)
         except Exception as exc:  # except-kind: money-decision
-            logger.error(
+            logger.exception(
                 f"Internal strategy {what} could not cancel pending entry "
                 "orders; they may still rest at the broker",
                 extra={
@@ -964,26 +965,9 @@ class InternalStrategyRunner:
                     error=str(exc),
                 )
                 continue
-            if spec is None:
-                continue
-            is_expired = False
-            if spec.expiry_time is not None and now >= pd.Timestamp(spec.expiry_time):
-                is_expired = True
-            if (
-                not is_expired
-                and spec.expiry_bars is not None
-                and spec.bar_open is not None
-                and eval_frame is not None
-                and not eval_frame.empty
+            if spec is not None and self._pending_entry_expired(
+                spec, now=now, eval_frame=eval_frame
             ):
-                bar_open = pd.Timestamp(spec.bar_open)
-                bars_after = int(
-                    (pd.to_datetime(eval_frame["timestamp"], utc=True) > bar_open)
-                    .sum()
-                )
-                if bars_after >= spec.expiry_bars:
-                    is_expired = True
-            if is_expired:
                 expired_refs |= self._pending_order_refs(order)
         if not expired_refs:
             return
@@ -1004,6 +988,29 @@ class InternalStrategyRunner:
                     }
                 },
             )
+
+    @staticmethod
+    def _pending_entry_expired(
+        spec: PendingEntrySpec,
+        *,
+        now: pd.Timestamp,
+        eval_frame: pd.DataFrame | None,
+    ) -> bool:
+        """Whether a parsed pending spec is past either expiry rule."""
+        if spec.expiry_time is not None and now >= pd.Timestamp(spec.expiry_time):
+            return True
+        if (
+            spec.expiry_bars is None
+            or spec.bar_open is None
+            or eval_frame is None
+            or eval_frame.empty
+        ):
+            return False
+        bar_open = pd.Timestamp(spec.bar_open)
+        bars_after = int(
+            (pd.to_datetime(eval_frame["timestamp"], utc=True) > bar_open).sum()
+        )
+        return bars_after >= spec.expiry_bars
 
     async def _retire_superseded_pending_entries(
         self,

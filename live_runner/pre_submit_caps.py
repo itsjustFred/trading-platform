@@ -426,6 +426,35 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
     return step if math.isfinite(step) and step > 0 else None
 
 
+async def _fail_on_stale_quote(
+    *,
+    quote: Any,
+    max_quote_age: float,
+    figures: dict[str, Any],
+    fail: Callable[..., Awaitable[NoReturn]],
+) -> None:
+    """Refuse when the broker quote fails the freshness rule (#125)."""
+    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
+    time_rule, quote_age = live_quote_time_rule(
+        quote_time, now=datetime.now(timezone.utc), max_age_seconds=max_quote_age
+    )
+    if time_rule is None:
+        return
+    await fail(
+        "stale_quote",
+        f"the broker quote is not current ({time_rule}): time {quote_time!r}, "
+        f"age {quote_age!r}s, limit {max_quote_age}s",
+        {
+            **figures,
+            "quote_time": (
+                quote_time.isoformat() if isinstance(quote_time, datetime) else None
+            ),
+            "quote_age_seconds": quote_age,
+            "max_quote_age_seconds": max_quote_age,
+        },
+    )
+
+
 async def _verify_broker_facts(
     *,
     adapter: BaseLiveAdapter,
@@ -546,24 +575,9 @@ async def _verify_broker_facts(
     # Quote freshness, the same rule the entry-deviation gate applies (#125):
     # the caps compare against a live quote, so a stale cached spot — or one
     # with no usable broker time — must not pass.
-    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
-    time_rule, quote_age = live_quote_time_rule(
-        quote_time, now=datetime.now(timezone.utc), max_age_seconds=max_quote_age
+    await _fail_on_stale_quote(
+        quote=quote, max_quote_age=max_quote_age, figures=figures, fail=fail
     )
-    if time_rule is not None:
-        await fail(
-            "stale_quote",
-            f"the broker quote is not current ({time_rule}): time {quote_time!r}, "
-            f"age {quote_age!r}s, limit {max_quote_age}s",
-            {
-                **figures,
-                "quote_time": (
-                    quote_time.isoformat() if isinstance(quote_time, datetime) else None
-                ),
-                "quote_age_seconds": quote_age,
-                "max_quote_age_seconds": max_quote_age,
-            },
-        )
 
     if deviation > caps.max_price_deviation_fraction and not pending_entry:
         # #527: a resting stop/limit level is meant to sit away from the
