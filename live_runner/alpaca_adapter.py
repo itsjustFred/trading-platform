@@ -4171,7 +4171,11 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             # when the largest reservation reaches it - OCO parents and
             # their legs reserve the same shares, so quantities are never
             # summed; a split protection under-covers and keeps the marker,
-            # which the next replay re-verifies.
+            # which the next replay re-verifies. This deliberately uses the
+            # stricter single-candidate max rather than
+            # ``_covered_exit_protection_qty``'s per-unit sum: for spending a
+            # marker, under-counting coverage only ever keeps a marker that
+            # recovery then resolves.
             covered = max(
                 (
                     qty
@@ -4208,10 +4212,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         The caller holds the account order lock AND ``_order_book_lock``
         (inside ``_submit_exit_releasing_protection``), so the ~1 s of
         sleeps also blocks flatten sweeps and trailing replaces on this
-        adapter - the budget stays well under ~1.5 s. A still-working
-        order, a short fill, an unknown status or a failed re-read all keep
-        the marker - the connect replay is the backstop; the stream only
-        alerts (#350 review).
+        adapter. The clear check adds broker reads under the same locks - a
+        ``status=open`` listing, a ``status=all`` filled-parents listing
+        (bounded pages per ``_list_filled_parents_with_held_legs``) and a
+        position read, all scoped to the one symbol - so the budget is the
+        ~1.5 s of sleeps plus a handful of per-symbol round-trips, not the
+        sleeps alone. A still-working order, a short fill, an unknown status
+        or a failed re-read all keep the marker - the connect replay is the
+        backstop; the stream only alerts (#350 review).
         """
         order_id = _control_order_id(_order_attr(order, "id"))
         get_order = getattr(client, "get_order_by_id", None)

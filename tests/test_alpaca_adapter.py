@@ -5953,7 +5953,7 @@ def test_marker_survives_when_re_read_shows_a_short_fill(monkeypatch) -> None:
     adapter = _adapter(client)
     cleared = _patch_marker_clears(monkeypatch)
     order = client.orders[0]
-    plan = {"symbol": "AAPL", "exit_qty": 4.0}
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0}
 
     asyncio.run(
         adapter._maybe_clear_exit_marker_on_full_fill(
@@ -5990,7 +5990,7 @@ def test_marker_survives_when_re_read_shows_a_working_order(monkeypatch) -> None
     adapter = _adapter(client)
     cleared = _patch_marker_clears(monkeypatch)
     order = client.orders[0]
-    plan = {"symbol": "AAPL", "exit_qty": 4.0}
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0}
 
     async def _no_sleep(_seconds: float) -> None:
         return None
@@ -6638,7 +6638,7 @@ def test_marker_stays_when_the_exit_never_reads_terminal(monkeypatch) -> None:
         adapter._maybe_clear_exit_marker_on_full_fill(
             client,
             _reread_order("new"),
-            {"symbol": "AAPL", "exit_qty": 4.0},
+            {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0},
             signal_id="sig-1",
             sleep=_sleep,
         )
@@ -6674,7 +6674,7 @@ def test_marker_stays_and_stops_reading_when_the_re_read_fails(
         adapter._maybe_clear_exit_marker_on_full_fill(
             client,
             _reread_order("new"),
-            {"symbol": "AAPL", "exit_qty": 4.0},
+            {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0},
             signal_id="sig-1",
             sleep=_sleep,
         )
@@ -6683,6 +6683,58 @@ def test_marker_stays_and_stops_reading_when_the_re_read_fails(
     assert cleared == []
     assert reads == ["exit-1"]
     assert sleeps == []
+
+
+def test_a_failed_clear_check_keeps_the_marker_and_still_returns_the_order(
+    monkeypatch, caplog
+) -> None:
+    """The clear-check listing raising must not fail a filled exit's submit.
+
+    ``_exit_marker_clear_is_safe`` runs inside ``_submit_exit_releasing_protection``
+    AFTER the exit order was submitted and the remainder re-protected: an
+    exception escaping there would surface a filled exit as a failed submit to
+    the daemon. The ``except`` keeps the marker (the connect replay re-verifies)
+    and logs a WARNING; ``submit_order`` still returns the order (#367 review).
+    """
+    client = _FakeTradingClient(
+        orders=_filled_bracket(),
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+    captured: list[LiveSignal] = []
+    _patched_signal_store(monkeypatch, captured)
+    cleared = _patch_marker_clears(monkeypatch)
+    # The listings before the exit submit must keep working; only the
+    # clear-check listing - the first get_orders after the market exit was
+    # accepted - fails.
+    exploding = {"on": False}
+    real_get_orders = client.get_orders
+    real_submit = client.submit_order
+
+    def _get_orders(filter=None):  # noqa: A002 - mirrors alpaca-py
+        if exploding["on"]:
+            raise RuntimeError("503 listing orders")
+        return real_get_orders(filter)
+
+    def _submit(order_data):
+        result = real_submit(order_data)
+        if _type_text(order_data) == "market":
+            exploding["on"] = True
+        return result
+
+    client.get_orders = _get_orders  # type: ignore[method-assign]
+    client.submit_order = _submit  # type: ignore[method-assign]
+
+    with caplog.at_level("WARNING"):
+        broker_order_id = asyncio.run(adapter.submit_order(_exit_signal_full(), qty=10.0))
+
+    assert broker_order_id
+    assert cleared == []
+    assert any(
+        record.levelname == "WARNING"
+        and "exit marker clear check failed" in record.message
+        for record in caplog.records
+    )
 
 
 # ─── #350 bundle-84 review: crypto flatten attribution through the real path ──

@@ -483,9 +483,9 @@ the exit path's own cancel/submit/re-place), and the marker is also cleared
 right after the re-place when the exit order is already fully filled. Marker
 clears are never blind (#362): a flat read clears only while none of the
 marker-owned orders still work, and the immediate clear after a full fill
-re-checks position and open orders
-first - a fill landing between the read and the clear still finds the marker
-and replay resolves it.
+re-checks position and open orders first - the position must still match the
+planned remainder AND the working protection must cover it, so a fill landing
+between the read and the clear still finds the marker and replay resolves it.
 
 Refused before persistence in addition (ValueError, no signal row, no order): SL/TP on the
 wrong side of the entry, SL/TP within one tick of the entry, a missing/invalid SL/TP level,
