@@ -6034,6 +6034,56 @@ def test_marker_clears_when_re_read_shows_terminal_full_fill(monkeypatch) -> Non
     assert cleared == ["sig-1"]
 
 
+def test_marker_survives_when_flat_book_still_has_a_working_order(
+    monkeypatch,
+) -> None:
+    """A full exit does not spend the marker over a working book (#367 review).
+
+    The plan is the real full-exit shape (``reprotect_qty`` 0.0) and the
+    re-read proves a terminal full fill on a flat book - but a reducing-side
+    order still works on the symbol. A full-exit plan accounts for no
+    protection, so that order is not the plan's to ignore: if it fires it
+    opens the opposite position with the marker already spent. The replay
+    path keeps the marker in exactly this state, so the immediate clear
+    must too.
+    """
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="exit-full",
+                symbol="AAPL",
+                side="sell",
+                order_type="market",
+                qty=4.0,
+                status="filled",
+                filled_qty=4.0,
+            ),
+            _FakeOrder(
+                id="stray-sell",
+                symbol="AAPL",
+                side="sell",
+                order_type="limit",
+                qty=4.0,
+                limit_price=195.0,
+                status="new",
+            ),
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    cleared = _patch_marker_clears(monkeypatch)
+    order = client.orders[0]
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0}
+
+    asyncio.run(
+        adapter._maybe_clear_exit_marker_on_full_fill(
+            client, order, plan, signal_id="sig-1"
+        )
+    )
+
+    assert cleared == []
+
+
 # ─── #350 bundle-82 finish: in-flight guards, crypto key, scan bound ────
 
 

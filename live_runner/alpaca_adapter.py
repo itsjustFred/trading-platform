@@ -4153,8 +4153,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         current = await self._symbol_position_qty(symbol)
         if _is_flat(expected_qty):
             # A full exit leaves nothing: any position still open - or one
-            # that reopened since - means the marker is not spent yet.
+            # that reopened since - means the marker is not spent yet. And a
+            # flat plan accounts for NO protection, so any working order on
+            # the symbol at all keeps the marker: a reducing-side order left
+            # working on the flat book can still fire and open the opposite
+            # position with its only record already spent (#367 review).
             if current is not None:
+                return False
+            if next(self._iter_working_items(orders, symbol), None) is not None:
                 return False
         else:
             if current is None:
