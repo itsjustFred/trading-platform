@@ -81,7 +81,7 @@ def _build(name: str, data_dir: Path):
             risk_per_trade_pct=0.01,
             data_dir=str(data_dir),
             parameters=resolve_strategy_parameters(
-                str(path), {"fees": "zero", "slippage": "none", **params}
+                str(path), {**params, "fees": "zero", "slippage": "none"}
             ),
             **cfg_kwargs,
         )

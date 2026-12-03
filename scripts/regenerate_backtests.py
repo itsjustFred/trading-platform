@@ -38,7 +38,6 @@ import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from pydantic import ValidationError
 from sqlalchemy import delete
-from sqlalchemy.engine import make_url
 
 # isort: split
 
@@ -259,25 +258,42 @@ class RegenerationOutcome:
 TRADES_JSON_GLOB = "*.trades.json"
 
 
+def _sqlite_db_path(*, require_exists: bool) -> Path:
+    """Resolve the SQLite file backing the active engine, refusing unsafe URLs."""
+    from shared.database import get_engine, sqlite_url_file
+
+    engine = get_engine()
+    url = str(engine.url)
+    dialect_name = getattr(getattr(engine, "dialect", None), "name", "")
+    if dialect_name != "sqlite":
+        raise SystemExit(f"Refusing unsafe database engine: URL {url!r} is not SQLite")
+    raw_file = sqlite_url_file(url)
+    if not raw_file or raw_file == ":memory:":
+        raise SystemExit(
+            f"Refusing unsafe database engine: SQLite URL {url!r} names no database file"
+        )
+    path = Path(raw_file)
+    if not path.is_absolute():
+        raise SystemExit(
+            "Refusing unsafe database engine: SQLite URL "
+            f"{url!r} resolves to a path that is not absolute: {path}"
+        )
+    if require_exists and not path.exists():
+        raise SystemExit(
+            "Refusing unsafe database engine: SQLite database file "
+            f"{path} does not exist (URL {url!r})"
+        )
+    return path
+
+
 def _existing_db_path() -> Path:
-    """Resolve the SQLite database file backing the active engine.
+    """Resolve the existing SQLite database file backing the active engine.
 
-    The engine is created at import time from the resolved DATA_DIR, so tests that
-    swap ``shared.database.ENGINE`` need the path derived from the engine URL
-    rather than the module-level ``DB_PATH`` constant. The URL is parsed with
-    SQLAlchemy's own parser instead of string surgery — URL renderings differ
-    between versions (relative ``sqlite:///x.db`` vs absolute
-    ``sqlite:////abs/x.db``), and mis-deriving the path would silently back up
-    and restore the wrong database file.
+    Unsafe engine URLs — non-SQLite, in-memory, relative, or a missing file —
+    refuse instead of falling back to ``DB_PATH``: backing up or purging the
+    wrong database is worse than stopping.
     """
-    from shared.database import DB_PATH, get_engine
-
-    database = make_url(str(get_engine().url)).database
-    if database:
-        engine_path = Path(database)
-        if engine_path.is_absolute():
-            return engine_path
-    return DB_PATH
+    return _sqlite_db_path(require_exists=True)
 
 
 def _dump_sqlite_backup(db_path: Path, backup_dir: Path) -> Path | None:
@@ -373,7 +389,7 @@ def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[
     """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts."""
     resolved_backup_dir = _validate_backup_dir(backup_dir)
     resolved_data_dir = data_dir if data_dir is not None else DATA_DIR
-    db_path = _existing_db_path()
+    db_path = _sqlite_db_path(require_exists=False)
     sqlite_restored = 0
     json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
     backup_db = resolved_backup_dir / db_path.name
@@ -493,6 +509,11 @@ def _run_strategy(
     # asset_class, and a gross-parity corpus must not silently pick up
     # per-class costs either.
     parameters = {**parameters, "fees": "zero", "slippage": "none"}
+    declares_sizing = (
+        "risk_per_trade_pct" in parameters
+        or "fixed_risk_amount" in parameters
+        or "Fixed_Risk_Amount" in parameters
+    )
 
     try:
         # Shared request->config builder (#556): ``signal_exit_fill`` stays
@@ -510,11 +531,10 @@ def _run_strategy(
                 initial_capital=100_000.0,
                 modeling_resolution="open_close",
                 # The engine refuses a run with no sizing declaration
-                # (C1): 1% risk per trade, same convention as
-                # ``overnight_strategy_discovery``. Strategies whose
-                # parameters declare ``fixed_risk_amount`` still size
-                # fixed-risk — this is the fallback, not an override.
-                risk_per_trade_pct=0.01,
+                # (C1): fall back to 1% only when the strategy declares no
+                # sizing of its own — a declared rule, or the C1 refusal,
+                # must stand rather than being silently re-sized.
+                risk_per_trade_pct=None if declares_sizing else 0.01,
                 data_dir=str(data_dir),
                 parameters=parameters,
             ),
@@ -658,6 +678,9 @@ def regenerate(
     resolved_backup_dir = _validate_backup_dir(
         backup_dir if backup_dir is not None else _default_backup_dir()
     )
+    # Refuse an unsafe engine URL before ``init_db``/backup/purge: a non-SQLite
+    # or file-less URL must never reach the destructive path.
+    _sqlite_db_path(require_exists=False)
     # The purge deletes from every backtest table, so the schema must exist
     # even on a fresh DATA_DIR — ``init_db`` is otherwise only reached later
     # through ``plan_regeneration``/``list_backtest_ids``.

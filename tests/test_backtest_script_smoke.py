@@ -107,6 +107,46 @@ def test_engine_equivalence_dump_runs_on_synthetic_data(tmp_path: Path) -> None:
     assert case["bars"] > 0
 
 
+def test_engine_equivalence_cost_declaration_overrides_case_params(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A parity case cannot smuggle costs past the gross declarations: the
+    harness's ``fees``/``slippage`` keys are laid on top of case params."""
+    import scripts.engine_equivalence as equivalence
+
+    captured = {}
+
+    class _FakeEngine:
+        def __init__(self, config, symbol):
+            captured["config"] = config
+
+    monkeypatch.setattr(equivalence, "TradeEngine", _FakeEngine)
+    monkeypatch.setattr(
+        equivalence,
+        "load_ohlcv",
+        lambda *_args, **_kwargs: pd.DataFrame({"close": [1.0, 2.0]}),
+    )
+    monkeypatch.setitem(
+        equivalence.CASES,
+        "cost_override",
+        (
+            "example_sma",
+            "EURUSD",
+            "1h",
+            "2024-01-01",
+            "2024-01-02",
+            {"fees": "paid", "slippage": "spread", "slippage_default_bps": 7.0},
+        ),
+    )
+
+    equivalence._build("cost_override", tmp_path)
+
+    parameters = captured["config"].parameters
+    assert parameters["fees"] == "zero"
+    assert parameters["slippage"] == "none"
+    assert parameters["slippage_default_bps"] == 7.0
+
+
 # ─── scripts/intraday_volatility_breakout_audit/run_native_window.py ──────────
 
 
@@ -205,6 +245,14 @@ def test_regenerate_backtests_runs_one_strategy_on_synthetic_data(tmp_path: Path
     assert proc.returncode == 0, proc.stderr
     assert "successes=1" in proc.stdout
     assert "failures=0" in proc.stdout
+
+    artifacts = list((data_root / "backtests").glob("*.trades.json"))
+    assert len(artifacts) == 1
+    meta = json.loads(artifacts[0].read_text(encoding="utf-8"))["meta"]
+    assert meta["risk_per_trade_pct"] == 0.01
+    assert meta["parameters"]["slippage"] == "none"
+    assert meta["parameters"]["fees"] == "zero"
+    assert meta["data"]["slippage"]["models"]["EURUSD"]["model"] == "none"
 
 
 def test_regenerate_backtests_gross_parity_runs_without_asset_class(tmp_path: Path) -> None:

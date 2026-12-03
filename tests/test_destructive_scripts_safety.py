@@ -11,6 +11,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -89,10 +90,12 @@ def _seed_corpus(database, tmp_path: Path) -> Path:
 def test_existing_db_path_prefers_absolute_engine_url(monkeypatch, tmp_path):
     from scripts import regenerate_backtests as script
 
-    engine = database.create_engine(f"sqlite:///{(tmp_path / 'engine.db').as_posix()}")
+    db_file = tmp_path / "engine.db"
+    db_file.touch()
+    engine = database.create_engine(f"sqlite:///{db_file.as_posix()}")
     monkeypatch.setattr(database, "ENGINE", engine)
 
-    assert script._existing_db_path() == tmp_path / "engine.db"
+    assert script._existing_db_path() == db_file
     engine.dispose()
 
 
@@ -173,16 +176,147 @@ def test_sqlite_backup_survives_persisted_wal_content(tmp_path):
     assert not (backup_dir / "backtests.db-wal").exists()
 
 
-def test_existing_db_path_falls_back_when_engine_url_is_not_absolute(monkeypatch):
+def test_existing_db_path_refuses_non_sqlite_engine_url(monkeypatch):
+    from scripts import regenerate_backtests as script
+
+    engine = SimpleNamespace(
+        url="postgresql://user:pass@localhost/trading",
+        dialect=SimpleNamespace(name="postgresql"),
+    )
+    monkeypatch.setattr(database, "ENGINE", engine)
+
+    with pytest.raises(SystemExit, match="not SQLite"):
+        script._existing_db_path()
+
+
+@pytest.mark.parametrize("url", ["sqlite://", "sqlite:///:memory:"])
+def test_existing_db_path_refuses_sqlite_url_without_file(monkeypatch, url):
+    from scripts import regenerate_backtests as script
+
+    engine = database.create_engine(url)
+    monkeypatch.setattr(database, "ENGINE", engine)
+
+    with pytest.raises(SystemExit, match="no database file"):
+        script._existing_db_path()
+    engine.dispose()
+
+
+def test_existing_db_path_refuses_relative_sqlite_url(monkeypatch):
     from scripts import regenerate_backtests as script
 
     engine = database.create_engine("sqlite:///relative.db")
     monkeypatch.setattr(database, "ENGINE", engine)
 
-    # A relative engine URL cannot be trusted to point at the live corpus, so the
-    # resolver must fall back to shared.database.DB_PATH.
-    assert script._existing_db_path() == database.DB_PATH
+    with pytest.raises(SystemExit, match="not absolute"):
+        script._existing_db_path()
     engine.dispose()
+
+
+def test_existing_db_path_refuses_missing_sqlite_file(monkeypatch, tmp_path):
+    from scripts import regenerate_backtests as script
+
+    missing = tmp_path / "missing.db"
+    engine = database.create_engine(f"sqlite:///{missing.as_posix()}")
+    monkeypatch.setattr(database, "ENGINE", engine)
+
+    with pytest.raises(SystemExit, match="does not exist"):
+        script._existing_db_path()
+    engine.dispose()
+
+
+def test_regenerate_refuses_non_sqlite_engine_before_backup_or_purge(
+    monkeypatch, tmp_path
+):
+    from scripts import regenerate_backtests as script
+
+    engine = SimpleNamespace(
+        url="postgresql://user:pass@localhost/trading",
+        dialect=SimpleNamespace(name="postgresql"),
+    )
+    monkeypatch.setattr(database, "ENGINE", engine)
+    monkeypatch.setattr(script, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(script, "BACKTESTS_DIR", tmp_path / "backtests")
+    monkeypatch.setattr(
+        script, "init_db", lambda: pytest.fail("init_db must not run for a non-SQLite engine")
+    )
+    monkeypatch.setattr(
+        script,
+        "_snapshot_corpus",
+        lambda *_args: pytest.fail("backup must not run for a non-SQLite engine"),
+    )
+    monkeypatch.setattr(
+        script,
+        "_purge_sqlite_backtests",
+        lambda: pytest.fail("SQLite purge must not run for a non-SQLite engine"),
+    )
+    monkeypatch.setattr(
+        script,
+        "_purge_json_backtests",
+        lambda *_args: pytest.fail("JSON purge must not run for a non-SQLite engine"),
+    )
+
+    with pytest.raises(SystemExit, match="not SQLite"):
+        script.regenerate(
+            dry_run=False,
+            assume_yes=True,
+            backup_dir=tmp_path / "backup",
+        )
+
+
+def _write_sizing_strategy(tmp_path: Path, parameters: dict) -> Path:
+    strategy_dir = tmp_path / "strategies" / "sized_demo"
+    strategy_dir.mkdir(parents=True)
+    strategy_path = strategy_dir / "sized_demo.py"
+    strategy_path.write_text(
+        "STRATEGY_META = {"
+        f"'name': 'sized_demo', 'parameters': {parameters!r}"
+        "}\n",
+        encoding="utf-8",
+    )
+    return strategy_path
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected_risk_pct"),
+    [
+        ({}, 0.01),
+        ({"fixed_risk_amount": 500.0}, None),
+        ({"Fixed_Risk_Amount": 500.0}, None),
+        ({"risk_per_trade_pct": 0.02}, None),
+    ],
+)
+def test_regenerate_sizing_fallback_only_when_strategy_declares_none(
+    monkeypatch, tmp_path, parameters, expected_risk_pct
+):
+    from scripts import regenerate_backtests as script
+
+    strategy_path = _write_sizing_strategy(tmp_path, parameters)
+    captured = {}
+
+    def fake_build_backtest_config(request, *, engine=None):
+        captured["request"] = request
+        raise script.BacktestRunError("captured request")
+
+    monkeypatch.setattr(script, "get_engine", lambda _name: object())
+    monkeypatch.setattr(script, "build_backtest_config", fake_build_backtest_config)
+
+    entry = {
+        "engine": "native",
+        "strategy": "sized_demo",
+        "symbol": "EURUSD",
+        "timeframe": "1h",
+        "start": "2024-01-01",
+        "end": "2024-01-31",
+    }
+    with pytest.raises(script.BacktestRunError, match="captured request"):
+        script._run_strategy(
+            entry,
+            strategy_path,
+            data_dir=tmp_path,
+            backtests_dir=tmp_path / "backtests",
+        )
+
+    assert captured["request"].risk_per_trade_pct == expected_risk_pct
 
 
 def test_regenerate_dry_run_reports_plan_without_destroying(isolated_db, monkeypatch, tmp_path):
