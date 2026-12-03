@@ -24,9 +24,16 @@ permissions:
   contents: read
 
 # One run per PR, newest wins: an older run that finishes late must not
-# overwrite the comment a newer run already posted.
+# overwrite the comment a newer run already posted. Labeled/unlabeled events
+# for OTHER labels produce a skipped run — they get their own group so they
+# cannot cancel a real check in flight; every run that can actually execute
+# shares the 'code' group.
 concurrency:
-  group: parity-${{ github.event.pull_request.number }}
+  group: >-
+    parity-${{ github.event.pull_request.number }}-${{
+      ((github.event.action == 'labeled' || github.event.action == 'unlabeled')
+        && github.event.label.name != 'strategy-integration'
+        && github.event.label.name) || 'code' }}
   cancel-in-progress: true
 
 jobs:
