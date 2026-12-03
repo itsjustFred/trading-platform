@@ -389,6 +389,54 @@ def test_restore_backups_resolves_db_from_requested_data_dir(
         ]
 
 
+def test_regenerate_initializes_schema_before_purge(isolated_db, monkeypatch, tmp_path):
+    """``init_db`` must run before the purge so a fresh DATA_DIR has schema."""
+    from scripts import regenerate_backtests as script
+
+    order: list[str] = []
+    monkeypatch.setattr(script, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(script, "BACKTESTS_DIR", tmp_path / "backtests")
+    monkeypatch.setattr(script, "init_db", lambda: order.append("init_db"))
+    monkeypatch.setattr(
+        script, "_purge_sqlite_backtests", lambda: order.append("purge_sqlite")
+    )
+    monkeypatch.setattr(script, "_snapshot_corpus", lambda *_args: None)
+    monkeypatch.setattr(script, "_purge_json_backtests", lambda *_args: 0)
+    monkeypatch.setattr(
+        script, "plan_regeneration", lambda **_kwargs: script.RegenerationPlan(no_data=True)
+    )
+
+    script.regenerate(dry_run=False, assume_yes=True, backup_dir=tmp_path / "backup")
+
+    assert order == ["init_db", "purge_sqlite"]
+
+
+def test_regenerate_refuses_when_corpus_db_is_not_engine_db(
+    isolated_db, monkeypatch, tmp_path
+):
+    """A DATA_DIR that does not resolve to the engine's SQLite file must stop
+    before backup/purge — otherwise the two halves target different files."""
+    from scripts import regenerate_backtests as script
+
+    other_dir = tmp_path / "other"
+    monkeypatch.setattr(script, "DATA_DIR", other_dir)
+    monkeypatch.setattr(script, "BACKTESTS_DIR", other_dir / "backtests")
+    monkeypatch.setattr(
+        script, "init_db", lambda: pytest.fail("init_db must not run on a split target")
+    )
+    monkeypatch.setattr(
+        script, "_snapshot_corpus", lambda *_args: pytest.fail("backup must not run")
+    )
+    monkeypatch.setattr(
+        script,
+        "_purge_sqlite_backtests",
+        lambda: pytest.fail("purge must not run on a split target"),
+    )
+
+    with pytest.raises(SystemExit, match="must target one file"):
+        script.regenerate(dry_run=False, assume_yes=True, backup_dir=tmp_path / "backup")
+
+
 def test_regenerate_dry_run_reports_plan_without_destroying(isolated_db, monkeypatch, tmp_path):
     from scripts import regenerate_backtests as script
 

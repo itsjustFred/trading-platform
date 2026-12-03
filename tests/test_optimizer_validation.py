@@ -405,6 +405,14 @@ def test_runtime_config_accepts_zero_risk_sizing(tmp_path: Path):
     assert runtime["risk_per_trade_pct"] == 0.0
 
 
+def test_runtime_config_rejects_risk_above_one(tmp_path: Path):
+    result = _base_result(tmp_path)
+    result.meta.risk_per_trade_pct = 1.5
+
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        optimizer_module._runtime_config_from_base_result(result)
+
+
 # ─── Mutation hardening: penalty margin + empty-study guard ─────────────────
 
 
