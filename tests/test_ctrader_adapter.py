@@ -6787,7 +6787,11 @@ def test_close_positions_rebuilds_the_book_maps_from_the_snapshot() -> None:
     assert outcome.complete
     assert adapter._position_ids_by_symbol == {"EURUSD": (11,)}
     assert adapter._position_volumes == {11: 6000}
-    assert set(adapter._position_orders_cache) == {11}
+    # Only this sweep's own close is evicted from the orders cache: id 12 is
+    # absent from the fresh snapshot but may still be open (a truncated read
+    # cannot be told from a sibling's close), and the cache's own staleness
+    # guard handles a genuinely dead entry.
+    assert set(adapter._position_orders_cache) == {11, 12}
 
 
 def test_close_positions_reports_unusable_ids_as_unidentified() -> None:

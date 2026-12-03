@@ -6602,7 +6602,6 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         surviving_ids: dict[str, list[int]] = {}
         surviving_volumes: dict[int, int] = {}
-        surviving_position_ids: set[int] = set()
         for position in positions:
             position_id = self._positive_int(getattr(position, "positionId", 0))
             if position_id is None or position_id in closed_ids:
@@ -6610,16 +6609,18 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             row = self._position_row(position, symbol_id_to_name)
             if row is None or row["position_id"] <= 0:
                 continue
-            surviving_position_ids.add(row["position_id"])
             surviving_ids.setdefault(row["symbol"], []).append(row["position_id"])
             surviving_volumes[row["position_id"]] = row["volume"]
         self._position_ids_by_symbol = {
             symbol: tuple(ids) for symbol, ids in surviving_ids.items()
         }
         self._position_volumes = surviving_volumes
-        for cached_id in list(self._position_orders_cache):
-            if cached_id not in surviving_position_ids:
-                self._position_orders_cache.pop(cached_id, None)
+        # Only this sweep's own closes are evicted: the orders cache has its
+        # own staleness guard, and evicting ids merely absent from this
+        # snapshot could drop entries for positions a truncated read omitted
+        # while they are still open.
+        for position_id in closed_ids:
+            self._position_orders_cache.pop(position_id, None)
         return ControlOutcome(
             completed=closed,
             unidentified=tuple(unidentified),
