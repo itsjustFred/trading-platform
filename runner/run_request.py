@@ -41,12 +41,9 @@ class EngineRunRequest:
     """
 
     engine_name: str = "native"
-    #: Path handed to ``engine.run`` — may be a registry slug's resolved file
-    #: or an explicit ``.py`` path; the builder does not police it.
-    strategy_path: str = ""
     #: ``BacktestConfig.strategy_name`` — the display/meta name, which is NOT
-    #: always the same string as ``strategy_path`` (slug vs file stem vs
-    #: ``--name`` override).
+    #: always the same string as the strategy file path handed to
+    #: ``engine.run`` (slug vs file stem vs ``--name`` override).
     strategy_name: str = ""
     symbols: tuple[str, ...] = ()
     timeframe: str = ""

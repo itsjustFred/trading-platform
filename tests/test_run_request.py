@@ -22,7 +22,6 @@ from runner.run_request import (
 def _minimal_request(**overrides: Any) -> EngineRunRequest:
     payload: dict[str, Any] = {
         "engine_name": "native",
-        "strategy_path": "strategies/example_sma/example_sma.py",
         "strategy_name": "example_sma",
         "symbols": ("PARITY",),
         "timeframe": "1h",
