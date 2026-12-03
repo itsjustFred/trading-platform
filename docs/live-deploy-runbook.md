@@ -171,9 +171,12 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   loop would end in give-up) or it fills at the market on the spot. The amendment goes to the
   last trailed level that stays clear of the last close, and the closes it stops at stay
   unprocessed and are replayed on the next pass, so no close is applied to a stop that would
-  cross and no trailed peak is lost — it is applied as soon as the market is back above it. A
-  stop the broker already holds on the wrong side of the market is left exactly as it is. This
-  never loosens a stop: the broker's own stop stays in force until a better one is confirmed.
+  cross and no trailed peak is lost — it is applied as soon as the market is back above it. That
+  holds only while the deferred peak stays inside the 50-bar market-data window
+  (`TRAILING_BAR_LOOKBACK`); a peak that ages out of the window during a long deferral is dropped
+  silently. A stop the broker already holds on the wrong side of the market is left exactly as it
+  is. This never loosens a stop: the broker's own stop stays in force until a better one is
+  confirmed.
 - Shutdown: an amendment that is already in flight when SIGINT/SIGTERM arrives is drained (30 s)
   before the daemon's loops are cancelled, so the daemon always learns whether the stop moved; a
   new amendment is refused once the stop flag is set and retried on the next start (the previous
@@ -219,19 +222,19 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   quantity the broker reports as larger than the position holds is therefore left **untrailed**:
   the loop reports it (`Protective stop quantity exceeds the open position; the stop is left
   untrailed until it is resized to the quantity held`, with account, symbol, signal, stop order
-  id, stop quantity and position quantity) as an ERROR with one Sentry event
-  (`component=live_trailing_stops`) on every transition into the mismatch — so a second partial
+  id, stop quantity and position quantity) as an ERROR (which Sentry captures,
+  `component=live_trailing_stops`) on every transition into the mismatch — so a second partial
   exit after a resize is reported again — and amends nothing. The pause covers the whole trade,
   not only the over-covered part: while the stop cannot sell the position it protects, nothing
   about it is trusted, so no close is trailed at all until the leg is resized. A repeat while the
-  mismatch lasts is silent: the state has not changed and one event per transition is the alert.
+  mismatch lasts is silent: the state has not changed and one report per transition is the alert.
   Only a manual resize ends the pause, which is why the transition is an ERROR rather than a
-  WARNING: nobody
-  reads a warning that says a live position is no longer trailed. It is not a failure: no retry,
-  no give-up, and no bar is consumed, so the moment the stop is resized to the quantity held (by
-  hand today) the trail resumes and applies every close it skipped (up to 50). The pause also
-  ends any failure run that was recorded before it, and clears a give-up: the pass that finds the
-  oversized stop did reach the broker, so it counts as a success like any other pass.
+  WARNING: nobody reads a warning that says a live position is no longer trailed. It is not a
+  failure: no retry, no give-up, and no bar is consumed, so the moment the stop is resized to the
+  quantity held (by hand today) the trail resumes and applies every close it skipped (up to 50).
+  The pause also ends any failure run that was recorded before it, and clears a
+  give-up: the pass that finds the oversized stop did reach the broker, so it counts as a success
+  like any other pass.
   A stop the broker reports no quantity for is trailed as usual. Resizing the stop on the trail
   itself (a replace carrying `qty=`) is the follow-up, gated on the paper probe of #258.
 
@@ -335,9 +338,6 @@ clean-up.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
-- Not covered by this PR: `close_all_positions` on a bracket with a `held` stop leg returned
-  `orders-still-working ... NO-STOP-RESTORED` (the sweep lists open orders only); the leg was
-  cancelled by Alpaca's OCO handling and the position was closable afterwards. Tracked separately.
 - Still **not** covered (#258): a replace that carries `qty=` on that `held` stop leg, and whether
   the replacement is still visible as a held leg / open order after a second amend. Until that
   probe runs (a bracket entry, a partial exit, then a trail trigger, in market hours), a stop that

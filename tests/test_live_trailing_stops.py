@@ -49,7 +49,7 @@ T0 = datetime(2026, 1, 5, 15, 0, tzinfo=timezone.utc)
 MINUTE = timedelta(minutes=1)
 ACCOUNT = "acc-alpaca"
 #: The report the loop raises on every transition into the stop-quantity
-#: mismatch (#258): an ERROR with a Sentry event, because only an operator can
+#: mismatch (#258): an ERROR (which Sentry captures), because only an operator can
 #: end that pause.
 _OVERSIZED_STOP_REPORT = (
     "Protective stop quantity exceeds the open position; the stop is left "
@@ -2014,6 +2014,55 @@ def test_a_failure_run_does_not_outlive_the_pause_it_was_recorded_before(
     ]
 
 
+def test_a_failure_run_does_not_outlive_the_crossing_clamp_pause(
+    live: _Live, surfaced
+) -> None:
+    """The "would sit at or beyond the latest close" pause must end a failure run.
+
+    That state can last many bars: the market has to recover above a deferred
+    peak. Without ``_resume`` on that path a failure run recorded before the
+    pause would survive into the resumed trail, and the first failure after
+    the market recovers would be measured against a first failure from before
+    the pause — giving the position up on the spot, the same bug class as the
+    oversized-stop pause above.
+    """
+    live.client.replace_error = RuntimeError("422 the amendment was refused")
+    manager = LiveTrailingStopManager()
+
+    # One transient amendment failure before the crossing clamp engages.
+    live.feed(manager, [103.0])
+    trail = manager._trails[(ACCOUNT, "AAPL")]
+    assert trail.outage.failures == 1
+    assert [message for message, _ in surfaced] == [_RETRY_REPORT]
+
+    # The broker's stop now sits above the market (a peak the market fell
+    # through and has not recovered above): every pass is the crossing-clamp
+    # pause, which reached the broker and found a state it correctly refuses
+    # to amend — a successful pass, not a failure. Keep it paused for longer
+    # than the give-up window measured from that first failure.
+    live.client.orders = [
+        _FakeOrder("stop-1+", "AAPL", "sell", order_type="stop", qty=10, stop_price=104.0),
+        _FakeOrder("tp-1", "AAPL", "sell", qty=10),
+    ]
+    live.feed(manager, [103.5] * 45)
+    assert live.client.replace_calls == [("stop-1", 101.97)]
+    assert trail.outage.failures == 0
+    assert trail.outage.first_failure_at is None
+    assert trail.outage.given_up is False
+
+    # The market recovers above the deferred peak: the catch-up now produces
+    # an amendment, and its refusal starts a failure run of its own.
+    live.feed(manager, [106.0])
+
+    assert trail.outage.failures == 1
+    assert trail.outage.given_up is False
+    assert trail.outage.first_failure_at == T0 + 47 * MINUTE + timedelta(seconds=2)
+    assert [message for message, _ in surfaced] == [
+        _RETRY_REPORT,
+        _RETRY_REPORT,
+    ]
+
+
 def test_the_pause_resumes_a_trail_that_was_already_given_up_on(
     live: _Live, surfaced, monkeypatch
 ) -> None:
@@ -2122,14 +2171,14 @@ def test_a_stop_matching_the_position_is_not_reported(live: _Live, surfaced) -> 
     assert surfaced == []
 
 
-def test_the_pause_is_an_error_with_a_sentry_event_once_per_transition(
+def test_the_pause_is_an_error_once_per_transition(
     live: _Live, surfaced, monkeypatch
 ) -> None:
     """Only a manual resize ends the pause, so it must not be a WARNING.
 
     The skip leaves a live position untrailed for as long as the operator takes
     to notice, which is exactly the case a WARNING is lost in: the transition
-    into the mismatch is an ERROR with one Sentry event, a repeat while the
+    into the mismatch is an ERROR (which Sentry captures), a repeat while the
     mismatch lasts is silent, and the transition back (the resize) is silent too.
     """
     infos = _infos(monkeypatch)

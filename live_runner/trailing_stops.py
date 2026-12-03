@@ -854,7 +854,7 @@ class LiveTrailingStopManager:
         """The broker-tick-rounded stop after one engine call per new bar close.
 
         Same arithmetic as the replay adapter, starting from the stop the broker holds, in
-        bar order: entry ``i`` is the stop the engine holds once the first ``i`` closes
+        bar order: entry ``i`` is the stop the engine holds once the first ``i + 1`` closes
         have been applied. The percent arithmetic does not read the entry price; the model
         only requires a positive one, so a broker row without it falls back to the first
         bar close rather than blocking the trail.
@@ -947,9 +947,9 @@ class LiveTrailingStopManager:
         every transition into the mismatch (a second partial exit after a resize is
         reported again) rather than once per position. Only an operator can end the
         pause, and a WARNING nobody reads would leave a live position untrailed
-        indefinitely, so the transition is an ERROR with a Sentry event; a repeat
-        while the mismatch lasts is silent, because the state has not changed and
-        one event per transition is the alert.
+        indefinitely, so the transition is an ERROR (which Sentry captures); a
+        repeat while the mismatch lasts is silent, because the state has not
+        changed and one report per transition is the alert.
         """
         held = abs(_position_qty(position))
         oversized = stop.qty is not None and stop.qty > held + _STOP_QTY_TOLERANCE
@@ -1031,7 +1031,7 @@ class LiveTrailingStopManager:
 
     @staticmethod
     def _surface_message(message: str, context: Mapping[str, Any]) -> None:
-        """Report a state an operator has to act on: ERROR plus one Sentry event."""
+        """Report a state an operator has to act on: an ERROR (which Sentry captures)."""
         logger.error(message, extra={"data": dict(context)})
         with contextlib.suppress(Exception):
             capture_message(
