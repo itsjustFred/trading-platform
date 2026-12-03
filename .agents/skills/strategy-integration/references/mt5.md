@@ -1,0 +1,65 @@
+# MT5 sources
+
+Adds to the steps in `SKILL.md` when the source is an MT5 Expert Advisor. The port is judged by **parity**: CI (`.github/workflows/parity.yml`) runs the EA in the MT5 Strategy Tester and the native port on the same data, then posts a comparison on the PR. It runs when the PR has the `strategy-integration` label and touches `strategies/*/mt5/**`. Parity is informational; the check goes red only when a run breaks, never because trades differ. You judge the differences.
+
+## What the EA needs
+
+- **Source.** The `.mq5` goes into `strategies/<name>/mt5/`. A compiled `.ex5` without source cannot run parity: treat the strategy as an external source and say so in `SOURCE.md`. An `.mq4` is ported to `.mq5` first; that port is itself a conversion and its choices go into `SOURCE.md`.
+- **Inputs.** Every `input` becomes a `STRATEGY_META["parameters"]` entry with the same default. When the run uses non-default inputs, add a setfile (`<SYMBOL>_<TF>.set`) beside the `.mq5`.
+- **Signal trace (optional, recommended for anything with more than two indicators).** Add `TE_Trace("<name>", value)` calls for the values that drive decisions (indicator values, levels, filter states), once per bar. The workflow injects `tools/mt5_ci/TradeExport.mqh` and the `OnDeinit` hook into a copy (see `docs/mt5_trade_export.md` for the shapes it cannot handle); leave the EA's logic untouched. The native port logs the same names, so the comparison can point at the **first divergent bar** instead of "trade 37 is missing".
+
+## parity.yaml
+
+Lives at `strategies/<name>/mt5/parity.yaml`:
+
+```yaml
+version: 1
+ea: IntradayVolatilityBreakout.mq5
+setfile: EURUSD_H1.set          # optional
+model: 1                        # 1 = "1 minute OHLC"
+runs:
+  - {symbol: EURUSD, tf: H1, from: 2023-01-01, to: 2024-12-31}
+  - {symbol: NAS100, tf: M15, from: 2024-01-01, to: 2024-12-31}
+reason: "EURUSD covers the 24h FX session and the 2023/2024 DST switches; NAS100 M15 covers session gaps, the 16:00 ET flatten and fast stop hits."
+```
+
+Choose runs by **edge-case risk**, not by where the strategy looks good. Cover what the EA's logic is most likely to get wrong in the port:
+
+- every timeframe and higher-timeframe read the EA uses (`iATR(_Symbol, PERIOD_D1, …)` needs a run long enough for D1 warm-up);
+- both DST switches (late March, late October, and the US dates two to three weeks apart) when the EA uses clock times;
+- weekend and holiday gaps for anything with stops, sessions or day rolls;
+- both directions, and the reverse/fade mode if the EA has one;
+- an instrument from each asset class the strategy targets.
+
+Keep it small: two to four runs, each at most about two years on H1 and a few months on M1/M5. More data finds the same bugs more slowly. `reason` says which edge case each run covers.
+
+## Tester quirks ("1 minute OHLC", `model: 1`)
+
+The MT5 tester builds a custom symbol from our Dukascopy M1 bid bars plus a per-bar spread (`MqlRates.spread` from ask − bid). So:
+
+- **Tick synthesis.** Each M1 bar becomes a few synthetic ticks: open, then the high and low in the order MT5 derives from the bar's shape, then close. A stop and a target touched in the same M1 bar resolve in that order, which can differ from the native engine's same-bar priority (contract §3). Check the tester docs (Context7 `/websites/mql5docs_onrender`, "tick generation") before calling a same-bar difference a bug.
+- **Spread is per bar,** not per tick. Ask = bid + that bar's spread. Entries near a spread spike can differ by the spread change inside the bar.
+- **Gaps.** The tester fills a stop that gaps at the next synthetic tick, i.e. the bar's open; the native engine does the same (gap rule, contract §1). A gap fill at the level on one side and at the open on the other is a port bug.
+- **Missing bars.** Where Dukascopy has no M1 bar the custom symbol has none either; the EA's `iTime`/`iBarShift` arithmetic can then skip a bar the port does not, or vice versa. D1 bars are built on the custom symbol's clock (UTC), not a broker's GMT+2/+3 clock: an EA relying on broker-day D1 bars changes behaviour, and the README records the mapping.
+- **Indicator shift.** `iATR(…, 1)`, `CopyBuffer(…, 1, …)` read the last *closed* bar; index 0 is the forming bar. Array direction depends on `ArraySetAsSeries`. Get this right first: it causes most one-bar offsets.
+- **New-bar logic.** EAs usually act in `OnTick` behind a "new bar" check. The first tick of bar N+1 is where the EA acts on bar N's close, which is exactly the native next-open fill. An EA acting on every tick (`SYMBOL_LAST`, `SymbolInfoDouble(SYMBOL_BID)`) inside a bar has no exact bar-level equivalent; port it as a pending order (stop/limit at the level) and record the deviation.
+- **Broker constraints.** `SYMBOL_TRADE_STOPS_LEVEL`, volume steps and `NormalizeDouble` rounding come from the custom symbol's spec, which CI sets; differences in the last digit of a price are not deviations.
+
+## Judging the parity comment
+
+The comment shows matched trade pairs with time and price deltas, unmatched trades on each side, the first divergent trade, and both stats tables computed by the same code.
+
+1. Start at the **first divergent bar** (or trade). Everything after it can be a consequence; never explain a later difference before the first one is understood.
+2. Classify it: a **port bug** (fix the port, push, let parity run again), a **documented engine difference** (same-bar priority, spread granularity, tick synthesis: accept with a reason), or a **data difference** (missing bar, D1 clock: accept with a reason or change the run window).
+3. Repeat from the next divergence until the remaining ones are all accepted.
+4. Record each accepted deviation in the PR: trade or bar, size of the difference, class, reason. "Small" is not a reason; "same-bar SL/TP on 2024-03-12 14:31, tester tick order hit TP first, contract §3" is.
+
+Done when the trade counts match or every unmatched trade is explained, and no divergence class is left unexplained.
+
+## Debug loop
+
+When the first divergence is a port bug and the cause is not obvious:
+
+1. Take the bar's timestamp and both sides' trace values (`TE_Trace` on MT5, the port's debug output natively).
+2. Find the first traced value that differs. Its inputs are the next suspects: compare those bars' OHLC and spread between the custom symbol and the store.
+3. Fix the smallest thing that explains it, add a unit test for that exact case (synthetic bars reproducing it), push, and read the new comment from the top.
