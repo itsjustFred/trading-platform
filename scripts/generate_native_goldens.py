@@ -145,14 +145,19 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
     if not isinstance(expected.get("stats"), dict):
         _fail(path, "expected.stats must be a mapping")
 
-    regenerated = golden.get("regenerated")
-    if regenerated is not None:
-        regen = _require_mapping(regenerated, path=path, what="regenerated")
-        if not isinstance(regen.get("reason"), str) or not regen["reason"].strip():
-            _fail(path, "regenerated.reason must be a non-empty string")
-        if not isinstance(regen.get("date"), str) or not regen["date"].strip():
-            _fail(path, "regenerated.date must be a non-empty string")
+    _validate_regenerated_block(golden, path)
     return golden
+
+
+def _validate_regenerated_block(golden: dict[str, Any], path: Path) -> None:
+    regenerated = golden.get("regenerated")
+    if regenerated is None:
+        return
+    regen = _require_mapping(regenerated, path=path, what="regenerated")
+    if not isinstance(regen.get("reason"), str) or not regen["reason"].strip():
+        _fail(path, "regenerated.reason must be a non-empty string")
+    if not isinstance(regen.get("date"), str) or not regen["date"].strip():
+        _fail(path, "regenerated.date must be a non-empty string")
 
 
 def load_golden(path: str | Path) -> dict[str, Any]:
@@ -254,6 +259,19 @@ def canonical_golden_text(payload: dict[str, Any]) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
+def _normalized_reason(reason: str | None, *, check: bool) -> str | None:
+    """Strip ``reason``; ``None`` means writing was requested without one."""
+    reason = (reason or "").strip()
+    if check or reason:
+        return reason
+    print(
+        "error: --reason \"<why the golden is being regenerated>\" is "
+        "required when writing goldens (not needed with --check)",
+        file=sys.stderr,
+    )
+    return None
+
+
 def regenerate(
     *,
     data_root: str | Path,
@@ -268,13 +286,8 @@ def regenerate(
     ``check`` is set; it is stamped into each rewritten golden under
     ``regenerated`` so the justification shows up in the diff.
     """
-    reason = (reason or "").strip()
-    if not check and not reason:
-        print(
-            "error: --reason \"<why the golden is being regenerated>\" is "
-            "required when writing goldens (not needed with --check)",
-            file=sys.stderr,
-        )
+    reason = _normalized_reason(reason, check=check)
+    if reason is None:
         return 2
     paths = discover_goldens(ROOT)
     if only:
