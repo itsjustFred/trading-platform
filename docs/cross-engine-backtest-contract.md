@@ -177,9 +177,9 @@ the level IS the resolved entry, and replaces the market-entry deviation
 gate with a quote-freshness check — a resting level is meant to sit away
 from the market, so deviation-vs-quote does not apply; pre-submit caps price
 the order at the level. Adapters declare `pending_entry_order_types`: cTrader
-submits STOP/LIMIT parents with the same relative SL/TP distances (a
-wall-clock expiry rides `GOOD_TILL_DATE`/`expirationTimestamp`; a bar-count
-expiry is converted to an absolute instant at placement —
+submits STOP/LIMIT parents with the same relative SL/TP distances anchored
+at the fill (a wall-clock expiry rides `GOOD_TILL_DATE`/`expirationTimestamp`;
+a bar-count expiry is converted to an absolute instant at placement —
 `bar_open + (expiry_bars + 1)` bars — so both die on the same runner-side
 wall-clock sweep), Alpaca submits LIMIT parents only — its
 bracket/OTO classes reject stop parents, so a stop entry would open
@@ -194,7 +194,14 @@ order (the engine retires only once the superseding order exists; live
 chooses no-coexistence over keeping a stale pending through a refused
 submit), skips the new entry when the cancel cannot be proven complete, and
 sweeps expiry on every evaluation pass — wall-clock expiry even without a
-new bar. An `exits` signal retires resting pendings created on earlier bars
+new bar. Documented divergences from the engine: on session-bound symbols
+a bar-count expiry is converted on the NOMINAL bar grid, approximating
+session gaps rather than counting trading bars (warned once per symbol;
+operators who need the engine's exact semantics there should emit
+`pending_entry_expiry_time` instead), and cTrader's relative SL/TP
+distances anchor at the fill, so the absolute levels can sit up to ~1 tick
+tighter than the strategy's while the risk distance is preserved or
+shrunk, never exceeded. An `exits` signal retires resting pendings created on earlier bars
 via the same unfilled-entry cancel path as #382. Restart-safe: pending
 entries persist as ordinary unfilled `live_signals` rows, so the working-
 order narrowing, open-entry caps and kill-switch sweeps cover them — an

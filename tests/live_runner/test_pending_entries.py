@@ -145,3 +145,19 @@ def test_naive_timestamp_is_pinned_to_utc() -> None:
     assert spec.expiry_time is not None
     assert spec.expiry_time.tzinfo is not None
     assert spec.expiry_time.utcoffset() == timedelta(0)
+
+
+def test_expiry_bars_large_integer_is_parsed_exactly() -> None:
+    """Code-review should-fix: ``float()`` silently truncates whole numbers
+    above 2**53 — the parser must keep the exact integer so a huge
+    bar-count expiry is not quietly shortened."""
+    spec = pending_entry_spec(
+        {
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+            "pending_entry_expiry_bars": 9007199254740993,
+            "pending_entry_bar_open": "2026-01-05T14:00:00+00:00",
+        }
+    )
+    assert spec is not None
+    assert spec.expiry_bars == 9007199254740993

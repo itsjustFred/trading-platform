@@ -43,6 +43,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
 PENDING_ENTRY_ORDER_TYPE_KEY = "pending_entry_order_type"
@@ -137,23 +138,25 @@ def pending_entry_spec(metadata: Mapping[str, Any] | None) -> PendingEntrySpec |
                 f"{PENDING_ENTRY_EXPIRY_BARS_KEY} must be a whole number >= 1, "
                 f"got {raw_bars!r}"
             )
+        # Exact integer parse via Decimal: ``float()`` would silently
+        # truncate whole numbers above 2**53, quietly shortening the expiry.
         try:
-            bars_value = float(raw_bars)
-        except (TypeError, ValueError, OverflowError) as exc:
+            bars_decimal = Decimal(str(raw_bars))
+        except (InvalidOperation, ValueError) as exc:
             raise ValueError(
                 f"{PENDING_ENTRY_EXPIRY_BARS_KEY} must be a whole number >= 1, "
                 f"got {raw_bars!r}"
             ) from exc
         if (
-            not math.isfinite(bars_value)
-            or bars_value < 1
-            or not bars_value.is_integer()
+            not bars_decimal.is_finite()
+            or bars_decimal != bars_decimal.to_integral_value()
+            or bars_decimal < 1
         ):
             raise ValueError(
                 f"{PENDING_ENTRY_EXPIRY_BARS_KEY} must be a whole number >= 1, "
                 f"got {raw_bars!r}"
             )
-        expiry_bars = int(bars_value)
+        expiry_bars = int(bars_decimal)
 
     expiry_time: datetime | None = None
     raw_time = meta.get(PENDING_ENTRY_EXPIRY_TIME_KEY)

@@ -4880,3 +4880,54 @@ def test_orphan_sweep_cancels_only_working_rows_once(
     assert warned_signal_ids == {live_id}, (
         f"dead row {dead_id} warned or live row missed: {warned_signal_ids}"
     )
+
+
+def test_opted_out_deployment_resting_pendings_are_cancelled(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 decision (h): opting out of the internal runner stops managing
+    the deployment — the same rationale as the PAUSED sweep (decision e):
+    a resting GTC pending would otherwise fill into a position nothing
+    manages. The cancel goes through the shared sweep path and is reported
+    once at ERROR."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(opted_in=False)
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    with caplog.at_level(logging.ERROR):
+        sent = _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"opted-out deployment's resting pending not cancelled: {adapter.cancelled}"
+    )
+    assert sent == []
+    assert any(
+        "pending" in r.getMessage().lower() for r in caplog.records
+    ), "sweep of an unmanaged deployment's pendings was not reported"
+
+
+def test_unusable_config_deployment_resting_pendings_are_cancelled(
+    isolated_db, tmp_path
+) -> None:
+    """#562 decision (h): a deployment whose config cannot be parsed skips
+    evaluation entirely — its resting pendings are cancelled through the
+    same sweep path rather than left to fill unmanaged."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(symbols=["*"])  # wildcard -> unusable config
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"unusable-config deployment's resting pending not cancelled: "
+        f"{adapter.cancelled}"
+    )
+    assert sent == []
