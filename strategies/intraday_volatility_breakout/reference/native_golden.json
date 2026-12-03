@@ -1,0 +1,857 @@
+{
+  "expected": {
+    "stats": {
+      "avg_holding_bars": 4.7,
+      "avg_loser": -187.05,
+      "avg_winner": 116.2,
+      "cagr": 0.003645,
+      "calmar_ratio": 1.0214,
+      "daily_return_count": 91,
+      "daily_returns": [
+        {
+          "date": "2020-01-01",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-02",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-03",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-04",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-05",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-06",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-07",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-08",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-09",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-10",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-11",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-12",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-13",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-14",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-15",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-16",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-17",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-18",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-19",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-20",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-21",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-22",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-23",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-24",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-25",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-26",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-27",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-28",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-29",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-30",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-01-31",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-01",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-02",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-03",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-04",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-05",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-06",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-07",
+          "equity": 100051.14,
+          "return": 0.0005113999999999942
+        },
+        {
+          "date": "2020-02-08",
+          "equity": 100051.14,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-09",
+          "equity": 100048.4,
+          "return": -2.7385994802310487e-05
+        },
+        {
+          "date": "2020-02-10",
+          "equity": 100032.82,
+          "return": -0.00015572462927930078
+        },
+        {
+          "date": "2020-02-11",
+          "equity": 100032.82,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-12",
+          "equity": 100093.5,
+          "return": 0.0006066009135800931
+        },
+        {
+          "date": "2020-02-13",
+          "equity": 100093.5,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-14",
+          "equity": 100093.5,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-15",
+          "equity": 100093.5,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-16",
+          "equity": 100093.5,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-17",
+          "equity": 100093.5,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-18",
+          "equity": 100176.88,
+          "return": 0.0008330211252479397
+        },
+        {
+          "date": "2020-02-19",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-20",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-21",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-22",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-23",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-24",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-25",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-26",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-27",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-28",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-02-29",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-01",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-02",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-03",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-04",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-05",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-06",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-07",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-08",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-09",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-10",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-11",
+          "equity": 100176.88,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-12",
+          "equity": 100449.2,
+          "return": 0.002718391708745495
+        },
+        {
+          "date": "2020-03-13",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-14",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-15",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-16",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-17",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-18",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-19",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-20",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-21",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-22",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-23",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-24",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-25",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-26",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-27",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-28",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-29",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-30",
+          "equity": 100449.2,
+          "return": 0.0
+        },
+        {
+          "date": "2020-03-31",
+          "equity": 100090.7,
+          "return": -0.00356896819486865
+        }
+      ],
+      "duplicate_equity_timestamps": 0,
+      "equity_return_frequency": "daily",
+      "equity_return_periods_per_year": 252.0,
+      "losers": 2,
+      "max_consecutive_losses": 1,
+      "max_consecutive_wins": 3,
+      "max_drawdown_duration": 3,
+      "max_drawdown_pct": -0.003569,
+      "max_drawdown_realized_pct": -0.003569,
+      "p_value": 0.422443,
+      "pending_entry_fill_bar_fallback": 0,
+      "pending_entry_orders": {
+        "cancelled": 0,
+        "expired": 0,
+        "filled": 0,
+        "skipped": 0
+      },
+      "price_basis": {
+        "EURUSD": "bid_ask"
+      },
+      "profit_factor": 1.2425,
+      "psr": 0.5752,
+      "risk_free_rate": 0.0,
+      "ruin_time": null,
+      "ruined": false,
+      "sharpe_ratio": 0.3868,
+      "sortino_ratio": 0.5054,
+      "total_pnl": 90.7,
+      "total_return": 0.000907,
+      "total_trades": 6,
+      "undefined_metrics": [],
+      "win_rate": 0.6667,
+      "winners": 4
+    },
+    "trades": [
+      {
+        "direction": "SHORT",
+        "entry_price": 1.09494,
+        "entry_time": "2020-02-07T17:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 48.40447878421826,
+            "price": 1.09441,
+            "quantity": 91329.20525325589,
+            "reason": "signal",
+            "time": "2020-02-09T23:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 6,
+        "id": 1,
+        "mae": -5.479752315190694,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 1.09494,
+            "price_side": "open",
+            "timestamp": "2020-02-07T17:00:00+00:00"
+          },
+          "equity_at_entry": 100000.0,
+          "equity_proportional_sizing": false,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "signal",
+          "sizing_risk_per_unit": 0.001361499999999982,
+          "sizing_stop_loss": 1.0956315
+        },
+        "mfe": 65.75702778234917,
+        "net_pnl": 48.40447878421826,
+        "pnl": 48.40447878421826,
+        "pnl_pct": 0.04840447878421827,
+        "quantity": 91329.20525325589,
+        "r_multiple": 0.3892765332353385,
+        "stop_loss": 1.0963015,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.09102,
+        "entry_time": "2020-02-10T18:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -15.589291453313104,
+            "price": 1.09119,
+            "quantity": 91701.71443125168,
+            "reason": "signal",
+            "time": "2020-02-10T23:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 5,
+        "id": 2,
+        "mae": -60.523131524615366,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 1.09102,
+            "price_side": "open",
+            "timestamp": "2020-02-10T18:00:00+00:00"
+          },
+          "equity_at_entry": 100048.4,
+          "equity_proportional_sizing": false,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "signal",
+          "sizing_risk_per_unit": 0.0011834999999999819,
+          "sizing_stop_loss": 1.0925435000000001
+        },
+        "mfe": 21.09139431920389,
+        "net_pnl": -15.589291453313104,
+        "pnl": -15.589291453313104,
+        "pnl_pct": -0.015581749188832785,
+        "quantity": 91701.71443125168,
+        "r_multiple": -0.14364174059991797,
+        "stop_loss": 1.0922035,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.08788,
+        "entry_time": "2020-02-12T18:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 60.68836454721724,
+            "price": 1.08722,
+            "quantity": 91952.06749580002,
+            "reason": "signal",
+            "time": "2020-02-12T23:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 5,
+        "id": 3,
+        "mae": -22.068496198993657,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 1.08788,
+            "price_side": "open",
+            "timestamp": "2020-02-12T18:00:00+00:00"
+          },
+          "equity_at_entry": 100032.82,
+          "equity_proportional_sizing": false,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "signal",
+          "sizing_risk_per_unit": 0.001149499999999992,
+          "sizing_stop_loss": 1.0887894999999999
+        },
+        "mfe": 122.29624976941894,
+        "net_pnl": 60.68836454721724,
+        "pnl": 60.68836454721724,
+        "pnl_pct": 0.06066845607970391,
+        "quantity": 91952.06749580002,
+        "r_multiple": 0.5741626794257781,
+        "stop_loss": 1.0890294999999999,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.08041,
+        "entry_time": "2020-02-18T18:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 83.37959959339751,
+            "price": 1.07951,
+            "quantity": 92643.9995482068,
+            "reason": "signal",
+            "time": "2020-02-18T23:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 5,
+        "id": 4,
+        "mae": -2.779319986443841,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 1.08041,
+            "price_side": "open",
+            "timestamp": "2020-02-18T18:00:00+00:00"
+          },
+          "equity_at_entry": 100093.5,
+          "equity_proportional_sizing": false,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "signal",
+          "sizing_risk_per_unit": 0.0010204999999999908,
+          "sizing_stop_loss": 1.0810205000000002
+        },
+        "mfe": 130.62803936298394,
+        "net_pnl": 83.37959959339751,
+        "pnl": 83.37959959339751,
+        "pnl_pct": 0.08330170953620597,
+        "quantity": 92643.9995482068,
+        "r_multiple": 0.8819206271435991,
+        "stop_loss": 1.0814305000000002,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 1.11464,
+        "entry_time": "2020-03-12T17:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 272.3174800374518,
+            "price": 1.11767,
+            "quantity": 89873.75578794185,
+            "reason": "signal",
+            "time": "2020-03-12T23:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 6,
+        "id": 5,
+        "mae": -23.36717650487827,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 1.11464,
+            "price_side": "open",
+            "timestamp": "2020-03-12T17:00:00+00:00"
+          },
+          "equity_at_entry": 100176.88,
+          "equity_proportional_sizing": false,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "signal",
+          "sizing_risk_per_unit": 0.0037519999999999997,
+          "sizing_stop_loss": 1.1147880000000001
+        },
+        "mfe": 718.09130874565,
+        "net_pnl": 272.3174800374518,
+        "pnl": 272.3174800374518,
+        "pnl_pct": 0.2718366468097203,
+        "quantity": 89873.75578794185,
+        "r_multiple": 0.8075692963752357,
+        "stop_loss": 1.110888,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      },
+      {
+        "direction": "SHORT",
+        "entry_price": 1.09709,
+        "entry_time": "2020-03-31T17:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -358.5018959909118,
+            "price": 1.1010054999999999,
+            "quantity": 91559.67207021208,
+            "reason": "stop_loss",
+            "time": "2020-03-31T18:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 1,
+        "id": 6,
+        "mae": -358.5018959909118,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 1.09709,
+            "price_side": "open",
+            "timestamp": "2020-03-31T17:00:00+00:00"
+          },
+          "equity_at_entry": 100449.2,
+          "equity_proportional_sizing": false,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "stop_loss",
+          "sizing_risk_per_unit": 0.003915500000000005,
+          "sizing_stop_loss": 1.1041355
+        },
+        "mfe": 53.10460980070496,
+        "net_pnl": -358.5018959909118,
+        "pnl": -358.5018959909118,
+        "pnl_pct": -0.35689870475530366,
+        "quantity": 91559.67207021208,
+        "r_multiple": -1.0,
+        "stop_loss": 1.1010054999999999,
+        "symbol": "EURUSD",
+        "tags": [
+          "native"
+        ]
+      }
+    ]
+  },
+  "job": {
+    "data": {
+      "source": "dukascopy"
+    },
+    "engine": "platform",
+    "fees": "zero",
+    "fills": "bid_ask",
+    "initial_capital": 100000.0,
+    "modeling_resolution": "main_timeframe",
+    "params": {},
+    "range": {
+      "from": "2020-01-01",
+      "to": "2020-03-31"
+    },
+    "risk_per_trade_pct": 0.01,
+    "slippage": "none",
+    "strategy": "intraday_volatility_breakout",
+    "symbols": [
+      "EURUSD"
+    ],
+    "timeframes": [
+      "1h"
+    ],
+    "version": 1
+  },
+  "slice": {
+    "end": "2020-03-31",
+    "sha256": "842d72d6c671bfa97beef6b9cf6199920b7092b20d38e994c05d45a759ade3bb",
+    "source": "dukascopy",
+    "start": "2020-01-01",
+    "symbol": "EURUSD",
+    "timeframe": "1h"
+  },
+  "strategy": "intraday_volatility_breakout",
+  "version": 1
+}

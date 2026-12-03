@@ -1,0 +1,1011 @@
+{
+  "expected": {
+    "stats": {
+      "avg_holding_bars": 20.9,
+      "avg_loser": -424.02,
+      "avg_winner": 764.0,
+      "cagr": 0.141373,
+      "calmar_ratio": 12.7244,
+      "daily_return_count": 90,
+      "daily_returns": [
+        {
+          "date": "2025-01-01",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-02",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-03",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-04",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-05",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-06",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-07",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-08",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-09",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-10",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-11",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-12",
+          "equity": 100000.0,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-13",
+          "equity": 100303.05,
+          "return": 0.0030305000000000293
+        },
+        {
+          "date": "2025-01-14",
+          "equity": 100594.07,
+          "return": 0.002901407285222175
+        },
+        {
+          "date": "2025-01-15",
+          "equity": 100768.12,
+          "return": 0.0017302212744746122
+        },
+        {
+          "date": "2025-01-16",
+          "equity": 100768.12,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-17",
+          "equity": 100768.12,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-18",
+          "equity": 100768.12,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-19",
+          "equity": 100768.12,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-20",
+          "equity": 101227.68,
+          "return": 0.0045605693546728636
+        },
+        {
+          "date": "2025-01-21",
+          "equity": 101368.71,
+          "return": 0.0013931960112097146
+        },
+        {
+          "date": "2025-01-22",
+          "equity": 101368.71,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-23",
+          "equity": 101652.14,
+          "return": 0.002796030451605757
+        },
+        {
+          "date": "2025-01-24",
+          "equity": 102023.34,
+          "return": 0.0036516693106509817
+        },
+        {
+          "date": "2025-01-25",
+          "equity": 102023.34,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-26",
+          "equity": 102023.34,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-27",
+          "equity": 101648.13,
+          "return": -0.0036776878702460816
+        },
+        {
+          "date": "2025-01-28",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-29",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-30",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-01-31",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-01",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-02",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-03",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-04",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-05",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-06",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-07",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-08",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-09",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-10",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-11",
+          "equity": 101648.13,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-12",
+          "equity": 101191.26,
+          "return": -0.0044946227736802425
+        },
+        {
+          "date": "2025-02-13",
+          "equity": 101191.26,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-14",
+          "equity": 101191.26,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-15",
+          "equity": 101191.26,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-16",
+          "equity": 101191.26,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-17",
+          "equity": 101191.26,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-18",
+          "equity": 101191.26,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-19",
+          "equity": 101191.26,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-20",
+          "equity": 101191.26,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-21",
+          "equity": 100889.82,
+          "return": -0.0029789133962754076
+        },
+        {
+          "date": "2025-02-22",
+          "equity": 100889.82,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-23",
+          "equity": 100947.57,
+          "return": 0.0005724066114896428
+        },
+        {
+          "date": "2025-02-24",
+          "equity": 101569.24,
+          "return": 0.006158345366807722
+        },
+        {
+          "date": "2025-02-25",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-26",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-27",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-02-28",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-01",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-02",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-03",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-04",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-05",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-06",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-07",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-08",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-09",
+          "equity": 101569.24,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-10",
+          "equity": 101372.6,
+          "return": -0.0019360192121157882
+        },
+        {
+          "date": "2025-03-11",
+          "equity": 102479.33,
+          "return": 0.010917447120819589
+        },
+        {
+          "date": "2025-03-12",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-13",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-14",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-15",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-16",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-17",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-18",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-19",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-20",
+          "equity": 102479.33,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-21",
+          "equity": 102778.21,
+          "return": 0.002916490574245603
+        },
+        {
+          "date": "2025-03-22",
+          "equity": 102778.21,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-23",
+          "equity": 102839.76,
+          "return": 0.0005988623464058029
+        },
+        {
+          "date": "2025-03-24",
+          "equity": 102332.44,
+          "return": -0.004933111473616746
+        },
+        {
+          "date": "2025-03-25",
+          "equity": 102712.59,
+          "return": 0.0037148532762435274
+        },
+        {
+          "date": "2025-03-26",
+          "equity": 102733.67,
+          "return": 0.00020523287359418887
+        },
+        {
+          "date": "2025-03-27",
+          "equity": 103311.95,
+          "return": 0.005628923798789616
+        },
+        {
+          "date": "2025-03-28",
+          "equity": 103311.95,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-29",
+          "equity": 103311.95,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-30",
+          "equity": 103311.95,
+          "return": 0.0
+        },
+        {
+          "date": "2025-03-31",
+          "equity": 103311.95,
+          "return": 0.0
+        }
+      ],
+      "duplicate_equity_timestamps": 0,
+      "equity_return_frequency": "daily",
+      "equity_return_periods_per_year": 252.0,
+      "losers": 3,
+      "max_consecutive_losses": 3,
+      "max_consecutive_wins": 3,
+      "max_drawdown_duration": 43,
+      "max_drawdown_pct": -0.01111,
+      "max_drawdown_realized_pct": -0.012468,
+      "p_value": 0.03953,
+      "pending_entry_fill_bar_fallback": 0,
+      "pending_entry_orders": {
+        "cancelled": 0,
+        "expired": 0,
+        "filled": 0,
+        "skipped": 0
+      },
+      "price_basis": {
+        "XAUUSD": "bid_ask"
+      },
+      "profit_factor": 3.6036,
+      "psr": 0.9819,
+      "risk_free_rate": 0.0,
+      "ruin_time": null,
+      "ruined": false,
+      "sharpe_ratio": 3.5422,
+      "sortino_ratio": 8.0522,
+      "total_pnl": 3311.95,
+      "total_return": 0.033119,
+      "total_trades": 9,
+      "undefined_metrics": [],
+      "win_rate": 0.6667,
+      "winners": 6
+    },
+    "trades": [
+      {
+        "direction": "LONG",
+        "entry_price": 2659.615,
+        "entry_time": "2025-01-13T19:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 768.1206464576776,
+            "price": 2680.044051931285,
+            "quantity": 37.59942698473276,
+            "reason": "tp",
+            "time": "2025-01-15T06:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 33,
+        "id": 1,
+        "mae": -112.79828095419828,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 2659.615,
+            "price_side": "open",
+            "timestamp": "2025-01-13T19:00:00+00:00"
+          },
+          "equity_at_entry": 100000.0,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "tp",
+          "sizing_stop_loss": 2648.2649740343577
+        },
+        "mfe": 768.1206464576776,
+        "net_pnl": 768.1206464576776,
+        "pnl": 768.1206464576776,
+        "pnl_pct": 0.7681206464576775,
+        "quantity": 37.59942698473276,
+        "r_multiple": 1.7999123520180997,
+        "stop_loss": 2648.2649740343577,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 2680.044051931285
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 2697.901,
+        "entry_time": "2025-01-20T03:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 600.5849382810612,
+            "price": 2713.980675746442,
+            "quantity": 37.35056276952256,
+            "reason": "tp",
+            "time": "2025-01-21T01:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 19,
+        "id": 2,
+        "mae": -23.007946666025354,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 2697.901,
+            "price_side": "open",
+            "timestamp": "2025-01-20T03:00:00+00:00"
+          },
+          "equity_at_entry": 100768.12,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "tp",
+          "sizing_stop_loss": 2688.982162126779
+        },
+        "mfe": 600.5849382810612,
+        "net_pnl": 600.5849382810612,
+        "pnl": 600.5849382810612,
+        "pnl_pct": 0.5960068863328293,
+        "quantity": 37.35056276952256,
+        "r_multiple": 1.8028891179558004,
+        "stop_loss": 2688.982162126779,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 2713.980675746442
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 2746.685,
+        "entry_time": "2025-01-23T16:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 654.6387131453098,
+            "price": 2764.4230812297383,
+            "quantity": 36.90583579286986,
+            "reason": "tp",
+            "time": "2025-01-24T02:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 9,
+        "id": 3,
+        "mae": -98.5385815669652,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 2746.685,
+            "price_side": "open",
+            "timestamp": "2025-01-23T16:00:00+00:00"
+          },
+          "equity_at_entry": 101368.71,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "tp",
+          "sizing_stop_loss": 2737.125959385131
+        },
+        "mfe": 654.6387131453098,
+        "net_pnl": 654.6387131453098,
+        "pnl": 654.6387131453098,
+        "pnl_pct": 0.6457996177114715,
+        "quantity": 36.90583579286986,
+        "r_multiple": 1.8556340478506725,
+        "stop_loss": 2737.125959385131,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 2764.4230812297383
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 2757.525,
+        "entry_time": "2025-01-27T09:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -375.2178133870786,
+            "price": 2747.3834729996775,
+            "quantity": 36.99815751367043,
+            "reason": "stop_loss",
+            "time": "2025-01-27T14:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 5,
+        "id": 4,
+        "mae": -375.2178133870786,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 2757.525,
+            "price_side": "open",
+            "timestamp": "2025-01-27T09:00:00+00:00"
+          },
+          "equity_at_entry": 102023.34,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "stop_loss",
+          "sizing_stop_loss": 2747.3834729996775
+        },
+        "mfe": 530.1835971708946,
+        "net_pnl": -375.2178133870786,
+        "pnl": -375.2178133870786,
+        "pnl_pct": -0.3677764299624714,
+        "quantity": 36.99815751367043,
+        "r_multiple": -1.0,
+        "stop_loss": 2747.3834729996775,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 2776.398054000645
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 2893.025,
+        "entry_time": "2025-02-12T07:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -456.86282133010184,
+            "price": 2880.022147813835,
+            "quantity": 35.13558523846042,
+            "reason": "stop_loss",
+            "time": "2025-02-12T10:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 3,
+        "id": 5,
+        "mae": -456.86282133010184,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 2893.025,
+            "price_side": "open",
+            "timestamp": "2025-02-12T07:00:00+00:00"
+          },
+          "equity_at_entry": 101648.13,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "stop_loss",
+          "sizing_stop_loss": 2880.022147813835
+        },
+        "mfe": 94.16336843906818,
+        "net_pnl": -456.86282133010184,
+        "pnl": -456.86282133010184,
+        "pnl_pct": -0.449455230638,
+        "quantity": 35.13558523846042,
+        "r_multiple": -1.0,
+        "stop_loss": 2880.022147813835,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 2917.260704372329
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 2930.215,
+        "entry_time": "2025-02-21T08:00:00+00:00",
+        "exits": [
+          {
+            "pnl": -439.9765129479014,
+            "price": 2917.4745149895643,
+            "quantity": 34.533733416546866,
+            "reason": "stop_loss",
+            "time": "2025-02-21T08:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 0,
+        "id": 6,
+        "mae": -439.9765129479014,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 2930.215,
+            "price_side": "open",
+            "timestamp": "2025-02-21T08:00:00+00:00"
+          },
+          "equity_at_entry": 101191.26,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "stop_loss",
+          "sizing_stop_loss": 2917.4745149895643
+        },
+        "mfe": 33.15238407988625,
+        "net_pnl": -439.9765129479014,
+        "pnl": -439.9765129479014,
+        "pnl_pct": -0.4347969350520629,
+        "quantity": 34.533733416546866,
+        "r_multiple": -1.0,
+        "stop_loss": 2917.4745149895643,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 2954.705970020872
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 2930.925,
+        "entry_time": "2025-02-21T11:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 817.9478882660073,
+            "price": 2954.7196728247914,
+            "quantity": 34.37525257392085,
+            "reason": "tp",
+            "time": "2025-02-24T14:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 26,
+        "id": 7,
+        "mae": -339.2837429046106,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 2930.925,
+            "price_side": "open",
+            "timestamp": "2025-02-21T11:00:00+00:00"
+          },
+          "equity_at_entry": 100751.29,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "tp",
+          "sizing_stop_loss": 2918.2326635876043
+        },
+        "mfe": 817.9478882660073,
+        "net_pnl": 817.9478882660073,
+        "pnl": 817.9478882660073,
+        "pnl_pct": 0.8118485742484429,
+        "quantity": 34.37525257392085,
+        "r_multiple": 1.8747275561930632,
+        "stop_loss": 2918.2326635876043,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 2954.7196728247914
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 2890.0,
+        "entry_time": "2025-03-10T22:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 910.098467380592,
+            "price": 2915.8954846881866,
+            "quantity": 35.14506402715743,
+            "reason": "tp",
+            "time": "2025-03-11T13:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 15,
+        "id": 8,
+        "mae": -353.6296342412545,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 2890.0,
+            "price_side": "open",
+            "timestamp": "2025-03-10T22:00:00+00:00"
+          },
+          "equity_at_entry": 101569.24,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "tp",
+          "sizing_stop_loss": 2874.5397576559067
+        },
+        "mfe": 910.098467380592,
+        "net_pnl": 910.098467380592,
+        "pnl": 910.098467380592,
+        "pnl_pct": 0.8960375324632033,
+        "quantity": 35.14506402715743,
+        "r_multiple": 1.674972753456228,
+        "stop_loss": 2874.5397576559067,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 2915.8954846881866
+      },
+      {
+        "direction": "LONG",
+        "entry_price": 3013.915,
+        "entry_time": "2025-03-21T18:00:00+00:00",
+        "exits": [
+          {
+            "pnl": 832.6134883944839,
+            "price": 3038.402144832288,
+            "quantity": 34.00206492414868,
+            "reason": "tp",
+            "time": "2025-03-27T04:00:00+00:00"
+          }
+        ],
+        "fees": 0.0,
+        "holding_bars": 78,
+        "id": 9,
+        "mae": -400.20430415722933,
+        "meta": {
+          "entry_fill": {
+            "order_type": "market",
+            "price": 3013.915,
+            "price_side": "open",
+            "timestamp": "2025-03-21T18:00:00+00:00"
+          },
+          "equity_at_entry": 102479.33,
+          "equity_proportional_sizing": true,
+          "execution_model": {
+            "entry_price_side": "open",
+            "intrabar_resolution": null,
+            "lower_timeframe_replay": false,
+            "market_order_timing": "next_bar_open",
+            "protective_gap_fill": "open",
+            "same_bar_order": "stop_first",
+            "signal_exit_fill": "next_open",
+            "stop_trigger_side": "bar_low_high",
+            "take_profit_trigger_side": "bar_high_low"
+          },
+          "exit_reason": "tp",
+          "sizing_stop_loss": 3000.996427583856
+        },
+        "mfe": 832.6134883944839,
+        "net_pnl": 832.6134883944839,
+        "pnl": 832.6134883944839,
+        "pnl_pct": 0.8124696559885687,
+        "quantity": 34.00206492414868,
+        "r_multiple": 1.8954992892006504,
+        "stop_loss": 3000.996427583856,
+        "symbol": "XAUUSD",
+        "tags": [
+          "native"
+        ],
+        "take_profit": 3038.402144832288
+      }
+    ]
+  },
+  "job": {
+    "data": {
+      "source": "dukascopy"
+    },
+    "engine": "platform",
+    "fees": "zero",
+    "fills": "bid_ask",
+    "initial_capital": 100000.0,
+    "modeling_resolution": "main_timeframe",
+    "params": {},
+    "range": {
+      "from": "2025-01-01",
+      "to": "2025-03-31"
+    },
+    "risk_per_trade_pct": 0.01,
+    "slippage": "none",
+    "strategy": "pine_superosc_vumanchu",
+    "symbols": [
+      "XAUUSD"
+    ],
+    "timeframes": [
+      "1h"
+    ],
+    "version": 1
+  },
+  "slice": {
+    "end": "2025-03-31",
+    "sha256": "32b21a9f469793804f4b9cd618f6cb062fa177bb5cfe6ee91efc1f67a34f3b7d",
+    "source": "dukascopy",
+    "start": "2025-01-01",
+    "symbol": "XAUUSD",
+    "timeframe": "1h"
+  },
+  "strategy": "pine_superosc_vumanchu",
+  "version": 1
+}

@@ -481,10 +481,22 @@ adjacent data, so OHLCV is never uploaded as a workflow artifact — every
 job that needs it syncs it itself.
 
 `.github/workflows/ohlcv-data-tests.yml` uses it to run the
-`TP_TEST_OHLCV_DIR`-gated strategy tests (currently the four XAUUSD/1h
-modules; the US500/SPY/AAPL-gated modules still skip because those symbols
-are not in the Dukascopy mirror) plus the real-data engine smoke test.
-`TP_TEST_OHLCV_DIR` there names the *store root* (`<dest>/ohlcv`).
+`TP_TEST_OHLCV_DIR`-gated strategy tests plus the real-data engine smoke
+test. The fetch list is derived from the native goldens by
+`scripts/ci/native_golden_requirements.py`, so CI syncs only the
+`(symbol, timeframe)` slices those goldens consume (currently XAUUSD/1h and
+EURUSD/1h; the US500/SPY/AAPL-gated modules still skip because those symbols
+are not in the Dukascopy mirror). `TP_TEST_OHLCV_DIR` there names the *store
+root* (`<dest>/ohlcv`).
+
+Integrated strategies also carry a native golden at
+`strategies/<name>/reference/native_golden.json` (#479): the `runner.job`
+spec (with `data.manifest_sha` injected at run time, never pinned in the
+file), the `shared/ohlcv_slice.py` hash of the consumed window, and the
+expected `trades`/`stats` produced by `run_job`. Regenerate with
+`python -m scripts.generate_native_goldens --data-dir <ohlcv-data-root>`
+(`--check` verifies without writing); a regeneration is a deliberate
+re-baseline and the PR must state why the trades moved.
 
 Dataset correctness is pinned by *window*, not by file: the weekly pipeline
 appends to the parquet files, so
