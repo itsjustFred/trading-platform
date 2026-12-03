@@ -206,9 +206,9 @@ from live_runner.broker_order_conflicts import (
     CONFLICT_SCAN_LIMIT,
     resolve_broker_order_conflicts,
 )
-from live_runner.brokers import KNOWN_BROKER_NAMES
 from live_runner.market_data_stream import LiveMarketDataStreamService
 from runner.capm import align_return_series, calculate_capm
+from shared.broker_facts import KNOWN_BROKER_NAMES
 from shared.models import (
     LiveControlConfirmation,
     LiveDeploymentAccountUpdateRequest,

@@ -1,10 +1,10 @@
-"""Alpaca broker facts and adapter construction (registry entry G06).
+"""Alpaca adapter construction and env names (registry entry G06).
 
-The env names below are the single definition of which variables carry this
-broker's credentials and demo flag; ``alpaca_adapter``, the daemon, preflight
-and account discovery read them from here. Per-account ``ACC{n}`` blocks are
-the same base names with an ``_ACC{n}`` suffix (``ALPACA_API_KEY_ACC1`` ...),
-assembled by ``live_runner.alpaca_adapter``.
+The static facts live in ``shared.broker_facts.BROKER_FACTS["alpaca"]``; the
+env names below are the live-runner spelling of the same facts and are pinned
+to it by ``tests/live_runner/test_broker_registry.py``. Per-account ``ACC{n}``
+blocks are the same base names with an ``_ACC{n}`` suffix
+(``ALPACA_API_KEY_ACC1`` ...), assembled by ``live_runner.alpaca_adapter``.
 """
 
 from __future__ import annotations
@@ -14,9 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from live_runner.brokers import BrokerSpec
 from shared.logging import get_logger
-from shared.trailing import TRAILING_MODE_NONE, TRAILING_MODE_PERCENT
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
@@ -35,12 +33,6 @@ ACCOUNT_NUMBER_ENV = "ALPACA_ACCOUNT_NUMBER"
 #: Matches one per-account ``ACC{n}`` credential block key
 #: (``ALPACA_API_KEY_ACC1`` ...); the ``index`` group is the block number.
 ACCOUNT_BLOCK_RE = re.compile(rf"^{API_KEY_ENV}_ACC(?P<index>\d+)$")
-
-#: Signal timeframes live trailing can run on Alpaca: UTC-aligned intraday
-#: bars only. ``1d`` is excluded because Alpaca stamps equity daily bars at
-#: New-York midnight (05:00Z/04:00Z), so a daily trail would run a session
-#: late versus replay; ``4h``/``1w`` are not served by its market-data adapter.
-TRAILING_TIMEFRAMES = frozenset({"1m", "5m", "15m", "30m", "1h"})
 
 
 def build_adapter(
@@ -80,17 +72,3 @@ def build_adapter(
             extra={"data": {"account_id": account.id, "error": str(exc)}},
         )
         return None
-
-
-SPEC = BrokerSpec(
-    name="alpaca",
-    label="Alpaca",
-    trailing_modes=frozenset({TRAILING_MODE_NONE, TRAILING_MODE_PERCENT}),
-    trailing_timeframes=TRAILING_TIMEFRAMES,
-    flip_capable=False,
-    demo_env_name=PAPER_ENV,
-    credential_env_keys=(API_KEY_ENV, SECRET_KEY_ENV),
-    preflight_demo_field="paper",
-    supports_market_data_stream=True,
-    adapter_factory=build_adapter,
-)

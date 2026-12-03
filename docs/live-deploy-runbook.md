@@ -94,9 +94,10 @@ live daemon installs the sink today; other entry points are unaffected.
 
 ## Live Trailing Stops
 
-Per-broker facts (supported modes and timeframes): `live_runner/brokers/__init__.py::BROKERS`,
-one `BrokerSpec` per broker. The validation contract stays in `shared/trailing.py`. Execution:
-`live_runner/trailing_stops.py`.
+Per-broker facts (supported modes and timeframes): `shared/broker_facts.py::BROKER_FACTS`,
+one `BrokerFacts` per broker; the adapter factories keyed by the same names live in
+`live_runner/brokers/__init__.py::BROKERS`. The validation contract stays in
+`shared/trailing.py`. Execution: `live_runner/trailing_stops.py`.
 
 | Broker  | `none` | `percent` |
 |---------|--------|-----------|
@@ -148,7 +149,8 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   to 5 min), but only for up to 15 minutes after the boundary (at most one bar): after that the
   feed is treated as closed (night, weekend, holiday) and the next bar boundary tries again.
 - Timeframes: only `1m`, `5m`, `15m`, `30m` and `1h` can be trailed
-  (`live_runner/brokers/alpaca.py::TRAILING_TIMEFRAMES`). Their bars are stamped on UTC-aligned boundaries, which is what the
+  (`shared/broker_facts.py::BROKER_FACTS`, the `alpaca` entry's
+  `trailing_timeframes`). Their bars are stamped on UTC-aligned boundaries, which is what the
   manager's wake-up slots and the "closed at open + length" rule assume. `1d` is NOT trailable
   yet: Alpaca stamps equity daily bars at New-York midnight (05:00Z/04:00Z), so the trail would run
   a session late versus replay. `4h`/`1w` are not served by the adapter at all. Per #150 such an

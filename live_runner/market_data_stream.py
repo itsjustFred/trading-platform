@@ -9,12 +9,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from live_runner.alpaca_adapter import resolve_alpaca_credentials
-from live_runner.brokers import find_broker_spec
 from live_runner.symbol_class import (
     UnclassifiableSymbolError,
     canonical_crypto_symbol,
     classify_symbol,
 )
+from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 from shared.money import parse_money
@@ -278,8 +278,8 @@ class LiveMarketDataStreamService:
             account = account_lookup.get(deployment.account_id)
             if account is None:
                 continue
-            spec = find_broker_spec(account.broker)
-            if spec is None or not spec.supports_market_data_stream:
+            facts = find_broker_facts(account.broker)
+            if facts is None or not facts.supports_market_data_stream:
                 continue
             credentials = resolve_alpaca_credentials(
                 account_id=account.id,

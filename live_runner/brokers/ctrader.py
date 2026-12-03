@@ -1,8 +1,8 @@
-"""cTrader broker facts and adapter construction (registry entry G06).
+"""cTrader adapter construction and env names (registry entry G06).
 
-The env names below are the single definition of which variables carry this
-broker's credentials and demo flag; ``ctrader_adapter``, the daemon, preflight
-and account discovery read them from here.
+The static facts live in ``shared.broker_facts.BROKER_FACTS["ctrader"]``; the
+env names below are the live-runner spelling of the same facts and are pinned
+to it by ``tests/live_runner/test_broker_registry.py``.
 """
 
 from __future__ import annotations
@@ -17,9 +17,7 @@ from live_runner.accounts_env import (
     parse_bool_env,
     resolve_path,
 )
-from live_runner.brokers import BrokerSpec
 from shared.logging import get_logger
-from shared.trailing import TRAILING_MODE_NONE
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
@@ -95,20 +93,3 @@ def build_adapter(
             extra={"data": {"account_id": account.id, "error": str(exc)}},
         )
         return None
-
-
-SPEC = BrokerSpec(
-    name="ctrader",
-    label="cTrader",
-    # No trailable mode remains: ``supertrend_flip`` was removed and ``percent``
-    # stays unsupported because the adapter declares no stop-amendment
-    # capability.
-    trailing_modes=frozenset({TRAILING_MODE_NONE}),
-    trailing_timeframes=frozenset(),
-    flip_capable=False,
-    demo_env_name=DEMO_ENV,
-    credential_env_keys=(APP_ID_ENV, APP_SECRET_ENV, ACCESS_TOKEN_ENV, REFRESH_TOKEN_ENV),
-    preflight_demo_field="demo",
-    supports_market_data_stream=False,
-    adapter_factory=build_adapter,
-)

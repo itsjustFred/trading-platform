@@ -118,8 +118,6 @@ from shared.money import MoneyParseError, parse_money, parse_optional
 
 logger = get_logger("live-runner")
 
-_ALPACA_ACC_RE = ACCOUNT_BLOCK_RE
-
 #: Overnight Reg T ceiling for marginable stocks: Alpaca's ``multiplier`` = 4
 #: is intraday buying power only, so positions that may be held overnight are
 #: capped at 2x equity. No platform order is marked intraday-only.
@@ -1227,7 +1225,7 @@ def alpaca_acc_indexes(values: Mapping[str, str]) -> list[int]:
         {
             int(match.group("index"))
             for key in values
-            if (match := _ALPACA_ACC_RE.match(str(key)))
+            if (match := ACCOUNT_BLOCK_RE.match(str(key)))
         }
     )
 

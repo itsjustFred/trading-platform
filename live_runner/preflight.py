@@ -27,7 +27,6 @@ from live_runner.accounts_env import (
     redaction_values as _redaction_values,
 )
 from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
-from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import (
     ACCESS_TOKEN_ENV,
     APP_ID_ENV,
@@ -44,6 +43,7 @@ from live_runner.deployment_policy import (
 from live_runner.promotion import enforce_promotion_gate, is_real_money
 from live_runner.shutdown import release_twisted_reactor_threads
 from runner.promotion_gate import StrategyNotPromotedError
+from shared.broker_facts import find_broker_facts
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 
@@ -390,8 +390,8 @@ def _account_result_is_real_money(result: LivePreflightAccountResult) -> bool:
     field each broker fills). An account whose mode could not be resolved
     (missing credentials) is real money.
     """
-    spec = find_broker_spec(result.broker)
-    demo_field = spec.preflight_demo_field if spec is not None else "demo"
+    facts = find_broker_facts(result.broker)
+    demo_field = facts.preflight_demo_field if facts is not None else "demo"
     return is_real_money(getattr(result, demo_field))
 
 

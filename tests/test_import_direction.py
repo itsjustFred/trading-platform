@@ -86,10 +86,6 @@ ALLOWED_UPWARD_EDGES: frozenset[tuple[str, str]] = frozenset(
         # shared/trailing.py lazy-imports the bot registry; the processors
         # import shared.trailing, so a module-level import would be a cycle.
         ("shared.trailing", "signal_bots.registry"),
-        # shared/trailing.py lazy-imports the broker registry for the
-        # per-broker trailing facts (G06); shared.database validates deployments
-        # per broker through these functions, so the lookup cannot move down.
-        ("shared.trailing", "live_runner.brokers"),
         # data_tools/downloaders/alpaca_dl.py reads the paper-trading flag via
         # a lazy import of the accounts-env parser.
         ("data_tools.downloaders.alpaca_dl", "live_runner.accounts_env"),

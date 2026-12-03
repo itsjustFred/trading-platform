@@ -265,6 +265,9 @@ def test_ctrader_demo_mode_comes_from_the_credential_mapping(
         "the account row carries no demo flag of its own for cTrader: the "
         "mapping's CTRADER_DEMO is the only source"
     )
+    # One connect attempt only: the daemon's service recovery owns retries,
+    # a second attempt here would double-log into the broker account.
+    assert adapter.connect_max_attempts == 1
     # The broker account is the ctid; the local account id is kept alongside it
     # so the adapter can persist tokens for this row and no other.
     assert adapter.ctid_trader_account_id == 9_000_001

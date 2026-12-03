@@ -24,7 +24,12 @@ import pytest
 
 from live_runner import daemon, preflight
 from live_runner.alpaca_adapter import resolve_alpaca_credentials
+from live_runner.brokers import BROKERS, get_broker_spec
+from live_runner.brokers import alpaca as brokers_alpaca
+from live_runner.brokers import ctrader as brokers_ctrader
+from shared.broker_facts import BROKER_FACTS, find_broker_facts, get_broker_facts
 from shared.trailing import (
+    KNOWN_TRAILING_MODES,
     LIVE_TRAILING_TIMEFRAMES_BY_BROKER,
     live_trailing_timeframes,
 )
@@ -121,3 +126,66 @@ def test_alpaca_credentials_require_both_key_and_secret() -> None:
     assert (
         resolve_alpaca_credentials(env={"ALPACA_SECRET_KEY": "secret"}) is None
     )
+
+
+# --------------------------------------------------------------------------- #
+# Registry consistency: facts in shared, factories in live_runner, same names
+# --------------------------------------------------------------------------- #
+
+
+def test_the_two_registries_are_keyed_by_the_same_broker_names() -> None:
+    """``BROKER_FACTS`` (shared) and ``BROKERS`` (adapter factories) must cover
+    exactly the same brokers: a broker with facts but no factory would build
+    no adapter, and one with a factory but no facts would fail every gate."""
+    assert set(BROKER_FACTS) == set(BROKERS) == {"alpaca", "ctrader"}
+
+
+def test_every_fact_mode_is_a_known_trailing_mode() -> None:
+    """``broker_facts`` spells modes as literals to avoid an import cycle with
+    ``shared.trailing``; this test is what keeps the literals honest."""
+    for name, facts in BROKER_FACTS.items():
+        assert facts.trailing_modes <= KNOWN_TRAILING_MODES, name
+        assert facts.name == name
+
+
+def test_the_live_runner_env_names_match_the_recorded_facts() -> None:
+    """The ``*_ENV`` constants the adapters and preflight read must be the same
+    strings the facts registry records, or the registry would document env
+    names nothing reads."""
+    alpaca = BROKER_FACTS["alpaca"]
+    assert alpaca.demo_env_name == brokers_alpaca.PAPER_ENV
+    assert alpaca.credential_env_keys == frozenset(
+        {
+            brokers_alpaca.API_KEY_ENV,
+            brokers_alpaca.SECRET_KEY_ENV,
+            brokers_alpaca.ENDPOINT_ENV,
+            brokers_alpaca.ACCOUNT_ID_ENV,
+            brokers_alpaca.BROKER_LOGIN_ENV,
+            brokers_alpaca.ACCOUNT_NUMBER_ENV,
+        }
+    )
+
+    ctrader = BROKER_FACTS["ctrader"]
+    assert ctrader.demo_env_name == brokers_ctrader.DEMO_ENV
+    assert ctrader.credential_env_keys == frozenset(
+        {
+            brokers_ctrader.APP_ID_ENV,
+            brokers_ctrader.APP_SECRET_ENV,
+            brokers_ctrader.ACCESS_TOKEN_ENV,
+            brokers_ctrader.REFRESH_TOKEN_ENV,
+        }
+    )
+
+
+def test_registry_lookups_are_exact_match() -> None:
+    # Callers normalize (strip/lower) before lookup; the registry itself is
+    # exact, so an unnormalized name is an unknown broker.
+    assert find_broker_facts(" Alpaca ") is None
+    assert find_broker_facts("") is None
+    assert find_broker_facts(None) is None
+    assert get_broker_facts("alpaca") is BROKER_FACTS["alpaca"]
+    with pytest.raises(ValueError, match="Unknown broker"):
+        get_broker_facts("mt5")
+    with pytest.raises(ValueError, match="Unknown broker"):
+        get_broker_spec("mt5")
+    assert get_broker_spec("ctrader") is BROKERS["ctrader"]

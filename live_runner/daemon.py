@@ -3319,14 +3319,14 @@ def _create_adapter_for_account(
     # C1: an explicitly passed (even empty) mapping wins over os.environ —
     # a falsy-but-present mapping must not fall through to process env.
     env_values = accounts_env_values if accounts_env_values is not None else os.environ
-    spec = find_broker_spec(account.broker)
-    if spec is None or spec.adapter_factory is None:
+    adapter_factory = find_broker_spec(account.broker)
+    if adapter_factory is None:
         logger.warning(
             "Broker not implemented in daemon",
             extra={"data": {"account_id": account.id, "broker": account.broker}},
         )
         return None
-    return spec.adapter_factory(
+    return adapter_factory(
         account,
         env_values=env_values,
         accounts_env_path=accounts_env_path,
