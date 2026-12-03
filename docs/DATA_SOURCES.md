@@ -465,6 +465,45 @@ for a deliberate full download; it is not part of the cron line.
 (`tp-ohlcv`), optional `R2_REGION` (default `auto`). Upload is only attempted
 with `--upload`.
 
+### R2 sync in CI (#474)
+
+CI never reads R2 directly from the platform code — the engines only see
+local parquet. The composite action `.github/actions/fetch-ohlcv` syncs
+*only the requested* `(symbol, timeframe)` files plus `manifest.json` from
+`s3://tp-ohlcv/dukascopy/` into `<dest>/ohlcv/dukascopy/` via
+`scripts/ci/fetch_ohlcv.py` (AWS CLI, `AWS_REQUEST_CHECKSUM_CALCULATION=
+when_required` / `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` for R2).
+Because composite actions cannot select a GitHub environment, the **calling
+job** must declare `environment: cloudflare_r2`, which holds the
+`R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_ENDPOINT` secrets; the
+secrets are passed in as action inputs. The bucket is public-repo
+adjacent data, so OHLCV is never uploaded as a workflow artifact — every
+job that needs it syncs it itself.
+
+`.github/workflows/ohlcv-data-tests.yml` uses it to run the
+`TP_TEST_OHLCV_DIR`-gated strategy tests (currently the four XAUUSD/1h
+modules; the US500/SPY/AAPL-gated modules still skip because those symbols
+are not in the Dukascopy mirror) plus the real-data engine smoke test.
+`TP_TEST_OHLCV_DIR` there names the *store root* (`<dest>/ohlcv`).
+
+Dataset correctness is pinned by *window*, not by file: the weekly pipeline
+appends to the parquet files, so
+`tests/strategies/ohlcv_slice_pins.json` stores a SHA-256 per exact
+`(source, symbol, timeframe, start, end)` slice, computed by
+`shared/ohlcv_slice.py::window_slice_hash`. The canonical form is the
+`shared/ohlcv_store.py::read_frame` output (lowercase columns, UTC
+timestamps, bid-side canonical OHLCV filled, inclusive date bounds) sorted
+by timestamp with columns in lexicographic order, serialized to a canonical
+byte string (`shared/ohlcv_slice.py` — fixed column order, temporal columns
+as UTC int64 ns, numerics as canonical-NaN float64, strings length-prefixed;
+no parquet/Arrow writer involved, so pandas/pyarrow version bumps cannot
+move the hash) and hashed. Rows appended outside
+the window cannot move the hash; any in-window change fails
+`tests/strategies/test_ohlcv_slice_pins.py` with the pinned vs actual
+hashes. Re-pin deliberately with `shared/ohlcv_slice.py::window_slice_hash`
+and re-baseline the
+affected test expectations in the same commit.
+
 ## Viewer integration
 
 The FastAPI viewer uses these source names in `/api/data/download`:
