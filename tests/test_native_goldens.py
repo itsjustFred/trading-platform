@@ -8,6 +8,7 @@ the CI fetch requirements so a malformed golden fails without market data.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -73,6 +74,123 @@ def test_golden_rejects_slice_job_mismatch(tmp_path: Path) -> None:
     payload["slice"]["symbol"] = "EURUSD"
     with pytest.raises(ValueError, match=r"slice\.symbol must equal"):
         gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_regenerated_block_is_validated(tmp_path: Path) -> None:
+    source = _goldens()[0]
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    payload["regenerated"] = {"reason": "engine fix moved exits", "date": "2026-01-01"}
+    assert gen.validate_golden(payload, tmp_path / "native_golden.json")
+    payload["regenerated"] = {"reason": "  ", "date": "2026-01-01"}
+    with pytest.raises(ValueError, match=r"regenerated\.reason"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+    payload["regenerated"] = {"reason": "why", "date": ""}
+    with pytest.raises(ValueError, match=r"regenerated\.date"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def _fake_golden_payload() -> dict:
+    return {
+        "version": 1,
+        "strategy": "fake_strategy",
+        "job": {
+            "version": 1,
+            "engine": "platform",
+            "strategy": "fake_strategy",
+            "params": {},
+            "symbols": ["XAUUSD"],
+            "timeframes": ["1h"],
+            "range": {"from": "2025-01-01", "to": "2025-03-31"},
+            "data": {"source": "dukascopy"},
+        },
+        "slice": {
+            "source": "dukascopy",
+            "symbol": "XAUUSD",
+            "timeframe": "1h",
+            "start": "2025-01-01",
+            "end": "2025-03-31",
+            "sha256": "0" * 64,
+        },
+        "expected": {"trades": [], "stats": {}},
+    }
+
+
+def _stage_fake_golden(tmp_path: Path) -> Path:
+    path = (
+        tmp_path
+        / "strategies"
+        / "fake_strategy"
+        / "reference"
+        / "native_golden.json"
+    )
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        gen.canonical_golden_text(_fake_golden_payload()), encoding="utf-8"
+    )
+    return path
+
+
+def _stub_regenerate_io(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Point discovery at ``tmp_path`` and skip the data-backed rebuild."""
+    monkeypatch.setattr(gen, "ROOT", tmp_path)
+
+    def _payload(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(gen, "build_golden_payload", _payload)
+
+
+def test_regenerate_write_requires_a_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    golden_path = _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+    before = golden_path.read_text(encoding="utf-8")
+    assert gen.regenerate(data_root=tmp_path, check=False) == 2
+    assert gen.regenerate(data_root=tmp_path, check=False, reason="   ") == 2
+    assert golden_path.read_text(encoding="utf-8") == before
+
+
+def test_regenerate_write_records_reason_in_golden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    golden_path = _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+    assert (
+        gen.regenerate(
+            data_root=tmp_path,
+            check=False,
+            reason="  re-baseline after engine fix  ",
+        )
+        == 0
+    )
+    payload = json.loads(golden_path.read_text(encoding="utf-8"))
+    today = datetime.now(timezone.utc).date().isoformat()
+    assert payload["regenerated"] == {
+        "reason": "re-baseline after engine fix",
+        "date": today,
+    }
+    # Re-running with the same reason is a no-op: the stamp is stable.
+    assert (
+        gen.regenerate(
+            data_root=tmp_path,
+            check=False,
+            reason="re-baseline after engine fix",
+        )
+        == 0
+    )
+
+
+def test_regenerate_check_needs_no_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+    assert gen.regenerate(data_root=tmp_path, check=True) == 0
+
+
+def test_main_requires_reason_when_writing(tmp_path: Path) -> None:
+    assert gen.main(["--data-dir", str(tmp_path)]) == 2
 
 
 def test_ci_requirements_cover_exactly_the_golden_slices() -> None:

@@ -68,6 +68,6 @@ def test_native_golden_matches_fresh_run_job(path: Path) -> None:
         pytest.fail(
             f"native golden differs for {golden['strategy']}:\n{diff}\n"
             "If the change is intentional, regenerate with "
-            "`python -m scripts.generate_native_goldens --data-dir <root>` "
-            "and state the reason in the PR."
+            "`python -m scripts.generate_native_goldens --data-dir <root> "
+            "--reason \"<why>\"` and state the reason in the PR."
         )

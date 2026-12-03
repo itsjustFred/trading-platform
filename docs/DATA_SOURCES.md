@@ -494,9 +494,11 @@ Integrated strategies also carry a native golden at
 spec (with `data.manifest_sha` injected at run time, never pinned in the
 file), the `shared/ohlcv_slice.py` hash of the consumed window, and the
 expected `trades`/`stats` produced by `run_job`. Regenerate with
-`python -m scripts.generate_native_goldens --data-dir <ohlcv-data-root>`
-(`--check` verifies without writing); a regeneration is a deliberate
-re-baseline and the PR must state why the trades moved.
+`python -m scripts.generate_native_goldens --data-dir <ohlcv-data-root>
+--reason "<why>"` (`--check` verifies without writing and needs no reason);
+a regeneration is a deliberate re-baseline, the `--reason` text is recorded
+in the golden under `regenerated`, and the PR must state why the trades
+moved.
 
 Dataset correctness is pinned by *window*, not by file: the weekly pipeline
 appends to the parquet files, so

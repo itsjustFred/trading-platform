@@ -15,10 +15,15 @@ the dataset test with the pinned vs actual hash.
 
 Run from the repository root::
 
-    python -m scripts.generate_native_goldens --data-dir /mnt/block-volume-data
+    python -m scripts.generate_native_goldens --data-dir /mnt/block-volume-data \
+        --reason "why the trades moved"
     python -m scripts.generate_native_goldens --data-dir /mnt/block-volume-data --check
     python -m scripts.generate_native_goldens --data-dir /mnt/block-volume-data \
-        --strategy gold_momentum
+        --strategy gold_momentum --reason "why the trades moved"
+
+Writing a golden is a deliberate re-baseline: ``--reason`` is required (it is
+recorded under ``regenerated`` in the golden so the reason shows up in the
+diff), while ``--check`` verifies without writing and needs no reason.
 """
 
 from __future__ import annotations
@@ -38,9 +43,10 @@ import sys
 #     python -m scripts.generate_native_goldens
 import sys as _sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from pathlib import Path as _path
-from typing import Any
+from typing import Any, NoReturn
 
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
@@ -65,7 +71,7 @@ def discover_goldens(root: Path = ROOT) -> list[Path]:
     return sorted(root.glob(GOLDEN_GLOB))
 
 
-def _fail(path: Path, message: str) -> None:
+def _fail(path: Path, message: str) -> NoReturn:
     raise ValueError(f"{path}: {message}")
 
 
@@ -138,6 +144,14 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
         _fail(path, "expected.trades must be a list")
     if not isinstance(expected.get("stats"), dict):
         _fail(path, "expected.stats must be a mapping")
+
+    regenerated = golden.get("regenerated")
+    if regenerated is not None:
+        regen = _require_mapping(regenerated, path=path, what="regenerated")
+        if not isinstance(regen.get("reason"), str) or not regen["reason"].strip():
+            _fail(path, "regenerated.reason must be a non-empty string")
+        if not isinstance(regen.get("date"), str) or not regen["date"].strip():
+            _fail(path, "regenerated.date must be a non-empty string")
     return golden
 
 
@@ -246,8 +260,22 @@ def regenerate(
     strategies_dir: str | Path = STRATEGIES_DIR,
     check: bool = False,
     only: str | None = None,
+    reason: str | None = None,
 ) -> int:
-    """Rewrite (or diff, with ``check``) every discovered golden."""
+    """Rewrite (or diff, with ``check``) every discovered golden.
+
+    Writing is a deliberate re-baseline, so ``reason`` is required unless
+    ``check`` is set; it is stamped into each rewritten golden under
+    ``regenerated`` so the justification shows up in the diff.
+    """
+    reason = (reason or "").strip()
+    if not check and not reason:
+        print(
+            "error: --reason \"<why the golden is being regenerated>\" is "
+            "required when writing goldens (not needed with --check)",
+            file=sys.stderr,
+        )
+        return 2
     paths = discover_goldens(ROOT)
     if only:
         wanted = {only.strip()}
@@ -260,6 +288,11 @@ def regenerate(
         new_payload = build_golden_payload(
             path, data_root, strategies_dir=strategies_dir
         )
+        if not check:
+            new_payload["regenerated"] = {
+                "reason": reason,
+                "date": datetime.now(timezone.utc).date().isoformat(),
+            }
         new_text = canonical_golden_text(new_payload)
         old_text = path.read_text(encoding="utf-8")
         if old_text == new_text:
@@ -282,8 +315,8 @@ def regenerate(
         print("".join(diffs), end="")
         print(
             "\nnative golden(s) differ from a fresh run_job/slice-hash "
-            "regeneration; rerun without --check to rewrite them, and state "
-            "the reason in the PR",
+            "regeneration; rerun without --check and with --reason "
+            "\"<why>\" to rewrite them, and state the reason in the PR",
             file=sys.stderr,
         )
         return 1
@@ -314,6 +347,14 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Verify goldens against a fresh run instead of rewriting them",
     )
+    parser.add_argument(
+        "--reason",
+        default="",
+        help=(
+            "Why the goldens are being regenerated; required when writing "
+            "(recorded under 'regenerated' in each rewritten golden)"
+        ),
+    )
     return parser
 
 
@@ -325,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
             strategies_dir=args.strategies_dir,
             check=bool(args.check),
             only=args.strategy or None,
+            reason=args.reason,
         )
     except (ValueError, NotImplementedError) as exc:
         print(f"error: {exc}", file=sys.stderr)
