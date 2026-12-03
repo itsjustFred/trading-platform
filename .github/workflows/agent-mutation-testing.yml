@@ -93,7 +93,15 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 concurrency:
-  group: agent-mutation-testing-${{ github.event.pull_request.number }}
+  # A `labeled`/`unlabeled` event for any label other than `strategy-integration`
+  # is filtered out in resolve below, so the run it starts analyses nothing - but
+  # in a shared bucket `cancel-in-progress: true` would still let it cancel the
+  # analysis in flight with no replacement. Such an event gets a bucket of its
+  # own, named after this run, exactly like the pre-mortem's text-edit bucket.
+  # A `strategy-integration` label event joins `current-head`: the stage is
+  # skipped on it, so an analysis still in flight has nothing left to produce
+  # and is superseded.
+  group: agent-mutation-testing-${{ github.event.pull_request.number }}-${{ ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'strategy-integration' && format('label-{0}', github.run_id)) || 'current-head' }}
   cancel-in-progress: true
 
 env:

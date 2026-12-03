@@ -74,5 +74,6 @@ def test_premortem_body() -> None:
 def test_an_unknown_stage_is_refused() -> None:
     import pytest
 
+    env = _env()
     with pytest.raises(ValueError):
-        label_skip_comment.build_body("bogus", _env())
+        label_skip_comment.build_body("bogus", env)

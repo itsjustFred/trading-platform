@@ -1930,8 +1930,8 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
     (plus a pending status for the pre-mortem, because a skip is not a pass).
     The code-review workflow keeps running untouched. `labeled`/`unlabeled`
     are subscribed so adding the label skips and removing it re-runs, while a
-    label event for any other label is filtered out in resolve - and, for the
-    pre-mortem, gets a concurrency bucket of its own so it cannot cancel a
+    label event for any other label is filtered out in resolve - and gets a
+    concurrency bucket of its own in both stages so it cannot cancel a
     running analysis, exactly like a text edit."""
     head = "b" * 40
     pr = {"number": 185, "draft": False, "head": {"sha": head}}
@@ -1969,9 +1969,8 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
     for name, stage in stages.items():
         data = _load(name)
         types = _triggers(data)["pull_request"]["types"]
-        assert "labeled" in types and "unlabeled" in types, (
-            f"{name}: a label change never reaches the stage"
-        )
+        assert "labeled" in types, f"{name}: a label change never reaches the stage"
+        assert "unlabeled" in types, f"{name}: a label change never reaches the stage"
         guard = _job_if(data, "resolve")
         for label, event in events.items():
             # `false` in the guard is a literal; the evaluator reads bare
@@ -2048,23 +2047,25 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
         )
     # The review stage is untouched: it has no label skip at all.
     review_types = _triggers(_load(REVIEW))["pull_request"]["types"]
-    assert "labeled" not in review_types and "unlabeled" not in review_types, (
+    assert "labeled" not in review_types, (
+        "code-review subscribes to label events; it must keep running"
+    )
+    assert "unlabeled" not in review_types, (
         "code-review subscribes to label events; it must keep running"
     )
     # The pre-mortem's pending status for the skip says a skip is not a pass.
     premortem = _load(PREMORTEM)
     report = _find_step(premortem["jobs"]["post"], r"^Report label skip$")
-    assert "state=pending" in _run(report) and "si_label" in str(report.get("if", ""))
+    assert "state=pending" in _run(report)
+    assert "si_label" in str(report.get("if", ""))
     assert "skip is not a pass" in _run(report)
     # A `strategy-integration` label event shares the current-head bucket (the
     # stage it would run is skipped anyway, so an in-flight analysis is
     # superseded); any other label event gets a bucket of its own so it cannot
     # cancel the running analysis with no replacement - the text-edit rule.
-    group_template = str(premortem["concurrency"]["group"])
-
-    def bucket(event: dict) -> str:
-        return _workflow_expressions(group_template, _run_context(event))
-
+    # Both stages that subscribe to label events are held to it: the
+    # pre-mortem's group also carries its dispatch and text-edit buckets, the
+    # mutation workflow's is the same shape without them.
     push = {"action": "synchronize", "pull_request": {"number": 185, "head": {"sha": head}}}
     si = {
         "action": "labeled",
@@ -2076,11 +2077,25 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
         "label": {"name": "unrelated"},
         "pull_request": {"number": 185, "head": {"sha": head}},
     }
-    assert bucket(push) == "agent-pre-mortem-185-current-head"
-    assert bucket(si) == bucket(push), "an si label event does not supersede"
-    assert bucket(other) == "agent-pre-mortem-185-label-44828760524", (
-        "a non-si label event shares the analysis bucket and cancels it"
-    )
+    for workflow_name, prefix in (
+        (PREMORTEM, "agent-pre-mortem"),
+        (MUTATION, "agent-mutation-testing"),
+    ):
+        group_template = str(_load(workflow_name)["concurrency"]["group"])
+        buckets = {
+            label: _workflow_expressions(group_template, _run_context(event))
+            for label, event in {"push": push, "si": si, "other": other}.items()
+        }
+        assert buckets["push"] == f"{prefix}-185-current-head", (
+            f"{workflow_name}: {buckets}"
+        )
+        assert buckets["si"] == buckets["push"], (
+            f"{workflow_name}: an si label event does not supersede"
+        )
+        assert buckets["other"] == f"{prefix}-185-label-44828760524", (
+            f"{workflow_name}: a non-si label event must get its own bucket so it does not "
+            "cancel the analysis"
+        )
 
 
 _STUB_OPENCODE = """#!/usr/bin/env bash
