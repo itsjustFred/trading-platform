@@ -160,6 +160,7 @@ from live_runner.signal_archive import (
 from live_runner.signal_sources.execution_timing import (
     _require_recognised_timeframe,
     timeframe_age_budget_seconds,
+    timeframe_seconds,
 )
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
@@ -1357,6 +1358,37 @@ def _lot_unresolved_grace_key(
     )
 
 
+#: Slack added to one bar of the deployment's signal timeframe when
+#: bounding the unresolved-flag grace's observation gap (#551): covers
+#: the longest normal stretch between consecutive bars - weekends and
+#: holiday closures on session-based feeds - so a persistent condition
+#: observed on consecutive bars is never reset, while a refusal gone
+#: stale by far more than a bar still restarts the episode.
+_LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS = 7 * 24 * 60 * 60
+
+
+def _lot_unresolved_gap_bound_seconds(
+    deployment: LiveDeploymentConfig,
+) -> float:
+    """Observation-gap bound for one deployment's unresolved-flag grace.
+
+    The daemon observes a refused exit once per bar of the deployment's
+    signal timeframe, so the bound is one bar plus a market-closure
+    margin: per-bar spacing (including weekends and holidays) never
+    resets the episode, but a refusal stale by far more than a bar does.
+    An unrecognised timeframe label falls back to the margin alone - the
+    bound only decides when an episode restarts, so the safe direction is
+    a moderate bound, not a raised error on the exit path.
+    """
+    try:
+        bar_seconds = timeframe_seconds(
+            _deployment_signal_timeframe(deployment)
+        )
+    except ValueError:
+        bar_seconds = None
+    return _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + (bar_seconds or 0)
+
+
 def _reserved_by_other_exits(
     rows: Iterable[Mapping[str, Any]], *, close_action: str, symbol: str, deployment_id: str
 ) -> float:
@@ -1671,7 +1703,10 @@ async def prepare_exit_intent_order(
                 if ensure_runtime().unresolved_flag_grace.observe(
                     _lot_unresolved_grace_key(
                         deployment, signal.symbol, target_signal_id
-                    )
+                    ),
+                    max_gap_seconds=_lot_unresolved_gap_bound_seconds(
+                        deployment
+                    ),
                 ):
                     await asyncio.to_thread(
                         flag_reconciliation,

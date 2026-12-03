@@ -1318,8 +1318,8 @@ def _unresolved_grace_clock() -> list[float]:
     Returns the mutable ``[now]`` so a test can fast-forward past the
     60 s / 2-observation window between ``prepare_exit_intent_order`` calls.
     Only the clock is patched - the grace keeps the runtime's own
-    ``max_gap_seconds``, so the 24 h stale-refusal bound is exercised
-    (#551).
+    ``max_gap_seconds`` and the per-observation bound the daemon passes,
+    so the cadence-derived gap bound is exercised (#551).
     """
     from live_runner.runtime import current_runtime
 
@@ -1487,14 +1487,17 @@ def test_hedged_targeted_unresolved_flag_waits_for_a_sustained_condition(
 
 
 def _targeted_unresolved_refusal_rig(
-    monkeypatch,
-) -> tuple[list[dict[str, Any]], list[float], Any]:
+    monkeypatch, *, timeframe: str = "1h"
+) -> tuple[list[dict[str, Any]], list[float], Any, LiveDeploymentConfig]:
     """Shared rig for the targeted-unresolved grace tests (#422/#551):
-    captured flags, the grace clock, and an ``attempt`` callable that runs
-    one refused ``prepare_exit_intent_order`` for entry-a on EURUSD."""
+    captured flags, the grace clock, an ``attempt`` callable that runs one
+    refused ``prepare_exit_intent_order`` for entry-a on EURUSD, and the
+    deployment."""
     flags = _hedged_reconciliation_flags(monkeypatch)
     now = _unresolved_grace_clock()
     deployment = _deployment()
+    if timeframe != "1h":
+        deployment = deployment.model_copy(update={"timeframe": timeframe})
     deployment_id = str(deployment.id)
     adapter = _HedgedAdapter(
         [{"symbol": "EURUSD", "qty": 3.0, "position_id": 11}],
@@ -1514,7 +1517,7 @@ def _targeted_unresolved_refusal_rig(
             lots=lots,
         )
 
-    return flags, now, attempt
+    return flags, now, attempt, deployment
 
 
 def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
@@ -1525,7 +1528,9 @@ def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
     grace must not treat that gap as a new episode: the 2nd refused bar
     ≥60 s after the first writes exactly one ``lot_position_unresolved``
     flag."""
-    flags, now, attempt = _targeted_unresolved_refusal_rig(monkeypatch)
+    flags, now, attempt, _deployment_config = _targeted_unresolved_refusal_rig(
+        monkeypatch
+    )
 
     attempt()
     assert flags == []
@@ -1538,22 +1543,49 @@ def test_hedged_targeted_unresolved_flags_despite_per_bar_gap(
     assert len(_lot_position_unresolved_alerts(live_runner_logs)) == 2
 
 
-def test_hedged_targeted_unresolved_stale_refusal_restarts_the_grace(
+def test_hedged_targeted_unresolved_flags_across_a_weekly_bar_gap(
     monkeypatch, live_runner_logs
 ):
-    """#551: the daemon's grace bounds the gap between observations at 24 h.
-    A refusal stale by more than that - e.g. the lot unresolved, then dark
-    across a long broker read outage, then unresolved again - is a new
-    episode, not a continuation: the next refusal blocks and alerts but
-    writes no flag until the condition persists for another full window."""
-    flags, now, attempt = _targeted_unresolved_refusal_rig(monkeypatch)
+    """#551: the gap bound is cadence-aware - a ``1w`` deployment's refused
+    bars are ~7 days apart, far beyond any flat day-scale bound, and must
+    still count as one episode: the 2nd refused bar writes the flag."""
+    flags, now, attempt, _deployment_config = _targeted_unresolved_refusal_rig(
+        monkeypatch, timeframe="1w"
+    )
 
     attempt()
     assert flags == []
 
-    # A refusal more than 24 h after the first is a new episode: blocked
-    # and alerted, but no durable flag on this observation.
-    now[0] += 24 * 60 * 60 + 1
+    # One weekly bar plus slack: inside the deployment's own bound, so the
+    # episode continues and the flag lands.
+    now[0] += 8 * 24 * 60 * 60
+    attempt()
+
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+
+
+def test_hedged_targeted_unresolved_stale_refusal_restarts_the_grace(
+    monkeypatch, live_runner_logs
+):
+    """#551: the daemon's grace bounds the gap between observations by the
+    deployment's own cadence. A refusal stale by more than that - e.g. the
+    lot unresolved, then dark across a long broker read outage, then
+    unresolved again - is a new episode, not a continuation: the next
+    refusal blocks and alerts but writes no flag until the condition
+    persists for another full window."""
+    import live_runner.daemon as daemon_mod
+
+    flags, now, attempt, deployment = _targeted_unresolved_refusal_rig(
+        monkeypatch
+    )
+    gap_bound = daemon_mod._lot_unresolved_gap_bound_seconds(deployment)
+
+    attempt()
+    assert flags == []
+
+    # A refusal beyond the deployment's gap bound is a new episode:
+    # blocked and alerted, but no durable flag on this observation.
+    now[0] += gap_bound + 1.0
     attempt()
     assert flags == []
 

@@ -3324,13 +3324,18 @@ def _proven_mismatch_guard_rig(
 
 
 def test_lot_position_map_grace_restarts_after_an_observation_gap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """#551: the orphan guard bounds the gap between observations so passes
     separated by an unobserved stretch cannot count toward one episode. A
     proven mismatch, then a gap beyond the bound, then a proven mismatch
-    again does not flag on the second pass - the episode restarted - and
-    flags once the condition persists for another full grace window."""
+    again does not flag on the second pass - the episode restarted, with a
+    warning so the reset is observable - and flags once the condition
+    persists for another full grace window."""
+    import logging
+
     import live_runner.internal_strategy_runner as runner_mod
 
     runner, adapter, now, flags, sent, deployment = _proven_mismatch_guard_rig(
@@ -3345,9 +3350,11 @@ def test_lot_position_map_grace_restarts_after_an_observation_gap(
     # A gap beyond the tick-cadence bound restarts the episode, so this
     # proven mismatch is a first observation again - not a flag.
     now[0] += runner_mod._LOT_MAP_GRACE_MAX_GAP_SECONDS + 1.0
-    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=85))
+    with caplog.at_level(logging.WARNING):
+        _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=85))
     assert sent == []
     assert flags == []
+    assert "grace episode restarted" in caplog.text
 
     # The restarted episode earns the flag after 60 s of consecutive passes.
     now[0] += 60.0
@@ -3380,6 +3387,28 @@ def test_lot_position_map_flag_survives_slow_runner_passes(
 
     now[0] += 50.0
     _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=170))
+    assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
+def test_lot_position_map_episode_continues_across_a_gap_inside_the_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#551: the widened bound must actually be used - observations 120 s
+    apart are beyond the old 4-tick (60 s) bound but inside the new one,
+    so they still count as one episode and the flag lands on the second
+    pass."""
+    runner, adapter, now, flags, sent, deployment = _proven_mismatch_guard_rig(
+        tmp_path, monkeypatch
+    )
+    deployments = [deployment]
+
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    now[0] += 120.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=190))
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
