@@ -202,6 +202,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $plan = Get-Content parity/mt5/mt5_plan.json -Raw | ConvertFrom-Json
           $env:EA_NAME = [IO.Path]::GetFileNameWithoutExtension($plan.ea)
+          "EA_NAME=$env:EA_NAME" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $env:EA_SRC = $plan.ea_path
           python tools/mt5_ci/inject_trade_export.py --input $env:EA_SRC --output-dir parity/mt5/ea
           if ($LASTEXITCODE -ne 0) { throw "inject_trade_export.py failed ($LASTEXITCODE)" }
