@@ -184,7 +184,9 @@ INTERNAL_RUNNER_BAR_LIMIT = 1000
 #: than counting stale passes. The bound is deliberately generous: a
 #: ``run_once`` pass can itself take tens of seconds on top of the tick
 #: sleep, so a tight multiple of the tick would let slow passes starve
-#: the flag entirely (#551).
+#: the flag entirely (#551). The bound stays within a few multiples of
+#: the grace's 60 s ``min_seconds``: any wider and one episode could span
+#: a stretch where the mismatch had cleared and returned.
 _LOT_MAP_GRACE_MAX_GAP_SECONDS = max(4 * INTERNAL_RUNNER_TICK_SECONDS, 300)
 #: Grace past the bar close during which a just-closed signal may still be
 #: submitted. Covers feed publication delay and tick scheduling jitter; the

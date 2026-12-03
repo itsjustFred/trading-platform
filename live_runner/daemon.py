@@ -137,7 +137,11 @@ from live_runner.promotion import (
     enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
     is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
 )
-from live_runner.runtime import current_runtime, ensure_runtime
+from live_runner.runtime import (
+    _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
+    current_runtime,
+    ensure_runtime,
+)
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -1358,15 +1362,6 @@ def _lot_unresolved_grace_key(
     )
 
 
-#: Slack added to one bar of the deployment's signal timeframe when
-#: bounding the unresolved-flag grace's observation gap (#551): covers
-#: the longest normal stretch between consecutive bars - weekends and
-#: holiday closures on session-based feeds - so a persistent condition
-#: observed on consecutive bars is never reset, while a refusal gone
-#: stale by far more than a bar still restarts the episode.
-_LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS = 7 * 24 * 60 * 60
-
-
 def _lot_unresolved_gap_bound_seconds(
     deployment: LiveDeploymentConfig,
 ) -> float:
@@ -1378,13 +1373,24 @@ def _lot_unresolved_gap_bound_seconds(
     resets the episode, but a refusal stale by far more than a bar does.
     An unrecognised timeframe label falls back to the margin alone - the
     bound only decides when an episode restarts, so the safe direction is
-    a moderate bound, not a raised error on the exit path.
+    a moderate bound, not a raised error on the exit path; the fallback
+    is logged because the deployment's real cadence is then unknown.
     """
     try:
         bar_seconds = timeframe_seconds(
             _deployment_signal_timeframe(deployment)
         )
     except ValueError:
+        logger.warning(
+            "Unrecognised signal timeframe for the unresolved-flag gap "
+            "bound; falling back to the market-closure margin",
+            extra={
+                "data": {
+                    "deployment_id": str(deployment.id),
+                    "timeframe": _deployment_signal_timeframe(deployment),
+                }
+            },
+        )
         bar_seconds = None
     return _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + (bar_seconds or 0)
 
