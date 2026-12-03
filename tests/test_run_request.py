@@ -11,6 +11,9 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+from pydantic import ValidationError
+
 from runner.engines.base import BacktestConfig
 from runner.engines.rules import BacktestRuleSet, BrokerVolumeRule
 from runner.run_request import (
@@ -180,6 +183,34 @@ def test_rules_model_instance_passes_through_unchanged():
 def test_no_rules_is_the_legacy_default():
     _, config = build_engine_run(_minimal_request())
     assert config.rules is None
+
+
+def test_invalid_rules_mapping_is_rejected():
+    """A raw mapping is validated into ``BacktestRuleSet`` — unknown modes
+    and unknown rule names raise ``ValidationError``, never pass through."""
+    for bad in (
+        {"broker_volume": {"mode": "bogus"}},
+        {"unknown_rule": {}},
+        {"broker_volume": {"min_volume": -1}},
+    ):
+        with pytest.raises(ValidationError):
+            build_engine_run(_minimal_request(rules=bad))
+
+
+def test_ruled_request_is_refused_on_an_engine_without_rule_support():
+    """#431 fail-closed: an engine that cannot apply ``rules`` (anything
+    but native today) must not silently size without the declared broker
+    grid — the shared builder raises instead."""
+    class _FrozenEngine:
+        name = "pynecore"
+
+    with pytest.raises(ValueError, match="does not apply backtest rules"):
+        build_backtest_config(
+            _minimal_request(
+                rules={"broker_volume": {"mode": "refuse"}}
+            ),
+            engine=_FrozenEngine(),  # type: ignore[arg-type]
+        )
 
 
 # ─── scripts/ call sites migrated onto the builder (#556 part 2) ─────────────

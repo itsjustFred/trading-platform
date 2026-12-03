@@ -14,7 +14,7 @@ from runner.engine import TradeEngine
 from runner.engine_pkg.trading_engine import _floor_to_lot_grid
 from runner.engines.base import BacktestConfig
 from runner.engines.contract import BROKER_VOLUME_REFUSALS_KEY
-from runner.engines.rules import instrument_volume_spec
+from runner.engines.rules import BrokerVolumeRule, instrument_volume_spec
 from shared.lot_grid import floor_qty_to_step
 
 
@@ -142,8 +142,14 @@ def test_broker_volume_rule_falls_back_to_strategy_lot_params():
     assert (rule.min_volume, rule.volume_step) == (0.001, 0.0005)
 
 
+def test_default_mode_is_refuse():
+    # Omitting ``mode`` selects live parity — the safe default for a rule
+    # named after broker behaviour.
+    assert BrokerVolumeRule(min_volume=0.5, volume_step=0.1).mode == "refuse"
+
+
 def test_broker_volume_rule_with_no_grid_is_a_config_error():
-    with pytest.raises(ValueError, match="resolves no minimum volume"):
+    with pytest.raises(ValueError, match="incomplete broker volume grid"):
         TradeEngine(
             BacktestConfig(
                 strategy_name="test",
@@ -154,6 +160,30 @@ def test_broker_volume_rule_with_no_grid_is_a_config_error():
                 initial_capital=100_000.0,
                 risk_per_trade_pct=0.01,
                 parameters={"fees": "zero", "slippage": "none"},
+                rules={"broker_volume": {"mode": "refuse"}},
+            ),
+            symbol="BTCUSD",
+        )
+
+
+def test_broker_volume_rule_with_half_a_grid_is_a_config_error():
+    # A minimum without a step (or vice versa) is refused too: live
+    # always has the pair, and a lone minimum could book off-grid sizes.
+    with pytest.raises(ValueError, match="incomplete broker volume grid"):
+        TradeEngine(
+            BacktestConfig(
+                strategy_name="test",
+                symbols=["BTCUSD"],
+                timeframe="1m",
+                start_date="2024-01-01",
+                end_date="2024-01-02",
+                initial_capital=100_000.0,
+                risk_per_trade_pct=0.01,
+                parameters={
+                    "fees": "zero",
+                    "slippage": "none",
+                    "min_lot": 0.001,
+                },
                 rules={"broker_volume": {"mode": "refuse"}},
             ),
             symbol="BTCUSD",
@@ -319,6 +349,69 @@ def test_refuse_mode_applies_to_pct_sized_runs_too():
 
     assert quantity == 0.0
     assert engine._broker_volume_refusals == 1
+
+
+def test_pct_path_floors_to_the_rule_volume_step():
+    # risk = 100_000 * 6.5e-6 = 0.65; distance 5 -> raw 0.13, floored to
+    # the 0.05 step -> 0.10, above the 0.01 minimum.
+    engine = _engine(
+        {"tick_size": 0.01, "tick_value": 1.0},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.05,
+            }
+        },
+        risk_per_trade_pct=6.5e-6,
+    )
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == pytest.approx(0.10)
+    assert engine._broker_volume_refusals == 0
+
+
+def test_pct_path_round_up_raises_before_the_caps():
+    # Same sub-minimum pct size as the refuse test, but round_up raises
+    # it to the broker minimum BEFORE the caps — the raise is what the
+    # caps then bind, mirroring the fixed-risk branch's order.
+    engine = _engine(
+        {"tick_size": 0.01, "tick_value": 1.0},
+        rules={"broker_volume": {"mode": "round_up"}},
+        risk_per_trade_pct=1e-6,
+    )
+    # risk = 0.1; distance 99 -> raw ~1e-5 -> raised to the 0.01 spec min.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=1.0, direction="LONG"
+    )
+    assert quantity == pytest.approx(0.01)
+    assert engine._broker_volume_refusals == 0
+
+
+def test_pct_path_refloors_a_cap_reduced_size_to_the_grid():
+    # Pre-cap the size floors to 0.10 on the 0.05 step; the exposure cap
+    # then pulls it to a raw 0.08 — the post-cap re-floor lands 0.05,
+    # still above the 0.01 minimum, so the trade proceeds on-grid.
+    engine = _engine(
+        {"tick_size": 0.01, "tick_value": 1.0},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.05,
+            }
+        },
+        risk_per_trade_pct=6.5e-6,
+        max_position_exposure_pct=0.00008,
+    )
+    # risk 0.65 -> raw 0.13 -> floor 0.10; exposure cap = 100_000 * 8e-5 /
+    # 100 = 0.08 -> re-floor -> 0.05.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == pytest.approx(0.05)
+    assert engine._broker_volume_refusals == 0
 
 
 # ─── Round-up mode (legacy behaviour) ────────────────────────────────────────

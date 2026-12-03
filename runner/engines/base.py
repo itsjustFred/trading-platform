@@ -429,6 +429,12 @@ def native_strategy_parameter_errors(
 class EngineAdapter(ABC):
     """Abstract base class for backtest engine adapters."""
 
+    #: Whether the adapter applies ``BacktestConfig.rules`` (#431).
+    #: Only the native engine does today; ``build_backtest_config`` refuses
+    #: a ruled request on an engine that cannot honour it, so a declared
+    #: broker rule can never be silently ignored into wrong results.
+    supports_rules: bool = False
+
     @property
     @abstractmethod
     def name(self) -> str:

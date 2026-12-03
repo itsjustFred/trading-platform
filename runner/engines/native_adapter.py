@@ -139,6 +139,9 @@ def _load_intrabar_data(
 
 
 class NativeAdapter(EngineAdapter):
+    #: #431: ``TradeEngine`` resolves and enforces ``config.rules``.
+    supports_rules: bool = True
+
     @property
     def name(self) -> str:
         return "native"

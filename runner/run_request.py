@@ -88,6 +88,19 @@ def build_backtest_config(
     # engine name — the same ``getattr(engine, "name", "")`` tolerance the
     # grid/matrix cell runners had inline.
     engine_label = str(getattr(engine, "name", "") or request.engine_name or "")
+    rules = (
+        BacktestRuleSet.model_validate(request.rules)
+        if isinstance(request.rules, Mapping)
+        else request.rules
+    )
+    if rules is not None and not getattr(engine, "supports_rules", False):
+        # #431: a declared rule set must never be silently ignored — an
+        # engine that cannot apply it would book results the run did not
+        # ask for. Only the native engine supports rules today.
+        raise ValueError(
+            f"engine {engine_label!r} does not apply backtest rules "
+            "(rules.broker_volume); only 'native' does"
+        )
     signal_exit_fill = (
         str(request.signal_exit_fill or "").strip().lower()
         or default_signal_exit_fill_for_engine(engine_label)
@@ -113,11 +126,7 @@ def build_backtest_config(
         data_dir=request.data_dir,
         data_source=request.data_source,
         parameters=dict(request.parameters),
-        rules=(
-            BacktestRuleSet.model_validate(request.rules)
-            if isinstance(request.rules, Mapping)
-            else request.rules
-        ),
+        rules=rules,
     )
 
 

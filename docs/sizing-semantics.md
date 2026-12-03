@@ -127,7 +127,10 @@ documented here.
   floors the sized volume onto the broker step grid and skips — counting
   in `stats["broker_volume_refusals"]` — any entry below the broker
   minimum, exactly as the live `_resolve_order_volume` refusal does;
-  `mode: round_up` is the same raise as `min_lot`.
+  `mode: round_up` is the same raise as `min_lot`. Note the pct-sizing
+  path never had a `min_lot` raise, so under a rule `round_up` raises a
+  sub-minimum pct-sized volume pre-cap too — `round_up` means "raise to
+  the minimum", not a bit-exact replay of either legacy path.
 - **signal replay / live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
   `RiskConfig.max_total_exposure`. `RiskConfig.max_notional_per_trade`

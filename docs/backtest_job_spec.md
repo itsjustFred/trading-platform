@@ -112,24 +112,32 @@ rules:
 a risk-sized volume against the broker's volume grid:
 
 - `refuse` is **live parity**: the sized volume is floored onto the
-  volume step (the same `shared.lot_grid::floor_qty_to_step` live uses)
-  and an entry whose volume is below the minimum is **skipped, not
-  traded** — never rounded up. Each refusal is counted and reported as
+  volume step and an entry whose volume is below the minimum is
+  **skipped, not traded** — never rounded up. Live floors broker volume
+  units with its own `_floor_to_volume_step` inside
+  `live_runner/ctrader_adapter.py::_resolve_order_volume`; the parity is
+  the floor-then-refuse rule (the engine floors the share quantity with
+  `shared.lot_grid::floor_qty_to_step`), not the same function. Each
+  refusal is counted and reported as
   `broker_volume_refusals` in `stats.json` / `result.stats`
   (`runner/engines/contract.py::BROKER_VOLUME_REFUSALS_KEY`, summed
   across symbols by `runner/engines/native_adapter.py`).
-- `round_up` reproduces the legacy `max(shares, min_lot)` raise — the
-  behaviour every run has today when no `rules` section is given.
+- `round_up` reproduces the legacy raise-to-minimum semantics — the
+  `max(shares, min_lot)` raise every fixed-risk run applies today (the
+  pct path never had that raise; under a rule `round_up` raises there
+  too — see `docs/sizing-semantics.md`).
 
 The minimum and step resolve per symbol, in order: the rule's explicit
 `min_volume`/`volume_step` overrides → the symbol-typical instrument
 spec table in `runner/engines/rules.py::instrument_volume_spec` (exact
 symbol first, then asset class; MT5-verified forex/index typicals, no
 spec for crypto/equities where grids vary per broker) → the strategy's
-own `min_lot`/`lot_step` sizing parameters. A rule that resolves neither
-a minimum nor a step is a configuration error raised at engine
-construction, so a live-parity run can never silently degrade to
-unbounded sizing.
+own `min_lot`/`lot_step` sizing parameters. A rule that resolves only
+one of the two — or neither — is a configuration error raised at engine
+construction: live always has the pair, and a minimum without a step
+could book off-grid sizes live would floor. A ruled request on an engine
+that cannot apply rules (anything but `native` today) is refused by the
+shared config builder rather than silently ignored.
 
 **Default is unchanged**: with no `rules` section the engine behaves
 exactly as before this field existed — no grid floor, no minimum raise

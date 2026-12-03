@@ -912,13 +912,14 @@ class TradeEngine:
             spec.volume_step if spec is not None else None,
             "lot_step",
         )
-        if min_volume <= 0 and volume_step <= 0:
+        if min_volume <= 0 or volume_step <= 0:
             raise ValueError(
-                "rules.broker_volume resolves no minimum volume and no "
-                f"volume step for {self.symbol!r} (asset_class "
-                f"{self._slippage_asset_class!r}): set min_volume/"
-                "volume_step on the rule or run a symbol with a known "
-                "instrument spec"
+                "rules.broker_volume resolves an incomplete broker volume "
+                f"grid for {self.symbol!r} (asset_class "
+                f"{self._slippage_asset_class!r}): got min_volume="
+                f"{min_volume}, volume_step={volume_step} — set "
+                "min_volume/volume_step on the rule or run a symbol with "
+                "a known instrument spec"
             )
         return BrokerVolumeGrid(
             mode=rule.mode, min_volume=min_volume, volume_step=volume_step
@@ -1300,10 +1301,10 @@ class TradeEngine:
         )
         if volume_rule is not None:
             # Post-cap the size can sit off the broker grid again (a cap
-            # that bound is a raw equity/price ratio): re-floor like the
-            # fixed-risk branch, then apply the minimum to the FINAL
-            # volume — ``refuse`` counts and skips it, ``round_up`` skips
-            # rather than raise above the cap that just bound.
+            # that bound is a raw equity/price ratio): re-floor the final
+            # volume to the broker grid, then apply the minimum to it —
+            # ``refuse`` counts and skips it, ``round_up`` skips rather
+            # than raise above the cap that just bound.
             if lot_step > 0:
                 capped = _floor_to_lot_grid(capped, lot_step)
             if volume_rule.min_volume > 0 and capped < volume_rule.min_volume:

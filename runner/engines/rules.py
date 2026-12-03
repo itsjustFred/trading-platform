@@ -7,9 +7,10 @@ minimum-volume grids) are meant to land here later. With no ``rules`` the
 engines behave exactly as before: the section is strictly opt-in.
 
 ``broker_volume`` is the first rule. It mirrors what the live path does
-with a broker volume grid (``live_runner.ctrader_adapter`` floors the
-risk-sized volume onto the symbol's step grid and REFUSES an entry whose
-volume is below the broker minimum instead of upsizing it):
+with a broker volume grid (``live_runner.ctrader_adapter``'s
+``_resolve_order_volume`` floors the risk-sized volume onto the symbol's
+step grid and REFUSES an entry whose volume is below the broker minimum
+instead of upsizing it):
 
 - ``mode: "refuse"`` — live parity. A risk-sized volume that floors below
   the resolved minimum produces no trade and is counted on
@@ -23,7 +24,9 @@ sizing unit (the same unit the ``min_lot``/``lot_step`` strategy
 parameters use — lots under the MT5 tick convention). Each resolves
 independently: rule override -> symbol-typical instrument spec ->
 strategy ``min_lot``/``lot_step`` parameter -> unresolved. A rule that
-resolves to no minimum AND no step is a config error, not a silent no-op.
+resolves to no minimum AND no step — or only one of the two — is a
+config error, not a silent no-op: live always has the pair, and a
+minimum without a step could book off-grid sizes live would floor.
 """
 
 from __future__ import annotations
@@ -49,8 +52,10 @@ class BrokerVolumeRule(BaseModel):
     #: ``min_lot`` parameter.
     min_volume: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     #: Broker volume increment, engine sizing units. Floored with the
-    #: shared ``shared.lot_grid.floor_qty_to_step`` — the same floor live
-    #: applies. ``None`` resolves like ``min_volume``.
+    #: shared ``shared.lot_grid.floor_qty_to_step`` — the same
+    #: floor-then-check logic live applies (live floors broker volume
+    #: units with its own ``_floor_to_volume_step``; the parity is the
+    #: rule, not the function). ``None`` resolves like ``min_volume``.
     volume_step: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
