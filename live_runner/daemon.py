@@ -4467,10 +4467,11 @@ def _alert_quarantined_deployments(
         )
         _QUARANTINE_ALERTED[deployment_id] = reason
     # A row that left quarantine (fixed, retired or deleted) alerts again if
-    # it ever comes back, instead of staying quiet on a stale reason.
-    for deployment_id in list(_QUARANTINE_ALERTED):
-        if deployment_id not in quarantined:
-            del _QUARANTINE_ALERTED[deployment_id]
+    # it ever comes back, instead of staying quiet on a stale reason. The
+    # comprehension snapshots the keys first: entries are deleted while
+    # iterating.
+    for deployment_id in [k for k in _QUARANTINE_ALERTED if k not in quarantined]:
+        del _QUARANTINE_ALERTED[deployment_id]
 
 
 async def _load_db_accounts_and_deployments(
