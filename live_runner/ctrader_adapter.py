@@ -2855,7 +2855,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         an unattributed opener cannot prove the position foreign, so it counts
         as outstanding rather than silently skipped. Only a position whose
         openers ALL resolve to signals outside the owned set is simply not
-        ours. An unreadable book raises: nothing may be closed.
+        ours. An unreadable position book raises: nothing may be closed; a
+        per-position order list that cannot be read marks that position
+        unresolved instead.
         """
         owned = {
             str(signal_id).strip()
@@ -6192,6 +6194,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         for the same reason. Every refusal, unknown outcome and unaddressable order is reported
         in the outcome, because a caller cannot tell a complete sweep from a partial one by the
         count alone.
+
+        cTrader has no accepted-but-may-fill cancel state: a cancel is confirmed by its
+        execution event, and an answer that cannot be classified is ``unknown`` (which already
+        blocks ``complete``), so ``pending_cancel`` is always empty here.
         """
         reconcile_res = await self._reconcile_state()
 
@@ -6267,6 +6273,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         :meth:`cancel_open_orders` applies, so attached position protections
         (``STOP_LOSS_TAKE_PROFIT``) can never be caught by a ref that
         happens to collide: they are not in the cancellable set at all.
+
+        As with :meth:`cancel_open_orders`, cTrader has no
+        accepted-but-may-fill cancel state - a cancel is confirmed by its
+        execution event and an unclassifiable answer is ``unknown`` - so
+        ``pending_cancel`` is always empty here.
         """
         wanted_symbol = str(symbol or "").strip().upper()
         refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}

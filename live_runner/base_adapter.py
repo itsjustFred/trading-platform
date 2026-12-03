@@ -926,8 +926,10 @@ class BaseLiveAdapter(ABC):
 
         The scoped counterpart of :meth:`close_all_positions`: every other
         position on the account is untouched. A requested id that is not an
-        open position is already flat and is skipped, not reported. Raises
-        NotImplementedError when the broker cannot close a named subset.
+        open position is already flat and is skipped, not reported; an id
+        that is not a usable positive integer is reported ``unidentified``
+        instead. Raises NotImplementedError when the broker cannot close a
+        named subset.
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot close named positions"

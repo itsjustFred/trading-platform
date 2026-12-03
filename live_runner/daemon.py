@@ -4499,7 +4499,10 @@ def _merge_control_outcomes(outcomes: Iterable[ControlOutcome]) -> ControlOutcom
             buckets.setdefault(field.name, []).extend(getattr(outcome, field.name))
     return ControlOutcome(
         completed=sum(outcome.completed for outcome in outcomes),
-        **{name: tuple(items) for name, items in buckets.items()},
+        **{
+            name: tuple(dict.fromkeys(items))
+            for name, items in buckets.items()
+        },
     )
 
 
@@ -4699,6 +4702,9 @@ async def _enforce_one_stopped_deployment_scoped(
                 }
             },
         )
+        # The close may have flattened some positions before raising; sweep
+        # the protections they orphaned even though this pass cannot stamp.
+        await _sweep_orphaned_protections(deployment, adapter)
         return False
     if flattened is None:
         logger.error(
@@ -4712,6 +4718,15 @@ async def _enforce_one_stopped_deployment_scoped(
             },
         )
         return False
+    # The closes above may have flattened this deployment's positions while
+    # unresolved positions still block the stamp; sweep the protections they
+    # orphaned now - a resting stop on a closed position can still trigger -
+    # and carry the result into the stamp path so it is not swept twice.
+    orphan_sweep = (
+        await _sweep_orphaned_protections(deployment, adapter)
+        if resolution.owned_position_ids
+        else None
+    )
     if resolution.unresolved:
         logger.error(
             "Scoped STOPPED sweep could not attribute every open position; "
@@ -4747,36 +4762,25 @@ async def _enforce_one_stopped_deployment_scoped(
         cancelled=cancelled,
         flattened=flattened,
         cancel_error=cancel_error,
+        orphan_sweep=orphan_sweep,
     )
 
 
-async def _sweep_orphans_and_stamp(
-    deployment: LiveDeploymentConfig,
-    adapter: BaseLiveAdapter,
-    *,
-    cancelled: ControlOutcome | None,
-    flattened: ControlOutcome,
-    cancel_error: Exception | None,
-) -> bool:
-    """Orphaned-protection sweep and stamp gates shared by both STOPPED paths.
+async def _sweep_orphaned_protections(
+    deployment: LiveDeploymentConfig, adapter: BaseLiveAdapter
+) -> tuple[ControlOutcome | None, bool]:
+    """Cancel protections whose position is gone; ``(outcome, unsupported)``.
 
-    ``cancelled``/``flattened`` are the caller's sweep outcomes - account-wide
-    for a lone deployment, this deployment's own for the scoped shared-account
-    sweep. Returns ``True`` only when the deployment was stamped as enforced.
+    Not merely cosmetic: a stop that outlived its position can still trigger,
+    and a triggered sell-stop with nothing to sell opens a short. Callers run
+    this on every path that may have flattened positions - including paths
+    that will not stamp - so no closed position leaves a live protection.
     """
     deployment_id = str(deployment.id)
-    # The account is flat. Sweep the protections the flatten detached.
-    # This is not merely cosmetic: a stop that outlived its position can
-    # still trigger, and a triggered sell-stop with nothing to sell opens a
-    # short. So a sweep that *failed* keeps the deployment unenforced and
-    # retries; only an adapter that has no such concept may stamp without
-    # one.
-    orphan_sweep_unsupported = False
     try:
         orphaned = await adapter.cancel_orphaned_protections()
     except NotImplementedError:
-        orphaned = None
-        orphan_sweep_unsupported = True
+        return None, True
     except Exception as exc:  # except-kind: money-decision
         logger.error(
             "Failed to sweep protections orphaned by the flatten; the account "
@@ -4789,7 +4793,38 @@ async def _sweep_orphans_and_stamp(
                 }
             },
         )
-        orphaned = None
+        return None, False
+    if orphaned is not None and not orphaned.complete:
+        logger.error(
+            "Orphaned-protection sweep was incomplete; the account is flat but "
+            "protections may still be resting: %s",
+            orphaned.describe(),
+            extra={"data": {"deployment_id": deployment_id}},
+        )
+    return orphaned, False
+
+
+async def _sweep_orphans_and_stamp(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    *,
+    cancelled: ControlOutcome | None,
+    flattened: ControlOutcome,
+    cancel_error: Exception | None,
+    orphan_sweep: tuple[ControlOutcome | None, bool] | None = None,
+) -> bool:
+    """Orphaned-protection sweep and stamp gates shared by both STOPPED paths.
+
+    ``cancelled``/``flattened`` are the caller's sweep outcomes - account-wide
+    for a lone deployment, this deployment's own for the scoped shared-account
+    sweep. ``orphan_sweep`` is a ``(outcome, unsupported)`` pair the scoped
+    path already ran on an earlier exit path; ``None`` sweeps here. Returns
+    ``True`` only when the deployment was stamped as enforced.
+    """
+    deployment_id = str(deployment.id)
+    if orphan_sweep is None:
+        orphan_sweep = await _sweep_orphaned_protections(deployment, adapter)
+    orphaned, orphan_sweep_unsupported = orphan_sweep
     if orphan_sweep_unsupported:
         logger.warning(
             "Adapter cannot identify orphaned protections; the account is flat "
@@ -4800,13 +4835,6 @@ async def _sweep_orphans_and_stamp(
                     "adapter": type(adapter).__name__,
                 }
             },
-        )
-    elif orphaned is not None and not orphaned.complete:
-        logger.error(
-            "Orphaned-protection sweep was incomplete; the account is flat but "
-            "protections may still be resting: %s",
-            orphaned.describe(),
-            extra={"data": {"deployment_id": deployment_id}},
         )
 
     # Every sweep must be complete before the deployment counts as

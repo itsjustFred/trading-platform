@@ -191,7 +191,9 @@ def test_scoped_stop_with_an_unresolvable_position_stays_unstamped(
 
     This deployment's own provably-owned positions are still closed - that is
     money-safe progress - but nothing is stamped and the pass retries, so the
-    ambiguous exposure keeps an operator's attention.
+    ambiguous exposure keeps an operator's attention. The orphaned-protection
+    sweep still runs: the closes above may have orphaned this deployment's
+    stops, and a resting stop on a closed position can still trigger.
     """
     database, _, _ = isolated_db_sandbox
     _seed(database)
@@ -207,8 +209,9 @@ def test_scoped_stop_with_an_unresolvable_position_stays_unstamped(
         ledger = _enforce_shared(database, adapter)
 
     assert adapter.closed_ids == [(101,)]
-    assert "orphan" not in adapter.calls, (
-        "an unresolved position keeps the pass from reaching the stamp tail"
+    assert adapter.calls.count("orphan") == 1, (
+        "closing owned positions orphans their protections even when the "
+        "stamp is blocked by an unresolved position"
     )
     assert ledger == set()
     assert not _stamped(database)
