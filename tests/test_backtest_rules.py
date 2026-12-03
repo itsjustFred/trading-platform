@@ -1276,3 +1276,77 @@ def test_unruled_trade_meta_carries_no_broker_volume_stamp():
     )
     assert result.trades
     assert "broker_volume" not in result.trades[0].meta
+
+
+# ─── Mutation-testing gaps (surviving mutants on d248ac32) ───────────────────
+
+
+def test_refuse_does_not_count_fixed_risk_cap_zeroed_size():
+    # The fixed-risk branch distinguishes broker-grid-zeroed (count) from
+    # cap-zeroed (don't count): a leverage clamp that floors a positive
+    # grid size to 0 is a margin rejection, not a broker-volume refusal.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 50_000.0,
+            "tick_size": 0.00001,
+            "tick_value": 1.0,
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+        max_leverage=1e-9,
+    )
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 0
+
+
+def test_pct_path_post_cap_volume_is_refloored_to_the_grid():
+    # The pct path's leverage clamp can cut the pre-cap grid size to a raw
+    # equity/price ratio off the broker grid; the post-cap re-floor must
+    # land the published volume back on it (1450 -> 1400 on a 100 step).
+    engine = _engine(
+        {},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 500.0,
+                "volume_step": 100.0,
+            }
+        },
+        risk_per_trade_pct=0.02,
+        max_leverage=1.45,
+    )
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=99.0, direction="LONG"
+    )
+    assert quantity == pytest.approx(1400.0)
+    assert engine._broker_volume_refusals == 0
+
+
+def test_refuse_mode_rejects_a_snap_band_below_minimum():
+    # ``round_up`` snaps a grid size an ulp below ``min_volume`` up to the
+    # minimum; ``refuse`` compares exactly like live (``volume < min``) —
+    # the same size is refused and counted, never traded at the minimum.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 5_000.0,
+            "tick_size": 0.00001,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                # Off-grid minimum an ulp above the 0.01 grid multiple —
+                # ``refuse`` is exempt from the whole-multiple rule.
+                "min_volume": 0.010000000005,
+                "volume_step": 0.01,
+            }
+        },
+    )
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 1
