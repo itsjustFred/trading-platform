@@ -45,6 +45,57 @@ def _run_commands(workflow: dict) -> list[str]:
     ]
 
 
+def test_ohlcv_golden_modules_are_strict_gated() -> None:
+    """Every ``tests/strategies/test_native_goldens*.py`` module must fail,
+    not skip, in ohlcv-data-tests: covered by an ``--also-money-path``
+    pattern and kept out of the lenient ``tests/strategies`` pytest run.
+
+    Derived from disk so a second golden module cannot slip into the
+    lenient step and lose its dataset gate silently.
+    """
+    workflow = _workflow("ohlcv-data-tests.yml")
+    runs = _run_commands(workflow)
+    strategies_dir = ROOT / "tests" / "strategies"
+    stems = sorted(
+        p.stem for p in strategies_dir.glob("test_native_goldens*.py")
+    )
+    assert stems, "expected tests/strategies/test_native_goldens.py to exist"
+
+    strict_patterns = [
+        re.compile(pattern)
+        for command in runs
+        for pattern in re.findall(r"--also-money-path\s+'([^']+)'", command)
+    ]
+    assert strict_patterns, (
+        "ohlcv-data-tests must pass --also-money-path to skip_report.py"
+    )
+
+    # Run commands that invoke pytest on the strategies directory itself
+    # (the lenient step); ``tests/strategies/<file>`` arguments do not match
+    # because a path character follows the directory name.
+    lenient_runs = [
+        command
+        for command in runs
+        if "pytest" in command
+        and re.search(r"(?<!\S)tests/strategies(?!\S)", command)
+    ]
+    assert lenient_runs, "ohlcv-data-tests must run the lenient strategies step"
+
+    for stem in stems:
+        module = f"tests.strategies.{stem}"
+        assert any(pattern.search(module) for pattern in strict_patterns), (
+            f"{module} is not covered by --also-money-path: a dataset "
+            "skip would pass the skip report"
+        )
+        assert any(
+            f"--ignore=tests/strategies/{stem}.py" in command
+            for command in lenient_runs
+        ), (
+            f"{stem} is not --ignore'd in the lenient strategies step: "
+            "it would run without FAIL_ON_MISSING_DATA=1"
+        )
+
+
 def test_ci_cancels_only_superseded_pr_runs() -> None:
     workflow = _workflow("ci.yml")
     concurrency = workflow.get("concurrency")

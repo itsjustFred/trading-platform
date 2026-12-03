@@ -126,5 +126,5 @@ jobs:
         # is money-path, so a silent skip there must fail loudly.
         run: >-
           uv run --no-sync --no-build python scripts/ci/skip_report.py
-          --also-money-path '(?:^|\.)test_native_goldens(?:\.|$)'
+          --also-money-path '(?:^|\.)test_native_goldens'
           ohlcv-strategy-junit.xml ohlcv-golden-junit.xml ohlcv-smoke-junit.xml
