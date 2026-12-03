@@ -1601,6 +1601,50 @@ def test_hedged_targeted_unresolved_stale_refusal_restarts_the_grace(
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
+def test_hedged_targeted_unresolved_flags_across_a_market_closure_gap(
+    monkeypatch, live_runner_logs
+):
+    """#551: the market-closure margin must actually cover a weekend - on a
+    1h deployment refused bars ~3 days apart (Friday to Monday) still
+    count as one episode, so the flag lands on the Monday refusal."""
+    flags, now, attempt, _deployment_config = _targeted_unresolved_refusal_rig(
+        monkeypatch
+    )
+
+    attempt()
+    assert flags == []
+
+    now[0] += 3 * 24 * 60 * 60
+    attempt()
+
+    assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
+
+
+def test_daemon_unresolved_grace_floor_restarts_a_stale_gap():
+    """#551: the runtime grace's instance bound - the market-closure margin
+    - is the floor for any ``observe`` call that omits the per-observation
+    override. A gap beyond it restarts the episode even with no override
+    passed, so a stale first observation cannot pair with a fresh one."""
+    from live_runner.runtime import (
+        _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
+        current_runtime,
+    )
+
+    grace = current_runtime().unresolved_flag_grace
+    now = _unresolved_grace_clock()
+    key = ("acct", "EURUSD", "dep", "sig")
+
+    assert grace.observe(key) is False
+
+    now[0] += _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + 1.0
+    # Beyond the floor this observation is a first pass again, not a
+    # flag-eligible continuation.
+    assert grace.observe(key) is False
+
+    now[0] += 60.0
+    assert grace.observe(key) is True
+
+
 def test_lot_unresolved_gap_bound_is_finite_for_every_execution_timeframe():
     """#551: the daemon's per-observation gap bound must never collapse to
     the instance floor for a recognised execution timeframe - every label
