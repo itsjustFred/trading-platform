@@ -17,6 +17,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from tests.conftest import sandboxed_env
@@ -100,21 +101,136 @@ def test_cursor_resume_after_restart(tmp_path: Path) -> None:
     assert result["flags"] == []
 
 
-def test_rejected_order_makes_parent_ambiguous(tmp_path: Path) -> None:
-    """Characterization of the #538 bug: a REJECTED order on the position
-    still counts as an opening-order candidate (status is never checked).
+def test_rejected_order_is_not_a_parent_candidate(tmp_path: Path) -> None:
+    """#538: a REJECTED order on the position must not count as an
+    opening-order candidate.
 
-    The rejected order carries a SECOND persisted signal's ``clientOrderId``,
-    so today the position resolves two distinct parent signals: the close is
-    flagged ``ambiguous_parent`` and not booked (``recovered == 1`` is the
-    entry fill alone, ``ledger == 1.0`` the unoffset entry). Once order
-    status is checked the close books to the real opener - update this test
-    then."""
+    The rejected order carries a SECOND persisted signal's ``clientOrderId``;
+    skipped, the position resolves exactly one parent - the real FILLED
+    opener - so the close books to it (``recovered == 2`` is entry fill plus
+    close, ``ledger == 0.0`` the fully offset book, no flags). Before the
+    fix the rejected order produced two distinct parents, the close was
+    flagged ``ambiguous_parent`` and not booked (``recovered == 1``,
+    ``ledger == 1.0``)."""
     result = _assert_ok(_single(tmp_path, "order_rejected_opener"))
-    assert result["recovered"] == 1
-    assert result["executions"] == 1
-    assert result["ledger"] == 1.0
-    assert "ambiguous_parent" in result["flags"], json.dumps(result, indent=2, default=str)
+    assert result["recovered"] == 2
+    assert result["executions"] == 2
+    assert result["ledger"] == 0.0
+    assert result["flags"] == []
+    # The close must be attributed to the REAL opener's signal, pinned via
+    # the spy on ``_resolve_position_parent_signal`` - not merely "some"
+    # booking.
+    parent_results = [
+        call["result"] for call in result["calls"] if call["fn"] == "parent"
+    ]
+    assert parent_results, "parent resolution was never invoked"
+    assert all(
+        resolved == [result["signal_id"], "ok"] for resolved in parent_results
+    ), json.dumps(result["calls"], indent=2, default=str)
+
+
+def _assert_only_opener_flagged_no_opening_order(result: dict[str, Any]) -> None:
+    assert result["ok"] is True, json.dumps(result, indent=2, default=str)[:8000]
+    assert result["recovered"] == 0
+    assert result["executions"] == 0
+    assert result["ledger"] == 0.0
+    causes = [f["cause"] for f in result["flags"]]
+    assert "no_opening_order" in causes, json.dumps(result, indent=2, default=str)
+    # The skipped order must not even reach candidacy: parent resolution
+    # reports no opening order at all.
+    parent_results = [c["result"] for c in result["parent_calls"]]
+    assert parent_results, "parent resolution was never invoked"
+    assert all(
+        resolved == [None, "no_opening_order"] for resolved in parent_results
+    ), json.dumps(result["parent_calls"], indent=2, default=str)
+
+
+def _assert_parent_resolved_to(result: dict[str, Any], signal_id: str) -> None:
+    """The injected order still counts as an opener candidate: parent
+    resolution returns its signal with ``"ok"``."""
+    parent_results = [c["result"] for c in result["parent_calls"]]
+    assert parent_results, "parent resolution was never invoked"
+    assert all(
+        resolved == [signal_id, "ok"] for resolved in parent_results
+    ), json.dumps(result["parent_calls"], indent=2, default=str)
+
+
+def test_rejected_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+    """#538: when the position's ONLY non-closing order is REJECTED, nothing
+    ever opened it for our signal - the close flags ``no_opening_order``
+    and books nothing. Before the fix the rejected order counted as the
+    opener and the close was attributed to a signal whose order never
+    filled (the ledger then refused it: ``record_refused``)."""
+    _assert_only_opener_flagged_no_opening_order(
+        _single(tmp_path, "rejected_only_opener")
+    )
+
+
+def test_expired_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+    """#538: an EXPIRED order with zero executed volume provably never
+    filled, so it is skipped like REJECTED - ``no_opening_order``, nothing
+    booked."""
+    _assert_only_opener_flagged_no_opening_order(
+        _single(tmp_path, "expired_only_opener")
+    )
+
+
+def test_cancelled_only_opener_is_not_a_parent(tmp_path: Path) -> None:
+    """#538: a CANCELLED order with zero executed volume provably never
+    filled, so it is skipped like REJECTED - ``no_opening_order``, nothing
+    booked."""
+    _assert_only_opener_flagged_no_opening_order(
+        _single(tmp_path, "cancelled_only_opener")
+    )
+
+
+def test_partially_filled_cancelled_opener_still_counts(tmp_path: Path) -> None:
+    """#538 boundary: a CANCELLED order with ``executedVolume > 0`` DID open
+    volume before being cancelled, so it remains a parent candidate - the
+    close is still attributed to its signal (the ledger then refuses it
+    with ``record_refused`` because that signal has no fills, which is the
+    attribution reaching the booking path). Only provably-unfilled orders
+    are skipped."""
+    result = _assert_ok(_single(tmp_path, "cancelled_partial_opener"))
+    _assert_parent_resolved_to(result, result["signal_id"])
+    causes = [f["cause"] for f in result["flags"]]
+    assert "record_refused" in causes, json.dumps(result, indent=2, default=str)
+    assert result["recovered"] == 0
+    assert result["executions"] == 0
+    assert result["ledger"] == 0.0
+
+
+def _assert_still_candidate_but_unbookable(result: dict[str, Any]) -> None:
+    """Shared tail for the stay-candidate scenarios: parent resolution
+    returns the injected order's signal, the close reaches the booking
+    path and the ledger refuses it (the signal has no fills) - nothing is
+    booked and nothing else flags."""
+    _assert_parent_resolved_to(result, result["signal_id"])
+    causes = [f["cause"] for f in result["flags"]]
+    assert "record_refused" in causes, json.dumps(result, indent=2, default=str)
+    assert result["recovered"] == 0
+    assert result["executions"] == 0
+    assert result["ledger"] == 0.0
+
+
+def test_working_accepted_opener_still_counts(tmp_path: Path) -> None:
+    """#538 B1: an ACCEPTED (non-terminal) order is never skipped, even at
+    zero executedVolume - it may still fill. Dropping the
+    ``status not in terminal_statuses`` guard would skip it and turn this
+    red."""
+    _assert_still_candidate_but_unbookable(
+        _assert_ok(_single(tmp_path, "accepted_only_opener"))
+    )
+
+
+def test_filled_opener_with_unset_volume_still_counts(tmp_path: Path) -> None:
+    """#538 B1: a FILLED order whose payload omits ``executedVolume`` (the
+    proto2 field reads as 0) is NOT skipped - non-terminal statuses are
+    never candidates for the never-filled skip, however the volume field
+    happens to serialize."""
+    _assert_still_candidate_but_unbookable(
+        _assert_ok(_single(tmp_path, "filled_zero_volume_opener"))
+    )
 
 
 def test_redelivered_close_is_skipped(tmp_path: Path) -> None:
@@ -154,3 +270,72 @@ def test_empty_deal_page_advances_cursor(tmp_path: Path) -> None:
     # scan, fails here.
     assert state["top_ms"] == result["frozen_now_ms"]
     assert max(w[1] for w in result["windows"]) == result["frozen_now_ms"]
+
+
+def _status_enum() -> Any:
+    """The real ``ProtoOAOrderStatus`` enum, loaded the way the adapter
+    loads it (first use imports the open-api package)."""
+    from tests.fakes import ctrader as fakes_mod
+    from tests.fakes.ctrader import _ensure_types
+
+    _ensure_types()
+    return fakes_mod._mm.ProtoOAOrderStatus
+
+
+def _status_int(name: str) -> int:
+    return int(getattr(_status_enum(), name))
+
+
+def _never_filled(order: Any, enum: Any) -> bool:
+    """Probe the #538 skip directly: ``enum`` stands in for the adapter's
+    ``_ProtoOAOrderStatus`` (``None`` = the proto classes failed to load)."""
+    from live_runner.reconciliation.ctrader_scan import CTraderBrokerCloseScan
+
+    values = CTraderBrokerCloseScan._terminal_order_status_values(
+        SimpleNamespace(_ProtoOAOrderStatus=enum)
+    )
+    return CTraderBrokerCloseScan._position_order_never_filled(order, values)
+
+
+def test_unloadable_status_enum_fails_closed() -> None:
+    """#538: ``_ProtoOAOrderStatus`` being ``None`` (proto classes failed to
+    load) must keep every order a candidate - the pre-#538 behaviour -
+    not skip them all."""
+    rejected = SimpleNamespace(
+        orderStatus=_status_int("ORDER_STATUS_REJECTED"), executedVolume=0
+    )
+    assert not _never_filled(rejected, None)
+
+
+def test_missing_enum_member_fails_closed() -> None:
+    """#538: a proto revision that drops a member must fail closed for that
+    status only - the surviving names still skip."""
+
+    class _TwoMemberEnum:
+        ORDER_STATUS_REJECTED = _status_int("ORDER_STATUS_REJECTED")
+        ORDER_STATUS_EXPIRED = _status_int("ORDER_STATUS_EXPIRED")
+
+    cancelled = SimpleNamespace(
+        orderStatus=_status_int("ORDER_STATUS_CANCELLED"), executedVolume=0
+    )
+    rejected = SimpleNamespace(
+        orderStatus=_status_int("ORDER_STATUS_REJECTED"), executedVolume=0
+    )
+    assert not _never_filled(cancelled, _TwoMemberEnum)
+    assert _never_filled(rejected, _TwoMemberEnum)
+
+
+def test_unparseable_order_status_fails_closed() -> None:
+    """#538: a status ``int()`` cannot parse keeps the order a candidate
+    rather than skipping it."""
+    order = SimpleNamespace(orderStatus="garbage", executedVolume=0)
+    assert not _never_filled(order, _status_enum())
+
+
+def test_unparseable_executed_volume_fails_closed() -> None:
+    """#538: a volume ``int()`` cannot parse keeps the order a candidate
+    rather than skipping it."""
+    order = SimpleNamespace(
+        orderStatus=_status_int("ORDER_STATUS_REJECTED"), executedVolume="garbage"
+    )
+    assert not _never_filled(order, _status_enum())

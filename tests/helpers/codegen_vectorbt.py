@@ -1,4 +1,9 @@
-"""Deterministic vectorbt strategy code generation from StrategyIR."""
+"""Deterministic strategy code generation from StrategyIR (test helper).
+
+Quarantined from ``runner/strategy_ir`` in #510: the vectorbt engine was
+removed in #484, so this generator survives only as the independent
+indicator reference exec'd by ``tests/indicators/test_presets_characterisation.py``.
+"""
 
 from __future__ import annotations
 

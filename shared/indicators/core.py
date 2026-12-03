@@ -462,7 +462,7 @@ def rsi(
     - ``"mask"``: an all-flat window (no gain and no loss) reports 50 and
       a no-loss window with gains reports 100 (``post_vix_dip_buy``).
     - ``"fill50"``: every NaN RSI (warm-up and flat windows) becomes 50
-      (``runner/strategy_ir/codegen_vectorbt._calc_rsi``).
+      (``tests/helpers/codegen_vectorbt._calc_rsi``).
     """
     values = _as_float_series(close, "rsi")
     period = _positive_int(period, "period")
