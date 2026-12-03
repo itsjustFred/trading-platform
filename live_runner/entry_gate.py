@@ -554,6 +554,15 @@ class EntryGate:
             action=self.signal.action,
             level=spec.level,
         )
+        if rounded_level <= 0:
+            # #562 review: a resting trigger at or below zero can never
+            # fire (and brokers reject it) — refuse before it persists.
+            raise ValueError(
+                f"Refusing to rest {spec.order_type} pending at "
+                f"non-positive rounded level {rounded_level} "
+                f"(deployment_id={self.deployment.id}, "
+                f"symbol={self.signal.symbol}); the trigger must be > 0."
+            )
         if rounded_level != spec.level:
             self._metadata[PENDING_ENTRY_LEVEL_KEY] = rounded_level
         # The stored spec carries the rounded level: it is the single

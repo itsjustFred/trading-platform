@@ -1136,6 +1136,27 @@ def test_gate_rounds_pending_level_onto_adapter_tick(account) -> None:
     assert prepared.metadata["entry_price"] == pytest.approx(105.4)
 
 
+@pytest.mark.parametrize("rounded", [0.0, -1.0])
+def test_gate_rejects_pending_level_rounding_to_nonpositive(
+    account, rounded: float
+) -> None:
+    """#562 review (SF1 hardening): a pending whose tick-rounded resting
+    level is <= 0 can never trigger (a sell stop / buy limit at 0 rests
+    forever or is broker-rejected) — refuse it at the gate. The strategy
+    level stays sane so sizing passes and only the new guard can refuse."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    adapter.round_pending_entry_level = lambda **kwargs: rounded  # type: ignore[method-assign]
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "pending_entry"
+    assert isinstance(decision.exc, ValueError)
+
+
 def test_gate_substitutes_already_crossed_stop_with_market_entry(account) -> None:
     """#527 review (decision d): a buy stop at or below the current ask would
     trigger immediately — the order is submitted as the market entry it

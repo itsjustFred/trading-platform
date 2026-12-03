@@ -4931,3 +4931,159 @@ def test_unusable_config_deployment_resting_pendings_are_cancelled(
         f"{adapter.cancelled}"
     )
     assert sent == []
+
+
+# ── #562 round on 17769136: remaining unmanaged-skip sweeps + sweep logging ──
+
+
+def test_strategy_load_failure_resting_pendings_are_cancelled(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 decision (h), extended: a strategy that cannot be resolved, read
+    or loaded skips evaluation entirely — no expiry sweep, no supersede — so
+    its resting pendings are unmanaged and cancelled through the same sweep
+    path, with a per-order WARNING naming the reason."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+    missing = tmp_path / "missing_strategy.py"
+    sent, submit = _collect()
+    runner = _runner(
+        submit,
+        path=missing,  # stat fails -> _bundle returns None
+        module=_module_with(_pending_entry_strategy),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"strategy-load-failure deployment's resting pending not cancelled: "
+        f"{adapter.cancelled}"
+    )
+    assert sent == []
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+        and (getattr(r, "data", None) or {}).get("reason") == "strategy_load_failure"
+    ]
+    assert len(warnings) == 1, (
+        f"expected one sweep WARNING for the cancelled pending: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+    data = getattr(warnings[0], "data", None) or {}
+    assert data["deployment_id"] == str(deployment.id)
+    assert data["signal_id"] == old_id
+    assert data["broker_order_id"] == "old-bo"
+
+
+def test_adapter_cannot_serve_bars_resting_pendings_are_cancelled(
+    isolated_db, tmp_path
+) -> None:
+    """#562 decision (h), extended: an adapter that cannot serve bars for the
+    deployment's timeframe skips evaluation entirely, so resting pendings it
+    cannot expire or supersede are cancelled through the same sweep path."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+    adapter.supports_market_data_timeframe = lambda timeframe: False  # type: ignore[method-assign]
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"no-bars adapter deployment's resting pending not cancelled: "
+        f"{adapter.cancelled}"
+    )
+    assert sent == []
+
+
+def test_unmanaged_sweep_warns_per_cancelled_pending(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem: the paused/opt-out/skip sweeps cancel live resting
+    orders — each cancelled pending gets a WARNING carrying the deployment,
+    symbol, order refs and the reason, so the clean path is never silent."""
+    import logging
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    with caplog.at_level(logging.WARNING):
+        _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}]
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+        and (getattr(r, "data", None) or {}).get("reason") == "paused"
+    ]
+    assert len(warnings) == 1, (
+        f"expected one sweep WARNING for the cancelled pending: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+    data = getattr(warnings[0], "data", None) or {}
+    assert data["deployment_id"] == str(deployment.id)
+    assert data["symbol"] == "AAPL"
+    assert data["signal_id"] == old_id
+    assert data["broker_order_id"] == "old-bo"
+
+
+@pytest.mark.parametrize("old_action", ["buy", "sell"])
+def test_outstanding_expiry_cancel_stays_counted_and_refuses(
+    isolated_db, tmp_path, old_action
+) -> None:
+    """#562 fail-closed pin: the expiry sweep's cancel is accepted but left
+    ``pending_cancel`` (may still fill), and the order then fills — it is
+    gone from the working list by the hook's fresh read. The expired pending
+    must stay counted so the hook refuses the same-pass re-arm; otherwise the
+    new pending rests on top of a position the cap already spent."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action=old_action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+        expiry_time="2020-01-01T00:00:00+00:00",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def cancel_then_fill(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        adapter.working -= refs  # it filled: no longer working
+        return ControlOutcome(completed=0, pending_cancel=sorted(refs))
+
+    adapter.cancel_orders = cancel_then_fill  # type: ignore[method-assign]
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled, "expiry sweep never cancelled"
+    assert sent == [], (
+        f"re-arm submitted over a may-have-filled expired pending: {sent}"
+    )

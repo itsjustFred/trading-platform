@@ -835,7 +835,11 @@ class BaseLiveAdapter(ABC):
     #
     # Status semantics built on top of these:
     #   PAUSED  -> stop opening new positions; orders and positions are left untouched, and the
-    #              deployment can be resumed.
+    #              deployment can be resumed. The one exception is resting pending entries
+    #              (#527/#562): the internal strategy runner cancels them on PAUSED, on
+    #              opt-out, and on every skip branch (unusable config, unloadable strategy,
+    #              adapter without bars) because nothing would manage a later fill — each
+    #              cancelled pending is logged at WARNING with its reason.
     #   STOPPED -> stop opening new positions, cancel every open order, then flatten every open
     #              position. Deliberately not implicit in PAUSED, so pausing never liquidates.
     #

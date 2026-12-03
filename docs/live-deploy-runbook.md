@@ -1172,8 +1172,12 @@ stays on the account-equity scale, so the same fractions apply:
   operator reset, which also re-bases the peak to the current equity.
 
 On breach the breaker blocks **new entries only** — exits are never blocked
-(PAUSED semantics), and resting entry orders already at the broker are NOT
-cancelled; they are the same class of exposure a manual PAUSE leaves. A
+(PAUSED semantics). Resting pending entries are the exception to "orders left
+untouched": the internal strategy runner cancels a deployment's resting
+pendings whenever it stops managing it — PAUSED, opted out of the runner,
+unusable config, unloadable strategy, or an adapter that cannot serve its
+bars — because nothing would manage a later fill (#562). Each cancelled
+pending is logged at WARNING with the reason. A
 breach latches and alerts once per episode through the `data.alert` log path —
 until #331 lands that is an ERROR log line (picked up by Sentry), not a
 webhook. An unreadable breaker state, unreadable equity, or a deployment P&L

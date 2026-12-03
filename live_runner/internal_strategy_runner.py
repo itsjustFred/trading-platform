@@ -1004,6 +1004,8 @@ class InternalStrategyRunner:
         self,
         adapter: BaseLiveAdapter,
         deployment: LiveDeploymentConfig,
+        *,
+        reason: str,
     ) -> bool:
         """Cancel a deployment's resting pending entries the runner no longer manages (#562).
 
@@ -1011,13 +1013,16 @@ class InternalStrategyRunner:
         placed before the pause could fill later and open a position nothing
         manages — pausing must retire the resting intent, not just stop new
         signals. The same applies when an ACTIVE deployment stops being
-        managed: opted out of the runner (decision h) or left with an
-        unusable config. STOPPED deployments are left to the daemon's
+        managed: opted out of the runner (decision h), left with an
+        unusable config, an unloadable strategy or an adapter that cannot
+        serve its bars. STOPPED deployments are left to the daemon's
         cancel-and-flatten enforcement. The sweep reuses the kill-switch
         cancel path so a partially failed cancel is retried next pass: the
         working-order narrowing makes an already-cancelled pending a no-op.
-        Returns True when working pending targets were found and a cancel
-        was attempted, so callers can report the retirement once.
+        ``reason`` names why the deployment is unmanaged and is logged per
+        cancelled pending. Returns True when working pending targets were
+        found and a cancel was attempted, so callers can report the
+        retirement once.
         """
         deployment_id = str(deployment.id)
         try:
@@ -1040,6 +1045,28 @@ class InternalStrategyRunner:
         by_symbol = pending_cancel_targets_by_symbol(orders, working)
         if not by_symbol:
             return False
+        # Warn only for rows the working-list narrowing actually targets —
+        # the same rule as the orphan sweep: dead ledger rows would warn
+        # every pass for orders already gone from the broker.
+        for order in orders:
+            if not (
+                self._pending_order_refs(order)
+                & by_symbol.get(str(order.symbol).upper(), set())
+            ):
+                continue
+            logger.warning(
+                "Cancelling resting pending entry the runner no longer "
+                "manages",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbol": order.symbol,
+                        "signal_id": order.signal_id,
+                        "broker_order_id": order.broker_order_id,
+                        "reason": reason,
+                    }
+                },
+            )
         _attempted, clean = await sweep_pending_entry_cancels(
             str(deployment.account_id),
             adapter,
@@ -1121,6 +1148,7 @@ class InternalStrategyRunner:
                         "symbol": order.symbol,
                         "signal_id": order.signal_id,
                         "broker_order_id": order.broker_order_id,
+                        "reason": "orphaned_symbol",
                     }
                 },
             )
@@ -2597,7 +2625,7 @@ class InternalStrategyRunner:
                     paused_adapter = adapters.get(str(deployment.account_id))
                     if paused_adapter is not None:
                         await self._sweep_paused_pending_entries(
-                            paused_adapter, deployment
+                            paused_adapter, deployment, reason="paused"
                         )
                 continue
             if not _internal_runner_opted_in(deployment):
@@ -2621,7 +2649,7 @@ class InternalStrategyRunner:
                 opted_out_adapter = adapters.get(str(deployment.account_id))
                 if opted_out_adapter is not None and (
                     await self._sweep_paused_pending_entries(
-                        opted_out_adapter, deployment
+                        opted_out_adapter, deployment, reason="opted_out"
                     )
                 ):
                     self._report_once(
@@ -2669,7 +2697,9 @@ class InternalStrategyRunner:
                 # #562 decision (h): an unusable config skips evaluation
                 # entirely, so resting pendings placed earlier are unmanaged
                 # — cancel them through the same sweep path.
-                if await self._sweep_paused_pending_entries(adapter, deployment):
+                if await self._sweep_paused_pending_entries(
+                    adapter, deployment, reason="unusable_config"
+                ):
                     self._report_once(
                         deployment_id,
                         "unmanaged_pending_sweep",
@@ -2697,11 +2727,41 @@ class InternalStrategyRunner:
                     adapter=type(adapter).__name__,
                     timeframe=timeframe,
                 )
+                # #562 decision (h): no bars means no expiry sweep and no
+                # supersede — resting pendings are unmanaged; cancel them
+                # through the same sweep path.
+                if await self._sweep_paused_pending_entries(
+                    adapter, deployment, reason="adapter_cannot_serve_bars"
+                ):
+                    self._report_once(
+                        deployment_id,
+                        "unmanaged_pending_sweep",
+                        "Adapter cannot serve market data for this "
+                        "deployment's timeframe; its resting pending "
+                        "entries were cancelled because nothing manages "
+                        "them",
+                        deployment_id=deployment_id,
+                    )
                 continue
             if not symbols:
                 continue
             bundle = self._bundle(deployment, timeframe)
             if bundle is None:
+                # #562 decision (h): a strategy that cannot be resolved,
+                # read or loaded skips evaluation entirely — no expiry
+                # sweep, no supersede — so resting pendings are unmanaged;
+                # cancel them through the same sweep path.
+                if await self._sweep_paused_pending_entries(
+                    adapter, deployment, reason="strategy_load_failure"
+                ):
+                    self._report_once(
+                        deployment_id,
+                        "unmanaged_pending_sweep",
+                        "Internal deployment strategy cannot be loaded; its "
+                        "resting pending entries were cancelled because "
+                        "nothing manages them",
+                        deployment_id=deployment_id,
+                    )
                 continue
             # Entry caps need the configured per-symbol limit AND a readable
             # ledger. When either is unusable the deployment's *entries* are
