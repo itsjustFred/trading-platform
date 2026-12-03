@@ -847,3 +847,122 @@ def test_run_jobs_writes_summary_on_partial_failure(store, tmp_path):
     assert "manifest" in failed["error"].lower() or "mismatch" in failed["error"].lower()
     assert failed["symbol"] == "PARITY"
     assert failed["timeframe"] == "1h"
+
+
+# ─── Differential: job path vs legacy hand-built engine run (#556) ────────────
+
+
+def _legacy_cli_style_run(data_root: Path, strategy_path: Path):
+    """The pre-#556 ``runner.cli cmd_run`` engine path, replicated literally.
+
+    Strategy defaults + param overrides resolved, fee/slippage params merged
+    on top, then a hand-built ``BacktestConfig`` and ``engine.run`` — no job
+    spec anywhere in sight. This is the "old path" half of the differential:
+    whatever the shared builder refactor changes, this replica of today's
+    inline construction is the reference the new path must match.
+    """
+    from runner.daily_equity import attach_daily_equity
+    from runner.engines.base import (
+        BacktestConfig,
+        resolve_strategy_parameters,
+    )
+    from runner.engines.contract import default_signal_exit_fill_for_engine
+    from runner.engines.registry import get_engine
+    from runner.stats import merge_canonical_stats
+
+    parameters = resolve_strategy_parameters(
+        strategy_path, {"fast_length": 5, "slow_length": 20}
+    )
+    parameters = {**parameters, "fees": "zero", "slippage": "none"}
+    engine = get_engine("native")
+    config = BacktestConfig(
+        strategy_name="example_sma",
+        symbols=["PARITY"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        modeling_resolution="open_close",
+        signal_exit_fill=default_signal_exit_fill_for_engine(engine.name),
+        data_dir=str(data_root),
+        parameters=parameters,
+    )
+    result = engine.run(config, str(strategy_path))
+    attach_daily_equity(result, start="2024-01-01", end="2024-12-31")
+    merge_canonical_stats(result)
+    return result
+
+
+def _trade_signature(trades) -> list[tuple]:
+    """Every economically meaningful trade field, exit legs included."""
+    return [
+        (
+            trade.id,
+            trade.symbol,
+            trade.direction,
+            trade.entry_time,
+            trade.entry_price,
+            trade.quantity,
+            tuple(
+                (exit_.time, exit_.price, exit_.quantity, exit_.pnl, exit_.reason)
+                for exit_ in trade.exits
+            ),
+            trade.pnl,
+            trade.net_pnl,
+            trade.fees,
+            trade.exit_reason,
+            trade.holding_bars,
+        )
+        for trade in trades
+    ]
+
+
+_DIFFERENTIAL_STAT_KEYS = (
+    "total_trades",
+    "winners",
+    "losers",
+    "win_rate",
+    "profit_factor",
+    "total_pnl",
+    "avg_winner",
+    "avg_loser",
+    "max_drawdown_pct",
+    "sharpe_ratio",
+    "sortino_ratio",
+    "calmar_ratio",
+    "cagr",
+    "total_return",
+    "psr",
+    "p_value",
+    "daily_return_count",
+)
+
+
+def test_run_job_matches_legacy_cli_style_engine_run(store, tmp_path):
+    """Differential for #556: the spec/run_job path and the legacy
+    hand-built ``BacktestConfig`` path must produce identical trades and
+    canonical stats on the same data. Passes on the unfixed code — it pins
+    the equivalence the shared-builder refactor must preserve."""
+    from shared.models import BacktestResult
+
+    data_root, sha = store
+    job_result = run_job(_spec(sha), tmp_path / "job_out", data_dir=data_root)
+    job_full = BacktestResult.load(job_result.result_path)
+
+    legacy = _legacy_cli_style_run(
+        data_root, rjob.resolve_strategy_path("example_sma")
+    )
+
+    assert len(job_full.trades) == len(legacy.trades)
+    assert _trade_signature(job_full.trades) == _trade_signature(legacy.trades)
+    for key in _DIFFERENTIAL_STAT_KEYS:
+        job_value = job_full.stats.get(key)
+        legacy_value = legacy.stats.get(key)
+        if job_value is None or legacy_value is None:
+            assert job_value == legacy_value, key
+        else:
+            assert job_value == pytest.approx(
+                legacy_value, rel=1e-12, abs=1e-12
+            ), key
+    assert len(job_full.equity_curve) == len(legacy.equity_curve)
