@@ -160,6 +160,9 @@ def _sqlite_uri_file_path(body: str) -> str:
 def sqlite_url_file(url: str) -> str:
     """The file part of a SQLite URL, resolved the way the driver resolves it.
 
+    The return value is the exact filename the driver receives - percent-encoding
+    and ``#`` intact wherever the driver gets them intact - not a decoded path.
+
     ``DATABASE_URL`` is handed straight to SQLAlchemy, which reads everything after the first
     ``?`` as driver options rather than as part of the filename, so
     ``sqlite:////abs/backtests.db?timeout=30`` opens ``/abs/backtests.db``. Splitting the raw URL
