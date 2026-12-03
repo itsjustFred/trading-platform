@@ -74,6 +74,13 @@ _TF_SECONDS = {
 
 _LOW_TRADE_WARNING = 10
 
+#: Extra seconds added to one bar when matching entry times across sides.
+#: MT5 model-1 fills at the next tick while the platform fills at the next
+#: bar open, so fills of the same signal can land almost a bar apart; the
+#: buffer absorbs sub-bar clock skew without widening the window past ~1
+#: bar + 5 min (which would start cross-matching distinct trades).
+_MATCH_BUFFER_SECONDS = 300
+
 
 def _match_tolerance(timeframe: str) -> float:
     """Entry-time match window: one bar of slack plus a small buffer.
@@ -89,7 +96,7 @@ def _match_tolerance(timeframe: str) -> float:
     is informational — it reports divergence, it does not gate on it.
     """
     seconds = _TF_SECONDS.get(str(timeframe).upper(), 3600)
-    return float(seconds + 300)
+    return float(seconds + _MATCH_BUFFER_SECONDS)
 
 
 def _read_manifest(root: Path, *, side: str) -> dict[str, Any]:

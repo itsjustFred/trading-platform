@@ -127,6 +127,27 @@ def test_export_plan_writes_mt5_import_files(tmp_path: Path) -> None:
     assert symbols_json["symbols"][0]["bars"] == 3
 
 
+def test_spread_falls_back_per_bar_to_ask_open(tmp_path: Path) -> None:
+    """Bars with a missing ask_close use ask_open - open; the fallback is
+    per-bar, not all-or-nothing."""
+    frame = _frame()
+    frame.loc[1, "ask_close"] = None
+    frame["ask_open"] = [o + 0.00003 for o in frame["open"]]
+    data_root = tmp_path / "store"
+    ohlcv_store.write_frame(
+        data_root, "dukascopy", "EURUSD", "1m", frame,
+        asset_class="fx",
+    )
+    out = tmp_path / "mt5_data"
+    export_mt5_bars.export_plan(
+        _plan(), data_root=data_root, source="dukascopy", out_dir=out
+    )
+    lines = (out / "EURUSD_CI_M1.csv").read_text(encoding="ascii").splitlines()
+    spreads = [line.split("\t")[-1] for line in lines[1:]]
+    # Bars 0 and 2: ask_close - close = 2 points. Bar 1: ask_open - open = 3.
+    assert spreads == ["2", "3", "2"]
+
+
 def test_export_plan_refuses_single_price_data(tmp_path: Path) -> None:
     data_root = _store(tmp_path, with_ask=False)
     plan = _plan()

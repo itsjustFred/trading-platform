@@ -95,9 +95,10 @@ _FOREX = {
 
 # Indices/metals must use CFDLEVERAGE, not plain CFD: SYMBOL_CALC_MODE_CFD
 # computes margin as lots*contract_size*price*margin_rate with NO leverage
-# term, so tester.ini's Leverage=100 would be ignored and every order above
-# deposit/contract-size notional would be refused. CFDLEVERAGE divides by
-# the account leverage, matching the native side's max_leverage cap (#564).
+# term (MQL5 docs, ENUM_SYMBOL_CALC_MODE), so tester.ini's Leverage=100
+# would be ignored and every order above deposit/contract-size notional
+# would be refused. CFDLEVERAGE divides by the account leverage, matching
+# the native side's max_leverage cap (#564).
 _INDEX = {
     "contract_size": 1.0,
     "tick_value": 0.001,  # point(0.001) * 1 unit = 0.001 account ccy per lot

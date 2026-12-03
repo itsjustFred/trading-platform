@@ -352,7 +352,9 @@ def fetch_plan(config: ParityConfig, *, source: str = "dukascopy") -> dict[str, 
 
 #: MT5 enum spellings a .set file may carry, mapped to the values the native
 #: strategy normalisers accept. Numeric enum values (``0``/``1``/``2``)
-#: already work on the native side and pass through untouched.
+#: already work on the native side and pass through untouched. Any NEW
+#: enum-typed EA input must be registered here — an unmapped name reaches
+#: the native side verbatim and fails its own validation.
 _SETFILE_ENUM_VALUES: dict[str, dict[str, str]] = {
     "Regime_Filter_Mode": {
         "REGIME_LOW_VOLATILITY": "low",
@@ -425,8 +427,8 @@ def _warmup_start(run: ParityRun) -> str:
 
 
 def _platform_params(config: ParityConfig, run: ParityRun) -> dict[str, Any]:
-    # The contract bridge wins over any setfile key of the same name: the
-    # sizing convention is not a strategy parameter.
+    # contract_spec keys override any same-named setfile key: the sizing
+    # convention is not a strategy parameter.
     return {
         **_setfile_native_params(config),
         **contract_spec(run.symbol).native_params(),

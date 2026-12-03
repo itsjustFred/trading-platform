@@ -60,9 +60,11 @@ def _side(frame: pd.DataFrame, name: str) -> pd.Series:
 def _spread_points(frame: pd.DataFrame, point: float) -> pd.Series:
     """Per-bar spread in MT5 points from the two-sided quote columns."""
     close = _side(frame, "close")
-    spread_price = _side(frame, "ask_close") - close
-    if spread_price.notna().sum() == 0:
-        spread_price = _side(frame, "ask_open") - _side(frame, "open")
+    # Per-bar fallback: prefer the close-side spread, use the open-side
+    # spread on bars where ask_close is missing.
+    spread_close = _side(frame, "ask_close") - close
+    spread_open = _side(frame, "ask_open") - _side(frame, "open")
+    spread_price = spread_close.where(spread_close.notna(), spread_open)
     usable = spread_price.notna() & (spread_price > 0)
     if not bool(usable.any()):
         raise ExportError(

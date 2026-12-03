@@ -155,8 +155,6 @@ void SetProperties(const string symbol, const string &keys[], const string &valu
    double point      = StringToDouble(Param(keys, values, "point", "0.00001"));
    double contract   = StringToDouble(Param(keys, values, "contract_size", "100000"));
    double tick_value = StringToDouble(Param(keys, values, "tick_value", "0"));
-   if(tick_value <= 0.0)
-      tick_value = point * contract;
    double volume_min  = StringToDouble(Param(keys, values, "volume_min", "0.01"));
    double volume_step = StringToDouble(Param(keys, values, "volume_step", "0.01"));
    double volume_max  = StringToDouble(Param(keys, values, "volume_max", "100"));
@@ -213,6 +211,14 @@ void OnStart()
    if(symbol == "" || csv == "")
    {
       WriteStatus(InpStatusFile, "FAIL params must define symbol and csv");
+      TerminalClose(1);
+      return;
+   }
+   // tick_value has no safe default: a wrong value silently corrupts every
+   // profit/margin figure, so a missing or non-positive one is breakage.
+   if(StringToDouble(Param(keys, values, "tick_value", "0")) <= 0.0)
+   {
+      WriteStatus(InpStatusFile, "FAIL params must define tick_value (>0)");
       TerminalClose(1);
       return;
    }
