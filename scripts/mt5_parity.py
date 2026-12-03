@@ -75,7 +75,7 @@ MT5_PERIODS: dict[str, int] = {
 }
 
 _SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_ALLOWED_TOP_KEYS = {"version", "ea", "setfile", "model", "runs", "reason"}
+_ALLOWED_TOP_KEYS = {"version", "ea", "setfile", "model", "runs", "reason", "warmup_days"}
 _ALLOWED_RUN_KEYS = {"symbol", "tf", "from", "to"}
 #: MT5 model 1 = "1 minute OHLC".  Models that need real ticks are rejected
 #: until the store can supply them; model 2 (open prices) is not the same
@@ -130,7 +130,10 @@ class ParityConfig:
     setfile_rel: str
     setfile_inputs: dict[str, str]
     model: int
+    # Required human-readable rationale for why this target is a valid
+    # parity check (recorded in the PR comment / audit trail).
     reason: str
+    warmup_days: int = WARMUP_DAYS
     runs: list[ParityRun] = field(default_factory=list)
 
     @property
@@ -275,6 +278,16 @@ def load_parity(path: str | Path) -> ParityConfig:
             ) from exc
     model, reason = _load_model_reason(raw, parity_path)
 
+    warmup_days = raw.get("warmup_days", WARMUP_DAYS)
+    if (
+        isinstance(warmup_days, bool)
+        or not isinstance(warmup_days, int)
+        or warmup_days < 0
+    ):
+        raise ParityError(
+            f"{parity_path}: warmup_days must be a non-negative integer"
+        )
+
     runs_raw = raw.get("runs")
     if not isinstance(runs_raw, list) or not runs_raw:
         raise ParityError(f"{parity_path}: runs must be a non-empty list")
@@ -291,6 +304,7 @@ def load_parity(path: str | Path) -> ParityConfig:
         setfile_inputs=setfile_inputs,
         model=model,
         reason=reason,
+        warmup_days=warmup_days,
         runs=runs,
     )
 
@@ -422,8 +436,8 @@ def _setfile_native_params(config: ParityConfig) -> dict[str, Any]:
     }
 
 
-def _warmup_start(run: ParityRun) -> str:
-    return (run.start - timedelta(days=WARMUP_DAYS)).isoformat()
+def _warmup_start(config: ParityConfig, run: ParityRun) -> str:
+    return (run.start - timedelta(days=config.warmup_days)).isoformat()
 
 
 def _platform_params(config: ParityConfig, run: ParityRun) -> dict[str, Any]:
@@ -450,6 +464,13 @@ def write_platform_specs(
     parity.yaml ``setfile`` inputs translated to native spellings when one is
     declared. ``warmup_start`` gives the native engine the same pre-run
     history the custom symbol carries.
+
+    Sizing-model parity is only as good as the two sides' own risk inputs:
+    the bridge aligns unit conventions (tick size/value, lot grid), while
+    the risk *amount* comes from each side's defaults or the shared
+    setfile — a strategy whose MT5 EA and native port size differently
+    will show up here as a trade divergence, which is what this check is
+    for.
     """
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)  # NOSONAR
@@ -463,7 +484,7 @@ def write_platform_specs(
             "symbols": [run.symbol],
             "timeframes": [run.timeframe],
             "range": {"from": run.start.isoformat(), "to": run.end.isoformat()},
-            "warmup_start": _warmup_start(run),
+            "warmup_start": _warmup_start(config, run),
             "data": {"source": source, "manifest_sha": manifest_sha},
             "fills": "bid_ask",
             "initial_capital": TESTER_DEPOSIT,
@@ -498,9 +519,9 @@ def write_mt5_plan(config: ParityConfig, *, out_path: str | Path) -> dict[str, A
     by_symbol: dict[str, dict[str, Any]] = {}
     for run in config.runs:
         spec = contract_spec(run.symbol)
-        # The custom symbol carries WARMUP_DAYS (see its definition) of
-        # extra M1 history; the tester window itself stays run.from..run.to.
-        warm_from = (run.start - timedelta(days=WARMUP_DAYS)).isoformat()
+        # The custom symbol carries config.warmup_days of extra M1 history;
+        # the tester window itself stays run.from..run.to.
+        warm_from = (run.start - timedelta(days=config.warmup_days)).isoformat()
         entry = by_symbol.setdefault(
             run.symbol,
             {
@@ -529,7 +550,7 @@ def write_mt5_plan(config: ParityConfig, *, out_path: str | Path) -> dict[str, A
         # feeds them to inspect_report --expect-input so a silently ignored
         # ExpertParameters file is breakage, not a quiet default run.
         "setfile_inputs": dict(config.setfile_inputs),
-        "warmup_days": WARMUP_DAYS,
+        "warmup_days": config.warmup_days,
         "model": config.model,
         "deposit": TESTER_DEPOSIT,
         "leverage": TESTER_LEVERAGE,

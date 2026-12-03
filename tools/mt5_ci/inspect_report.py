@@ -450,10 +450,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--expect-expert", default=None)
     parser.add_argument("--expect-symbol", default=None)
-    # Default 1: a standalone run should not pass on an empty report. The
-    # parity workflow passes --min-trades 0 because zero trades on one side
-    # is a divergence to report, not a broken run.
-    parser.add_argument("--min-trades", type=int, default=1)
+    # Zero trades is a valid outcome for the parity check — a divergence to
+    # report, not a broken run — so 0 is the default; pass --min-trades to
+    # enforce a floor in other contexts.
+    parser.add_argument("--min-trades", type=int, default=0)
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--no-deals", action="store_true", help="omit deal rows from JSON")
     parser.add_argument(

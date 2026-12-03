@@ -61,6 +61,45 @@ def test_load_parity_accepts_minimal_config(tmp_path: Path) -> None:
     assert config.runs[1].mt5_period == 15
 
 
+def test_load_parity_warmup_days_override(tmp_path: Path) -> None:
+    body = """
+version: 1
+ea: DemoEA.mq5
+model: 1
+reason: test parity run
+warmup_days: 90
+runs:
+  - symbol: EURUSD
+    tf: H1
+    from: "2024-01-02"
+    to: "2024-01-31"
+"""
+    config = mt5_parity.load_parity(_write_parity(tmp_path, body=body))
+    assert config.warmup_days == 90
+    out = tmp_path / "specs"
+    mt5_parity.write_platform_specs(config, out_dir=out, source="dukascopy", manifest_sha="x")
+    spec = yaml.safe_load((out / "run_000.yaml").read_text(encoding="utf-8"))
+    # 90 days before 2024-01-02.
+    assert spec["warmup_start"] == "2023-10-04"
+    plan = mt5_parity.write_mt5_plan(config, out_path=tmp_path / "mt5_plan.json")
+    assert plan["warmup_days"] == 90
+    assert plan["symbols"][0]["from"].startswith("2023-10-04")
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "true", "'x'"])
+def test_load_parity_rejects_bad_warmup_days(tmp_path: Path, value: str) -> None:
+    body = f"""
+version: 1
+ea: DemoEA.mq5
+reason: x
+warmup_days: {value}
+runs: [{{{_RUN_OK}}}]
+"""
+    path = _write_parity(tmp_path, body=body)
+    with pytest.raises(mt5_parity.ParityError, match="warmup_days"):
+        mt5_parity.load_parity(path)
+
+
 def _bad_body(*, head: str = "", run: str) -> str:
     return f"ea: DemoEA.mq5\n{head}reason: x\nruns: [{{{run}}}]\n"
 
