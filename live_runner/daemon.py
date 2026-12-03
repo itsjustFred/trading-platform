@@ -89,6 +89,7 @@ from live_runner.exit_signals import (
     ExitInFlightError,
     ExitInstruction,
     LedgerMismatchError,
+    LotPositionUnresolvedError,
     NothingToExitError,
     broker_position_qty,
     ensure_ledgers_match_broker,
@@ -116,6 +117,7 @@ from live_runner.kill_switch import (
     read_kill_switch_state,
     refuse_entry_while_halted,  # noqa: F401 - entry gate delegates via daemon attrs
 )
+from live_runner.ledger.writer import LedgerReconciliationCause, flag_reconciliation
 from live_runner.loss_breaker import (
     LossBreakerBreachError,
     account_deployment_trading_pnls,
@@ -1322,6 +1324,39 @@ async def _ensure_no_exit_in_flight(
     ]
 
 
+async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
+    """Whether the adapter proves its account hedges positions (#422).
+
+    Only ``account_type() == "hedged"`` counts. Every other adapter, an
+    unreadable read and a non-hedging account all answer ``False`` - the
+    netted sizing behaviour then applies unchanged.
+    """
+    try:
+        return (await adapter.account_type()) == "hedged"
+    except Exception:  # except-kind: money-decision
+        return False
+
+
+def _pending_exit_position_id(row: Mapping[str, Any]) -> int | None:
+    """The broker position id a pending exit row is pinned to, or ``None``."""
+    metadata = row.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    return _position_row_id(metadata)
+
+
+def _lot_unresolved_grace_key(
+    deployment: LiveDeploymentConfig, symbol: str, target_signal_id: str
+) -> tuple[str, str, str, str]:
+    """The in-memory grace key for one lot's unresolved exit episode (#422)."""
+    return (
+        str(deployment.account_id),
+        symbol.strip().upper(),
+        str(deployment.id),
+        target_signal_id,
+    )
+
+
 def _reserved_by_other_exits(
     rows: Iterable[Mapping[str, Any]], *, close_action: str, symbol: str, deployment_id: str
 ) -> float:
@@ -1470,6 +1505,7 @@ async def prepare_exit_intent_order(
     target_signal_id = str(metadata.get("exit_target_signal_id") or "").strip()
     if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
         raise ValueError("Exit signal requires a broker adapter with get_positions support")
+    hedged_book = await _adapter_proven_hedged(adapter)
     # One exit at a time per deployment, symbol and lot: a second exit sized
     # while the first is still working would size off a ledger without its
     # fills. Exits of *different* lots do not block each other.
@@ -1487,12 +1523,49 @@ async def prepare_exit_intent_order(
     sizing_positions = positions
     exit_position_id: int | None = None
     ledger_match_qty: float | None = None
+    lots: list[dict[str, Any]] | None = None
+    if (
+        not target_signal_id
+        and hedged_book
+        and abs(ledger_qty) > 1e-9
+    ):
+        # #422: an untargeted exit on a hedging book cannot prove which
+        # position is its own - but when the deployment has exactly one open
+        # lot the daemon targets it itself, the same pin the runner would
+        # have stamped. Zero or several lots (or an unreadable lot ledger)
+        # stays untargeted and is refused below.
+        try:
+            probe = await asyncio.to_thread(
+                list_live_deployment_open_position_lots,
+                str(deployment.id),
+                signal.symbol,
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Open-lot ledger read failed while self-targeting an "
+                "untargeted exit on a hedging book; the exit stays "
+                "untargeted and is refused below",
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "symbol": signal.symbol,
+                        "error": str(exc),
+                    }
+                },
+            )
+            probe = None
+        if probe is not None and len(probe) == 1:
+            candidate = str(probe[0].get("signal_id") or "").strip()
+            if candidate:
+                target_signal_id = candidate
+                lots = probe
     if target_signal_id:
-        lots = await asyncio.to_thread(
-            list_live_deployment_open_position_lots,
-            str(deployment.id),
-            signal.symbol,
-        )
+        if lots is None:
+            lots = await asyncio.to_thread(
+                list_live_deployment_open_position_lots,
+                str(deployment.id),
+                signal.symbol,
+            )
         lot = next(
             (
                 row
@@ -1545,6 +1618,97 @@ async def prepare_exit_intent_order(
         # against the symbol's whole broker exposure, so on a hedging book it
         # sums all of the symbol's position rows rather than the one target.
         ledger_match_qty = _broker_symbol_qty_total(positions, signal.symbol)
+    if hedged_book and exit_position_id is None:
+        # #422 (NEW-1): on a proven-hedging book every position is its own
+        # row, so an exit that cannot name the position its entry opened -
+        # targeted but unresolved, or untargeted altogether - must never
+        # size off "whatever row the symbol has": that row can be a sibling
+        # deployment's and the close would take it. While the ledger still
+        # claims something to close (a targeted lot, or a non-zero own
+        # quantity) the refusal is an operator-visible ERROR alert; a
+        # genuinely flat deployment's stray exit signal is the ordinary
+        # nothing-to-close ignore.
+        # An unreadable (NaN) ledger quantity is not "flat": fail closed the
+        # same way a claimed lot does rather than ignore a maybe-open exit.
+        claims_lot = (
+            bool(target_signal_id)
+            or not math.isfinite(ledger_qty)
+            or abs(ledger_qty) > 1e-9
+        )
+        if claims_lot:
+            logger.error(
+                "ALERT: exit on a hedging account could not be pinned to the "
+                "deployment's own broker position; the exit is refused and "
+                "the position stays open. Reconcile the lot/position mapping "
+                "before the exposure grows",
+                extra={
+                    "data": {
+                        "alert": "lot_position_unresolved",
+                        "account_id": str(deployment.account_id),
+                        "deployment_id": str(deployment.id),
+                        "symbol": signal.symbol,
+                        "target_signal_id": target_signal_id or None,
+                        "ledger_qty": float(ledger_qty),
+                        "broker_qty": _broker_symbol_qty_total(
+                            positions, signal.symbol
+                        ),
+                        "broker_positions": [
+                            position
+                            for position in positions
+                            if str(position.get("symbol") or "").strip().upper()
+                            == signal.symbol.strip().upper()
+                        ],
+                    }
+                },
+            )
+            if target_signal_id:
+                # The durable flag is written only for the targeted case -
+                # an untargeted refusal is "unproven", not "proven
+                # mismatched" - and only after the lot has stayed unresolved
+                # through UnresolvedFlagGrace's passes-and-seconds window,
+                # so a broker close still in flight to the ledger cannot
+                # halt the account's entries on a race-window blip (#422).
+                if ensure_runtime().unresolved_flag_grace.observe(
+                    _lot_unresolved_grace_key(
+                        deployment, signal.symbol, target_signal_id
+                    )
+                ):
+                    await asyncio.to_thread(
+                        flag_reconciliation,
+                        account_id=str(deployment.account_id),
+                        symbol=signal.symbol,
+                        cause=LedgerReconciliationCause.LOT_POSITION_UNRESOLVED,
+                        detail={
+                            "deployment_id": str(deployment.id),
+                            "target_signal_id": target_signal_id,
+                            "ledger_qty": float(ledger_qty),
+                        },
+                        flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
+                    )
+        if claims_lot:
+            raise LotPositionUnresolvedError(
+                f"Exit signal for {signal.symbol} refused: on a hedging "
+                "account the exit's own broker position could not be "
+                "resolved"
+                + (f" for entry {target_signal_id}" if target_signal_id else "")
+                + "; refusing to close a position that may belong to "
+                "another deployment.",
+                broker_qty=_broker_symbol_qty_total(positions, signal.symbol),
+            )
+        raise NothingToExitError(
+            f"Exit signal for {signal.symbol} ignored: on a hedging account "
+            "the exit's own broker position could not be resolved"
+            + (f" for entry {target_signal_id}" if target_signal_id else "")
+            + "; refusing to close a position that may belong to another "
+            "deployment.",
+            broker_qty=_broker_symbol_qty_total(positions, signal.symbol),
+        )
+    if target_signal_id:
+        # The lot resolved (or the book is not hedging): whatever unresolved
+        # episode the grace tracked for this target is over.
+        ensure_runtime().unresolved_flag_grace.discard(
+            _lot_unresolved_grace_key(deployment, signal.symbol, target_signal_id)
+        )
     broker_qty = broker_position_qty(sizing_positions, signal.symbol)
     if ledger_match_qty is None:
         ledger_match_qty = broker_qty
@@ -1566,9 +1730,20 @@ async def prepare_exit_intent_order(
     reserved = 0.0
     sized_positions = sizing_positions
     effective_cap = abs(broker_qty)
-    if other_working and broker_qty != 0.0:
+    # On a proven-hedging book a resolved pin means this exit touches exactly
+    # one position: only working exits pinned to that SAME position id can
+    # already have its quantity spoken for. A sibling's working exit on its
+    # own position is irrelevant to this close (#422).
+    reservation_rows = other_working
+    if hedged_book and exit_position_id is not None:
+        reservation_rows = [
+            row
+            for row in other_working
+            if _pending_exit_position_id(row) == exit_position_id
+        ]
+    if reservation_rows and broker_qty:
         reserved = _reserved_by_other_exits(
-            other_working,
+            reservation_rows,
             close_action="sell" if broker_qty > 0 else "buy",
             symbol=signal.symbol,
             deployment_id=str(deployment.id),
@@ -1595,7 +1770,7 @@ async def prepare_exit_intent_order(
             f"Refusing exit for {signal.symbol}: the whole broker position "
             f"({broker_qty:g}) is already spoken for by exits of other deployments "
             f"on account {deployment.account_id} that are still working "
-            f"({_describe_exit_rows(other_working, deployment)}); nothing is left "
+            f"({_describe_exit_rows(reservation_rows, deployment)}); nothing is left "
             "for this deployment to close, so its position stays open."
         )
     if sized_positions is not sizing_positions:
@@ -1716,6 +1891,11 @@ async def prepare_exit_intent_order(
     metadata["exit_only"] = True
     metadata["risk_sizing_mode"] = EXIT_ONLY_RISK_SIZING_MODE
     metadata["exit_ledger_qty"] = float(ledger_qty)
+    if target_signal_id:
+        # #422: the lot this close targets - for a runner-emitted targeted
+        # exit it restates the payload; for a self-targeted lone lot it is
+        # the only place later exits can see the pin.
+        metadata["exit_target_signal_id"] = target_signal_id
     metadata["position_count"] = len(matching_positions)
     position_ids: list[int] = []
     for position in matching_positions:
@@ -1728,7 +1908,11 @@ async def prepare_exit_intent_order(
             continue
         if position_id > 0:
             position_ids.append(position_id)
-    if len(matching_positions) == 1 and len(position_ids) == 1:
+    if (
+        not hedged_book
+        and len(matching_positions) == 1
+        and len(position_ids) == 1
+    ):
         metadata["position_id"] = position_ids[0]
     if exit_position_id is not None:
         # #382: the per-lot exit is pinned to the position its entry opened;
@@ -2726,6 +2910,18 @@ async def _prepare_claim_and_submit_signal_locked(
             adapter, deployment, live_signal
         )
     except NothingToExitError as exc:
+        if isinstance(exc, LotPositionUnresolvedError):
+            # #422: a hedging-book exit whose own position cannot be proven
+            # is a refused exit, not a nothing-to-close ignore - prepare
+            # already emitted the ERROR alert (and possibly the durable
+            # flag), so this records the refusal the same way every other
+            # pre-submission exit refusal is recorded.
+            await _persist_submission_rejection(
+                deployment, live_signal, stage="prepare_exit", exc=exc
+            )
+            if decision is not None:
+                decision.refused("lot_position_unresolved", detail=str(exc))
+            return SUBMIT_OUTCOME_REFUSED
         # #121 decision 1: no position -> ignore and log. Not an error. A broker
         # position that is all somebody else's is worth a warning: either this
         # deployment never held it, or its ledger missed a fill.

@@ -28,6 +28,8 @@ What lives here and why:
   to an injected coordinator for the run and restores ``shutdown`` after,
   exactly as the module-level ``_SHUTDOWN``/``_ACTIVE_SHUTDOWN`` pair did.
 * ``exit_locks`` - per event loop, account and symbol exit locks.
+* ``unresolved_flag_grace`` - the in-memory grace before a durable
+  ``lot_position_unresolved`` reconciliation flag may be written (#422).
 
 The containers are mutated in place, never rebound, so a reader that fetches
 ``runtime.ctrader_auth_blocked_accounts`` once per call sees every update.
@@ -39,6 +41,7 @@ import asyncio
 import threading
 import weakref
 
+from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.shutdown import ShutdownCoordinator
 
 _RUNTIME: DaemonRuntime | None = None
@@ -69,6 +72,15 @@ class DaemonRuntime:
         self.exit_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]
         ] = weakref.WeakKeyDictionary()
+        # Grace before the daemon writes a durable ``lot_position_unresolved``
+        # flag (#422): in-memory, per process, reset with the runtime. Keys
+        # are ``(account_id, SYMBOL, deployment_id, target_signal_id)``.
+        # The daemon observes a refused exit once per bar - far more than
+        # ``min_seconds`` apart on any timeframe above M1 - so there is no
+        # gap reset: the 2nd refused bar at least 60 s after the first flags.
+        self.unresolved_flag_grace: UnresolvedFlagGrace[
+            tuple[str, str, str, str]
+        ] = UnresolvedFlagGrace()
 
     # -- cTrader auth block ----------------------------------------------------
 
