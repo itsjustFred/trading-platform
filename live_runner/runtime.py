@@ -62,11 +62,13 @@ class DaemonRuntime:
 
     def __init__(self, *, shutdown: ShutdownCoordinator | None = None) -> None:
         self.pending_cancel_passes: dict[str, int] = {}
-        # Deployment ids that already emitted the shared-account STOPPED
-        # refusal this episode (#422): the refusal repeats every tick while
-        # the account stays unproven, so the ERROR logs once per STOPPED
-        # episode instead of every tick.
-        self.shared_account_stop_refusals: set[str] = set()
+        # (deployment_id, account_id) pairs that already emitted the
+        # shared-account STOPPED refusal this episode (#422): the refusal
+        # repeats every tick while the account stays unproven, so the ERROR
+        # logs once per deployment per account per STOPPED episode instead of
+        # every tick - repointing the deployment at a second unproven account
+        # still earns that account its own first alert.
+        self.shared_account_stop_refusals: set[tuple[str, str]] = set()
         self.ctrader_auth_blocked_accounts: set[str] = set()
         self.ctrader_auth_blocked_reasons: dict[str, str] = {}
         self.ctrader_account_credential_signatures: dict[str, str] = {}
@@ -143,9 +145,9 @@ class DaemonRuntime:
         deployment that left STOPPED (or was deleted) must get a fresh ERROR
         if it is stopped again on the same unproven account.
         """
-        for deployment_id in list(self.shared_account_stop_refusals):
-            if deployment_id not in deployment_ids:
-                self.shared_account_stop_refusals.discard(deployment_id)
+        for key in list(self.shared_account_stop_refusals):
+            if key[0] not in deployment_ids:
+                self.shared_account_stop_refusals.discard(key)
 
     # -- exit locks -------------------------------------------------------------
 

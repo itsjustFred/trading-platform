@@ -204,6 +204,7 @@ from shared.database import (
     list_live_accounts,
     list_live_deployment_entry_order_refs,
     list_live_deployment_entry_signal_ids,
+    list_live_deployment_exit_order_refs,
     list_live_deployment_open_position_lots,
     list_live_deployment_signal_symbols,
     list_live_deployment_unfilled_exit_orders,
@@ -4287,8 +4288,9 @@ async def _enforce_stopped_deployments(
             )
             if not scoped:
                 runtime = current_runtime()
-                if deployment_id not in runtime.shared_account_stop_refusals:
-                    runtime.shared_account_stop_refusals.add(deployment_id)
+                refusal_key = (deployment_id, str(deployment.account_id))
+                if refusal_key not in runtime.shared_account_stop_refusals:
+                    runtime.shared_account_stop_refusals.add(refusal_key)
                     logger.error(
                         "STOPPED deployment %s shares account %s with a "
                         "deployment that is still ACTIVE or PAUSED, and the "
@@ -4501,6 +4503,13 @@ def _merge_control_outcomes(outcomes: Iterable[ControlOutcome]) -> ControlOutcom
     outcome the stamp gate reads.
     """
     outcomes = list(outcomes)
+    for outcome in outcomes:
+        if type(outcome) is not ControlOutcome:
+            # A subclass bucket would be silently dropped by the fold below;
+            # the stamp gate must never read a partial merge.
+            raise TypeError(
+                f"_merge_control_outcomes expects ControlOutcome, got {type(outcome).__name__}"
+            )
     buckets: dict[str, list[str]] = {}
     for outcome in outcomes:
         for field in dataclasses.fields(ControlOutcome):
@@ -4554,9 +4563,9 @@ async def _cancel_stopped_deployment_orders(
     account-wide cancel would also pull the sibling's working orders. The refs
     are this deployment's persisted entry signals - every entry, filled or
     not, since a partially filled entry's resting remainder must still be
-    named and dead refs cannot match a working order - plus its unfilled
-    exit orders, gathered for every symbol the deployment has signals on, not
-    only its current config list.
+    named and dead refs cannot match a working order - plus every exit
+    signal's refs for the same reason, gathered for every symbol the
+    deployment has signals on, not only its current config list.
     """
     deployment_id = str(deployment.id)
     symbols = {
@@ -4572,13 +4581,9 @@ async def _cancel_stopped_deployment_orders(
         refs = await asyncio.to_thread(
             list_live_deployment_entry_order_refs, deployment_id, symbol
         )
-        for row in await asyncio.to_thread(
-            list_live_deployment_unfilled_exit_orders, deployment_id, symbol
-        ):
-            refs.add(str(row["signal_id"]))
-            broker_order_id = str(row.get("broker_order_id") or "").strip()
-            if broker_order_id:
-                refs.add(broker_order_id)
+        refs |= await asyncio.to_thread(
+            list_live_deployment_exit_order_refs, deployment_id, symbol
+        )
         if not refs:
             continue
         try:

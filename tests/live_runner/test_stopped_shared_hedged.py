@@ -491,6 +491,50 @@ def test_scoped_stop_cancels_a_partially_filled_entrys_remainder(
     ]
 
 
+def test_scoped_stop_cancels_a_fully_filled_exits_refs(
+    isolated_db_sandbox,
+) -> None:
+    """Ledger fill accounting saying "done" does not prove the broker order
+    is dead - a fully filled exit's refs must still reach ``cancel_orders``."""
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    exit_signal = make_live_signal(
+        id=uuid4(),
+        deployment_id=DEPLOYMENT_ID,
+        symbol="AAPL",
+        action="sell",
+        theoretical_price=100.0,
+        timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        metadata={
+            "idempotency_key": uuid4().hex,
+            "broker_order_id": "BRK-X-1",
+            "risk_sizing_mode": "exit_only",
+            "qty": 1.0,
+        },
+    )
+    exit_signal_id, created = save_live_signal(exit_signal)
+    assert created
+    # Fills reach the requested qty: the old unfilled-exit query would skip it.
+    save_live_execution(
+        LiveExecution(
+            signal_id=UUID(exit_signal_id),
+            actual_price=100.0,
+            filled_qty=1.0,
+            commission=0.0,
+            timestamp=datetime(2024, 1, 1, 0, 0, 1, tzinfo=timezone.utc),
+            broker_order_id="BRK-X-1",
+        )
+    )
+    adapter = _ScopedAdapter()
+
+    _enforce_shared(database, adapter)
+
+    assert adapter.cancel_refs == [
+        (frozenset({exit_signal_id, "BRK-X-1"}), "AAPL")
+    ]
+
+
 def test_owned_positions_resolution_blocks_stamp_on_any_non_owned_bucket() -> None:
     """``blocks_stamp`` is field-driven: a future bucket cannot slip past.
 

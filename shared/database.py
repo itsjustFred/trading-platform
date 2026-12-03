@@ -4775,6 +4775,47 @@ def list_live_deployment_entry_order_refs(
     return refs
 
 
+def list_live_deployment_exit_order_refs(
+    deployment_id: str, symbol: str
+) -> set[str]:
+    """Cancel refs of every exit signal the deployment ever persisted (#422).
+
+    Unlike :func:`list_live_deployment_unfilled_exit_orders` this keeps exits
+    the ledger believes are fully filled: persisted fill accounting can say
+    "done" while the broker order still works, and only the broker's
+    working-order list decides what can still be cancelled - dead refs cost
+    nothing.
+    """
+    # Lazy: keeps shared/ free of an import-time dependency on live_runner.
+    from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
+
+    normalized_deployment_id = str(deployment_id or "").strip()
+    normalized_symbol = str(symbol or "").strip().upper()
+    if not normalized_deployment_id or not normalized_symbol:
+        raise ValueError("A deployment id and a symbol are required for exit refs")
+    init_db()
+    with get_session() as session:
+        signal_rows = session.exec(
+            select(
+                LiveSignalModel.id,
+                LiveSignalModel.broker_order_id,
+                LiveSignalModel.metadata_json,
+            ).where(
+                LiveSignalModel.deployment_id == normalized_deployment_id,
+                func.upper(LiveSignalModel.symbol) == normalized_symbol,
+            )
+        ).all()
+    refs: set[str] = set()
+    for signal_id, broker_order_id, metadata in signal_rows:
+        metadata_dict = metadata if isinstance(metadata, dict) else {}
+        if str(metadata_dict.get("risk_sizing_mode") or "") != EXIT_ONLY_RISK_SIZING_MODE:
+            continue
+        refs.add(str(signal_id))
+        if broker_order_id:
+            refs.add(str(broker_order_id))
+    return refs
+
+
 def list_live_deployment_signal_symbols(deployment_id: str) -> set[str]:
     """Every upper-cased symbol the deployment has a persisted signal for.
 

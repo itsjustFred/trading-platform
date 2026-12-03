@@ -6609,19 +6609,28 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 failed.append(label)
             else:
                 unknown.append(label)
-        # Rebuild the book maps from the pre-close snapshot minus what this
-        # sweep closed. Subtracting only our own closes would leave ids a
-        # sibling flattened between resolution and this sweep stale in the
-        # maps; rebuilding from the fresh fetch drops them too, and pruning
-        # the orders cache to survivors keeps a dead position's entry from
-        # pinning a later resolver.
+        # Rebuild the book maps from the freshest position read available: a
+        # post-close fetch reflects sibling opens/closes that landed during
+        # this sweep's close round-trips, which the pre-close snapshot cannot
+        # see. On a failed refetch fall back to that snapshot minus this
+        # sweep's own closes - subtracting only our closes is what let a
+        # sibling-flattened id linger as a stale open before.
+        try:
+            book_positions = await self._fetch_open_positions()
+        except Exception:  # except-kind: money-decision
+            book_positions = [
+                position
+                for position in positions
+                if self._positive_int(getattr(position, "positionId", 0))
+                not in closed_ids
+            ]
         symbol_id_to_name = {
             symbol_id: name
             for name, symbol_id in self._symbol_name_to_id.items()
         }
         surviving_ids: dict[str, list[int]] = {}
         surviving_volumes: dict[int, int] = {}
-        for position in positions:
+        for position in book_positions:
             position_id = self._positive_int(getattr(position, "positionId", 0))
             if position_id is None or position_id in closed_ids:
                 continue
