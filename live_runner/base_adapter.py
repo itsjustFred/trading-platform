@@ -447,7 +447,7 @@ class BrokerOrderView:
 
 @dataclass(frozen=True)
 class InstrumentSpec:
-    """The broker's trading grid for one symbol, as far as it is known.
+    """The broker's trading grid for one symbol, to the extent known.
 
     Every field is optional: ``None`` means "the adapter cannot say", never
     a guessed value. ``qty_step`` is the smallest workable quantity
@@ -647,8 +647,11 @@ class BaseLiveAdapter(ABC):
     async def disconnect(self) -> None:
         """Release broker clients and streams.
 
-        The daemon treats an adapter that cannot disconnect as already
-        disconnected, so callers map ``NotImplementedError`` to success.
+        The daemon treats an adapter that does not override this method as
+        already disconnected (``adapter_implements`` reads the inherited
+        default as "unsupported"). An override that raises
+        ``NotImplementedError`` is a contract violation and counts as a
+        failed disconnect, not a clean one.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot disconnect")
 
@@ -930,9 +933,7 @@ def adapter_implements(
         return False
     if not callable(bound):
         return False
-    return getattr(bound, "__func__", bound) is not getattr(
-        BaseLiveAdapter, name
-    )
+    return getattr(bound, "__func__", bound) is not member
 
 
 @dataclass(frozen=True)
@@ -947,7 +948,7 @@ class QtyToleranceRead:
 
     status: str
     raw: object = None
-    error: BaseException | None = None
+    error: Exception | None = None
 
 
 def read_adapter_qty_tolerance(

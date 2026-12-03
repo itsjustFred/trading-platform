@@ -26,6 +26,7 @@ from live_runner.base_adapter import (
     read_adapter_qty_tolerance,
 )
 from live_runner.ctrader_adapter import CTraderLiveAdapter, SymbolScale
+from live_runner.exit_signals import DEFAULT_QTY_TOLERANCE
 from live_runner.pre_submit_caps import _adapter_qty_step
 from shared.models import LiveDeploymentConfig
 from tests.helpers.adapter import FakeLiveAdapter
@@ -236,6 +237,35 @@ def test_round_exit_qty_refuses_a_step_reader_that_raises_not_implemented() -> N
     # instrument grid cannot represent.
     with pytest.raises(NotImplementedError):
         daemon._round_exit_qty_to_adapter_step(adapter, "AAPL", 1.5)
+
+
+def test_position_qty_tolerance_uses_the_strict_default_when_unsupported() -> None:
+    # An unknown precision must never widen a position match: the strict
+    # default, not 0.0, is the fail-closed answer.
+    assert (
+        daemon._position_qty_tolerance(FakeLiveAdapter(), "AAPL")
+        == DEFAULT_QTY_TOLERANCE
+    )
+
+
+def test_position_qty_tolerance_uses_the_strict_default_on_adapter_error() -> None:
+    class _BrokenTolerance(FakeLiveAdapter):
+        def position_qty_tolerance(self, symbol: str) -> float:
+            raise RuntimeError("scale unreadable")
+
+    adapter = _BrokenTolerance()
+    assert (
+        daemon._position_qty_tolerance(adapter, "AAPL") == DEFAULT_QTY_TOLERANCE
+    )
+
+
+def test_position_qty_tolerance_returns_a_reported_value() -> None:
+    class _Reporting(FakeLiveAdapter):
+        def position_qty_tolerance(self, symbol: str) -> float:
+            return 0.25
+
+    adapter = _Reporting()
+    assert daemon._position_qty_tolerance(adapter, "AAPL") == 0.25
 
 
 def test_adapter_qty_step_is_none_when_the_adapter_cannot_say() -> None:
