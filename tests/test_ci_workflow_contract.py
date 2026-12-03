@@ -56,8 +56,14 @@ def test_ohlcv_golden_modules_are_strict_gated() -> None:
     workflow = _workflow("ohlcv-data-tests.yml")
     runs = _run_commands(workflow)
     strategies_dir = ROOT / "tests" / "strategies"
+    # Derive the module set from what the tests actually do, not a filename
+    # prefix: any module that drives the golden discovery/regeneration
+    # helpers is a golden-backed module and needs the strict gate.
     stems = sorted(
-        p.stem for p in strategies_dir.glob("test_native_goldens*.py")
+        path.stem
+        for path in strategies_dir.glob("test_*.py")
+        if "discover_goldens" in path.read_text(encoding="utf-8")
+        or "build_golden_payload" in path.read_text(encoding="utf-8")
     )
     assert stems, "expected tests/strategies/test_native_goldens.py to exist"
 

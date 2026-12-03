@@ -450,7 +450,14 @@ def _is_violation(
         return False
     if is_allowed_skip(test.module, test.reason):
         return False
-    return not _is_xfail(test) or _is_protected_module(test.module)
+    # A module gated by --also-money-path is strict for this run: an xfail
+    # there hides the same breakage a skip would, so it counts as a
+    # violation just like on a protected module.
+    return (
+        not _is_xfail(test)
+        or _is_protected_module(test.module)
+        or any(pattern.search(test.module) for pattern in extra_patterns)
+    )
 
 
 def violations(

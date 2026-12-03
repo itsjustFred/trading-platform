@@ -1058,6 +1058,27 @@ def test_main_also_money_path_flags_scoped_module(tmp_path: Path) -> None:
     )
 
 
+def test_main_xfail_on_also_money_path_module_is_a_violation(
+    tmp_path: Path,
+) -> None:
+    """An xfail on a strictly-gated module hides the same breakage a skip
+    would, so --also-money-path makes xfails count as violations too."""
+    path = _write(
+        tmp_path,
+        "junit.xml",
+        [("tests.strategies.test_native_goldens", "test_x", "known gap")],
+    )
+    junit = path.read_text(encoding="utf-8").replace(
+        'type="pytest.skip"', 'type="pytest.xfail"'
+    )
+    path.write_text(junit, encoding="utf-8")
+    pattern = r"(?:^|\.)test_native_goldens"
+    # Without the strict gate the module is not money-path: xfail passes.
+    assert main([str(path)]) == 0
+    # With it, the xfail is a violation.
+    assert main(["--also-money-path", pattern, str(path)]) == 1
+
+
 def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None:
     """A missing JUnit file must not pass silently: no report, no verdict."""
     assert main([str(tmp_path / "absent.xml")]) == 2

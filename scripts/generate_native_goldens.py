@@ -276,7 +276,14 @@ def build_golden_payload(
 
 
 def canonical_golden_text(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    # allow_nan=False: a NaN/Infinity pinned in a golden would compare equal
+    # to itself forever and silently stop detecting drift in that field.
+    return (
+        json.dumps(
+            payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
+        )
+        + "\n"
+    )
 
 
 def _normalized_reason(reason: str | None, *, check: bool) -> str | None:

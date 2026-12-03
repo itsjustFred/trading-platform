@@ -642,6 +642,13 @@ def test_golden_rejects_trades_stats_count_mismatch(tmp_path: Path) -> None:
         gen.validate_golden(payload, tmp_path / "native_golden.json")
 
 
+def test_canonical_golden_text_rejects_nan(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["expected"]["stats"]["total_trades"] = float("nan")
+    with pytest.raises(ValueError):
+        gen.canonical_golden_text(payload)
+
+
 def test_golden_rejects_committed_empty_trades(tmp_path: Path) -> None:
     payload = _fake_golden_payload()
     # A real slice hash means the golden claims a verified window: empty
