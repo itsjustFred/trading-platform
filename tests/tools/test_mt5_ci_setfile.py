@@ -87,23 +87,24 @@ def test_resolve_cli_path_accepts_inside_root(tmp_path: Path) -> None:
 
 
 def test_resolve_cli_path_rejects_parent_escape(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
     outside = tmp_path.parent / "outside.txt"
     with pytest.raises(path_guard.PathOutsideRoots, match="outside"):
-        path_guard.resolve_cli_path(outside, (tmp_path.resolve(),), "--x")
+        path_guard.resolve_cli_path(outside, (root,), "--x")
 
 
 def test_resolve_cli_path_rejects_dotdot(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    target = tmp_path / ".." / "sibling.txt"
     with pytest.raises(path_guard.PathOutsideRoots):
-        path_guard.resolve_cli_path(
-            tmp_path / ".." / "sibling.txt", (tmp_path.resolve(),), "--x"
-        )
+        path_guard.resolve_cli_path(target, (root,), "--x")
 
 
 def test_resolve_cli_path_custom_error_type(tmp_path: Path) -> None:
     class Custom(ValueError):
         pass
 
+    root = tmp_path.resolve()
+    target = tmp_path.parent / "nope"
     with pytest.raises(Custom):
-        path_guard.resolve_cli_path(
-            tmp_path.parent / "nope", (tmp_path.resolve(),), "--x", error=Custom
-        )
+        path_guard.resolve_cli_path(target, (root,), "--x", error=Custom)

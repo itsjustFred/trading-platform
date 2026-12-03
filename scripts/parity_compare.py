@@ -81,6 +81,12 @@ def _match_tolerance(timeframe: str) -> float:
     MT5 model-1 fills and the platform's next-bar-open fills can land on
     adjacent bars of the *run* timeframe, so the tolerance is the bar length
     plus five minutes rather than the comparator's 60s default.
+
+    Session gaps are not modelled: two fills of the *same* signal can land
+    hours apart across a weekend/holiday boundary on one side only, and a
+    pair of distinct trades closer than the window could cross-match. Both
+    are accepted because the window stays near one bar and the comparison
+    is informational — it reports divergence, it does not gate on it.
     """
     seconds = _TF_SECONDS.get(str(timeframe).upper(), 3600)
     return float(seconds + 300)
@@ -286,11 +292,12 @@ def build_comment(
         except Exception as exc:  # noqa: BLE001 - the comment must still render
             # A malformed artifact (empty CSV, bad parquet, ...) is breakage
             # too: report it in the comment instead of dying before the
-            # upsert and leaving a stale comment looking current.
-            breakage.append({"strategy": strategy, "error": str(exc)})
-            lines.append(
-                f"### `{strategy}`\n\n**Run breakage**: {exc}\n"
-            )
+            # upsert and leaving a stale comment looking current. The
+            # exception class is part of the message — "Error" alone would
+            # not say what broke.
+            detail = f"{type(exc).__name__}: {exc}"
+            breakage.append({"strategy": strategy, "error": detail})
+            lines.append(f"### `{strategy}`\n\n**Run breakage**: {detail}\n")
             continue
         results.append(payload)
         lines.append(f"### `{strategy}`\n\n{section}")

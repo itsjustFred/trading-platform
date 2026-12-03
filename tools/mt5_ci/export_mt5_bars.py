@@ -70,6 +70,8 @@ def _spread_points(frame: pd.DataFrame, point: float) -> pd.Series:
             "symbol would silently run single-price while the platform job "
             "requires fills: bid_ask"
         )
+    # MT5 spreads are integer points; round-to-nearest is unbiased, while
+    # floor/ceil would systematically favour one side of the parity check.
     points = (spread_price.where(usable) / point).round().fillna(0).astype(int)
     return points.clip(lower=0)
 

@@ -496,9 +496,8 @@ def write_mt5_plan(config: ParityConfig, *, out_path: str | Path) -> dict[str, A
     by_symbol: dict[str, dict[str, Any]] = {}
     for run in config.runs:
         spec = contract_spec(run.symbol)
-        # The custom symbol carries WARMUP_DAYS of extra M1 history before
-        # the earliest run so the tester's indicators are warm at FromDate;
-        # the tester window itself stays run.from..run.to.
+        # The custom symbol carries WARMUP_DAYS (see its definition) of
+        # extra M1 history; the tester window itself stays run.from..run.to.
         warm_from = (run.start - timedelta(days=WARMUP_DAYS)).isoformat()
         entry = by_symbol.setdefault(
             run.symbol,
