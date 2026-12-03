@@ -59,7 +59,6 @@ def _run_grid_cell(
         config = build_backtest_config(
             EngineRunRequest(
                 engine_name=str(getattr(engine, "name", "") or "native"),
-                strategy_path=strategy_path,
                 strategy_name=strategy_slug,
                 symbols=(symbol,),
                 timeframe=timeframe,

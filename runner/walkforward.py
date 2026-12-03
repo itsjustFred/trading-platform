@@ -146,7 +146,6 @@ def _run_fold_backtest(
     config = build_backtest_config(
         EngineRunRequest(
             engine_name=str(getattr(engine, "name", "") or "native"),
-            strategy_path=strategy,
             strategy_name=strategy_name,
             symbols=tuple(symbols),
             timeframe=timeframe,
