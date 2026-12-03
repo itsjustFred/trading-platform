@@ -44,6 +44,7 @@ from shared.database import (
     set_live_kill_switch,
 )
 from shared.models import LiveDeploymentConfig, LiveSignal
+from tests.helpers.adapter import FakeLiveAdapter
 
 ACCOUNT = "acc-halt"
 
@@ -51,12 +52,13 @@ ACCOUNT = "acc-halt"
 # ── Adapter doubles ───────────────────────────────────────────────────────────
 
 
-class _EntryAdapter:
+class _EntryAdapter(FakeLiveAdapter):
     """Provably demo, so the promotion gate (#165) passes through to the halt."""
 
     demo = True
 
     def __init__(self, positions: list[dict[str, object]] | None = None) -> None:
+        super().__init__()
         self.submitted: list[tuple[LiveSignal, float | None]] = []
         # Empty by default: an entry is sized against a flat account. The exit
         # test below hands it the position that exit closes, because an exit is
@@ -100,7 +102,7 @@ class _EntryAdapter:
         )
 
 
-class _SweepAdapter:
+class _SweepAdapter(FakeLiveAdapter):
     """Records the control-plane calls a halt makes, and reports what it wants.
 
     ``flatten_outcome`` is what ``close_all_positions`` returns, so a partial or
@@ -112,6 +114,7 @@ class _SweepAdapter:
     supports_flatten = True
 
     def __init__(self, *, flatten_outcome: ControlOutcome | None = None) -> None:
+        super().__init__()
         self.calls: list[str] = []
         self.flatten_outcome = flatten_outcome
 

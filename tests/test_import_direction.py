@@ -98,8 +98,9 @@ ALLOWED_UPWARD_EDGES: frozenset[tuple[str, str]] = frozenset(
 )
 
 # Top-level directories that contain .py files but are deliberately not part
-# of the layered package graph: the test suite itself.
-NON_PACKAGE_DIRS = frozenset({"tests"})
+# of the layered package graph: the test suite itself, and tools/ — CI/dev
+# helpers (mt5_ci injection/export readers) that platform code never imports.
+NON_PACKAGE_DIRS = frozenset({"tests", "tools"})
 
 _PRUNE_DIRS = frozenset({"node_modules", "__pycache__", ".venv"})
 

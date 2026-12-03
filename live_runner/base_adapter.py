@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Iterator
+from operator import attrgetter
+from typing import TYPE_CHECKING, Any, Iterator
 
 from live_runner.account_order_lock import account_order_placement
+from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import LiveSignal
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 #: Marker in signal metadata (`risk_sizing_mode`) for exit-only flatten
 #: orders. Shared constant (pre-mortem PM1): producer (daemon) and consumers
@@ -441,6 +446,24 @@ class BrokerOrderView:
 
 
 @dataclass(frozen=True)
+class InstrumentSpec:
+    """The broker's trading grid for one symbol, to the extent known.
+
+    Every field is optional: ``None`` means "the adapter cannot say", never
+    a guessed value. ``qty_step`` is the smallest workable quantity
+    increment an exit is floored to, ``qty_tolerance`` the precision ledger
+    sums and broker positions agree to, ``price_tick`` the smallest price
+    increment and ``min_qty`` the smallest submittable quantity — all in the
+    adapter's own qty and price units.
+    """
+
+    qty_step: float | None = None
+    qty_tolerance: float | None = None
+    price_tick: float | None = None
+    min_qty: float | None = None
+
+
+@dataclass(frozen=True)
 class ProtectiveStop:
     """One working broker-side stop order that protects an open position.
 
@@ -460,12 +483,28 @@ class ProtectiveStop:
 
 
 class BaseLiveAdapter(ABC):
-    """Abstract broker adapter for live order routing and fill streaming."""
+    """Abstract broker adapter for live order routing and fill streaming.
+
+    Capability contract: every optional member is declared on this class so
+    callers never probe with ``getattr``/``hasattr`` and mypy sees the whole
+    surface. The not-supported rule is uniform — a method that cannot be
+    provided raises ``NotImplementedError``, a query returns its documented
+    "cannot say" value, and ``supports_*`` properties return ``False``.
+    Implementations must never let ``NotImplementedError`` escape for any
+    other reason: a genuine failure raises a different exception, which
+    callers treat as unreadable rather than unsupported.
+    """
 
     #: Broker key as used by ``LiveAccountConfig.broker`` and by the per-broker
     #: trailing-mode table in ``shared.trailing``. Blank means "unknown", which
     #: every per-broker lookup treats as the fail-closed baseline.
     broker_name: str = ""
+
+    #: Connection/readiness state the daemon's readiness probe reads. ``None``
+    #: means "the adapter never reported it" and counts as ready - only a
+    #: literal ``False`` blocks (Alpaca has no ``_authenticated`` at all).
+    _connected: bool | None = None
+    _authenticated: bool | None = None
 
     @property
     def order_placement_account_id(self) -> str:
@@ -587,6 +626,147 @@ class BaseLiveAdapter(ABC):
         raise NotImplementedError(
             f"{type(self).__name__} cannot report used margin"
         )
+
+    # ── Capability surface probed by callers ────────────────────────────────────────────────
+    #
+    # The daemon, trailing stops, the internal strategy runner, pre-submit caps and
+    # reconciliation used to discover these members with ``getattr``/``callable``
+    # probes, each treating a missing one differently. They are declared here so
+    # mypy sees the whole contract. The not-supported rule is uniform: a method
+    # that cannot be provided raises ``NotImplementedError`` (the convention
+    # ``get_quote``/``list_protective_stops`` already use), a query returns its
+    # documented "cannot say" value, and ``supports_market_data_timeframe``
+    # returns ``True``.
+    #
+    # ``NotImplementedError`` therefore means exactly one thing: "this adapter
+    # does not provide the capability". An implementation must never let
+    # ``NotImplementedError`` escape for any other reason — a genuine failure
+    # raises a different exception, which callers treat as unreadable rather
+    # than unsupported.
+
+    async def disconnect(self) -> None:
+        """Release broker clients and streams.
+
+        The daemon treats an adapter that does not override this method as
+        already disconnected (``adapter_implements`` reads the inherited
+        default as "unsupported"). An override that raises
+        ``NotImplementedError`` is a contract violation and counts as a
+        failed disconnect, not a clean one.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot disconnect")
+
+    async def get_positions(self) -> list[dict[str, Any]]:
+        """Open positions as broker rows (``symbol``/``qty``/side fields).
+
+        Raises NotImplementedError when the broker cannot report positions;
+        every caller fails closed on that rather than reading the account as
+        flat.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot report positions")
+
+    async def working_order_ids(self) -> set[str]:
+        """Ids of every working order: broker order ids and client order ids.
+
+        Used to prove a previous exit finished before sizing the next one.
+        Raises NotImplementedError when the broker cannot list them; callers
+        fail closed rather than guess which orders are still working.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot list working orders"
+        )
+
+    @property
+    def is_demo(self) -> bool:
+        """Whether this adapter provably routes to a demo/paper account.
+
+        The flag's attribute name comes from the broker registry
+        (``shared.broker_facts.BrokerFacts.preflight_demo_field``): Alpaca
+        fills ``paper``, cTrader fills ``demo`` — the same field preflight
+        resolves, not a second copy of that knowledge. Fails closed on every
+        uncertainty: an unknown broker, a missing flag or a flag that is not
+        literally ``True`` all read as "not demo". An adapter whose broker is
+        not in the registry keeps the old probe's fallback: a literal ``True``
+        on either documented flag is the only proof accepted.
+        """
+        facts = find_broker_facts(self.broker_name)
+        if facts is not None:
+            return getattr(self, facts.preflight_demo_field, None) is True
+        return (
+            getattr(self, "demo", None) is True
+            or getattr(self, "paper", None) is True
+        )
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """The instrument's quantity/price grid for ``symbol``.
+
+        Raises NotImplementedError when the adapter cannot describe the
+        instrument; callers fail closed rather than guess a grid. Fields the
+        adapter does not know stay ``None`` — never an invented tick.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot describe instrument {symbol!r}"
+        )
+
+    def exit_qty_step(self, symbol: str) -> float:
+        """The instrument's smallest workable quantity step in qty units.
+
+        A property of the instrument, not of the order side: exit quantities
+        are floored to it before submission. Raises NotImplementedError when
+        the adapter cannot say; callers then leave the conversion to the
+        adapter's own submit path.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot report a quantity step"
+        )
+
+    def position_qty_tolerance(self, symbol: str) -> float:
+        """The quantity precision ledger sums and broker positions agree to.
+
+        Half of the instrument's smallest quantity step. Raises
+        NotImplementedError when the adapter cannot say; callers then use the
+        strict default, which never widens a match.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot report quantity precision"
+        )
+
+    async def get_market_data(
+        self,
+        symbol: str,
+        *,
+        timeframe: str,
+        limit: int = 200,
+    ) -> pd.DataFrame:
+        """Recent closed bars for ``symbol`` on ``timeframe`` as an OHLCV frame.
+
+        Raises NotImplementedError when the broker cannot serve market data;
+        callers fail closed rather than evaluate a strategy on guessed bars.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot serve market data"
+        )
+
+    def supports_market_data_timeframe(self, timeframe: str) -> bool:
+        """Whether :meth:`get_market_data` can serve ``timeframe``.
+
+        The default ``True`` preserves the pre-interface probe semantics: a
+        missing ``supports_market_data_timeframe`` used to mean "serves
+        everything". It is only meaningful on an adapter that overrides
+        ``get_market_data`` — every caller checks that override first, and an
+        adapter serving real bars should narrow this to the timeframes its
+        feed can actually provide. ``False`` means no retry can make the
+        broker serve it, so callers refuse the timeframe instead of polling
+        a feed that cannot answer.
+        """
+        return True
+
+    async def account_type(self) -> str | None:
+        """The account's proven type (``hedged``/``netted``/...) or ``None``.
+
+        ``None`` means "not proven" and is the fail-closed answer: only
+        adapters whose broker exposes the account type override this.
+        """
+        return None
 
     # ── Stop amendment (live trailing stops, issue #167) ──────────────────────────────────────
     #
@@ -724,3 +904,66 @@ class BaseLiveAdapter(ABC):
         fill, and overrides this (#124).
         """
         return 0
+
+
+def adapter_implements(
+    adapter: BaseLiveAdapter, member: Callable[..., Any]
+) -> bool:
+    """Whether ``adapter`` provides its own callable ``member``.
+
+    ``member`` must be the ``BaseLiveAdapter`` attribute being probed (e.g.
+    ``BaseLiveAdapter.get_market_data``): passing the base function means
+    mypy checks the name, so a typo is a type error instead of a silently
+    ``False`` probe.
+
+    ``False`` covers every case the old ``getattr`` + ``callable`` probes
+    treated as "not supported": the attribute is missing, is not callable,
+    or is still the ``BaseLiveAdapter`` default — detected by comparing the
+    bound method's ``__func__`` against the base function, so plain
+    overrides, mixin overrides, decorated overrides and ``unittest.mock``
+    doubles all classify correctly. A ``super()``-delegating override counts
+    as implemented; the call then raises ``NotImplementedError`` and the
+    caller's fail-closed branch applies anyway. For method members only —
+    a data attribute or property is never callable and reports ``False``.
+    """
+    name = member.__name__
+    try:
+        bound = attrgetter(name)(adapter)
+    except AttributeError:
+        return False
+    if not callable(bound):
+        return False
+    return getattr(bound, "__func__", bound) is not member
+
+
+@dataclass(frozen=True)
+class QtyToleranceRead:
+    """The outcome of one ``position_qty_tolerance`` adapter read.
+
+    ``status`` is ``"reported"`` (``raw`` holds what the adapter returned),
+    ``"unsupported"`` (the documented ``NotImplementedError`` default) or
+    ``"error"`` (``error`` holds any other exception). The three stay
+    distinct so each caller keeps its own fail-closed policy and logging.
+    """
+
+    status: str
+    raw: object = None
+    error: Exception | None = None
+
+
+def read_adapter_qty_tolerance(
+    adapter: BaseLiveAdapter, symbol: str
+) -> QtyToleranceRead:
+    """Ask ``adapter`` for its quantity precision, classified once.
+
+    The daemon's exit sizing and the broker reconciler each carried a copy
+    of this read with a different fail-closed policy; the read itself —
+    including which exceptions mean "cannot say" — lives here so the two
+    cannot drift.
+    """
+    try:
+        return QtyToleranceRead("reported", adapter.position_qty_tolerance(symbol))
+    except NotImplementedError:
+        return QtyToleranceRead("unsupported")
+    except Exception as exc:  # except-kind: money-decision
+        return QtyToleranceRead("error", error=exc)

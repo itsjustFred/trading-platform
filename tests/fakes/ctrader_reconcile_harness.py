@@ -395,16 +395,17 @@ def scenario_cursor_resume_after_restart(root: Path) -> dict[str, Any]:
 
 
 def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
-    """#428 shape: a REJECTED order on the position still counts as an
-    opening-order candidate today (order status is never checked).
+    """#538: a REJECTED order on the position must not count as an
+    opening-order candidate.
 
     The rejected order carries the ``clientOrderId`` of a SECOND persisted
-    signal, so it resolves to a different parent than the real filled
-    opener: today the position reports two distinct parent signals and the
-    close is flagged ``ambiguous_parent`` instead of being booked. Once
-    order status is checked (#538) the rejected order is skipped and the
-    close books to the real opener - this scenario is what goes red if that
-    check is ever lost.
+    signal, so while order status is ignored it resolves to a different
+    parent than the real filled opener and the close is flagged
+    ``ambiguous_parent`` instead of being booked. Once status is checked
+    the rejected order is skipped, the position resolves exactly one
+    parent - the real FILLED opener - and the close books to it. The spy
+    ``calls`` list records the parent resolution so the test can pin WHICH
+    signal the close was attributed to, not just that something booked.
     """
     import time as time_mod
 
@@ -434,8 +435,9 @@ def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
             )
             other_signal_id, _created = database.save_live_signal(other_signal)
             # Reject a second order on the position AFTER the fact: status
-            # REJECTED, but ``OrderListByPositionId`` still reports it and
-            # the scan never checks status - exactly the #428 shape.
+            # REJECTED, but ``OrderListByPositionId`` still reports it. A
+            # rejected order never executed, so it must not be a parent
+            # candidate (#538).
             _ensure_types()
             mm = fakes_mod._mm
             entry_proto = None
@@ -448,7 +450,7 @@ def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
             rejected.CopyFrom(entry_proto)
             rejected.orderId = 424242
             rejected.clientOrderId = str(other_signal_id)
-            rejected.orderStatus = 3  # REJECTED
+            rejected.orderStatus = int(mm.ProtoOAOrderStatus.ORDER_STATUS_REJECTED)
             rejected.executedVolume = 0
             rejected.utcLastUpdateTimestamp = broker.now_ms
             record = fakes_mod._FakeOrder(
@@ -494,6 +496,7 @@ def scenario_order_rejected_opener(root: Path) -> dict[str, Any]:
                 "recovered": recovered,
                 "ledger": _ledger(database),
                 "executions": len(_executions(database)),
+                "signal_id": signal_id,
                 "flags": [f.get("detail", {}).get("cause") for f in _flags(database)],
                 "calls": calls,
                 "state": state,
@@ -626,11 +629,193 @@ def scenario_empty_page(root: Path) -> dict[str, Any]:
     return _result(frozen_now_ms=now_ms, **asyncio.run(main()))
 
 
+def _terminal_only_opener_scenario(
+    *, status_name: str, executed_volume: int | None, order_id: int
+) -> Any:
+    """Build a scenario whose position lists exactly ONE non-closing order:
+    a broker-side seeded position (no entry order of ours exists) plus one
+    injected ``ProtoOAOrder`` carrying a persisted signal's
+    ``clientOrderId``, the given ``ProtoOAOrderStatus`` name and
+    ``executedVolume``.
+
+    This is the #538 "only opener" shape: whether the close books against
+    the injected order's signal or flags ``no_opening_order`` is decided
+    purely by whether the scan treats that status/volume combination as a
+    possible opener.
+    """
+
+    def scenario(root: Path) -> dict[str, Any]:
+        import time as time_mod
+
+        from tests.fakes import ctrader as fakes_mod
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            _ensure_types,
+            fake_ctrader_transport,
+        )
+
+        database = _sandbox_database(root / "db")
+        _seed(database)
+        now_ms = int(time_mod.time() * 1000) - 120_000
+        position_id = 777001
+        broker = FakeCTraderBroker(
+            account_id=12345,
+            symbols=[FakeCTraderSymbol.fx(SYMBOL, SYMBOL_ID)],
+            mark_prices={SYMBOL: 1.1},
+            positions=[
+                {
+                    "symbol": SYMBOL,
+                    "position_id": position_id,
+                    "side": 1,
+                    "volume": 100_000,
+                    "entry_price": 1.1,
+                    "stop_loss": 1.05,
+                }
+            ],
+        )
+        broker.now_ms = now_ms
+
+        async def main() -> dict[str, Any]:
+            _ensure_types()
+            mm = fakes_mod._mm
+            with fake_ctrader_transport(broker) as (_b, client):
+                adapter = await _make_adapter(client)
+                # A persisted signal on this account whose id the injected
+                # order claims via ``clientOrderId`` - the shape a rejected
+                # (or otherwise never-filled) order of ours leaves behind.
+                persisted = _signal(
+                    timestamp=datetime.fromtimestamp(
+                        (now_ms - 3_600_000) / 1000, tz=timezone.utc
+                    )
+                )
+                signal_id, _created = database.save_live_signal(persisted)
+                # SL/TP close: mark crosses the seeded position's 1.05 stop.
+                broker.set_mark_price(SYMBOL, 1.0)
+                broker.advance(1.0)
+                close_deals = [
+                    d for d in broker.deals if d.HasField("closePositionDetail")
+                ]
+                assert close_deals, "broker produced no closing deal"
+                # Inject the order AFTER the close: an ACCEPTED order placed
+                # in ``broker.orders`` before ``advance`` would be filled by
+                # the broker's own pipeline and never reach the scan as a
+                # zero-volume candidate.
+                order = mm.ProtoOAOrder()
+                order.orderId = order_id
+                order.clientOrderId = str(signal_id)
+                order.orderType = int(mm.ProtoOAOrderType.MARKET)
+                order.orderStatus = int(getattr(mm.ProtoOAOrderStatus, status_name))
+                if executed_volume is not None:
+                    # ``None`` leaves the proto2-optional field unset, the
+                    # shape a broker payload that omits a zero field sends.
+                    order.executedVolume = executed_volume
+                order.positionId = position_id
+                order.utcLastUpdateTimestamp = broker.now_ms
+                order.tradeData.symbolId = SYMBOL_ID
+                order.tradeData.volume = 100_000
+                order.tradeData.tradeSide = 1
+                order.tradeData.openTimestamp = broker.now_ms - 3_600_000
+                broker.orders[order_id] = fakes_mod._FakeOrder(
+                    proto=order,
+                    symbol_name=SYMBOL,
+                    symbol_id=SYMBOL_ID,
+                    accepted_ms=broker.now_ms - 3_600_000,
+                )
+                # Spy on the attribution path itself: whether the injected
+                # order is a candidate is decided in parent resolution,
+                # before the ledger ever sees the close (the per-signal
+                # reconcile path and the ledger's own caps make
+                # recovered/ledger counts an indirect - and for ACCEPTED
+                # orders, contaminated - signal).
+                orig_deal = adapter._reconcile_position_close_deal
+                orig_parent = adapter._resolve_position_parent_signal
+                orig_persist = adapter._persist_position_close_fill
+                calls: list[Any] = []
+                parent_calls: list[Any] = []
+
+                async def spy_deal(deal: Any, **kw: Any) -> Any:
+                    try:
+                        result = await orig_deal(deal, **kw)
+                    except Exception as exc:
+                        calls.append({"fn": "deal", "raise": f"{type(exc).__name__}: {exc}"[:300]})
+                        raise
+                    calls.append(
+                        {
+                            "fn": "deal",
+                            "result": result,
+                            "deal_id": int(getattr(deal, "dealId", 0)),
+                        }
+                    )
+                    return result
+
+                async def spy_parent(position_id: int, **kw: Any) -> Any:
+                    resolved = await orig_parent(position_id, **kw)
+                    parent_calls.append(
+                        {"position_id": position_id, "result": resolved}
+                    )
+                    return resolved
+
+                async def spy_persist(**kw: Any) -> Any:
+                    result = await orig_persist(**kw)
+                    calls.append({"fn": "persist", "result": result})
+                    return result
+
+                adapter._reconcile_position_close_deal = spy_deal  # type: ignore[method-assign]
+                adapter._resolve_position_parent_signal = spy_parent  # type: ignore[method-assign]
+                adapter._persist_position_close_fill = spy_persist  # type: ignore[method-assign]
+                recovered = await adapter.reconcile_executions()
+                return {
+                    "recovered": recovered,
+                    "ledger": _ledger(database),
+                    "executions": len(_executions(database)),
+                    "signal_id": str(signal_id),
+                    "flags": [
+                        {
+                            "cause": f.get("detail", {}).get("cause"),
+                            "action": f.get("action"),
+                        }
+                        for f in _flags(database)
+                    ],
+                    "calls": calls,
+                    "parent_calls": parent_calls,
+                }
+
+        return _result(status=status_name, executed_volume=executed_volume, **asyncio.run(main()))
+
+    return scenario
+
+
 _SCENARIOS = {
     "old_close_beyond_seven_days": scenario_old_close_beyond_seven_days,
     "boundary_deal": scenario_boundary_deal,
     "cursor_resume_after_restart": scenario_cursor_resume_after_restart,
     "order_rejected_opener": scenario_order_rejected_opener,
+    # #538 only-opener shapes: the position's single non-closing order is
+    # terminal-and-unfilled (skipped -> ``no_opening_order``), terminal
+    # with a partial fill, or non-terminal (FILLED/ACCEPTED) - the latter
+    # must stay candidates even at zero executedVolume.
+    "rejected_only_opener": _terminal_only_opener_scenario(
+        status_name="ORDER_STATUS_REJECTED", executed_volume=0, order_id=424242
+    ),
+    "expired_only_opener": _terminal_only_opener_scenario(
+        status_name="ORDER_STATUS_EXPIRED", executed_volume=0, order_id=424243
+    ),
+    "cancelled_only_opener": _terminal_only_opener_scenario(
+        status_name="ORDER_STATUS_CANCELLED", executed_volume=0, order_id=424244
+    ),
+    "cancelled_partial_opener": _terminal_only_opener_scenario(
+        status_name="ORDER_STATUS_CANCELLED", executed_volume=100_000, order_id=424245
+    ),
+    # #538 B1: non-terminal openers must NEVER be skipped, even at zero
+    # executedVolume - a FILLED order's payload may omit the field (proto2
+    # default 0) and an ACCEPTED order may still fill. Both stay candidates.
+    "accepted_only_opener": _terminal_only_opener_scenario(
+        status_name="ORDER_STATUS_ACCEPTED", executed_volume=0, order_id=424246
+    ),
+    "filled_zero_volume_opener": _terminal_only_opener_scenario(
+        status_name="ORDER_STATUS_FILLED", executed_volume=None, order_id=424247
+    ),
     "redelivered_close_skipped": scenario_redelivered_close_skipped,
     "unattributable_close_flagged": scenario_unattributable_close_flagged,
     "empty_page": scenario_empty_page,

@@ -131,11 +131,27 @@ BROKER_CLOSE_SCAN_MAX_CONSECUTIVE_FAILURES = 3
 #: visibility lag, or local clock ahead of broker time - lands below the old
 #: top and would be skipped forever; deal-id dedupe makes re-reading it free.
 BROKER_CLOSE_SCAN_CURSOR_OVERLAP_MS = 60 * 60 * 1000
-#: Flag causes a booking can never clear: they name no bookable deal or the
-#: attribution itself was refused, so they keep the ``account:symbol``
-#: target unresolved until an operator resolves it.
+#: Flag causes no later pass can clear: the flagged deal names no bookable
+#: record or its attribution failed permanently, so they keep the
+#: ``account:symbol`` target unresolved until an operator resolves it.
+#: ``no_opening_order`` is deliberately absent - it is transient: a later
+#: scan that attributes the position's opener books the same deal and the
+#: flag resolves itself.
 _LEDGER_FLAG_UNRESOLVABLE_CAUSES = frozenset(
     {"ambiguous_parent", "no_position_id"}
+)
+
+#: ``ProtoOAOrderStatus`` member names for orders that can never have
+#: opened volume. Resolved through the enum at call time - never a magic
+#: number - so a proto revision renaming a member fails closed (the name
+#: simply drops out of the set) rather than silently skipping the wrong
+#: status (#538).
+_TERMINAL_ORDER_STATUS_NAMES = frozenset(
+    {
+        "ORDER_STATUS_REJECTED",
+        "ORDER_STATUS_EXPIRED",
+        "ORDER_STATUS_CANCELLED",
+    }
 )
 
 
@@ -171,6 +187,7 @@ class CTraderBrokerCloseScan:
     _ProtoOAOrderDetailsRes: Any
     _ProtoOAOrderListByPositionIdReq: Any
     _ProtoOAOrderListByPositionIdRes: Any
+    _ProtoOAOrderStatus: Any
     _ProtoOATradeSide: Any
 
     # Adapter helpers shared with the non-scan code paths. Signatures copied
@@ -415,6 +432,57 @@ class CTraderBrokerCloseScan:
             return None
         return candidate
 
+    def _terminal_order_status_values(self) -> frozenset[int]:
+        """The ``ProtoOAOrderStatus`` ints named by ``_TERMINAL_ORDER_STATUS_NAMES``.
+
+        Empty when the enum class failed to load or a member is absent -
+        both fail closed: nothing is skipped and every order stays a
+        candidate, the pre-#538 behaviour.
+        """
+        status_enum = self._ProtoOAOrderStatus
+        if status_enum is None:
+            return frozenset()
+        return frozenset(
+            int(getattr(status_enum, name))
+            for name in _TERMINAL_ORDER_STATUS_NAMES
+            if getattr(status_enum, name, None) is not None
+        )
+
+    @staticmethod
+    def _position_order_never_filled(
+        order: Any, terminal_statuses: frozenset[int]
+    ) -> bool:
+        """Whether ``order`` provably executed nothing, so it cannot be the
+        position's opener (#538).
+
+        Only a terminal status - ``ORDER_STATUS_REJECTED``,
+        ``ORDER_STATUS_EXPIRED`` or ``ORDER_STATUS_CANCELLED`` - combined
+        with ``executedVolume`` of zero proves it: a partially filled order
+        that was later cancelled or expired DID open volume, and a
+        non-terminal ``ACCEPTED``/``FILLED`` order is never skipped even at
+        zero volume.
+
+        ``executedVolume`` is proto2-optional: an unset field reads as 0,
+        which is exactly what an unfilled order's payload looks like when
+        the broker omits zero fields - so a terminal order with the field
+        absent IS skipped, deliberately. A status that cannot be parsed,
+        or a volume that is not numeric, fails closed to "possible opener"
+        so the close is flagged rather than mis-attributed.
+        """
+        if not terminal_statuses:
+            return False
+        try:
+            status = int(getattr(order, "orderStatus", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if status not in terminal_statuses:
+            return False
+        try:
+            executed_volume = int(getattr(order, "executedVolume", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        return executed_volume == 0
+
     async def _resolve_position_parent_signal(
         self,
         position_id: int,
@@ -448,8 +516,11 @@ class CTraderBrokerCloseScan:
         if orders is None:
             return None, POSITION_ORDERS_UNREADABLE_CAUSE
         candidates: set[str] = set()
+        terminal_statuses = self._terminal_order_status_values()
         for order in getattr(orders, "order", []) or []:
             if bool(getattr(order, "closingOrder", False)):
+                continue
+            if self._position_order_never_filled(order, terminal_statuses):
                 continue
             signal_id = await self._signal_id_for_position_order(order)
             if signal_id:

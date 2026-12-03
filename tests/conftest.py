@@ -1084,6 +1084,7 @@ _ACCOUNTS_ENV_DEFINERS: tuple[tuple[str, str], ...] = (
 # have been patched: that is the only moment the frozen copy can be given the sandbox path.
 _ACCOUNTS_ENV_IMPORTERS: tuple[tuple[str, str], ...] = (
     ("live_runner.preflight", "DEFAULT_ACCOUNTS_ENV"),
+    ("live_runner.brokers.ctrader", "DEFAULT_ACCOUNTS_ENV"),
 )
 ACCOUNTS_ENV_MODULES = _ACCOUNTS_ENV_DEFINERS + _ACCOUNTS_ENV_IMPORTERS
 

@@ -40,12 +40,23 @@ from live_runner.base_adapter import (
     BaseLiveAdapter,
     BrokerOrderView,
     ControlOutcome,
+    InstrumentSpec,
     LivePipValue,
     LiveQuote,
     ProtectiveStop,
     coerce_positive_live_qty,
     is_unbounded_tp,
     order_not_submitted,
+)
+from live_runner.brokers.alpaca import (
+    ACCOUNT_BLOCK_RE,
+    ACCOUNT_ID_ENV,
+    ACCOUNT_NUMBER_ENV,
+    API_KEY_ENV,
+    BROKER_LOGIN_ENV,
+    ENDPOINT_ENV,
+    PAPER_ENV,
+    SECRET_KEY_ENV,
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
@@ -107,8 +118,6 @@ from shared.models import (
 from shared.money import MoneyParseError, parse_money, parse_optional
 
 logger = get_logger("live-runner")
-
-_ALPACA_ACC_RE = re.compile(r"^ALPACA_API_KEY_ACC(?P<index>\d+)$")
 
 #: Overnight Reg T ceiling for marginable stocks: Alpaca's ``multiplier`` = 4
 #: is intraday buying power only, so positions that may be held overnight are
@@ -1199,12 +1208,12 @@ def _broker_fill_timestamp(*candidates: Any) -> datetime | None:
 
 
 def default_alpaca_credentials(values: Mapping[str, str]) -> tuple[str, str, bool] | None:
-    api_key = str(values.get("ALPACA_API_KEY", "")).strip()
-    secret_key = str(values.get("ALPACA_SECRET_KEY", "")).strip()
+    api_key = str(values.get(API_KEY_ENV, "")).strip()
+    secret_key = str(values.get(SECRET_KEY_ENV, "")).strip()
     if api_key and secret_key:
-        raw_paper = values.get("ALPACA_PAPER")
+        raw_paper = values.get(PAPER_ENV)
         paper = parse_bool_env(
-            "ALPACA_PAPER",
+            PAPER_ENV,
             str(raw_paper).strip() if raw_paper is not None else None,
             default=True,
         )
@@ -1217,7 +1226,7 @@ def alpaca_acc_indexes(values: Mapping[str, str]) -> list[int]:
         {
             int(match.group("index"))
             for key in values
-            if (match := _ALPACA_ACC_RE.match(str(key)))
+            if (match := ACCOUNT_BLOCK_RE.match(str(key)))
         }
     )
 
@@ -1231,18 +1240,18 @@ def alpaca_credential_block(
     Returns None when the block has no complete key/secret pair; raises
     ValueError when its paper flag fails the strict parse.
     """
-    api_key = str(values.get(f"ALPACA_API_KEY_ACC{idx}", "")).strip()
-    secret_key = str(values.get(f"ALPACA_SECRET_KEY_ACC{idx}", "")).strip()
+    api_key = str(values.get(f"{API_KEY_ENV}_ACC{idx}", "")).strip()
+    secret_key = str(values.get(f"{SECRET_KEY_ENV}_ACC{idx}", "")).strip()
     if not api_key or not secret_key:
         return None
 
-    endpoint = str(values.get(f"ALPACA_ENDPOINT_ACC{idx}", "")).strip().lower()
+    endpoint = str(values.get(f"{ENDPOINT_ENV}_ACC{idx}", "")).strip().lower()
     if endpoint:
         paper = "paper" in endpoint
     else:
-        raw_paper = values.get(f"ALPACA_PAPER_ACC{idx}")
+        raw_paper = values.get(f"{PAPER_ENV}_ACC{idx}")
         paper = parse_bool_env(
-            f"ALPACA_PAPER_ACC{idx}",
+            f"{PAPER_ENV}_ACC{idx}",
             str(raw_paper).strip() if raw_paper is not None else None,
             default=True,
         )
@@ -1251,10 +1260,10 @@ def alpaca_credential_block(
         "api_key": api_key,
         "secret_key": secret_key,
         "paper": paper,
-        "account_id_hint": str(values.get(f"ALPACA_ACCOUNT_ID_ACC{idx}", "")).strip(),
+        "account_id_hint": str(values.get(f"{ACCOUNT_ID_ENV}_ACC{idx}", "")).strip(),
         "login_hint": (
-            str(values.get(f"ALPACA_BROKER_LOGIN_ACC{idx}", "")).strip()
-            or str(values.get(f"ALPACA_ACCOUNT_NUMBER_ACC{idx}", "")).strip()
+            str(values.get(f"{BROKER_LOGIN_ENV}_ACC{idx}", "")).strip()
+            or str(values.get(f"{ACCOUNT_NUMBER_ENV}_ACC{idx}", "")).strip()
         ),
     }
 
@@ -1413,8 +1422,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # C1: file-first credential precedence — explicit args win, then
         # .accounts.env via accounts_env, then os.environ for ABSENT keys.
         # A present-but-empty file value stays empty (never shadowed).
-        self.api_key = api_key or resolve_env_value(env_values, "ALPACA_API_KEY")
-        self.secret_key = secret_key or resolve_env_value(env_values, "ALPACA_SECRET_KEY")
+        self.api_key = api_key or resolve_env_value(env_values, API_KEY_ENV)
+        self.secret_key = secret_key or resolve_env_value(env_values, SECRET_KEY_ENV)
         if not api_key or not secret_key:
             logger.warning(
                 "Alpaca adapter falling back to resolved-env credentials",
@@ -1422,8 +1431,8 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             )
         self.paper = (
             parse_bool_env(
-                "ALPACA_PAPER",
-                resolve_env_value(env_values, "ALPACA_PAPER") or None,
+                PAPER_ENV,
+                resolve_env_value(env_values, PAPER_ENV) or None,
                 default=True,
             )
             if paper is None
@@ -1498,7 +1507,7 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
 
         if not self.api_key or not self.secret_key:
             raise ValueError(
-                "Missing Alpaca credentials. Set ALPACA_API_KEY and ALPACA_SECRET_KEY."
+                f"Missing Alpaca credentials. Set {API_KEY_ENV} and {SECRET_KEY_ENV}."
             )
 
     async def connect(self) -> None:
@@ -5349,6 +5358,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if status in _ALPACA_WORKING_ORDER_STATUSES:
             return ORDER_STATE_WORKING
         return None
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """Alpaca's grid: 9-decimal fractional shares; no known price tick
+        or minimum quantity, so those fields stay ``None``."""
+        return InstrumentSpec(
+            qty_step=self.exit_qty_step(symbol),
+            qty_tolerance=self.position_qty_tolerance(symbol),
+        )
 
     def exit_qty_step(self, symbol: str) -> float:
         """Alpaca's smallest quantity step (9 decimals): what an exit is floored to."""

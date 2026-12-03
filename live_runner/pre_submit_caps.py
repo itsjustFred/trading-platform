@@ -86,6 +86,7 @@ from typing import TYPE_CHECKING, Any, Mapping, NoReturn, overload
 from live_runner.base_adapter import (
     BaseLiveAdapter,
     LiveQuote,
+    adapter_implements,
     coerce_positive_live_qty,
     live_quote_time_rule,
     validate_live_quote_prices,
@@ -385,10 +386,9 @@ async def _safe_used_margin(adapter: BaseLiveAdapter) -> float | None:
     margin) lands here too and fails closed the same way.
     """
     try:
-        method = getattr(adapter, "get_used_margin", None)
-        if not callable(method):
-            return None
-        value = await method()
+        value = await adapter.get_used_margin()
+    except NotImplementedError:
+        return None
     except Exception as exc:  # except-kind: money-decision
         logger.debug(
             "Used-margin lookup raised; treating it as unknown (refuse)",
@@ -411,13 +411,15 @@ def _adapter_qty_step(adapter: BaseLiveAdapter, symbol: str) -> float | None:
 
     Both real adapters expose it as ``exit_qty_step`` — the step is a property
     of the instrument, not of the order side. An adapter without one leaves
-    its own submit-time conversion to floor the clamped quantity.
+    its own submit-time conversion to floor the clamped quantity; an adapter
+    that claims the step but raises ``NotImplementedError`` anyway is a
+    contract violation and propagates (fails closed), never reads as
+    "unsupported".
     """
-    method = getattr(adapter, "exit_qty_step", None)
-    if not callable(method):
+    if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return None
     try:
-        step = float(method(symbol))
+        step = float(adapter.exit_qty_step(symbol))
     except (TypeError, ValueError, OverflowError):
         return None
     return step if math.isfinite(step) and step > 0 else None

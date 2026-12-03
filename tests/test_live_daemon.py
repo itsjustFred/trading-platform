@@ -10,10 +10,11 @@ import live_runner.daemon as daemon
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.runtime import current_runtime
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 @dataclass(slots=True)
-class _FailingAdapter:
+class _FailingAdapter(FakeLiveAdapter):
     connect_calls: int = 0
     disconnect_calls: int = 0
     demo: bool = True
@@ -27,7 +28,7 @@ class _FailingAdapter:
 
 
 @dataclass(slots=True)
-class _TrackingAdapter:
+class _TrackingAdapter(FakeLiveAdapter):
     disconnect_calls: int = 0
 
     async def disconnect(self) -> None:
@@ -81,6 +82,10 @@ def test_ensure_adapter_for_active_account_blocks_ctrader_terminal_auth(monkeypa
         connect_calls: int = 0
         disconnect_calls: int = 0
         demo: bool = True
+
+        @property
+        def is_demo(self) -> bool:
+            return self.demo is True
 
         async def connect(self) -> None:
             self.connect_calls += 1
@@ -510,7 +515,7 @@ def test_balance_polling_fans_out_across_accounts(monkeypatch) -> None:
 
     completions: list[str] = []
 
-    class _SlowAdapter:
+    class _SlowAdapter(FakeLiveAdapter):
         _connected = True
 
         async def get_balance(self):
@@ -521,7 +526,7 @@ def test_balance_polling_fans_out_across_accounts(monkeypatch) -> None:
         async def get_equity(self):
             return 100_000.0
 
-    class _FastAdapter:
+    class _FastAdapter(FakeLiveAdapter):
         _connected = True
 
         async def get_balance(self):
@@ -1028,7 +1033,7 @@ def test_retired_discord_warning_fires_once_per_deployment_per_process() -> None
     assert warned_ids == {str(d.id) for d in deployments}
 
 
-class _SpyAdapter:
+class _SpyAdapter(FakeLiveAdapter):
     """Records every broker-facing call the sync loop can make.
 
     The method names are the daemon's real mutation surface
@@ -1043,6 +1048,7 @@ class _SpyAdapter:
     supports_flatten = True
 
     def __init__(self) -> None:
+        super().__init__()
         self.mutations: list[str] = []
         self.listener_started = False
 

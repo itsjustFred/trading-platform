@@ -22,7 +22,9 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
 - `risk/` — position sizing and risk gating (`engine.py`, `live.py`,
   `models.py`, `config.py`) shared by backtest and live paths.
 - `live_runner/` — live trading: `daemon.py`, broker adapters
-  (`alpaca_adapter.py`, `ctrader_adapter.py`, `base_adapter.py`),
+  (`alpaca_adapter.py`, `ctrader_adapter.py`, `base_adapter.py`), the
+  per-broker adapter factories (`brokers/`; the static facts live in
+  `shared/broker_facts.py`),
   reconciliation/kill-switch/loss-breaker, `signal_sources/`, preflight.
   Semantics: `docs/live-risk-consistency.md`; ops:
   `docs/live-deploy-runbook.md`, `docs/live-go-live-checklist.md`.
@@ -88,6 +90,8 @@ wall-clock timeout.
 - Money-path decision records: `docs/cleanup-16d1-money-path-semantics.md`.
 - Reference-parity fixtures spec: `docs/reports/parity-reference-libraries.md`.
 - Grid/matrix backtest docs: `docs/backtest_grid.md`, `docs/backtest_matrix.md`.
+- Versioned backtest job specs and the shared `run_job` entry point:
+  `docs/backtest_job_spec.md` (`runner/job.py`).
 - Frontend↔backend contract: `frontend/src/api/client.ts` and `types.ts` mirror
   `viewer/main.py`/`viewer/core.py` — keep them in sync when fields change.
 - `trading-frontend.service` serves the built `frontend/dist` bundle, not the
