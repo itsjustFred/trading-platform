@@ -80,7 +80,7 @@ Handlers in files owned by open PRs #192, #271, #272, #274, #277, #313, #316, an
 | `live_runner/daemon.py::_create_adapter_for_account` | money decision (must fail closed) | yes — no adapter |
 | `live_runner/daemon.py::_create_adapter_for_account` | money decision (must fail closed) | yes — no adapter |
 | `live_runner/daemon.py::_disconnect_adapter` | loop survival (log and continue) | yes — disconnect cleanup |
-| `live_runner/daemon.py::sync_services_loop` | loop survival (log and continue) | yes — next tick retries |
+| `live_runner/daemon_supervisor.py::sync_services_loop` | loop survival (log and continue) | yes — next tick retries |
 | `live_runner/daemon.py::_poll_adapter_balance` | loop survival (log and continue) | yes — snapshot only, terminal auth handled |
 | `live_runner/daemon.py::_backfill_one` | money decision (must fail closed) | yes — stays unknown, next pass retries |
 | `live_runner/daemon.py::_enforce_stopped_deployments` | money decision (must fail closed) | yes — stamp owned by status transition |

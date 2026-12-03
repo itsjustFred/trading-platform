@@ -158,7 +158,7 @@ def _sqlite_uri_file_path(body: str) -> str:
 
 
 def sqlite_url_file(url: str) -> str:
-    """The file part of a SQLite URL: query string and fragment stripped, percent-decoding undone.
+    """The file part of a SQLite URL, resolved the way the driver resolves it.
 
     ``DATABASE_URL`` is handed straight to SQLAlchemy, which reads everything after the first
     ``?`` as driver options rather than as part of the filename, so
@@ -176,6 +176,11 @@ def sqlite_url_file(url: str) -> str:
     ``file://localhost/...`` is normalised away and ``mode=memory`` names an in-memory database,
     which has no file at all.
 
+    ``#`` follows the same rule as percent-encoding: it is verbatim everywhere the driver
+    receives it verbatim - a plain path ``sqlite:///db#x.db`` opens a file literally named
+    ``db#x.db`` - but inside a ``file:`` URI in ``uri=true`` mode SQLite treats it as a
+    fragment delimiter, so ``file:db#x.db`` names ``db``.
+
     Percent-decoding happens only where the driver itself decodes: inside a ``file:`` URI in
     ``uri=true`` mode, where SQLite unescapes ``%XX`` in the filename. A plain path - and the
     literal ``file:`` filename without URI mode - reaches ``sqlite3.connect`` verbatim, so
@@ -183,7 +188,6 @@ def sqlite_url_file(url: str) -> str:
     the encoding. Decoding it anyway would name a file the engine never opens.
     """
     head, _, query = url.partition("?")
-    head = head.partition("#")[0]
     raw_part = head.split("///", 1)[1] if "///" in head else ""
     params = parse_qsl(query.partition("#")[0], keep_blank_values=True)
     uri_mode = any(
@@ -198,7 +202,9 @@ def sqlite_url_file(url: str) -> str:
         ):
             # ``file:memdb1?mode=memory&cache=shared&uri=true`` is a named in-memory database.
             return ""
-        return unquote(_sqlite_uri_file_path(raw_part[len("file:") :]))
+        return unquote(
+            _sqlite_uri_file_path(raw_part[len("file:") :].partition("#")[0])
+        )
     return raw_part
 
 

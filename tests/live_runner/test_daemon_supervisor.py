@@ -488,6 +488,7 @@ class TestEngineParity:
         "url_template",
         [
             "sqlite:///{name}.db",
+            "sqlite+pysqlite:///{name}.db",
             "sqlite:///file:{name}.db?uri=true",
             "sqlite:///{name}.db?timeout=30",
         ],
@@ -552,3 +553,66 @@ class TestEngineParity:
             engine.dispose()
         assert (tmp_path / "my uri.db").is_file()
         assert database_file_for_url(url) == (tmp_path / "my uri.db").resolve()
+
+    def test_hash_is_part_of_a_plain_filename(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``#`` is not URL syntax to the SQLite driver: ``db#x.db`` is the
+        literal filename, so the lock must sit beside THAT file."""
+        from sqlalchemy import create_engine, text
+
+        from shared.database import database_file_for_url
+
+        monkeypatch.chdir(tmp_path)
+        url = "sqlite:///hash#frag.db"
+        engine = create_engine(url, connect_args={"check_same_thread": False})
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("CREATE TABLE t (x INTEGER)"))
+                conn.commit()
+        finally:
+            engine.dispose()
+        assert (tmp_path / "hash#frag.db").is_file()
+        assert database_file_for_url(url) == (tmp_path / "hash#frag.db").resolve()
+
+    def test_hash_truncates_a_file_uri_filename(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Inside a ``file:`` URI in ``uri=true`` mode SQLite treats ``#`` as a
+        fragment delimiter: ``file:hash#frag.db`` opens ``hash``."""
+        from sqlalchemy import create_engine, text
+
+        from shared.database import database_file_for_url
+
+        monkeypatch.chdir(tmp_path)
+        url = "sqlite:///file:hash#frag.db?uri=true"
+        engine = create_engine(url, connect_args={"check_same_thread": False})
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("CREATE TABLE t (x INTEGER)"))
+                conn.commit()
+        finally:
+            engine.dispose()
+        assert (tmp_path / "hash").is_file()
+        assert database_file_for_url(url) == (tmp_path / "hash").resolve()
+
+    def test_hash_is_verbatim_in_a_literal_file_prefix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without ``uri=true`` the ``file:`` prefix is part of the literal
+        filename, ``#`` included: the engine opens ``file:lit#x.db``."""
+        from sqlalchemy import create_engine, text
+
+        from shared.database import database_file_for_url
+
+        monkeypatch.chdir(tmp_path)
+        url = "sqlite:///file:lit#x.db"
+        engine = create_engine(url, connect_args={"check_same_thread": False})
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("CREATE TABLE t (x INTEGER)"))
+                conn.commit()
+        finally:
+            engine.dispose()
+        assert (tmp_path / "file:lit#x.db").is_file()
+        assert database_file_for_url(url) == (tmp_path / "file:lit#x.db").resolve()

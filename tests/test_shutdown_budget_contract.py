@@ -140,6 +140,35 @@ def test_the_cleanup_runs_as_many_bounded_phases_as_the_budget_counts(
     assert len(phases) == CLEANUP_PHASE_COUNT
 
 
+def test_the_named_phase_budgets_are_the_budget_the_code_counts() -> None:
+    """The named budgets ``run_daemon`` selects must sum to the documented worst case.
+
+    ``cleanup_timeout_seconds=None`` makes ``shutdown_cleanup`` take each
+    phase's budget from ``SHUTDOWN_PHASE_BUDGETS`` - the values the daemon
+    actually runs on. ``WORST_CASE_SHUTDOWN_SECONDS`` is computed from
+    ``CLEANUP_PHASE_COUNT * DEFAULT_CLEANUP_TIMEOUT_SECONDS``, so a phase
+    given its own budget (the documented next step) must move both numbers
+    together or systemd's ``TimeoutStopSec`` stops covering the shutdown.
+    """
+    budgets = dict(supervisor.SHUTDOWN_PHASE_BUDGETS)
+    assert [name for name, _ in supervisor.SHUTDOWN_PHASE_BUDGETS] == [
+        "cancel_loops",
+        "cancel_listeners",
+        "stop_scheduler",
+        "disconnect_adapters",
+        "close_archive",
+        "release_reactor",
+    ]
+    assert len(budgets) == CLEANUP_PHASE_COUNT
+    for name, budget in supervisor.SHUTDOWN_PHASE_BUDGETS:
+        assert budget == DEFAULT_CLEANUP_TIMEOUT_SECONDS, (
+            f"phase {name!r} has budget {budget} but the worst case counts "
+            f"{DEFAULT_CLEANUP_TIMEOUT_SECONDS} per phase; giving a phase its "
+            "own budget means updating WORST_CASE_SHUTDOWN_SECONDS too"
+        )
+    assert sum(budgets.values()) == CLEANUP_PHASE_COUNT * DEFAULT_CLEANUP_TIMEOUT_SECONDS
+
+
 def test_the_runbook_states_the_budget_the_code_actually_has() -> None:
     """The operator-facing figure has to be the same one the daemon runs on."""
     section = _runbook_section("Stopping the daemon")
