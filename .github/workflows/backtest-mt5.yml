@@ -144,12 +144,16 @@ jobs:
           uv run --no-sync --no-build python -m scripts.mt5_parity write-mt5-plan --parity $env:PARITY --out parity/mt5/mt5_plan.json
           uv run --no-sync --no-build python -m tools.mt5_ci.export_mt5_bars --plan parity/mt5/mt5_plan.json --data-root $env:DATA_ROOT --source $env:SOURCE --out-dir parity/mt5/data
 
+      # mt5setup.exe is a moving target: MetaQuotes ships new builds at the
+      # same URL. The cache pins whichever build was installed when the key
+      # was created; set the MT5_TERMINAL_BUILD repo variable to a build
+      # number to pin deliberately and invalidate the cache on upgrade.
       - name: Restore cached MT5 terminal
         id: terminal-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\mt5-terminal.zip
-          key: mt5-terminal-${{ runner.os }}-v2
+          key: mt5-terminal-${{ runner.os }}-v2-${{ vars.MT5_TERMINAL_BUILD }}
 
       - name: Install MT5 terminal
         if: steps.terminal-cache.outputs.cache-hit != 'true'

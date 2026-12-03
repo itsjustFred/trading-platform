@@ -95,7 +95,11 @@ def _match_tolerance(timeframe: str) -> float:
     are accepted because the window stays near one bar and the comparison
     is informational — it reports divergence, it does not gate on it.
     """
-    seconds = _TF_SECONDS.get(str(timeframe).upper(), 3600)
+    seconds = _TF_SECONDS.get(str(timeframe).upper())
+    if seconds is None:
+        # The manifests are written by our own plan; an unknown token means
+        # breakage, and silently widening the match window would hide it.
+        raise ParityCompareError(f"unknown run timeframe {timeframe!r}")
     return float(seconds + _MATCH_BUFFER_SECONDS)
 
 

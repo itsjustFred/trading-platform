@@ -261,3 +261,10 @@ def test_empty_mt5_export_is_breakage_not_a_crash(tmp_path: Path) -> None:
     assert len(payload["breakage"]) == 1
     assert payload["breakage"][0]["strategy"] == "demo"
     assert "Run breakage" in comment
+
+
+def test_match_tolerance_rejects_unknown_timeframe() -> None:
+    with pytest.raises(
+        parity_compare.ParityCompareError, match="unknown run timeframe"
+    ):
+        parity_compare._match_tolerance("BOGUS")
