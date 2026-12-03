@@ -1639,7 +1639,13 @@ async def prepare_exit_intent_order(
         # quantity) the refusal is an operator-visible ERROR alert; a
         # genuinely flat deployment's stray exit signal is the ordinary
         # nothing-to-close ignore.
-        claims_lot = bool(target_signal_id) or abs(ledger_qty) > 1e-9
+        # An unreadable (NaN) ledger quantity is not "flat": fail closed the
+        # same way a claimed lot does rather than ignore a maybe-open exit.
+        claims_lot = (
+            bool(target_signal_id)
+            or not math.isfinite(ledger_qty)
+            or abs(ledger_qty) > 1e-9
+        )
         if claims_lot:
             logger.error(
                 "ALERT: exit on a hedging account could not be pinned to the "

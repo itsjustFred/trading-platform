@@ -358,11 +358,7 @@ def test_adapter_without_market_data_fails_closed(tmp_path: Path) -> None:
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
     adapter = FakeAdapter(serve_bars=False)
 
-    asyncio.run(
-        runner.run_once(
-            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [_deployment()], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert adapter.calls == []
@@ -1093,11 +1089,7 @@ def test_max_open_per_symbol_two_allows_pyramid_entry(
     adapter = FakeAdapter()
     deployment = _deployment(settings={"internal_max_open_per_symbol": 2})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is not True
@@ -1122,11 +1114,7 @@ def test_max_open_per_symbol_cap_is_enforced(
     adapter = FakeAdapter()
     deployment = _deployment(settings={"internal_max_open_per_symbol": 2})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     # Only the exit goes out; the third lot is refused by the cap.
     assert len(sent) == 1
@@ -1195,11 +1183,7 @@ def test_max_open_per_symbol_above_engine_maximum_is_refused(
     adapter = FakeAdapter()
     deployment = _deployment(settings={"internal_max_open_per_symbol": 99})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert adapter.calls != []
@@ -1219,11 +1203,7 @@ def test_max_open_per_symbol_invalid_fails_closed(
     deployment = _deployment(settings={"internal_max_open_per_symbol": bad_cap})
     adapter = FakeAdapter()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -1527,11 +1507,7 @@ def test_strategy_parameters_are_refused_at_load(tmp_path: Path) -> None:
     deployment = _deployment(settings={"strategy_parameters": {"fast": 9}})
     adapter = FakeAdapter()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert adapter.calls == []
@@ -1697,11 +1673,7 @@ def test_working_unfilled_entry_counts_against_cap(
     adapter.working_ids = {"bo-1"}
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert seen_working == [{"bo-1"}]
     assert sent == []
@@ -1735,11 +1707,7 @@ def test_dead_unfilled_entry_does_not_block_reentry(
     adapter.working_ids = set()
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert seen_working == [set()]
     assert len(sent) == 1
@@ -1778,11 +1746,7 @@ def test_filled_but_unbooked_entry_counts_via_broker_position(
     adapter.positions = [{"symbol": "AAPL", "qty": 5.0}]
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert seen_held == [{"AAPL"}]
     assert sent == []
@@ -1828,11 +1792,7 @@ def test_non_dict_position_row_disables_entries(
     adapter.positions = [{"symbol": "AAPL", "qty": 1.0}, "not-a-dict"]
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -1863,11 +1823,7 @@ def test_none_positions_disable_entries(
     adapter.get_positions = _none_positions
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -1895,11 +1851,7 @@ def test_unreadable_positions_disable_entries_but_exits_flow(
     adapter.positions_error = RuntimeError("positions endpoint down")
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -1940,11 +1892,7 @@ def test_unreadable_unfilled_refs_still_evaluates_exits_and_later_deployments(
     runner = _runner(submit, path=path, module=_module_with(_exit_and_entry_strategy))
     adapter = FakeAdapter()
 
-    asyncio.run(
-        runner.run_once(
-            [first, second], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [first, second], adapter, BASE + timedelta(seconds=70))
 
     first_signals = [signal for dep_id, signal in sent if dep_id == str(first.id)]
     second_signals = [signal for dep_id, signal in sent if dep_id == str(second.id)]
@@ -1975,11 +1923,7 @@ def test_unreadable_working_orders_disable_entries_but_exits_flow(
     adapter = FakeAdapter()  # working_ids=None -> working_order_ids raises
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -2231,13 +2175,7 @@ def _run_exit_with_entry_refs(
     runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
     deployment = _deployment()
     with caplog.at_level(logging.ERROR):
-        asyncio.run(
-            runner.run_once(
-                [deployment],
-                {"acct-1": adapter},
-                now=BASE + timedelta(seconds=70),
-            )
-        )
+        _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
     return sent, deployment
 
 
@@ -3013,6 +2951,16 @@ def _lot_map_grace_clock(runner: InternalStrategyRunner) -> list[float]:
     return now
 
 
+def _guard_pass(
+    runner: InternalStrategyRunner,
+    deployments: list[LiveDeploymentConfig],
+    adapter: Any,
+    now: datetime,
+) -> None:
+    """One ``run_once`` over the acct-1 adapter rig the guard tests share."""
+    asyncio.run(runner.run_once(deployments, {"acct-1": adapter}, now=now))
+
+
 def test_lot_position_map_mismatch_disables_entries_and_flags_reconciliation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3035,21 +2983,13 @@ def test_lot_position_map_mismatch_disables_entries_and_flags_reconciliation(
     # entry-b resolves to no open position: proven mismatch.
     adapter = _PositionMappingAdapter(mapping={"entry-a": 101})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert flags == []
 
     now[0] += 60.0
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=85)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=85))
 
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
@@ -3075,11 +3015,7 @@ def test_lot_position_map_consistent_book_keeps_entries_open(
         mapping={"entry-a": 101, "entry-b": 102}
     )
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].symbol == "N2"
@@ -3106,20 +3042,12 @@ def test_lot_position_map_duplicate_position_is_a_mismatch(
         mapping={"entry-a": 101, "entry-b": 101}
     )
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
     assert sent == []
     assert flags == []
 
     now[0] += 60.0
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=85)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=85))
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
@@ -3142,11 +3070,7 @@ def test_lot_position_map_unreadable_fails_closed_without_flag(
         resolver_error=RuntimeError("order list unreadable")
     )
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert flags == []
@@ -3167,11 +3091,7 @@ def test_lot_position_map_skipped_for_single_lot_symbols(
     )
     adapter = _PositionMappingAdapter(mapping={})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert adapter.resolver_calls == []
     assert len(sent) == 1
@@ -3228,25 +3148,13 @@ def test_hedged_shared_symbol_single_lot_map_is_guarded(
     # entry-a resolves to no open position: proven mismatch.
     adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
 
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=70),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert flags == []
 
     now[0] += 60.0
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=85),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=85))
 
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
@@ -3269,13 +3177,7 @@ def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
     now = _lot_map_grace_clock(runner)
     adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
 
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=70),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
     assert sent == []
     assert flags == []
 
@@ -3285,13 +3187,7 @@ def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
     adapter._mapping = {"entry-a": 55}
     adapter.frame = _bars(last_open=BASE + timedelta(seconds=60))
     now[0] += 30.0
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=130),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=130))
     assert flags == []
     assert len(sent) == 1
     assert sent[0][1].symbol == "N1"
@@ -3299,23 +3195,11 @@ def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
     # A fresh mismatch must earn the whole grace again.
     adapter._mapping = {}
     now[0] += 30.0
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=145),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=145))
     assert flags == []
 
     now[0] += 60.0
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=160),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=160))
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
 
@@ -3331,13 +3215,7 @@ def test_hedged_unshared_symbol_single_lot_map_is_not_guarded(
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
     adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
 
-    asyncio.run(
-        runner.run_once(
-            [deployment_a],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=70),
-        )
-    )
+    _guard_pass(runner, [deployment_a], adapter, BASE + timedelta(seconds=70))
 
     assert adapter.resolver_calls == []
     assert flags == []
@@ -3381,13 +3259,7 @@ def test_netted_shared_symbol_single_lot_map_is_not_guarded(
         mapping={"entry-x": 55, "entry-y": 56}, acct_type="netted"
     )
 
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=70),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
 
     # The guard ran - it resolved N2's lots - and never touched N1's.
     assert adapter.resolver_calls == [("N2", "entry-x"), ("N2", "entry-y")]
@@ -3411,13 +3283,7 @@ def test_stopped_enforced_deployment_is_not_a_shared_symbol_sibling(
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
     adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
 
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=70),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
 
     assert adapter.resolver_calls == []
     assert flags == []
@@ -3439,25 +3305,13 @@ def test_stopped_unenforced_deployment_is_a_shared_symbol_sibling(
     now = _lot_map_grace_clock(runner)
     adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
 
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=70),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert flags == []
 
     now[0] += 60.0
-    asyncio.run(
-        runner.run_once(
-            [deployment_a, deployment_b],
-            {"acct-1": adapter},
-            now=BASE + timedelta(seconds=85),
-        )
-    )
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=85))
 
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
