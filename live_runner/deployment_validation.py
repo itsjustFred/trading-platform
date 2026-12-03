@@ -101,9 +101,11 @@ def validate_deployment(
         timeframe=deployment.signal_timeframe,
     )
     # No status check here: ``LiveDeploymentConfig.status`` is a ``Literal``
-    # the model already enforces, so a bad status cannot reach this function.
-    # The one defensive copy lives at the write boundary,
-    # ``shared.database._validate_deployment_write_rules``.
+    # the model enforces on construction for every path that builds one
+    # (YAML parse, stored-row rehydration, API payloads), so a bad status
+    # cannot reach this function. The write boundary,
+    # ``shared.database._validate_deployment_write_rules``, keeps one
+    # defensive copy for rows assembled without the model.
     if not normalize_symbols(deployment.symbols):
         raise ValueError(
             f"Live deployment '{deployment.strategy_name}' has no symbols configured"

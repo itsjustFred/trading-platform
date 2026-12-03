@@ -109,8 +109,10 @@ the daemon's stored-row load (`live_runner/daemon.py::_load_db_accounts_and_depl
 A deployment that fails is refused at create, re-point and YAML load with the rule's reason. The
 YAML load validates the **whole file**: one invalid deployment — including an `account_id` the
 file's own `accounts:` list does not define — refuses the entire config parse and fails the
-preflight for every deployment in it, not just the bad one. (Before G05 an unknown `account_id`
-was only a warning there.)
+preflight for every deployment in it, not just the bad one. Migration note: every `account_id` a
+deployment references must be declared in the file's own `accounts:` list — a config that relied on
+runtime account discovery now fails to parse. (Before G05 an unknown `account_id` was only a
+warning there.)
 
 A **stored** row that fails is different: the daemon never drops it. Quarantine keeps it in
 `deployment_snapshot`, the STOP/PAUSE enforcement sets and the adapter-retention sets exactly as
