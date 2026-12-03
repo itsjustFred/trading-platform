@@ -5671,10 +5671,9 @@ def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol() -> None:
 
 
 def test_cancel_orders_never_touches_position_protections() -> None:
-    """A ref colliding with an attached SL/TP protection must not cancel it:
-    protections are not in the cancellable order-type set at all. The match
-    is still reported ``unknown`` - a working order a ref names cannot be
-    silently skipped while it may still fill."""
+    """A ref colliding with an attached SL/TP protection must not cancel it
+    and must not report it either: protections are position risk controls,
+    never a ref target - the orphaned-protection sweep owns them."""
     adapter, cancelled = _cancel_test_adapter(
         [
             _book_order(7, order_type=5, client_order_id="entry-sig"),
@@ -5686,8 +5685,8 @@ def test_cancel_orders_never_touches_position_protections() -> None:
 
     assert cancelled == []
     assert outcome.completed == 0
-    assert outcome.unknown == ("order:7",)
-    assert outcome.complete is False
+    assert outcome.unknown == ()
+    assert outcome.complete is True
 
 
 def test_cancel_orders_reports_a_matched_working_market_order() -> None:

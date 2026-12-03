@@ -6278,10 +6278,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         accepted-but-may-fill cancel state - a cancel is confirmed by its
         execution event and an unclassifiable answer is ``unknown`` - so
         ``pending_cancel`` is always empty here. A ref that resolves to a
-        *working* order outside the cancellable set (a MARKET entry whose
-        partial fill still rests, or a protection leg on an id collision) is
+        *working* order outside the cancellable set other than an attached
+        protection (a MARKET entry whose partial fill still rests) is
         reported ``unknown`` rather than skipped: it can still fill, so the
-        outcome must not read complete.
+        outcome must not read complete. ``STOP_LOSS_TAKE_PROFIT`` legs are
+        skipped outright - they are position protection, never a ref target,
+        and the orphaned-protection sweep owns them.
         """
         wanted_symbol = str(symbol or "").strip().upper()
         refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}
@@ -6313,10 +6315,16 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             except (TypeError, ValueError):
                 order_type = 0
             if order_type not in cancellable:
-                # A named ref resolved to a working order this sweep may not
-                # cancel - a MARKET entry whose partial fill still rests, or
-                # a protection leg on a freak id collision. It can still
-                # fill, so the outcome must not read complete (#422).
+                if order_type == int(
+                    self._ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT
+                ):
+                    # An attached position protection is never a ref target -
+                    # the orphaned-protection sweep owns it, and reporting it
+                    # here would block the stamp on every shared account.
+                    continue
+                # Any other working order a ref names but the sweep may not
+                # cancel - a MARKET entry whose partial fill still rests -
+                # can still fill, so the outcome must not read complete.
                 unknown.append(
                     f"order:{order_id if order_id is not None else client_order_id}"
                 )
