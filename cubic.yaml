@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://cubic.dev/schema/cubic-repository-config.schema.json
+
+version: 1
+
+reviews:
+  # Third-party MT5 sources and parity fixtures under strategies/ are large
+  # vendored trees that would exhaust cubic's reviewed-line limit; the Python
+  # strategy code itself stays under review.
+  ignore:
+    files:
+      - 'strategies/**/mt5/**'
+      - 'strategies/**/reference/**'
