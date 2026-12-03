@@ -8,8 +8,11 @@ Actions (#470, #477).
 Implementation: `runner/job.py` (`JobSpec`, `expand_jobs`, `run_job`,
 `run_jobs`, `load_spec`, `manifest_sha256`, `verify_manifest_pin`).
 
-Every engine `BacktestConfig` — this entry point's and the legacy callers'
-(`runner.cli run`, the grid/matrix/walk-forward/optimizer cell runners) — is
+Every engine `BacktestConfig` — this entry point's, the legacy callers'
+(`runner.cli run`, the grid/matrix/walk-forward/optimizer cell runners) and
+the `scripts/` backtest utilities (`engine_equivalence`,
+`regenerate_backtests`, `overnight_strategy_discovery`,
+`intraday_volatility_breakout_audit/run_native_window`) — is
 built through the one shared request→config builder,
 `runner/run_request.py` (`EngineRunRequest`, `build_backtest_config`,
 `build_engine_run`), so "spec/request → engine config" has a single

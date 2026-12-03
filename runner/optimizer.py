@@ -2187,9 +2187,9 @@ def _runtime_config_from_base_result(result: BacktestResult) -> dict[str, Any]:
     signal_exit_fill = value("signal_exit_fill", LEGACY_SIGNAL_EXIT_FILL)
     if not isinstance(signal_exit_fill, str) or not signal_exit_fill.strip():
         raise ValueError(
-            "Base backtest records an empty signal_exit_fill runtime value; "
-            "its exit-fill model cannot be determined, so optimization "
-            "cannot safely reuse it. Rerun the base backtest."
+            "Base backtest records an empty or non-string signal_exit_fill "
+            "runtime value; its exit-fill model cannot be determined, so "
+            "optimization cannot safely reuse it. Rerun the base backtest."
         )
 
     return {
