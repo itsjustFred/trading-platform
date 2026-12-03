@@ -4793,6 +4793,7 @@ async def _enforce_one_stopped_deployment_scoped(
         flattened=flattened,
         cancel_error=cancel_error,
         orphan_sweep=orphan_sweep,
+        scoped=True,
     )
 
 
@@ -4842,14 +4843,17 @@ async def _sweep_orphans_and_stamp(
     flattened: ControlOutcome,
     cancel_error: Exception | None,
     orphan_sweep: tuple[ControlOutcome | None, bool] | None = None,
+    scoped: bool = False,
 ) -> bool:
     """Orphaned-protection sweep and stamp gates shared by both STOPPED paths.
 
     ``cancelled``/``flattened`` are the caller's sweep outcomes - account-wide
     for a lone deployment, this deployment's own for the scoped shared-account
     sweep. ``orphan_sweep`` is a ``(outcome, unsupported)`` pair the scoped
-    path already ran on an earlier exit path; ``None`` sweeps here. Returns
-    ``True`` only when the deployment was stamped as enforced.
+    path already ran on an earlier exit path; ``None`` sweeps here. ``scoped``
+    marks the shared-account sweep so the stamp log does not read as "the
+    account is flat". Returns ``True`` only when the deployment was stamped
+    as enforced.
     """
     deployment_id = str(deployment.id)
     if orphan_sweep is None:
@@ -4965,11 +4969,17 @@ async def _sweep_orphans_and_stamp(
         )
         return False
     logger.warning(
-        "Enforced STOPPED deployment: orders cancelled and positions flattened",
+        (
+            "Enforced STOPPED deployment on a shared account: its own orders "
+            "cancelled and positions flattened (siblings untouched)"
+            if scoped
+            else "Enforced STOPPED deployment: orders cancelled and positions flattened"
+        ),
         extra={
             "data": {
                 "deployment_id": deployment_id,
                 "account_id": deployment.account_id,
+                "scoped": scoped,
                 "cancelled": cancelled.describe(),
                 "flattened": flattened.describe(),
             }

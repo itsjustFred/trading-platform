@@ -6763,6 +6763,24 @@ def test_close_positions_skips_ids_that_are_already_flat() -> None:
     assert [req.positionId for req in sent] == [10]
 
 
+def test_close_positions_drops_closed_ids_from_the_book_maps() -> None:
+    """After a scoped close the position caches must not still advertise the
+    closed ids as open - a sibling's exit resolver reads them."""
+    adapter, _ = _close_positions_adapter(
+        [_open_position(position_id=10, volume=5000)]
+    )
+    adapter._position_ids_by_symbol = {"EURUSD": (10, 11)}
+    adapter._position_volumes = {10: 5000, 11: 6000}
+    adapter._position_orders_cache[10] = (0.0, object(), 5000)
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.complete
+    assert adapter._position_ids_by_symbol == {"EURUSD": (11,)}
+    assert adapter._position_volumes == {11: 6000}
+    assert 10 not in adapter._position_orders_cache
+
+
 def test_close_positions_reports_unusable_ids_as_unidentified() -> None:
     adapter, sent = _close_positions_adapter([_open_position(position_id=10)])
 

@@ -6570,6 +6570,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             if position_id is not None:
                 open_by_id[position_id] = position
         closed = 0
+        closed_ids: set[int] = set()
         failed: list[str] = []
         unknown: list[str] = []
         for position_id in sorted(wanted):
@@ -6582,12 +6583,26 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             bucket, label = await self._close_position_proto(position)
             if bucket == "closed":
                 closed += 1
+                closed_ids.add(position_id)
             elif bucket == "unidentified":
                 unidentified.append(label)
             elif bucket == "failed":
                 failed.append(label)
             else:
                 unknown.append(label)
+        if closed_ids:
+            # The book maps were last refreshed from the pre-close snapshot;
+            # drop the closed ids so a sibling's exit resolver cannot pin a
+            # close to a position that no longer exists.
+            for position_id in closed_ids:
+                self._position_orders_cache.pop(position_id, None)
+                self._position_volumes.pop(position_id, None)
+            for symbol, ids in list(self._position_ids_by_symbol.items()):
+                remaining = tuple(i for i in ids if i not in closed_ids)
+                if remaining:
+                    self._position_ids_by_symbol[symbol] = remaining
+                else:
+                    del self._position_ids_by_symbol[symbol]
         return ControlOutcome(
             completed=closed,
             unidentified=tuple(unidentified),

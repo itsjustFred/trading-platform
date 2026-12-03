@@ -338,6 +338,39 @@ def test_netted_shared_account_refuses_once_per_episode(
     assert "not proven hedged" in errors[0].data["reason"]
 
 
+def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
+    isolated_db_sandbox, caplog
+) -> None:
+    """Leaving STOPPED ends the episode: a later stop alerts again."""
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    adapter = _ScopedAdapter(account_kind="netted")
+
+    def _set_status(status: str) -> None:
+        with database.get_session() as session:
+            row = session.get(database.LiveDeploymentModel, DEPLOYMENT_ID)
+            assert row is not None
+            row.status = status
+            session.commit()
+
+    with caplog.at_level("WARNING"):
+        _enforce_shared(database, adapter)  # episode 1: one ERROR
+        _set_status("ACTIVE")
+        _enforce_shared(database, adapter)  # leaves STOPPED: state dropped
+        _set_status("STOPPED")
+        _enforce_shared(database, adapter)  # episode 2: fresh ERROR
+
+    assert adapter.calls == []
+    errors = [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and record.data.get("alert") == "stopped_shared_account_refused"
+    ]
+    assert len(errors) == 2
+
+
 def test_unproven_account_type_refuses_the_same_way(
     isolated_db_sandbox, caplog
 ) -> None:
