@@ -20,10 +20,10 @@ class FakeLiveAdapter(BaseLiveAdapter):
     Every optional capability inherits the base default: unsupported methods
     raise ``NotImplementedError``, ``account_type`` returns ``None`` and
     ``supports_market_data_timeframe`` returns ``True`` (the pre-interface
-    probe treated a missing serves-flag as "serves everything") — including
-    ``disconnect``, which callers map ``NotImplementedError`` to "already
-    disconnected". ``get_balance`` returns ``(balance, equity)`` from the
-    constructor.
+    probe treated a missing serves-flag as "serves everything"). ``disconnect``
+    reads as "already disconnected" through the inherited default, while an
+    override raising ``NotImplementedError`` counts as a failed disconnect.
+    ``get_balance`` returns ``(balance, equity)`` from the constructor.
     """
 
     def __init__(self, balance: float = 0.0, equity: float | None = None) -> None:

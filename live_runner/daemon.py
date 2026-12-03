@@ -48,7 +48,6 @@ from live_runner.accounts_env import (
 from live_runner.accounts_env import (
     resolve_path as resolve_accounts_env_path,
 )
-from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     EXIT_REPROTECTION_METADATA_KEY,
@@ -67,13 +66,14 @@ from live_runner.base_adapter import (
     is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
     live_quote_time_rule,
     order_not_submitted,
+    read_adapter_qty_tolerance,
     validate_live_quote_prices,
 )
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
-from live_runner.ctrader_adapter import CTraderAuthTerminalError, CTraderLiveAdapter
+from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
     RETIRED_DISCORD_SIGNAL_SOURCE,
@@ -348,25 +348,16 @@ def _adapter_is_demo(adapter: BaseLiveAdapter) -> bool:
     """Whether this adapter provably routes to a demo/paper account.
 
     Fail closed on every uncertainty: an unknown adapter type, a missing flag,
-    or a flag that is not literally ``True`` is not demo. cTrader calls it
-    ``demo`` and Alpaca ``paper``.
+    or a flag that is not literally ``True`` is not demo. The adapter's own
+    ``is_demo`` property resolves the flag through the broker registry
+    (Alpaca ``paper``, cTrader ``demo``).
 
     Deliberately reads the adapter and not ``LiveAccountConfig.is_demo``: the
     account row's flag is not populated by ``ensure_live_account``, so gating on
     it would reject every account. The adapter is also the object that actually
     sends orders, so its own flag is the closer one to the risk.
     """
-    if isinstance(adapter, AlpacaLiveAdapter):
-        return getattr(adapter, "paper", None) is True
-    if isinstance(adapter, CTraderLiveAdapter):
-        return getattr(adapter, "demo", None) is True
-    # Unknown adapter types still have to prove it, so a double or a future
-    # adapter cannot slip through by being unrecognised. Only a literal True on
-    # either documented flag counts.
-    return (
-        getattr(adapter, "demo", None) is True
-        or getattr(adapter, "paper", None) is True
-    )
+    return adapter.is_demo is True
 
 
 def _trailing_eligible_adapters(
@@ -1153,16 +1144,16 @@ def _position_qty_tolerance(adapter: BaseLiveAdapter, symbol: str) -> float:
     An adapter that cannot say (no method, an error, a nonsensical value) gets
     the strict default: an unknown precision must never widen the match.
     """
-    try:
-        raw = adapter.position_qty_tolerance(symbol)
-    except NotImplementedError:
+    read = read_adapter_qty_tolerance(adapter, symbol)
+    if read.status == "unsupported":
         return DEFAULT_QTY_TOLERANCE
-    except Exception as exc:  # except-kind: money-decision
+    if read.status == "error":
         logger.warning(
             "Could not read the instrument quantity precision; using the strict default",
-            extra={"data": {"symbol": symbol, "error": str(exc)}},
+            extra={"data": {"symbol": symbol, "error": str(read.error)}},
         )
         return DEFAULT_QTY_TOLERANCE
+    raw = read.raw
     tolerance = usable_qty_tolerance(raw)
     if tolerance == DEFAULT_QTY_TOLERANCE and raw != DEFAULT_QTY_TOLERANCE:
         logger.warning(
@@ -1179,13 +1170,15 @@ def _round_exit_qty_to_adapter_step(
     """``qty`` floored to the adapter's exit quantity step for ``symbol``.
 
     An adapter that names no step is left to its own conversion (both real
-    adapters name one and floor exits again themselves). Raises
+    adapters name one and floor exits again themselves). An adapter that
+    claims the step but cannot report it — a contract violation, not
+    "unsupported" — propagates its ``NotImplementedError`` so the exit is
+    refused rather than submitted unrounded. Raises
     :class:`ExitBelowStepError` when less than one step remains.
     """
-    try:
-        step = float(adapter.exit_qty_step(symbol))
-    except NotImplementedError:
+    if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return float(qty)
+    step = float(adapter.exit_qty_step(symbol))
     rounded = floor_qty_to_step(qty, step)
     if rounded <= 0.0:
         raise ExitBelowStepError(
@@ -1475,7 +1468,7 @@ async def prepare_exit_intent_order(
     # is what this order may take, and on a hedging broker the order is pinned
     # to the position that entry opened.
     target_signal_id = str(metadata.get("exit_target_signal_id") or "").strip()
-    if not adapter_implements(adapter, "get_positions"):
+    if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
         raise ValueError("Exit signal requires a broker adapter with get_positions support")
     # One exit at a time per deployment, symbol and lot: a second exit sized
     # while the first is still working would size off a ledger without its
@@ -1895,12 +1888,9 @@ async def _broker_exposure_estimate(
     states no readable quantity (#263): an unknown row must not be read as
     flat, so the caller cannot size an entry against it.
     """
-    open_positions_count: int | None = None
-    broker_exposure = 0.0
-    try:
-        positions = await adapter.get_positions()
-    except NotImplementedError:
+    if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
         return None, 0.0
+    positions = await adapter.get_positions()
     open_positions_count = _count_open_broker_positions(positions)
     # Conservative estimate: each open position was sized at max_risk_per_trade.
     risk_config = _risk_config_for_deployment(deployment)
@@ -3351,12 +3341,12 @@ async def _disconnect_adapter(
     path only wants the log, while the shutdown counts it as a failed phase (a
     session that did not close is not a clean stop).
     """
+    if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
+        return True
     try:
         result = adapter.disconnect()
         if inspect.isawaitable(result):
             await result
-    except NotImplementedError:
-        return True
     except Exception as exc:  # except-kind: loop-survival
         logger.warning(
             "Adapter disconnect failed",
