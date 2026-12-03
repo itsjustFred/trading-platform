@@ -18,16 +18,15 @@ import pandas as pd
 from data_tools.auto_download import is_us_equity_holiday
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import (
-    BacktestConfig,
     EngineAdapter,
     resolve_legacy_max_position_kwarg,
     resolve_strategy_parameters,
 )
-from runner.engines.contract import default_signal_exit_fill_for_engine
 from runner.portfolio_optimizer import (
     MIN_OOS_DAILY_OBSERVATIONS,
     optimize_portfolio_allocation,
 )
+from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from shared.atomic_io import write_text_atomically
@@ -140,22 +139,28 @@ def _run_fold_backtest(
     data_dir: str,
     parameters: dict[str, Any],
 ) -> dict[str, Any]:
-    config = BacktestConfig(
-        strategy_name=strategy_name,
-        symbols=symbols,
-        timeframe=timeframe,
-        start_date=start,
-        end_date=end,
-        initial_capital=capital,
-        risk_per_trade_pct=risk_pct,
-        max_position_exposure_pct=max_position_exposure_pct,
-        max_leverage=max_leverage,
-        modeling_resolution=modeling_resolution,
-        data_dir=data_dir,
-        parameters=parameters,
-        # Frozen engines refuse next_open; declare the legacy close fill they
-        # simulate so the persisted meta stays truthful.
-        signal_exit_fill=default_signal_exit_fill_for_engine(getattr(engine, "name", "")),
+    # Shared request->config builder (#556); ``signal_exit_fill`` stays unset
+    # so the builder declares the engine default — the legacy close fill on
+    # the frozen engines, next_open on native — same as the inline
+    # construction did.
+    config = build_backtest_config(
+        EngineRunRequest(
+            engine_name=str(getattr(engine, "name", "") or "native"),
+            strategy_path=strategy,
+            strategy_name=strategy_name,
+            symbols=tuple(symbols),
+            timeframe=timeframe,
+            start_date=start,
+            end_date=end,
+            initial_capital=capital,
+            risk_per_trade_pct=risk_pct,
+            max_position_exposure_pct=max_position_exposure_pct,
+            max_leverage=max_leverage,
+            modeling_resolution=modeling_resolution,
+            data_dir=data_dir,
+            parameters=parameters,
+        ),
+        engine=engine,
     )
     errors = engine.validate_config(config)
     if errors:

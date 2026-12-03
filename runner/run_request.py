@@ -1,0 +1,122 @@
+"""One definition of "run request -> engine + ``BacktestConfig``" (#556).
+
+Every platform backtest entry point — ``runner.job.run_job``,
+``runner.cli cmd_run``, the grid/matrix/walk-forward/optimizer cell runners —
+used to hand-assemble a ``BacktestConfig`` inline, which is how the same
+knob came to mean different things in different places. This module is the
+single builder they all share; ``run_job`` builds its config through it too,
+so the spec path and every legacy path resolve identical engine configs for
+identical inputs.
+
+``EngineRunRequest`` is deliberately a flat bag of already-resolved values:
+parameter resolution (``resolve_strategy_parameters`` plus the declared
+cost model) stays with each caller because the merge order differs (the CLI
+lays fee/slippage params over strategy defaults; a job spec does the same
+through ``runner.job._engine_parameters``). What is shared is everything
+downstream of that: engine selection, the ``signal_exit_fill`` default, and
+the ``BacktestConfig`` field mapping.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+from runner.engines.base import BacktestConfig, EngineAdapter
+from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.engines.registry import get_engine
+
+
+@dataclass(frozen=True)
+class EngineRunRequest:
+    """Everything needed to build one engine ``BacktestConfig``.
+
+    ``modeling_resolution`` defaults to the ``BacktestConfig`` default
+    (``"main_timeframe"``) so callers that historically omitted the field —
+    ``runner.grid_tester`` and ``runner.backtest_matrix`` — keep their exact
+    semantics when they adopt the builder. ``signal_exit_fill=None`` means
+    "the engine's declared default" (``next_open`` on native, the legacy
+    ``close`` on the frozen engines), resolved against the *adapter's* name
+    exactly like the inline call sites did.
+    """
+
+    engine_name: str = "native"
+    #: Path handed to ``engine.run`` — may be a registry slug's resolved file
+    #: or an explicit ``.py`` path; the builder does not police it.
+    strategy_path: str = ""
+    #: ``BacktestConfig.strategy_name`` — the display/meta name, which is NOT
+    #: always the same string as ``strategy_path`` (slug vs file stem vs
+    #: ``--name`` override).
+    strategy_name: str = ""
+    symbols: tuple[str, ...] = ()
+    timeframe: str = ""
+    start_date: str = ""
+    end_date: str = ""
+    initial_capital: float = 100_000.0
+    risk_per_trade_pct: float | None = None
+    max_position_exposure_pct: float | None = None
+    max_leverage: float | None = None
+    modeling_resolution: str = "main_timeframe"
+    signal_exit_fill: str | None = None
+    allow_fallback_stop: bool = True
+    reject_missing_stop: bool = False
+    require_explicit_column_roles: bool = False
+    fixed_risk_max_total_exposure: float | None = None
+    fixed_risk_max_positions: int | None = None
+    warmup_start: str = ""
+    data_dir: str = ""
+    data_source: str = ""
+    parameters: Mapping[str, Any] = field(default_factory=dict)
+
+
+def build_backtest_config(
+    request: EngineRunRequest, *, engine: EngineAdapter | None = None
+) -> BacktestConfig:
+    """Build the ``BacktestConfig`` for ``request``.
+
+    ``engine`` may be supplied when the caller already resolved it (the grid
+    and walk-forward runners hold the adapter); otherwise it is looked up by
+    ``request.engine_name`` — which is also what decides the
+    ``signal_exit_fill`` default.
+    """
+    if engine is None:
+        engine = get_engine(request.engine_name)
+    # The fill default keys off the engine's declared name; test doubles and
+    # exotic adapters may not expose ``.name``, so fall back to the requested
+    # engine name — the same ``getattr(engine, "name", "")`` tolerance the
+    # grid/matrix cell runners had inline.
+    engine_label = str(getattr(engine, "name", "") or request.engine_name or "")
+    signal_exit_fill = (
+        str(request.signal_exit_fill or "").strip().lower()
+        or default_signal_exit_fill_for_engine(engine_label)
+    )
+    return BacktestConfig(
+        strategy_name=request.strategy_name,
+        symbols=list(request.symbols),
+        timeframe=request.timeframe,
+        start_date=request.start_date,
+        end_date=request.end_date,
+        initial_capital=request.initial_capital,
+        risk_per_trade_pct=request.risk_per_trade_pct,
+        max_position_exposure_pct=request.max_position_exposure_pct,
+        max_leverage=request.max_leverage,
+        modeling_resolution=request.modeling_resolution,
+        signal_exit_fill=signal_exit_fill,
+        allow_fallback_stop=request.allow_fallback_stop,
+        reject_missing_stop=request.reject_missing_stop,
+        require_explicit_column_roles=request.require_explicit_column_roles,
+        fixed_risk_max_total_exposure=request.fixed_risk_max_total_exposure,
+        fixed_risk_max_positions=request.fixed_risk_max_positions,
+        warmup_start=request.warmup_start,
+        data_dir=request.data_dir,
+        data_source=request.data_source,
+        parameters=dict(request.parameters),
+    )
+
+
+def build_engine_run(
+    request: EngineRunRequest,
+) -> tuple[EngineAdapter, BacktestConfig]:
+    """Resolve the engine adapter and build its ``BacktestConfig``."""
+    engine = get_engine(request.engine_name)
+    return engine, build_backtest_config(request, engine=engine)
