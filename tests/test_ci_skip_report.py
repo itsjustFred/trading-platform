@@ -1036,6 +1036,28 @@ def test_main_exits_zero_when_only_dataset_gated_money_path_skips(
     assert main([str(path)]) == 0
 
 
+def test_main_also_money_path_flags_scoped_module(tmp_path: Path) -> None:
+    """``--also-money-path`` extends the gate for one invocation only."""
+    path = _write(
+        tmp_path,
+        "junit.xml",
+        [("tests.strategies.test_native_goldens", "test_x", "no dataset")],
+    )
+    # Not money-path by default: the same skip passes without the flag —
+    # ci.yml runs this module without a dataset and must stay green.
+    assert main([str(path)]) == 0
+    assert (
+        main(
+            [
+                "--also-money-path",
+                r"(?:^|\.)test_native_goldens(?:\.|$)",
+                str(path),
+            ]
+        )
+        == 1
+    )
+
+
 def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None:
     """A missing JUnit file must not pass silently: no report, no verdict."""
     assert main([str(tmp_path / "absent.xml")]) == 2

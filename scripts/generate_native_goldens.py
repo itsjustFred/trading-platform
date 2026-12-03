@@ -157,6 +157,12 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
             path,
             "expected.stats.total_trades must equal len(expected.trades)",
         )
+    if slc["sha256"] != "0" * 64 and not trades:
+        _fail(
+            path,
+            "expected.trades must be non-empty: only an ungenerated seed "
+            "(all-zero slice.sha256) may pin zero trades",
+        )
 
     _validate_regenerated_block(golden, path)
     return golden

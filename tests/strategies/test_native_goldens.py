@@ -67,6 +67,60 @@ def test_data_root_fails_under_fail_on_missing_data(
         _data_root()
 
 
+def _require_golden_coverage(golden: dict) -> None:
+    """Enforce the golden's dataset window through the strategies gate.
+
+    Runs even when ``TP_TEST_OHLCV_DIR`` is set: under
+    ``FAIL_ON_MISSING_DATA=1`` a synced-but-missing dataset must fail,
+    not skip — a skip would silently unpin that golden.
+    """
+    import conftest as strategies_gate
+
+    job = golden["job"]
+    strategies_gate._require_ohlcv_coverage(
+        job["symbols"][0],
+        job["timeframes"][0],
+        job["range"]["from"],
+        job["range"]["to"],
+    )
+
+
+def test_golden_coverage_fails_under_fail_on_missing_data(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import conftest as strategies_gate
+
+    monkeypatch.setenv(TEST_OHLCV_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(strategies_gate, "FAIL_ON_MISSING_DATA", True)
+    golden = {
+        "job": {
+            "symbols": ["XAUUSD"],
+            "timeframes": ["1h"],
+            "range": {"from": "2025-01-01", "to": "2025-01-31"},
+        }
+    }
+    with pytest.raises(pytest.fail.Exception, match="missing OHLCV dataset"):
+        _require_golden_coverage(golden)
+
+
+def test_golden_coverage_skips_without_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import conftest as strategies_gate
+
+    monkeypatch.setenv(TEST_OHLCV_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(strategies_gate, "FAIL_ON_MISSING_DATA", False)
+    golden = {
+        "job": {
+            "symbols": ["XAUUSD"],
+            "timeframes": ["1h"],
+            "range": {"from": "2025-01-01", "to": "2025-01-31"},
+        }
+    }
+    with pytest.raises(pytest.skip.Exception, match="missing OHLCV dataset"):
+        _require_golden_coverage(golden)
+
+
 @pytest.mark.parametrize(
     "path",
     discover_goldens(ROOT),
@@ -75,6 +129,12 @@ def test_data_root_fails_under_fail_on_missing_data(
 def test_native_golden_matches_fresh_run_job(path: Path) -> None:
     data_root = _data_root()
     golden = load_golden(path)
+    if golden["slice"]["sha256"] == "0" * 64:
+        pytest.fail(
+            f"{path} is an ungenerated seed (all-zero slice.sha256); "
+            "regenerate it with `python -m scripts.generate_native_goldens`"
+        )
+    _require_golden_coverage(golden)
     actual = build_golden_payload(path, data_root, strategies_dir=STRATEGIES_DIR)
     expected_text = canonical_golden_text(golden)
     actual_text = canonical_golden_text(actual)

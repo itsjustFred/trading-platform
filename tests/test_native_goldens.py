@@ -619,6 +619,32 @@ def test_golden_rejects_trades_stats_count_mismatch(tmp_path: Path) -> None:
         gen.validate_golden(payload, tmp_path / "native_golden.json")
 
 
+def test_golden_rejects_committed_empty_trades(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    # A real slice hash means the golden claims a verified window: empty
+    # trades there is a vacuous pin, not an ungenerated seed.
+    payload["slice"]["sha256"] = "a" * 64
+    payload["expected"] = {"trades": [], "stats": {"total_trades": 0}}
+    with pytest.raises(ValueError, match=r"expected\.trades must be non-empty"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_allows_empty_trades_on_ungenerated_seed(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["slice"]["sha256"] = "0" * 64
+    payload["expected"] = {"trades": [], "stats": {"total_trades": 0}}
+    gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_load_golden_accepts_an_ungenerated_seed(tmp_path: Path) -> None:
+    path = tmp_path / "native_golden.json"
+    path.write_text(
+        json.dumps(_synthetic_golden_payload()), encoding="utf-8"
+    )
+    golden = gen.load_golden(path)
+    assert golden["expected"]["trades"] == []
+
+
 def test_regenerate_refuses_to_write_empty_trades(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
