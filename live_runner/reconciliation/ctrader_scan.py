@@ -131,9 +131,12 @@ BROKER_CLOSE_SCAN_MAX_CONSECUTIVE_FAILURES = 3
 #: visibility lag, or local clock ahead of broker time - lands below the old
 #: top and would be skipped forever; deal-id dedupe makes re-reading it free.
 BROKER_CLOSE_SCAN_CURSOR_OVERLAP_MS = 60 * 60 * 1000
-#: Flag causes a booking can never clear: they name no bookable deal or the
-#: attribution itself was refused, so they keep the ``account:symbol``
-#: target unresolved until an operator resolves it.
+#: Flag causes no later pass can clear: the flagged deal names no bookable
+#: record or its attribution failed permanently, so they keep the
+#: ``account:symbol`` target unresolved until an operator resolves it.
+#: ``no_opening_order`` is deliberately absent - it is transient: a later
+#: scan that attributes the position's opener books the same deal and the
+#: flag resolves itself.
 _LEDGER_FLAG_UNRESOLVABLE_CAUSES = frozenset(
     {"ambiguous_parent", "no_position_id"}
 )
