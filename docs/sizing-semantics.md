@@ -131,10 +131,15 @@ documented here.
   sub-minimum volume counts as a refusal: a RiskEngine rejection
   (`missing_stop`, `max_positions`, …) returns before the rule runs, and
   a zero produced by the leverage/free-margin clamp is a margin
-  rejection, not a broker-volume one. Note the pct-sizing
-  path never had a `min_lot` raise, so under a rule `round_up` raises a
-  sub-minimum pct-sized volume pre-cap too — `round_up` means "raise to
-  the minimum", not a bit-exact replay of either legacy path.
+  rejection, not a broker-volume one. The resolved grid is denominated
+  in the fixed-risk sizing unit; on a run whose declared tick pair makes
+  that unit lots (`tick_value / tick_size == units_per_lot`, the MT5
+  convention), the pct path applies the `pip_value`-converted copy in
+  base units — see `docs/backtest_job_spec.md` "Rule sets". Note the
+  pct-sizing path never had a `min_lot` raise, so under a rule
+  `round_up` raises a sub-minimum pct-sized volume pre-cap too —
+  `round_up` means "raise to the minimum", not a bit-exact replay of
+  either legacy path.
 - **signal replay / live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
   `RiskConfig.max_total_exposure`. `RiskConfig.max_notional_per_trade`

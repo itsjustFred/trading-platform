@@ -39,12 +39,17 @@ exists to check, so every other symbol must carry explicit
 
 The spec table is also LOT-denominated only: its values are lots under
 the MT5 tick convention, which is the engine's sizing unit only on the
-fixed-risk branch with ``tick_value``/``tick_size`` declared. On the pct
-path — and on fixed-risk with the default ``tick_value``/``tick_size`` —
-the quantity is in base units, where a 0.01-lot minimum would enforce
-nothing while claiming live parity. The engine therefore consults the
-table only for lot-denominated runs; every other run must carry explicit
-overrides or strategy lot parameters.
+fixed-risk branch whose declared ``tick_value``/``tick_size`` pair
+produces ``tick_value / tick_size == units_per_lot`` (the contract size
+in sizing units — ``100000`` for EURUSD, ``1.0`` for the index CFDs).
+The pct path — and any run on the quantity-units bridge
+(``tick_size == tick_value == point``, ``tools/mt5_ci/contract_specs``)
+— sizes in base units, where a 0.01-lot minimum would enforce nothing
+while claiming live parity. The engine therefore consults the table only
+for lot-denominated runs; every other run must carry explicit overrides
+or strategy lot parameters. On a lot-denominated run the pct-sizing path
+still applies the rule, with the grid converted to base units by the
+same ``tick_value / tick_size`` factor.
 """
 
 from __future__ import annotations
@@ -99,21 +104,38 @@ class InstrumentVolumeSpec:
     only on runs whose sizing unit is lots — the engine suppresses the
     table everywhere else rather than enforce a lot grid on a
     base-unit quantity.
+
+    ``units_per_lot`` is the symbol's contract size expressed through the
+    tick convention: the ``tick_value / tick_size`` ratio a lot-denominated
+    run must declare for the table to apply (``100000`` for EURUSD — one
+    lot is 100k EUR — ``1.0`` for the index CFDs whose lot IS one unit).
+    It is what lets the engine tell the MT5 lot convention apart from the
+    quantity-units bridge (``tick_size == tick_value == point``, see
+    ``tools/mt5_ci/contract_specs.py``), which declares the same keys but
+    sizes in base units.
     """
 
     min_volume: float
     volume_step: float
+    units_per_lot: float
 
 
 #: Symbol-typical grids for the instruments whose specs are verified
 #: against the MT5 tester (``MT5_MIN_LOTS``/``MT5_LOT_STEPS`` in
 #: ``scripts/regenerate_mt5_parity_artifacts.py`` — Dukascopy-demo,
-#: min == step on all three). Every other symbol fails closed: a
+#: min == step on all three; ``units_per_lot`` mirrors
+#: ``MT5_CONTRACT_SIZES``). Every other symbol fails closed: a
 #: ``broker_volume`` rule on it must carry explicit overrides.
 _INSTRUMENT_VOLUME_SPECS: dict[str, InstrumentVolumeSpec] = {
-    "EURUSD": InstrumentVolumeSpec(min_volume=0.01, volume_step=0.01),
-    "USATECH.IDX": InstrumentVolumeSpec(min_volume=1.0, volume_step=1.0),
-    "USA500.IDX": InstrumentVolumeSpec(min_volume=1.0, volume_step=1.0),
+    "EURUSD": InstrumentVolumeSpec(
+        min_volume=0.01, volume_step=0.01, units_per_lot=100_000.0
+    ),
+    "USATECH.IDX": InstrumentVolumeSpec(
+        min_volume=1.0, volume_step=1.0, units_per_lot=1.0
+    ),
+    "USA500.IDX": InstrumentVolumeSpec(
+        min_volume=1.0, volume_step=1.0, units_per_lot=1.0
+    ),
 }
 
 

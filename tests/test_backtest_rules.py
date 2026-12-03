@@ -51,7 +51,7 @@ def test_refusals_key_present_when_rule_configured():
     engine = _engine(
         {
             "fixed_risk_amount": 50.0,
-            "tick_size": 0.01,
+            "tick_size": 0.00001,
             "tick_value": 1.0,
             "cap_fixed_risk_by_leverage": False,
         },
@@ -93,7 +93,7 @@ def test_broker_volume_rule_resolves_from_symbol_spec():
         {
             "fixed_risk_amount": 500.0,
             "tick_value": 1.0,
-            "tick_size": 0.01,
+            "tick_size": 0.00001,
         },
         rules={"broker_volume": {"mode": "refuse"}},
     )
@@ -127,7 +127,7 @@ def test_min_volume_override_keeps_the_spec_step():
         {
             "fixed_risk_amount": 500.0,
             "tick_value": 1.0,
-            "tick_size": 0.01,
+            "tick_size": 0.00001,
         },
         rules={"broker_volume": {"mode": "refuse", "min_volume": 0.05}},
     )
@@ -224,13 +224,14 @@ def test_no_rules_means_no_rule_resolution():
 
 
 def test_refuse_mode_skips_sub_minimum_size_and_counts():
-    # fixed_risk 1.0 over a 5.0 distance at tick 0.01/1.0 sizes 0.002 —
-    # below the EURUSD spec minimum 0.01. Live refuses; the backtest must
-    # skip the entry and count the refusal, never trade 0.002 or round up.
+    # fixed_risk 1.0 over a 5.0 distance at the MT5 tick pair 1e-5/1.0
+    # sizes 2e-6 lots — below the EURUSD spec minimum 0.01. Live refuses;
+    # the backtest must skip the entry and count the refusal, never trade
+    # the sub-minimum size or round up.
     engine = _engine(
         {
             "fixed_risk_amount": 1.0,
-            "tick_size": 0.01,
+            "tick_size": 0.00001,
             "tick_value": 1.0,
             "cap_fixed_risk_by_leverage": False,
         },
@@ -250,7 +251,7 @@ def test_refuse_mode_counts_every_refusal():
     engine = _engine(
         {
             "fixed_risk_amount": 1.0,
-            "tick_size": 0.01,
+            "tick_size": 0.00001,
             "tick_value": 1.0,
             "cap_fixed_risk_by_leverage": False,
         },
@@ -286,15 +287,16 @@ def test_no_rule_trades_the_same_sub_minimum_size_as_today():
 def test_refuse_mode_still_takes_sizes_at_or_above_the_minimum():
     engine = _engine(
         {
-            "fixed_risk_amount": 50.0,
-            "tick_size": 0.01,
+            "fixed_risk_amount": 50_000.0,
+            "tick_size": 0.00001,
             "tick_value": 1.0,
             "cap_fixed_risk_by_leverage": False,
         },
         rules={"broker_volume": {"mode": "refuse"}},
     )
 
-    # (50 / 5) * 0.01 = 0.1 — on the 0.01 grid and above the 0.01 minimum.
+    # (50000 / 5) * 1e-5 = 0.1 lots — on the 0.01 grid and above the
+    # 0.01 minimum.
     quantity = engine._calculate_position_size(
         entry_price=100.0, stop_loss_price=95.0, direction="LONG"
     )
@@ -334,8 +336,8 @@ def test_refuse_mode_floors_to_the_rule_volume_step():
 def test_refuse_mode_override_minimum_binds():
     engine = _engine(
         {
-            "fixed_risk_amount": 50.0,
-            "tick_size": 0.01,
+            "fixed_risk_amount": 50_000.0,
+            "tick_size": 0.00001,
             "tick_value": 1.0,
             "cap_fixed_risk_by_leverage": False,
         },
@@ -344,7 +346,7 @@ def test_refuse_mode_override_minimum_binds():
         },
     )
 
-    # 0.1 clears the EURUSD spec minimum but not the 0.5 override.
+    # 0.1 lots clears the EURUSD spec minimum but not the 0.5 override.
     quantity = engine._calculate_position_size(
         entry_price=100.0, stop_loss_price=95.0, direction="LONG"
     )
@@ -501,7 +503,7 @@ def test_pct_path_round_up_skips_a_cap_reduced_sub_minimum():
 def test_round_up_mode_reproduces_the_legacy_min_lot_raise():
     params = {
         "fixed_risk_amount": 1.0,
-        "tick_size": 0.01,
+        "tick_size": 0.00001,
         "tick_value": 1.0,
         "cap_fixed_risk_by_leverage": False,
     }
@@ -522,8 +524,8 @@ def test_round_up_mode_reproduces_the_legacy_min_lot_raise():
 
 def test_round_up_mode_and_no_rule_agree_above_the_minimum():
     params = {
-        "fixed_risk_amount": 50.0,
-        "tick_size": 0.01,
+        "fixed_risk_amount": 50_000.0,
+        "tick_size": 0.00001,
         "tick_value": 1.0,
         "cap_fixed_risk_by_leverage": False,
     }
@@ -540,8 +542,8 @@ def test_volume_step_override_resolves_minimum_from_spec():
     # minimum, and the grid floor still applies.
     engine = _engine(
         {
-            "fixed_risk_amount": 65.0,
-            "tick_size": 0.01,
+            "fixed_risk_amount": 65_000.0,
+            "tick_size": 0.00001,
             "tick_value": 1.0,
             "cap_fixed_risk_by_leverage": False,
         },
@@ -587,8 +589,8 @@ def test_round_up_mode_skips_a_size_a_cap_pulled_below_the_minimum():
     # minimum — the engine skips rather than trade under the minimum.
     engine = _engine(
         {
-            "fixed_risk_amount": 50.0,
-            "tick_size": 0.01,
+            "fixed_risk_amount": 50_000.0,
+            "tick_size": 0.00001,
             "tick_value": 1.0,
             "cap_fixed_risk_by_leverage": False,
         },
@@ -678,6 +680,170 @@ def test_pct_run_with_explicit_overrides_still_resolves():
     }
 
 
+def test_quantity_units_bridge_cannot_use_the_lot_spec_table():
+    # The MT5 CI contract specs declare ``tick_size == tick_value ==
+    # point`` so the engine sizes in quantity units, not lots — the
+    # declared pair alone must NOT qualify for the lot table (pip_value
+    # is 1.0, not the symbol's units_per_lot). Fail closed like the pct
+    # path.
+    with pytest.raises(ValueError, match="incomplete broker volume grid"):
+        _engine(
+            {
+                "fixed_risk_amount": 500.0,
+                "tick_size": 0.00001,
+                "tick_value": 0.00001,
+            },
+            rules={"broker_volume": {"mode": "refuse"}},
+        )
+
+
+def test_units_bridge_run_needs_no_pct_grid_conversion():
+    # Same bridge ticks with explicit overrides: pip_value is 1.0, so the
+    # pct path's grid is the resolved grid verbatim — no conversion.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 500.0,
+            "tick_size": 0.00001,
+            "tick_value": 0.00001,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 100.0,
+                "volume_step": 50.0,
+            }
+        },
+    )
+    assert engine._broker_volume_units is engine._broker_volume
+    assert engine._broker_volume_units.min_volume == pytest.approx(100.0)
+
+
+def test_pct_path_applies_the_grid_in_base_units_on_lot_runs():
+    # A lot-denominated run resolves the grid in lots; the pct path
+    # converts it by pip_value — on EURUSD one lot is 100_000 base
+    # units, so the spec's 0.01/0.01 becomes 1000/1000 for pct-sized
+    # entries, and both grids are published in result meta.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 500.0,
+            "tick_value": 1.0,
+            "tick_size": 0.00001,
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+    units = engine._broker_volume_units
+    assert units is not engine._broker_volume
+    assert units.min_volume == pytest.approx(1000.0)
+    assert units.volume_step == pytest.approx(1000.0)
+
+    grid = engine._build_result().meta.data["rules"]["broker_volume"]["EURUSD"]
+    assert grid["min_volume"] == pytest.approx(0.01)
+    assert grid["pct_min_volume"] == pytest.approx(1000.0)
+    assert grid["pct_volume_step"] == pytest.approx(1000.0)
+
+    # A pct-sized entry (no stop -> fallback-stop pct sizing) is floored
+    # to the 1000-unit step and refused below the 1000-unit minimum.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0,
+        stop_loss_price=None,
+        direction="LONG",
+        stop_distance=5.0,
+    )
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 1
+
+
+def test_spec_table_warns_when_it_shadows_strategy_lot_params(caplog):
+    # The spec outranks the strategy's declared min_lot/lot_step — warn
+    # rather than silently size on a grid the strategy did not declare.
+    _engine(
+        {
+            "fixed_risk_amount": 500.0,
+            "tick_value": 1.0,
+            "tick_size": 0.00001,
+            "min_lot": 0.02,
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+    assert "overrides the strategy's declared min_lot" in caplog.text
+
+
+def test_round_up_requires_min_volume_on_the_volume_step_grid():
+    # round_up books min_volume itself as a quantity, so an off-grid
+    # minimum (0.15 on a 0.1 step) is a config error; refuse only
+    # compares volume < min and stays exempt.
+    with pytest.raises(ValueError, match="whole multiple"):
+        _engine(
+            {},
+            rules={
+                "broker_volume": {
+                    "mode": "round_up",
+                    "min_volume": 0.15,
+                    "volume_step": 0.1,
+                }
+            },
+        )
+    engine = _engine(
+        {},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.15,
+                "volume_step": 0.1,
+            }
+        },
+    )
+    assert engine._broker_volume.min_volume == pytest.approx(0.15)
+
+
+def test_spec_table_matches_the_mt5_parity_constants():
+    # The table claims MT5-verified values — pin it to the constants it
+    # cites so an unverified edit cannot drift silently.
+    from scripts.regenerate_mt5_parity_artifacts import (
+        MT5_CONTRACT_SIZES,
+        MT5_LOT_STEPS,
+        MT5_MIN_LOTS,
+        MT5_SYMBOL_NAS100,
+        MT5_SYMBOL_SP500,
+    )
+
+    mt5_symbols = {
+        "EURUSD": "EURUSD",
+        "USATECH.IDX": MT5_SYMBOL_NAS100,
+        "USA500.IDX": MT5_SYMBOL_SP500,
+    }
+    for symbol, mt5_symbol in mt5_symbols.items():
+        spec = instrument_volume_spec(symbol)
+        assert spec is not None
+        assert spec.min_volume == pytest.approx(MT5_MIN_LOTS[mt5_symbol])
+        assert spec.volume_step == pytest.approx(MT5_LOT_STEPS[mt5_symbol])
+        assert spec.units_per_lot == pytest.approx(
+            MT5_CONTRACT_SIZES[mt5_symbol]
+        )
+
+
+def test_max_lot_below_the_volume_step_warns(caplog):
+    # A strategy max_lot under the broker step floors every fixed-risk
+    # entry to 0 on the rule's grid — the resolution-time WARNING is the
+    # only signal, so pin it.
+    _engine(
+        {
+            "fixed_risk_amount": 500.0,
+            "tick_value": 1.0,
+            "tick_size": 0.00001,
+            "max_lot": 0.005,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+            }
+        },
+    )
+    assert "below the broker volume_step" in caplog.text
+
+
 # ─── Resolved grid provenance reaches result meta ────────────────────────────
 
 
@@ -689,7 +855,7 @@ def test_resolved_grid_and_provenance_reach_result_meta():
         {
             "fixed_risk_amount": 500.0,
             "tick_value": 1.0,
-            "tick_size": 0.01,
+            "tick_size": 0.00001,
         },
         rules={"broker_volume": {"mode": "refuse"}},
     )

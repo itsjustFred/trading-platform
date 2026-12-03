@@ -141,12 +141,25 @@ Dukascopy-demo MT5 tester specs) → the strategy's own
 asset-class fallback: an unverified "typical" grid would fake live
 parity, so every other symbol needs explicit overrides or strategy lot
 parameters. The spec table is also **lot-denominated only**: its values
-are lots under the MT5 tick convention, which is the engine's sizing
-unit only on the fixed-risk branch with `tick_value`/`tick_size`
-declared. On the pct path — and on fixed-risk with the default
-`tick_value`/`tick_size` — the quantity is in base units, where a
-0.01-lot minimum would enforce nothing, so the table is suppressed and
-the run must carry explicit overrides or strategy lot parameters instead.
+are lots under the MT5 tick convention, which the engine's fixed-risk
+branch produces only when `fixed_risk_amount` is configured AND the
+declared `tick_value`/`tick_size` pair yields
+`tick_value / tick_size == units_per_lot` (the symbol's contract size —
+`100000` for EURUSD, `1.0` for the index CFDs; see
+`runner/engines/rules.py::InstrumentVolumeSpec`). The pct path — and any
+run on the quantity-units bridge (`tick_size == tick_value == point`,
+`tools/mt5_ci/contract_specs.py`) or the default `1.0/1.0` pair — sizes
+in base units, where a 0.01-lot minimum would enforce nothing, so the
+table is suppressed and the run must carry explicit overrides or
+strategy lot parameters instead. On a lot-denominated run the pct path
+still applies the rule with the grid converted to base units by the
+same `tick_value / tick_size` factor (published as
+`pct_min_volume`/`pct_volume_step` in the result meta alongside the
+lot-denominated grid). `mode: "round_up"` additionally requires
+`min_volume` to be a whole multiple of `volume_step` — it books the
+minimum itself as a quantity, so an off-grid minimum would publish a
+volume the broker's grid cannot express (`refuse` only compares
+`volume < min` and is exempt).
 A rule that resolves only one of the two — or neither — is a
 configuration error raised at engine construction: live always has the
 pair, and a minimum without a step could book off-grid sizes live
