@@ -66,8 +66,15 @@ def validate_deployment(
     validate_pre_submit_cap_settings(deployment.settings)
     # The account-scope breaker limits resolve against the same env view the
     # caller already loaded - re-reading the accounts env here would double
-    # the file read (and its warning) on the preflight path.
-    deployment_loss_breaker_limits(deployment, env_values=accounts_env_values)
+    # the file read (and its warning) on the preflight path. ``account.id``
+    # is passed explicitly because on a re-point ``deployment.account_id`` is
+    # still the *source* account: the limits that will govern the deployment
+    # afterwards are the target's.
+    deployment_loss_breaker_limits(
+        deployment,
+        env_values=accounts_env_values,
+        account_id=account.id if account is not None else None,
+    )
     if account is None:
         raise ValueError(f"Unknown live account '{deployment.account_id}'")
     # StockKit route: fails closed on a marked route, a Discord channel that

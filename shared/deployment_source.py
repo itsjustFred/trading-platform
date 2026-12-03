@@ -23,9 +23,13 @@ KNOWN_SIGNAL_SOURCE_VALUES = frozenset({"internal", "discord"})
 
 
 def resolve_signal_source_columns(
-    signal_source: object, signal_source_type: object
+    signal_source_name: object, signal_source_type: object
 ) -> tuple[str, str]:
     """Reconcile ``(signal_source, signal_source_type)`` into ``(type, name)``.
+
+    ``signal_source_name`` is the ``signal_source`` column (the source *name*),
+    ``signal_source_type`` the ``signal_source_type`` column (the *type*); the
+    parameter names say which is which because the columns alone do not.
 
     Both return values are guaranteed members of
     :data:`KNOWN_SIGNAL_SOURCE_VALUES`; unrecognised spellings collapse to
@@ -33,7 +37,7 @@ def resolve_signal_source_columns(
     through this on every read and one bad row must not break the listing.
     """
     source_type = str(signal_source_type or "").lower()
-    source_name = str(signal_source or "").lower()
+    source_name = str(signal_source_name or "").lower()
     if source_type not in KNOWN_SIGNAL_SOURCE_VALUES:
         source_type = (
             source_name

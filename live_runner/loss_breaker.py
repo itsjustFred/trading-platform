@@ -293,15 +293,21 @@ def deployment_loss_breaker_limits(
     deployment: LiveDeploymentConfig,
     *,
     env_values: Mapping[str, str] | None = None,
+    account_id: str | None = None,
 ) -> LossBreakerLimits:
     """The deployment scope's limits: its ``settings`` override the account's.
 
     Only keys actually present in ``settings`` override; an absent key inherits
     the account-level value, so a deployment can tighten one breaker without
     restating the other.
+
+    ``account_id`` overrides which account's env limits apply. Validation of a
+    re-point passes the *target* account: the deployment still carries its old
+    ``account_id`` until the write lands, but the limits that will govern it
+    afterwards are the target's.
     """
     account_limits = account_loss_breaker_limits(
-        deployment.account_id, env_values=env_values
+        account_id or deployment.account_id, env_values=env_values
     )
     settings = deployment.settings or {}
     enabled = account_limits.enabled

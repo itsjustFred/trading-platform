@@ -6587,12 +6587,23 @@ def _stockkit_route_env() -> dict[str, str]:
         return {}
 
 
-def _validate_deployment_settings_rules(deployment: LiveDeploymentConfig) -> None:
-    """The deployment-validity rules that need no account.
+def _validate_deployment_settings_rules(
+    deployment: LiveDeploymentConfig,
+    *,
+    account_id: str | None = None,
+    env_values: Mapping[str, str] | None = None,
+) -> None:
+    """The deployment-validity rules that need no account row.
 
     G05: create and account re-point run these before the account lookup,
     exactly where create has always run them - a malformed settings value is
     refused before an unknown account is even looked up.
+
+    ``account_id`` overrides which account's env-scoped limits apply: on a
+    re-point the deployment still carries its source ``account_id`` until the
+    write lands, but the breaker limits that will govern it are the target's.
+    ``env_values`` is the caller's accounts-env view so the loss-breaker
+    lookup does not re-read the file the route check already loaded.
     """
     from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
     from live_runner.loss_breaker import deployment_loss_breaker_limits
@@ -6611,7 +6622,9 @@ def _validate_deployment_settings_rules(deployment: LiveDeploymentConfig) -> Non
     validate_pre_submit_cap_settings(deployment.settings)
     # Loss breaker settings (#301) get the same treatment: a malformed
     # threshold would otherwise refuse every entry at dispatch.
-    deployment_loss_breaker_limits(deployment)
+    deployment_loss_breaker_limits(
+        deployment, env_values=env_values, account_id=account_id
+    )
 
 
 def _validate_deployment_write_rules(
@@ -6667,13 +6680,16 @@ def _validate_deployment_write_rules(
 
 
 def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentConfig:
-    _validate_deployment_settings_rules(deployment)
+    # One accounts-env read feeds both rule layers: the loss-breaker env
+    # lookup and the StockKit route resolution see the same values.
+    route_env = _stockkit_route_env()
+    _validate_deployment_settings_rules(deployment, env_values=route_env)
     init_db()
     with get_session() as session:
         account = session.get(LiveAccountModel, deployment.account_id)
         if account is None:
             raise ValueError(f"Unknown live account '{deployment.account_id}'")
-        _validate_deployment_write_rules(deployment, account, _stockkit_route_env())
+        _validate_deployment_write_rules(deployment, account, route_env)
         deployment_status = str(deployment.status or "ACTIVE").upper()
         signal_source_type, signal_source = _resolve_deployment_signal_source(deployment)
         signal_source_id = str(deployment.signal_source_id or "").strip()
@@ -7468,8 +7484,14 @@ def update_live_deployment_account(
             # only the trailing check ran here, so a deployment that create
             # would refuse could still be moved onto another account.
             re_pointed = record.to_live_deployment()
-            _validate_deployment_settings_rules(re_pointed)
-            _validate_deployment_write_rules(re_pointed, account, _stockkit_route_env())
+            route_env = _stockkit_route_env()
+            # ``re_pointed.account_id`` is still the source account until the
+            # write below lands, so the account-scoped env limits are resolved
+            # against the target explicitly.
+            _validate_deployment_settings_rules(
+                re_pointed, account_id=normalized_account, env_values=route_env
+            )
+            _validate_deployment_write_rules(re_pointed, account, route_env)
 
             current_status = str(record.status or "").strip().upper()
             if current_status == "ACTIVE":

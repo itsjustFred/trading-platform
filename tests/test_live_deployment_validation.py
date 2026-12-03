@@ -357,10 +357,12 @@ def test_accounts_env_values_reach_the_validator_at_every_entry_point(
         viewer_main_module, "_accounts_env_values_for_validation", lambda: dict(env)
     )
     detail = _create_api(monkeypatch, spec)
-    assert detail is not None and "LOSS_BREAKER_DAILY_LOSS_FRACTION" in detail
+    assert detail is not None
+    assert "LOSS_BREAKER_DAILY_LOSS_FRACTION" in detail
 
     detail = _reassign_api(monkeypatch, database, spec)
-    assert detail is not None and "LOSS_BREAKER_DAILY_LOSS_FRACTION" in detail
+    assert detail is not None
+    assert "LOSS_BREAKER_DAILY_LOSS_FRACTION" in detail
 
     with pytest.raises(ValueError, match="LOSS_BREAKER_DAILY_LOSS_FRACTION"):
         _yaml_load(tmp_path, spec, env_values=env)
@@ -410,6 +412,88 @@ def test_daemon_loads_retired_discord_row_past_the_full_validator(
     loaded_ids, errors = _daemon_load(monkeypatch, deployment)
     assert str(deployment.id) in loaded_ids
     assert not any("max_entry_deviation_sl_fraction" in text for text in errors)
+
+
+def test_repoint_resolves_env_scoped_limits_against_the_target_account(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """On a re-point ``deployment.account_id`` is still the *source* account,
+    but the env-scoped loss-breaker limits that will govern the deployment
+    afterwards are the target's. A malformed value under the target's env key
+    must refuse the re-point; one under the source's must not."""
+    import shared.database as database_module
+    import viewer.main as viewer_main_module
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+
+    async def _verified(_account_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        viewer_main_module, "_reverify_account_against_broker", _verified
+    )
+
+    target_key = "LOSS_BREAKER_ACC_MATRIX_TARGET_DAILY_LOSS_FRACTION"
+    source_key = "LOSS_BREAKER_ACC_MATRIX_DAILY_LOSS_FRACTION"
+
+    # Target env malformed -> refused at the API and at the DB write.
+    monkeypatch.setattr(
+        viewer_main_module,
+        "_accounts_env_values_for_validation",
+        lambda: {target_key: "steep"},
+    )
+    monkeypatch.setattr(
+        database_module, "_stockkit_route_env", lambda: {target_key: "steep"}
+    )
+    spec = _deployment_spec()
+    detail = _reassign_api(monkeypatch, database, spec)
+    assert detail is not None
+    assert target_key in detail
+
+    deployment = _stored_deployment(_deployment_spec())
+    _insert_stored(database, deployment)
+    with pytest.raises(ValueError, match=target_key):
+        database.update_live_deployment_account(
+            str(deployment.id), TARGET_ACCOUNT_ID
+        )
+
+    # Source env malformed, target clean -> the re-point is allowed.
+    monkeypatch.setattr(
+        viewer_main_module,
+        "_accounts_env_values_for_validation",
+        lambda: {source_key: "steep"},
+    )
+    monkeypatch.setattr(
+        database_module, "_stockkit_route_env", lambda: {source_key: "steep"}
+    )
+    detail = _reassign_api(monkeypatch, database, spec)
+    assert detail is None
+
+    deployment = _stored_deployment(_deployment_spec())
+    _insert_stored(database, deployment)
+    updated = database.update_live_deployment_account(
+        str(deployment.id), TARGET_ACCOUNT_ID
+    )
+    assert updated is not None
+    assert updated.account_id == TARGET_ACCOUNT_ID
+
+
+def test_repoint_fully_validates_retired_discord_rows(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """The daemon load bypasses retired ``discord`` rows, but re-pointing is a
+    deployment *write*: the full validator runs, so a discord row carrying
+    settings that postdate it is refused rather than silently moved."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    spec = _deployment_spec(
+        signal_source="discord",
+        settings={"max_entry_deviation_sl_fraction": 25},
+    )
+    detail = _reassign_api(monkeypatch, database, spec)
+    assert detail is not None
+    assert "max_entry_deviation_sl_fraction" in detail
 
 
 def test_db_write_path_repeats_the_deployment_rules(isolated_db_sandbox) -> None:
