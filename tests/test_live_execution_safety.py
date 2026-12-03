@@ -1601,6 +1601,30 @@ def test_hedged_targeted_unresolved_stale_refusal_restarts_the_grace(
     assert [flag["cause"] for flag in flags] == ["lot_position_unresolved"]
 
 
+def test_lot_unresolved_gap_bound_is_finite_for_every_execution_timeframe():
+    """#551: the daemon's per-observation gap bound must never collapse to
+    the instance floor for a recognised execution timeframe - every label
+    in ``VALID_TIMEFRAMES`` yields a finite bound - while a store-only
+    label like ``mn1`` (unknown cadence) disables the reset entirely."""
+    import math
+
+    from live_runner.daemon import _lot_unresolved_gap_bound_seconds
+    from live_runner.runtime import _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS
+    from shared.models import VALID_TIMEFRAMES
+
+    deployment = _deployment()
+    for timeframe in VALID_TIMEFRAMES:
+        bound = _lot_unresolved_gap_bound_seconds(
+            deployment.model_copy(update={"timeframe": timeframe})
+        )
+        assert math.isfinite(bound), timeframe
+        assert bound >= _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS, timeframe
+
+    assert _lot_unresolved_gap_bound_seconds(
+        deployment.model_copy(update={"timeframe": "mn1"})
+    ) == float("inf")
+
+
 def test_hedged_targeted_unresolved_unknown_cadence_never_resets(
     monkeypatch, live_runner_logs
 ):

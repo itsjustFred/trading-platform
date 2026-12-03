@@ -1379,21 +1379,24 @@ def _lot_unresolved_gap_bound_seconds(
     (``tick``/empty): observations are event-driven and frequent, so the
     margin alone is already a generous bound.
     """
+    timeframe = _deployment_signal_timeframe(deployment)
     try:
-        bar_seconds = timeframe_seconds(
-            _deployment_signal_timeframe(deployment)
-        )
+        bar_seconds = timeframe_seconds(timeframe)
     except ValueError:
         logger.warning(
-            "Unrecognised signal timeframe for the unresolved-flag gap "
-            "bound; disabling the gap reset for this deployment",
+            "Signal timeframe outside the execution vocabulary for the "
+            "unresolved-flag gap bound; disabling the gap reset for this "
+            "deployment",
             extra={
                 "data": {
                     "deployment_id": str(deployment.id),
-                    "timeframe": _deployment_signal_timeframe(deployment),
+                    "timeframe": timeframe,
                 }
             },
         )
+        # ``inf``, not ``None``: ``None`` falls back to the instance bound,
+        # which is finite and would still starve a deployment whose bars
+        # are spaced wider than the market-closure margin.
         return float("inf")
     return _LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + (bar_seconds or 0)
 
