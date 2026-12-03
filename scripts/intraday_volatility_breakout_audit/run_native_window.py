@@ -134,6 +134,12 @@ def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
                 "fees": "zero",
                 "fixed_risk_amount": 500.0,
                 "spread_price_col": "spread_price",
+                # The audit feed's symbol ("T") has no asset class, so the
+                # auto slippage model refuses it; the spread itself is
+                # already priced through ``spread_price_col``, hence the
+                # zero-bps fallback — declare the model, don't pay twice.
+                "slippage": "spread",
+                "slippage_default_bps": 0.0,
             },
         )
     )

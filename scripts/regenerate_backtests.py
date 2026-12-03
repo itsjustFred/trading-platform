@@ -270,9 +270,9 @@ def _existing_db_path() -> Path:
     ``sqlite:////abs/x.db``), and mis-deriving the path would silently back up
     and restore the wrong database file.
     """
-    from shared.database import DB_PATH, ENGINE
+    from shared.database import DB_PATH, get_engine
 
-    database = make_url(str(ENGINE.url)).database
+    database = make_url(str(get_engine().url)).database
     if database:
         engine_path = Path(database)
         if engine_path.is_absolute():
@@ -488,7 +488,11 @@ def _run_strategy(
     parameters = resolve_strategy_parameters(strategy_path, {})
     # #84: explicit no-cost declaration — regeneration preserves the
     # canonical gross-parity artifacts until a realistic fee model lands.
-    parameters = {**parameters, "fees": "zero"}
+    # ``slippage: "none"`` is the matching explicit opt-out (#130): the
+    # auto per-class model refuses datasets whose manifest carries no
+    # asset_class, and a gross-parity corpus must not silently pick up
+    # per-class costs either.
+    parameters = {**parameters, "fees": "zero", "slippage": "none"}
 
     try:
         # Shared request->config builder (#556): ``signal_exit_fill`` stays
@@ -505,6 +509,12 @@ def _run_strategy(
                 end_date=entry["end"],
                 initial_capital=100_000.0,
                 modeling_resolution="open_close",
+                # The engine refuses a run with no sizing declaration
+                # (C1): 1% risk per trade, same convention as
+                # ``overnight_strategy_discovery``. Strategies whose
+                # parameters declare ``fixed_risk_amount`` still size
+                # fixed-risk — this is the fallback, not an override.
+                risk_per_trade_pct=0.01,
                 data_dir=str(data_dir),
                 parameters=parameters,
             ),
@@ -648,6 +658,10 @@ def regenerate(
     resolved_backup_dir = _validate_backup_dir(
         backup_dir if backup_dir is not None else _default_backup_dir()
     )
+    # The purge deletes from every backtest table, so the schema must exist
+    # even on a fresh DATA_DIR — ``init_db`` is otherwise only reached later
+    # through ``plan_regeneration``/``list_backtest_ids``.
+    init_db()
     _snapshot_corpus(resolved_backup_dir)
     outcome.backup_dir = resolved_backup_dir
 
