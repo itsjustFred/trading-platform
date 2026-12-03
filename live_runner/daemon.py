@@ -1337,8 +1337,12 @@ async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     a non-hedging account all answer ``False`` - the netted sizing behaviour
     then applies unchanged.
     """
+    if not adapter_implements(adapter, BaseLiveAdapter.account_type):
+        return False
     try:
         return (await adapter.account_type()) == "hedged"
+    except NotImplementedError:
+        return False
     except Exception as exc:  # except-kind: money-decision
         logger.error(
             "account_type() raised during the hedged-account check; treating "
