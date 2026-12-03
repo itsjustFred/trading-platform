@@ -35,7 +35,11 @@ exit orders, and every post-broker step is invoked under the same
 
 N08 (2026-12-02) added ``_step_unknown_level_keys`` to the pre-broker group:
 the one behaviour change since the move, refusing entries whose metadata
-carries SL/TP-shaped keys outside the alias allowlist.
+carries SL/TP-shaped keys outside the alias allowlist. G05 (2026-12-03)
+added ``_step_deployment_quarantine``: a stored row that failed
+``validate_deployment`` at daemon load stays managed - snapshot, STOP/PAUSE
+enforcement, exits, adapters - and only its entries are refused here, with
+the validation reason (``live_runner.daemon._DEPLOYMENT_ENTRY_QUARANTINE``).
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from live_runner import daemon
+from live_runner.deployment_validation import DeploymentValidationError
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
@@ -99,6 +104,7 @@ class EntryGate:
     # and a test pins that every ``_step_*`` method appears exactly once.
     _STEP_NAMES: ClassVar[tuple[str, ...]] = (
         "_step_entry_halt",
+        "_step_deployment_quarantine",
         "_step_unknown_level_keys",
         "_step_trailing_config",
         "_step_trailing_timeframe",
@@ -189,6 +195,23 @@ class EntryGate:
             self.deployment.account_id,
             deployment_id=str(self.deployment.id),
             symbol=self.signal.symbol,
+        )
+
+    def _step_deployment_quarantine(self) -> None:
+        # G05 quarantine (review B1): a stored row that failed
+        # ``validate_deployment`` at daemon load stays managed - snapshot,
+        # STOP/PAUSE enforcement, exits, adapters, reconciliation - and only
+        # its entries are refused, here, with the validation reason. The
+        # lookup is a dict read on state the sync loop rebuilt this tick, so
+        # it costs no broker round-trip and runs before every other check.
+        # Exits never reach this gate.
+        reason = daemon.deployment_entry_quarantine_reason(self.deployment.id)
+        if reason is None:
+            return
+        raise DeploymentValidationError(
+            f"live deployment '{self.deployment.strategy_name}' "
+            f"({self.deployment.id}) failed validation and is quarantined "
+            f"for entries: {reason}"
         )
 
     def _step_unknown_level_keys(self) -> None:

@@ -143,15 +143,19 @@ def test_creating_a_percent_default_on_an_untrailable_timeframe_is_refused(
 def test_a_stored_row_with_a_percent_default_on_an_untrailable_timeframe_is_reported(
     monkeypatch,
 ) -> None:
-    """Loudness gap, not a trading one: G05 skips the row and says why."""
+    """Loudness gap, not a trading one: the row is quarantined for entries
+    and the reason is alerted once - but it stays managed like on main."""
     _bot_defaulting_to(monkeypatch, trailing_mode="percent", trailing_percent=0.02)
     deployment = _stored_row(
         {"signal_processor": "ramjet"}, timeframe="1d"
     ).to_live_deployment()
 
-    loaded_ids, errors = _load_stored_row(monkeypatch, deployment)
+    loaded_ids, errors, quarantine = _load_stored_row(monkeypatch, deployment)
 
-    assert loaded_ids == []
+    assert loaded_ids == [str(deployment.id)]
+    assert "cannot be executed live on timeframe" in quarantine.get(
+        str(deployment.id), ""
+    )
     assert len(errors) == 1
     _msg, args, _kwargs = errors[0]
     assert "cannot be executed live on timeframe" in str(args)
@@ -165,17 +169,15 @@ def test_every_stage_resolves_a_blank_timeframe_override_the_same_way() -> None:
         {"signal_processor": "ramjet", "timeframe": "   "},
         timeframe="5m",
     )
-    from live_runner import config_parser as config_parser_module
     from live_runner import daemon as daemon_module
     from live_runner import trailing_stops as trailing_stops_module
 
     resolvers = (
         deployment.signal_timeframe,
-        config_parser_module._signal_timeframe(deployment),
         daemon_module._deployment_signal_timeframe(deployment),
         trailing_stops_module._signal_timeframe(deployment),
     )
-    assert resolvers == ("5m", "5m", "5m", "5m")
+    assert resolvers == ("5m", "5m", "5m")
 
 
 def test_a_signal_config_timeframe_override_wins_over_the_deployment_timeframe(
@@ -187,10 +189,8 @@ def test_a_signal_config_timeframe_override_wins_over_the_deployment_timeframe(
     deployment = _deployment(
         {"signal_processor": "ramjet", "timeframe": "1d"}, timeframe="5m"
     )
-    from live_runner.config_parser import _signal_timeframe as yaml_signal_timeframe
 
     assert deployment.signal_timeframe == "1d"
-    assert yaml_signal_timeframe(deployment) == "1d"
     with pytest.raises(ValueError, match="cannot be executed live on timeframe"):
         _check(deployment, broker="alpaca")
 
@@ -336,11 +336,13 @@ def _stored_row(signal_config: dict, timeframe: str = "5m") -> LiveDeploymentMod
 
 def _load_stored_row(
     monkeypatch, deployment: LiveDeploymentConfig
-) -> tuple[list[str], list[tuple]]:
+) -> tuple[list[str], list[tuple], dict[str, str]]:
     """Run the daemon's load path over one stored deployment.
 
-    Returns ``(loaded_ids, errors)``. G05: an invalid stored row is skipped
-    with an ERROR, never loaded and never crashing the list.
+    Returns ``(loaded_ids, errors, quarantine)``. G05 quarantine: an invalid
+    stored row is NEVER dropped - it stays in ``loaded_ids`` and managed, and
+    ``quarantine`` maps its id to the validation reason the entry gate refuses
+    entries with, alerted once per row per reason.
     """
     errors: list[tuple] = []
     monkeypatch.setattr(
@@ -356,39 +358,47 @@ def _load_stored_row(
     monkeypatch.setattr(daemon, "list_live_deployments", lambda: [deployment])
 
     _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
-    return [str(item.id) for item in loaded], errors
+    return (
+        [str(item.id) for item in loaded],
+        errors,
+        dict(daemon._DEPLOYMENT_ENTRY_QUARANTINE),
+    )
 
 
-def test_stored_row_with_a_flip_bot_default_is_skipped_and_logged(
+def test_stored_row_with_a_flip_bot_default_is_quarantined_and_logged(
     monkeypatch,
 ) -> None:
     """A row written before this check existed must not make the list raise -
-    and G05 skips it outright instead of loading it unenforceable."""
+    G05 quarantines it: still loaded and managed, entries refused with the
+    validation reason alerted once."""
     _bot_defaulting_to(monkeypatch, **_FLIP_OVERRIDES)
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
 
-    loaded_ids, errors = _load_stored_row(monkeypatch, deployment)
+    loaded_ids, errors, quarantine = _load_stored_row(monkeypatch, deployment)
 
-    assert loaded_ids == []
+    assert loaded_ids == [str(deployment.id)]
+    assert "supertrend_flip" in quarantine.get(str(deployment.id), "")
     assert len(errors) == 1
     msg, args, _kwargs = errors[0]
-    assert "failed validation and is skipped" in msg
+    assert "quarantined" in msg
     assert "supertrend_flip" in str(args)
 
 
 def test_stored_row_with_a_working_bot_default_loads_quietly(monkeypatch) -> None:
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
 
-    loaded_ids, errors = _load_stored_row(monkeypatch, deployment)
+    loaded_ids, errors, quarantine = _load_stored_row(monkeypatch, deployment)
     assert loaded_ids == [str(deployment.id)]
     assert errors == []
+    assert quarantine == {}
 
 
-def test_a_stored_row_on_an_unknown_account_is_skipped(
+def test_a_stored_row_on_an_unknown_account_is_quarantined(
     monkeypatch,
 ) -> None:
     """G05: the load path refuses what create refuses - an account the list
-    cannot resolve is itself invalid, not a reason to degrade the broker."""
+    cannot resolve is itself invalid. Quarantine keeps the row managed (it
+    has no adapter to trade on anyway) and refuses only its entries."""
     _bot_defaulting_to(monkeypatch, trailing_mode="percent", trailing_percent=0.02)
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
     errors: list[tuple] = []
@@ -402,7 +412,10 @@ def test_a_stored_row_on_an_unknown_account_is_skipped(
 
     _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
 
-    assert [str(item.id) for item in loaded] == []
+    assert [str(item.id) for item in loaded] == [str(deployment.id)]
+    assert "Unknown live account" in daemon._DEPLOYMENT_ENTRY_QUARANTINE.get(
+        str(deployment.id), ""
+    )
     assert len(errors) == 1
     _msg, args, _kwargs = errors[0]
     assert "Unknown live account" in str(args)

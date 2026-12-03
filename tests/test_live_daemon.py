@@ -1134,3 +1134,199 @@ def test_paused_retired_discord_rows_get_no_broker_mutation_on_a_sync_tick() -> 
     # rows are recognised, listed and enforced like any other - they simply
     # have no signal source left to dispatch from.
     assert adapter.listener_started
+
+
+# ── G05 quarantine: invalid stored rows stay managed, entries refused ─────────
+
+
+def _invalid_stored_deployment(status: str = "ACTIVE") -> LiveDeploymentConfig:
+    """A stored row that fails ``validate_deployment`` (bad entry-gate fraction)."""
+    from shared.models import STORED_ROW_CONTEXT
+
+    return LiveDeploymentConfig.model_validate(
+        {
+            "id": "77777777-7777-7777-7777-777777777777",
+            "strategy_name": "internal::ramjet",
+            "account_id": "acc-1",
+            "symbols": ["AAPL"],
+            "timeframe": "1h",
+            "status": status,
+            "signal_source": "internal",
+            "signal_source_type": "internal",
+            "signal_config": {},
+            "settings": {"max_entry_deviation_sl_fraction": 25},
+        },
+        context={STORED_ROW_CONTEXT: True},
+    )
+
+
+def _alpaca_account() -> LiveAccountConfig:
+    return LiveAccountConfig(
+        id="acc-1", broker="alpaca", name="Paper", broker_login="", is_demo=True
+    )
+
+
+def _run_ticks_real_load(
+    deployments,
+    ticks: int,
+    *,
+    accounts=None,
+    accounts_env: Path | None = None,
+    adapters=None,
+    tasks=None,
+    snapshot=None,
+):
+    """Run the real sync loop with the REAL ``_load_db_accounts_and_deployments``.
+
+    Only the two DB list functions and the enforcement ledger are stubbed, so
+    ``validate_deployment`` actually runs on every tick - the quarantine path
+    under test. Returns ``(recorder, snapshot)``.
+    """
+    recorder = _RecordingLogger()
+    original_accounts = daemon.list_live_accounts
+    original_deployments = daemon.list_live_deployments
+    original_ledger = daemon.list_stopped_enforced_deployment_ids
+    original_sleep = daemon.asyncio.sleep
+    original_logger = daemon.logger
+    ticks_run = {"count": 0}
+
+    daemon.list_live_accounts = lambda: list(accounts or [])
+    daemon.list_live_deployments = lambda: list(deployments)
+    daemon.list_stopped_enforced_deployment_ids = lambda: set()
+    daemon.logger = recorder
+
+    async def _sleep(_seconds: float) -> None:
+        ticks_run["count"] += 1
+        if ticks_run["count"] >= ticks:
+            raise asyncio.CancelledError
+
+    daemon.asyncio.sleep = _sleep
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                daemon.sync_deployments_loop(
+                    adapters if adapters is not None else {},
+                    tasks if tasks is not None else {},
+                    accounts_env=(
+                        accounts_env
+                        if accounts_env is not None
+                        else Path("/nonexistent/accounts.env")
+                    ),
+                    interval_seconds=0,
+                    deployment_snapshot=snapshot,
+                )
+            )
+    finally:
+        daemon.list_live_accounts = original_accounts
+        daemon.list_live_deployments = original_deployments
+        daemon.list_stopped_enforced_deployment_ids = original_ledger
+        daemon.asyncio.sleep = original_sleep
+        daemon.logger = original_logger
+    return recorder, snapshot
+
+
+def test_invalid_stopped_row_is_still_flattened() -> None:
+    """B1: quarantine refuses entries, never management. A STOPPED row that
+    fails validation must still reach ``_enforce_stopped_deployments`` - on
+    main it loaded and was flattened; dropping it leaves real positions open."""
+    deployment = _invalid_stored_deployment(status="STOPPED")
+    adapter = _SpyAdapter()
+    adapters = {"acc-1": adapter}
+
+    recorder, _snapshot = _run_ticks_real_load(
+        [deployment],
+        1,
+        accounts=[_alpaca_account()],
+        adapters=adapters,
+        tasks={},
+    )
+
+    assert "close_all_positions" in adapter.mutations
+    # And the quarantine alert fired once, naming the validation reason.
+    quarantine_errors = [
+        e for e in recorder.errors if "quarantin" in str(e[0]).lower()
+    ]
+    assert len(quarantine_errors) == 1
+    assert "max_entry_deviation_sl_fraction" in str(quarantine_errors[0])
+
+
+def test_invalid_row_stays_in_the_deployment_snapshot() -> None:
+    """B1: the snapshot feeds trailing stops, strategy exits, the balance
+    poller and reconciliation - an invalid row must stay in it."""
+    deployment = _invalid_stored_deployment()
+    snapshot: list[LiveDeploymentConfig] = []
+
+    _run_ticks_real_load(
+        [deployment],
+        1,
+        accounts=[_alpaca_account()],
+        adapters={"acc-1": _SpyAdapter()},
+        tasks={},
+        snapshot=snapshot,
+    )
+
+    assert [str(d.id) for d in snapshot] == [str(deployment.id)]
+
+
+def test_malformed_global_loss_breaker_env_quarantines_not_disconnects(
+    tmp_path: Path,
+) -> None:
+    """B1: one typo in a GLOBAL ``LOSS_BREAKER_*`` key of ``.accounts.env``
+    must not empty the snapshot or drop the adapter - on main the entry gate
+    refused entries and everything else kept working. Every row is
+    quarantined for entries instead."""
+    accounts_env = tmp_path / "accounts.env"
+    accounts_env.write_text(
+        "LOSS_BREAKER_DAILY_LOSS_FRACTION=0.05%\n", encoding="utf-8"
+    )
+    deployment = _internal_deployment()
+    adapter = _SpyAdapter()
+    adapters = {"acc-1": adapter}
+    snapshot: list[LiveDeploymentConfig] = []
+
+    recorder, _ = _run_ticks_real_load(
+        [deployment],
+        2,
+        accounts=[_alpaca_account()],
+        accounts_env=accounts_env,
+        adapters=adapters,
+        tasks={},
+        snapshot=snapshot,
+    )
+
+    # The account keeps its adapter and the snapshot is not emptied.
+    assert "acc-1" in adapters
+    assert adapter.listener_started
+    assert [str(d.id) for d in snapshot] == [str(deployment.id)]
+    # Quarantine alerted exactly once across both ticks (S1 dedup).
+    quarantine_errors = [
+        e for e in recorder.errors if "quarantin" in str(e[0]).lower()
+    ]
+    assert len(quarantine_errors) == 1
+    assert "LOSS_BREAKER_DAILY_LOSS_FRACTION" in str(quarantine_errors[0])
+
+
+def test_quarantine_alert_fires_once_per_row_per_reason(monkeypatch) -> None:
+    """S1: the quarantine ERROR + ``data.alert`` fires once per (row, reason),
+    again when the reason changes, and again after the row leaves quarantine -
+    never on every sync tick."""
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(daemon, "logger", recorder)
+    deployment = _invalid_stored_deployment()
+    deployment_id = str(deployment.id)
+
+    daemon._alert_quarantined_deployments({deployment_id: "reason-a"}, [deployment])
+    daemon._alert_quarantined_deployments({deployment_id: "reason-a"}, [deployment])
+    assert len(recorder.errors) == 1
+    _msg, _args, kwargs = recorder.errors[0]
+    assert kwargs["extra"]["data"]["alert"] == "deployment_entry_quarantine"
+
+    # A different reason for the same row is a new alert.
+    daemon._alert_quarantined_deployments({deployment_id: "reason-b"}, [deployment])
+    assert len(recorder.errors) == 2
+
+    # Leaving quarantine (fixed or retired) resets the dedup: a relapse with
+    # the same reason alerts again instead of staying quiet forever.
+    daemon._alert_quarantined_deployments({}, [deployment])
+    daemon._alert_quarantined_deployments({deployment_id: "reason-b"}, [deployment])
+    assert len(recorder.errors) == 3

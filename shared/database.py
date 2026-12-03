@@ -6666,6 +6666,10 @@ def _validate_deployment_write_rules(
         broker=account.broker,
         timeframe=_deployment_trailing_timeframe(deployment),
     )
+    # Defensive only: ``LiveDeploymentConfig.status`` is a ``Literal`` the
+    # model already enforces, so this cannot fire for a model-validated row.
+    # It stays as the single copy at the write boundary - the last check
+    # before a status is persisted (G05 review N1).
     deployment_status = str(deployment.status or "ACTIVE").upper()
     if deployment_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
         raise ValueError(f"Invalid deployment status '{deployment.status}'")

@@ -2082,3 +2082,22 @@ def _isolate_daemon_runtime():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(runtime_module, "_RUNTIME", fresh)
         yield fresh
+
+
+@pytest.fixture(autouse=True)
+def _isolate_deployment_entry_quarantine():
+    """Give every test a clean G05 quarantine registry.
+
+    ``_DEPLOYMENT_ENTRY_QUARANTINE`` and ``_QUARANTINE_ALERTED`` are
+    process-wide daemon state rebuilt by ``_load_db_accounts_and_deployments``
+    each sync tick. A test that runs the real loader must not leak a
+    quarantined deployment id into a later test's entry-gate checks, and a
+    test that stubs the loader must not inherit one either.
+    """
+    import live_runner.daemon as daemon_module
+
+    daemon_module._DEPLOYMENT_ENTRY_QUARANTINE.clear()
+    daemon_module._QUARANTINE_ALERTED.clear()
+    yield
+    daemon_module._DEPLOYMENT_ENTRY_QUARANTINE.clear()
+    daemon_module._QUARANTINE_ALERTED.clear()

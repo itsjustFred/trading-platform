@@ -559,8 +559,9 @@ def _stored_row(signal_config: dict):
 def test_stored_row_with_unsupported_trailing_mode_still_loads() -> None:
     """Review finding: a poisoned stored row must not make the whole list raise.
 
-    The write-path validator still rejects the same config (see above); only the
-    read path skips it, and the daemon refuses such signals at signal time.
+    The write-path validator still rejects the same config (see above); the
+    read path quarantines the row - managed, but its entries refused - and
+    the daemon refuses such signals at signal time.
     """
     loaded = _stored_row(
         {"signal_processor_config": {"trailing_mode": "supertrend_flip"}}
@@ -590,13 +591,17 @@ def test_stored_row_load_logs_an_error_for_unsupported_trailing_mode(monkeypatch
 
     _accounts, loaded = asyncio.run(daemon_module._load_db_accounts_and_deployments())
 
-    # G05: the invalid row is skipped with an ERROR, not loaded unenforceable.
-    assert [str(d.id) for d in loaded] == []
+    # G05 quarantine: the invalid row stays loaded and managed - only its
+    # entries are refused - and the ERROR alert names the reason once.
+    assert [str(d.id) for d in loaded] == [STORED_ID]
+    assert daemon_module._DEPLOYMENT_ENTRY_QUARANTINE[STORED_ID]
+    assert "supertrend_flip" in daemon_module._DEPLOYMENT_ENTRY_QUARANTINE[STORED_ID]
     assert len(errors) == 1
     msg, args, kwargs = errors[0]
-    assert "failed validation and is skipped" in msg
+    assert "quarantined" in msg
     assert "supertrend_flip" in str(args)
     assert kwargs["extra"]["data"]["deployment_id"] == STORED_ID
+    assert kwargs["extra"]["data"]["alert"] == "deployment_entry_quarantine"
 
 
 # ── trailing needs a trailable timeframe (#150: never trade untrailed) ───────

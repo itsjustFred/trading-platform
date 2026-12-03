@@ -10,6 +10,11 @@ Status: credential-gated as of 2026-07-13.
 - Alpaca account blocks `ACC1..3` (Nitro, RamJet, RocketFuel) contain paper endpoints only; IDs werden aus `.accounts.env` aufgeloest, nicht hier dokumentiert.
 - Discord signal ingestion was removed (maintainer decision 2026-11-26): stored `discord` deployments are retired and never trade. Discord remains only as the ops-alert webhook (`OPS_ALERT_WEBHOOK_URL`).
 - cTrader credentials are demo credentials if the cTrader smoke is run.
+- Deployment validity has one entry point, `live_runner/deployment_validation.py::validate_deployment`,
+  run by deployment create and account re-point (the viewer API and
+  `shared/database.py::create_live_deployment` / `shared/database.py::update_live_deployment_account`),
+  the YAML config load and the daemon's stored-row load (see "Deployment validation and quarantine"
+  below).
 - Trailing stops: live support is per broker (see "Live Trailing Stops" below). Alpaca executes
   `none` and `percent`; cTrader executes `none` only. Any other combination is rejected when the
   deployment is validated and again at signal time, before anything reaches the broker — including
@@ -92,6 +97,32 @@ Payloads are
 redacted with the same rules as the JSON log formatter before they leave the process. Only the
 live daemon installs the sink today; other entry points are unaffected.
 
+## Deployment validation and quarantine
+
+`live_runner/deployment_validation.py::validate_deployment` is the single validity check. Every
+entry point runs it: deployment create and account re-point (the viewer API delegates to
+`shared/database.py::create_live_deployment` and `shared/database.py::update_live_deployment_account`,
+which compose the same rule functions because `shared` must not import `live_runner`), the YAML
+config load (`live_runner/config_parser.py::parse_live_deployments_config`, used by preflight) and
+the daemon's stored-row load (`live_runner/daemon.py::_load_db_accounts_and_deployments`).
+
+A deployment that fails is refused at create, re-point and YAML load with the rule's reason. The
+YAML load validates the **whole file**: one invalid deployment — including an `account_id` the
+file's own `accounts:` list does not define — refuses the entire config parse and fails the
+preflight for every deployment in it, not just the bad one. (Before G05 an unknown `account_id`
+was only a warning there.)
+
+A **stored** row that fails is different: the daemon never drops it. Quarantine keeps it in
+`deployment_snapshot`, the STOP/PAUSE enforcement sets and the adapter-retention sets exactly as
+before — STOP flattening, strategy exits, trailing amendments, breaker scopes and reconciliation
+all keep working for it — and marks it non-dispatchable for **entries** only. The entry gate's
+`deployment_quarantine` step refuses each entry signal with the validation reason, recorded like
+every other gate refusal. The daemon logs one ERROR with `data.alert`
+`deployment_entry_quarantine` per row per reason (not every sync tick); fix the row or retire it
+and the quarantine lifts on the next load. A malformed loss-breaker value in `.accounts.env` —
+including a *global* `LOSS_BREAKER_*` key — quarantines every deployment for entries the same
+way: nothing is disconnected or unloaded, and entries stay refused until the file parses again.
+
 ## Live Trailing Stops
 
 Per-broker facts (supported modes and timeframes): `shared/broker_facts.py::BROKER_FACTS`,
@@ -131,10 +162,11 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   against the adapter that would submit the order (broker table and the adapter's own
   `supports_stop_amendment` flag). A refused signal is not traded; a requested trail is never
   dropped silently.
-- Stored rows: a stored deployment whose trailing override no live broker executes, or whose
-  processor's own default one does not, still loads (so it stays listed and can be stopped); the
-  daemon logs an error for it at load and every signal it produces is refused before it reaches
-  the broker.
+- Stored rows: a stored deployment that fails validation — a trailing override no live broker
+  executes, a processor default one does not, or any other broken rule — is quarantined, not
+  dropped (see "Deployment validation and quarantine"): it stays listed and manageable, STOP/PAUSE
+  enforcement and exits keep working, and every entry signal it produces is refused by the entry
+  gate before it reaches the broker.
 
 **How `percent` is executed (Alpaca)**
 

@@ -10,16 +10,7 @@ import yaml
 
 from live_runner.account_routing import validate_live_account_routes
 from live_runner.deployment_validation import validate_deployment
-from shared.logging import get_logger
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
-
-
-def _signal_timeframe(deployment: LiveDeploymentConfig) -> str:
-    """The deployment's own signal timeframe, resolved by the model."""
-    return deployment.signal_timeframe
-
-
-logger = get_logger("live-runner")
 
 _UNEXPANDED_ENV_PATTERN = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 # One reference: ``${NAME}`` or ``$NAME``. Group 1 or group 2 holds the name.

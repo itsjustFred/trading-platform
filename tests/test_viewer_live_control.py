@@ -261,26 +261,6 @@ def test_require_promotion_gate_raises_409_on_refusal(monkeypatch):
     assert "no promotion ledger" in refusal.value.detail
 
 
-def test_validate_live_deployment_route_maps_value_error_to_400(monkeypatch):
-    import viewer.main as viewer_main_module
-    from viewer.live_control import validate_live_deployment_route
-
-    def _reject(*_args, **_kwargs):
-        raise ValueError("route is not allowed for this account")
-
-    monkeypatch.setattr(viewer_main_module, "validate_stockkit_deployment_route", _reject)
-    deployment = _deployment()
-    with pytest.raises(HTTPException) as refusal:
-        validate_live_deployment_route(deployment, {"broker_login": "123"})
-    assert refusal.value.status_code == 400
-    assert "route is not allowed" in str(refusal.value.detail)
-
-    monkeypatch.setattr(
-        viewer_main_module, "validate_stockkit_deployment_route", lambda *a, **k: None
-    )
-    assert validate_live_deployment_route(_deployment(), {"broker_login": "123"}) is None
-
-
 def test_pause_non_demo_deployments_pauses_real_money_rows():
     from viewer.live_control import pause_non_demo_deployments
 
@@ -653,7 +633,6 @@ def test_viewer_main_keeps_private_aliases_for_moved_names():
         "_broker_reported_demo_flag": live_control.broker_reported_demo_flag,
         "_promotion_gate_refusal": live_control.promotion_gate_refusal,
         "_require_promotion_gate": live_control.require_promotion_gate,
-        "_validate_live_deployment_route": live_control.validate_live_deployment_route,
         "_pause_non_demo_deployments": live_control.pause_non_demo_deployments,
         "_drain_live_deployment_submissions": (
             live_control.drain_live_deployment_submissions

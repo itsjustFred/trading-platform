@@ -24,6 +24,7 @@ from sqlmodel import select
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import LivePipValue, LiveQuote
+from live_runner.deployment_validation import DeploymentValidationError
 from live_runner.entry_gate import Allow, EntryGate, Reject
 from live_runner.kill_switch import KILL_SWITCH_GLOBAL_SCOPE, KillSwitchMode, LiveHaltError
 from live_runner.loss_breaker import LossBreakerBreachError, LossBreakerLimits
@@ -304,6 +305,16 @@ def _arrange_unknown_level_key(_monkeypatch, _deployment, signal, _adapter):
 
 def _arrange_real_money(_monkeypatch, _deployment, _signal, adapter):
     adapter.demo = False
+
+
+def _arrange_quarantined(monkeypatch, deployment, _signal, _adapter):
+    # G05 quarantine: the daemon's sync loop records the validation reason a
+    # stored row failed with; the gate refuses its entries with that reason.
+    monkeypatch.setattr(
+        daemon,
+        "_DEPLOYMENT_ENTRY_QUARANTINE",
+        {str(deployment.id): "max_entry_deviation_sl_fraction must be within [0, 1]"},
+    )
 
 
 def _arrange_halt_during_broker_awaits(
@@ -846,6 +857,13 @@ GATE_REASON_ROWS = [
         id="flatten-halt",
     ),
     pytest.param(
+        "deployment_quarantine",
+        _arrange_quarantined,
+        "deployment_quarantine",
+        DeploymentValidationError,
+        id="deployment-quarantine",
+    ),
+    pytest.param(
         "loss_breaker",
         _arrange_loss_breaker,
         "loss_breaker_gate",
@@ -1348,6 +1366,7 @@ def test_gate_step_registry_covers_every_step_method() -> None:
     method missing from it is dead code; one listed twice would run twice."""
     assert EntryGate._STEP_NAMES == (
         "_step_entry_halt",
+        "_step_deployment_quarantine",
         "_step_unknown_level_keys",
         "_step_trailing_config",
         "_step_trailing_timeframe",

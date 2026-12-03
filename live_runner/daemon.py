@@ -4399,6 +4399,80 @@ async def _enforce_one_stopped_deployment(
     )
     return True
 
+#: ``deployment_id`` -> the reason its stored row failed
+#: :func:`validate_deployment`, rebuilt every sync tick by
+#: ``_load_db_accounts_and_deployments``. G05 quarantine: a row that fails
+#: validation is NEVER dropped - it stays in ``deployment_snapshot``, the
+#: enforcement sets and the adapter-retention sets exactly as on main, so
+#: STOP/PAUSE enforcement, strategy exits, trailing amendments, breaker
+#: scopes and reconciliation keep working for it. Only its ENTRIES are
+#: refused, by the entry gate's ``deployment_quarantine`` step, with this
+#: reason. The dict is replaced wholesale each tick (clear + update with no
+#: await between), so a signal task can never observe a half-built map.
+_DEPLOYMENT_ENTRY_QUARANTINE: dict[str, str] = {}
+
+#: ``deployment_id`` -> the quarantine reason already alerted at ERROR, so a
+#: row reports once per reason instead of on every sync tick (the same
+#: dedup contract ``already_warned_untradeable`` keeps for #242). Entries are
+#: pruned when the row leaves quarantine, so a fix-then-relapse alerts again.
+_QUARANTINE_ALERTED: dict[str, str] = {}
+
+
+def deployment_entry_quarantine_reason(deployment_id: object) -> str | None:
+    """The validation reason a stored deployment is quarantined for, or None.
+
+    Read by the entry gate's ``deployment_quarantine`` step through the
+    ``daemon`` module attribute, like every other gate seam.
+    """
+    return _DEPLOYMENT_ENTRY_QUARANTINE.get(str(deployment_id))
+
+
+def _alert_quarantined_deployments(
+    quarantined: Mapping[str, str],
+    deployments: Sequence[LiveDeploymentConfig],
+) -> None:
+    """ERROR + ``data.alert`` once per quarantined row per reason.
+
+    Mirrors ``_warn_untradeable_active_deployments``: the same reason for the
+    same row is not repeated on every sync tick, but a row whose reason
+    changes - or that leaves quarantine and relapses - is reported again.
+    """
+    by_id = {str(deployment.id): deployment for deployment in deployments}
+    for deployment_id, reason in quarantined.items():
+        if _QUARANTINE_ALERTED.get(deployment_id) == reason:
+            continue
+        deployment = by_id.get(deployment_id)
+        logger.error(
+            "ALERT: stored live deployment failed validation and is quarantined "
+            "for entries: %s. The row stays managed - STOP/PAUSE enforcement, "
+            "exits and reconciliation keep working - but no entry signal it "
+            "makes will be submitted until the row is fixed or retired.",
+            reason,
+            extra={
+                "data": {
+                    "alert": "deployment_entry_quarantine",
+                    "deployment_id": deployment_id,
+                    "account_id": (
+                        deployment.account_id if deployment is not None else None
+                    ),
+                    "strategy_name": (
+                        deployment.strategy_name if deployment is not None else None
+                    ),
+                    "status": (
+                        deployment.status if deployment is not None else None
+                    ),
+                    "reason": reason,
+                }
+            },
+        )
+        _QUARANTINE_ALERTED[deployment_id] = reason
+    # A row that left quarantine (fixed, retired or deleted) alerts again if
+    # it ever comes back, instead of staying quiet on a stale reason.
+    for deployment_id in list(_QUARANTINE_ALERTED):
+        if deployment_id not in quarantined:
+            del _QUARANTINE_ALERTED[deployment_id]
+
+
 async def _load_db_accounts_and_deployments(
     *,
     accounts_env_values: Mapping[str, str] | None = None,
@@ -4407,17 +4481,20 @@ async def _load_db_accounts_and_deployments(
     deployments_task = asyncio.to_thread(list_live_deployments)
     accounts, deployments = await asyncio.gather(accounts_task, deployments_task)
     # G05: every stored deployment goes through the one validator. A row that
-    # fails is skipped with an ERROR - never loaded, never crashed on - so an
-    # invalid deployment written before a rule existed cannot keep trading.
+    # fails is QUARANTINED, never dropped (review B1): it stays in the
+    # returned list - snapshot, enforcement sets and adapter retention treat
+    # it exactly as on main - and only its entries are refused, by the entry
+    # gate, with the validation reason logged once per row per reason.
     # Retired ``discord`` rows are the exception: they are recognised, not
     # invalid, so they keep the legacy trailing-mode check and their single
     # retirement WARNING exactly as before.
     account_lookup = {account.id: account for account in accounts}
-    valid_deployments: list[LiveDeploymentConfig] = []
+    quarantined: dict[str, str] = {}
+    managed_deployments: list[LiveDeploymentConfig] = []
     for deployment in deployments:
+        managed_deployments.append(deployment)
         if normalize_signal_source(deployment.signal_source) == RETIRED_DISCORD_SIGNAL_SOURCE:
             _check_stored_trailing_mode(deployment, account_lookup)
-            valid_deployments.append(deployment)
             continue
         try:
             validate_deployment(
@@ -4426,17 +4503,18 @@ async def _load_db_accounts_and_deployments(
                 accounts_env_values=accounts_env_values,
             )
         except Exception as exc:  # except-kind: loop-survival
-            # One bad row must not cost the daemon its whole deployment sync:
-            # it is skipped (no adapter work, no dispatch, no enforcement for
-            # it) and the ERROR is the operator's signal to fix or retire it.
-            logger.error(
-                "Stored live deployment failed validation and is skipped: %s",
-                exc,
-                extra={"data": {"deployment_id": str(deployment.id)}},
-            )
+            # Quarantine, not skip: dropping the row would also drop its STOP
+            # enforcement, exits, breaker scopes and reconciliation - the
+            # pre-G05 daemon managed every stored row. Entries are refused by
+            # ``deployment_entry_quarantine_reason`` in the entry gate.
+            quarantined[str(deployment.id)] = str(exc) or type(exc).__name__
             continue
-        valid_deployments.append(deployment)
-    return accounts, valid_deployments
+    # Rebuild the quarantine registry atomically: no await between the clear
+    # and the update, so the entry gate never reads a half-built map.
+    _DEPLOYMENT_ENTRY_QUARANTINE.clear()
+    _DEPLOYMENT_ENTRY_QUARANTINE.update(quarantined)
+    _alert_quarantined_deployments(quarantined, deployments)
+    return accounts, managed_deployments
 
 
 def _check_stored_trailing_mode(

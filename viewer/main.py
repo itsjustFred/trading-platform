@@ -90,9 +90,6 @@ from live_runner.promotion import (
     enforce_promotion_gate,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     is_real_money,  # noqa: F401 - resolved via viewer.main by viewer.live_control
 )
-from live_runner.stockkit_routing import (
-    validate_stockkit_deployment_route,  # noqa: F401 - resolved via viewer.main by viewer.live_control
-)
 from risk.config import RiskConfig
 from runner.agent_process import build_backtest_child_env
 from runner.engines.base import native_strategy_parameter_errors
@@ -647,7 +644,6 @@ _pause_non_demo_deployments = live_control.pause_non_demo_deployments
 _broker_reported_demo_flag = live_control.broker_reported_demo_flag
 _promotion_gate_refusal = live_control.promotion_gate_refusal
 _require_promotion_gate = live_control.require_promotion_gate
-_validate_live_deployment_route = live_control.validate_live_deployment_route
 LiveSubmissionDrainOutcome = live_control.LiveSubmissionDrainOutcome
 LiveSubmissionDrainResult = live_control.LiveSubmissionDrainResult
 _drain_live_deployment_submissions = live_control.drain_live_deployment_submissions

@@ -27,7 +27,15 @@ from collections.abc import Mapping
 from shared.constants import normalize_symbols
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 
-_KNOWN_DEPLOYMENT_STATUSES = frozenset({"ACTIVE", "PAUSED", "STOPPED"})
+
+class DeploymentValidationError(ValueError):
+    """A stored deployment row failed :func:`validate_deployment`.
+
+    Raised by the entry gate's ``deployment_quarantine`` step when the daemon
+    quarantined the row at load (G05): the row stays managed - snapshot,
+    STOP/PAUSE enforcement, exits, adapters - and only its entries are refused,
+    with the validation reason carried in the message.
+    """
 
 
 def validate_deployment(
@@ -92,9 +100,10 @@ def validate_deployment(
         broker=account.broker,
         timeframe=deployment.signal_timeframe,
     )
-    deployment_status = str(deployment.status or "ACTIVE").upper()
-    if deployment_status not in _KNOWN_DEPLOYMENT_STATUSES:
-        raise ValueError(f"Invalid deployment status '{deployment.status}'")
+    # No status check here: ``LiveDeploymentConfig.status`` is a ``Literal``
+    # the model already enforces, so a bad status cannot reach this function.
+    # The one defensive copy lives at the write boundary,
+    # ``shared.database._validate_deployment_write_rules``.
     if not normalize_symbols(deployment.symbols):
         raise ValueError(
             f"Live deployment '{deployment.strategy_name}' has no symbols configured"

@@ -159,8 +159,15 @@ def _daemon_load(
     deployment: LiveDeploymentConfig,
     *,
     accounts_env_values: dict[str, str] | None = None,
-) -> tuple[list[str], list[str]]:
-    """The daemon's DB load. Returns ``(loaded_ids, error_texts)``."""
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """The daemon's DB load. Returns ``(loaded_ids, error_texts, quarantine)``.
+
+    ``quarantine`` is the ``deployment_id -> reason`` map the entry gate reads:
+    an invalid stored row is QUARANTINED, never dropped - it stays in
+    ``loaded_ids`` (snapshot, enforcement, adapters, exits keep working) and
+    only its entries are refused, with the reason logged once per row per
+    reason (G05 review B1).
+    """
     from live_runner import daemon
     monkeypatch.setattr(
         daemon,
@@ -188,7 +195,47 @@ def _daemon_load(
             accounts_env_values=accounts_env_values
         )
     )
-    return [str(item.id) for item in loaded], errors
+    return (
+        [str(item.id) for item in loaded],
+        errors,
+        dict(daemon._DEPLOYMENT_ENTRY_QUARANTINE),
+    )
+
+
+def _db_create(_database, spec) -> str | None:
+    """``shared.database.create_live_deployment`` directly - no viewer.
+
+    The DB write helpers compose the same rule functions as
+    ``validate_deployment`` but cannot import it (``shared`` must not depend
+    on ``live_runner``), so this cell is what proves the two compositions
+    cannot drift apart (review S2). Returns the refusal, or None.
+    """
+    import shared.database as database_module
+
+    try:
+        database_module.create_live_deployment(_stored_deployment(spec))
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _db_repoint(database, spec) -> str | None:
+    """``shared.database.update_live_deployment_account`` directly - no viewer.
+
+    Same drift guard as ``_db_create`` for the re-point write path. Returns
+    the refusal, or None.
+    """
+    import shared.database as database_module
+
+    deployment = _stored_deployment(spec)
+    _insert_stored(database, deployment)
+    try:
+        database_module.update_live_deployment_account(
+            str(deployment.id), TARGET_ACCOUNT_ID
+        )
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 # ── the invalid settings ─────────────────────────────────────────────────────
@@ -245,12 +292,20 @@ CASES: dict[str, dict[str, Any]] = {
         "spec": _deployment_spec(account_id="acc-does-not-exist"),
         "refusal": "Unknown live account",
         # Re-pointing *fixes* an unknown account by moving the row onto a
-        # known target, so the case does not apply to that entry point.
-        "entries": {"api_create", "yaml_load", "daemon_load"},
+        # known target, so the case does not apply to either re-point entry
+        # point.
+        "entries": {"api_create", "yaml_load", "daemon_load", "db_create"},
     },
 }
 
-_ENTRY_POINTS = ("api_create", "api_reassign", "yaml_load", "daemon_load")
+_ENTRY_POINTS = (
+    "api_create",
+    "api_reassign",
+    "yaml_load",
+    "daemon_load",
+    "db_create",
+    "db_repoint",
+)
 
 
 def _cases() -> list[pytest.param]:
@@ -292,6 +347,18 @@ def test_invalid_deployment_refused_at_every_entry_point(
         assert refusal in detail, f"{case_name}: refusal '{detail}' lacks '{refusal}'"
         return
 
+    if entry_point == "db_create":
+        detail = _db_create(database, spec)
+        assert detail is not None, f"{case_name}: db create accepted the deployment"
+        assert refusal in detail, f"{case_name}: refusal '{detail}' lacks '{refusal}'"
+        return
+
+    if entry_point == "db_repoint":
+        detail = _db_repoint(database, spec)
+        assert detail is not None, f"{case_name}: db re-point accepted the deployment"
+        assert refusal in detail, f"{case_name}: refusal '{detail}' lacks '{refusal}'"
+        return
+
     if entry_point == "yaml_load":
         with pytest.raises(ValueError) as excinfo:
             _yaml_load(tmp_path, spec)
@@ -300,13 +367,18 @@ def test_invalid_deployment_refused_at_every_entry_point(
         )
         return
 
-    # daemon_load
+    # daemon_load: quarantine, not drop - the row stays managed and only its
+    # entries are refused, with the validation reason in the quarantine map
+    # and in the once-per-row-per-reason ERROR alert.
     deployment = _stored_deployment(spec)
-    loaded_ids, errors = _daemon_load(monkeypatch, deployment)
-    assert str(deployment.id) not in loaded_ids, (
-        f"{case_name}: daemon loaded an invalid deployment"
+    loaded_ids, errors, quarantine = _daemon_load(monkeypatch, deployment)
+    assert str(deployment.id) in loaded_ids, (
+        f"{case_name}: daemon dropped an invalid deployment instead of quarantining it"
     )
-    assert errors, f"{case_name}: daemon skipped the deployment silently"
+    assert refusal in quarantine.get(str(deployment.id), ""), (
+        f"{case_name}: quarantine reason {quarantine} lacks '{refusal}'"
+    )
+    assert errors, f"{case_name}: daemon quarantined the deployment silently"
     assert any(refusal in text for text in errors), (
         f"{case_name}: daemon errors {errors} lack '{refusal}'"
     )
@@ -322,12 +394,15 @@ def test_valid_deployment_accepted_at_every_entry_point(
 
     assert _create_api(monkeypatch, spec) is None
     assert _reassign_api(monkeypatch, database, spec) is None
+    assert _db_create(database, spec) is None
+    assert _db_repoint(database, spec) is None
     _yaml_load(tmp_path, spec)
 
     deployment = _stored_deployment(spec)
-    loaded_ids, errors = _daemon_load(monkeypatch, deployment)
+    loaded_ids, errors, quarantine = _daemon_load(monkeypatch, deployment)
     assert str(deployment.id) in loaded_ids
     assert errors == []
+    assert quarantine == {}
 
 
 # ── mutation coverage: env threading, daemon resilience, DB write path ────────
@@ -368,18 +443,22 @@ def test_accounts_env_values_reach_the_validator_at_every_entry_point(
         _yaml_load(tmp_path, spec, env_values=env)
 
     deployment = _stored_deployment(spec)
-    loaded_ids, errors = _daemon_load(
+    loaded_ids, errors, quarantine = _daemon_load(
         monkeypatch, deployment, accounts_env_values=env
     )
-    assert str(deployment.id) not in loaded_ids
+    assert str(deployment.id) in loaded_ids
+    assert "LOSS_BREAKER_DAILY_LOSS_FRACTION" in quarantine.get(
+        str(deployment.id), ""
+    )
     assert any("LOSS_BREAKER_DAILY_LOSS_FRACTION" in text for text in errors)
 
 
-def test_daemon_skips_deployment_when_validator_raises_unexpectedly(
+def test_daemon_quarantines_deployment_when_validator_raises_unexpectedly(
     monkeypatch, isolated_db_sandbox
 ) -> None:
-    """``validate_deployment`` failing with a non-ValueError must skip the row,
-    not crash the whole deployment sync."""
+    """``validate_deployment`` failing with a non-ValueError must quarantine
+    the row - not crash the whole deployment sync, and not drop it either:
+    the row stays managed and only its entries are refused."""
     from live_runner import daemon
 
     database, _engine, _data_dir = isolated_db_sandbox
@@ -390,8 +469,11 @@ def test_daemon_skips_deployment_when_validator_raises_unexpectedly(
         raise RuntimeError("processor factory exploded")
 
     monkeypatch.setattr(daemon, "validate_deployment", _boom)
-    loaded_ids, errors = _daemon_load(monkeypatch, deployment)
-    assert str(deployment.id) not in loaded_ids
+    loaded_ids, errors, quarantine = _daemon_load(monkeypatch, deployment)
+    assert str(deployment.id) in loaded_ids
+    assert "processor factory exploded" in quarantine.get(
+        str(deployment.id), ""
+    )
     assert any("processor factory exploded" in text for text in errors)
 
 
@@ -409,8 +491,9 @@ def test_daemon_loads_retired_discord_row_past_the_full_validator(
             settings={"max_entry_deviation_sl_fraction": 25},
         )
     )
-    loaded_ids, errors = _daemon_load(monkeypatch, deployment)
+    loaded_ids, errors, quarantine = _daemon_load(monkeypatch, deployment)
     assert str(deployment.id) in loaded_ids
+    assert str(deployment.id) not in quarantine
     assert not any("max_entry_deviation_sl_fraction" in text for text in errors)
 
 
