@@ -358,10 +358,12 @@ def _load_stored_row(
     monkeypatch.setattr(daemon, "list_live_deployments", lambda: [deployment])
 
     _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
+    from live_runner.runtime import current_runtime
+
     return (
         [str(item.id) for item in loaded],
         errors,
-        dict(daemon._DEPLOYMENT_ENTRY_QUARANTINE),
+        dict(current_runtime().deployment_entry_quarantine),
     )
 
 
@@ -411,9 +413,10 @@ def test_a_stored_row_on_an_unknown_account_is_quarantined(
     monkeypatch.setattr(daemon, "list_live_deployments", lambda: [deployment])
 
     _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
+    from live_runner.runtime import current_runtime
 
     assert [str(item.id) for item in loaded] == [str(deployment.id)]
-    assert "Unknown live account" in daemon._DEPLOYMENT_ENTRY_QUARANTINE.get(
+    assert "Unknown live account" in current_runtime().deployment_entry_quarantine.get(
         str(deployment.id), ""
     )
     assert len(errors) == 1

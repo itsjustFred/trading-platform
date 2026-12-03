@@ -593,9 +593,12 @@ def test_stored_row_load_logs_an_error_for_unsupported_trailing_mode(monkeypatch
 
     # G05 quarantine: the invalid row stays loaded and managed - only its
     # entries are refused - and the ERROR alert names the reason once.
+    from live_runner.runtime import current_runtime
+
+    quarantine = current_runtime().deployment_entry_quarantine
     assert [str(d.id) for d in loaded] == [STORED_ID]
-    assert daemon_module._DEPLOYMENT_ENTRY_QUARANTINE[STORED_ID]
-    assert "supertrend_flip" in daemon_module._DEPLOYMENT_ENTRY_QUARANTINE[STORED_ID]
+    assert quarantine[STORED_ID]
+    assert "supertrend_flip" in quarantine[STORED_ID]
     assert len(errors) == 1
     msg, args, kwargs = errors[0]
     assert "quarantined" in msg

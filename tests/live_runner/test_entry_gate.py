@@ -307,13 +307,14 @@ def _arrange_real_money(_monkeypatch, _deployment, _signal, adapter):
     adapter.demo = False
 
 
-def _arrange_quarantined(monkeypatch, deployment, _signal, _adapter):
+def _arrange_quarantined(_monkeypatch, deployment, _signal, _adapter):
     # G05 quarantine: the daemon's sync loop records the validation reason a
-    # stored row failed with; the gate refuses its entries with that reason.
-    monkeypatch.setattr(
-        daemon,
-        "_DEPLOYMENT_ENTRY_QUARANTINE",
-        {str(deployment.id): "max_entry_deviation_sl_fraction must be within [0, 1]"},
+    # stored row failed with on ``DaemonRuntime.deployment_entry_quarantine``;
+    # the gate refuses its entries with that reason.
+    from live_runner.runtime import current_runtime
+
+    current_runtime().deployment_entry_quarantine[str(deployment.id)] = (
+        "max_entry_deviation_sl_fraction must be within [0, 1]"
     )
 
 
@@ -825,6 +826,41 @@ def test_leased_entry_gate_rows(
             for record in caplog.records
         ]
         assert "broker_position_qty_unreadable" in alerts
+
+
+def test_quarantined_active_deployment_exit_still_submits(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """G05 review N6: quarantine refuses ENTRIES only. A stored row that
+    failed validation stays managed, so the dispatch path still submits its
+    strategy exit - exits return before the gate's quarantine step - while
+    the same row's entry is refused with the validation reason."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _seed_deployment(database, status="ACTIVE")
+    from live_runner.runtime import current_runtime
+
+    current_runtime().deployment_entry_quarantine[str(deployment.id)] = (
+        "max_entry_deviation_sl_fraction must be within [0, 1]"
+    )
+
+    exit_outcome, _exit_events, exit_adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=_exit_signal(deployment),
+        is_exit=True,
+        patch_exit_ledger=True,
+    )
+    assert exit_outcome == "submitted"
+    assert len(exit_adapter.submitted) == 1
+
+    entry_outcome, _entry_events, entry_adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=_entry_signal(deployment),
+        is_exit=False,
+    )
+    assert entry_outcome == "refused"
+    assert entry_adapter.submitted == []
 
 
 # ── Table 3: EntryGate.check() names the step that refused ────────────────────

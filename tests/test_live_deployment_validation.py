@@ -169,6 +169,7 @@ def _daemon_load(
     reason (G05 review B1).
     """
     from live_runner import daemon
+    from live_runner.runtime import current_runtime
     monkeypatch.setattr(
         daemon,
         "list_live_accounts",
@@ -198,7 +199,7 @@ def _daemon_load(
     return (
         [str(item.id) for item in loaded],
         errors,
-        dict(daemon._DEPLOYMENT_ENTRY_QUARANTINE),
+        dict(current_runtime().deployment_entry_quarantine),
     )
 
 

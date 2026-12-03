@@ -4399,32 +4399,25 @@ async def _enforce_one_stopped_deployment(
     )
     return True
 
-#: ``deployment_id`` -> the reason its stored row failed
-#: :func:`validate_deployment`, rebuilt every sync tick by
-#: ``_load_db_accounts_and_deployments``. G05 quarantine: a row that fails
-#: validation is NEVER dropped - it stays in ``deployment_snapshot``, the
-#: enforcement sets and the adapter-retention sets exactly as on main, so
-#: STOP/PAUSE enforcement, strategy exits, trailing amendments, breaker
-#: scopes and reconciliation keep working for it. Only its ENTRIES are
-#: refused, by the entry gate's ``deployment_quarantine`` step, with this
-#: reason. The dict is replaced wholesale each tick (clear + update with no
-#: await between), so a signal task can never observe a half-built map.
-_DEPLOYMENT_ENTRY_QUARANTINE: dict[str, str] = {}
-
-#: ``deployment_id`` -> the quarantine reason already alerted at ERROR, so a
-#: row reports once per reason instead of on every sync tick (the same
-#: dedup contract ``already_warned_untradeable`` keeps for #242). Entries are
-#: pruned when the row leaves quarantine, so a fix-then-relapse alerts again.
-_QUARANTINE_ALERTED: dict[str, str] = {}
-
 
 def deployment_entry_quarantine_reason(deployment_id: object) -> str | None:
     """The validation reason a stored deployment is quarantined for, or None.
 
     Read by the entry gate's ``deployment_quarantine`` step through the
-    ``daemon`` module attribute, like every other gate seam.
+    ``daemon`` module attribute, like every other gate seam. The registry
+    itself lives on ``DaemonRuntime`` (G28): ``deployment_entry_quarantine``
+    is rebuilt every sync tick by ``_load_db_accounts_and_deployments`` and
+    holds ``deployment_id`` -> reason for rows that failed
+    :func:`validate_deployment`.
+
+    G05 quarantine: a row that fails validation is NEVER dropped - it stays
+    in ``deployment_snapshot``, the enforcement sets and the
+    adapter-retention sets exactly as on main, so STOP/PAUSE enforcement,
+    strategy exits, trailing amendments, breaker scopes and reconciliation
+    keep working for it. Only its ENTRIES are refused, by the entry gate's
+    ``deployment_quarantine`` step, with this reason.
     """
-    return _DEPLOYMENT_ENTRY_QUARANTINE.get(str(deployment_id))
+    return current_runtime().deployment_entry_quarantine.get(str(deployment_id))
 
 
 def _alert_quarantined_deployments(
@@ -4436,10 +4429,12 @@ def _alert_quarantined_deployments(
     Mirrors ``_warn_untradeable_active_deployments``: the same reason for the
     same row is not repeated on every sync tick, but a row whose reason
     changes - or that leaves quarantine and relapses - is reported again.
+    The dedup map is ``DaemonRuntime.quarantine_alerted``.
     """
+    alerted = current_runtime().quarantine_alerted
     by_id = {str(deployment.id): deployment for deployment in deployments}
     for deployment_id, reason in quarantined.items():
-        if _QUARANTINE_ALERTED.get(deployment_id) == reason:
+        if alerted.get(deployment_id) == reason:
             continue
         deployment = by_id.get(deployment_id)
         logger.error(
@@ -4465,13 +4460,13 @@ def _alert_quarantined_deployments(
                 }
             },
         )
-        _QUARANTINE_ALERTED[deployment_id] = reason
+        alerted[deployment_id] = reason
     # A row that left quarantine (fixed, retired or deleted) alerts again if
     # it ever comes back, instead of staying quiet on a stale reason. The
     # comprehension snapshots the keys first: entries are deleted while
     # iterating.
-    for deployment_id in [k for k in _QUARANTINE_ALERTED if k not in quarantined]:
-        del _QUARANTINE_ALERTED[deployment_id]
+    for deployment_id in [k for k in alerted if k not in quarantined]:
+        del alerted[deployment_id]
 
 
 async def _load_db_accounts_and_deployments(
@@ -4510,10 +4505,12 @@ async def _load_db_accounts_and_deployments(
             # ``deployment_entry_quarantine_reason`` in the entry gate.
             quarantined[str(deployment.id)] = str(exc) or type(exc).__name__
             continue
-    # Rebuild the quarantine registry atomically: no await between the clear
-    # and the update, so the entry gate never reads a half-built map.
-    _DEPLOYMENT_ENTRY_QUARANTINE.clear()
-    _DEPLOYMENT_ENTRY_QUARANTINE.update(quarantined)
+    # Rebuild the quarantine registry atomically on the runtime: no await
+    # between the clear and the update, so the entry gate never reads a
+    # half-built map.
+    quarantine = current_runtime().deployment_entry_quarantine
+    quarantine.clear()
+    quarantine.update(quarantined)
     _alert_quarantined_deployments(quarantined, deployments)
     return accounts, managed_deployments
 

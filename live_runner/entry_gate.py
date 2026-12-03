@@ -39,7 +39,7 @@ carries SL/TP-shaped keys outside the alias allowlist. G05 (2026-12-03)
 added ``_step_deployment_quarantine``: a stored row that failed
 ``validate_deployment`` at daemon load stays managed - snapshot, STOP/PAUSE
 enforcement, exits, adapters - and only its entries are refused here, with
-the validation reason (``live_runner.daemon._DEPLOYMENT_ENTRY_QUARANTINE``).
+the validation reason (``DaemonRuntime.deployment_entry_quarantine``).
 """
 
 from __future__ import annotations
