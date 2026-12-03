@@ -7191,3 +7191,40 @@ def test_broker_exposure_estimate_fails_closed_on_a_none_positions_read():
 
     with pytest.raises(TypeError):
         asyncio.run(_broker_exposure_estimate(adapter, deployment))
+
+
+def test_ensure_no_exit_in_flight_fails_closed_without_working_order_ids(
+    monkeypatch,
+):
+    """G01: an adapter on the base ``working_order_ids`` default cannot prove
+    an earlier exit finished, so the in-flight check refuses with the
+    cannot-list message rather than the generic read-failure one."""
+    import live_runner.daemon as daemon
+    from live_runner.daemon import ExitInFlightError, _ensure_no_exit_in_flight
+
+    deployment = _deployment()
+    pending = [
+        {
+            "signal_id": "exit-1",
+            "broker_order_id": "bo-exit-1",
+            "requested_qty": 1.0,
+            "filled_qty": 0.0,
+            "action": "sell",
+            "metadata": {},
+        }
+    ]
+    monkeypatch.setattr(
+        daemon,
+        "list_live_deployment_unfilled_exit_orders",
+        lambda _d, _s: [{**row, "deployment_id": str(_d)} for row in pending],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        daemon,
+        "list_account_unfilled_exit_orders",
+        lambda _a, _s, **_k: [],
+        raising=False,
+    )
+
+    with pytest.raises(ExitInFlightError, match="cannot list its working orders"):
+        asyncio.run(_ensure_no_exit_in_flight(FakeLiveAdapter(), deployment, "AAPL"))
