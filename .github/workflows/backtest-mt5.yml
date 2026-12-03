@@ -370,6 +370,7 @@ jobs:
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path 'parity/mt5/artifact/manifest.json' -Encoding utf8
 
       - name: Collect MT5 tester and journal logs
+        if: always()
         # Always: a 0-trade run is exactly when the journal is needed to
         # tell "no signals" from "orders refused". Logs carry deal/price
         # info only — no OHLCV bars, no secrets (R2 creds never touch disk).
