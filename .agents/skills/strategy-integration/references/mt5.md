@@ -6,7 +6,7 @@ Adds to the steps in `SKILL.md` when the source is an MT5 Expert Advisor. The po
 
 - **Source.** The `.mq5` goes into `strategies/<name>/mt5/`. A compiled `.ex5` without source cannot run parity: treat the strategy as an external source and say so in `SOURCE.md`. An `.mq4` is ported to `.mq5` first; that port is itself a conversion and its choices go into `SOURCE.md`.
 - **Inputs.** Every `input` becomes a `STRATEGY_META["parameters"]` entry with the same default. When the run uses non-default inputs, add a setfile (`<SYMBOL>_<TF>.set`) beside the `.mq5`.
-- **Signal trace (optional, recommended for anything with more than two indicators).** Add `TE_Trace("<name>", value)` calls for the values that drive decisions (indicator values, levels, filter states), once per bar. The workflow injects `tools/mt5_ci/TradeExport.mqh` and the `OnDeinit` hook into a copy (see `docs/mt5_trade_export.md` for the shapes it cannot handle); leave the EA's logic untouched. The native port logs the same names, so the comparison can point at the **first divergent bar** instead of "trade 37 is missing".
+- **Signal trace (optional, recommended for anything with more than two indicators).** Add `TE_Trace("<name>", value)` calls for the values that drive decisions (indicator values, levels, filter states), once per bar. The workflow injects `tools/mt5_ci/TradeExport.mqh` and the `OnDeinit` hook into a copy (see `docs/mt5_trade_export.md` for the shapes it cannot handle); leave the EA's logic untouched. The trace lands in the run's artifacts (`te_trace.csv`); log the same values from the native port while debugging, so you can find the **first divergent bar** behind the first divergent trade the comment reports.
 
 ## parity.yaml
 

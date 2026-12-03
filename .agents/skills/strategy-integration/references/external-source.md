@@ -1,6 +1,6 @@
 # External sources
 
-Adds to the steps in `SKILL.md` when the strategy has no MT5 source: a forum post, video, Discord message, paper, blog, Pine script, or a verbal description. There is no reference implementation to run against, so the quoted source is the only oracle, and the review in step 7 is a human reading the README against the source.
+Adds to the steps in `SKILL.md` when the strategy has no MT5 source: a forum post, video, Discord message, paper, blog, or a verbal description (and Pine scripts until Pine parity, #543, runs in CI). There is no reference implementation to run against, so the quoted source is the only oracle, and the review in step 7 is a human reading the README against the source.
 
 ## Pin the rules from the source
 

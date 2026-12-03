@@ -1,6 +1,10 @@
 # Pine scripts
 
-Adds to the steps in `SKILL.md` when the source is a TradingView Pine script. The port is judged by **parity**, like an MT5 EA: CI runs the script in [PineTS](https://github.com/LuxAlgo/PineTS) and the native port on the same bars and posts the comparison on the PR (#543). Parity is informational; judge it with the procedure in [mt5.md](mt5.md#judging-the-parity-comment), starting at the first divergent bar.
+Adds to the steps in `SKILL.md` when the source is a TradingView Pine script.
+
+**Status:** Pine parity in CI is #543 and not running yet. Until it lands, follow [external-source.md](external-source.md) for the evidence (quoted rules, `assumed` choices, human review) and use this file for the Pine-specific semantics below.
+
+The port is judged by **parity**, like an MT5 EA: CI runs the script in [PineTS](https://github.com/LuxAlgo/PineTS) and the native port on the same bars and posts the comparison on the PR (#543). Parity is informational; judge it with the procedure in [mt5.md](mt5.md#judging-the-parity-comment), starting at the first divergent bar.
 
 ## What the script needs
 
