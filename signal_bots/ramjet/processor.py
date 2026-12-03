@@ -52,7 +52,7 @@ class RamJetSignalProcessor:
     - ``percent``: stop trails at a fixed relative distance; requires
       ``trailing_percent`` in (0, 1). Executed by the replay backtest and,
       live, on brokers whose adapter can amend a stop (Alpaca; see
-      ``shared.trailing.LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER``).
+      ``shared.broker_facts.BROKER_FACTS``).
 
     ``supertrend_flip`` was removed (maintainer decision 2026-11-26): the mode
     is refused at construction like any unknown mode, with a "removed"

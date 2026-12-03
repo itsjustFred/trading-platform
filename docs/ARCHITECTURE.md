@@ -22,7 +22,9 @@ Map of the top-level packages. Detail lives in the linked docs; decisions in
 - `risk/` — position sizing and risk gating (`engine.py`, `live.py`,
   `models.py`, `config.py`) shared by backtest and live paths.
 - `live_runner/` — live trading: `daemon.py`, broker adapters
-  (`alpaca_adapter.py`, `ctrader_adapter.py`, `base_adapter.py`),
+  (`alpaca_adapter.py`, `ctrader_adapter.py`, `base_adapter.py`), the
+  per-broker adapter factories (`brokers/`; the static facts live in
+  `shared/broker_facts.py`),
   reconciliation/kill-switch/loss-breaker, `signal_sources/`, preflight.
   Semantics: `docs/live-risk-consistency.md`; ops:
   `docs/live-deploy-runbook.md`, `docs/live-go-live-checklist.md`.

@@ -174,6 +174,43 @@ def test_refresh_routes_each_symbol_to_its_feed_and_skips_unclassifiable(monkeyp
     assert started["stock"] == {"AAPL"}
 
 
+def test_refresh_skips_a_broker_without_market_data_stream_support(monkeypatch) -> None:
+    """cTrader has no stream feed: the deployment must be skipped before any
+    credential lookup, so no Alpaca call is ever made for it (G06 pin)."""
+    started: dict[str, set[str]] = {}
+
+    class _Worker:
+        def __init__(self, *, kind, **_kw) -> None:
+            self.kind = kind
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def set_symbols(self, symbols) -> None:
+            started[self.kind] = set(symbols)
+
+    def _no_credentials(**_kw):
+        raise AssertionError("resolve_alpaca_credentials must not run for cTrader")
+
+    monkeypatch.setattr(mds, "_StreamWorker", _Worker)
+    monkeypatch.setattr(mds, "resolve_alpaca_credentials", _no_credentials)
+    service = mds.LiveMarketDataStreamService()
+    deployment = make_live_deployment(
+        strategy_name="s",
+        account_id="acc",
+        symbols=["BTCUSD", "AAPL"],
+        timeframe="1h",
+    )
+    account = LiveAccountConfig(id="acc", broker="ctrader", broker_login="x")
+
+    asyncio.run(service.refresh_from_deployments([deployment], {"acc": account}))
+
+    assert started == {}
+
+
 def test_bars_for_unslashed_and_slashed_crypto_share_one_key() -> None:
     """Every form of the pair lands on one key, whichever side reads or writes it."""
     service = mds.LiveMarketDataStreamService()
