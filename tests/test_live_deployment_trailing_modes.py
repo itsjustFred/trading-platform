@@ -143,15 +143,15 @@ def test_creating_a_percent_default_on_an_untrailable_timeframe_is_refused(
 def test_a_stored_row_with_a_percent_default_on_an_untrailable_timeframe_is_reported(
     monkeypatch,
 ) -> None:
-    """Loudness gap, not a trading one: the signal-time gates still refuse, so
-    the load path must say why instead of staying quiet."""
+    """Loudness gap, not a trading one: G05 skips the row and says why."""
     _bot_defaulting_to(monkeypatch, trailing_mode="percent", trailing_percent=0.02)
     deployment = _stored_row(
         {"signal_processor": "ramjet"}, timeframe="1d"
     ).to_live_deployment()
 
-    errors = _load_stored_row(monkeypatch, deployment)
+    loaded_ids, errors = _load_stored_row(monkeypatch, deployment)
 
+    assert loaded_ids == []
     assert len(errors) == 1
     _msg, args, _kwargs = errors[0]
     assert "cannot be executed live on timeframe" in str(args)
@@ -312,7 +312,10 @@ def test_re_pointing_to_a_broker_that_cannot_run_the_bot_default_is_refused(
     deployment.account_id = "acct-alpaca"
     database.create_live_deployment(deployment)
 
-    with pytest.raises(ValueError, match="not supported"):
+    # G05: re-point runs the same rule set create does, in the same order, so
+    # the StockKit route check - which create would also hit first - refuses
+    # before the trailing check gets a say.
+    with pytest.raises(ValueError, match="must route to Alpaca account"):
         database.update_live_deployment_account(str(deployment.id), "acct-ctrader")
 
 
@@ -331,8 +334,14 @@ def _stored_row(signal_config: dict, timeframe: str = "5m") -> LiveDeploymentMod
     )
 
 
-def _load_stored_row(monkeypatch, deployment: LiveDeploymentConfig) -> list[tuple]:
-    """Run the daemon's load path over one stored deployment; return its errors."""
+def _load_stored_row(
+    monkeypatch, deployment: LiveDeploymentConfig
+) -> tuple[list[str], list[tuple]]:
+    """Run the daemon's load path over one stored deployment.
+
+    Returns ``(loaded_ids, errors)``. G05: an invalid stored row is skipped
+    with an ERROR, never loaded and never crashing the list.
+    """
     errors: list[tuple] = []
     monkeypatch.setattr(
         daemon,
@@ -347,36 +356,39 @@ def _load_stored_row(monkeypatch, deployment: LiveDeploymentConfig) -> list[tupl
     monkeypatch.setattr(daemon, "list_live_deployments", lambda: [deployment])
 
     _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
-    assert [str(item.id) for item in loaded] == [str(deployment.id)]
-    return errors
+    return [str(item.id) for item in loaded], errors
 
 
-def test_stored_row_with_a_flip_bot_default_still_loads_and_logs_an_error(
+def test_stored_row_with_a_flip_bot_default_is_skipped_and_logged(
     monkeypatch,
 ) -> None:
-    """A row written before this check existed must not make the list raise."""
+    """A row written before this check existed must not make the list raise -
+    and G05 skips it outright instead of loading it unenforceable."""
     _bot_defaulting_to(monkeypatch, **_FLIP_OVERRIDES)
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
 
-    errors = _load_stored_row(monkeypatch, deployment)
+    loaded_ids, errors = _load_stored_row(monkeypatch, deployment)
 
+    assert loaded_ids == []
     assert len(errors) == 1
     msg, args, _kwargs = errors[0]
-    assert "unsupported trailing mode" in msg
+    assert "failed validation and is skipped" in msg
     assert "supertrend_flip" in str(args)
 
 
 def test_stored_row_with_a_working_bot_default_loads_quietly(monkeypatch) -> None:
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
 
-    assert _load_stored_row(monkeypatch, deployment) == []
+    loaded_ids, errors = _load_stored_row(monkeypatch, deployment)
+    assert loaded_ids == [str(deployment.id)]
+    assert errors == []
 
 
-def test_a_stored_row_on_an_unknown_account_is_not_charged_to_any_broker(
+def test_a_stored_row_on_an_unknown_account_is_skipped(
     monkeypatch,
 ) -> None:
-    """The load path must not refuse more than the signal-time gates do: an
-    account the list cannot resolve degrades to the "any live broker" stage."""
+    """G05: the load path refuses what create refuses - an account the list
+    cannot resolve is itself invalid, not a reason to degrade the broker."""
     _bot_defaulting_to(monkeypatch, trailing_mode="percent", trailing_percent=0.02)
     deployment = _stored_row({"signal_processor": "ramjet"}).to_live_deployment()
     errors: list[tuple] = []
@@ -388,9 +400,12 @@ def test_a_stored_row_on_an_unknown_account_is_not_charged_to_any_broker(
     monkeypatch.setattr(daemon, "list_live_accounts", lambda: [])
     monkeypatch.setattr(daemon, "list_live_deployments", lambda: [deployment])
 
-    asyncio.run(daemon._load_db_accounts_and_deployments())
+    _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
 
-    assert errors == []
+    assert [str(item.id) for item in loaded] == []
+    assert len(errors) == 1
+    _msg, args, _kwargs = errors[0]
+    assert "Unknown live account" in str(args)
 
 
 def test_the_any_broker_stage_still_refuses_a_mode_no_broker_runs(monkeypatch) -> None:

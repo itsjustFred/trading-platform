@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import patch
+
+import pytest
 
 from live_runner.config_parser import parse_live_deployments_config
 
@@ -37,7 +38,10 @@ deployments:
     assert deployments[0].timeframe == "1h"
 
 
-def test_parse_live_deployments_warns_for_missing_account(tmp_path: Path):
+def test_parse_live_deployments_refuses_missing_account(tmp_path: Path):
+    """G05: an account_id the config does not define is a refusal, not a
+    warning - the deployment could never trade, and preflight already reported
+    it as an error."""
     config_path = tmp_path / "live_deployments.yaml"
     config_path.write_text(
         """
@@ -56,10 +60,5 @@ deployments:
         encoding="utf-8",
     )
 
-    with patch("live_runner.config_parser.logger.warning") as warning_mock:
-        _, deployments = parse_live_deployments_config(config_path)
-
-    assert len(deployments) == 1
-    warning_mock.assert_called_once()
-    _, kwargs = warning_mock.call_args
-    assert kwargs["extra"]["data"]["account_id"] == "unknown-account"
+    with pytest.raises(ValueError, match="Unknown live account 'unknown-account'"):
+        parse_live_deployments_config(config_path)

@@ -122,7 +122,7 @@ def test_daemon_fails_closed_before_adapter_creation_for_duplicate_ctrader_targe
     ]
     adapter_creations: list[str] = []
 
-    async def _load_state():
+    async def _load_state(*_args, **_kwargs):
         return accounts, deployments
 
     def _create_adapter(account, **_kwargs):

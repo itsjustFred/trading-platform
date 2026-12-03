@@ -9,9 +9,9 @@ from typing import Any
 import yaml
 
 from live_runner.account_routing import validate_live_account_routes
+from live_runner.deployment_validation import validate_deployment
 from shared.logging import get_logger
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
-from shared.trailing import validate_live_deployment_trailing_mode
 
 
 def _signal_timeframe(deployment: LiveDeploymentConfig) -> str:
@@ -115,28 +115,16 @@ def parse_live_deployments_config(
     deployments = [LiveDeploymentConfig.model_validate(item) for item in raw_deployments]
     validate_live_account_routes(accounts)
 
-    account_brokers = {account.id: account.broker for account in accounts}
-    account_ids = set(account_brokers)
+    # G05: the YAML is a deployment entry point like any other, so each
+    # deployment goes through the one validator. An account_id the config does
+    # not define is a refusal now, not a warning: the deployment could never
+    # trade, and preflight already reported it as an error.
+    account_by_id = {account.id: account for account in accounts}
     for deployment in deployments:
-        # #150/#167 fail closed: live trailing support is per broker. An
-        # unknown account has no broker, which supports mode "none" only. The
-        # mode is checked whether the deployment sets it explicitly or its
-        # signal processor emits it by default (the bot's own config).
-        validate_live_deployment_trailing_mode(
+        validate_deployment(
             deployment,
-            context=f"live deployment '{deployment.strategy_name}'",
-            broker=account_brokers.get(deployment.account_id),
-            timeframe=_signal_timeframe(deployment),
+            account_by_id.get(deployment.account_id),
+            accounts_env_values=env_values,
         )
-        if deployment.account_id not in account_ids:
-            logger.warning(
-                "Live deployment references unknown account_id",
-                extra={
-                    "data": {
-                        "strategy_name": deployment.strategy_name,
-                        "account_id": deployment.account_id,
-                    }
-                },
-            )
 
     return accounts, deployments

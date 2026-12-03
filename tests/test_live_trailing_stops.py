@@ -1686,7 +1686,7 @@ def test_sync_loop_publishes_the_shared_deployment_snapshot(monkeypatch) -> None
         )
     ]
 
-    async def _load_state():
+    async def _load_state(*_args, **_kwargs):
         return [], deployments
 
     async def _stop_after_iteration(_seconds: float) -> None:

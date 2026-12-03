@@ -81,6 +81,7 @@ from live_runner.deployment_policy import (
     normalize_signal_source,
     untradeable_signal_source_reason,
 )
+from live_runner.deployment_validation import validate_deployment
 from live_runner.exit_signals import (
     DEFAULT_QTY_TOLERANCE,
     EXIT_POSITION_SIDE_KEY,
@@ -4409,44 +4410,79 @@ async def _enforce_one_stopped_deployment(
     return True
 
 async def _load_db_accounts_and_deployments(
+    *,
+    accounts_env_values: Mapping[str, str] | None = None,
 ) -> tuple[list[LiveAccountConfig], list[LiveDeploymentConfig]]:
     accounts_task = asyncio.to_thread(list_live_accounts)
     deployments_task = asyncio.to_thread(list_live_deployments)
     accounts, deployments = await asyncio.gather(accounts_task, deployments_task)
-    # #150: a stored deployment whose trailing override live cannot run is still
-    # loaded (so it stays listed, stoppable and enforceable), but every signal
-    # it produces is refused by the live gates. Say so loudly at load time. The
-    # same holds for a mode that only comes from the bot's own config default:
-    # it is not visible in the deployment's config, so the processor that would
-    # emit it is built here and asked (its config file is a few KB).
-    account_brokers = {account.id: account.broker for account in accounts}
+    # G05: every stored deployment goes through the one validator. A row that
+    # fails is skipped with an ERROR - never loaded, never crashed on - so an
+    # invalid deployment written before a rule existed cannot keep trading.
+    # Retired ``discord`` rows are the exception: they are recognised, not
+    # invalid, so they keep the legacy trailing-mode check and their single
+    # retirement WARNING exactly as before.
+    account_lookup = {account.id: account for account in accounts}
+    valid_deployments: list[LiveDeploymentConfig] = []
     for deployment in deployments:
+        if normalize_signal_source(deployment.signal_source) == RETIRED_DISCORD_SIGNAL_SOURCE:
+            _check_stored_trailing_mode(deployment, account_lookup)
+            valid_deployments.append(deployment)
+            continue
         try:
-            validate_live_deployment_trailing_mode(
+            validate_deployment(
                 deployment,
-                context=f"live deployment '{deployment.strategy_name}' ({deployment.id})",
-                broker=account_brokers.get(deployment.account_id, ANY_BROKER),
-                timeframe=_deployment_signal_timeframe(deployment),
-            )
-        except ValueError as exc:
-            logger.error(
-                "Stored live deployment has an unsupported trailing mode; its entry "
-                "signals will be refused: %s",
-                exc,
-                extra={"data": {"deployment_id": str(deployment.id)}},
+                account_lookup.get(deployment.account_id),
+                accounts_env_values=accounts_env_values,
             )
         except Exception as exc:  # except-kind: loop-survival
-            # Anything else reading the deployment's trailing mode can raise. It
-            # must not cost the whole deployment list its sync tick: the
-            # signal-time gates still refuse every signal this deployment makes,
-            # so a stored row is surfaced here and traded nowhere.
+            # One bad row must not cost the daemon its whole deployment sync:
+            # it is skipped (no adapter work, no dispatch, no enforcement for
+            # it) and the ERROR is the operator's signal to fix or retire it.
             logger.error(
-                "Stored live deployment's trailing mode could not be checked; its entry "
-                "signals will be refused: %s",
+                "Stored live deployment failed validation and is skipped: %s",
                 exc,
                 extra={"data": {"deployment_id": str(deployment.id)}},
             )
-    return accounts, deployments
+            continue
+        valid_deployments.append(deployment)
+    return accounts, valid_deployments
+
+
+def _check_stored_trailing_mode(
+    deployment: LiveDeploymentConfig,
+    account_lookup: Mapping[str, LiveAccountConfig],
+) -> None:
+    """The pre-G05 load-path check kept for retired ``discord`` rows only."""
+    try:
+        validate_live_deployment_trailing_mode(
+            deployment,
+            context=f"live deployment '{deployment.strategy_name}' ({deployment.id})",
+            broker=(
+                account_lookup[deployment.account_id].broker
+                if deployment.account_id in account_lookup
+                else ANY_BROKER
+            ),
+            timeframe=_deployment_signal_timeframe(deployment),
+        )
+    except ValueError as exc:
+        logger.error(
+            "Stored live deployment has an unsupported trailing mode; its entry "
+            "signals will be refused: %s",
+            exc,
+            extra={"data": {"deployment_id": str(deployment.id)}},
+        )
+    except Exception as exc:  # except-kind: loop-survival
+        # Anything else reading the deployment's trailing mode can raise. It
+        # must not cost the whole deployment list its sync tick: the
+        # signal-time gates still refuse every signal this deployment makes,
+        # so a stored row is surfaced here and traded nowhere.
+        logger.error(
+            "Stored live deployment's trailing mode could not be checked; its entry "
+            "signals will be refused: %s",
+            exc,
+            extra={"data": {"deployment_id": str(deployment.id)}},
+        )
 
 
 def _warn_retired_discord_deployments(
@@ -4871,7 +4907,9 @@ async def sync_deployments_loop(
             # entry gate asks for it on every order. Never raises - an
             # unreadable state answers 'halted in entries mode'.
             await asyncio.to_thread(halt_state.refresh)
-            accounts, deployments = await _load_db_accounts_and_deployments()
+            accounts, deployments = await _load_db_accounts_and_deployments(
+                accounts_env_values=accounts_env_values
+            )
             # #242: an ACTIVE row nothing can trade gets a broker adapter and an
             # execution listener, so it looks live in the log and the dashboard.
             _warn_untradeable_active_deployments(

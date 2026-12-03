@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from live_runner import daemon
-from shared.models import LiveDeploymentConfig, LiveSignal
+from shared.models import LiveAccountConfig, LiveDeploymentConfig, LiveSignal
 from shared.trailing import (
     KNOWN_TRAILING_MODES,
     LIVE_ANY_BROKER_TRAILING_MODES,
@@ -326,11 +326,17 @@ def test_repointing_a_percent_deployment_to_a_broker_without_support_is_refused(
 
 
 @pytest.mark.parametrize(
-    ("account_id", "accepted"),
-    [("alp", True), ("ct", False), ("missing", False)],
+    ("account_id", "accepted", "refusal"),
+    [
+        ("alp", True, ""),
+        ("ct", False, "'percent' is not supported"),
+        # G05: an account the config does not define is refused outright -
+        # there is no broker to validate the mode against.
+        ("missing", False, "Unknown live account 'missing'"),
+    ],
 )
 def test_yaml_deployments_validate_percent_against_the_account_broker(
-    tmp_path, account_id: str, accepted: bool
+    tmp_path, account_id: str, accepted: bool, refusal: str
 ) -> None:
     from live_runner.config_parser import parse_live_deployments_config
 
@@ -359,7 +365,7 @@ deployments:
         _accounts, deployments = parse_live_deployments_config(config)
         assert len(deployments) == 1
     else:
-        with pytest.raises(ValueError, match="'percent' is not supported"):
+        with pytest.raises(ValueError, match=refusal):
             parse_live_deployments_config(config)
 
 
@@ -536,15 +542,20 @@ def test_stored_row_load_logs_an_error_for_unsupported_trailing_mode(monkeypatch
         "logger",
         SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
     )
-    monkeypatch.setattr(daemon_module, "list_live_accounts", lambda: [])
+    monkeypatch.setattr(
+        daemon_module,
+        "list_live_accounts",
+        lambda: [LiveAccountConfig(id="acct-1", broker="alpaca")],
+    )
     monkeypatch.setattr(daemon_module, "list_live_deployments", lambda: [deployment])
 
     _accounts, loaded = asyncio.run(daemon_module._load_db_accounts_and_deployments())
 
-    assert [str(d.id) for d in loaded] == [STORED_ID]
+    # G05: the invalid row is skipped with an ERROR, not loaded unenforceable.
+    assert [str(d.id) for d in loaded] == []
     assert len(errors) == 1
     msg, args, kwargs = errors[0]
-    assert "unsupported trailing mode" in msg
+    assert "failed validation and is skipped" in msg
     assert "supertrend_flip" in str(args)
     assert kwargs["extra"]["data"]["deployment_id"] == STORED_ID
 

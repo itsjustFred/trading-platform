@@ -80,6 +80,7 @@ os.environ.setdefault("LOG_DIR", str(LOG_DIR))
 
 from live_runner.broker_reconciliation import load_reconciliation_report
 from live_runner.ctrader_deployment import build_ctrader_deployment_plan
+from live_runner.deployment_validation import validate_deployment
 from live_runner.kill_switch import (
     KillSwitchMode,
     kill_switch_payload,  # noqa: F401 - resolved via viewer.main by viewer.live_control
@@ -93,7 +94,6 @@ from live_runner.stockkit_routing import (
     validate_stockkit_deployment_route,  # noqa: F401 - resolved via viewer.main by viewer.live_control
 )
 from risk.config import RiskConfig
-from risk.live import entry_gate_settings
 from runner.agent_process import build_backtest_child_env
 from runner.engines.base import native_strategy_parameter_errors
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
@@ -10620,6 +10620,24 @@ def _public_value_error_detail(exc: Exception) -> str:
     return redact_text(str(exc))[:300]
 
 
+def _accounts_env_values_for_validation() -> dict[str, str]:
+    """The ``.accounts.env`` values deployment validation resolves routes with.
+
+    Same fallback the database layer uses: validation still runs and fails
+    closed for a route it can no longer resolve, but it is not silent.
+    """
+    from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+    from live_runner.accounts_env import load as load_accounts_env_values
+
+    try:
+        return load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
+    except Exception as exc:
+        logger.warning(
+            "Could not load the accounts env for StockKit route validation: %s", exc
+        )
+        return {}
+
+
 def _validated_signal_replay_request(
     payload: BacktestRunSignalsRequest,
 ) -> tuple[
@@ -13015,13 +13033,35 @@ async def create_live_deployment_endpoint(
             signal_config=signal_config_payload,
             settings=payload.settings or {},
         )
-        # #125: refuse invalid entry-gate settings before anything is stored.
-        entry_gate_settings(deployment.settings)
     except ValueError as exc:
-        # Model-level config rejections (e.g. #150 trailing override) and
-        # invalid gate settings are client errors, not a 500.
+        # Model-level config rejections (e.g. #150 trailing override) are
+        # client errors, not a 500.
         raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
-    _validate_live_deployment_route(deployment, account_payload)
+    # G05: the create entry point validates through the one deployment
+    # validator - entry-gate/cap/breaker/reconciliation settings, the StockKit
+    # route and the per-broker trailing mode included - instead of each check
+    # being spelled out here. The account is the one
+    # ``_ensure_live_account_for_deployment`` just verified (persisted or
+    # freshly discovered), so validation sees the same identity the rest of
+    # the endpoint does. Model-level config rejections and invalid settings
+    # are client errors, not a 500.
+    try:
+        account_config = LiveAccountConfig(
+            id=str(account_payload.get("id") or payload.account_id),
+            broker=str(account_payload.get("broker") or ""),
+            name=str(account_payload.get("name") or ""),
+            broker_login=(
+                account_payload.get("broker_login") or account_payload.get("login")
+            ),
+            ctid=account_payload.get("ctid"),
+        )
+        validate_deployment(
+            deployment,
+            account_config,
+            accounts_env_values=_accounts_env_values_for_validation(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
     # Promotion gate (#165). A deployment is created ACTIVE, so this is a
     # deploy action in its own right, not only a record being written.
     _require_promotion_gate(
@@ -13725,7 +13765,8 @@ async def update_live_deployment_account_endpoint(
     # A stored row is not evidence that the broker still reports the account.
     # Re-pointing moves real orders, so it gets the same demo re-verification as
     # arming, immediately before the write.
-    if await asyncio.to_thread(get_live_account, payload.account_id) is None:
+    target_account = await asyncio.to_thread(get_live_account, payload.account_id)
+    if target_account is None:
         reason = f"Refusing to re-point at unknown account '{payload.account_id}'"
         await _audit_live_control(
             action="deployment.account",
@@ -13736,6 +13777,30 @@ async def update_live_deployment_account_endpoint(
             detail={"reason": reason, "account_id": str(payload.account_id or "")},
         )
         raise HTTPException(status_code=400, detail=reason)
+
+    # G05: re-pointing is a deployment write, so the deployment is re-validated
+    # against the *target* account through the one validator - the StockKit
+    # route, the settings rules and the per-broker trailing mode included.
+    # Before G05 only the trailing check ran (inside the DB write), so a
+    # deployment create would refuse could still be moved onto another account.
+    try:
+        validate_deployment(
+            deployment,
+            target_account,
+            accounts_env_values=_accounts_env_values_for_validation(),
+            context=f"live deployment '{deployment.strategy_name}' re-point",
+        )
+    except ValueError as exc:
+        reason = _public_value_error_detail(exc)
+        await _audit_live_control(
+            action="deployment.account",
+            target_type="live_deployment",
+            target_id=deployment_id,
+            request=request,
+            succeeded=False,
+            detail={"reason": reason, "account_id": str(payload.account_id or "")},
+        )
+        raise HTTPException(status_code=400, detail=reason) from exc
 
     if not await _reverify_account_against_broker(payload.account_id):
         await _audit_live_control(

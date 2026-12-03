@@ -4,8 +4,9 @@ Every invalid deployment setting must be refused the same way no matter where
 the deployment comes from: the create API, the account re-point API, the YAML
 config load and the daemon's DB load. Before G05 each entry point enforced a
 different subset - e.g. re-pointing ran only the trailing check, never the
-StockKit route check - so the cells main accepted were ``xfail(strict)`` in
-this test-first commit; the fix commit removes the marks.
+StockKit route check - so the 25 cells ``origin/main`` accepted were
+``xfail(strict)`` in the test-first commit; they pass now that every entry
+point routes through ``live_runner.deployment_validation.validate_deployment``.
 """
 
 from __future__ import annotations
@@ -241,69 +242,18 @@ CASES: dict[str, dict[str, Any]] = {
 _ENTRY_POINTS = ("api_create", "api_reassign", "yaml_load", "daemon_load")
 
 
-def _xfail_cells() -> set[tuple[str, str]]:
-    """(case, entry point) pairs ``origin/main`` accepts - the gaps G05 closes.
-
-    Verified by running this file against a detached ``origin/main`` worktree:
-    exactly these 25 cells failed there (11 cells already refused, 25 xfailed).
-    """
-    return {
-        # Re-point ran only the trailing check: every settings rule, the
-        # StockKit route and the intrinsic field checks were skipped.
-        ("entry_gate_fraction", "api_reassign"),
-        ("pre_submit_cap", "api_reassign"),
-        ("loss_breaker", "api_reassign"),
-        ("reconciliation_interval", "api_reassign"),
-        ("marked_stockkit_non_discord", "api_reassign"),
-        ("empty_symbols", "api_reassign"),
-        ("blank_timeframe", "api_reassign"),
-        # The YAML load warned on an unknown account and checked nothing else.
-        ("entry_gate_fraction", "yaml_load"),
-        ("pre_submit_cap", "yaml_load"),
-        ("loss_breaker", "yaml_load"),
-        ("reconciliation_interval", "yaml_load"),
-        ("marked_stockkit_non_discord", "yaml_load"),
-        ("empty_symbols", "yaml_load"),
-        ("blank_timeframe", "yaml_load"),
-        ("unknown_account", "yaml_load"),
-        # The daemon load logged trailing-mode errors but kept the row, and
-        # never ran any other rule.
-        ("entry_gate_fraction", "daemon_load"),
-        ("pre_submit_cap", "daemon_load"),
-        ("loss_breaker", "daemon_load"),
-        ("reconciliation_interval", "daemon_load"),
-        ("marked_stockkit_non_discord", "daemon_load"),
-        ("trailing_override_unservable", "daemon_load"),
-        ("empty_symbols", "daemon_load"),
-        ("blank_timeframe", "daemon_load"),
-        ("unknown_account", "daemon_load"),
-        # Create refused everything except a blank timeframe.
-        ("blank_timeframe", "api_create"),
-    }
-
-
 def _cases() -> list[pytest.param]:
-    xfail = _xfail_cells()
     params = []
     for case_name, case in CASES.items():
         entries = case.get("entries", set(_ENTRY_POINTS))
         for entry_point in _ENTRY_POINTS:
             if entry_point not in entries:
                 continue
-            mark = (
-                pytest.mark.xfail(
-                    strict=True,
-                    reason=f"G05 gap: {entry_point} did not refuse '{case_name}' on main",
-                )
-                if (case_name, entry_point) in xfail
-                else None
-            )
             params.append(
                 pytest.param(
                     case_name,
                     entry_point,
                     case,
-                    marks=[mark] if mark is not None else [],
                     id=f"{case_name}__{entry_point}",
                 )
             )

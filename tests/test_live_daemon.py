@@ -821,7 +821,7 @@ def _run_ticks_recorder(deployments, ticks: int, *, accounts=None, adapters=None
     original_ledger = daemon.list_stopped_enforced_deployment_ids
     ticks_run = {"count": 0}
 
-    async def _load_state():
+    async def _load_state(*_args, **_kwargs):
         return list(accounts or []), deployments
 
     async def _sleep(_seconds: float) -> None:

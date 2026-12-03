@@ -43,6 +43,7 @@ from sqlmodel.sql.expression import SelectOfScalar
 from shared.alpaca_symbols import classify_alpaca_symbol, crypto_pair_key
 from shared.constants import DATA_DIR as RESOLVED_DATA_DIR
 from shared.constants import normalize_symbols
+from shared.deployment_source import resolve_signal_source_columns
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import get_logger
 from shared.models import (
@@ -1504,13 +1505,9 @@ class LiveDeploymentModel(SQLModel, table=True):
     @classmethod
     def from_live_deployment(cls, deployment: LiveDeploymentConfig) -> "LiveDeploymentModel":
         now = _utcnow_naive()
-        source_type = str(deployment.signal_source_type or "").lower()
-        source_name = str(deployment.signal_source or "").lower()
-        if source_type not in {"internal", "discord"}:
-            source_type = source_name if source_name in {"internal", "discord"} else "internal"
-        elif source_type == "internal" and source_name == "discord":
-            source_type = "discord"
-        source_name = source_name if source_name in {"internal", "discord"} else source_type
+        source_type, source_name = resolve_signal_source_columns(
+            deployment.signal_source, deployment.signal_source_type
+        )
         source_id = str(deployment.signal_source_id or "").strip()
         symbol_filter = normalize_symbols(deployment.symbol_filter)
         return cls(
@@ -1535,8 +1532,11 @@ class LiveDeploymentModel(SQLModel, table=True):
         )
 
     def to_live_deployment(self) -> LiveDeploymentConfig:
-        source_type = str(self.signal_source_type or self.signal_source or "internal").lower()
-        source_name = str(self.signal_source or source_type or "internal").lower()
+        # The same reconciliation the write path applies, so a stored row reads
+        # back exactly as a rewrite of it would persist (G05: one normaliser).
+        source_type, source_name = resolve_signal_source_columns(
+            self.signal_source, self.signal_source_type
+        )
         # Rehydrating a stored row must not raise on the write-path trailing
         # check: one bad row would otherwise break every deployment listing.
         # See STORED_ROW_CONTEXT in shared/models.py.
@@ -1549,14 +1549,10 @@ class LiveDeploymentModel(SQLModel, table=True):
                 "timeframe": self.timeframe,
                 "status": self.status,
                 "stopped_enforced_at": self.stopped_enforced_at,
-                "signal_source_type": (
-                    source_type if source_type in {"internal", "discord"} else "internal"
-                ),
+                "signal_source_type": source_type,
                 "signal_source_id": str(self.signal_source_id or "").strip() or None,
                 "symbol_filter": normalize_symbols(self.symbol_filter_json),
-                "signal_source": (
-                    source_name if source_name in {"internal", "discord"} else "internal"
-                ),
+                "signal_source": source_name,
                 "signal_config": self.signal_config_json or {},
                 "settings": self.settings_json or {},
             },
@@ -6560,30 +6556,47 @@ def get_live_deployment(deployment_id: str) -> LiveDeploymentConfig | None:
 
 
 def _resolve_deployment_signal_source(deployment: LiveDeploymentConfig) -> tuple[str, str]:
-    """Validate and normalize the deployment signal source type and source."""
-    signal_source_type = str(deployment.signal_source_type or "").lower()
-    signal_source_name = str(deployment.signal_source or "").lower()
-    if signal_source_type not in {"internal", "discord"}:
-        signal_source_type = (
-            signal_source_name if signal_source_name in {"internal", "discord"} else "internal"
-        )
-    elif signal_source_type == "internal" and signal_source_name == "discord":
-        signal_source_type = "discord"
-    if signal_source_type not in {"internal", "discord"}:
-        raise ValueError(
-            f"Invalid signal source type '{deployment.signal_source_type or deployment.signal_source}'"
-        )
-    signal_source = signal_source_name if signal_source_name in {"internal", "discord"} else signal_source_type
-    if signal_source not in {"internal", "discord"}:
-        signal_source = signal_source_type
-    return signal_source_type, signal_source
+    """Validate and normalize the deployment signal source type and source.
+
+    The reconciliation itself is ``shared.deployment_source``'s one normaliser
+    (G05); this wrapper only names the deployment for the error path.
+    """
+    return resolve_signal_source_columns(
+        deployment.signal_source, deployment.signal_source_type
+    )
 
 
-def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentConfig:
+def _stockkit_route_env() -> dict[str, str]:
+    """Accounts-env values for StockKit route validation, best effort.
+
+    Routing validation still runs (and fails closed for a route it can no
+    longer resolve), but an unreadable accounts env must not be silent: it
+    changes which account number a route resolves to.
+    """
+    try:
+        from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+        from live_runner.accounts_env import load as load_accounts_env_values
+
+        return load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
+    except Exception as exc:
+        logger.warning(
+            "Could not load the accounts env for StockKit route validation; "
+            "falling back to the static route table: %s",
+            exc,
+        )
+        return {}
+
+
+def _validate_deployment_settings_rules(deployment: LiveDeploymentConfig) -> None:
+    """The deployment-validity rules that need no account.
+
+    G05: create and account re-point run these before the account lookup,
+    exactly where create has always run them - a malformed settings value is
+    refused before an unknown account is even looked up.
+    """
     from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
     from live_runner.loss_breaker import deployment_loss_breaker_limits
     from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
-    from live_runner.stockkit_routing import validate_stockkit_deployment_route
     from risk.live import entry_gate_settings
 
     # Entry-gate settings (#125) are refused at creation, not first at
@@ -6599,50 +6612,69 @@ def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentCo
     # Loss breaker settings (#301) get the same treatment: a malformed
     # threshold would otherwise refuse every entry at dispatch.
     deployment_loss_breaker_limits(deployment)
+
+
+def _validate_deployment_write_rules(
+    deployment: LiveDeploymentConfig,
+    account: LiveAccountModel,
+    route_env: Mapping[str, str],
+) -> None:
+    """The deployment-validity rules that need the account row.
+
+    G05: create and account re-point run this after
+    :func:`_validate_deployment_settings_rules`, in the same order, so a
+    deployment that one write path accepts the other cannot refuse for.
+    ``live_runner.deployment_validation.validate_deployment`` composes the
+    same rule functions for the non-DB entry points (YAML load, daemon load,
+    the viewer endpoints); this layer cannot import it (``shared`` must not
+    depend on ``live_runner``), so the rule *functions* are the shared
+    vocabulary and these two helpers are their DB-write composition.
+    """
+    from live_runner.stockkit_routing import validate_stockkit_deployment_route
+
+    # Validate routing against the account's broker-reported identity, not
+    # the local account id, which is a different identifier space. The
+    # accounts-env is supplied so route resolution follows the configured
+    # account labels rather than a hardcoded table.
+    validate_stockkit_deployment_route(
+        deployment,
+        account_broker_login=account.broker_login or account.ctid or "",
+        accounts_env_values=route_env,
+    )
+    # #150/#167 fail closed: live trailing support is per broker, and this
+    # is where the deployment's broker is first known. Both the mode the
+    # deployment sets explicitly and the one its signal processor emits by
+    # default are checked (the bot's own config is where #150's defect came
+    # from), so a deployment that could never run its trail is refused here
+    # instead of signal by signal.
+    validate_live_deployment_trailing_mode(
+        deployment,
+        context=f"live deployment '{deployment.strategy_name}'",
+        broker=account.broker,
+        timeframe=_deployment_trailing_timeframe(deployment),
+    )
+    deployment_status = str(deployment.status or "ACTIVE").upper()
+    if deployment_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
+        raise ValueError(f"Invalid deployment status '{deployment.status}'")
+    if not normalize_symbols(deployment.symbols):
+        raise ValueError(
+            f"Live deployment '{deployment.strategy_name}' has no symbols configured"
+        )
+    if not str(deployment.timeframe or "").strip():
+        raise ValueError(
+            f"Live deployment '{deployment.strategy_name}' has no timeframe configured"
+        )
+
+
+def create_live_deployment(deployment: LiveDeploymentConfig) -> LiveDeploymentConfig:
+    _validate_deployment_settings_rules(deployment)
     init_db()
     with get_session() as session:
         account = session.get(LiveAccountModel, deployment.account_id)
         if account is None:
             raise ValueError(f"Unknown live account '{deployment.account_id}'")
-        # Validate routing against the account's broker-reported identity, not
-        # the local account id, which is a different identifier space. The
-        # accounts-env is supplied so route resolution follows the configured
-        # account labels rather than a hardcoded table.
-        try:
-            from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
-            from live_runner.accounts_env import load as load_accounts_env_values
-
-            route_env = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
-        except Exception as exc:
-            # Routing validation still runs (and fails closed for a route it can no longer
-            # resolve), but an unreadable accounts env must not be silent: it changes which
-            # account number a route resolves to.
-            logger.warning(
-                "Could not load the accounts env for StockKit route validation; "
-                "falling back to the static route table: %s",
-                exc,
-            )
-            route_env = {}
-        validate_stockkit_deployment_route(
-            deployment,
-            account_broker_login=account.broker_login or account.ctid or "",
-            accounts_env_values=route_env,
-        )
-        # #150/#167 fail closed: live trailing support is per broker, and this
-        # is where the deployment's broker is first known. Both the mode the
-        # deployment sets explicitly and the one its signal processor emits by
-        # default are checked (the bot's own config is where #150's defect came
-        # from), so a deployment that could never run its trail is refused here
-        # instead of signal by signal.
-        validate_live_deployment_trailing_mode(
-            deployment,
-            context=f"live deployment '{deployment.strategy_name}'",
-            broker=account.broker,
-            timeframe=_deployment_trailing_timeframe(deployment),
-        )
+        _validate_deployment_write_rules(deployment, account, _stockkit_route_env())
         deployment_status = str(deployment.status or "ACTIVE").upper()
-        if deployment_status not in {"ACTIVE", "PAUSED", "STOPPED"}:
-            raise ValueError(f"Invalid deployment status '{deployment.status}'")
         signal_source_type, signal_source = _resolve_deployment_signal_source(deployment)
         signal_source_id = str(deployment.signal_source_id or "").strip()
         symbol_filter = normalize_symbols(deployment.symbol_filter)
@@ -7427,17 +7459,17 @@ def update_live_deployment_account(
                     f"Refusing to re-point at unknown account '{account_id}'"
                 )
 
-            # #150/#167 fail closed: the new account may sit on a broker that
-            # cannot execute the deployment's trailing mode — whether the mode
-            # comes from the deployment's own override or from the bot config
-            # its processor runs with.
+            # G05: a re-point is a deployment write like any other, so it runs
+            # the same rule set create does — the StockKit route check, the
+            # settings validators, the intrinsic field checks and the per-broker
+            # trailing mode (#150/#167: the new account's broker may not be able
+            # to execute the mode, whether it comes from the deployment's own
+            # override or the bot config its processor runs with). Before G05
+            # only the trailing check ran here, so a deployment that create
+            # would refuse could still be moved onto another account.
             re_pointed = record.to_live_deployment()
-            validate_live_deployment_trailing_mode(
-                re_pointed,
-                context=f"live deployment '{record.strategy_name}' re-point",
-                broker=account.broker,
-                timeframe=_deployment_trailing_timeframe(re_pointed),
-            )
+            _validate_deployment_settings_rules(re_pointed)
+            _validate_deployment_write_rules(re_pointed, account, _stockkit_route_env())
 
             current_status = str(record.status or "").strip().upper()
             if current_status == "ACTIVE":

@@ -1,0 +1,98 @@
+"""G05: the single deployment-validity entry point.
+
+Whether a deployment is valid used to be checked by the pydantic model, by
+``shared.database``, by the viewer and by the daemon — each enforcing a
+different subset, so a deployment create refused could still be re-pointed,
+loaded from YAML or picked up by the daemon (e.g. the StockKit route check ran
+on create but not on account re-point).
+
+:func:`validate_deployment` is the one composition of the account- and
+env-dependent rules. The four entry points call only it:
+
+* create — ``viewer.main``'s deployment endpoints (the DB write path repeats
+  the same rule functions inside ``shared.database`` because ``shared`` must
+  not import ``live_runner``);
+* account re-point — the viewer endpoint and ``update_live_deployment_account``;
+* YAML/config load — ``live_runner.config_parser.parse_live_deployments_config``;
+* daemon load — ``live_runner.daemon._load_db_accounts_and_deployments``.
+
+It raises ``ValueError`` on the first broken rule, with the same refusal texts
+the individual validators already produced.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+from shared.constants import normalize_symbols
+from shared.models import LiveAccountConfig, LiveDeploymentConfig
+
+_KNOWN_DEPLOYMENT_STATUSES = frozenset({"ACTIVE", "PAUSED", "STOPPED"})
+
+
+def validate_deployment(
+    deployment: LiveDeploymentConfig,
+    account: LiveAccountConfig | None,
+    *,
+    accounts_env_values: Mapping[str, str] | None = None,
+    context: str | None = None,
+) -> None:
+    """Refuse an invalid deployment; ``None`` means valid.
+
+    ``account`` is the account the deployment would run on — ``None`` when the
+    caller cannot resolve one, which is itself a refusal (every entry point
+    requires the account to exist). ``accounts_env_values`` is the accounts-env
+    mapping the StockKit route resolution reads; ``None`` means no values (the
+    static route table still applies). ``context`` overrides the label the
+    trailing-mode check reports under (the re-point path keeps its own).
+
+    Rule order mirrors the ``shared.database`` write-path helpers
+    (``_validate_deployment_settings_rules`` then ``_validate_deployment_write_rules``)
+    so the same invalid deployment is refused for the same reason everywhere.
+    """
+    from live_runner.broker_reconciliation import validate_broker_reconciliation_settings
+    from live_runner.loss_breaker import deployment_loss_breaker_limits
+    from live_runner.pre_submit_caps import validate_pre_submit_cap_settings
+    from live_runner.stockkit_routing import validate_stockkit_deployment_route
+    from risk.live import entry_gate_settings
+    from shared.trailing import validate_live_deployment_trailing_mode
+
+    # Entry-gate settings (#125), broker-reconciliation settings (#303),
+    # pre-submit caps (#302) and loss-breaker settings (#301): refused here,
+    # not first at dispatch. These run before the account check, matching the
+    # DB write path, which has always validated settings before the lookup.
+    entry_gate_settings(deployment.settings)
+    validate_broker_reconciliation_settings(deployment.settings)
+    validate_pre_submit_cap_settings(deployment.settings)
+    # The account-scope breaker limits resolve against the same env view the
+    # caller already loaded - re-reading the accounts env here would double
+    # the file read (and its warning) on the preflight path.
+    deployment_loss_breaker_limits(deployment, env_values=accounts_env_values)
+    if account is None:
+        raise ValueError(f"Unknown live account '{deployment.account_id}'")
+    # StockKit route: fails closed on a marked route, a Discord channel that
+    # could never fire, and a route whose account number does not match the
+    # broker-reported one.
+    validate_stockkit_deployment_route(
+        deployment,
+        account_broker_login=account.broker_login or account.ctid or "",
+        accounts_env_values=accounts_env_values,
+    )
+    # #150/#167: live trailing support is per broker.
+    validate_live_deployment_trailing_mode(
+        deployment,
+        context=context or f"live deployment '{deployment.strategy_name}'",
+        broker=account.broker,
+        timeframe=deployment.signal_timeframe,
+    )
+    deployment_status = str(deployment.status or "ACTIVE").upper()
+    if deployment_status not in _KNOWN_DEPLOYMENT_STATUSES:
+        raise ValueError(f"Invalid deployment status '{deployment.status}'")
+    if not normalize_symbols(deployment.symbols):
+        raise ValueError(
+            f"Live deployment '{deployment.strategy_name}' has no symbols configured"
+        )
+    if not str(deployment.timeframe or "").strip():
+        raise ValueError(
+            f"Live deployment '{deployment.strategy_name}' has no timeframe configured"
+        )
