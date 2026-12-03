@@ -27,7 +27,7 @@ from live_runner.deployment_policy import (
     untradeable_signal_source_reason,
 )
 from shared.constants import normalize_symbols, normalize_timeframe
-from shared.database import sqlite_url_file
+from shared.database import database_file_for_url
 from shared.models import LiveDeploymentConfig
 
 #: (strategy_name, account_id): how a YAML deployment and a DB row are matched.
@@ -70,10 +70,12 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
     """The SQLite file the daemon would use: explicit, ``DATABASE_URL`` or ``DATA_DIR``.
 
     An explicit empty path is still explicit: it names no file and fails the existence check,
-    rather than quietly checking the default database instead.
+    rather than quietly checking the default database instead. Every branch resolves to the
+    real file (``shared.database.database_file_for_url``), the same path the daemon's
+    single-instance lock sits beside - so a symlinked database is checked where it really is.
     """
     if explicit is not None:
-        return Path(explicit)
+        return Path(explicit).resolve()
     import os
 
     url = os.environ.get("DATABASE_URL", "").strip()
@@ -81,20 +83,14 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
         parsed = urlparse(url)
         if not parsed.scheme.lower().startswith("sqlite"):
             raise ValueError(f"DB preflight supports SQLite only, got {parsed.scheme!r}.")
-        raw = sqlite_url_file(url)
-        if raw == ":memory:":
-            # Not a missing file: the daemon would trade ACTIVE rows no on-disk path can show.
-            raise ValueError(
-                "DATABASE_URL points at an in-memory SQLite database, which this read-only check "
-                "cannot inspect; the ACTIVE deployments the daemon trades cannot be verified "
-                "here."
-            )
-        if not raw:
-            raise ValueError("DATABASE_URL has no SQLite file path.")
-        return Path(raw)
+        # ``database_file_for_url`` refuses the URLs that name no file - an
+        # in-memory database is not a missing file: the daemon would trade
+        # ACTIVE rows no on-disk path can show - with a ValueError this
+        # read-only check reports like the other refusals below.
+        return database_file_for_url(url)
     from shared import constants
 
-    return Path(constants.DATA_DIR) / "backtests.db"
+    return (Path(constants.DATA_DIR) / "backtests.db").resolve()
 
 
 def _load_symbols(raw: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:

@@ -175,6 +175,12 @@ def sqlite_url_file(url: str) -> str:
     named ``file:live.db``, so the prefix is kept. In URI mode the ``localhost`` authority of
     ``file://localhost/...`` is normalised away and ``mode=memory`` names an in-memory database,
     which has no file at all.
+
+    Percent-decoding happens only where the driver itself decodes: inside a ``file:`` URI in
+    ``uri=true`` mode, where SQLite unescapes ``%XX`` in the filename. A plain path - and the
+    literal ``file:`` filename without URI mode - reaches ``sqlite3.connect`` verbatim, so
+    ``sqlite:///my%20db.db`` opens a file literally named ``my%20db.db`` and this function keeps
+    the encoding. Decoding it anyway would name a file the engine never opens.
     """
     head, _, query = url.partition("?")
     head = head.partition("#")[0]
@@ -186,30 +192,72 @@ def sqlite_url_file(url: str) -> str:
     )
     if raw_part.startswith("file:"):
         if not uri_mode:
-            return unquote(raw_part)
+            return raw_part
         if any(
             key == "mode" and value.strip().lower() == "memory" for key, value in params
         ):
             # ``file:memdb1?mode=memory&cache=shared&uri=true`` is a named in-memory database.
             return ""
         return unquote(_sqlite_uri_file_path(raw_part[len("file:") :]))
-    return unquote(raw_part)
+    return raw_part
+
+
+class DatabaseFileUnresolvableError(ValueError):
+    """``DATABASE_URL`` does not name exactly one SQLite file the daemon can act on.
+
+    Raised instead of guessing: the single-instance lock and the read-only
+    preflight must sit beside the file the engine really opens, and a URL that
+    names no file (in-memory, empty) or another dialect has no such file - a
+    guessed path would exclude nobody.
+    """
+
+
+def database_file_for_url(url: str) -> Path:
+    """The SQLite file ``url`` makes SQLAlchemy open, resolved to its real path.
+
+    Mirrors the engine exactly: the ``file:`` prefix is URI syntax only when
+    ``uri=true`` is in the query (without it SQLite opens a literal file named
+    ``file:...``), percent-encoding is decoded only inside a ``file:`` URI -
+    a plain path keeps its ``%XX`` verbatim, the way the driver receives it -
+    and relative paths resolve against the process cwd, the same base the
+    engine uses. Symlinks are resolved so two spellings of one database select
+    one file.
+
+    Raises :class:`DatabaseFileUnresolvableError` when the URL names no file
+    (``sqlite://``, ``:memory:``, a ``mode=memory`` URI) or is not SQLite at
+    all: there is no file to act on, and guessing one would be a lock that
+    excludes nobody.
+    """
+    url = url.strip()
+    if not _is_sqlite_url(url):
+        raise DatabaseFileUnresolvableError(
+            f"DATABASE_URL {url!r} is not a SQLite URL; there is no SQLite file "
+            "for the daemon's single-instance lock to sit beside"
+        )
+    raw_file = sqlite_url_file(url)
+    if not raw_file or raw_file == ":memory:":
+        raise DatabaseFileUnresolvableError(
+            f"DATABASE_URL {url!r} has no SQLite file path (in-memory databases "
+            "and empty paths have no file); refusing to guess one"
+        )
+    return Path(raw_file).resolve()
 
 
 def live_db_path() -> Path:
     """The live database file this process trades.
 
-    The SQLite file ``DATABASE_URL`` names when it names one, so a caller acting on the file itself
-    (the daemon's single-instance lock, which sits next to it) sees the file the engine really
-    opens. A URL that names no file - in-memory, a bare ``sqlite://``, or another dialect - has no
-    file to point at, so the ``DATA_DIR/backtests.db`` default is used.
+    The SQLite file ``DATABASE_URL`` names when it names one, resolved so the
+    single-instance lock beside it (``live_runner.daemon_supervisor.daemon_lock_path``)
+    sees the file the engine really opens. With no ``DATABASE_URL`` the default
+    ``DATA_DIR/backtests.db`` is used, exactly as ``_create_database_engine``
+    resolves it. A URL that names no file - in-memory, a bare ``sqlite://``, or
+    another dialect - raises :class:`DatabaseFileUnresolvableError` rather than
+    silently locking beside a database the daemon is not trading.
     """
     url = os.environ.get("DATABASE_URL", "").strip()
-    if url and _is_sqlite_url(url):
-        raw_file = sqlite_url_file(url)
-        if raw_file and raw_file != ":memory:":
-            return Path(raw_file)
-    return DATA_DIR / DB_FILENAME
+    if url:
+        return database_file_for_url(url)
+    return (DATA_DIR / DB_FILENAME).resolve()
 
 
 def _create_database_engine() -> Any:

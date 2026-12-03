@@ -307,7 +307,7 @@ def backup_db(
 
 
 def daemon_lock_path(db_path: Path) -> Path:
-    """``<db>.lock`` - the path ``live_runner.daemon.daemon_lock_path`` uses (#313).
+    """``<db>.lock`` - the path ``live_runner.daemon_supervisor.daemon_lock_path`` uses (#313).
 
     Resolved through the real database file so a symlinked data directory and its target select
     one lock file, matching the daemon's own resolution.

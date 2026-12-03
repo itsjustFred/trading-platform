@@ -511,16 +511,26 @@ def test_sqlite_url_file_keeps_the_slash_before_a_drive_letter_on_posix() -> Non
     assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "/C:/data/live.db"
 
 
-def test_resolve_db_path_decodes_a_percent_encoded_url(tmp_path: Path, monkeypatch) -> None:
+def test_resolve_db_path_keeps_a_percent_encoded_plain_path_encoded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """SQLAlchemy hands ``my%20db.db`` to SQLite verbatim: the engine opens a file
+    literally named ``my%20db.db``, so the check must look at that file, not a
+    decoded ``my db.db`` the engine never creates (G21)."""
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path.as_posix()}/my%20db.db")
 
-    assert resolve_db_path() == tmp_path / "my db.db"
+    assert resolve_db_path() == tmp_path / "my%20db.db"
 
 
-def test_resolve_db_path_keeps_a_relative_url_relative(tmp_path: Path, monkeypatch) -> None:
+def test_resolve_db_path_resolves_a_relative_url_against_the_cwd(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A relative URL opens relative to the process cwd - the same base the
+    engine uses - so the resolved absolute path is what gets checked."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", "sqlite:///backtests.db")
 
-    assert resolve_db_path() == Path("backtests.db")
+    assert resolve_db_path() == (tmp_path / "backtests.db").resolve()
 
 
 def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) -> None:

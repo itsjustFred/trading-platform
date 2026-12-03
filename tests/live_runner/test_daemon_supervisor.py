@@ -1,0 +1,554 @@
+"""The daemon supervisor: per-phase shutdown budgets, the DB-file lock path.
+
+Improvement-run G21: every shutdown phase runs under a named, explicit time
+budget; a phase that overruns is logged at ERROR with its name and elapsed
+time and the shutdown goes on to the next phase - except the worker-thread
+join, which keeps the single-instance lock and raises ``WorkerJoinTimeout``.
+The lock path is the file SQLAlchemy really opens, resolved fail-closed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import live_runner.daemon_supervisor as supervisor
+from live_runner.shutdown import ShutdownCoordinator
+
+ACCOUNT_ID = "acct-1"
+PHASE_BUDGET = 0.05
+DRAIN_BUDGET = 0.05
+
+
+def _new_coordinator() -> ShutdownCoordinator:
+    return ShutdownCoordinator(force_exit_fn=lambda code: None)
+
+
+class _RecordingScheduler:
+    def __init__(self) -> None:
+        self.stopped = 0
+
+    async def stop(self) -> None:
+        self.stopped += 1
+
+
+class _RecordingAdapter:
+    def __init__(self) -> None:
+        self.disconnect_calls = 0
+
+    def disconnect(self) -> None:
+        self.disconnect_calls += 1
+
+
+class _PhaseLogCapture(logging.Handler):
+    """Captures records on the daemon's own logger (propagate is off)."""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+        logger.addHandler(self)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    @property
+    def phase_errors(self) -> list[str]:
+        return [
+            str(getattr(record, "data", {}).get("phase"))
+            for record in self.records
+            if record.levelno >= logging.ERROR
+            and getattr(record, "data", {}).get("phase")
+        ]
+
+
+@pytest.fixture
+def phase_log() -> Any:
+    capture = _PhaseLogCapture(supervisor.logger)
+    try:
+        yield capture
+    finally:
+        supervisor.logger.removeHandler(capture)
+
+
+def _hung_task(release: asyncio.Event) -> asyncio.Task[None]:
+    """A task that ignores every cancel until ``release`` is set."""
+
+    async def _stubborn() -> None:
+        while not release.is_set():
+            try:
+                await asyncio.wait_for(release.wait(), timeout=3600)
+            except asyncio.CancelledError:
+                continue
+
+    return asyncio.ensure_future(_stubborn())
+
+
+async def _cleanup(
+    *,
+    loop_tasks: tuple[asyncio.Task[None], ...] = (),
+    active_listener_tasks: dict[str, asyncio.Task[None]] | None = None,
+    active_adapters: dict[str, Any] | None = None,
+    scheduler: Any = None,
+    coordinator: ShutdownCoordinator | None = None,
+) -> bool:
+    coordinator = coordinator if coordinator is not None else _new_coordinator()
+    coordinator.bind(asyncio.get_running_loop())
+    return await supervisor.shutdown_cleanup(
+        loop_tasks=loop_tasks,
+        active_listener_tasks=active_listener_tasks or {},
+        active_adapters=active_adapters or {},
+        scheduler=scheduler if scheduler is not None else _RecordingScheduler(),
+        shutdown=coordinator,
+        drain_timeout=DRAIN_BUDGET,
+        cleanup_timeout=PHASE_BUDGET,
+    )
+
+
+def _assert_bounded_and_named(
+    phase_log: _PhaseLogCapture, phase: str, started: float
+) -> None:
+    elapsed = time.monotonic() - started
+    worst_case = DRAIN_BUDGET + 6 * PHASE_BUDGET
+    assert elapsed < worst_case + 2.0, (
+        f"shutdown took {elapsed:.2f}s, past the {worst_case:.2f}s budget"
+    )
+    assert phase in phase_log.phase_errors, (
+        f"no ERROR record naming phase {phase!r}; saw {phase_log.phase_errors}"
+    )
+
+
+class TestDrainBudget:
+    def test_a_drain_that_never_finishes_is_bounded_and_named(
+        self, phase_log: _PhaseLogCapture
+    ) -> None:
+        """In-flight broker work that never ends must not hold the shutdown open."""
+
+        async def _probe() -> bool:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            coordinator.begin_submission()  # never ended: the drain cannot finish
+            return await supervisor.shutdown_cleanup(
+                loop_tasks=(),
+                active_listener_tasks={},
+                active_adapters={},
+                scheduler=_RecordingScheduler(),
+                shutdown=coordinator,
+                drain_timeout=DRAIN_BUDGET,
+                cleanup_timeout=PHASE_BUDGET,
+            )
+
+        started = time.monotonic()
+        assert asyncio.run(_probe()) is False
+        _assert_bounded_and_named(phase_log, "drain", started)
+
+
+class TestPhaseBudgets:
+    """One test per shutdown phase: hang it, prove the budget holds and the
+    shutdown still runs the phases after it."""
+
+    @pytest.mark.timeout(30)
+    def test_cancel_loops_overrun_is_bounded_and_later_phases_run(
+        self, phase_log: _PhaseLogCapture
+    ) -> None:
+        release = asyncio.Event()
+
+        async def _probe() -> tuple[bool, _RecordingScheduler, _RecordingAdapter]:
+            scheduler = _RecordingScheduler()
+            adapter = _RecordingAdapter()
+            ok = await _cleanup(
+                loop_tasks=(_hung_task(release),),
+                active_adapters={ACCOUNT_ID: adapter},
+                scheduler=scheduler,
+            )
+            # Release inside the loop: asyncio.run's own task cleanup would
+            # otherwise wait on the stubborn task it can never cancel.
+            release.set()
+            await asyncio.sleep(0.1)
+            return ok, scheduler, adapter
+
+        started = time.monotonic()
+        ok, scheduler, adapter = asyncio.run(_probe())
+        assert ok is False
+        _assert_bounded_and_named(phase_log, "cancel_loops", started)
+        assert scheduler.stopped == 1, "stop_scheduler must still run"
+        assert adapter.disconnect_calls == 1, "disconnect_adapters must still run"
+
+    @pytest.mark.timeout(30)
+    def test_cancel_listeners_overrun_is_bounded_and_later_phases_run(
+        self, phase_log: _PhaseLogCapture
+    ) -> None:
+        release = asyncio.Event()
+
+        async def _probe() -> tuple[bool, _RecordingScheduler, _RecordingAdapter]:
+            scheduler = _RecordingScheduler()
+            adapter = _RecordingAdapter()
+            ok = await _cleanup(
+                active_listener_tasks={ACCOUNT_ID: _hung_task(release)},
+                active_adapters={ACCOUNT_ID: adapter},
+                scheduler=scheduler,
+            )
+            release.set()
+            await asyncio.sleep(0.1)
+            return ok, scheduler, adapter
+
+        started = time.monotonic()
+        ok, scheduler, adapter = asyncio.run(_probe())
+        assert ok is False
+        _assert_bounded_and_named(phase_log, "cancel_listeners", started)
+        assert scheduler.stopped == 1
+        assert adapter.disconnect_calls == 1
+
+    @pytest.mark.timeout(30)
+    def test_stop_scheduler_overrun_is_bounded_and_later_phases_run(
+        self, phase_log: _PhaseLogCapture
+    ) -> None:
+        release = asyncio.Event()
+
+        class _HangingScheduler:
+            async def stop(self) -> None:
+                await release.wait()
+
+        async def _probe() -> tuple[bool, _RecordingAdapter]:
+            adapter = _RecordingAdapter()
+            ok = await _cleanup(
+                active_adapters={ACCOUNT_ID: adapter},
+                scheduler=_HangingScheduler(),
+            )
+            release.set()
+            await asyncio.sleep(0.1)
+            return ok, adapter
+
+        started = time.monotonic()
+        ok, adapter = asyncio.run(_probe())
+        assert ok is False
+        _assert_bounded_and_named(phase_log, "stop_scheduler", started)
+        assert adapter.disconnect_calls == 1, "disconnect_adapters must still run"
+
+    @pytest.mark.timeout(30)
+    def test_disconnect_adapters_overrun_is_bounded_and_later_phases_run(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        release = asyncio.Event()
+        closed: list[str] = []
+
+        class _HangingAdapter:
+            def disconnect(self) -> Any:
+                async def _wait() -> None:
+                    await release.wait()
+
+                return _wait()
+
+        class _FakeArchive:
+            def close(self, timeout: float | None = None) -> None:
+                closed.append("archive")
+
+        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: _FakeArchive())
+        released: list[str] = []
+        monkeypatch.setattr(
+            "live_runner.shutdown.release_twisted_reactor_threads",
+            lambda: released.append("reactor"),
+        )
+
+        async def _probe() -> bool:
+            ok = await _cleanup(
+                active_adapters={ACCOUNT_ID: _HangingAdapter()},
+            )
+            release.set()
+            await asyncio.sleep(0.1)
+            return ok
+
+        started = time.monotonic()
+        ok = asyncio.run(_probe())
+        assert ok is False
+        _assert_bounded_and_named(phase_log, "disconnect_adapters", started)
+        assert closed == ["archive"], "close_archive must still run"
+        assert released == ["reactor"], "release_reactor must still run"
+
+    @pytest.mark.timeout(30)
+    def test_close_archive_overrun_is_bounded_and_later_phases_run(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        release = threading.Event()
+        released: list[str] = []
+
+        class _HangingArchive:
+            def close(self, timeout: float | None = None) -> None:
+                # Runs on a to_thread worker: blocking here is exactly the hang
+                # the phase budget exists for. Released after the assertions.
+                release.wait(timeout=30)
+
+        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: _HangingArchive())
+        monkeypatch.setattr(
+            "live_runner.shutdown.release_twisted_reactor_threads",
+            lambda: released.append("reactor"),
+        )
+
+        async def _probe() -> bool:
+            ok = await _cleanup()
+            # The archive close runs on a to_thread worker: release it inside
+            # the loop so the worker finishes before asyncio.run closes.
+            release.set()
+            await asyncio.sleep(0.1)
+            return ok
+
+        started = time.monotonic()
+        ok = asyncio.run(_probe())
+        assert ok is False
+        _assert_bounded_and_named(phase_log, "close_archive", started)
+        assert released == ["reactor"], "release_reactor must still run"
+
+    @pytest.mark.timeout(30)
+    def test_release_reactor_overrun_is_bounded_and_recorded(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        release = threading.Event()
+
+        def _hanging_release() -> None:
+            release.wait(timeout=30)
+
+        monkeypatch.setattr(
+            "live_runner.shutdown.release_twisted_reactor_threads",
+            _hanging_release,
+        )
+
+        async def _probe() -> tuple[bool, ShutdownCoordinator]:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            ok = await supervisor.shutdown_cleanup(
+                loop_tasks=(),
+                active_listener_tasks={},
+                active_adapters={},
+                scheduler=_RecordingScheduler(),
+                shutdown=coordinator,
+                drain_timeout=DRAIN_BUDGET,
+                cleanup_timeout=PHASE_BUDGET,
+            )
+            release.set()
+            await asyncio.sleep(0.1)
+            return ok, coordinator
+
+        started = time.monotonic()
+        ok, coordinator = asyncio.run(_probe())
+        assert ok is False
+        _assert_bounded_and_named(phase_log, "release_reactor", started)
+        assert coordinator.reactor_release_abandoned is True
+
+
+class TestSuperviseLoopTasks:
+    def test_a_crashed_loop_propagates_and_stops_the_watch(self) -> None:
+        async def _crash() -> None:
+            raise RuntimeError("loop exploded")
+
+        async def _idle() -> None:
+            await asyncio.sleep(3600)
+
+        async def _probe() -> None:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            crashed = asyncio.ensure_future(_crash())
+            idle = asyncio.ensure_future(_idle())
+            stop_waiter = asyncio.ensure_future(coordinator.wait())
+            with pytest.raises(RuntimeError, match="loop exploded"):
+                await supervisor.supervise_loop_tasks(
+                    (crashed, idle), stop_waiter, coordinator
+                )
+            for task in (idle, stop_waiter):
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(_probe())
+
+    def test_shutdown_stops_the_watch_without_a_crash(self) -> None:
+        async def _idle() -> None:
+            await asyncio.sleep(3600)
+
+        async def _probe() -> None:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            idle = asyncio.ensure_future(_idle())
+            stop_waiter = asyncio.ensure_future(coordinator.wait())
+            watcher = asyncio.ensure_future(
+                supervisor.supervise_loop_tasks((idle,), stop_waiter, coordinator)
+            )
+            coordinator.request("test_stop")
+            await asyncio.wait_for(watcher, timeout=1.0)
+            idle.cancel()
+            stop_waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await idle
+            with pytest.raises(asyncio.CancelledError):
+                await stop_waiter
+
+        asyncio.run(_probe())
+
+
+class TestWorkerJoin:
+    def test_join_default_executor_raises_worker_join_timeout(self) -> None:
+        """A worker thread that never returns must not hold the join open."""
+        release = threading.Event()
+
+        async def _probe() -> None:
+            # The worker thread parks on the event for good; the join must give
+            # up on it instead of waiting for the thread to return.
+            worker = asyncio.ensure_future(asyncio.to_thread(release.wait))
+            await asyncio.sleep(0.05)
+            try:
+                with pytest.raises(supervisor.WorkerJoinTimeout):
+                    supervisor.join_default_executor(0.05)
+            finally:
+                release.set()
+                await worker
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_probe())
+        finally:
+            release.set()
+            loop.close()
+
+
+class TestLockPath:
+    """The single-instance lock sits beside the file SQLAlchemy really opens."""
+
+    def test_plain_absolute_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        db = tmp_path / "live.db"
+        monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db.as_posix()}")
+
+        assert supervisor.daemon_lock_path() == db.with_name("live.db.lock")
+
+    def test_relative_path_resolves_against_the_cwd(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///rel-live.db")
+
+        expected = (Path.cwd() / "rel-live.db").resolve().with_name("rel-live.db.lock")
+        assert supervisor.daemon_lock_path() == expected
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="creating a symlink needs elevated privileges on Windows"
+    )
+    def test_symlink_to_the_db_resolves_to_the_real_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_db = tmp_path / "live.db"
+        alias_db = tmp_path / "alias.db"
+        alias_db.symlink_to(real_db)
+        monkeypatch.setenv("DATABASE_URL", f"sqlite:///{alias_db.as_posix()}")
+
+        assert supervisor.daemon_lock_path() == real_db.with_name("live.db.lock")
+
+    def test_file_uri_with_uri_mode(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        db = tmp_path / "live.db"
+        monkeypatch.setenv("DATABASE_URL", f"sqlite:///file:{db.as_posix()}?uri=true")
+
+        assert supervisor.daemon_lock_path() == db.with_name("live.db.lock")
+
+    def test_file_uri_without_uri_mode_is_a_literal_filename(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``sqlite:///file:live.db`` without ``uri=true`` opens a file literally
+        named ``file:live.db`` - the lock must sit beside THAT file."""
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///file:live.db")
+
+        expected = Path("file:live.db").resolve().with_name("file:live.db.lock")
+        assert supervisor.daemon_lock_path() == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "sqlite://",
+            "sqlite:///:memory:",
+            "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true",
+            "postgresql://user:pw@localhost/trading",
+        ],
+    )
+    def test_a_url_with_no_unambiguous_file_refuses(
+        self, url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fail closed: a guessed lock path would exclude nobody."""
+        from shared.database import DatabaseFileUnresolvableError
+
+        monkeypatch.setenv("DATABASE_URL", url)
+        with pytest.raises(DatabaseFileUnresolvableError):
+            supervisor.daemon_lock_path()
+
+
+class TestEngineParity:
+    """The resolved path must equal the file the engine actually creates."""
+
+    @pytest.mark.parametrize(
+        "url_template",
+        [
+            "sqlite:///{name}.db",
+            "sqlite:///file:{name}.db?uri=true",
+            "sqlite:///{name}.db?timeout=30",
+        ],
+    )
+    def test_lock_path_matches_the_file_the_engine_creates(
+        self, url_template: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sqlalchemy import create_engine, text
+
+        from shared.database import database_file_for_url
+
+        monkeypatch.chdir(tmp_path)
+        url = url_template.format(name="parity")
+        engine = create_engine(url, connect_args={"check_same_thread": False})
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("CREATE TABLE t (x INTEGER)"))
+                conn.commit()
+        finally:
+            engine.dispose()
+        created = [p for p in tmp_path.iterdir() if p.is_file()]
+        assert len(created) == 1, f"engine created {created} for {url}"
+        assert database_file_for_url(url) == created[0].resolve()
+
+    def test_percent_encoding_is_not_decoded_for_plain_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """SQLAlchemy hands ``my%20db.db`` to SQLite verbatim: the file on disk
+        keeps the percent signs, so the lock must too."""
+        from sqlalchemy import create_engine, text
+
+        from shared.database import database_file_for_url
+
+        monkeypatch.chdir(tmp_path)
+        url = "sqlite:///my%20db.db"
+        engine = create_engine(url, connect_args={"check_same_thread": False})
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("CREATE TABLE t (x INTEGER)"))
+                conn.commit()
+        finally:
+            engine.dispose()
+        assert (tmp_path / "my%20db.db").is_file()
+        assert database_file_for_url(url) == (tmp_path / "my%20db.db").resolve()
+
+    def test_percent_encoding_is_decoded_inside_a_file_uri(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """In ``uri=true`` mode SQLite itself decodes ``%20`` in the filename."""
+        from sqlalchemy import create_engine, text
+
+        from shared.database import database_file_for_url
+
+        monkeypatch.chdir(tmp_path)
+        url = "sqlite:///file:my%20uri.db?uri=true"
+        engine = create_engine(url, connect_args={"check_same_thread": False})
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("CREATE TABLE t (x INTEGER)"))
+                conn.commit()
+        finally:
+            engine.dispose()
+        assert (tmp_path / "my uri.db").is_file()
+        assert database_file_for_url(url) == (tmp_path / "my uri.db").resolve()

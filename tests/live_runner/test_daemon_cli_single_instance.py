@@ -636,15 +636,18 @@ class TestLockPath:
 
         assert daemon.daemon_lock_path() == other_db.with_name("live.db.lock")
 
-    def test_the_lock_falls_back_to_the_data_dir_when_the_url_names_no_file(
+    def test_the_lock_refuses_a_url_that_names_no_sqlite_file(
         self, monkeypatch: Any, tmp_data_dir: Path
     ) -> None:
-        """An in-memory or non-SQLite URL has no adjacent file; DATA_DIR is the fallback."""
+        """A non-SQLite URL has no file the lock can sit beside; guessing DATA_DIR
+        would exclude a daemon trading that other database (G21: fail closed)."""
         from live_runner import daemon
+        from shared.database import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
     @pytest.mark.skipif(
         os.name == "nt", reason="creating a symlink needs elevated privileges on Windows"
@@ -731,33 +734,38 @@ class TestLockPath:
         expected = Path("file:live.db").resolve().with_name("file:live.db.lock")
         assert daemon.daemon_lock_path() == expected
 
-    def test_the_lock_falls_back_to_the_data_dir_for_a_named_memory_uri(
-        self, monkeypatch: Any, tmp_data_dir: Path
+    def test_the_lock_refuses_a_named_memory_uri(
+        self, monkeypatch: Any
     ) -> None:
-        """``file:memdb1?mode=memory&cache=shared&uri=true`` is an in-memory database: it has no
-        file to sit beside, so the lock falls back to ``DATA_DIR`` like ``:memory:`` does."""
+        """``file:memdb1?mode=memory&cache=shared&uri=true`` is an in-memory database: it has
+        no file to sit beside, so the daemon refuses to start rather than lock a guess (G21)."""
         from live_runner import daemon
+        from shared.database import DatabaseFileUnresolvableError
 
         monkeypatch.setenv(
             "DATABASE_URL", "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true"
         )
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
-    def test_the_lock_falls_back_to_the_data_dir_for_an_in_memory_url(
-        self, monkeypatch: Any, tmp_data_dir: Path
+    def test_the_lock_refuses_an_in_memory_url(
+        self, monkeypatch: Any
     ) -> None:
         """An in-memory database has no file to sit beside.
 
         Treating ``:memory:`` as a path would create ``:memory:.lock`` in the process's working
         directory - the repo root for the daemon - which is both the wrong directory and a file
-        the caller never asked for.
+        the caller never asked for; falling back to DATA_DIR would lock a database the daemon
+        is not trading. The daemon refuses to start instead (G21).
         """
         from live_runner import daemon
+        from shared.database import DatabaseFileUnresolvableError
 
         monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
-        assert daemon.daemon_lock_path() == tmp_data_dir / "backtests.db.lock"
+        with pytest.raises(DatabaseFileUnresolvableError):
+            daemon.daemon_lock_path()
 
 
 def _daemon_child_env(data_dir: Path) -> dict[str, str]:

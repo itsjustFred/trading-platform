@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as supervisor
 import live_runner.shutdown as shutdown_module
 from live_runner.shutdown import (
     CLEANUP_PHASE_COUNT,
@@ -102,7 +102,7 @@ def test_the_cleanup_runs_as_many_bounded_phases_as_the_budget_counts(
     """
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
     phases: list[str] = []
-    real_bounded = daemon._bounded
+    real_bounded = supervisor.bounded_phase
 
     async def _record(
         awaitable: Any, *, timeout: float, phase: str
@@ -116,8 +116,8 @@ def test_the_cleanup_runs_as_many_bounded_phases_as_the_budget_counts(
 
     async def _probe() -> None:
         coordinator.bind(asyncio.get_running_loop())
-        monkeypatch.setattr(daemon, "_bounded", _record)
-        await daemon._shutdown_cleanup(
+        monkeypatch.setattr(supervisor, "bounded_phase", _record)
+        await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
             active_adapters={},
