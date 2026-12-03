@@ -332,7 +332,37 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   more than one filled lot is open the runner emits one targeted exit per
   lot (`exit_target_signal_id` names the entry it closes), so a hedging
   broker can pin each close to the position its entry opened and a netting
-  broker still nets the aggregate. Anything else — 0, negatives,
+  broker still nets the aggregate. On a *proven-hedging* cTrader account
+  (`account_type() == "hedged"` - unreadable or anything else keeps the
+  netted shape) **every** filled lot gets a targeted exit, a single lot
+  included (#422): an untargeted close on a hedging book cannot prove which
+  position is its own, so `prepare_exit_intent_order` refuses it rather
+  than size off "the single row on the symbol" - which on a shared hedged
+  book can be a sibling deployment's position. The daemon still self-targets
+  an untargeted exit when the deployment has exactly one open lot, so the
+  common lone-lot case does not depend on the runner's lot read at all.
+  Any hedging exit that reaches the refusal while the ledger still claims a
+  lot raises `LotPositionUnresolvedError` (a `NothingToExitError`, recorded
+  by the submit path as a *refused* exit, not an ignore) and logs an ERROR
+  `ALERT: ...` record with `alert=lot_position_unresolved`. The durable
+  `ledger_reconciliation_required` flag with that cause is written only for
+  a *targeted* exit whose position cannot be resolved, and only after the
+  lot has stayed unresolved through an in-memory grace (at least 2
+  consecutive refused bars spanning 60 s of wall time — the daemon
+  observes once per bar, so on any timeframe above M1 the observations
+  are minutes apart and that gap does not restart the count): a broker
+  SL/TP close already
+  booked nowhere yet resolves inside that window, and because neither this
+  flag nor `lot_position_map_mismatch` carries a `deal_id` the booked-close
+  resolver could never supersede it - one race-window blip would otherwise
+  halt entries account-wide until `scripts.live_loss_breaker
+  resolve-ledger-flag` is run. An untargeted refusal is "unproven", not
+  "proven mismatched", so it alerts but never flags; a genuinely flat
+  deployment's stray exit signal still ignores quietly.
+  A resolved pinned exit reserves quantity only against other deployments'
+  working exits pinned to the SAME broker `position_id` - a sibling's
+  working exit on its own position is irrelevant to this close - and the
+  daemon never stamps an unpinned `position_id` on a hedging book. Anything else — 0, negatives,
   non-integers, booleans, or values above 5 — fails closed: **entries are
   disabled for the deployment but exits keep flowing** — a bad cap must
   never suppress an exit on an open position. Open positions are counted
@@ -350,8 +380,26 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   capped at the engine maximum of 5. If the ledger, the broker's
   working-order list or its positions cannot be read, entries fail closed
   the same way — exits still evaluate; if the per-lot ledger cannot be
-  read, exits fall back to a single untargeted close (a hedging broker
-  then refuses the ambiguous close rather than guess).
+  read, exits fall back to a single untargeted close (on a hedging account
+  the daemon targets the deployment's single open lot itself when exactly
+  one exists; otherwise the close is refused with the
+  `lot_position_unresolved` ERROR alert described above, rather than guess
+  which position it is). The #382 orphan guard —
+  every open lot of a multi-lot symbol must resolve 1:1 to its own broker
+  position before entries are allowed — extends on a proven-hedging book to
+  single-lot symbols another position-holding deployment on the same
+  account also covers (#422): a lone lot whose position vanished must not
+  go undetected just because FIFO cannot misattribute it. Entries are
+  blocked from the first proven observation, but the durable
+  `lot_position_map_mismatch` flag obeys the same passes-and-seconds grace
+  as `lot_position_unresolved` (2 consecutive passes spanning 60 s,
+  in-memory per process): the guard runs every 15 s tick, and a broker
+  SL/TP close that left `get_positions` but is not booked yet would
+  otherwise flag a mismatch that the booking itself resolves seconds
+  later. Because the guard observes every tick, a gap beyond a few ticks
+  (no open lots, a stalled pass) restarts the episode, while a pass whose
+  broker read fails neither advances nor resets it — entries stay blocked
+  either way.
   **Account-shape refusals (cap > 1):** the cap above 1 is refused —
   entries disabled, exits still evaluated — on Alpaca accounts until
   #350 lands (a netted book cannot prove a per-lot exit against

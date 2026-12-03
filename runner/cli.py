@@ -29,13 +29,12 @@ from runner.backtest_grid import DEFAULT_OUTPUT_DIR, parse_csv_list, parse_param
 from runner.backtest_matrix import MATRIX_OUTPUT_DIR, run_backtest_matrix
 from runner.daily_equity import attach_daily_equity
 from runner.engines.base import (
-    BacktestConfig,
     native_strategy_parameter_errors,
     resolve_strategy_parameters,
 )
-from runner.engines.contract import default_signal_exit_fill_for_engine
 from runner.engines.registry import get_engine
 from runner.promotion_cli import add_promote_parser
+from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
@@ -234,27 +233,36 @@ def cmd_run(args):
         logger.info("Auto-downloaded %d missing OHLCV dataset(s)", len(downloaded))
 
     try:
-        config = BacktestConfig(
-            strategy_name=args.name or Path(args.strategy).stem,
-            symbols=args.symbols,
-            timeframe=normalized_timeframe,
-            start_date=start,
-            end_date=end,
-            initial_capital=args.capital,
-            risk_per_trade_pct=getattr(args, "risk_pct", None),
-            max_position_exposure_pct=getattr(args, "max_position_exposure_pct", None),
-            max_leverage=getattr(args, "max_leverage", None),
-            modeling_resolution=getattr(args, "intrabar_resolution", "open_close") or "open_close",
-            # Frozen engines refuse next_open; when the operator did not pick
-            # a fill, declare the legacy close fill they actually simulate so
-            # the persisted meta stays truthful. An explicit --signal-exit-fill
-            # is passed through (next_open on a frozen engine then fails loud).
-            signal_exit_fill=(
-                str(getattr(args, "signal_exit_fill", "") or "").strip().lower()
-                or default_signal_exit_fill_for_engine(engine.name)
+        # One shared request->config builder (#556): the same mapping
+        # run_job uses, so the CLI and the job-spec path cannot drift.
+        # ``signal_exit_fill`` stays None when the operator did not pick one
+        # and the builder declares the engine's default — next_open on
+        # native, the legacy close fill on the frozen engines (an explicit
+        # --signal-exit-fill still passes through and next_open on a frozen
+        # engine fails loud, same as before).
+        config = build_backtest_config(
+            EngineRunRequest(
+                engine_name=args.engine,
+                strategy_name=args.name or Path(args.strategy).stem,
+                symbols=tuple(args.symbols),
+                timeframe=normalized_timeframe,
+                start_date=start,
+                end_date=end,
+                initial_capital=args.capital,
+                risk_per_trade_pct=getattr(args, "risk_pct", None),
+                max_position_exposure_pct=getattr(
+                    args, "max_position_exposure_pct", None
+                ),
+                max_leverage=getattr(args, "max_leverage", None),
+                modeling_resolution=getattr(
+                    args, "intrabar_resolution", "open_close"
+                )
+                or "open_close",
+                signal_exit_fill=getattr(args, "signal_exit_fill", None),
+                data_dir=args.data_dir or "",
+                parameters=resolved_parameters,
             ),
-            data_dir=args.data_dir or "",
-            parameters=resolved_parameters,
+            engine=engine,
         )
     except ValidationError as exc:
         for err in exc.errors():

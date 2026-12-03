@@ -1,0 +1,298 @@
+"""Tests for the shared ``EngineRunRequest`` -> ``BacktestConfig`` builder (#556).
+
+The builder is the single definition of "run request -> engine config" that
+``run_job`` and every legacy call site (``runner.cli``, the grid/matrix/
+walk-forward/optimizer cell runners) now share. These tests pin that the
+builder reproduces each site's previous inline ``BacktestConfig`` kwargs
+exactly — a drift here is a money-path change, not a refactor.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from runner.engines.base import BacktestConfig
+from runner.run_request import (
+    EngineRunRequest,
+    build_backtest_config,
+    build_engine_run,
+)
+
+
+def _minimal_request(**overrides: Any) -> EngineRunRequest:
+    payload: dict[str, Any] = {
+        "engine_name": "native",
+        "strategy_name": "example_sma",
+        "symbols": ("PARITY",),
+        "timeframe": "1h",
+        "start_date": "2024-01-01",
+        "end_date": "2024-12-31",
+    }
+    payload.update(overrides)
+    return EngineRunRequest(**payload)
+
+
+def test_build_backtest_config_matches_legacy_cli_run_kwargs():
+    """The ``runner.cli run`` field set, built the old inline way vs. through
+    the shared request — must be the identical ``BacktestConfig``."""
+    legacy = BacktestConfig(
+        strategy_name="example_sma",
+        symbols=["PARITY", "XAUUSD"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        max_position_exposure_pct=0.5,
+        max_leverage=2.0,
+        modeling_resolution="open_close",
+        signal_exit_fill="next_open",
+        data_dir="/tmp/data",
+        parameters={"fast": 5, "fees": "zero"},
+    )
+    _, config = build_engine_run(
+        _minimal_request(
+            symbols=("PARITY", "XAUUSD"),
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            max_position_exposure_pct=0.5,
+            max_leverage=2.0,
+            modeling_resolution="open_close",
+            signal_exit_fill="next_open",
+            data_dir="/tmp/data",
+            parameters={"fast": 5, "fees": "zero"},
+        )
+    )
+    assert config.model_dump() == legacy.model_dump()
+
+
+def test_minimal_request_matches_legacy_grid_cell_kwargs():
+    """``runner.grid_tester``/``runner.backtest_matrix`` cells passed only the
+    bare fields: no modeling_resolution (BacktestConfig default
+    ``main_timeframe``), no parameters, engine-default signal_exit_fill."""
+    legacy = BacktestConfig(
+        strategy_name="example_sma",
+        symbols=["PARITY"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        signal_exit_fill="next_open",
+    )
+    _, config = build_engine_run(
+        _minimal_request(
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+        )
+    )
+    assert config.model_dump() == legacy.model_dump()
+
+
+def test_signal_exit_fill_defaults_per_engine_and_explicit_wins():
+    """``signal_exit_fill=None`` resolves to the engine's declared default —
+    ``next_open`` on native, the legacy ``close`` on the frozen engines —
+    and an explicit spelling always passes through."""
+    _, native_config = build_engine_run(_minimal_request())
+    assert native_config.signal_exit_fill == "next_open"
+
+    class _FrozenEngine:
+        name = "pynecore"
+
+    frozen_config = build_backtest_config(_minimal_request(), engine=_FrozenEngine())  # type: ignore[arg-type]
+    assert frozen_config.signal_exit_fill == "close"
+
+    _, explicit = build_engine_run(_minimal_request(signal_exit_fill="close"))
+    assert explicit.signal_exit_fill == "close"
+
+
+def test_optimizer_base_runtime_maps_onto_request():
+    """``_runtime_config_from_base_result``'s kwargs block is the optimizer's
+    runtime snapshot; every key must land on the shared request so the
+    optimizer's ``BacktestConfig`` is built by the same definition."""
+    base_runtime = {
+        "risk_per_trade_pct": 0.01,
+        "max_position_exposure_pct": None,
+        "max_leverage": None,
+        "modeling_resolution": "open_close",
+        "signal_exit_fill": "close",
+        "allow_fallback_stop": True,
+        "reject_missing_stop": False,
+        "require_explicit_column_roles": False,
+    }
+    config = build_backtest_config(
+        _minimal_request(
+            initial_capital=50_000.0,
+            parameters={"p": 1},
+            **base_runtime,
+        )
+    )
+    legacy = BacktestConfig(
+        strategy_name="example_sma",
+        symbols=["PARITY"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+        initial_capital=50_000.0,
+        parameters={"p": 1},
+        **base_runtime,
+    )
+    assert config.model_dump() == legacy.model_dump()
+
+
+def test_request_parameters_are_copied_not_aliased():
+    """The builder must not let a caller mutate the config's parameter dict
+    through the request's mapping afterwards."""
+    params = {"fast": 5}
+    _, config = build_engine_run(_minimal_request(parameters=params))
+    params["fast"] = 99
+    assert config.parameters["fast"] == 5
+
+
+# ─── scripts/ call sites migrated onto the builder (#556 part 2) ─────────────
+# The scripts cannot be imported under pytest (import-origin guard), so each
+# test rebuilds the site's PRE-migration inline ``BacktestConfig`` kwargs and
+# the POST-migration ``EngineRunRequest`` for the same inputs and pins that
+# the two produce the identical config.
+
+
+def test_regenerate_backtests_config_matches_legacy_kwargs():
+    """``scripts/regenerate_backtests.py::_run_strategy`` passed an explicit
+    ``default_signal_exit_fill_for_engine(engine_name)``; the builder must
+    resolve the same fill from the engine's declared name."""
+    parameters = {"fees": "zero", "fast": 5}
+    for engine_name, expected_fill in (("native", "next_open"), ("pynecore", "close")):
+        class _Engine:
+            name = engine_name
+
+        config = build_backtest_config(
+            EngineRunRequest(
+                engine_name=engine_name,
+                strategy_name="example_sma",
+                symbols=("PARITY",),
+                timeframe="1h",
+                start_date="2024-01-01",
+                end_date="2024-12-31",
+                initial_capital=100_000.0,
+                modeling_resolution="open_close",
+                data_dir="/tmp/data",
+                parameters=parameters,
+            ),
+            engine=_Engine(),  # type: ignore[arg-type]
+        )
+        legacy = BacktestConfig(
+            strategy_name="example_sma",
+            symbols=["PARITY"],
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-12-31",
+            initial_capital=100_000.0,
+            modeling_resolution="open_close",
+            data_dir="/tmp/data",
+            parameters=parameters,
+            signal_exit_fill=expected_fill,
+        )
+        assert config.model_dump() == legacy.model_dump()
+
+
+def test_overnight_discovery_config_matches_legacy_kwargs():
+    """``scripts/overnight_strategy_discovery.py`` built a bare validation
+    config; the request must reproduce it field for field."""
+    config = build_backtest_config(
+        EngineRunRequest(
+            strategy_name="sma_cross",
+            symbols=("BTCUSDT",),
+            timeframe="1h",
+            start_date="2023-01-01",
+            end_date="2024-12-31",
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+        )
+    )
+    legacy = BacktestConfig(
+        strategy_name="sma_cross",
+        symbols=["BTCUSDT"],
+        timeframe="1h",
+        start_date="2023-01-01",
+        end_date="2024-12-31",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        signal_exit_fill="next_open",
+    )
+    assert config.model_dump() == legacy.model_dump()
+
+
+def test_run_native_window_config_matches_legacy_kwargs():
+    """``scripts/intraday_volatility_breakout_audit/run_native_window.py``
+    passes every field explicitly, including ``signal_exit_fill`` and
+    ``modeling_resolution="main_timeframe"`` (the request default)."""
+    parameters = {
+        "fees": "zero",
+        "fixed_risk_amount": 500.0,
+        "spread_price_col": "spread_price",
+    }
+    for fill in ("next_open", "close"):
+        config = build_backtest_config(
+            EngineRunRequest(
+                strategy_name="ivb-audit-window",
+                symbols=("T",),
+                timeframe="1m",
+                start_date="2026-01-01",
+                end_date="2026-02-01",
+                initial_capital=100_000.0,
+                risk_per_trade_pct=0.01,
+                max_leverage=100.0,
+                modeling_resolution="main_timeframe",
+                signal_exit_fill=fill,
+                parameters=parameters,
+            )
+        )
+        legacy = BacktestConfig(
+            strategy_name="ivb-audit-window",
+            symbols=["T"],
+            timeframe="1m",
+            start_date="2026-01-01",
+            end_date="2026-02-01",
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            max_leverage=100.0,
+            modeling_resolution="main_timeframe",
+            signal_exit_fill=fill,
+            parameters=parameters,
+        )
+        assert config.model_dump() == legacy.model_dump()
+
+
+def test_engine_equivalence_config_matches_legacy_kwargs():
+    """``scripts/engine_equivalence.py`` forwards ``BacktestConfig`` field
+    names as ``**cfg_kwargs`` (e.g. ``signal_exit_fill="close"``); every one
+    is an ``EngineRunRequest`` field, so the pass-through is exact."""
+    cfg_kwargs = {"signal_exit_fill": "close"}
+    config = build_backtest_config(
+        EngineRunRequest(
+            engine_name="native",
+            strategy_name="trend_following",
+            symbols=("BTCUSDT",),
+            timeframe="1d",
+            start_date="2023-01-01",
+            end_date="2026-06-18",
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            data_dir="/tmp/data",
+            parameters={"fees": "zero"},
+            **cfg_kwargs,
+        )
+    )
+    legacy = BacktestConfig(
+        strategy_name="trend_following",
+        symbols=["BTCUSDT"],
+        timeframe="1d",
+        start_date="2023-01-01",
+        end_date="2026-06-18",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero"},
+        data_dir="/tmp/data",
+        **cfg_kwargs,
+    )
+    assert config.model_dump() == legacy.model_dump()

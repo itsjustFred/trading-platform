@@ -36,7 +36,7 @@ for entry in (str(REPO), str(HERE)):
 import score_parity as sp  # noqa: E402
 
 from runner.engine import TradeEngine  # noqa: E402
-from runner.engines.base import BacktestConfig  # noqa: E402
+from runner.run_request import EngineRunRequest, build_backtest_config  # noqa: E402
 from shared.broker_clock import resolve_broker_clock  # noqa: E402
 
 DEFAULT_STRATEGY = (
@@ -118,22 +118,24 @@ def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
     def strategy_fn(df, _params):
         return mod.generate_signals(df, params)
 
-    config = BacktestConfig(
-        strategy_name="ivb-audit-window",
-        symbols=["T"],
-        timeframe="1m",
-        start_date=str(frame["timestamp"].min().date()),
-        end_date=str(frame["timestamp"].max().date()),
-        initial_capital=100_000.0,
-        risk_per_trade_pct=0.01,
-        max_leverage=100.0,
-        modeling_resolution="main_timeframe",
-        signal_exit_fill=args.signal_exit_fill,
-        parameters={
-            "fees": "zero",
-            "fixed_risk_amount": 500.0,
-            "spread_price_col": "spread_price",
-        },
+    config = build_backtest_config(
+        EngineRunRequest(
+            strategy_name="ivb-audit-window",
+            symbols=("T",),
+            timeframe="1m",
+            start_date=str(frame["timestamp"].min().date()),
+            end_date=str(frame["timestamp"].max().date()),
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            max_leverage=100.0,
+            modeling_resolution="main_timeframe",
+            signal_exit_fill=args.signal_exit_fill,
+            parameters={
+                "fees": "zero",
+                "fixed_risk_amount": 500.0,
+                "spread_price_col": "spread_price",
+            },
+        )
     )
     result = TradeEngine(config, symbol="T").run(frame, strategy_fn)
 

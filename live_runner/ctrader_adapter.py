@@ -3080,9 +3080,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
 
     def instrument_spec(self, symbol: str) -> InstrumentSpec:
         """cTrader's grid from the symbol scale (#80): the volume step and
-        half-step tolerance in qty units, the price tick from the symbol's
-        ``price_digits`` and the minimum order volume in qty units. Raises
-        like :meth:`_scale_for` for an unknown symbol."""
+        half-volume-unit tolerance in qty units, the absolute price tick
+        from the symbol's ``price_digits`` (not the relative-distance
+        SL/TP grid) and the minimum order volume in qty units. On a
+        ``source="fallback"`` scale the tick and min qty come from the
+        static fallback table — the same table the qty readers use.
+        Raises like :meth:`_scale_for` for an unknown symbol."""
         scale = self._scale_for(symbol)
         return InstrumentSpec(
             qty_step=self.exit_qty_step(symbol),

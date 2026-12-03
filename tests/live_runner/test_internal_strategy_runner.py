@@ -376,11 +376,7 @@ def test_adapter_without_market_data_fails_closed(tmp_path: Path) -> None:
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
     adapter = FakeAdapter(serve_bars=False)
 
-    asyncio.run(
-        runner.run_once(
-            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [_deployment()], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert adapter.calls == []
@@ -1119,11 +1115,7 @@ def test_max_open_per_symbol_two_allows_pyramid_entry(
     adapter = FakeAdapter()
     deployment = _deployment(settings={"internal_max_open_per_symbol": 2})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is not True
@@ -1148,11 +1140,7 @@ def test_max_open_per_symbol_cap_is_enforced(
     adapter = FakeAdapter()
     deployment = _deployment(settings={"internal_max_open_per_symbol": 2})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     # Only the exit goes out; the third lot is refused by the cap.
     assert len(sent) == 1
@@ -1221,11 +1209,7 @@ def test_max_open_per_symbol_above_engine_maximum_is_refused(
     adapter = FakeAdapter()
     deployment = _deployment(settings={"internal_max_open_per_symbol": 99})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert adapter.calls != []
@@ -1245,11 +1229,7 @@ def test_max_open_per_symbol_invalid_fails_closed(
     deployment = _deployment(settings={"internal_max_open_per_symbol": bad_cap})
     adapter = FakeAdapter()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -1553,11 +1533,7 @@ def test_strategy_parameters_are_refused_at_load(tmp_path: Path) -> None:
     deployment = _deployment(settings={"strategy_parameters": {"fast": 9}})
     adapter = FakeAdapter()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert adapter.calls == []
@@ -1723,11 +1699,7 @@ def test_working_unfilled_entry_counts_against_cap(
     adapter.working_ids = {"bo-1"}
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert seen_working == [{"bo-1"}]
     assert sent == []
@@ -1761,11 +1733,7 @@ def test_dead_unfilled_entry_does_not_block_reentry(
     adapter.working_ids = set()
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert seen_working == [set()]
     assert len(sent) == 1
@@ -1804,11 +1772,7 @@ def test_filled_but_unbooked_entry_counts_via_broker_position(
     adapter.positions = [{"symbol": "AAPL", "qty": 5.0}]
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert seen_held == [{"AAPL"}]
     assert sent == []
@@ -1854,11 +1818,7 @@ def test_non_dict_position_row_disables_entries(
     adapter.positions = [{"symbol": "AAPL", "qty": 1.0}, "not-a-dict"]
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -1889,11 +1849,7 @@ def test_none_positions_disable_entries(
     adapter.get_positions = _none_positions
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -1921,11 +1877,7 @@ def test_unreadable_positions_disable_entries_but_exits_flow(
     adapter.positions_error = RuntimeError("positions endpoint down")
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -1966,11 +1918,7 @@ def test_unreadable_unfilled_refs_still_evaluates_exits_and_later_deployments(
     runner = _runner(submit, path=path, module=_module_with(_exit_and_entry_strategy))
     adapter = FakeAdapter()
 
-    asyncio.run(
-        runner.run_once(
-            [first, second], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [first, second], adapter, BASE + timedelta(seconds=70))
 
     first_signals = [signal for dep_id, signal in sent if dep_id == str(first.id)]
     second_signals = [signal for dep_id, signal in sent if dep_id == str(second.id)]
@@ -2001,11 +1949,7 @@ def test_unreadable_working_orders_disable_entries_but_exits_flow(
     adapter = FakeAdapter()  # working_ids=None -> working_order_ids raises
     deployment = _deployment()
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].metadata.get("exit_only") is True
@@ -2257,13 +2201,7 @@ def _run_exit_with_entry_refs(
     runner = _runner(submit, path=path, module=_module_with(_exit_only_strategy))
     deployment = _deployment()
     with caplog.at_level(logging.ERROR):
-        asyncio.run(
-            runner.run_once(
-                [deployment],
-                {"acct-1": adapter},
-                now=BASE + timedelta(seconds=70),
-            )
-        )
+        _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
     return sent, deployment
 
 
@@ -2822,6 +2760,86 @@ def test_netted_ctrader_refusal_is_cap_scoped(tmp_path: Path) -> None:
     assert len(sent) == 1
 
 
+def test_hedged_ctrader_single_lot_exit_is_targeted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422: on a proven-hedging cTrader book EVERY strategy exit names its
+    lot - even a single open one - so the daemon can pin the close to the
+    position the entry opened instead of refusing on ambiguity or, worse,
+    sizing off a sibling deployment's row."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_entry_counts_by_symbol",
+        lambda deployment_id, working_order_ids=None, broker_held_symbols=None: {
+            "AAPL": 1
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_position_lots",
+        lambda deployment_id, symbol: _lots("entry-a"),
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _continuous_calendar_runner(
+        submit, path=path, module=_module_with(_exit_only_strategy)
+    )
+    deployment = _deployment()
+    sibling = _deployment(status="PAUSED")
+
+    asyncio.run(
+        runner.run_once(
+            [deployment, sibling],
+            {"acct-1": _CTraderFakeAdapter(acct_type="hedged")},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["signal_intent"] == "exit"
+    assert sent[0].metadata["exit_target_signal_id"] == "entry-a"
+
+
+def test_netted_ctrader_single_lot_exit_stays_untargeted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 regression: a NETTED cTrader book keeps the untargeted single
+    exit - the per-lot pinning is hedged-only."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_entry_counts_by_symbol",
+        lambda deployment_id, working_order_ids=None, broker_held_symbols=None: {
+            "AAPL": 1
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_position_lots",
+        lambda deployment_id, symbol: _lots("entry-a"),
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _continuous_calendar_runner(
+        submit, path=path, module=_module_with(_exit_only_strategy)
+    )
+    deployment = _deployment()
+
+    asyncio.run(
+        runner.run_once(
+            [deployment],
+            {"acct-1": _CTraderFakeAdapter(acct_type="netted")},
+            now=BASE + timedelta(seconds=70),
+        )
+    )
+
+    assert len(sent) == 1
+    assert "exit_target_signal_id" not in sent[0].metadata
+
+
 def test_entry_cancel_waits_on_the_account_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2879,12 +2897,19 @@ class _PositionMappingAdapter(FakeAdapter):
         *args: Any,
         mapping: dict[str, int | None] | None = None,
         resolver_error: Exception | None = None,
+        acct_type: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._mapping = dict(mapping or {})
         self._resolver_error = resolver_error
+        self._acct_type = acct_type
         self.resolver_calls: list[tuple[str, str]] = []
+
+    async def account_type(self) -> Any:
+        if isinstance(self._acct_type, Exception):
+            raise self._acct_type
+        return self._acct_type
 
     async def resolve_exit_position_target(
         self, symbol: str, entry_signal_id: str
@@ -2939,29 +2964,110 @@ def _two_symbol_lot_setup(
     return flags
 
 
+def _lot_map_grace_clock(runner: InternalStrategyRunner) -> list[float]:
+    """Swap the runner's durable-flag grace for a manually advanced clock.
+
+    Returns the mutable ``[now]`` so a test can fast-forward past the
+    60 s / 2-observation window between ``run_once`` passes (#422 S2).
+    The tick-cadence gap bound matches the runner's own grace.
+    """
+    import live_runner.internal_strategy_runner as runner_mod
+    from live_runner.ledger.flag_grace import UnresolvedFlagGrace
+
+    now = [1_000.0]
+    runner._lot_map_grace = UnresolvedFlagGrace(
+        max_gap_seconds=runner_mod._LOT_MAP_GRACE_MAX_GAP_SECONDS,
+        clock=lambda: now[0],
+    )
+    return now
+
+
+def _guard_pass(
+    runner: InternalStrategyRunner,
+    deployments: list[LiveDeploymentConfig],
+    adapter: Any,
+    now: datetime,
+) -> None:
+    """One ``run_once`` over the acct-1 adapter rig the guard tests share."""
+    asyncio.run(runner.run_once(deployments, {"acct-1": adapter}, now=now))
+
+
+def _hedged_shared_guard_rig(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_b: LiveDeploymentConfig,
+) -> tuple[
+    InternalStrategyRunner,
+    Any,
+    list[float],
+    list[dict[str, Any]],
+    list[Any],
+    list[LiveDeploymentConfig],
+]:
+    """Rig shared by the hedged shared-symbol guard tests: ``deployment_a``
+    trades N1 alone while ``deployment_b`` also covers it, and entry-a
+    resolves to no open position until the test says otherwise. Returns
+    ``(runner, adapter, now, flags, sent, deployments)`` with the grace
+    clock installed."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+    return runner, adapter, now, flags, sent, [deployment_a, deployment_b]
+
+
+def _guard_until_flagged(
+    runner: InternalStrategyRunner,
+    deployments: list[LiveDeploymentConfig],
+    adapter: Any,
+    now: list[float],
+    flags: list[dict[str, Any]],
+    sent: list[Any],
+) -> None:
+    """First pass blocks entries without flagging; past the grace the
+    durable ``lot_position_map_mismatch`` flag lands."""
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    now[0] += 60.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=85))
+
+    assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
 def test_lot_position_map_mismatch_disables_entries_and_flags_reconciliation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#382 orphan guard: a ledger-open lot with no broker position (the
     shape an unattributed close consumed from the wrong lot leaves) fails
-    the deployment's entries closed and raises the reconciliation flag."""
+    the deployment's entries closed from the first observation; the
+    durable reconciliation flag waits out the unresolved grace (#422 S2)
+    so a broker close still in flight to the ledger cannot halt the
+    account on a race-window blip."""
     flags = _two_symbol_lot_setup(
         monkeypatch, {"N1": ["entry-a", "entry-b"]}
     )
     path = _strategy_file(tmp_path, META)
     sent, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
     deployment = _deployment(
         symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
     )
     # entry-b resolves to no open position: proven mismatch.
     adapter = _PositionMappingAdapter(mapping={"entry-a": 101})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
+
+    assert sent == []
+    assert flags == []
+
+    now[0] += 60.0
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=85))
 
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
@@ -2987,11 +3093,7 @@ def test_lot_position_map_consistent_book_keeps_entries_open(
         mapping={"entry-a": 101, "entry-b": 102}
     )
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert len(sent) == 1
     assert sent[0].symbol == "N2"
@@ -3002,13 +3104,15 @@ def test_lot_position_map_duplicate_position_is_a_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two lots resolving to the same broker position cannot both be right -
-    on a hedging book each entry is its own position."""
+    on a hedging book each entry is its own position. Entries block on the
+    first observation; the flag waits out the grace."""
     flags = _two_symbol_lot_setup(
         monkeypatch, {"N1": ["entry-a", "entry-b"]}
     )
     path = _strategy_file(tmp_path, META)
     sent, submit = _collect()
     runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
     deployment = _deployment(
         symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
     )
@@ -3016,12 +3120,12 @@ def test_lot_position_map_duplicate_position_is_a_mismatch(
         mapping={"entry-a": 101, "entry-b": 101}
     )
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
 
+    now[0] += 60.0
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=85))
     assert sent == []
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
@@ -3044,11 +3148,7 @@ def test_lot_position_map_unreadable_fails_closed_without_flag(
         resolver_error=RuntimeError("order list unreadable")
     )
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert sent == []
     assert flags == []
@@ -3069,15 +3169,257 @@ def test_lot_position_map_skipped_for_single_lot_symbols(
     )
     adapter = _PositionMappingAdapter(mapping={})
 
-    asyncio.run(
-        runner.run_once(
-            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
 
     assert adapter.resolver_calls == []
     assert len(sent) == 1
     assert sent[0].symbol == "N2"
+
+
+def _shared_symbol_guard_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, Any]], Any, list[Any]]:
+    """Shared-symbol guard rig: one open lot on N1, counts below the cap."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    flags: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        runner_mod,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flags.append(kwargs) or {},
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_entry_counts_by_symbol",
+        lambda deployment_id, working_order_ids=None, broker_held_symbols=None: {
+            "N1": 1
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_position_lots",
+        _symbol_lots({"N1": ["entry-a"]}),
+    )
+    sent: list[Any] = []
+
+    async def submit(adapter: Any, deployment: LiveDeploymentConfig, signal: TradeSignal) -> str:
+        sent.append((deployment.id, signal))
+        return "submitted"
+
+    return flags, submit, sent
+
+
+def test_hedged_shared_symbol_single_lot_map_is_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 NEW-3: on a shared hedged symbol even ONE open lot must map onto
+    a broker position - a vanished position must not slip through just
+    because the deployment holds a single lot while a sibling also trades
+    the symbol. Entries block on the first observation; the durable flag
+    waits out the unresolved grace (#422 S2)."""
+    deployment_b = _deployment(symbols=["N1"], status="PAUSED")
+    runner, adapter, now, flags, sent, deployments = _hedged_shared_guard_rig(
+        tmp_path, monkeypatch, deployment_b
+    )
+    # entry-a resolves to no open position: proven mismatch.
+
+    _guard_until_flagged(runner, deployments, adapter, now, flags, sent)
+
+    assert flags[0]["symbol"] == "N1"
+    assert (str(deployments[0].id), "lot_position_map_mismatch:N1") in runner._reported
+
+
+def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 S2: the race the grace exists for - a broker close whose deal is
+    still in flight to the ledger. The lot resolves again inside the grace,
+    so entries unblock and no durable flag is ever written; a later
+    mismatch starts the grace over."""
+    deployment_b = _deployment(symbols=["N1"], status="PAUSED")
+    runner, adapter, now, flags, sent, deployments = _hedged_shared_guard_rig(
+        tmp_path, monkeypatch, deployment_b
+    )
+
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    # The close deal lands before the grace elapses: the lot maps again,
+    # entries flow, and the episode is forgotten. The feed advances one bar
+    # so the entry is not suppressed as already acted on.
+    adapter._mapping = {"entry-a": 55}
+    adapter.frame = _bars(last_open=BASE + timedelta(seconds=60))
+    now[0] += 30.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=130))
+    assert flags == []
+    assert len(sent) == 1
+    assert sent[0][1].symbol == "N1"
+
+    # A fresh mismatch must earn the whole grace again.
+    adapter._mapping = {}
+    now[0] += 30.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=145))
+    assert flags == []
+
+    now[0] += 60.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=160))
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
+@pytest.mark.parametrize("unprovable", ["resolver", "positions"])
+def test_lot_position_map_unprovable_pass_keeps_the_grace_episode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unprovable: str,
+) -> None:
+    """#422 review: a pass whose broker read fails is unproven, not
+    resolved - it must neither advance the grace (no ``observe``) nor
+    reset the episode (no ``discard``). Entries stay blocked either way,
+    and the next proven mismatch continues the episode rather than
+    restarting it."""
+    flags = _two_symbol_lot_setup(
+        monkeypatch, {"N1": ["entry-a", "entry-b"]}
+    )
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
+    deployment = _deployment(
+        symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
+    )
+    # entry-b resolves to no position: a proven mismatch on N1.
+    adapter = _PositionMappingAdapter(mapping={"entry-a": 101})
+
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    # One unprovable tick 15 s later: entries stay blocked, nothing flags,
+    # and the episode is left untouched.
+    now[0] += 15.0
+    if unprovable == "resolver":
+        adapter._resolver_error = RuntimeError("order list unreadable")
+    else:
+        adapter.positions_error = RuntimeError("positions unreadable")
+    _guard_pass(runner, [deployment], adapter, BASE + timedelta(seconds=85))
+    assert sent == []
+    assert flags == []
+
+    # Proven mismatches on the following ticks continue the same episode:
+    # the flag lands once the condition has spanned 60 s of wall time.
+    adapter._resolver_error = None
+    adapter.positions_error = None
+    for step in range(1, 5):
+        now[0] += 15.0
+        _guard_pass(
+            runner,
+            [deployment],
+            adapter,
+            BASE + timedelta(seconds=85 + 15 * step),
+        )
+        assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
+def test_hedged_unshared_symbol_single_lot_map_is_not_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: the extended guard covers only symbols another deployment
+    also holds - a lone deployment's single lot keeps the #382 skip, so no
+    broker reads are spent proving the map."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+
+    _guard_pass(runner, [deployment_a], adapter, BASE + timedelta(seconds=70))
+
+    assert adapter.resolver_calls == []
+    assert flags == []
+    assert len(sent) == 1
+    assert sent[0][1].symbol == "N1"
+
+
+def test_netted_shared_symbol_single_lot_map_is_not_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: the shared-symbol extension is hedged-only - on a netted or
+    unproven book a single lot keeps the #382 skip (a netted position is
+    shared by design and resolves to no exclusive pin anyway). N2's two
+    open lots make the guard itself run, so the empty N1 resolver calls
+    prove the skip is deliberate, not a guard that never fired."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    deployment_a = _deployment(
+        symbols=["N1", "N2"], settings={"internal_max_open_per_symbol": 2}
+    )
+    deployment_b = _deployment(symbols=["N1"], status="PAUSED")
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    # Reach the guard: N2 carries two open lots (guarded on every book),
+    # while N1's shared single lot must stay skipped on a netted account.
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_entry_counts_by_symbol",
+        lambda deployment_id, working_order_ids=None, broker_held_symbols=None: {
+            "N1": 1,
+            "N2": 2,
+        },
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "list_live_deployment_open_position_lots",
+        _symbol_lots({"N1": ["entry-a"], "N2": ["entry-x", "entry-y"]}),
+    )
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    adapter = _PositionMappingAdapter(
+        mapping={"entry-x": 55, "entry-y": 56}, acct_type="netted"
+    )
+
+    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
+
+    # The guard ran - it resolved N2's lots - and never touched N1's.
+    assert adapter.resolver_calls == [("N2", "entry-x"), ("N2", "entry-y")]
+    assert flags == []
+    assert len(sent) == 1
+    assert sent[0][1].symbol == "N1"
+
+
+def test_stopped_enforced_deployment_is_not_a_shared_symbol_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 S3: a STOPPED deployment whose enforcement sweep is stamped done
+    can hold nothing at the broker, so it does not make N1 shared - the
+    single lot keeps the #382 skip even on a hedging book."""
+    deployment_b = _deployment(symbols=["N1"], status="STOPPED").model_copy(
+        update={"stopped_enforced_at": datetime.now(timezone.utc)}
+    )
+    runner, adapter, _now, flags, sent, deployments = _hedged_shared_guard_rig(
+        tmp_path, monkeypatch, deployment_b
+    )
+
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
+
+    assert adapter.resolver_calls == []
+    assert flags == []
+    assert len(sent) == 1
+    assert sent[0][1].symbol == "N1"
+
+
+def test_stopped_unenforced_deployment_is_a_shared_symbol_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#422 S3: a STOPPED deployment whose sweep has NOT run may still hold
+    the symbol at the broker, so it counts as a sibling: the single lot is
+    guarded and flags once the unresolved grace elapses."""
+    deployment_b = _deployment(symbols=["N1"], status="STOPPED")
+    runner, adapter, now, flags, sent, deployments = _hedged_shared_guard_rig(
+        tmp_path, monkeypatch, deployment_b
+    )
+
+    _guard_until_flagged(runner, deployments, adapter, now, flags, sent)
 
 
 def test_retired_discord_deployments_are_never_evaluated(tmp_path: Path) -> None:
