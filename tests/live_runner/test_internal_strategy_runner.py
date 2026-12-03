@@ -2961,6 +2961,53 @@ def _guard_pass(
     asyncio.run(runner.run_once(deployments, {"acct-1": adapter}, now=now))
 
 
+def _hedged_shared_guard_rig(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_b: LiveDeploymentConfig,
+) -> tuple[
+    InternalStrategyRunner,
+    Any,
+    list[float],
+    list[dict[str, Any]],
+    list[Any],
+    list[LiveDeploymentConfig],
+]:
+    """Rig shared by the hedged shared-symbol guard tests: ``deployment_a``
+    trades N1 alone while ``deployment_b`` also covers it, and entry-a
+    resolves to no open position until the test says otherwise. Returns
+    ``(runner, adapter, now, flags, sent, deployments)`` with the grace
+    clock installed."""
+    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
+    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
+    now = _lot_map_grace_clock(runner)
+    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+    return runner, adapter, now, flags, sent, [deployment_a, deployment_b]
+
+
+def _guard_until_flagged(
+    runner: InternalStrategyRunner,
+    deployments: list[LiveDeploymentConfig],
+    adapter: Any,
+    now: list[float],
+    flags: list[dict[str, Any]],
+    sent: list[Any],
+) -> None:
+    """First pass blocks entries without flagging; past the grace the
+    durable ``lot_position_map_mismatch`` flag lands."""
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
+    assert sent == []
+    assert flags == []
+
+    now[0] += 60.0
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=85))
+
+    assert sent == []
+    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+
+
 def test_lot_position_map_mismatch_disables_entries_and_flags_reconciliation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3139,27 +3186,16 @@ def test_hedged_shared_symbol_single_lot_map_is_guarded(
     because the deployment holds a single lot while a sibling also trades
     the symbol. Entries block on the first observation; the durable flag
     waits out the unresolved grace (#422 S2)."""
-    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
     deployment_b = _deployment(symbols=["N1"], status="PAUSED")
-    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
-    path = _strategy_file(tmp_path, META)
-    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
-    now = _lot_map_grace_clock(runner)
+    runner, adapter, now, flags, sent, deployments = _hedged_shared_guard_rig(
+        tmp_path, monkeypatch, deployment_b
+    )
     # entry-a resolves to no open position: proven mismatch.
-    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
 
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
+    _guard_until_flagged(runner, deployments, adapter, now, flags, sent)
 
-    assert sent == []
-    assert flags == []
-
-    now[0] += 60.0
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=85))
-
-    assert sent == []
-    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
     assert flags[0]["symbol"] == "N1"
-    assert (str(deployment_a.id), "lot_position_map_mismatch:N1") in runner._reported
+    assert (str(deployments[0].id), "lot_position_map_mismatch:N1") in runner._reported
 
 
 def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
@@ -3169,15 +3205,12 @@ def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
     still in flight to the ledger. The lot resolves again inside the grace,
     so entries unblock and no durable flag is ever written; a later
     mismatch starts the grace over."""
-    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
     deployment_b = _deployment(symbols=["N1"], status="PAUSED")
-    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
-    path = _strategy_file(tmp_path, META)
-    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
-    now = _lot_map_grace_clock(runner)
-    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+    runner, adapter, now, flags, sent, deployments = _hedged_shared_guard_rig(
+        tmp_path, monkeypatch, deployment_b
+    )
 
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
     assert sent == []
     assert flags == []
 
@@ -3187,7 +3220,7 @@ def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
     adapter._mapping = {"entry-a": 55}
     adapter.frame = _bars(last_open=BASE + timedelta(seconds=60))
     now[0] += 30.0
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=130))
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=130))
     assert flags == []
     assert len(sent) == 1
     assert sent[0][1].symbol == "N1"
@@ -3195,11 +3228,11 @@ def test_lot_position_map_mismatch_clearing_within_grace_writes_nothing(
     # A fresh mismatch must earn the whole grace again.
     adapter._mapping = {}
     now[0] += 30.0
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=145))
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=145))
     assert flags == []
 
     now[0] += 60.0
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=160))
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=160))
     assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
 
 
@@ -3274,16 +3307,14 @@ def test_stopped_enforced_deployment_is_not_a_shared_symbol_sibling(
     """#422 S3: a STOPPED deployment whose enforcement sweep is stamped done
     can hold nothing at the broker, so it does not make N1 shared - the
     single lot keeps the #382 skip even on a hedging book."""
-    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
     deployment_b = _deployment(symbols=["N1"], status="STOPPED").model_copy(
         update={"stopped_enforced_at": datetime.now(timezone.utc)}
     )
-    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
-    path = _strategy_file(tmp_path, META)
-    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
-    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+    runner, adapter, _now, flags, sent, deployments = _hedged_shared_guard_rig(
+        tmp_path, monkeypatch, deployment_b
+    )
 
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
+    _guard_pass(runner, deployments, adapter, BASE + timedelta(seconds=70))
 
     assert adapter.resolver_calls == []
     assert flags == []
@@ -3297,24 +3328,12 @@ def test_stopped_unenforced_deployment_is_a_shared_symbol_sibling(
     """#422 S3: a STOPPED deployment whose sweep has NOT run may still hold
     the symbol at the broker, so it counts as a sibling: the single lot is
     guarded and flags once the unresolved grace elapses."""
-    deployment_a = _deployment(symbols=["N1"], settings={"internal_max_open_per_symbol": 2})
     deployment_b = _deployment(symbols=["N1"], status="STOPPED")
-    flags, submit, sent = _shared_symbol_guard_setup(monkeypatch)
-    path = _strategy_file(tmp_path, META)
-    runner = _runner(submit, path=path, module=_module_with(_entry_strategy))
-    now = _lot_map_grace_clock(runner)
-    adapter = _PositionMappingAdapter(mapping={}, acct_type="hedged")
+    runner, adapter, now, flags, sent, deployments = _hedged_shared_guard_rig(
+        tmp_path, monkeypatch, deployment_b
+    )
 
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=70))
-
-    assert sent == []
-    assert flags == []
-
-    now[0] += 60.0
-    _guard_pass(runner, [deployment_a, deployment_b], adapter, BASE + timedelta(seconds=85))
-
-    assert sent == []
-    assert [flag["cause"] for flag in flags] == ["lot_position_map_mismatch"]
+    _guard_until_flagged(runner, deployments, adapter, now, flags, sent)
 
 
 def test_retired_discord_deployments_are_never_evaluated(tmp_path: Path) -> None:
