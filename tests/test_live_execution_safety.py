@@ -213,17 +213,15 @@ class _PositionsAdapter(BaseLiveAdapter):
         return LiveQuote(bid=100.0, ask=100.0, timestamp=datetime.now(timezone.utc), source="test")
 
 
-class _NoPositionsAdapter(_PositionsAdapter):
+class _NoPositionsAdapter(FakeLiveAdapter):
     """Adapter whose broker does not expose open positions (B-10 seam default).
 
     The capability contract declares ``get_positions`` on
-    ``BaseLiveAdapter``; an adapter that cannot report open positions raises
-    ``NotImplementedError``, which the callers treat exactly like the old
-    missing-method probe.
+    ``BaseLiveAdapter``; an adapter that cannot report open positions inherits
+    the base default, which ``adapter_implements`` reads as unsupported. An
+    override that raises ``NotImplementedError`` is a contract violation and
+    propagates instead of reading as "unsupported".
     """
-
-    async def get_positions(self) -> list[dict[str, Any]]:
-        raise NotImplementedError
 
 
 def _deployment(**settings: Any) -> LiveDeploymentConfig:

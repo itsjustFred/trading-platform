@@ -246,10 +246,9 @@ def _deployment_symbols(deployment: LiveDeploymentConfig) -> list[str]:
 
 
 def _adapter_serves_bars(adapter: BaseLiveAdapter, timeframe: str) -> bool:
-    if not adapter_implements(adapter, "get_market_data"):
+    if not adapter_implements(adapter, BaseLiveAdapter.get_market_data):
         return False
-    serves = getattr(adapter, "supports_market_data_timeframe", None)
-    if callable(serves) and not serves(timeframe):
+    if not adapter.supports_market_data_timeframe(timeframe):
         return False
     return True
 
@@ -940,7 +939,9 @@ class InternalStrategyRunner:
         the same as mismatched.
         """
         resolver = adapter.resolve_exit_position_target
-        if not adapter_implements(adapter, "resolve_exit_position_target"):
+        if not adapter_implements(
+            adapter, BaseLiveAdapter.resolve_exit_position_target
+        ):
             return False
         pending = {
             str(symbol).upper(): lots
@@ -1173,7 +1174,7 @@ class InternalStrategyRunner:
         # and the trailing-stop manager probe it: the base default raises
         # ``NotImplementedError``, which is the "cannot serve" branch.
         get_market_data = adapter.get_market_data
-        if not adapter_implements(adapter, "get_market_data"):
+        if not adapter_implements(adapter, BaseLiveAdapter.get_market_data):
             self._report_once(
                 state_key[0],
                 f"market_data:{state_key[1]}",
