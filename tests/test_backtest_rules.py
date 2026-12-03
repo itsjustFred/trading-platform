@@ -422,6 +422,52 @@ def test_pct_path_refloors_a_cap_reduced_size_to_the_grid():
     assert engine._broker_volume_refusals == 0
 
 
+def test_pct_path_refuse_counts_a_cap_reduced_sub_minimum():
+    # risk = 100_000 * 2.5e-5 = 2.5; distance 5 -> raw 0.5 on the 0.01
+    # step; the exposure cap then pulls the final volume to 0.4 < 0.5 —
+    # refuse mode counts and skips it like live's submitted-volume check.
+    engine = _engine(
+        {"tick_size": 0.01, "tick_value": 1.0},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.5,
+                "volume_step": 0.01,
+            }
+        },
+        risk_per_trade_pct=2.5e-5,
+        max_position_exposure_pct=0.0004,
+    )
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 1
+
+
+def test_pct_path_round_up_skips_a_cap_reduced_sub_minimum():
+    # Same geometry in round_up: the pre-cap raise lands on 0.5, the cap
+    # pulls it to 0.4 — round_up skips rather than raise above the cap,
+    # and nothing is counted as a refusal.
+    engine = _engine(
+        {"tick_size": 0.01, "tick_value": 1.0},
+        rules={
+            "broker_volume": {
+                "mode": "round_up",
+                "min_volume": 0.5,
+                "volume_step": 0.01,
+            }
+        },
+        risk_per_trade_pct=2.5e-5,
+        max_position_exposure_pct=0.0004,
+    )
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 0
+
+
 # ─── Round-up mode (legacy behaviour) ────────────────────────────────────────
 
 

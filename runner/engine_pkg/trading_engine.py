@@ -950,9 +950,9 @@ class TradeEngine:
         if 0 < max_lot < volume_step:
             logger.warning(
                 "rules.broker_volume: strategy max_lot %.6g is below the "
-                "broker volume_step %.6g for %s — on the fixed-risk path "
-                "max_lot floors to 0 on the rule's grid and every sized "
-                "entry will be skipped",
+                "broker volume_step %.6g for %s — only the fixed-risk "
+                "path reads max_lot, where it floors to 0 on the rule's "
+                "grid and every sized entry will be skipped",
                 max_lot,
                 volume_step,
                 self.symbol,
@@ -972,8 +972,8 @@ class TradeEngine:
         assert self._broker_volume is not None  # callers hold the rule
         self._broker_volume_refusals += 1
         logger.warning(
-            "Refusing %s %s entry: risk-sized volume %.6g is below the "
-            "broker minimum %.6g (rules.broker_volume mode=refuse)",
+            "Refusing %s %s entry: final (post-cap) volume %.6g is below "
+            "the broker minimum %.6g (rules.broker_volume mode=refuse)",
             self.symbol,
             direction,
             shares,
@@ -1208,7 +1208,15 @@ class TradeEngine:
                 # exceeds, and raising it to `min_lot` would push the size
                 # above the cap that just reduced it -- skip it instead.
                 if min_lot > 0 and shares < min_lot:
-                    if lot_step > 0 and math.isclose(shares, min_lot, rel_tol=1e-9):
+                    # #431 ``refuse`` compares exactly like live
+                    # (``volume < min_volume``): no snap band — a cap-
+                    # reduced volume an ulp below the minimum is refused,
+                    # not traded at the minimum above the cap.
+                    if (
+                        lot_step > 0
+                        and not refuse_volume
+                        and math.isclose(shares, min_lot, rel_tol=1e-9)
+                    ):
                         shares = min_lot
                     elif refuse_volume:
                         # #431 live parity: the final (post-cap) volume is
@@ -1346,8 +1354,12 @@ class TradeEngine:
             if capped < shares and lot_step > 0:
                 capped = _floor_to_lot_grid(capped, lot_step)
             if volume_rule.min_volume > 0 and capped < volume_rule.min_volume:
-                if lot_step > 0 and math.isclose(
-                    capped, volume_rule.min_volume, rel_tol=1e-9
+                if (
+                    lot_step > 0
+                    and volume_rule.mode != "refuse"
+                    and math.isclose(
+                        capped, volume_rule.min_volume, rel_tol=1e-9
+                    )
                 ):
                     capped = volume_rule.min_volume
                 elif volume_rule.mode == "refuse":

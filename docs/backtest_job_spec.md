@@ -116,8 +116,9 @@ a risk-sized volume against the broker's volume grid:
   **skipped, not traded** — never rounded up. Live floors broker volume
   units with its own `_floor_to_volume_step` inside
   `live_runner/ctrader_adapter.py::_resolve_order_volume`; the parity is
-  the floor-then-refuse rule (the engine floors the share quantity with
-  `shared.lot_grid::floor_qty_to_step`), not the same function. Each
+  the floor-then-refuse rule (the *backtest* engine floors the share
+  quantity with `shared.lot_grid::floor_qty_to_step`), not the same
+  function. Each
   refusal is counted and reported as
   `broker_volume_refusals` in `stats.json` / `result.stats`
   (`runner/engines/contract.py::BROKER_VOLUME_REFUSALS_KEY`, summed
@@ -143,7 +144,11 @@ that cannot apply rules (anything but `native` today) is refused by the
 shared config builder rather than silently ignored. The strategy's
 `max_lot` ceiling is still applied, but floored on the rule's grid — a
 `max_lot` below `volume_step` floors to 0 and the engine warns at
-startup.
+startup. Known limitation: a pending order created without a stop price
+(`stop_distance`-only sizing) is sized on the pct path as an *estimate*
+and the rule applies to that estimate — an estimate-time refusal skips
+order creation even though the fill-time fixed-risk size might have
+cleared the minimum; the refusal is still counted.
 
 **Default is unchanged**: with no `rules` section the engine behaves
 exactly as before this field existed — no grid floor, no minimum raise
