@@ -27,14 +27,33 @@ import argparse
 import json
 import re
 import sys
+
+# --- import-origin guard ---
+# `shared` must resolve to this checkout, not the installed package. The mechanism lives in
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# the repo root, which would repair `import shared` and defeat the guard - so a direct run is
+# refused (exit 2) instead of reading another tree's code. See
+# tests/test_script_import_origin.py; run as:
+#     python -m scripts.mt5_parity
+import sys as _sys
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from pathlib import Path as _path
 from typing import Any
 
 import yaml
 
-from tools.mt5_ci.contract_specs import contract_spec
+_scripts_dir = str(_path(__file__).resolve().parent)
+if _scripts_dir not in _sys.path:
+    _sys.path.insert(0, _scripts_dir)
+import import_origin as _guard
+
+_guard.ensure_own_checkout("mt5_parity")
+# --- end import-origin guard ---
+import shared  # noqa: F401,E402
+from shared import ohlcv_store  # noqa: E402
+from tools.mt5_ci.contract_specs import contract_spec  # noqa: E402
 
 
 class ParityError(ValueError):
@@ -97,7 +116,9 @@ class ParityConfig:
     path: Path
     strategy: str
     ea_path: Path
+    ea_rel: str
     setfile_path: Path | None
+    setfile_rel: str
     model: int
     reason: str
     runs: list[ParityRun] = field(default_factory=list)
@@ -196,6 +217,7 @@ def load_parity(path: str | Path) -> ParityConfig:
         raise ParityError(f"ea must point to an existing .mq5 under {mt5_dir}: {ea_rel!r}")
 
     setfile_path: Path | None = None
+    setfile_rel = ""
     setfile_raw = raw.get("setfile")
     if setfile_raw not in (None, ""):
         setfile_rel = _safe_relpath(setfile_raw, what="setfile")
@@ -222,13 +244,18 @@ def load_parity(path: str | Path) -> ParityConfig:
     # Contract specs are needed on both sides; refuse early with the symbol
     # named instead of failing halfway through the Windows job.
     for run in runs:
-        contract_spec(run.symbol)
+        try:
+            contract_spec(run.symbol)
+        except KeyError as exc:
+            raise ParityError(str(exc)) from exc
 
     return ParityConfig(
         path=parity_path,
         strategy=strategy,
         ea_path=ea_path,
+        ea_rel=ea_rel,
         setfile_path=setfile_path,
+        setfile_rel=setfile_rel,
         model=model,
         reason=reason,
         runs=runs,
@@ -271,7 +298,16 @@ def fetch_plan(config: ParityConfig, *, source: str = "dukascopy") -> dict[str, 
     """OHLCV symbols/timeframes each side must sync before running."""
     del source  # the store source is a workflow input, not a fetch-plan field
     symbols = sorted({run.symbol for run in config.runs})
-    platform_timeframes = sorted({run.timeframe for run in config.runs} | {"M1"})
+    # fetch-ohlcv takes platform spellings (``15m``, ``1h``); the run timeframes
+    # are file tokens (``M15``, ``H1``).  ``platform_timeframe`` is the store's
+    # own file-token -> platform mapping, so the two sides cannot drift.
+    platform_timeframes = sorted(
+        {
+            ohlcv_store.platform_timeframe(run.timeframe)
+            for run in config.runs
+        }
+        | {"1m"}
+    )
     return {
         "strategy": config.strategy,
         "symbols": symbols,
@@ -357,11 +393,17 @@ def write_mt5_plan(config: ParityConfig, *, out_path: str | Path) -> dict[str, A
         entry["from"] = min(entry["from"], run.start.isoformat())
         entry["to"] = max(entry["to"], run.end.isoformat())
 
+    # Paths in the plan are repo-relative: the plan is generated on the Linux
+    # side but consumed on the Windows runner, where the absolute path of the
+    # generating checkout does not exist.
+    mt5_repo_dir = f"strategies/{config.strategy}/mt5"
     payload = {
         "strategy": config.strategy,
         "ea": config.ea_path.name,
-        "ea_path": str(config.ea_path),
-        "setfile": str(config.setfile_path) if config.setfile_path else "",
+        "ea_path": f"{mt5_repo_dir}/{config.ea_rel}",
+        "setfile": (
+            f"{mt5_repo_dir}/{config.setfile_rel}" if config.setfile_rel else ""
+        ),
         "model": config.model,
         "deposit": TESTER_DEPOSIT,
         "leverage": TESTER_LEVERAGE,

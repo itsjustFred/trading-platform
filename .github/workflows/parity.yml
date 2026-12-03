@@ -1,0 +1,167 @@
+name: parity
+
+# Informational MT5-vs-native parity check (#477).
+#
+# Trigger: a same-repo pull request that (a) carries the `strategy-integration`
+# label and (b) touches `strategies/*/mt5/**`.  Dependabot and fork PRs are
+# skipped here and inside the reusable workflows — the R2 secrets they would
+# need are never exposed to untrusted code.
+#
+# Flow: `discover` maps the changed files to `strategies/<name>/mt5/parity.yaml`
+# files, then one matrix leg calls each reusable workflow
+# (`backtest-platform.yml`, `backtest-mt5.yml`) per strategy, and `compare`
+# downloads the trade artifacts, builds the best-fit report and upserts ONE
+# PR comment.  Trade *differences* never fail the run; only breakage (compile
+# error, silent tester failure, missing export, data fetch error) does.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths:
+      - "strategies/*/mt5/**"
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: discover parity targets
+    # Same-repo PRs only, and only while the strategy-integration label is on.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && contains(github.event.pull_request.labels.*.name, 'strategy-integration')
+      && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    outputs:
+      strategies: ${{ steps.discover.outputs.strategies }}
+      count: ${{ steps.discover.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.10.4"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
+
+      - name: List changed files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --name-only > changed.txt
+
+      - name: Discover parity.yaml files
+        id: discover
+        run: |
+          set -euo pipefail
+          uv run --no-sync --no-build python -m scripts.mt5_parity discover \
+            --changed-files changed.txt --root . > parity_discover.json
+          uv run --no-sync --no-build python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          found = json.load(open("parity_discover.json"))
+          strategies = [item["strategy"] for item in found]
+          print(f"strategies={json.dumps(strategies)}")
+          print(f"count={len(strategies)}")
+          PY
+
+  platform:
+    name: platform parity (${{ matrix.strategy }})
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    strategy:
+      matrix:
+        strategy: ${{ fromJSON(needs.discover.outputs.strategies) }}
+    uses: ./.github/workflows/backtest-platform.yml
+    with:
+      strategy: ${{ matrix.strategy }}
+    secrets: inherit
+
+  mt5:
+    name: mt5 parity (${{ matrix.strategy }})
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    strategy:
+      matrix:
+        strategy: ${{ fromJSON(needs.discover.outputs.strategies) }}
+    uses: ./.github/workflows/backtest-mt5.yml
+    with:
+      strategy: ${{ matrix.strategy }}
+    secrets: inherit
+
+  compare:
+    name: compare and comment
+    needs: [discover, platform, mt5]
+    # Run even when a side failed: the comment must still say which run broke.
+    if: always() && needs.discover.result == 'success' && needs.discover.outputs.count != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.10.4"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
+
+      - name: Download parity artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: parity-*
+          path: artifacts
+          merge-multiple: false
+
+      - name: Build parity comment
+        id: compare
+        env:
+          STRATEGIES: ${{ needs.discover.outputs.strategies }}
+        run: |
+          set -uo pipefail
+          uv run --no-sync --no-build python -m scripts.parity_compare \
+            --artifacts-root artifacts \
+            --strategies "$STRATEGIES" \
+            --comment-out parity_comment.md \
+            --json-out parity_result.json
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Upsert PR comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          marker='<!-- mt5-parity-check -->'
+          { printf '%s\n\n' "$marker"; cat parity_comment.md; \
+            printf '\n\n_Run: %s_\n' "$RUN_URL"; } > comment.md
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
+            --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" \
+            | head -n 1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F body=@comment.md > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@comment.md > /dev/null
+          fi
+
+      - name: Fail on breakage
+        if: steps.compare.outputs.exit_code != '0'
+        env:
+          EXIT_CODE: ${{ steps.compare.outputs.exit_code }}
+        run: |
+          echo "parity check reported breakage (exit ${EXIT_CODE:-unknown}); see the PR comment" >&2
+          if [ "$EXIT_CODE" = "2" ]; then exit 2; else exit 1; fi

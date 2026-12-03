@@ -1,0 +1,343 @@
+name: backtest-mt5
+
+# Reusable MT5-side backtest for the parity check (#477).
+#
+# windows-latest only: installs the portable MT5 terminal (cached), builds a
+# custom symbol per parity symbol from M1 bid bars + per-bar spread exported
+# from the same OHLCV store the platform job reads, injects TradeExport into a
+# COPY of the EA, compiles, runs the Strategy Tester once per parity run and
+# uploads the trade CSV/trace, report and report summary — never the OHLCV
+# bars themselves.
+#
+# Informational only: the job fails on compile errors, tester silent failures
+# (tools/mt5_ci/inspect_report.py), missing exports or data fetch errors. Trade
+# *differences* are reported by parity.yml, never gated here.
+
+on:
+  workflow_call:
+    inputs:
+      strategy:
+        description: "Strategy slug (strategies/<strategy>/...)"
+        required: true
+        type: string
+      parity_file:
+        description: "Path to parity.yaml (default: strategies/<strategy>/mt5/parity.yaml)"
+        required: false
+        type: string
+        default: ""
+      source:
+        description: "OHLCV store source"
+        required: false
+        type: string
+        default: "dukascopy"
+      data_dest:
+        description: "Local OHLCV data root to populate"
+        required: false
+        type: string
+        default: ".cache/ohlcv"
+  workflow_dispatch:
+    inputs:
+      strategy:
+        description: "Strategy slug (strategies/<strategy>/...)"
+        required: true
+        type: string
+      parity_file:
+        description: "Path to parity.yaml (default: strategies/<strategy>/mt5/parity.yaml)"
+        required: false
+        type: string
+        default: ""
+      source:
+        description: "OHLCV store source"
+        required: false
+        type: string
+        default: "dukascopy"
+      data_dest:
+        description: "Local OHLCV data root to populate"
+        required: false
+        type: string
+        default: ".cache/ohlcv"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backtest-mt5-${{ inputs.strategy }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  MT5_HOME: C:\mt5
+  STRATEGY: ${{ inputs.strategy }}
+  PARITY_FILE: ${{ inputs.parity_file }}
+  SOURCE: ${{ inputs.source }}
+  DATA_DEST: ${{ inputs.data_dest }}
+  TESTER_LOGIN: "1000001"
+
+jobs:
+  mt5:
+    name: mt5 tester (${{ inputs.strategy }})
+    runs-on: windows-latest
+    environment: cloudflare_r2
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.10.4"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
+
+      - name: Expose venv python for fetch-ohlcv
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .venv/bin
+          cat > .venv/bin/python <<'EOF'
+          #!/usr/bin/env bash
+          cd "${GITHUB_WORKSPACE:-$(pwd)}" || exit 1
+          exec uv run --no-sync --no-build python "$@"
+          EOF
+          chmod +x .venv/bin/python
+
+      - name: Resolve parity plan
+        id: plan
+        env:
+          PARITY_FILE: ${{ env.PARITY_FILE }}
+          STRATEGY: ${{ env.STRATEGY }}
+          SOURCE: ${{ env.SOURCE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parity = if ($env:PARITY_FILE) { $env:PARITY_FILE } else { "strategies/$env:STRATEGY/mt5/parity.yaml" }
+          "PARITY=$parity" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          uv run --no-sync --no-build python -m scripts.mt5_parity plan --parity $parity --source $env:SOURCE > mt5_fetch_plan.json
+          $symbols = (Get-Content mt5_fetch_plan.json -Raw | ConvertFrom-Json).symbols -join ' '
+          "SYMBOLS=$symbols" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TIMEFRAMES=1m" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Fetch OHLCV slice
+        id: ohlcv
+        uses: ./.github/actions/fetch-ohlcv
+        with:
+          symbols: ${{ env.SYMBOLS }}
+          timeframes: ${{ env.TIMEFRAMES }}
+          dest: ${{ env.DATA_DEST }}
+          source: ${{ env.SOURCE }}
+          r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          r2-endpoint: ${{ secrets.R2_ENDPOINT }}
+
+      - name: Write MT5 plan and export bars
+        env:
+          DATA_ROOT: ${{ steps.ohlcv.outputs.data-root }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          uv run --no-sync --no-build python -m scripts.mt5_parity write-mt5-plan --parity $env:PARITY --out parity/mt5/mt5_plan.json
+          uv run --no-sync --no-build python -m tools.mt5_ci.export_mt5_bars --plan parity/mt5/mt5_plan.json --data-root $env:DATA_ROOT --source $env:SOURCE --out-dir parity/mt5/data
+
+      - name: Restore cached MT5 terminal
+        id: terminal-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\mt5-terminal.zip
+          key: mt5-terminal-${{ runner.os }}-v2
+
+      - name: Install MT5 terminal
+        if: steps.terminal-cache.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'mt5setup.exe'
+          Invoke-WebRequest -Uri 'https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe' -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -ArgumentList '/auto' -Wait
+          Get-Process -Name terminal64 -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 3
+          $default = 'C:\Program Files\MetaTrader 5'
+          if (-not (Test-Path (Join-Path $default 'terminal64.exe'))) {
+            $found = Get-ChildItem -Path 'C:\Program Files','C:\Program Files (x86)' -Filter 'terminal64.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $found) { throw 'terminal64.exe not found after mt5setup /auto' }
+            $default = $found.DirectoryName
+          }
+          if (Test-Path $env:MT5_HOME) { Remove-Item -Recurse -Force $env:MT5_HOME }
+          Copy-Item -Path $default -Destination $env:MT5_HOME -Recurse -Force
+          $includeProbe = Join-Path $env:MT5_HOME 'MQL5\Include\Trade\Trade.mqh'
+          if (-not (Test-Path $includeProbe)) {
+            Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -ArgumentList '/portable' | Out-Null
+            $deadline = (Get-Date).AddSeconds(180)
+            while ((Get-Date) -lt $deadline -and -not (Test-Path $includeProbe)) { Start-Sleep -Seconds 2 }
+            Get-Process -Name terminal64,metaeditor64 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 5
+          }
+          if (-not (Test-Path $includeProbe)) { throw "MQL5 standard tree missing: $includeProbe" }
+          foreach ($junk in @('config\accounts.dat','config\accounts.ini','config\common.ini')) {
+            try { Remove-Item -Path (Join-Path $env:MT5_HOME $junk) -Force -ErrorAction Stop } catch { }
+          }
+          foreach ($dir in @('MQL5\Logs','logs')) {
+            try { Get-ChildItem -Path (Join-Path $env:MT5_HOME $dir) -Force | Remove-Item -Recurse -Force -ErrorAction Stop } catch { }
+          }
+          try { Remove-Item -Path (Join-Path $env:MT5_HOME 'bases\Custom') -Recurse -Force -ErrorAction Stop } catch { }
+          $zip = Join-Path $env:RUNNER_TEMP 'mt5-terminal.zip'
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          Compress-Archive -Path (Join-Path $env:MT5_HOME '*') -DestinationPath $zip -CompressionLevel Optimal
+
+      - name: Unpack MT5 terminal
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path $env:MT5_HOME)) {
+            New-Item -ItemType Directory -Force -Path $env:MT5_HOME | Out-Null
+            Expand-Archive -Path (Join-Path $env:RUNNER_TEMP 'mt5-terminal.zip') -DestinationPath $env:MT5_HOME -Force
+          }
+          if (-not (Test-Path (Join-Path $env:MT5_HOME 'terminal64.exe'))) { throw "terminal64.exe missing in $env:MT5_HOME" }
+          if (-not (Test-Path (Join-Path $env:MT5_HOME 'MQL5\Include\Trade\Trade.mqh'))) { throw 'restored terminal has no MQL5 standard tree; bump the cache key' }
+
+      - name: Inject and compile EA
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plan = Get-Content parity/mt5/mt5_plan.json -Raw | ConvertFrom-Json
+          $env:EA_NAME = [IO.Path]::GetFileNameWithoutExtension($plan.ea)
+          $env:EA_SRC = $plan.ea_path
+          python tools/mt5_ci/inject_trade_export.py --input $env:EA_SRC --output-dir parity/mt5/ea
+          if ($LASTEXITCODE -ne 0) { throw "inject_trade_export.py failed ($LASTEXITCODE)" }
+          $destDir = Join-Path $env:MT5_HOME "MQL5\Experts\$env:STRATEGY"
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          Copy-Item -Path "parity/mt5/ea/$env:EA_NAME.mq5" -Destination (Join-Path $destDir "$env:EA_NAME.mq5") -Force
+          Copy-Item -Path 'parity/mt5/ea/TradeExport.mqh' -Destination (Join-Path $destDir 'TradeExport.mqh') -Force
+          $log = Join-Path $env:RUNNER_TEMP 'compile_ea.log'
+          $metaeditor = Join-Path $env:MT5_HOME 'metaeditor64.exe'
+          Start-Process -FilePath $metaeditor -Wait -ArgumentList @("/compile:`"$(Join-Path $destDir "$env:EA_NAME.mq5")`"", "/log:`"$log`"", "/inc:`"$(Join-Path $env:MT5_HOME 'MQL5')`"", '/portable') | Out-Null
+          if (Test-Path $log) {
+            $text = [System.IO.File]::ReadAllText($log, [System.Text.Encoding]::Unicode)
+            Write-Host $text
+            Copy-Item -Path $log -Destination (Join-Path $env:GITHUB_WORKSPACE 'compile_ea.log') -Force
+          } else { throw 'MetaEditor wrote no EA compile log' }
+          if ($text -notmatch '0 errors') { throw 'EA compile failed: see compile_ea.log' }
+          if (-not (Test-Path (Join-Path $destDir "$env:EA_NAME.ex5"))) { throw "compiled EA missing: $env:EA_NAME.ex5" }
+
+      - name: Compile custom-symbol import script
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $destDir = Join-Path $env:MT5_HOME 'MQL5\Scripts\mt5_ci'
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          Copy-Item -Path 'tools/mt5_ci/ImportCustomSymbol.mq5' -Destination (Join-Path $destDir 'ImportCustomSymbol.mq5') -Force
+          $log = Join-Path $env:RUNNER_TEMP 'compile_import.log'
+          $metaeditor = Join-Path $env:MT5_HOME 'metaeditor64.exe'
+          Start-Process -FilePath $metaeditor -Wait -ArgumentList @("/compile:`"$(Join-Path $destDir 'ImportCustomSymbol.mq5')`"", "/log:`"$log`"", "/inc:`"$(Join-Path $env:MT5_HOME 'MQL5')`"", '/portable') | Out-Null
+          if (Test-Path $log) {
+            $text = [System.IO.File]::ReadAllText($log, [System.Text.Encoding]::Unicode)
+            Write-Host $text
+            Copy-Item -Path $log -Destination (Join-Path $env:GITHUB_WORKSPACE 'compile_import.log') -Force
+          } else { throw 'MetaEditor wrote no import compile log' }
+          if ($text -notmatch '0 errors') { throw 'import script compile failed: see compile_import.log' }
+          if (-not (Test-Path (Join-Path $destDir 'ImportCustomSymbol.ex5'))) { throw 'compiled ImportCustomSymbol.ex5 missing' }
+
+      - name: Create custom symbols
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content parity/mt5/data/symbols.json -Raw | ConvertFrom-Json
+          $filesDir = Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci'
+          New-Item -ItemType Directory -Force -Path $filesDir | Out-Null
+          $statusPath = Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci_import_status.txt'
+          foreach ($sym in $manifest.symbols) {
+            Write-Host "importing custom symbol $($sym.custom_symbol) from $($sym.csv)"
+            Copy-Item -Path "parity/mt5/data/$($sym.csv)" -Destination (Join-Path $filesDir $sym.csv) -Force
+            Copy-Item -Path "parity/mt5/data/imports/$($sym.params)" -Destination (Join-Path $env:MT5_HOME 'MQL5\Files\mt5_ci_import.txt') -Force
+            Remove-Item -Path $statusPath -Force -ErrorAction SilentlyContinue
+            $iniPath = Join-Path $env:RUNNER_TEMP 'import.ini'
+            [System.IO.File]::WriteAllText($iniPath, "[StartUp]`r`nScript=mt5_ci\ImportCustomSymbol`r`n", [System.Text.ASCIIEncoding]::new())
+            $proc = Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -PassThru -ArgumentList @('/portable', "/config:`"$iniPath`"")
+            if (-not $proc.WaitForExit(300000)) { $proc.Kill(); Start-Sleep -Seconds 2; throw "import terminal timed out for $($sym.custom_symbol)" }
+            if (-not (Test-Path $statusPath)) { throw "import script wrote no status for $($sym.custom_symbol)" }
+            $status = (Get-Content -Path $statusPath -Raw).Trim()
+            Write-Host "import status: $status"
+            Copy-Item -Path $statusPath -Destination (Join-Path $env:GITHUB_WORKSPACE "mt5_ci_import_status_$($sym.custom_symbol).txt") -Force
+            if ($status -notmatch '^OK ') { throw "custom symbol import failed for $($sym.custom_symbol): $status" }
+          }
+
+      - name: Optional setfile conversion
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plan = Get-Content parity/mt5/mt5_plan.json -Raw | ConvertFrom-Json
+          if (-not $plan.setfile) { "SET_NAME=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8; exit 0 }
+          $profiles = Join-Path $env:MT5_HOME 'MQL5\Profiles\Tester'
+          New-Item -ItemType Directory -Force -Path $profiles | Out-Null
+          $setName = "$($env:STRATEGY.ToLower())_ci.set"
+          python tools/mt5_ci/convert_setfile.py --input $plan.setfile --output (Join-Path $profiles $setName) --root "$env:GITHUB_WORKSPACE" --root "$env:MT5_HOME"
+          if ($LASTEXITCODE -ne 0) { throw "convert_setfile.py failed ($LASTEXITCODE)" }
+          "SET_NAME=$setName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run tester for each parity run
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plan = Get-Content parity/mt5/mt5_plan.json -Raw | ConvertFrom-Json
+          $bySymbol = @{}
+          foreach ($s in $plan.symbols) { $bySymbol[$s.symbol] = $s.custom_symbol }
+          New-Item -ItemType Directory -Force -Path parity/mt5/artifact | Out-Null
+          $artifactRuns = @()
+          foreach ($run in ($plan.runs | Sort-Object index)) {
+            $idx = '{0:d3}' -f [int]$run.index
+            $runDir = Join-Path 'parity/mt5/artifact' "run_$idx"
+            New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+            $custom = $bySymbol[$run.symbol]
+            if (-not $custom) { throw "no custom symbol mapped for $($run.symbol)" }
+            $from = $run.from -replace '-', '.'
+            $to = $run.to -replace '-', '.'
+            $reportName = "mt5_ci_${env:STRATEGY}_${idx}_$($custom.ToLower())"
+            $expert = "$env:STRATEGY\$env:EA_NAME.ex5"
+            $iniLines = @(
+              '[Common]',
+              "Login=$env:TESTER_LOGIN",
+              'Password=placeholder',
+              'Server=MetaQuotes-Demo',
+              '[Tester]',
+              "Expert=$expert",
+              "Symbol=$custom",
+              "Period=$([int]$run.mt5_period)",
+              'Model=1',
+              "FromDate=$from",
+              "ToDate=$to",
+              'Deposit=100000',
+              'Currency=USD',
+              'Leverage=100',
+              'Optimization=0',
+              'ForwardMode=0',
+              'Visual=0'
+            )
+            if ($env:SET_NAME) { $iniLines += "ExpertParameters=$env:SET_NAME" }
+            $iniLines += @("Report=$reportName", 'ReplaceReport=1', 'ShutdownTerminal=1')
+            $iniPath = Join-Path $env:RUNNER_TEMP "tester_$idx.ini"
+            [System.IO.File]::WriteAllText($iniPath, ($iniLines -join "`r`n") + "`r`n", [System.Text.ASCIIEncoding]::new())
+            Copy-Item -Path $iniPath -Destination (Join-Path $runDir 'tester.ini') -Force
+            Get-ChildItem -Path $env:MT5_HOME -Recurse -Include '*.htm','*.html','*.xml' -ErrorAction SilentlyContinue | Remove-Item -Force
+            $proc = Start-Process -FilePath (Join-Path $env:MT5_HOME 'terminal64.exe') -PassThru -ArgumentList @('/portable', "/config:`"$iniPath`"")
+            if (-not $proc.WaitForExit(2400000)) { $proc.Kill(); Start-Sleep -Seconds 2; throw "tester timed out for run $idx" }
+            $report = Get-ChildItem -Path $env:MT5_HOME -Recurse -Include '*.htm','*.html' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $report) { throw "tester produced no report for run $idx" }
+            Copy-Item -Path $report.FullName -Destination (Join-Path $runDir 'report.html') -Force
+            python tools/mt5_ci/inspect_report.py --report $report.FullName --expect-expert $env:EA_NAME --expect-symbol $custom --min-trades 0 --json-out (Join-Path $runDir 'report_summary.json') --root "$env:GITHUB_WORKSPACE" --root "$env:MT5_HOME"
+            if ($LASTEXITCODE -ne 0) { throw "report assertion failed for run $idx ($LASTEXITCODE)" }
+            $trades = Get-ChildItem -Path (Join-Path $env:MT5_HOME 'Tester') -Recurse -Filter 'te_trades.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $trades) { throw "TradeExport produced no te_trades.csv for run $idx" }
+            Copy-Item -Path $trades.FullName -Destination (Join-Path $runDir 'te_trades.csv') -Force
+            $trace = Get-ChildItem -Path (Join-Path $env:MT5_HOME 'Tester') -Recurse -Filter 'te_trace.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($trace) { Copy-Item -Path $trace.FullName -Destination (Join-Path $runDir 'te_trace.csv') -Force }
+            $artifactRuns += [ordered]@{ index=[int]$run.index; symbol=$run.symbol; tf=$run.tf; from=$run.from; to=$run.to; trades="run_$idx/te_trades.csv"; report="run_$idx/report.html" }
+          }
+          $manifest = [ordered]@{ strategy=$env:STRATEGY; runs=$artifactRuns }
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path 'parity/mt5/artifact/manifest.json' -Encoding utf8
+
+      - name: Upload MT5 trades/reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: parity-mt5-${{ inputs.strategy }}
+          path: parity/mt5/artifact
+          if-no-files-found: warn
+          retention-days: 14

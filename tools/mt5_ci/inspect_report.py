@@ -321,7 +321,7 @@ def check(
     elif trades < min_trades:
         failures.append(f"report has {int(trades)} trades, expected at least {min_trades}")
 
-    if not summary.get("deals"):
+    if min_trades > 0 and not summary.get("deals"):
         failures.append("report has no deals table rows")
 
     inputs = summary.get("inputs") or {}

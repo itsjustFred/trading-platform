@@ -42,17 +42,23 @@ class ContractSpec:
             name = name[:31]
         return name
 
+    @staticmethod
+    def _num(value: float) -> str:
+        # Fixed notation: MQL5 StringToDouble does not parse scientific
+        # notation, so "1e-05" would silently import as 0.
+        return f"{value:.12f}".rstrip("0").rstrip(".") or "0"
+
     def mt5_params(self) -> dict[str, object]:
         """Key=value pairs consumed by ``ImportCustomSymbol.mq5``."""
         return {
             "symbol": self.custom_symbol,
             "digits": self.digits,
-            "point": format(self.point, ".12g"),
-            "contract_size": format(self.contract_size, ".12g"),
-            "tick_value": format(self.tick_value, ".12g"),
-            "volume_min": format(self.volume_min, ".12g"),
-            "volume_step": format(self.volume_step, ".12g"),
-            "volume_max": format(self.volume_max, ".12g"),
+            "point": self._num(self.point),
+            "contract_size": self._num(self.contract_size),
+            "tick_value": self._num(self.tick_value),
+            "volume_min": self._num(self.volume_min),
+            "volume_step": self._num(self.volume_step),
+            "volume_max": self._num(self.volume_max),
             "currency_base": self.currency_base,
             "currency_profit": self.currency_profit,
             "currency_margin": self.currency_margin,
