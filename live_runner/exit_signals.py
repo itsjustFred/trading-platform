@@ -70,6 +70,16 @@ class NothingToExitError(ValueError):
         self.broker_qty = float(broker_qty)
 
 
+class LotPositionUnresolvedError(NothingToExitError):
+    """A hedging-book exit whose own broker position cannot be proven (#422).
+
+    Still a :class:`NothingToExitError` for sizing callers, but distinct so
+    the submit path records a *refused* exit - the prepare step already
+    emitted the ERROR alert and possibly the durable flag - rather than the
+    routine "nothing of this deployment's to close" ignore.
+    """
+
+
 class LedgerMismatchError(ValueError):
     """The account's ledgers do not add up to the broker position.
 
