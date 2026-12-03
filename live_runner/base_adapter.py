@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, Literal
 
 from live_runner.account_order_lock import account_order_placement
 from shared.broker_facts import find_broker_facts
@@ -450,10 +450,12 @@ class InstrumentSpec:
     """The broker's trading grid for one symbol, to the extent known.
 
     Every field is optional: ``None`` means "the adapter cannot say", never
-    a guessed value. ``qty_step`` is the smallest workable quantity
-    increment an exit is floored to, ``qty_tolerance`` the precision ledger
-    sums and broker positions agree to, ``price_tick`` the smallest price
-    increment and ``min_qty`` the smallest submittable quantity — all in the
+    a guessed value — a value read from the adapter's declared fallback
+    table still counts as known. ``qty_step`` is the smallest workable
+    quantity increment an exit is floored to, ``qty_tolerance`` the
+    precision ledger sums and broker positions agree to, ``price_tick``
+    the smallest absolute price increment (not the relative-distance
+    grid) and ``min_qty`` the smallest submittable quantity — all in the
     adapter's own qty and price units.
     """
 
@@ -923,9 +925,13 @@ def adapter_implements(
     overrides, mixin overrides, decorated overrides and ``unittest.mock``
     doubles all classify correctly. A ``super()``-delegating override counts
     as implemented; the call then raises ``NotImplementedError`` and the
-    caller's fail-closed branch applies anyway. For method members only —
-    a data attribute or property is never callable and reports ``False``.
+    caller's fail-closed branch applies anyway. ``member`` must be a
+    function — passing a data attribute or property raises ``TypeError``.
     """
+    if not callable(member):
+        raise TypeError(
+            f"adapter_implements expects a BaseLiveAdapter method, got {member!r}"
+        )
     name = member.__name__
     try:
         bound = attrgetter(name)(adapter)
@@ -946,7 +952,7 @@ class QtyToleranceRead:
     distinct so each caller keeps its own fail-closed policy and logging.
     """
 
-    status: str
+    status: Literal["reported", "unsupported", "error"]
     raw: object = None
     error: Exception | None = None
 
