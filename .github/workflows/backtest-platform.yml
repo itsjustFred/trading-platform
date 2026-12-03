@@ -1,0 +1,170 @@
+name: backtest-platform
+
+# Reusable platform-side backtest for the MT5 parity check (#477), and the
+# future home of platform backtests on GitHub Actions.
+#
+# The Linux runner is intentionally configurable: set the repository variable
+# `BACKTEST_RUNNER` (Settings -> Secrets and variables -> Actions -> Variables)
+# to move this job to a self-hosted runner later without editing the workflow.
+# `ubuntu-latest` remains the default; the `runner` input overrides both for a
+# single dispatch/reusable call.
+#
+# OHLCV is fetched from the R2 mirror into a local data root and is NEVER
+# uploaded as an artifact (the repository is public). Only trades/stats are
+# uploaded, under `parity-platform-<strategy>`.
+
+on:
+  workflow_call:
+    inputs:
+      strategy:
+        description: "Strategy slug (strategies/<strategy>/...)"
+        required: true
+        type: string
+      parity_file:
+        description: "Path to parity.yaml (default: strategies/<strategy>/mt5/parity.yaml)"
+        required: false
+        type: string
+        default: ""
+      source:
+        description: "OHLCV store source"
+        required: false
+        type: string
+        default: "dukascopy"
+      data_dest:
+        description: "Local OHLCV data root to populate"
+        required: false
+        type: string
+        default: ".cache/ohlcv"
+      runner:
+        description: "Runner override (default: vars.BACKTEST_RUNNER || ubuntu-latest)"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      strategy:
+        description: "Strategy slug (strategies/<strategy>/...)"
+        required: true
+        type: string
+      parity_file:
+        description: "Path to parity.yaml (default: strategies/<strategy>/mt5/parity.yaml)"
+        required: false
+        type: string
+        default: ""
+      source:
+        description: "OHLCV store source"
+        required: false
+        type: string
+        default: "dukascopy"
+      data_dest:
+        description: "Local OHLCV data root to populate"
+        required: false
+        type: string
+        default: ".cache/ohlcv"
+      runner:
+        description: "Runner override (default: vars.BACKTEST_RUNNER || ubuntu-latest)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backtest-platform-${{ inputs.strategy }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  platform:
+    name: platform backtest (${{ inputs.strategy }})
+    runs-on: ${{ inputs.runner || vars.BACKTEST_RUNNER || 'ubuntu-latest' }}
+    environment: cloudflare_r2
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.10.4"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
+
+      - name: Resolve parity plan
+        id: plan
+        shell: bash
+        env:
+          STRATEGY: ${{ inputs.strategy }}
+          PARITY_FILE: ${{ inputs.parity_file }}
+          SOURCE: ${{ inputs.source }}
+        run: |
+          set -euo pipefail
+          parity="${PARITY_FILE:-strategies/${STRATEGY}/mt5/parity.yaml}"
+          echo "parity=$parity" >> "$GITHUB_OUTPUT"
+          uv run --no-sync --no-build python -m scripts.mt5_parity plan \
+            --parity "$parity" --source "$SOURCE" > parity_plan.json
+          symbols=$(uv run --no-sync --no-build python -c 'import json; print(" ".join(json.load(open("parity_plan.json"))["symbols"]))')
+          timeframes=$(uv run --no-sync --no-build python -c 'import json; print(" ".join(json.load(open("parity_plan.json"))["platform_timeframes"]))')
+          echo "symbols=$symbols" >> "$GITHUB_OUTPUT"
+          echo "timeframes=$timeframes" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch OHLCV slice
+        id: ohlcv
+        uses: ./.github/actions/fetch-ohlcv
+        with:
+          symbols: ${{ steps.plan.outputs.symbols }}
+          timeframes: ${{ steps.plan.outputs.timeframes }}
+          dest: ${{ inputs.data_dest }}
+          source: ${{ inputs.source }}
+          r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          r2-endpoint: ${{ secrets.R2_ENDPOINT }}
+
+      - name: Write runner.job specs
+        env:
+          PARITY: ${{ steps.plan.outputs.parity }}
+          SOURCE: ${{ inputs.source }}
+          DATA_ROOT: ${{ steps.ohlcv.outputs.data-root }}
+        run: |
+          set -euo pipefail
+          manifest_sha=$(uv run --no-sync --no-build python -m runner.job manifest-sha \
+            --source "$SOURCE" --data-dir "$DATA_ROOT")
+          uv run --no-sync --no-build python -m scripts.mt5_parity write-platform-specs \
+            --parity "$PARITY" --manifest-sha "$manifest_sha" \
+            --source "$SOURCE" --out-dir parity/specs
+
+      - name: Run platform jobs
+        env:
+          DATA_ROOT: ${{ steps.ohlcv.outputs.data-root }}
+        run: |
+          set -euo pipefail
+          specs=()
+          for spec in parity/specs/run_*.yaml; do
+            specs+=(--spec "$spec")
+          done
+          if [ "${#specs[@]}" -eq 0 ]; then
+            echo "no platform specs were written" >&2
+            exit 1
+          fi
+          uv run --no-sync --no-build python -m runner.job run \
+            "${specs[@]}" --out parity/jobs --data-dir "$DATA_ROOT"
+
+      - name: Collect trades and stats
+        run: |
+          uv run --no-sync --no-build python -m scripts.mt5_parity collect-platform \
+            --out parity/jobs --manifest parity/specs/platform_manifest.json \
+            --dest parity/native
+
+      - name: Upload platform trades/stats
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: parity-platform-${{ inputs.strategy }}
+          path: parity/native
+          if-no-files-found: warn
+          retention-days: 14

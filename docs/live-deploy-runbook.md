@@ -212,7 +212,7 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   failure on every pass and nothing is amended.
 - Real-money accounts are never amended: the loop only receives connected demo/paper adapters,
   the same hard block that applies to orders.
-**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20)**
+**Verified on Alpaca paper (2026-11-16, parts re-checked 2026-11-20 and 2026-12-03)**
 
 Probe on a paper account (endpoint host checked as `paper-api.alpaca.markets`): 1 share of `F`
 as a market bracket entry (stop 3 % below, take profit 5 % above), then listings, a replace and a
@@ -254,8 +254,12 @@ clean-up.
 - The orphan sweep re-reads the working book after its cancels, as the flatten does, and reports
   anything it cancelled that is still resting as a failure so the sweep is incomplete: Alpaca
   keeps a cancel it accepted listed as `pending_cancel` until it settles, and a leg that is
-  still listed can still fill. A verification it cannot make is a failure too. (An accepted
-  cancel that left the leg resting is *not* reported as `pending_cancel` here, unlike the
+  still listed can still fill. The re-read is bounded - up to 7 reads 0.5 s apart (~3 s,
+  `live_runner/alpaca_adapter.py::_CANCEL_VERIFY_ATTEMPTS`) - because paper keeps an accepted
+  cancel listed for ~0.5-1.0 s, so a single immediate re-read reports legs already on their
+  way out and refuses every bracket flatten (#569). A verification it cannot make is a
+  failure too. (An accepted cancel that left the leg resting is *not* reported as
+  `pending_cancel` here, unlike the
   entry-cancel sweep: the daemon gates the STOPPED stamp on this sweep being `complete`, and
   `pending_cancel` does not make an outcome incomplete, so it would be read as a clean sweep.)
 - That verification is scoped to the symbols the sweep cancelled, and the scope is those
@@ -296,6 +300,21 @@ clean-up.
   recorded (filled-parent) shape are pinned by `tests/test_alpaca_adapter.py`, which reproduces
   it. Re-run the sweep check at the next regular session to confirm on the live shape
   (tracked in #322).
+- Paper run of the filled-bracket shape (2026-12-03, regular session, soak account with one
+  deployment and no SPY exposure, symbol SPY qty 1 market brackets TP +5 % / SL -5 %, driven
+  through the real `AlpacaLiveAdapter` on main `5423e05f`; account verified flat with no open
+  orders before and after; #322). Confirmed again: parent `filled`, take-profit leg `new`,
+  stop leg `held`; `status=open` (flat and nested) does not list the held stop leg while
+  `status=all`, `nested=true` under the filled parent does; the held leg's `submitted_at`
+  carries microsecond precision; cancelling the take profit cancels the stop leg at once and
+  both read back `canceled` with `filled_qty == 0`; a refused close restores a stop at the
+  leg's own price, sized from the live position. **`close_all_positions()` failed on both
+  runs** with `refused ['SPY:orders-still-working:<TP leg id>']`: the verify re-read ran once,
+  immediately after the cancels, while an accepted cancel stays listed as `new` for ~0.5-1.0 s
+  on paper - every bracket flatten was refused and a stop restored instead. That fails closed
+  (the position keeps a stop), but a STOPPED deployment or a kill-switch FLATTEN could not
+  flatten Alpaca. Fixed by the bounded verify re-read (#569); the flatten still needs
+  re-verification on paper after that fix.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
