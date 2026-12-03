@@ -28,6 +28,7 @@ import pytest
 from live_runner.base_adapter import LivePipValue
 from risk import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _instruction(fraction: float = 1.0, side: str | None = None):
@@ -270,8 +271,9 @@ def _exit_trade_signal(*, fraction: float = 1.0, side: str | None = "long") -> T
     )
 
 
-class _Adapter:
+class _Adapter(FakeLiveAdapter):
     def __init__(self, positions):
+        super().__init__()
         self.positions = positions
         self.submitted: list[tuple[LiveSignal, float]] = []
 

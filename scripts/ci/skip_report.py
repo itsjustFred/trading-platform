@@ -47,7 +47,12 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 #: the glob, carries no ``fakes`` path segment, and would lose money-path
 #: protection silently — so a missing directory fails the import loudly.
 _FAKES_TEST_DIR = Path(__file__).resolve().parents[2] / "tests" / "fakes"
-_FAKES_FLOOR = {"test_alpaca", "test_ctrader", "test_ctrader_reconcile_scan"}
+_FAKES_FLOOR = {
+    "test_adapter_contract",
+    "test_alpaca",
+    "test_ctrader",
+    "test_ctrader_reconcile_scan",
+}
 if not _FAKES_TEST_DIR.is_dir():
     raise RuntimeError(
         "tests/fakes is missing: broker-fake contract tests lost their "

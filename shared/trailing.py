@@ -13,9 +13,10 @@ trailing mode is dropped with only a log line while the trade happens anyway.
 Live support is per broker (issue #167): trailing a live stop means amending
 the broker-side protective stop, so a mode is only supported on a broker whose
 adapter can amend a stop without ever leaving the position unprotected. The
-per-broker table lives here (``LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER``);
-the live runner additionally requires the adapter instance to declare the
-``supports_stop_amendment`` capability at signal time.
+per-broker facts (modes and timeframes) live in ``shared.broker_facts``; this
+module keeps the validation contract and the per-broker lookup tables built
+from them. The live runner additionally requires the adapter instance to
+declare the ``supports_stop_amendment`` capability at signal time.
 
 ``supertrend_flip`` was removed (maintainer decision 2026-11-26): the live
 workflow and its replay half are gone, and a config that still names the mode
@@ -29,6 +30,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
+
+from shared.broker_facts import BROKER_FACTS, find_broker_facts
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard, annotations only
     from shared.models import LiveDeploymentConfig
@@ -73,26 +76,22 @@ REPLAY_SUPPORTED_TRAILING_MODES: frozenset[str] = frozenset(
 LIVE_BASELINE_TRAILING_MODES: frozenset[str] = frozenset({TRAILING_MODE_NONE})
 
 #: Modes the live path executes, per broker (``LiveAccountConfig.broker``).
-#: - ``alpaca``: ``percent`` is trailed by `live_runner/trailing_stops.py`,
-#:   which replaces the protective stop order in place (#167).
-#: - ``ctrader``: no trailable mode remains — ``supertrend_flip`` was removed
-#:   (maintainer decision 2026-11-26); ``percent`` stays unsupported because
-#:   cTrader declares no ``supports_stop_amendment``.
+#: Built from ``shared.broker_facts.BROKER_FACTS`` - the registry is the single
+#: source; this table is the trailing-domain view of it.
 LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER: dict[str, frozenset[str]] = {
-    "alpaca": frozenset({TRAILING_MODE_NONE, TRAILING_MODE_PERCENT}),
-    "ctrader": frozenset({TRAILING_MODE_NONE}),
+    name: facts.trailing_modes for name, facts in BROKER_FACTS.items()
 }
 
-#: Signal timeframes a live broker can trail on, per broker. Trailing is replayed
-#: bar by bar (a bar counts as closed at ``open + length``) and the live manager
-#: wakes at UTC-aligned bar boundaries, so only timeframes whose bars the broker
-#: stamps on UTC-aligned boundaries qualify. Alpaca stamps equity daily bars at
-#: New-York midnight (05:00Z/04:00Z), so ``1d`` would trail a session late versus
-#: replay; ``4h``/``1w`` are not served by its market-data adapter at all. Proper
-#: session-aligned daily trailing is a follow-up. A broker without an entry here
-#: trails on no timeframe.
+#: Signal timeframes a live broker can trail on, per broker. Trailing is
+#: replayed bar by bar (a bar counts as closed at ``open + length``) and the
+#: live manager wakes at UTC-aligned bar boundaries, so only timeframes whose
+#: bars the broker stamps on UTC-aligned boundaries qualify (the per-broker
+#: rationale lives on ``BrokerFacts.trailing_timeframes``). A broker without
+#: an entry here trails on no timeframe.
 LIVE_TRAILING_TIMEFRAMES_BY_BROKER: dict[str, frozenset[str]] = {
-    "alpaca": frozenset({"1m", "5m", "15m", "30m", "1h"}),
+    name: facts.trailing_timeframes
+    for name, facts in BROKER_FACTS.items()
+    if facts.trailing_timeframes
 }
 
 #: Modes at least one live broker executes. This is NOT a gate for trading a
@@ -251,9 +250,10 @@ def live_supported_trailing_modes(
     if supports_stop_amendment is not True:
         return LIVE_BASELINE_TRAILING_MODES
     normalized = str(broker or "").strip().lower()
-    return LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER.get(
-        normalized, LIVE_BASELINE_TRAILING_MODES
-    )
+    facts = find_broker_facts(normalized)
+    if facts is None:
+        return LIVE_BASELINE_TRAILING_MODES
+    return facts.trailing_modes
 
 
 class _AnyBroker:
@@ -433,7 +433,10 @@ def validate_live_deployment_trailing_mode(
 def live_trailing_timeframes(broker: Any) -> frozenset[str]:
     """Signal timeframes the live path can trail on for one broker (fail closed: none)."""
     normalized = str(broker or "").strip().lower()
-    return LIVE_TRAILING_TIMEFRAMES_BY_BROKER.get(normalized, frozenset())
+    facts = find_broker_facts(normalized)
+    if facts is None:
+        return frozenset()
+    return facts.trailing_timeframes
 
 
 def validate_live_trailing_timeframe(

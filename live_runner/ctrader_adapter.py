@@ -38,6 +38,7 @@ from live_runner.base_adapter import (
     BrokerOrderRejectedError,
     BrokerOrderView,
     ControlOutcome,
+    InstrumentSpec,
     LivePipValue,
     LiveQuote,
     coerce_positive_live_qty,
@@ -47,6 +48,13 @@ from live_runner.base_adapter import (
     money_scale,
     order_not_submitted,
     validate_live_quote_prices,
+)
+from live_runner.brokers.ctrader import (
+    ACCESS_TOKEN_ENV,
+    APP_ID_ENV,
+    APP_SECRET_ENV,
+    DEMO_ENV,
+    REFRESH_TOKEN_ENV,
 )
 from live_runner.exit_signals import ExitBelowStepError
 from live_runner.ledger import writer as ledger_writer
@@ -1386,10 +1394,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         env_values: Mapping[str, str] | None = None,
     ):
         # C1: file-first credential precedence (see accounts_env).
-        self.app_id = app_id or resolve_env_value(env_values, "CTRADER_APP_ID")
-        self.app_secret = app_secret or resolve_env_value(env_values, "CTRADER_APP_SECRET")
-        self.access_token = access_token or resolve_env_value(env_values, "CTRADER_ACCESS_TOKEN")
-        self.refresh_token = refresh_token or resolve_env_value(env_values, "CTRADER_REFRESH_TOKEN")
+        self.app_id = app_id or resolve_env_value(env_values, APP_ID_ENV)
+        self.app_secret = app_secret or resolve_env_value(env_values, APP_SECRET_ENV)
+        self.access_token = access_token or resolve_env_value(env_values, ACCESS_TOKEN_ENV)
+        self.refresh_token = refresh_token or resolve_env_value(env_values, REFRESH_TOKEN_ENV)
         self.accounts_env_path = resolve_accounts_env_path(
             accounts_env_path or None, default=DEFAULT_ACCOUNTS_ENV
         )
@@ -1402,28 +1410,26 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # empty string and applied the default instead. preflight and daemon both refuse on
         # `CTRADER_DEMO=""`; this is the reader that opens the socket, and with `default=False`
         # the same blank would have selected live trading silently.
-        demo_configured = (env_values is not None and "CTRADER_DEMO" in env_values) or (
-            "CTRADER_DEMO" in os.environ
+        demo_configured = (env_values is not None and DEMO_ENV in env_values) or (
+            DEMO_ENV in os.environ
         )
-        self.demo = (
-            parse_bool_env(
-                "CTRADER_DEMO",
-                resolve_env_value(env_values, "CTRADER_DEMO") if demo_configured else None,
-                default=True,
+        if demo is None:
+            demo_env_value = (
+                resolve_env_value(env_values, DEMO_ENV) if demo_configured else None
             )
-            if demo is None
-            else demo
-        )
+            self.demo = parse_bool_env(DEMO_ENV, demo_env_value, default=True)
+        else:
+            self.demo = demo
         self.account_config_id = account_config_id or raw_account_id
         self.connect_max_attempts = connect_max_attempts
         self.connect_timeout_seconds = connect_timeout_seconds
 
         if not self.app_id:
-            raise ValueError("Missing CTRADER_APP_ID.")
+            raise ValueError(f"Missing {APP_ID_ENV}.")
         if not self.app_secret:
-            raise ValueError("Missing CTRADER_APP_SECRET.")
+            raise ValueError(f"Missing {APP_SECRET_ENV}.")
         if not self.access_token:
-            raise ValueError("Missing CTRADER_ACCESS_TOKEN.")
+            raise ValueError(f"Missing {ACCESS_TOKEN_ENV}.")
         if self.ctid_trader_account_id <= 0:
             raise ValueError(
                 "Missing or invalid cTrader account id. Provide account_id/account_config_id."
@@ -1860,8 +1866,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 },
             )
             return False
-        file_access = str(file_values.get("CTRADER_ACCESS_TOKEN") or "").strip()
-        file_refresh = str(file_values.get("CTRADER_REFRESH_TOKEN") or "").strip()
+        file_access = str(file_values.get(ACCESS_TOKEN_ENV) or "").strip()
+        file_refresh = str(file_values.get(REFRESH_TOKEN_ENV) or "").strip()
         if not file_access or not file_refresh:
             return False
         if file_access == self.access_token and file_refresh == self.refresh_token:
@@ -2032,8 +2038,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 _write_env_keys(
                     self.accounts_env_path,
                     {
-                        "CTRADER_ACCESS_TOKEN": access_token,
-                        "CTRADER_REFRESH_TOKEN": refresh_token,
+                        ACCESS_TOKEN_ENV: access_token,
+                        REFRESH_TOKEN_ENV: refresh_token,
                     },
                 )
             except Exception as exc:  # except-kind: money-decision
@@ -3042,6 +3048,19 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if hasattr(payload, "orderId") and int(getattr(payload, "orderId", 0)) > 0:
             return int(payload.orderId)
         return None
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """cTrader's grid from the symbol scale (#80): the volume step and
+        half-step tolerance in qty units, the price tick from the symbol's
+        ``price_digits`` and the minimum order volume in qty units. Raises
+        like :meth:`_scale_for` for an unknown symbol."""
+        scale = self._scale_for(symbol)
+        return InstrumentSpec(
+            qty_step=self.exit_qty_step(symbol),
+            qty_tolerance=self.position_qty_tolerance(symbol),
+            price_tick=10.0 ** -int(scale.price_digits),
+            min_qty=float(scale.min_volume) / float(scale.volume_per_qty),
+        )
 
     def exit_qty_step(self, symbol: str) -> float:
         """The symbol's volume step in qty units: what an exit is floored to."""

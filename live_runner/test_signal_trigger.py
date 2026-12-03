@@ -14,6 +14,7 @@ from live_runner.accounts_env import (
     load as load_accounts_env_values,
 )
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
+from live_runner.brokers.alpaca import API_KEY_ENV, PAPER_ENV, SECRET_KEY_ENV
 from shared.models import LiveSignal
 
 
@@ -40,13 +41,13 @@ async def _run(
 ) -> None:
     # C1: credentials resolve file-first via accounts_env — never by
     # mutating os.environ with load_dotenv.
-    api_key = resolve_env_value(env_values, "ALPACA_API_KEY")
-    secret_key = resolve_env_value(env_values, "ALPACA_SECRET_KEY")
-    paper_raw = resolve_env_value(env_values, "ALPACA_PAPER")
+    api_key = resolve_env_value(env_values, API_KEY_ENV)
+    secret_key = resolve_env_value(env_values, SECRET_KEY_ENV)
+    paper_raw = resolve_env_value(env_values, PAPER_ENV)
     paper = (
         None
         if not paper_raw
-        else parse_bool_env("ALPACA_PAPER", paper_raw, default=True)
+        else parse_bool_env(PAPER_ENV, paper_raw, default=True)
     )
     adapter = AlpacaLiveAdapter(
         api_key=api_key or None,
