@@ -3712,50 +3712,29 @@ def test_lot_position_map_is_a_noop_without_the_resolver(tmp_path: Path) -> None
 # converted to an absolute instant at placement.
 
 
-def _persist_resting_pending(
-    database, deployment_id: str, *, action: str, **metadata_extra: Any
-) -> str:
+def _persist_resting_pending(database, deployment_id: str, *, action: str) -> str:
     """A persisted, broker-acknowledged pending entry row (real ledger)."""
-    from tests.builders import make_live_signal
-    from tests.conftest import seed_live_deployments
+    from tests.helpers.live_ledger import persist_pending_entry
 
-    seed_live_deployments(database, [deployment_id], account_id="acct-1")
-    metadata: dict[str, Any] = {
-        "idempotency_key": uuid.uuid4().hex,
-        "broker_order_id": "old-bo",
-        "pending_entry_order_type": "stop",
-        "pending_entry_level": 99.0,
-        **metadata_extra,
-    }
-    signal = make_live_signal(
-        id=uuid.uuid4(),
-        deployment_id=deployment_id,
-        symbol="AAPL",
-        action=action,  # type: ignore[arg-type]
-        theoretical_price=99.0,
+    return persist_pending_entry(
+        database,
+        deployment_id,
+        account_id="acct-1",
+        action=action,
         timestamp=BASE - timedelta(minutes=5),
-        metadata=metadata,
+        broker_order_id="old-bo",
     )
-    signal_id, created = database.save_live_signal(signal)
-    assert created
-    assert database.set_live_signal_broker_order_id(signal_id, "old-bo")
-    return signal_id
 
 
-class _RealLedgerResting(FakeAdapter):
-    """FakeAdapter tracking broker working ids AND recording cancels."""
+def _broker_resting_adapter(working: set[str]):
+    """Pending-capable adapter tracking broker working ids and cancels."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
 
-    def __init__(self, working: set[str]) -> None:
-        super().__init__(pending_entry_order_types=frozenset({"stop", "limit"}))
-        self.working_ids = set(working)
-        self.cancelled: list[set[str]] = []
-
-    async def cancel_orders(self, order_refs, *, symbol):
-        from live_runner.base_adapter import ControlOutcome
-
-        self.cancelled.append(set(order_refs))
-        self.working_ids -= set(order_refs)
-        return ControlOutcome(completed=len(order_refs))
+    return PendingCancelRecordingAdapter(
+        working,
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
 
 
 def _run_with_db(
@@ -3783,7 +3762,7 @@ def test_same_side_resignal_replaces_resting_pending_with_default_cap(
     database, _engine, _dir = isolated_db
     deployment = _deployment()
     old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
-    adapter = _RealLedgerResting({old_id, "old-bo"})
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
 
     sent = _run_with_db(tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db)
 
@@ -3813,7 +3792,7 @@ def test_opposite_side_signal_cancels_resting_pending_with_default_cap(
     database, _engine, _dir = isolated_db
     deployment = _deployment()
     old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
-    adapter = _RealLedgerResting({old_id, "old-bo"})
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
 
     sent = _run_with_db(
         tmp_path, adapter, deployment, _short_pending_strategy, isolated_db
@@ -3834,7 +3813,7 @@ def test_refused_resignal_leaves_the_resting_pending(
     database, _engine, _dir = isolated_db
     deployment = _deployment()
     old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
-    adapter = _RealLedgerResting({old_id, "old-bo"})
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
 
     async def refusing_submit(adapter, deployment, signal, pre_submit=None):
         return "refused"
@@ -3848,14 +3827,41 @@ def test_refused_resignal_leaves_the_resting_pending(
     )
 
     assert adapter.cancelled == [], "pending cancelled for a refused signal"
-    assert old_id in adapter.working_ids
+    assert old_id in adapter.working
     del runner_mod
 
 
-def test_pending_entry_expiry_time_is_absolute_at_placement(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("expiry_indicator", "expected_bars", "expected_expiry_time"),
+    [
+        pytest.param(
+            {"entry_expiry_bars": [2] * 30},
+            2,
+            # 1m bars: signal bar opens at BASE; expiry = BASE + 3 minutes.
+            (BASE + timedelta(minutes=3)).isoformat(),
+            id="bar-count-became-absolute",
+        ),
+        pytest.param(
+            {
+                "entry_expiry_bars": [500] * 30,
+                "entry_expiry_time": ["2026-01-05T16:00:00+00:00"] * 30,
+            },
+            500,
+            "2026-01-05T16:00:00+00:00",
+            id="explicit-earlier-instant-wins",
+        ),
+    ],
+)
+def test_pending_entry_expiry_time_at_placement(
+    tmp_path: Path,
+    expiry_indicator: dict[str, list],
+    expected_bars: int,
+    expected_expiry_time: str,
+) -> None:
     """Bar-count expiry is converted to an absolute instant at placement:
-    ``pending_entry_expiry_time`` = signal bar open + (expiry_bars + 1) bars,
-    so expiry no longer depends on the feed's history length."""
+    ``pending_entry_expiry_time`` = signal bar open + (expiry_bars + 1)
+    bars, so expiry no longer depends on the feed's history length. With
+    both bounds set the engine expires at the earlier instant."""
 
     def strategy(df: pd.DataFrame, params: dict[str, Any]):
         entries = pd.Series(False, index=df.index)
@@ -3866,7 +3872,7 @@ def test_pending_entry_expiry_time_is_absolute_at_placement(tmp_path: Path) -> N
             tp_price=[110.0] * 30,
             direction=["LONG"] * 30,
             entry_stop=[105.0] * 30,
-            entry_expiry_bars=[2] * 30,
+            **expiry_indicator,
         )
         return entries, exits, indicators, []
 
@@ -3883,45 +3889,8 @@ def test_pending_entry_expiry_time_is_absolute_at_placement(tmp_path: Path) -> N
 
     assert len(sent) == 1
     metadata = sent[0].metadata
-    assert metadata["pending_entry_expiry_bars"] == 2
-    # 1m bars: signal bar opens at BASE; expiry = BASE + 3 minutes.
-    assert metadata["pending_entry_expiry_time"] == (
-        BASE + timedelta(minutes=3)
-    ).isoformat()
-
-
-def test_explicit_expiry_time_wins_over_bar_count_when_earlier(tmp_path: Path) -> None:
-    """With both bounds the engine expires at the earliest: the persisted
-    ``pending_entry_expiry_time`` is the earlier of the explicit instant and
-    the bar-count conversion."""
-
-    def strategy(df: pd.DataFrame, params: dict[str, Any]):
-        entries = pd.Series(False, index=df.index)
-        exits = pd.Series(False, index=df.index)
-        entries.iloc[-1] = True
-        indicators = _indicators(
-            sl_price=[95.0] * 30,
-            tp_price=[110.0] * 30,
-            direction=["LONG"] * 30,
-            entry_stop=[105.0] * 30,
-            entry_expiry_bars=[500] * 30,
-            entry_expiry_time=["2026-01-05T16:00:00+00:00"] * 30,
-        )
-        return entries, exits, indicators, []
-
-    path = _strategy_file(tmp_path, META)
-    sent, submit = _collect()
-    runner = _runner(submit, path=path, module=_module_with(strategy))
-    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
-
-    asyncio.run(
-        runner.run_once(
-            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
-        )
-    )
-
-    assert len(sent) == 1
-    assert sent[0].metadata["pending_entry_expiry_time"] == "2026-01-05T16:00:00+00:00"
+    assert metadata["pending_entry_expiry_bars"] == expected_bars
+    assert metadata["pending_entry_expiry_time"] == expected_expiry_time
 
 
 def _persist_pending_with_fill(
@@ -3932,44 +3901,20 @@ def _persist_pending_with_fill(
     expiry_time: str | None = None,
 ) -> str:
     """A persisted pending LIMIT with ``filled_qty`` of 10 already filled."""
-    from shared.models import LiveExecution
-    from tests.builders import make_live_signal
-    from tests.conftest import seed_live_deployments
+    from tests.helpers.live_ledger import persist_pending_entry
 
-    seed_live_deployments(database, [deployment_id], account_id="acct-1")
-    metadata: dict[str, Any] = {
-        "idempotency_key": uuid.uuid4().hex,
-        "qty": 10.0,
-        "explicit_qty": 10.0,
-        "pending_entry_order_type": "limit",
-        "pending_entry_level": 99.0,
-    }
-    if expiry_time is not None:
-        metadata["pending_entry_expiry_time"] = expiry_time
-    signal = make_live_signal(
-        id=uuid.uuid4(),
-        deployment_id=deployment_id,
-        symbol="AAPL",
-        action="buy",  # type: ignore[arg-type]
-        theoretical_price=99.0,
+    return persist_pending_entry(
+        database,
+        deployment_id,
+        account_id="acct-1",
+        action="buy",
         timestamp=BASE - timedelta(minutes=5),
-        metadata=metadata,
+        order_type="limit",
+        broker_order_id=f"bo-{filled_qty}",
+        requested_qty=10.0,
+        filled_qty=filled_qty,
+        expiry_time=expiry_time,
     )
-    signal_id, created = database.save_live_signal(signal)
-    assert created
-    broker_order_id = f"bo-{filled_qty}"
-    assert database.set_live_signal_broker_order_id(signal_id, broker_order_id)
-    database.save_live_execution(
-        LiveExecution(
-            signal_id=uuid.UUID(signal_id),
-            actual_price=99.0,
-            filled_qty=filled_qty,
-            commission=0.0,
-            timestamp=BASE - timedelta(minutes=4),
-            broker_order_id=broker_order_id,
-        )
-    )
-    return signal_id
 
 
 def test_partially_filled_pending_remainder_is_still_expired(isolated_db) -> None:

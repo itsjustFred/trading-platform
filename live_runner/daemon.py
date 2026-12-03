@@ -883,6 +883,44 @@ def _validated_quote_prices(quote: object, *, symbol: str) -> tuple[float, float
 ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS = 20.0
 
 
+def _entry_quote_record(
+    adapter: BaseLiveAdapter,
+    signal: LiveSignal,
+    quote: LiveQuote,
+    *,
+    bid: float,
+    ask: float,
+    max_age: float,
+    extra: dict[str, object],
+) -> tuple[dict[str, object], str | None, float | None]:
+    """Persisted quote figures shared by the entry gates (#125, #527).
+
+    Returns ``(record, freshness_rule, quote_age)``; ``extra`` carries the
+    gate-specific keys (deviation figures, pending level) merged before
+    ``entry_gate_rejection_rule``.
+    """
+    side = "ask" if signal.action == "buy" else "bid"
+    quote_price = ask if signal.action == "buy" else bid
+    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
+    time_rule, quote_age = _quote_time_rule(
+        quote_time, now=_utc_now(), max_age_seconds=max_age
+    )
+    record: dict[str, object] = {
+        "entry_quote_bid": bid,
+        "entry_quote_ask": ask,
+        "entry_quote_side": side,
+        "entry_quote_price": quote_price,
+        "entry_quote_time": quote_time.isoformat() if isinstance(quote_time, datetime) else None,
+        "entry_quote_source": str(quote.source or type(adapter).__name__),
+        "entry_quote_time_source": str(quote.timestamp_source or ""),
+        "entry_quote_age_seconds": quote_age,
+        "max_entry_quote_age_seconds": max_age,
+        **extra,
+        "entry_gate_rejection_rule": None,
+    }
+    return record, time_rule, quote_age
+
+
 async def _check_entry_deviation(
     adapter: BaseLiveAdapter,
     deployment: LiveDeploymentConfig,
@@ -953,7 +991,6 @@ async def _check_entry_deviation(
             extra={"data": {**log_data, "error": str(exc)}},
         )
         raise
-    side = "ask" if signal.action == "buy" else "bid"
     quote_price = ask if signal.action == "buy" else bid
     deviation = entry_deviation_sl_fraction(
         signal.action,
@@ -961,32 +998,27 @@ async def _check_entry_deviation(
         stop_loss=stop_loss,
         quote_price=quote_price,
     )
-    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
-    time_rule, quote_age = _quote_time_rule(
-        quote_time, now=_utc_now(), max_age_seconds=max_age
+    record, time_rule, quote_age = _entry_quote_record(
+        adapter,
+        signal,
+        quote,
+        bid=bid,
+        ask=ask,
+        max_age=max_age,
+        extra={
+            # Signed: positive = toward the stop, negative = away from it.
+            "entry_deviation_sl_fraction": deviation,
+            "entry_deviation_direction": (
+                "toward_stop_loss"
+                if deviation > 0
+                else "away_from_stop_loss"
+                if deviation < 0
+                else "none"
+            ),
+            "max_entry_deviation_sl_fraction": max_fraction,
+        },
     )
-    record: dict[str, object] = {
-        "entry_quote_bid": bid,
-        "entry_quote_ask": ask,
-        "entry_quote_side": side,
-        "entry_quote_price": quote_price,
-        "entry_quote_time": quote_time.isoformat() if isinstance(quote_time, datetime) else None,
-        "entry_quote_source": str(quote.source or type(adapter).__name__),
-        "entry_quote_time_source": str(quote.timestamp_source or ""),
-        "entry_quote_age_seconds": quote_age,
-        "max_entry_quote_age_seconds": max_age,
-        # Signed: positive = toward the stop, negative = away from it.
-        "entry_deviation_sl_fraction": deviation,
-        "entry_deviation_direction": (
-            "toward_stop_loss"
-            if deviation > 0
-            else "away_from_stop_loss"
-            if deviation < 0
-            else "none"
-        ),
-        "max_entry_deviation_sl_fraction": max_fraction,
-        "entry_gate_rejection_rule": None,
-    }
+    side = "ask" if signal.action == "buy" else "bid"
     rule = time_rule or _entry_gate_rejection_rule(
         signal.action,
         quote_price=quote_price,
@@ -1064,25 +1096,15 @@ async def _check_pending_entry_quote(
             extra={"data": {**log_data, "error": str(exc)}},
         )
         raise
-    side = "ask" if signal.action == "buy" else "bid"
-    quote_price = ask if signal.action == "buy" else bid
-    quote_time = quote.timestamp if isinstance(quote, LiveQuote) else None
-    time_rule, quote_age = _quote_time_rule(
-        quote_time, now=_utc_now(), max_age_seconds=max_age
+    record, time_rule, quote_age = _entry_quote_record(
+        adapter,
+        signal,
+        quote,
+        bid=bid,
+        ask=ask,
+        max_age=max_age,
+        extra={"pending_entry_level": pending_level},
     )
-    record: dict[str, object] = {
-        "entry_quote_bid": bid,
-        "entry_quote_ask": ask,
-        "entry_quote_side": side,
-        "entry_quote_price": quote_price,
-        "entry_quote_time": quote_time.isoformat() if isinstance(quote_time, datetime) else None,
-        "entry_quote_source": str(quote.source or type(adapter).__name__),
-        "entry_quote_time_source": str(quote.timestamp_source or ""),
-        "entry_quote_age_seconds": quote_age,
-        "max_entry_quote_age_seconds": max_age,
-        "pending_entry_level": pending_level,
-        "entry_gate_rejection_rule": None,
-    }
     if time_rule is not None:
         record["entry_gate_rejection_rule"] = time_rule
         logger.warning(

@@ -10,6 +10,8 @@ subclass (or assign a stub), exactly like a real adapter would.
 
 from __future__ import annotations
 
+import pandas as pd
+
 from live_runner.base_adapter import BaseLiveAdapter, ControlOutcome
 from shared.models import LiveSignal
 
@@ -65,15 +67,24 @@ class PendingCancelRecordingAdapter(FakeLiveAdapter):
 
     ``working`` seeds the broker-side working id set (signal ids and broker
     order ids); ``cancel_orders`` records each call, removes the refs from
-    the working set and returns a clean ``ControlOutcome``. Tests for the
-    pending-entry sweeps (kill switch, loss breaker, runner supersede)
-    share this double.
+    the working set and returns a clean ``ControlOutcome``. ``frame`` opts
+    into bar serving for runner tests. Tests for the pending-entry sweeps
+    (kill switch, loss breaker, runner supersede) share this double.
     """
 
-    def __init__(self, working: set[str] | frozenset[str] | None = None) -> None:
-        super().__init__()
+    demo = True
+
+    def __init__(
+        self,
+        working: set[str] | frozenset[str] | None = None,
+        *,
+        pending_entry_order_types: frozenset[str] = frozenset(),
+        frame: pd.DataFrame | None = None,
+    ) -> None:
+        super().__init__(pending_entry_order_types=pending_entry_order_types)
         self.working = set(working or ())
         self.cancelled: list[set[str]] = []
+        self.frame = frame
 
     async def working_order_ids(self) -> set[str]:
         return set(self.working)
@@ -83,3 +94,15 @@ class PendingCancelRecordingAdapter(FakeLiveAdapter):
         self.cancelled.append(refs)
         self.working -= refs
         return ControlOutcome(completed=len(refs))
+
+    async def get_positions(self) -> list[dict[str, object]]:
+        return []
+
+    async def get_market_data(
+        self, symbol: str, *, timeframe: str, limit: int = 200
+    ) -> pd.DataFrame:
+        if self.frame is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot serve market data"
+            )
+        return self.frame.tail(limit).reset_index(drop=True)

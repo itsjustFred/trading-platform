@@ -2984,37 +2984,32 @@ def test_daemon_accounts_env_loader_delegates_to_accounts_env(
 # ── #527 review (decision b): tripped breakers retire resting pendings ────────
 
 
+def _persist_resting_pending(database, deployment: LiveDeploymentConfig) -> str:
+    """A persisted, broker-acknowledged resting pending entry row."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    return persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id=deployment.account_id,
+        action="buy",
+        timestamp=DAY1 - timedelta(minutes=5),
+        broker_order_id="bo-pending",
+    )
+
+
 def test_tripped_loss_breaker_cancels_resting_pending_entries(
     isolated_db_sandbox,
 ) -> None:
     """Entries are refused while a scope is breached, but a pending entry
     resting from BEFORE the breach would keep live exposure — the balance
     poll cancels it by name."""
-    from tests.builders import make_live_signal
-    from tests.conftest import seed_live_deployments
     from tests.helpers.adapter import PendingCancelRecordingAdapter
 
     database, _engine, _data_dir = isolated_db_sandbox
     account_id = "acc-breaker-pending"
     deployment = _deployment(account_id=account_id)
-    seed_live_deployments(database, [str(deployment.id)], account_id=account_id)
-    signal = make_live_signal(
-        id=uuid4(),
-        deployment_id=str(deployment.id),
-        symbol="AAPL",
-        action="buy",  # type: ignore[arg-type]
-        theoretical_price=99.0,
-        timestamp=DAY1 - timedelta(minutes=5),
-        metadata={
-            "idempotency_key": uuid4().hex,
-            "broker_order_id": "bo-pending",
-            "pending_entry_order_type": "stop",
-            "pending_entry_level": 99.0,
-        },
-    )
-    signal_id, created = database.save_live_signal(signal)
-    assert created
-    assert database.set_live_signal_broker_order_id(signal_id, "bo-pending")
+    signal_id = _persist_resting_pending(database, deployment)
 
     # A breached ACCOUNT scope covers every deployment on the account.
     observe_live_loss_breaker(
@@ -3047,31 +3042,12 @@ def test_untripped_loss_breaker_leaves_pending_entries(
 ) -> None:
     """No breached scope, no cancel: a healthy account's resting pendings
     are untouched."""
-    from tests.builders import make_live_signal
-    from tests.conftest import seed_live_deployments
     from tests.helpers.adapter import PendingCancelRecordingAdapter
 
     database, _engine, _data_dir = isolated_db_sandbox
     account_id = "acc-breaker-healthy"
     deployment = _deployment(account_id=account_id)
-    seed_live_deployments(database, [str(deployment.id)], account_id=account_id)
-    signal = make_live_signal(
-        id=uuid4(),
-        deployment_id=str(deployment.id),
-        symbol="AAPL",
-        action="buy",  # type: ignore[arg-type]
-        theoretical_price=99.0,
-        timestamp=DAY1 - timedelta(minutes=5),
-        metadata={
-            "idempotency_key": uuid4().hex,
-            "broker_order_id": "bo-pending",
-            "pending_entry_order_type": "stop",
-            "pending_entry_level": 99.0,
-        },
-    )
-    signal_id, created = database.save_live_signal(signal)
-    assert created
-    assert database.set_live_signal_broker_order_id(signal_id, "bo-pending")
+    signal_id = _persist_resting_pending(database, deployment)
     observe_live_loss_breaker(
         account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
     )
