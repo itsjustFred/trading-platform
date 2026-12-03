@@ -681,6 +681,30 @@ async def _reread_exit_order_until_terminal(
     return fresh, False
 
 
+async def _reread_book_until_clear(
+    read: Any, still_listed: Any
+) -> tuple[list[Any], bool]:
+    """Re-read the working book until ``still_listed`` clears or the bound ends.
+
+    ``read`` returns one working-book listing - held legs included, however
+    the caller scopes it - and raises on an unreadable book; the exception
+    propagates so the caller keeps its fail-closed verify failure. Up to
+    ``_CANCEL_VERIFY_ATTEMPTS`` reads ``_CANCEL_VERIFY_INTERVAL_SECONDS``
+    apart: Alpaca paper keeps an accepted cancel listed for ~0.5-1.0 s
+    (#569), so the first re-read alone still shows the orders the sweep just
+    cancelled. Returns ``(orders, cleared)`` - the last listing either way,
+    and whether ``still_listed`` came back empty inside the window.
+    """
+    orders: list[Any] = []
+    for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
+        orders = await read()
+        if not still_listed(orders):
+            return orders, True
+        if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
+            await asyncio.sleep(_CANCEL_VERIFY_INTERVAL_SECONDS)
+    return orders, False
+
+
 def _is_definite_broker_rejection(exc: BaseException) -> bool:
     """Whether ``exc`` proves the broker answered and refused the order.
 
@@ -1404,6 +1428,15 @@ def _alpaca_quote_asset(symbol: str) -> str:
 #: Bounded wait for an asynchronous Alpaca cancel to leave the working book.
 _CANCEL_CONFIRM_ATTEMPTS = 20
 _CANCEL_CONFIRM_INTERVAL_SECONDS = 0.5
+
+#: Bounded re-reads of the working book after a flatten's or orphan sweep's
+#: cancels, to outlast Alpaca paper's window in which an accepted cancel
+#: stays listed as ``new`` - ~0.5-1.0 s on the 2026-12-03 paper run (#569,
+#: #322). Seven reads half a second apart cover ~3 s: past the observed
+#: window, and short enough that ``_order_book_lock`` is not held anywhere
+#: near the exit path's 10 s confirm budget.
+_CANCEL_VERIFY_ATTEMPTS = 7
+_CANCEL_VERIFY_INTERVAL_SECONDS = 0.5
 
 
 class AlpacaLiveAdapter(BaseLiveAdapter):
@@ -5271,6 +5304,13 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         replaced id and miss the new one, which could survive a flatten as an orphaned stop
         (an orphaned sell stop opens a short). Holding one lock for the replace and for every
         sweep makes each sweep see either the old stop or the new one, never a half-state.
+
+        Hold time is bounded but not trivial: a flatten or orphan sweep holds it
+        through the cancel-verify re-reads (``_CANCEL_VERIFY_ATTEMPTS`` x
+        ``_CANCEL_VERIFY_INTERVAL_SECONDS``, ~3 s worst case, #569) while it
+        waits for Alpaca to settle accepted cancels, on top of its order
+        reads and cancels. Replaces and trailing amendments queued behind a
+        sweep wait that long out.
         """
         loop = asyncio.get_running_loop()
         state = getattr(self, "_order_book_lock_state", None)
@@ -6002,8 +6042,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # quantity, and the close would then be refused. Confirm by re-read,
         # held legs included: a stop leg the broker kept listing is exactly what
         # must stop this flatten from closing a position it did not dis-arm.
+        # Alpaca paper keeps an accepted cancel listed for ~0.5-1.0 s (#569),
+        # so the book is re-read within a bounded window before the flatten
+        # gives up; only what still rests after it abandons the flatten.
         try:
-            remaining_orders = await self._working_book_on_symbol(client, symbol)
+            remaining_orders, _cleared = await _reread_book_until_clear(
+                lambda: self._working_book_on_symbol(client, symbol),
+                lambda orders: bool(orders),
+            )
         except Exception as exc:  # except-kind: money-decision
             return await self._abandon_flatten(
                 client,
@@ -6086,8 +6132,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         not cancel the reducing-side legs, Alpaca reserves their quantity, and
         the close is refused - so a stopped deployment with a working SL/TP
         would never actually flatten. Each symbol is therefore handled on its
-        own: cancel its working orders, confirm by re-read, close, and restore a
-        stop if the close is refused.
+        own: cancel its working orders, confirm by bounded re-read (Alpaca
+        paper lists an accepted cancel for ~0.5-1.0 s, #569), close, and
+        restore a stop if the close is refused.
         """
         client = await self._require_trading_client()
         positions = [
@@ -6151,7 +6198,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         helpers have no default scope, so no caller can reach one by omission.
 
         The cancels are then verified by re-reading the book, as the flatten verifies
-        its own: the broker's acknowledgement is not proof the leg is gone, and Alpaca
+        its own - within the same bounded window, because Alpaca paper keeps an
+        accepted cancel listed for ~0.5-1.0 s (#569). The broker's acknowledgement
+        is not proof the leg is gone either way: Alpaca
         keeps a cancel it accepted listed as ``pending_cancel`` until it settles - a leg
         that can still fill. Everything this sweep cancelled that is still resting is
         reported as a failure, so the sweep is incomplete and the daemon keeps the
@@ -6229,22 +6278,37 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             }
             if any(not symbol for symbol in cancelled_symbols.values()):
                 verify_symbols = None
+            cancelled_ids = set(cancelled)
+
+            def _cancelled_still_resting(orders: list[Any]) -> bool:
+                resting_ids = {
+                    _control_order_id(_order_attr(order, "id")) for order in orders
+                }
+                resting_ids.discard(None)
+                return bool(resting_ids & cancelled_ids)
+
+            # Same bounded re-read as the flatten's verify: an accepted cancel
+            # stays listed on Alpaca paper for ~0.5-1.0 s (#569), so one
+            # immediate re-read reports legs that are already on their way out.
             try:
-                remaining = await self._list_working_book(
-                    client, symbols=verify_symbols
+                remaining, cleared = await _reread_book_until_clear(
+                    lambda: self._list_working_book(client, symbols=verify_symbols),
+                    _cancelled_still_resting,
                 )
             except Exception as exc:  # except-kind: money-decision
                 failed.append(f"verify:{exc}")
             else:
-                still_resting = {
-                    _control_order_id(_order_attr(order, "id")) for order in remaining
-                }
-                still_resting.discard(None)
-                failed.extend(
-                    f"{order_id}:still-working"
-                    for order_id in cancelled
-                    if order_id in still_resting
-                )
+                if not cleared:
+                    still_resting = {
+                        _control_order_id(_order_attr(order, "id"))
+                        for order in remaining
+                    }
+                    still_resting.discard(None)
+                    failed.extend(
+                        f"{order_id}:still-working"
+                        for order_id in cancelled
+                        if order_id in still_resting
+                    )
         return ControlOutcome(
             completed=completed,
             unidentified=tuple(unidentified),
