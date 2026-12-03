@@ -42,6 +42,9 @@ def build_adapter(
     accounts_env_path: Path | str | None = None,
 ) -> BaseLiveAdapter | None:
     """Build the Alpaca adapter for ``account``; ``None`` when unservable."""
+    # Part of the AdapterFactory signature; Alpaca persists no tokens to the
+    # accounts-env file, so the path is accepted and discarded.
+    del accounts_env_path
     from live_runner.alpaca_adapter import (
         AlpacaLiveAdapter,
         resolve_alpaca_credentials,
