@@ -33,6 +33,7 @@ from runner.portfolio_optimizer import (
     daily_observation_count,
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
+from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.stats import compute_stats_for_result, daily_returns_moments_for_result
 from runner.universe_provenance import (
     UNIVERSE_PROVENANCE_KEY,
@@ -44,7 +45,7 @@ from runner.universe_provenance import (
 from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, OPTIMIZATIONS_DIR, normalize_timeframe
-from shared.models import BacktestResult, LEGACY_SIGNAL_EXIT_FILL, resolve_defined_stat
+from shared.models import LEGACY_SIGNAL_EXIT_FILL, BacktestResult, resolve_defined_stat
 from shared.strategy_registry import find_strategy_entry
 
 logger = logging.getLogger(__name__)
@@ -686,15 +687,18 @@ def run_optimization(
 
         try:
             train_result = _run_native_backtest(
-                BacktestConfig(
-                    strategy_name=strategy_slug,
-                    symbols=trial_symbols,
-                    timeframe=timeframe,
-                    start_date=train_period["start"],
-                    end_date=train_period["end"],
-                    initial_capital=initial_capital,
-                    parameters=combined_params,
-                    **base_runtime,
+                build_backtest_config(
+                    EngineRunRequest(
+                        engine_name="native",
+                        strategy_name=strategy_slug,
+                        symbols=tuple(trial_symbols),
+                        timeframe=timeframe,
+                        start_date=train_period["start"],
+                        end_date=train_period["end"],
+                        initial_capital=initial_capital,
+                        parameters=dict(combined_params),
+                        **dict(base_runtime),
+                    )
                 ),
                 strategy_path,
             )
@@ -1248,15 +1252,18 @@ def _run_period_backtest(
 ) -> BacktestResult:
     """Run one trial's parameter set over one segment."""
     return _run_native_backtest(
-        BacktestConfig(
-            strategy_name=strategy_slug,
-            symbols=list(symbols),
-            timeframe=timeframe,
-            start_date=period["start"],
-            end_date=period["end"],
-            initial_capital=initial_capital,
-            parameters=dict(parameters),
-            **dict(base_runtime),
+        build_backtest_config(
+            EngineRunRequest(
+                engine_name="native",
+                strategy_name=strategy_slug,
+                symbols=tuple(symbols),
+                timeframe=timeframe,
+                start_date=period["start"],
+                end_date=period["end"],
+                initial_capital=initial_capital,
+                parameters=dict(parameters),
+                **dict(base_runtime),
+            )
         ),
         strategy_path,
     )
@@ -2305,15 +2312,18 @@ def _run_risk_parity_covariance_optimization(
         progress_callback, 70.0, "Running OOS backtest for selected risk parity universe."
     )
     test_result = _run_native_backtest(
-        BacktestConfig(
-            strategy_name=strategy_slug,
-            symbols=best_symbols,
-            timeframe=timeframe,
-            start_date=test_period["start"],
-            end_date=test_period["end"],
-            initial_capital=initial_capital,
-            parameters=effective_best_params,
-            **base_runtime,
+        build_backtest_config(
+            EngineRunRequest(
+                engine_name="native",
+                strategy_name=strategy_slug,
+                symbols=tuple(best_symbols),
+                timeframe=timeframe,
+                start_date=test_period["start"],
+                end_date=test_period["end"],
+                initial_capital=initial_capital,
+                parameters=dict(effective_best_params),
+                **dict(base_runtime),
+            )
         ),
         strategy_path,
     )
