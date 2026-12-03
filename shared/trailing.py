@@ -13,22 +13,28 @@ trailing mode is dropped with only a log line while the trade happens anyway.
 Live support is per broker (issue #167): trailing a live stop means amending
 the broker-side protective stop, so a mode is only supported on a broker whose
 adapter can amend a stop without ever leaving the position unprotected. The
-per-broker table lives here (``LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER``);
-the live runner additionally requires the adapter instance to declare the
-``supports_stop_amendment`` capability at signal time.
+per-broker facts (modes and timeframes) live in ``shared.broker_facts``; this
+module keeps the validation contract and the per-broker lookup tables built
+from them. The live runner additionally requires the adapter instance to
+declare the ``supports_stop_amendment`` capability at signal time.
 
-``supertrend_flip`` (#168) is executed by the replay backtest only. Its
-parameters are validated by ``parse_supertrend_flip_plan`` (fail closed, no
-invented defaults). The live path keeps rejecting it: the Alpaca entry is a
-full-quantity bracket whose take-profit leg would close the whole position at
-TP1, so a TP1 *partial* exit needs a different entry order structure first
-(see ``docs/live-deploy-runbook.md``).
+``supertrend_flip`` was removed (maintainer decision 2026-11-26): the live
+workflow and its replay half are gone, and a config that still names the mode
+or the ``live_supertrend_flip`` deployment opt-in is refused with a
+``ValueError`` that says the mode was removed — never silently ignored.
+``REMOVED_TRAILING_MODES`` names those retired modes so the refusal is
+explicit rather than an "unknown mode" typo error.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+
+from shared.broker_facts import BROKER_FACTS, find_broker_facts
+
+if TYPE_CHECKING:  # pragma: no cover - import cycle guard, annotations only
+    from shared.models import LiveDeploymentConfig
 
 #: Metadata key a signal processor uses to request trailing-stop behaviour.
 TRAILING_SL_CONFIG_METADATA_KEY = "trailing_sl_config"
@@ -37,9 +43,6 @@ TRAILING_SL_CONFIG_METADATA_KEY = "trailing_sl_config"
 TRAILING_MODE_NONE = "none"
 #: Stop trails the market price at a fixed relative distance (0 < percent < 1).
 TRAILING_MODE_PERCENT = "percent"
-#: Supertrend-flip workflow (#168): TP1 partial exit, breakeven stop, then exit
-#: on the first red Supertrend bar after the first green one. Replay only.
-TRAILING_MODE_SUPERTREND_FLIP = "supertrend_flip"
 
 #: Every trailing mode this codebase knows. A config value outside this set is
 #: a typo/mistake and is rejected wherever it is read.
@@ -47,15 +50,25 @@ KNOWN_TRAILING_MODES: frozenset[str] = frozenset(
     {
         TRAILING_MODE_NONE,
         TRAILING_MODE_PERCENT,
-        TRAILING_MODE_SUPERTREND_FLIP,
     }
 )
 
+#: Modes that once existed and were removed. A config naming one is refused
+#: with a "removed" message on every path — distinct from an unknown-mode
+#: typo so a stale config is diagnosed correctly.
+REMOVED_TRAILING_MODES: frozenset[str] = frozenset({"supertrend_flip"})
+
+#: ``LiveDeploymentConfig.settings`` key that used to opt a deployment into the
+#: removed live ``supertrend_flip`` workflow. A truthy value is now a
+#: configuration error, not an inert flag.
+REMOVED_SUPERTREND_FLIP_OPT_IN_KEY = "live_supertrend_flip"
+
+_TRUE_OPT_IN_TOKENS = frozenset({"1", "true", "yes", "on"})
+
 #: Modes the replay backtest adapter (`runner/engines/signal_replay_adapter.py`)
-#: executes. ``supertrend_flip`` is run by the adapter itself (it needs the bar
-#: series and partial exits), not by ``RiskEngine.apply_trailing_stop``.
+#: executes.
 REPLAY_SUPPORTED_TRAILING_MODES: frozenset[str] = frozenset(
-    {TRAILING_MODE_NONE, TRAILING_MODE_PERCENT, TRAILING_MODE_SUPERTREND_FLIP}
+    {TRAILING_MODE_NONE, TRAILING_MODE_PERCENT}
 )
 
 #: Modes a live adapter runs when it cannot amend a broker-side stop, and the
@@ -63,27 +76,22 @@ REPLAY_SUPPORTED_TRAILING_MODES: frozenset[str] = frozenset(
 LIVE_BASELINE_TRAILING_MODES: frozenset[str] = frozenset({TRAILING_MODE_NONE})
 
 #: Modes the live path executes, per broker (``LiveAccountConfig.broker``).
-#: - ``alpaca``: ``percent`` is trailed by `live_runner/trailing_stops.py`,
-#:   which replaces the protective stop order in place (#167).
-#: - ``ctrader``: the daemon has no cTrader market data to trail on and the
-#:   adapter declares no stop-amendment capability, so only ``none``.
-#: ``supertrend_flip`` is on no broker: its TP1 partial exit cannot coexist
-#: with the full-quantity entry bracket (module docstring, #168).
+#: Built from ``shared.broker_facts.BROKER_FACTS`` - the registry is the single
+#: source; this table is the trailing-domain view of it.
 LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER: dict[str, frozenset[str]] = {
-    "alpaca": frozenset({TRAILING_MODE_NONE, TRAILING_MODE_PERCENT}),
-    "ctrader": LIVE_BASELINE_TRAILING_MODES,
+    name: facts.trailing_modes for name, facts in BROKER_FACTS.items()
 }
 
-#: Signal timeframes a live broker can trail on, per broker. Trailing is replayed
-#: bar by bar (a bar counts as closed at ``open + length``) and the live manager
-#: wakes at UTC-aligned bar boundaries, so only timeframes whose bars the broker
-#: stamps on UTC-aligned boundaries qualify. Alpaca stamps equity daily bars at
-#: New-York midnight (05:00Z/04:00Z), so ``1d`` would trail a session late versus
-#: replay; ``4h``/``1w`` are not served by its market-data adapter at all. Proper
-#: session-aligned daily trailing is a follow-up. A broker without an entry here
-#: trails on no timeframe.
+#: Signal timeframes a live broker can trail on, per broker. Trailing is
+#: replayed bar by bar (a bar counts as closed at ``open + length``) and the
+#: live manager wakes at UTC-aligned bar boundaries, so only timeframes whose
+#: bars the broker stamps on UTC-aligned boundaries qualify (the per-broker
+#: rationale lives on ``BrokerFacts.trailing_timeframes``). A broker without
+#: an entry here trails on no timeframe.
 LIVE_TRAILING_TIMEFRAMES_BY_BROKER: dict[str, frozenset[str]] = {
-    "alpaca": frozenset({"1m", "5m", "15m", "30m", "1h"}),
+    name: facts.trailing_timeframes
+    for name, facts in BROKER_FACTS.items()
+    if facts.trailing_timeframes
 }
 
 #: Modes at least one live broker executes. This is NOT a gate for trading a
@@ -95,9 +103,6 @@ LIVE_ANY_BROKER_TRAILING_MODES: frozenset[str] = frozenset().union(
 
 #: Modes ``RiskEngine.apply_trailing_stop`` can execute. This is the engine's
 #: own executable set (a backstop behind the per-path gates), not a path's.
-#: ``supertrend_flip`` is deliberately absent: it is a position workflow
-#: (partial exit, bar-close decisions, next-open fill) that the executing path
-#: runs itself, never a per-price stop recomputation.
 RISK_ENGINE_SUPPORTED_TRAILING_MODES: frozenset[str] = frozenset(
     {TRAILING_MODE_NONE, TRAILING_MODE_PERCENT}
 )
@@ -108,6 +113,30 @@ def normalize_trailing_mode(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
+def validate_no_removed_flip_opt_in(settings: Any, *, context: str) -> None:
+    """Refuse a deployment that still opts into the removed flip workflow.
+
+    Only an explicit truthy ``live_supertrend_flip`` value asks for the
+    deleted workflow; absent, false, blank, or unrecognized values are inert
+    and pass, so a stale key cannot silently change behaviour either way.
+    """
+    if not isinstance(settings, Mapping):
+        return
+    value = settings.get(REMOVED_SUPERTREND_FLIP_OPT_IN_KEY)
+    if isinstance(value, bool):
+        opted_in = value
+    elif value is None:
+        opted_in = False
+    else:
+        opted_in = str(value).strip().lower() in _TRUE_OPT_IN_TOKENS
+    if opted_in:
+        raise ValueError(
+            f"Deployment setting '{REMOVED_SUPERTREND_FLIP_OPT_IN_KEY}' in {context} "
+            "opts into the 'supertrend_flip' workflow, which was removed; "
+            "remove the setting (the mode no longer exists on any path)."
+        )
+
+
 def validate_trailing_mode(
     value: Any,
     *,
@@ -116,11 +145,18 @@ def validate_trailing_mode(
 ) -> str:
     """Validate one trailing mode value and return it normalized.
 
-    Raises ``ValueError`` — with a distinct message for a typo (unknown mode)
-    and for a known mode the executing path does not support — so a requested
-    trailing stop is never silently dropped.
+    Raises ``ValueError`` — with a distinct message for a typo (unknown mode),
+    for a removed mode, and for a known mode the executing path does not
+    support — so a requested trailing stop is never silently dropped.
     """
     mode = normalize_trailing_mode(value)
+    if mode in REMOVED_TRAILING_MODES:
+        raise ValueError(
+            f"Trailing stop mode {mode!r} in {context} was removed; the "
+            f"{mode} workflow no longer exists on any path. Refusing to run "
+            "without the trailing stop the configuration requests; remove the "
+            "mode from the configuration."
+        )
     if mode not in KNOWN_TRAILING_MODES:
         known = ", ".join(sorted(KNOWN_TRAILING_MODES))
         raise ValueError(
@@ -214,9 +250,10 @@ def live_supported_trailing_modes(
     if supports_stop_amendment is not True:
         return LIVE_BASELINE_TRAILING_MODES
     normalized = str(broker or "").strip().lower()
-    return LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER.get(
-        normalized, LIVE_BASELINE_TRAILING_MODES
-    )
+    facts = find_broker_facts(normalized)
+    if facts is None:
+        return LIVE_BASELINE_TRAILING_MODES
+    return facts.trailing_modes
 
 
 class _AnyBroker:
@@ -224,6 +261,51 @@ class _AnyBroker:
 
 
 ANY_BROKER: Any = _AnyBroker()
+
+
+def _validate_trailing_mode_for_stage(
+    value: Any,
+    *,
+    broker: Any,
+    timeframe: Any,
+    context: str,
+) -> None:
+    """Validate one trailing mode against a broker, and a timeframe when known.
+
+    The two stages of the deployment contract, in one place so every gate that
+    reads a deployment's mode decides identically:
+
+    - ``ANY_BROKER`` (model validation, where only the account id is known —
+      and the daemon's load path, which must not refuse more than the
+      signal-time gates do): the mode must be one that at least one live broker
+      executes. The timeframe is unknown there, so it is not gated.
+    - a concrete broker (deployment creation, account re-point, YAML parse —
+      wherever the account is resolved): the mode must be supported by that
+      broker (``None``/unknown brokers fail closed to ``none`` only) and, when
+      a timeframe is given, trailable on it.
+
+    A removed mode is refused on both stages by ``validate_trailing_mode``
+    before this function's broker logic runs.
+    """
+    if broker is ANY_BROKER:
+        mode = validate_trailing_mode(
+            value,
+            supported=LIVE_ANY_BROKER_TRAILING_MODES,
+            context=context,
+        )
+    else:
+        mode = validate_trailing_mode(
+            value,
+            supported=live_supported_trailing_modes(broker),
+            context=context,
+        )
+    if broker is not ANY_BROKER and timeframe is not None:
+        validate_live_trailing_timeframe(
+            mode,
+            timeframe,
+            supported_timeframes=live_trailing_timeframes(broker),
+            context=f"{context} on broker {str(broker or '').strip().lower() or 'unknown'!r}",
+        )
 
 
 def validate_live_deployment_trailing_override(
@@ -255,36 +337,106 @@ def validate_live_deployment_trailing_override(
     processor_config = signal_config.get("signal_processor_config")
     if not isinstance(processor_config, dict) or "trailing_mode" not in processor_config:
         return
-    if broker is ANY_BROKER:
-        supported = LIVE_ANY_BROKER_TRAILING_MODES
-        where = f"{context} signal_processor_config.trailing_mode (any live broker)"
-    else:
-        supported = live_supported_trailing_modes(broker)
-        broker_label = str(broker or "").strip().lower() or "unknown"
-        where = (
-            f"{context} signal_processor_config.trailing_mode "
-            f"on broker {broker_label!r}"
-        )
-    mode = validate_trailing_mode(
+    where = f"{context} signal_processor_config.trailing_mode"
+    _validate_trailing_mode_for_stage(
         processor_config.get("trailing_mode"),
-        supported=supported,
+        broker=broker,
+        timeframe=timeframe,
         context=where,
     )
-    # With a broker AND a timeframe (the stages that know both) the mode must
-    # also be trailable on that timeframe.
-    if broker is not ANY_BROKER and timeframe is not None:
-        validate_live_trailing_timeframe(
-            mode,
-            timeframe,
-            supported_timeframes=live_trailing_timeframes(broker),
-            context=f"{context} on broker {str(broker or '').strip().lower() or 'unknown'!r}",
-        )
+
+
+def validate_live_deployment_trailing_mode(
+    deployment: "LiveDeploymentConfig",
+    *,
+    context: str,
+    broker: Any = ANY_BROKER,
+    timeframe: Any = None,
+) -> None:
+    """Validate the trailing mode a live deployment would run, fail closed.
+
+    #150, the deployment-validation stage: a mode that is unknown, removed, or
+    that the live path cannot execute on this broker and timeframe, is
+    rejected with a ``ValueError`` before the deployment exists — it is never
+    created and then refused signal by signal. Callers that only validate a
+    stored deployment (the daemon's load path) catch the error and log it.
+
+    The mode reaches a deployment through one of two places and both are
+    checked here:
+
+    - an explicit ``signal_processor_config.trailing_mode`` override
+      (:func:`validate_live_deployment_trailing_override`), and
+    - the signal processor's own default, read from the processor the
+      deployment actually runs — the bot config merged with the deployment's
+      overrides, exactly as the daemon builds it. The mode is a setting of the
+      *bot* (``signal_bots/<bot>/config.yaml``) and the processor emits it with
+      every signal, which is where the issue's defect came from: a bot default
+      that live cannot execute used to be invisible until the first signal was
+      refused at runtime.
+
+    A deployment without a signal processor, and a processor that declares no
+    trailing mode at all (e.g. RocketFuel), pass untouched.
+
+    A deployment still carrying the removed ``live_supertrend_flip`` settings
+    opt-in is refused here too: the flag asked for a workflow that no longer
+    exists, so leaving it would be a silently-dropped request.
+    """
+    validate_no_removed_flip_opt_in(
+        getattr(deployment, "settings", None), context=context
+    )
+    validate_live_deployment_trailing_override(
+        deployment.signal_config,
+        context=context,
+        broker=broker,
+        timeframe=timeframe,
+    )
+    processor_name = deployment.signal_processor_name
+    if not processor_name:
+        return
+    processor_config = deployment.signal_config.get("signal_processor_config")
+    if isinstance(processor_config, Mapping) and "trailing_mode" in processor_config:
+        # The override check above already owns this deployment's mode; building
+        # its processor for it would only repeat the work.
+        return
+    if not isinstance(processor_config, Mapping):
+        processor_config = {}
+    # Imported here, not at module level: the signal processors import
+    # ``shared.trailing``, so a module-level import of the registry would be a
+    # cycle (shared.trailing -> signal_bots.registry -> shared.trailing).
+    from signal_bots.registry import get_signal_processor
+
+    try:
+        processor = get_signal_processor(processor_name, dict(processor_config))
+    except Exception as exc:
+        # An unregistered id or a bot config that no longer loads is a client
+        # error (the API answers 400 with this detail), not a 500; at the
+        # daemon's load path it is a configuration error that must not cost the
+        # whole deployment list its sync tick.
+        raise ValueError(
+            f"{context}: its signal processor '{processor_name}' could not be "
+            f"built to check the trailing mode it would emit: {exc}"
+        ) from exc
+    mode = getattr(processor, "trailing_mode", None)
+    if mode is None:
+        return
+    _validate_trailing_mode_for_stage(
+        mode,
+        broker=broker,
+        timeframe=timeframe,
+        context=(
+            f"{context}: its signal processor '{processor_name}' requests "
+            f"trailing mode {normalize_trailing_mode(mode)!r}"
+        ),
+    )
 
 
 def live_trailing_timeframes(broker: Any) -> frozenset[str]:
     """Signal timeframes the live path can trail on for one broker (fail closed: none)."""
     normalized = str(broker or "").strip().lower()
-    return LIVE_TRAILING_TIMEFRAMES_BY_BROKER.get(normalized, frozenset())
+    facts = find_broker_facts(normalized)
+    if facts is None:
+        return frozenset()
+    return facts.trailing_timeframes
 
 
 def validate_live_trailing_timeframe(
@@ -309,183 +461,3 @@ def validate_live_trailing_timeframe(
             f"executed live on timeframe {timeframe!r} (trailable timeframes: {allowed}); "
             "refusing to trade it without the requested trailing stop"
         )
-
-
-# ── supertrend_flip workflow parameters (#168) ───────────────────────────────
-
-#: The only activation/exit phases implemented. A config that names another
-#: phase asks for a workflow nothing runs and is rejected.
-SUPERTREND_FLIP_ACTIVATION_PHASE = "wait_for_first_green_after_tp1"
-SUPERTREND_FLIP_EXIT_PHASE = "exit_on_first_red_after_activation"
-
-
-@dataclass(frozen=True)
-class SupertrendFlipPlan:
-    """Validated parameters of one ``supertrend_flip`` position.
-
-    Workflow (long entries only, as emitted by the RamJet processor):
-
-    1. TP1: exit the whole-share tranche
-       :func:`tp1_partial_quantity`(entry quantity, ``tp1_exit_fraction``) at
-       ``tp1_price``. A tranche of zero whole shares is skipped entirely (the
-       original bot's behaviour): the whole position stays under the original
-       stop and the workflow below never runs.
-    2. After TP1: move the stop to the entry price if ``breakeven_after_tp1``.
-    3. Activation: the first closed bar AFTER the TP1 bar whose Supertrend is
-       ready and green. The TP1 bar after the TP1 fill is dead for the
-       workflow: nothing that happens at or inside it may move or trigger
-       the trail.
-    4. Exit: the remainder on the first closed bar after activation whose
-       Supertrend is ready and red; filled at the next bar's open.
-    """
-
-    tp1_price: float
-    tp1_exit_fraction: float
-    breakeven_after_tp1: bool
-    supertrend_period: int
-    supertrend_multiplier: float
-
-
-def tp1_partial_quantity(quantity: float, fraction: float) -> float:
-    """Whole-share TP1 tranche: ``quantity * fraction`` floored to an integer.
-
-    The original bot sizes its TP1 exit as ``int(qty * tp1_exit_percent)``
-    (``RamJetStrategy.compute_tp1_qty`` in ``stockkit_ai_bot``): a whole-share
-    quantity that is floored, never rounded up. The replay mirrors it so a
-    backtest never sells more shares than the bot would, and so a live TP1
-    tranche order — which must be whole shares too (``Alpaca`` refuses
-    fractional bracket quantities) — matches the replayed one.
-
-    ``0.0`` is a meaningful answer, not an error: the bot then refuses to sell
-    anything at TP1 ("No shares to sell at TP1. Skipping."), keeps the whole
-    position and never arms the trailing workflow. Callers must handle it.
-    """
-    shares = float(quantity) * float(fraction)
-    if not math.isfinite(shares) or shares <= 0.0:
-        return 0.0
-    return float(math.floor(shares))
-
-
-def _finite_float(value: Any, *, field: str, context: str) -> float:
-    if isinstance(value, bool) or value is None:
-        raise ValueError(f"supertrend_flip in {context} requires numeric {field}, got {value!r}.")
-    try:
-        number = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"supertrend_flip in {context} requires numeric {field}, got {value!r}."
-        ) from exc
-    if not math.isfinite(number):
-        raise ValueError(f"supertrend_flip in {context} requires a finite {field}, got {value!r}.")
-    return number
-
-
-def _validate_flip_config(trailing_cfg: Any, *, context: str) -> tuple[int, float, bool]:
-    """Return ``(supertrend_period, supertrend_multiplier, breakeven_after_tp1)``
-    from a ``supertrend_flip`` config, or raise ``ValueError``."""
-    if not isinstance(trailing_cfg, dict):
-        raise ValueError(f"trailing_sl_config in {context} must be a mapping.")
-    if normalize_trailing_mode(trailing_cfg.get("mode")) != TRAILING_MODE_SUPERTREND_FLIP:
-        raise ValueError(f"trailing_sl_config in {context} is not a supertrend_flip config.")
-
-    raw_period = trailing_cfg.get("supertrend_period")
-    period_value = _finite_float(raw_period, field="supertrend_period", context=context)
-    if period_value < 1 or not period_value.is_integer():
-        raise ValueError(
-            f"supertrend_flip in {context} requires an integer supertrend_period >= 1, got "
-            f"{raw_period!r}."
-        )
-    multiplier = _finite_float(
-        trailing_cfg.get("supertrend_multiplier"), field="supertrend_multiplier", context=context
-    )
-    if multiplier <= 0:
-        raise ValueError(
-            f"supertrend_flip in {context} requires supertrend_multiplier > 0, got {multiplier!r}."
-        )
-    breakeven = trailing_cfg.get("breakeven_after_tp1")
-    if not isinstance(breakeven, bool):
-        raise ValueError(
-            f"supertrend_flip in {context} requires a boolean breakeven_after_tp1, got "
-            f"{breakeven!r}."
-        )
-    for key, expected in (
-        ("activation_phase", SUPERTREND_FLIP_ACTIVATION_PHASE),
-        ("exit_phase", SUPERTREND_FLIP_EXIT_PHASE),
-    ):
-        if key in trailing_cfg and trailing_cfg[key] != expected:
-            raise ValueError(
-                f"supertrend_flip in {context} declares {key}={trailing_cfg[key]!r}; only "
-                f"{expected!r} is implemented."
-            )
-    return int(period_value), multiplier, breakeven
-
-
-def parse_supertrend_flip_plan(
-    trailing_cfg: Any,
-    metadata: Any,
-    *,
-    action: str,
-    take_profit: float | None,
-    stop_loss: float | None,
-    context: str,
-) -> SupertrendFlipPlan:
-    """Validate a ``supertrend_flip`` signal and return its plan.
-
-    Fail closed, no invented defaults: every parameter must be present and
-    valid, otherwise ``ValueError`` and the signal is not traded.
-
-    - ``trailing_cfg``: ``supertrend_period`` (integer >= 1),
-      ``supertrend_multiplier`` (> 0), ``breakeven_after_tp1`` (bool); the
-      optional ``activation_phase`` / ``exit_phase`` descriptions must name
-      the implemented phases.
-    - ``metadata`` (the signal metadata): ``tp1_price`` (> 0) and
-      ``tp1_exit_percent`` — a *fraction* in (0, 1] despite its name, as the
-      RamJet processor emits it (0.5 = half the position).
-    - ``action`` must be ``buy``: the workflow (green activates, red exits) is
-      defined for long positions only.
-    - ``stop_loss`` must be a finite positive stop: before TP1 it is the only
-      protection of the position.
-    - ``take_profit``, when set, must equal ``tp1_price``. The workflow has no
-      full-position take profit; a different level would be ambiguous.
-    """
-    if str(action or "").strip().lower() not in {"buy", "long"}:
-        raise ValueError(
-            f"supertrend_flip in {context} is defined for long entries only, got action "
-            f"{action!r}."
-        )
-    if not isinstance(metadata, dict):
-        raise ValueError(f"supertrend_flip in {context} requires signal metadata.")
-    period, multiplier, breakeven = _validate_flip_config(trailing_cfg, context=context)
-
-    if stop_loss is None:
-        raise ValueError(f"supertrend_flip in {context} requires a stop_loss.")
-    _finite_float(stop_loss, field="stop_loss", context=context)
-    if float(stop_loss) <= 0:
-        raise ValueError(f"supertrend_flip in {context} requires stop_loss > 0, got {stop_loss!r}.")
-
-    tp1_price = _finite_float(metadata.get("tp1_price"), field="tp1_price", context=context)
-    if tp1_price <= 0:
-        raise ValueError(f"supertrend_flip in {context} requires tp1_price > 0, got {tp1_price!r}.")
-    fraction = _finite_float(
-        metadata.get("tp1_exit_percent"), field="tp1_exit_percent", context=context
-    )
-    if not (0.0 < fraction <= 1.0):
-        raise ValueError(
-            f"supertrend_flip in {context} requires tp1_exit_percent as a fraction in (0, 1], "
-            f"got {fraction!r}."
-        )
-    if take_profit is not None and not math.isclose(
-        float(take_profit), tp1_price, rel_tol=1e-9, abs_tol=1e-12
-    ):
-        raise ValueError(
-            f"supertrend_flip in {context}: take_profit {take_profit!r} differs from tp1_price "
-            f"{tp1_price!r}; the workflow exits only part of the position at TP1 and has no "
-            "full-position take profit."
-        )
-    return SupertrendFlipPlan(
-        tp1_price=tp1_price,
-        tp1_exit_fraction=fraction,
-        breakeven_after_tp1=breakeven,
-        supertrend_period=period,
-        supertrend_multiplier=multiplier,
-    )

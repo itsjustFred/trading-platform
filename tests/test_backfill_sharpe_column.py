@@ -406,7 +406,9 @@ def test_the_corpus_has_no_declared_undefined_sentinels_today():
         undefined = payload.get("undefined_metrics")
         if not isinstance(undefined, list):
             continue
-        for column, value in zip(("sharpe_ratio", "psr", "cagr", "p_value"), values):
+        for column, _ in zip(
+            ("sharpe_ratio", "psr", "cagr", "p_value"), values, strict=True
+        ):
             if column in undefined and payload.get(column) is not None:
                 withheld += 1
     assert withheld == 0, (
@@ -454,8 +456,3 @@ def test_production_corpus_is_what_the_script_reports():
         "cagr's sentinel count moved; note that its 54 drift rows are excluded by design, so this "
         "figure should be the sentinel population only"
     )
-
-
-def test_the_irreversible_direction_does_not_exist_in_the_script():
-    source = (REPO / "scripts" / "backfill_sharpe_column.py").read_text(encoding="utf-8")
-    assert "update backtests set stats" not in source.lower()

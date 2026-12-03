@@ -12,14 +12,12 @@ import importlib.util
 import pathlib
 import sys
 
-import pandas
 import pytest
 
 _AUDIT_SCRIPT = (
     pathlib.Path(__file__).resolve().parent.parent
-    / "strategy-comparisons"
-    / "intraday_volatility_breakout"
-    / "audit"
+    / "scripts"
+    / "intraday_volatility_breakout_audit"
     / "parse_mt5_reference.py"
 )
 _ENV_VAR = "TRADING_PLATFORM_REFERENCES"
@@ -34,9 +32,9 @@ _ENTRY_PRICE = "1.20824"
 _EXIT_PRICE = "1.20643"
 _STOP = "1.20000"
 
-# The XLSX half is a closed trade mirroring the log pair plus the report's own
+# The report half is a closed trade mirroring the log pair plus the report's own
 # summary block, so main() can run its parity and summary checks end to end.
-_XLSX_TRADE = {
+_REPORT_TRADE = {
     "entry_time": _ENTRY_TS,
     "exit_time": _EXIT_TS,
     "dir": "LONG",
@@ -44,7 +42,7 @@ _XLSX_TRADE = {
     "exit": float(_EXIT_PRICE),
     "net": -300.46,
 }
-_XLSX_SUMMARY = {
+_REPORT_SUMMARY = {
     "net": "-300.46",
     "gross_profit": "0.00",
     "gross_loss": "-300.46",
@@ -224,30 +222,29 @@ def test_main_reads_logs_from_the_resolved_reference_dir(tmp_path, monkeypatch, 
     dropping the ``ref /`` prefix, or pointing it at another base, kept the
     whole suite green while the audit read no logs at all (or the wrong ones).
     ``parse_log_trades`` therefore stays real - it is the code under test - and
-    only the XLSX side of the audit is stubbed, mirroring the log pair so the
+    only the report side of the audit is stubbed, mirroring the log pair so the
     parity and summary checks can run to completion.
     """
     ref = tmp_path / "references"
-    for log_rel, _xlsx_name, _contract in _PARSER.JOBS.values():
+    for log_rel, _report_name, _contract in _PARSER.JOBS.values():
         _write_reference_log(ref / log_rel)
 
     read_logs: list[pathlib.Path] = []
-    read_xlsx: list[pathlib.Path] = []
+    read_reports: list[pathlib.Path] = []
     real_parse_log_trades = _PARSER.parse_log_trades
 
     def _recording_parse_log_trades(log_path, contract):  # type: ignore[no-untyped-def]
         read_logs.append(log_path)
         return real_parse_log_trades(log_path, contract)
 
-    def _recording_parse_xlsx_trades(xlsx_path):  # type: ignore[no-untyped-def]
-        read_xlsx.append(xlsx_path)
-        return [dict(_XLSX_TRADE)]
+    def _recording_parse_report_trades(report_path, decimal_comma=None):  # type: ignore[no-untyped-def]
+        read_reports.append(report_path)
+        return [dict(_REPORT_TRADE)]
 
     monkeypatch.setattr(_PARSER, "parse_log_trades", _recording_parse_log_trades)
-    monkeypatch.setattr(_PARSER, "parse_xlsx_trades", _recording_parse_xlsx_trades)
-    monkeypatch.setattr(_PARSER, "parse_xlsx_summary", lambda df: dict(_XLSX_SUMMARY))
-    monkeypatch.setattr(pandas, "read_excel", lambda *args, **kwargs: None)
-    # --out must resolve inside cwd or the strategy-comparison directory, so keep
+    monkeypatch.setattr(_PARSER, "parse_report_trades", _recording_parse_report_trades)
+    monkeypatch.setattr(_PARSER, "parse_report_summary", lambda path: dict(_REPORT_SUMMARY))
+    # --out must resolve inside cwd or the audit script directory, so keep
     # the run inside tmp_path instead of writing into the checkout.
     monkeypatch.chdir(tmp_path)
     argv = ["parse_mt5_reference.py", "--out", "out"]
@@ -260,13 +257,15 @@ def test_main_reads_logs_from_the_resolved_reference_dir(tmp_path, monkeypatch, 
     assert _PARSER.main() == 0
 
     assert read_logs == [ref / log_rel for log_rel, _name, _c in _PARSER.JOBS.values()]
-    assert read_xlsx == [_PARSER.CMP / name for _rel, name, _c in _PARSER.JOBS.values()]
+    assert read_reports == [
+        _PARSER.REFERENCE_DIR / name for _rel, name, _c in _PARSER.JOBS.values()
+    ]
     assert ref / "mt5-eurusd-h1/eurusd_h1.log" in read_logs
 
     out = tmp_path / "out"
     for name in _PARSER.JOBS:
         assert (out / f"mt5_trades_{name}.csv").exists()
-        assert (out / f"xlsx_trades_{name}.csv").exists()
+        assert (out / f"html_trades_{name}.csv").exists()
     # the parsed CSV carries the fixture trade: the log was really read and
     # paired, not stubbed away.
     assert _ENTRY_TS in (out / "mt5_trades_eurusd.csv").read_text(encoding="utf-8")

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
+import logging
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,16 +13,28 @@ from runner.approval_gate import require_generated_strategy_approval
 from runner.engine import TradeEngine
 from runner.engines import contract
 from runner.engines._drawings import _normalize_drawings
+from runner.engines._shared import frame_has_ask_side
 from runner.engines.base import (
+    NATIVE_TRAILING_SL_PARAM,
     BacktestConfig,
     EngineAdapter,
     ProgressCallback,
+    native_parameter_errors,
     resolve_strategy_parameters,
 )
+from runner.engines.mtm_equity import (
+    build_mark_to_market_curve,
+    closes_from_frame,
+    describe_basis,
+)
+from shared import ohlcv_store
 from shared.constants import DATA_DIR
-from shared.models import BacktestMeta, BacktestResult, EquityPoint
+from shared.models import BacktestMeta, BacktestResult
+from shared.strategy_registry import engine_dead_signal_keys_for_path
 
 TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
+
+logger = logging.getLogger(__name__)
 
 # Conformance (Cleanup 16-A, F8): the intrabar-resolution convention (spelling
 # table + base→intrabar mapping) lives in ONE place, contract.py, and both the
@@ -30,7 +44,36 @@ TIMEFRAME_ORDER = contract.TIMEFRAME_ORDER
 ONE_LOWER_SPELLINGS = contract.ONE_LOWER_SPELLINGS
 
 
-def _load_strategy_module(path: str):
+def native_unsupported_signal_key_errors(path: str) -> list[str]:
+    """Signal keys no supported engine executes, detected statically (#484).
+
+    ``entry_stop`` was refused here until #525: the native engine now honours
+    it as a pending stop-entry level, so the dead-key set
+    (``VECTORBT_ONLY_SIGNAL_KEYS``) is currently empty and this scan only
+    guards future engine-unsupported keys. ``atr*`` keys are NOT refused:
+    the native engine sizes risk from them exactly like the removed adapter
+    did.
+
+    The static scan refuses on key *presence* — it cannot see values, so an
+    all-NaN dead column is refused here even though the runtime backstop in
+    ``TradeEngine.run`` would treat it as inert. That fail-closed asymmetry
+    is deliberate: a strategy that publishes a dead key at all is almost
+    certainly relying on it.
+    """
+    strategy_path = Path(path)
+    dead_keys = engine_dead_signal_keys_for_path(strategy_path)
+    errors: list[str] = []
+    if dead_keys:
+        errors.append(
+            "strategy emits signal keys no engine executes: "
+            + ", ".join(sorted(dead_keys))
+            + " (no supported engine executes them; the removed vectorbt "
+            + "adapter was the only one that did)"
+        )
+    return errors
+
+
+def load_strategy_module(path: str):
     require_generated_strategy_approval(path)
     resolved = Path(path).resolve()
     spec = importlib.util.spec_from_file_location("strategy", str(resolved))
@@ -40,26 +83,32 @@ def _load_strategy_module(path: str):
     return module
 
 
-def _load_ohlcv(data_root: Path, symbol: str, timeframe: str, start: str, end: str) -> pd.DataFrame | None:
-    matches = sorted(
-        (data_root / "ohlcv").rglob(f"**/{symbol}/{timeframe}.parquet"),
-        key=lambda path: path.as_posix(),
+def _signature_parameter_default(func: Any, name: str) -> Any:
+    try:
+        parameter = inspect.signature(func).parameters.get(name)
+    except (TypeError, ValueError):
+        return None
+    if parameter is None or parameter.default is inspect.Parameter.empty:
+        return None
+    return parameter.default
+
+
+def load_ohlcv(
+    data_root: Path,
+    symbol: str,
+    timeframe: str,
+    start: str,
+    end: str,
+    *,
+    data_source: str = "",
+) -> pd.DataFrame | None:
+    entry = ohlcv_store.find_dataset(
+        data_root, symbol, timeframe, data_source=data_source
     )
-    if not matches:
+    if entry is None:
         return None
-
-    df = pd.read_parquet(matches[0])
-    df.columns = [str(col).lower() for col in df.columns]
-    df = contract.normalize_ohlcv_frame(df)
-    if "timestamp" not in df.columns:
-        return None
-
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
-    df = df.dropna(subset=["timestamp"]).sort_values("timestamp")
-    # Conformance (Cleanup 16-A): shared date-filter convention (F9) — a
-    # date-only end boundary is inclusive of the full day.
-    df = contract.apply_date_filter(df, start=start, end=end)
-    return df.reset_index(drop=True)
+    df = ohlcv_store.read_frame(entry, start=start, end=end)
+    return df if not df.empty else None
 
 
 def _is_finer(candidate: str, base: str) -> bool:
@@ -76,6 +125,8 @@ def _load_intrabar_data(
     modeling_resolution: str,
     start: str,
     end: str,
+    *,
+    data_source: str = "",
 ) -> pd.DataFrame | None:
     # Conformance (Cleanup 16-A, F8): resolve the spelling through the shared
     # resolver so native and vectorbt always agree on which intrabar frame a
@@ -84,13 +135,18 @@ def _load_intrabar_data(
     selected = contract.resolve_intrabar_timeframe(base_timeframe, modeling_resolution)
     if not selected:
         return None
-    return _load_ohlcv(data_root, symbol, selected, start, end)
+    return load_ohlcv(data_root, symbol, selected, start, end, data_source=data_source)
 
 
 class NativeAdapter(EngineAdapter):
     @property
     def name(self) -> str:
         return "native"
+
+    def validate_config(self, config: BacktestConfig) -> list[str]:
+        errors = super().validate_config(config)
+        errors.extend(native_parameter_errors(config.parameters))
+        return errors
 
     def run(
         self,
@@ -99,6 +155,9 @@ class NativeAdapter(EngineAdapter):
         progress_callback: ProgressCallback | None = None,
     ) -> BacktestResult:
         require_generated_strategy_approval(strategy_path)
+        signal_key_errors = native_unsupported_signal_key_errors(strategy_path)
+        if signal_key_errors:
+            raise ValueError("; ".join(signal_key_errors))
 
         def emit_progress(percent: float, message: str) -> None:
             if progress_callback is None:
@@ -107,18 +166,39 @@ class NativeAdapter(EngineAdapter):
             progress_callback(round(bounded, 2), message)
 
         emit_progress(5.0, "Loading market data...")
-        strategy_module = _load_strategy_module(strategy_path)
+        strategy_module = load_strategy_module(strategy_path)
         if not hasattr(strategy_module, "generate_signals"):
             raise ValueError(f"Strategy {strategy_path} must define generate_signals")
 
         data_root = Path(config.data_dir) if config.data_dir else DATA_DIR
         resolved_parameters = resolve_strategy_parameters(strategy_path, config.parameters)
+        effective_parameters = dict(resolved_parameters)
+        if NATIVE_TRAILING_SL_PARAM not in effective_parameters:
+            signature_default = _signature_parameter_default(
+                strategy_module.generate_signals, NATIVE_TRAILING_SL_PARAM
+            )
+            if signature_default is not None:
+                effective_parameters[NATIVE_TRAILING_SL_PARAM] = signature_default
+        parameter_errors = native_parameter_errors(effective_parameters)
+        if parameter_errors:
+            raise ValueError("; ".join(parameter_errors))
 
         all_trades = []
         all_drawings: list[dict[str, Any]] = []
         used_timeframes = [config.timeframe]
         symbols_total = max(len(config.symbols), 1)
         total_loaded_bars = 0
+        symbol_closes: dict[str, pd.Series] = {}
+        # #130: the slippage model each symbol's engine resolved — recorded
+        # in run metadata regardless of which model won.
+        slippage_models: dict[str, dict[str, Any]] = {}
+        # #528: per-symbol pending-entry lifecycle counters, summed across
+        # symbols so ``result.stats`` carries them to the CLI/persisted JSON
+        # exactly like the per-engine ``TradeEngine`` result does.
+        pending_entry_orders = dict.fromkeys(
+            contract.PENDING_ENTRY_STAT_KEYS, 0
+        )
+        pending_entry_fill_bar_fallback = 0
 
         for symbol_index, symbol in enumerate(config.symbols):
             # warmup_start extends the
@@ -126,7 +206,10 @@ class NativeAdapter(EngineAdapter):
             # trading to start_date..end_date.
             warmup_raw = str(getattr(config, "warmup_start", "") or "").strip()
             load_start = warmup_raw or config.start_date
-            data = _load_ohlcv(data_root, symbol, config.timeframe, load_start, config.end_date)
+            data = load_ohlcv(
+                data_root, symbol, config.timeframe, load_start, config.end_date,
+                data_source=config.data_source or "",
+            )
             if data is None or data.empty:
                 raise RuntimeError(
                     f"No OHLCV data for {symbol}/{config.timeframe} in "
@@ -134,6 +217,9 @@ class NativeAdapter(EngineAdapter):
                     "refusing to run a silent empty backtest"
                 )
             total_loaded_bars += len(data)
+            closes = closes_from_frame(data)
+            if closes is not None:
+                symbol_closes[symbol] = closes
 
             symbol_start = 10.0 + (80.0 * symbol_index / symbols_total)
             symbol_end = 10.0 + (80.0 * (symbol_index + 1) / symbols_total)
@@ -151,11 +237,20 @@ class NativeAdapter(EngineAdapter):
                 config.modeling_resolution,
                 load_start,
                 config.end_date,
+                data_source=config.data_source or "",
             )
             if intrabar is not None and not intrabar.empty and config.modeling_resolution not in used_timeframes:
                 used_timeframes.append(config.modeling_resolution)
 
             symbol_config = config.model_copy(update={"symbols": [symbol], "parameters": resolved_parameters})
+            # #130: classify the instrument from the manifest entry so the
+            # slippage defaults apply per asset class; unclassifiable
+            # datasets record "".
+            entry = ohlcv_store.find_dataset(
+                data_root, symbol, config.timeframe,
+                data_source=config.data_source or "",
+            )
+            asset_class = entry.asset_class if entry is not None else ""
             engine = TradeEngine(
                 symbol_config,
                 symbol=symbol,
@@ -163,8 +258,66 @@ class NativeAdapter(EngineAdapter):
                 progress_callback=progress_callback,
                 progress_start=symbol_start,
                 progress_end=symbol_end,
+                asset_class=asset_class,
             )
             symbol_result = engine.run(data, strategy_module.generate_signals)
+            # #472: the fill basis is a property of the DATA, not the
+            # slippage model — on a two-sided frame buys fill at the ask and
+            # SHORT stops/TPs trigger on the ask whatever the resolved model
+            # is, so "bid_ask" whenever the frame carries usable ask quote
+            # columns (an ``ask_volume`` column or an all-NaN ask column
+            # does not make the fills two-sided). The model only adds its
+            # own cost on top (fixed bps) or stands down (bar spread: the
+            # quoted spread is already inside the fill).
+            has_two_sided = frame_has_ask_side(data)
+            price_basis = "bid_ask" if has_two_sided else "single_price"
+            slippage_models[symbol] = {
+                **engine.slippage_model.describe(),
+                "price_basis": price_basis,
+            }
+
+            symbol_stats = symbol_result.stats or {}
+            symbol_pending = (
+                symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
+            )
+            unexpected = set(symbol_pending) - set(pending_entry_orders)
+            if unexpected:
+                # A lifecycle outcome the summed key set does not know
+                # (e.g. a future "replaced") must not vanish silently —
+                # single-engine runs would report it, multi-symbol runs
+                # would drop it.
+                logger.warning(
+                    "pending_entry_orders: dropping unlisted stat keys %s "
+                    "for %s (add them to contract.PENDING_ENTRY_STAT_KEYS)",
+                    sorted(unexpected),
+                    symbol,
+                )
+            for key in pending_entry_orders:
+                raw = symbol_pending.get(key, 0)
+                try:
+                    pending_entry_orders[key] += int(raw or 0)
+                except (TypeError, ValueError, OverflowError):
+                    # A non-numeric stat (NaN, mapping, …) must not crash
+                    # the multi-symbol run — count it as 0 and say so.
+                    logger.warning(
+                        "pending_entry_orders: dropping non-numeric stat "
+                        "%s=%r for %s",
+                        key,
+                        raw,
+                        symbol,
+                    )
+            raw_fallback = symbol_stats.get(
+                contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY, 0
+            )
+            try:
+                pending_entry_fill_bar_fallback += int(raw_fallback or 0)
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(
+                    "pending_entry_fill_bar_fallback: dropping "
+                    "non-numeric stat %r for %s",
+                    raw_fallback,
+                    symbol,
+                )
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
@@ -187,53 +340,43 @@ class NativeAdapter(EngineAdapter):
         # 1; the replay re-scales quantities chronologically from shared
         # equity (position size is linear in equity). Single-symbol runs keep
         # the legacy path bit-identical (no replay).
-        # Realized-PnL portfolio curve over EXIT time (Cleanup 16-D1, F5):
-        # per-symbol engines each compound sizing from full capital; a
-        # portfolio curve must not sum those per-symbol equities (it would
-        # multiply capital by the symbol count). The aggregate curve replays
-        # closed PnL once per portfolio, credited at exit — documented in the
-        # cross-engine contract.
-        equity_curve: list[EquityPoint] = [
-            EquityPoint(
-                time=f"{config.start_date}T00:00:00+00:00"
-                if len(config.start_date) == 10
-                else config.start_date,
-                equity=round(config.initial_capital, 2),
-            )
-        ]
+        # Reporting equity is MARK-TO-MARKET (portfolio, one observation per
+        # bar): drawdown / Sharpe / volatility must see the paper drawdown of
+        # open positions. Sizing is unaffected - it stays on realized cash
+        # (``TradeEngine._sizing_equity``). Per-symbol engines each compound
+        # sizing from full capital, so the portfolio curve is rebuilt once from
+        # the (shared-equity-replayed) trades rather than summing per-symbol
+        # equities, which would multiply capital by the symbol count.
+        curve_start = (
+            f"{config.start_date}T00:00:00+00:00"
+            if len(config.start_date) == 10
+            else config.start_date
+        )
         shared_summary: dict[str, Any] = {}
         if len(config.symbols) > 1 and all_trades:
             from runner.engines._shared import replay_shared_equity
 
-            all_trades, replayed_curve, shared_summary = replay_shared_equity(
+            all_trades, _, shared_summary = replay_shared_equity(
                 all_trades,
                 config.initial_capital,
-                start_time=equity_curve[0].time,
+                start_time=curve_start,
             )
             all_trades.sort(key=lambda trade: (trade.entry_time, trade.id))
             for index, trade in enumerate(all_trades, start=1):
                 trade.id = index
-            equity_curve = replayed_curve
-        else:
-            running = config.initial_capital
-            for trade in sorted(all_trades, key=lambda item: item.last_exit_time):
-                running += (
-                    float(trade.net_pnl)
-                    if trade.net_pnl is not None
-                    else float(trade.pnl) - float(trade.fees or 0.0)
-                )
-                point = EquityPoint(time=trade.last_exit_time, equity=round(running, 2))
-                if equity_curve[-1].time == point.time:
-                    equity_curve[-1] = point
-                else:
-                    equity_curve.append(point)
+        equity_curve, unmarked_symbols = build_mark_to_market_curve(
+            all_trades,
+            symbol_closes,
+            config.initial_capital,
+            start_time=curve_start,
+        )
         emit_progress(90.0, "Calculating statistics...")
 
         now = datetime.now(timezone.utc)
         duration_days = 0
         try:
             duration_days = (date.fromisoformat(config.end_date) - date.fromisoformat(config.start_date)).days
-        except Exception:
+        except Exception:  # except-kind: best-effort - bad dates yield duration_days=0
             duration_days = 0
 
         strategy_name = config.strategy_name
@@ -257,6 +400,11 @@ class NativeAdapter(EngineAdapter):
                 # A-M4 (D5): shared-equity replay summary for multi-symbol
                 # runs (empty for single-symbol legacy path).
                 "shared_equity": shared_summary,
+                **describe_basis(unmarked_symbols),
+                # #130: mandatory slippage-model record — which model each
+                # symbol's fills were priced with (or the explicit "none"
+                # parity opt-out / unclassified outcome).
+                "slippage": {"models": slippage_models},
             },
             initial_capital=config.initial_capital,
             risk_per_trade_pct=config.risk_per_trade_pct,
@@ -270,9 +418,18 @@ class NativeAdapter(EngineAdapter):
             parameters=resolved_parameters,
         )
 
-        return BacktestResult(
+        result = BacktestResult(
             meta=meta,
             trades=all_trades,
             equity_curve=equity_curve,
             drawings=all_drawings,
         )
+        # #528: the contract publishes pending-entry lifecycle counts on
+        # ``result.stats`` — the per-symbol engines compute them, the
+        # adapter sums them here so grid/matrix/optimizer/CLI consumers see
+        # the same keys a direct ``TradeEngine`` run reports.
+        result.stats[contract.PENDING_ENTRY_ORDERS_KEY] = pending_entry_orders
+        result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
+            pending_entry_fill_bar_fallback
+        )
+        return result

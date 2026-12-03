@@ -25,54 +25,22 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from risk.signal_levels import (
+    SL_METADATA_KEYS,
+    TP_METADATA_KEYS,
+    resolve_signal_level,
+)
 from shared.models import LiveSignal
-
-
-def _to_float(value: Any, *, default: float) -> float:
-    if value is None:
-        return float(default)
-    if isinstance(value, bool):
-        raise ValueError("numeric value must not be boolean")
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"Invalid numeric value: {value!r}") from exc
-    if not math.isfinite(parsed):
-        raise ValueError(f"Numeric value must be finite: {value!r}")
-    return parsed
-
-
-def _to_optional_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    return _to_float(value, default=0.0)
-
-
-#: Single source precedence for live trade levels (C1: mixed sources sized
-#: wrong distances). Entry falls back to theoretical_price; SL/TP accept the
-#: same alias keys the daemon resolves (stop_loss/sl_price/stop_price/
-#: resolved_stop_loss, take_profit/tp_price) — never bare theoretical math.
-_LIVE_SL_KEYS = ("stop_loss", "sl_price", "stop_price", "resolved_stop_loss")
-_LIVE_TP_KEYS = ("take_profit", "tp_price")
-
-
-def _first_metadata_float(metadata: dict[str, Any], keys: tuple[str, ...]) -> float | None:
-    for key in keys:
-        try:
-            value = _to_optional_float(metadata.get(key))
-        except ValueError as exc:
-            raise ValueError(f"{key}: {exc}") from exc
-        if value is not None:
-            return value
-    return None
+from shared.money import is_bool_value, parse_money, parse_optional
 
 
 def resolve_live_levels(signal: LiveSignal) -> tuple[float, float | None, float | None]:
     """Resolve (entry, stop, take) for a live signal under one precedence.
 
     Entry: metadata entry_price, else theoretical_price. SL/TP: metadata
-    aliases only, first present non-None alias wins. One function so every
-    sizing path geometry-matches (#125 maintainer decision).
+    aliases only, first present alias wins. The alias allowlist itself lives in
+    :mod:`risk.signal_levels`; one function so every sizing path
+    geometry-matches (#125 maintainer decision).
 
     A missing stop or take profit resolves to ``None``; what a caller does with
     that is its policy (the risk engine may resolve a fallback stop, the daemon
@@ -81,16 +49,23 @@ def resolve_live_levels(signal: LiveSignal) -> tuple[float, float | None, float 
     """
     metadata = signal.metadata or {}
     try:
-        entry = _to_float(
-            metadata["entry_price"] if "entry_price" in metadata else signal.theoretical_price,
-            default=float(signal.theoretical_price),
+        entry = parse_optional(
+            metadata["entry_price"] if "entry_price" in metadata else signal.theoretical_price
         )
+        if entry is None:
+            entry = parse_money(signal.theoretical_price)
     except ValueError as exc:
         raise ValueError(f"entry_price: {exc}") from exc
     if entry <= 0:
         raise ValueError("entry_price must be > 0")
-    stop = _first_metadata_float(metadata, _LIVE_SL_KEYS)
-    take = _first_metadata_float(metadata, _LIVE_TP_KEYS)
+    # Money parsing is LOAD-BEARING here and must stay strict: the risk
+    # engine divides the risk budget by |entry - stop|, so a boolean, a
+    # non-finite or a non-numeric stop must be a refusal, never a level the
+    # sizing arithmetic walks past. The alias allowlist and its strictness
+    # live in risk.signal_levels (G19; the lenient mode was removed by the
+    # maintainer decision of 2026-11-29 — a boolean is never a price).
+    stop = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+    take = resolve_signal_level(metadata, TP_METADATA_KEYS).price
     if stop is not None and stop <= 0:
         raise ValueError("stop_loss must be > 0")
     if take is not None and take <= 0:
@@ -115,7 +90,7 @@ def _gate_setting(settings: Mapping[str, Any], key: str, default: float) -> floa
     if key not in settings:
         return default
     raw = settings[key]
-    if raw is None or isinstance(raw, bool):
+    if raw is None or is_bool_value(raw):
         raise ValueError(f"{key} must be a number, got {raw!r}")
     try:
         value = float(raw)
@@ -178,9 +153,9 @@ def entry_deviation_sl_fraction(
     """
     if action not in {"buy", "sell"}:
         raise ValueError(f"Unsupported action for entry deviation: {action!r}")
-    entry = _to_float(entry_price, default=0.0)
-    stop = _to_float(stop_loss, default=0.0)
-    quote = _to_float(quote_price, default=0.0)
+    entry = parse_money(entry_price)
+    stop = parse_money(stop_loss)
+    quote = parse_money(quote_price)
     if entry <= 0 or stop <= 0 or quote <= 0:
         raise ValueError("entry, stop and quote prices must be > 0")
     distance = entry - stop

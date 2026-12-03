@@ -13,11 +13,23 @@ This module intentionally ports the strategy's portable core:
 It does not attempt a full 1:1 reproduction of the original Pine source's
 stateful swing/BOS, MTF `request.security(...)`, session gating, or partial-exit
 management. Those differences are documented in the accompanying README.
+
+Exits (1.1.0): the Supertrend flip is a close-triggered MARKET exit with no
+explicit ``exit_price``; under the default ``signal_exit_fill="next_open"`` it
+fills at the next bar's open. Stop-loss and fixed-RRR take-profit carry their
+level in ``exit_price``, which engines honor only with
+``exit_order_type="level"`` (not emitted here): on native the protective
+``stop_loss``/``sl_price`` covers the stop, while the take-profit level is
+not enforced as a resting order. ``use_trailing_sl`` is unsupported on the
+native engine (maintainer decision 2026-11-23): native refuses a resolved
+``use_trailing_sl=true`` config before running — as well as any value that is
+not an unambiguous boolean or a known true/false token — while
+``false``/absent keeps only the initial stop protective.
 """
 
 STRATEGY_META = {
     "name": "Custom Swings + Supertrend",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "tags": {
         "type": ["trend-following"],
         "source": "Pine Script v5 — DTFX Structure Swings + Supertrend Strategie",
@@ -29,6 +41,8 @@ STRATEGY_META = {
 import numpy as np
 import pandas as pd
 
+from shared.indicators import presets
+
 
 def _coerce_bool(value):
     if isinstance(value, bool):
@@ -36,75 +50,6 @@ def _coerce_bool(value):
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return bool(value)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# INDICATOR CALCULATIONS
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _calc_atr(df: pd.DataFrame, period: int) -> np.ndarray:
-    """True Range → Wilder's ATR (equivalent to ta.atr in Pine)."""
-    high = df["high"].values
-    low = df["low"].values
-    close = df["close"].values
-
-    tr = np.zeros(len(close))
-    for i in range(1, len(close)):
-        tr[i] = max(
-            high[i] - low[i],
-            abs(high[i] - close[i - 1]),
-            abs(low[i] - close[i - 1]),
-        )
-
-    # Wilder's smoothed ATR (RMA)
-    atr = np.zeros(len(close))
-    if period < len(close):
-        atr[period] = np.mean(tr[1 : period + 1])
-        alpha = 1.0 / period
-        for i in range(period + 1, len(close)):
-            atr[i] = alpha * tr[i] + (1 - alpha) * atr[i - 1]
-    return atr
-
-
-def _calc_supertrend(
-    df: pd.DataFrame, atr_arr: np.ndarray, multiplier: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Supertrend — mirrors Pine Script logic exactly.
-
-    Returns:
-        trend  : +1 (UP) or -1 (DOWN)
-        up_band: lower support band (used as Long stop)
-        dn_band: upper resistance band (used as Short stop)
-    """
-    high = df["high"].values
-    low = df["low"].values
-    close = df["close"].values
-    src = (high + low) / 2.0  # hl2
-
-    n = len(close)
-    up_band = np.zeros(n)
-    dn_band = np.zeros(n)
-    trend = np.ones(n, dtype=int)
-
-    for i in range(1, n):
-        up_raw = src[i] - multiplier * atr_arr[i]
-        dn_raw = src[i] + multiplier * atr_arr[i]
-
-        # up band: only rises (when in uptrend)
-        up_band[i] = max(up_raw, up_band[i - 1]) if close[i - 1] > up_band[i - 1] else up_raw
-        # dn band: only falls (when in downtrend)
-        dn_band[i] = min(dn_raw, dn_band[i - 1]) if close[i - 1] < dn_band[i - 1] else dn_raw
-
-        # trend flip logic
-        if trend[i - 1] == -1 and close[i] > dn_band[i - 1]:
-            trend[i] = 1
-        elif trend[i - 1] == 1 and close[i] < up_band[i - 1]:
-            trend[i] = -1
-        else:
-            trend[i] = trend[i - 1]
-
-    return trend, up_band, dn_band
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -180,6 +125,15 @@ def generate_signals(
         use_trailing_sl = _coerce_bool(params.get("use_trailing_sl", use_trailing_sl))
         trade_direction = str(params.get("trade_direction", trade_direction))
 
+    # The native engine calls generate_signals kwargs-style, bypassing the
+    # legacy params-dict branch above. Coerce the boolean switches
+    # unconditionally so string values from JSON/CLI params cannot stay
+    # truthy (a non-empty "false" would otherwise trail the stop).
+    ema_filter_enabled = _coerce_bool(ema_filter_enabled)
+    use_rrr = _coerce_bool(use_rrr)
+    use_breakeven = _coerce_bool(use_breakeven)
+    use_trailing_sl = _coerce_bool(use_trailing_sl)
+
     trade_direction = str(trade_direction).strip().lower()
 
     close = df["close"].values
@@ -189,11 +143,16 @@ def generate_signals(
     n = len(close)
 
     # ── Indicators ────────────────────────────────────────────────────────────
-    atr_arr = _calc_atr(df, st_period)
-    trend_arr, up_arr, dn_arr = _calc_supertrend(df, atr_arr, st_multiplier)
+    st = presets.supertrend_custom_swings(
+        df["high"], df["low"], df["close"], st_period, st_multiplier
+    )
+    trend_arr = st.trend.to_numpy(dtype=float)
+    up_arr = st.lower_band.to_numpy(dtype=float)
+    dn_arr = st.upper_band.to_numpy(dtype=float)
+    atr_arr = st.atr.to_numpy(dtype=float)
 
-    ema_fast_s = df["close"].ewm(span=ema_fast, adjust=False).mean().values
-    ema_slow_s = df["close"].ewm(span=ema_slow, adjust=False).mean().values
+    ema_fast_s = presets.ema_pine_ta(df["close"], ema_fast).to_numpy(dtype=float)
+    ema_slow_s = presets.ema_pine_ta(df["close"], ema_slow).to_numpy(dtype=float)
 
     # ── Pre-compute Supertrend flip signals ───────────────────────────────────
     buy_signal = np.zeros(n, dtype=bool)   # trend flips UP
@@ -309,11 +268,12 @@ def generate_signals(
                     exit_price_arr[i] = round(ep_exit, 6)
 
                 # Check Supertrend flip to DOWN
+                # Close-triggered MARKET exit: no explicit exit_price (it fills
+                # at the next bar's open under next_open; a price equal to this
+                # bar's close would contradict that fill).
                 elif sell_signal[i]:
                     exited = True
-                    ep_exit = close[i]
                     reason = "supertrend_flip"
-                    exit_price_arr[i] = round(ep_exit, 6)
 
                 # Update current stop
                 current_sl = sl
@@ -351,11 +311,10 @@ def generate_signals(
                     exit_price_arr[i] = round(ep_exit, 6)
 
                 # Check Supertrend flip to UP
+                # Close-triggered MARKET exit: no explicit exit_price (see LONG).
                 elif buy_signal[i]:
                     exited = True
-                    ep_exit = close[i]
                     reason = "supertrend_flip"
-                    exit_price_arr[i] = round(ep_exit, 6)
 
                 # Update current stop
                 current_sl = sl

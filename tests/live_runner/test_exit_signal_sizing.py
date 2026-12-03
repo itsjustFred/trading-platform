@@ -28,6 +28,7 @@ import pytest
 from live_runner.base_adapter import LivePipValue
 from risk import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _instruction(fraction: float = 1.0, side: str | None = None):
@@ -192,6 +193,7 @@ def _save_signal_with_fill(database, *, deployment_id, symbol, action, qty):
             broker_order_id=f"order-{uuid.uuid4().hex[:8]}",
         )
     )
+    return signal_id
 
 
 def test_ledger_nets_only_this_deployments_fills(isolated_db) -> None:
@@ -229,10 +231,7 @@ def test_ledger_reports_a_short_as_negative(isolated_db) -> None:
 # ─── Through the daemon ──────────────────────────────────────────────────────
 
 
-def _deployment(*, allow_short: bool = False, processor: str | None = None) -> LiveDeploymentConfig:
-    signal_config: dict[str, object] = {"channel_id": "100000000000000121"}
-    if processor:
-        signal_config["signal_processor"] = processor
+def _deployment(*, allow_short: bool = False) -> LiveDeploymentConfig:
     return LiveDeploymentConfig(
         id=str(uuid.uuid4()),
         strategy_name="discord::121",
@@ -240,9 +239,9 @@ def _deployment(*, allow_short: bool = False, processor: str | None = None) -> L
         symbols=["AAPL"],
         timeframe="1h",
         status="ACTIVE",
-        signal_source="discord",
-        signal_source_type="discord",
-        signal_config=signal_config,
+        signal_source="internal",
+        signal_source_type="internal",
+        signal_config={},
         settings={"allow_short": allow_short},
     )
 
@@ -272,8 +271,9 @@ def _exit_trade_signal(*, fraction: float = 1.0, side: str | None = "long") -> T
     )
 
 
-class _Adapter:
+class _Adapter(FakeLiveAdapter):
     def __init__(self, positions):
+        super().__init__()
         self.positions = positions
         self.submitted: list[tuple[LiveSignal, float]] = []
 
@@ -282,6 +282,12 @@ class _Adapter:
 
     async def get_balance(self):
         return 100_000.0, 100_000.0
+
+    async def get_equity(self):
+        return 100_000.0
+
+    async def get_used_margin(self):
+        return 0.0
 
     async def get_pip_value(self, symbol):
         # Entries fail closed without a broker pip value (#146).
@@ -348,21 +354,21 @@ def _patch_ledger(
 
 def test_exit_signal_is_exit_only_even_when_shorting_is_allowed() -> None:
     """On a long+short deployment a plain sell is a real short. An exit is not."""
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
-    live = _trade_signal_to_live_signal(_exit_trade_signal(), _deployment(allow_short=True))
+    live = trade_signal_to_live_signal(_exit_trade_signal(), _deployment(allow_short=True))
     assert live.metadata["exit_only"] is True
     assert live.metadata["risk_sizing_mode"] == "exit_only"
     assert live.metadata["signal_intent"] == "exit"
 
 
 def test_prepare_sizes_an_exit_from_the_own_ledger(monkeypatch) -> None:
-    from live_runner.daemon import _trade_signal_to_live_signal, prepare_order_with_risk
+    from live_runner.daemon import prepare_order_with_risk, trade_signal_to_live_signal
 
     deployment = _deployment(allow_short=True)
     calls = _patch_ledger(monkeypatch, deployment, 10.0, others={_OTHER: 15.0})
     adapter = _Adapter([{"symbol": "AAPL", "qty": 25.0}])
-    live = _trade_signal_to_live_signal(_exit_trade_signal(), deployment)
+    live = trade_signal_to_live_signal(_exit_trade_signal(), deployment)
 
     prepared, qty = asyncio.run(prepare_order_with_risk(adapter, deployment, live))
 
@@ -386,8 +392,8 @@ def test_exit_drops_spoofed_entry_gate_fields(monkeypatch) -> None:
     """
     from live_runner.daemon import (
         _ENTRY_QUOTE_METADATA_KEYS,
-        _trade_signal_to_live_signal,
         prepare_order_with_risk,
+        trade_signal_to_live_signal,
     )
 
     deployment = _deployment(allow_short=True)
@@ -398,7 +404,7 @@ def test_exit_drops_spoofed_entry_gate_fields(monkeypatch) -> None:
     trade_signal = dataclasses.replace(
         trade_signal, metadata={**trade_signal.metadata, **spoofed}
     )
-    live = _trade_signal_to_live_signal(trade_signal, deployment)
+    live = trade_signal_to_live_signal(trade_signal, deployment)
     assert all(live.metadata.get(key) == "spoofed" for key in _ENTRY_QUOTE_METADATA_KEYS)
 
     prepared, qty = asyncio.run(prepare_order_with_risk(adapter, deployment, live))
@@ -409,12 +415,12 @@ def test_exit_drops_spoofed_entry_gate_fields(monkeypatch) -> None:
 
 
 def test_prepare_takes_the_close_side_from_the_position(monkeypatch) -> None:
-    from live_runner.daemon import _trade_signal_to_live_signal, prepare_order_with_risk
+    from live_runner.daemon import prepare_order_with_risk, trade_signal_to_live_signal
 
     deployment = _deployment(allow_short=True)
     _patch_ledger(monkeypatch, deployment, -4.0)
     adapter = _Adapter([{"symbol": "AAPL", "qty": -4.0}])
-    live = _trade_signal_to_live_signal(_exit_trade_signal(side=None), deployment)
+    live = trade_signal_to_live_signal(_exit_trade_signal(side=None), deployment)
 
     prepared, qty = asyncio.run(prepare_order_with_risk(adapter, deployment, live))
 
@@ -423,12 +429,12 @@ def test_prepare_takes_the_close_side_from_the_position(monkeypatch) -> None:
 
 
 def test_prepare_partial_exit(monkeypatch) -> None:
-    from live_runner.daemon import _trade_signal_to_live_signal, prepare_order_with_risk
+    from live_runner.daemon import prepare_order_with_risk, trade_signal_to_live_signal
 
     deployment = _deployment()
     _patch_ledger(monkeypatch, deployment, 10.0)
     adapter = _Adapter([{"symbol": "AAPL", "qty": 10.0}])
-    live = _trade_signal_to_live_signal(_exit_trade_signal(fraction=0.5), deployment)
+    live = trade_signal_to_live_signal(_exit_trade_signal(fraction=0.5), deployment)
 
     _prepared, qty = asyncio.run(prepare_order_with_risk(adapter, deployment, live))
 
@@ -438,33 +444,425 @@ def test_prepare_partial_exit(monkeypatch) -> None:
 def _run_submit(adapter, deployment, trade_signal) -> None:
     import live_runner.daemon as daemon
 
-    async def _no_wait(_signal, _timeframe):
-        return None
-
-    original_wait = daemon.wait_for_candle_close
-    original_active = daemon._deployment_is_currently_active
     original_claim = daemon.claim_live_deployment_submission
     original_release = daemon.release_live_deployment_submission
-    daemon.wait_for_candle_close = _no_wait
-    daemon._deployment_is_currently_active = lambda _deployment: True
     daemon.claim_live_deployment_submission = lambda *_a, **_k: True
     daemon.release_live_deployment_submission = lambda *_a, **_k: True
     try:
         asyncio.run(
-            daemon._submit_normalized_discord_signal(
-                deployment.account_id,
-                adapter,
-                deployment,
-                trade_signal,
-                signal_timeframe="1h",
-                wait_enabled=False,
-            )
+            daemon._submit_internal_strategy_signal(adapter, deployment, trade_signal)
         )
     finally:
-        daemon.wait_for_candle_close = original_wait
-        daemon._deployment_is_currently_active = original_active
         daemon.claim_live_deployment_submission = original_claim
         daemon.release_live_deployment_submission = original_release
+
+
+def _run_internal_submit(adapter, deployment, trade_signal) -> str:
+    """Drive the real chokepoint for an internal-runner signal and return
+    its ``SUBMIT_OUTCOME_*`` — the outcome contract the runner escalates on
+    (#360). Only the claim/active seams are stubbed, exactly like
+    ``_run_submit``; prepare, sizing and submission are the production path.
+    """
+    import live_runner.daemon as daemon
+
+    original_claim = daemon.claim_live_deployment_submission
+    original_release = daemon.release_live_deployment_submission
+    daemon.claim_live_deployment_submission = lambda *_a, **_k: True
+    daemon.release_live_deployment_submission = lambda *_a, **_k: True
+    try:
+        return asyncio.run(
+            daemon._submit_internal_strategy_signal(adapter, deployment, trade_signal)
+        )
+    finally:
+        daemon.claim_live_deployment_submission = original_claim
+        daemon.release_live_deployment_submission = original_release
+
+
+def _internal_exit_trade_signal() -> TradeSignal:
+    return TradeSignal(
+        action="sell",
+        symbol="AAPL",
+        entry_price=100.0,
+        stop_loss=None,
+        take_profit=None,
+        timeframe="1h",
+        metadata={
+            "source": "internal",
+            "signal_intent": "exit",
+            "exit_only": True,
+            "risk_sizing_mode": "exit_only",
+            "exit_fraction": 1.0,
+            "idempotency_key": "b" * 32,
+        },
+    )
+
+
+def test_internal_submit_reports_ignored_for_nothing_to_exit(monkeypatch) -> None:
+    """Real chokepoint: an exit with no position returns ``ignored`` — a
+    clean no-op the runner must not count as a failure."""
+    deployment = _deployment()
+    _patch_ledger(monkeypatch, deployment, 0.0)
+    adapter = _Adapter([])
+
+    outcome = _run_internal_submit(adapter, deployment, _internal_exit_trade_signal())
+
+    assert outcome == "ignored"
+    assert adapter.submitted == []
+
+
+def test_internal_submit_reports_refused_for_short_on_long_only(
+    monkeypatch,
+) -> None:
+    """Real chokepoint: the pre-chokepoint short gate reports ``refused`` —
+    a normal outcome the runner counts toward escalation, not an exception."""
+    deployment = _deployment()  # allow_short=False
+    _patch_ledger(monkeypatch, deployment, 0.0)
+    adapter = _Adapter([])
+    signal = TradeSignal(
+        action="sell",
+        symbol="AAPL",
+        entry_price=100.0,
+        stop_loss=95.0,
+        take_profit=110.0,
+        timeframe="1h",
+        metadata={
+            "source": "internal",
+            "internal_direction": "SHORT",
+            "idempotency_key": "c" * 32,
+        },
+    )
+
+    outcome = _run_internal_submit(adapter, deployment, signal)
+
+    assert outcome == "refused"
+    assert adapter.submitted == []
+
+
+def test_internal_submit_reports_submitted_end_to_end(monkeypatch) -> None:
+    """Real chokepoint: a well-formed internal entry reaches the broker and
+    reports ``submitted`."""
+    deployment = _deployment()
+    _patch_ledger(monkeypatch, deployment, 0.0)
+    adapter = _Adapter([])
+    # Demo/paper skips the promotion gate; the point here is the outcome
+    # contract, not promotion (covered by the promotion tests).
+    adapter.demo = True
+
+    async def _quote(_symbol: str):
+        from live_runner.base_adapter import LiveQuote
+
+        return LiveQuote(
+            bid=100.0,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+
+    # Entries need a fresh broker quote for the #125 deviation gate.
+    adapter.get_quote = _quote
+    signal = TradeSignal(
+        action="buy",
+        symbol="AAPL",
+        entry_price=100.0,
+        stop_loss=95.0,
+        take_profit=110.0,
+        timeframe="1h",
+        metadata={
+            "source": "internal",
+            "internal_direction": "LONG",
+            "idempotency_key": "d" * 32,
+        },
+    )
+
+    outcome = _run_internal_submit(adapter, deployment, signal)
+
+    assert outcome == "submitted"
+    assert len(adapter.submitted) == 1
+
+
+def _submit_raising(adapter, exc: BaseException):
+    """An ``submit_order`` that records the call then raises ``exc``."""
+
+    async def _submit(signal, *, qty=None):
+        adapter.submitted.append((signal, qty))
+        raise exc
+
+    return _submit
+
+
+def _run_internal_submit_with_lease(adapter, deployment, trade_signal):
+    """``_run_internal_submit`` that also reports the released lease tokens."""
+    import live_runner.daemon as daemon
+
+    original_claim = daemon.claim_live_deployment_submission
+    original_release = daemon.release_live_deployment_submission
+    released: list[str] = []
+    daemon.claim_live_deployment_submission = lambda *_a, **_k: True
+    daemon.release_live_deployment_submission = lambda token, *_a, **_k: (
+        released.append(str(token)) or True
+    )
+    try:
+        outcome = asyncio.run(
+            daemon._submit_internal_strategy_signal(adapter, deployment, trade_signal)
+        )
+    finally:
+        daemon.claim_live_deployment_submission = original_claim
+        daemon.release_live_deployment_submission = original_release
+    return outcome, released
+
+
+def _internal_entry_trade_signal() -> TradeSignal:
+    return TradeSignal(
+        action="buy",
+        symbol="AAPL",
+        entry_price=100.0,
+        stop_loss=95.0,
+        take_profit=110.0,
+        timeframe="1h",
+        metadata={
+            "source": "internal",
+            "internal_direction": "LONG",
+            "idempotency_key": "e" * 32,
+        },
+    )
+
+
+def _entry_ready_adapter(positions) -> _Adapter:
+    adapter = _Adapter(positions)
+    adapter.demo = True  # skip the promotion gate; the outcome contract is the point
+
+    async def _quote(_symbol: str):
+        from live_runner.base_adapter import LiveQuote
+
+        return LiveQuote(
+            bid=100.0,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+
+    adapter.get_quote = _quote
+    return adapter
+
+
+def _discord_entry_trade_signal() -> TradeSignal:
+    return TradeSignal(
+        action="buy",
+        symbol="AAPL",
+        entry_price=100.0,
+        stop_loss=95.0,
+        take_profit=110.0,
+        timeframe="1h",
+        metadata={
+            "source": "discord",
+            "discord_channel_id": "100000000000000121",
+            "discord_message_id": "900000000000000124",
+            "discord_author_id": "bot-121",
+            "received_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+class _DecisionArchive:
+    def __init__(self) -> None:
+        self.records: list[dict] = []
+
+    def record(self, record: dict) -> None:
+        self.records.append(record)
+
+
+def test_broker_rejected_entry_is_refused_and_the_lease_is_released(
+    monkeypatch, caplog
+) -> None:
+    """cTrader's correlated order-error event is a definitive refusal: the
+    submission lease is released and the signal is refused, not held for
+    reconciliation as an unknown outcome."""
+    deployment = _deployment()
+    _patch_ledger(monkeypatch, deployment, 0.0)
+    adapter = _entry_ready_adapter([])
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter.submit_order = _submit_raising(
+        adapter,
+        BrokerOrderRejectedError(
+            "Order rejected (INVALID_REQUEST): SL/TP have to be positive",
+            error_code="INVALID_REQUEST",
+        ),
+    )
+
+    with caplog.at_level(logging.INFO):
+        outcome, released = _run_internal_submit_with_lease(
+            adapter, deployment, _internal_entry_trade_signal()
+        )
+
+    assert outcome == "refused"
+    assert len(released) == 1
+    assert len(adapter.submitted) == 1
+    warnings = _records_at(
+        caplog, logging.WARNING, "Internal strategy signal was rejected by the broker"
+    )
+    assert warnings
+    assert not _records_at(caplog, logging.ERROR, "unknown outcome")
+
+
+def test_broker_rejected_exit_is_refused_and_the_lease_is_released(
+    monkeypatch, caplog
+) -> None:
+    deployment = _deployment()
+    _patch_ledger(monkeypatch, deployment, 10.0)
+    adapter = _Adapter([{"symbol": "AAPL", "qty": 10.0}])
+    from live_runner.base_adapter import BrokerOrderRejectedError
+
+    adapter.submit_order = _submit_raising(
+        adapter,
+        BrokerOrderRejectedError(
+            "Order rejected (INVALID_REQUEST): SL/TP have to be positive",
+            error_code="INVALID_REQUEST",
+        ),
+    )
+
+    with caplog.at_level(logging.INFO):
+        outcome, released = _run_internal_submit_with_lease(
+            adapter, deployment, _internal_exit_trade_signal()
+        )
+
+    assert outcome == "refused"
+    assert len(released) == 1
+    assert len(adapter.submitted) == 1
+    assert _records_at(
+        caplog, logging.ERROR, "Exit signal was rejected by the broker"
+    )
+    assert not _records_at(caplog, logging.ERROR, "unknown outcome")
+
+
+def test_a_submit_timeout_stays_an_unknown_outcome(monkeypatch, caplog) -> None:
+    """A lost response may still have opened the order: the lease must NOT be
+    released and the outcome stays unknown."""
+    deployment = _deployment()
+    _patch_ledger(monkeypatch, deployment, 0.0)
+    adapter = _entry_ready_adapter([])
+    adapter.submit_order = _submit_raising(adapter, TimeoutError("no response within 20s"))
+
+    with caplog.at_level(logging.INFO):
+        outcome, released = _run_internal_submit_with_lease(
+            adapter, deployment, _internal_entry_trade_signal()
+        )
+
+    assert outcome == "unknown"
+    assert released == []
+    unknown_logs = _records_at(caplog, logging.ERROR, "unknown outcome")
+    assert unknown_logs
+    assert any(
+        record.getMessage().startswith(
+            "Internal strategy signal submission failed with an unknown outcome"
+        )
+        for record in unknown_logs
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_exit", "broker_rejected", "expected_reason"),
+    [
+        (False, True, "broker_rejected"),
+        (True, True, "exit_broker_rejected"),
+        (False, False, "broker_refused_pre_request"),
+        (True, False, "exit_refused_pre_request"),
+    ],
+    ids=[
+        "broker-rejected-entry",
+        "broker-rejected-exit",
+        "pre-request-entry",
+        "pre-request-exit",
+    ],
+)
+def test_claim_submit_records_the_decision_reason_for_definitive_refusals(
+    monkeypatch, is_exit: bool, broker_rejected: bool, expected_reason: str
+) -> None:
+    """The archived decision reason distinguishes broker refusals from
+    pre-request refusals, for entries and exits alike."""
+    import live_runner.daemon as daemon
+    from live_runner.base_adapter import BrokerOrderRejectedError, order_not_submitted
+    from live_runner.signal_archive import SignalDecisionRecorder
+
+    deployment = _deployment()
+    trade_signal = _exit_trade_signal() if is_exit else _discord_entry_trade_signal()
+    live_signal = daemon.trade_signal_to_live_signal(trade_signal, deployment)
+    adapter = _Adapter([])
+    if broker_rejected:
+        adapter.submit_order = _submit_raising(
+            adapter,
+            BrokerOrderRejectedError(
+                "Order rejected (INVALID_REQUEST): SL/TP have to be positive",
+                error_code="INVALID_REQUEST",
+            ),
+        )
+    else:
+
+        async def _refuse_pre_request(signal, *, qty=None):
+            adapter.submitted.append((signal, qty))
+            with order_not_submitted():
+                raise ValueError("refused before the broker request")
+
+        adapter.submit_order = _refuse_pre_request
+
+    archive = _DecisionArchive()
+    decision = SignalDecisionRecorder(
+        trade_signal=trade_signal,
+        account_id=deployment.account_id,
+        deployment=deployment,
+        archive=archive,
+    )
+    released: list[str] = []
+
+    async def _caps(_adapter, _deployment, _signal, *, qty, risk_config):
+        return qty
+
+    async def _no_halt(*_args, **_kwargs):
+        return None
+
+    async def _persist(*_args, **_kwargs):
+        return None
+
+    async def _renew(_token):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(daemon, "claim_live_deployment_submission", lambda *a, **k: True)
+    monkeypatch.setattr(
+        daemon,
+        "release_live_deployment_submission",
+        lambda token, *_a, **_k: released.append(str(token)) or True,
+    )
+    monkeypatch.setattr(daemon, "refuse_entry_while_halted", _no_halt)
+    monkeypatch.setattr(daemon, "_risk_config_for_deployment", lambda _d: None)
+    monkeypatch.setattr(daemon, "enforce_pre_submit_caps", _caps)
+    monkeypatch.setattr(daemon, "_persist_submission_rejection", _persist)
+    monkeypatch.setattr(daemon, "_renew_submission_claim_until_cancelled", _renew)
+
+    outcome = asyncio.run(
+        daemon._claim_and_submit_prepared_signal(
+            deployment.account_id,
+            adapter,
+            deployment,
+            trade_signal,
+            live_signal,
+            live_signal,
+            1.0,
+            is_exit=is_exit,
+            decision=decision,
+            source_label="Discord",
+        )
+    )
+
+    assert outcome == "refused"
+    assert len(released) == 1
+    assert len(adapter.submitted) == 1
+    assert len(archive.records) == 1
+    record = archive.records[0]
+    assert record["type"] == "discord_signal_decision"
+    assert record["outcome"] == "refused"
+    assert record["reason"] == expected_reason
 
 
 def test_exit_without_a_position_is_ignored_and_logged(monkeypatch, caplog) -> None:
@@ -491,60 +889,6 @@ def test_exit_with_a_position_is_submitted_as_exit_only(monkeypatch) -> None:
     assert signal.action == "sell"
     assert qty == pytest.approx(10.0)
     assert signal.metadata["risk_sizing_mode"] == "exit_only"
-
-
-def test_exit_bypasses_the_entry_signal_processor(monkeypatch) -> None:
-    """Nitro's processor is BUY-only and needs market data: running an exit
-    through it would silently drop every close on a Nitro deployment."""
-    import live_runner.daemon as daemon
-
-    def _processor_must_not_run(*_args, **_kwargs):
-        raise AssertionError("an exit must not be run through an entry processor")
-
-    monkeypatch.setattr(daemon, "get_signal_processor", _processor_must_not_run)
-    deployment = _deployment(processor="nitro")
-    _patch_ledger(monkeypatch, deployment, 10.0)
-    adapter = _Adapter([{"symbol": "AAPL", "qty": 10.0}])
-
-    _run_submit(adapter, deployment, _exit_trade_signal())
-
-    assert len(adapter.submitted) == 1
-
-
-def test_parsed_exit_message_end_to_end(monkeypatch) -> None:
-    """The issue's first row, from Discord text to the broker call."""
-    from types import SimpleNamespace
-
-    from live_runner.signal_sources.discord_source import _parse_trade_signal_from_message
-
-    message = SimpleNamespace(
-        id="900000000000000122",
-        content="Exit long AAPL @ 100",
-        channel=SimpleNamespace(id="100000000000000121"),
-        author=SimpleNamespace(id="bot-121", bot=True),
-        created_at=datetime.now(timezone.utc),
-    )
-    trade_signal = _parse_trade_signal_from_message(message, default_timeframe="1h")
-    assert trade_signal is not None
-
-    deployment = _deployment(allow_short=True)
-    _patch_ledger(monkeypatch, deployment, 3.0)
-    adapter = _Adapter([{"symbol": "AAPL", "qty": 3.0}])
-
-    _run_submit(adapter, deployment, trade_signal)
-
-    assert len(adapter.submitted) == 1
-    signal, qty = adapter.submitted[0]
-    assert signal.action == "sell", "an exit of a long must sell, never buy"
-    assert qty == pytest.approx(3.0)
-
-
-# ─── Plain and momentum-reversal SELLs are exits too ─────────────────────────
-#
-# Follow-up decision on #121: *every* exit closes only the deployment's own
-# quantity, not just parsed exit/close messages. A plain SELL or a RocketFuel
-# momentum-reversal SELL on a deployment that cannot short used to flatten the
-# whole netted broker position, closing other deployments' shares with it.
 
 
 def _sell_trade_signal(**extra_metadata: object) -> TradeSignal:
@@ -718,10 +1062,10 @@ def test_a_sell_exit_of_an_own_short_buys_it_back(monkeypatch) -> None:
 
 def test_a_sell_on_a_long_and_short_deployment_is_still_an_entry() -> None:
     """Only a deployment that cannot short turns a plain SELL into an exit."""
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
     from live_runner.exit_signals import is_exit_order
 
-    live = _trade_signal_to_live_signal(
+    live = trade_signal_to_live_signal(
         _sell_trade_signal(), _deployment(allow_short=True)
     )
     assert not is_exit_order(live.action, live.metadata)
@@ -865,7 +1209,7 @@ def test_a_refused_entry_is_still_only_a_warning(monkeypatch, caplog) -> None:
 
     assert len(adapter.submitted) == 1
     assert _records_at(
-        caplog, logging.WARNING, "Discord signal was refused before the broker request"
+        caplog, logging.WARNING, "Trade signal was refused before the broker request"
     )
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
@@ -1020,18 +1364,17 @@ def test_usable_qty_tolerance_is_bounded_to_one_whole_unit() -> None:
     assert usable_qty_tolerance(100.0) == DEFAULT_QTY_TOLERANCE
 
 
-def test_exit_metadata_uses_the_shared_exit_only_constant(monkeypatch) -> None:
-    import live_runner.exit_signals as exit_signals
+def test_exit_metadata_marks_the_exit_only_risk_sizing_mode() -> None:
+    """The persisted marker value is the contract the adapters key on.
+
+    ``risk_sizing_mode == "exit_only"`` is what the broker adapters read to
+    treat the order as a close rather than an entry; the constant it is spelled
+    with is an implementation detail."""
     from live_runner.exit_signals import ExitInstruction, exit_intent_metadata
 
     assert exit_intent_metadata(ExitInstruction(fraction=1.0, position_side=None))[
         "risk_sizing_mode"
     ] == "exit_only"
-    # The persisted marker follows the constant, not a second spelling.
-    monkeypatch.setattr(exit_signals, "EXIT_ONLY_RISK_SIZING_MODE", "sentinel_mode")
-    assert exit_intent_metadata(ExitInstruction(fraction=1.0, position_side=None))[
-        "risk_sizing_mode"
-    ] == "sentinel_mode"
 
 
 def test_ledgers_must_match_broker_pure() -> None:
@@ -1204,7 +1547,16 @@ def test_no_unfilled_previous_exit_never_asks_the_broker(monkeypatch) -> None:
     assert len(adapter.submitted) == 1
 
 
-def _save_exit_signal(database, *, deployment_id, symbol, qty, filled, broker_order_id="ord"):
+def _save_exit_signal(
+    database,
+    *,
+    deployment_id,
+    symbol,
+    qty,
+    filled,
+    broker_order_id="ord",
+    metadata_extra: dict | None = None,
+):
     signal = LiveSignal(
         id=uuid.uuid4(),
         deployment_id=deployment_id,
@@ -1219,6 +1571,7 @@ def _save_exit_signal(database, *, deployment_id, symbol, qty, filled, broker_or
             "qty": qty,
             "explicit_qty": qty,
             "broker_order_id": broker_order_id,
+            **(metadata_extra or {}),
         },
     )
     signal_id, created = database.save_live_signal(signal)
@@ -1318,19 +1671,31 @@ def test_nothing_to_exit_on_a_flat_book_stays_info(monkeypatch, caplog) -> None:
         (0.125, 1.0, 0.0),
     ],
 )
-def test_round_exit_qty_down_to_step(qty, step, expected) -> None:
-    from live_runner.exit_signals import round_exit_qty_down
+def test_floor_qty_to_step_to_step(qty, step, expected) -> None:
+    from shared.lot_grid import floor_qty_to_step
 
-    assert round_exit_qty_down(qty, step) == pytest.approx(expected, abs=1e-15)
-    assert round_exit_qty_down(qty, step) <= qty + 1e-12
+    assert floor_qty_to_step(qty, step) == pytest.approx(expected, abs=1e-15)
+    assert floor_qty_to_step(qty, step) <= qty + 1e-12
 
 
 @pytest.mark.parametrize("step", [0.0, -1.0, float("nan"), float("inf")])
-def test_round_exit_qty_down_refuses_an_unusable_step(step) -> None:
-    from live_runner.exit_signals import round_exit_qty_down
+def test_floor_qty_to_step_refuses_an_unusable_step(step) -> None:
+    from shared.lot_grid import floor_qty_to_step
 
     with pytest.raises(ValueError):
-        round_exit_qty_down(1.0, step)
+        floor_qty_to_step(1.0, step)
+
+
+def test_step_noise_constant_is_pinned() -> None:
+    """The cTrader submit overshoot guard derives its allowance from
+    ``STEP_NOISE`` (2x for float margin), so widening the constant silently
+    widens that guard. Pin the value: changing it must be a deliberate,
+    reviewed edit, not drift."""
+    from decimal import Decimal
+
+    from shared.lot_grid import STEP_NOISE
+
+    assert STEP_NOISE == Decimal("1e-6")
 
 
 class _SteppedAdapter(_Adapter):
@@ -1603,23 +1968,60 @@ def test_once_the_other_deployments_exit_is_done_this_exit_is_capped_to_the_fres
     assert not _records_at(caplog, logging.WARNING, "previous exit")
 
 
-def test_the_guard_asks_for_the_account_but_not_for_this_deployment(monkeypatch) -> None:
-    import live_runner.daemon as daemon
+def test_own_working_exit_of_another_lot_is_not_a_reservation(isolated_db) -> None:
+    """Real DB end to end: this deployment's own working exit of lot A must
+    neither block nor reserve against the exit of lot B (#382).
 
+    Only *other* deployments' working exits are subtracted from the broker
+    position; the deployment's own exits are already inside its own ledger.
+    The account-level pending-exit query runs for real here, so a regression
+    that let this deployment's rows back into the reservation shows up as a
+    smaller close.
+    """
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _data_dir = isolated_db
     deployment = _deployment(allow_short=False)
-    _patch_ledger(monkeypatch, deployment, 10.0)
-    seen: list[tuple] = []
+    dep_id = str(deployment.id)
+    seed_live_deployments(
+        database, [dep_id], account_id=deployment.account_id
+    )
+    entry_a = _save_signal_with_fill(
+        database, deployment_id=dep_id, symbol="AAPL", action="buy", qty=2.0
+    )
+    entry_b = _save_signal_with_fill(
+        database, deployment_id=dep_id, symbol="AAPL", action="buy", qty=3.0
+    )
+    # This deployment's own exit of lot A: still working at the broker, and
+    # asking for more than the broker position minus lot B's residual - if it
+    # were counted as a reservation the exit of lot B would be cut to 1.
+    _save_exit_signal(
+        database,
+        deployment_id=dep_id,
+        symbol="AAPL",
+        qty=4.0,
+        filled=0.0,
+        broker_order_id="ord-own-lot-a",
+        metadata_extra={"exit_target_signal_id": entry_a},
+    )
 
-    def _account_unfilled(account_id, symbol, **kwargs):
-        seen.append((account_id, symbol, kwargs))
-        return []
+    trade_signal = dataclasses.replace(
+        _exit_trade_signal(),
+        metadata={
+            **_exit_trade_signal().metadata,
+            "exit_target_signal_id": entry_b,
+        },
+    )
+    adapter = _WorkingOrdersAdapter(
+        [{"symbol": "AAPL", "qty": 5.0}], {"ord-own-lot-a"}
+    )
 
-    monkeypatch.setattr(daemon, "list_account_unfilled_exit_orders", _account_unfilled)
-    _run_submit(_Adapter([{"symbol": "AAPL", "qty": 10.0}]), deployment, _exit_trade_signal())
+    _run_submit(adapter, deployment, trade_signal)
 
-    assert seen == [
-        (deployment.account_id, "AAPL", {"exclude_deployment_id": str(deployment.id)})
-    ]
+    assert len(adapter.submitted) == 1
+    signal, qty = adapter.submitted[0]
+    assert signal.metadata["exit_target_signal_id"] == entry_b
+    assert qty == pytest.approx(3.0)
 
 
 def test_concurrent_exits_of_two_deployments_are_sized_one_after_the_other(
@@ -1658,21 +2060,14 @@ def test_concurrent_exits_of_two_deployments_are_sized_one_after_the_other(
     async def _no_wait(_signal, _timeframe):
         return None
 
-    monkeypatch.setattr(daemon, "wait_for_candle_close", _no_wait)
-    monkeypatch.setattr(daemon, "_deployment_is_currently_active", lambda _d: True)
     monkeypatch.setattr(daemon, "claim_live_deployment_submission", lambda *_a, **_k: True)
     monkeypatch.setattr(daemon, "release_live_deployment_submission", lambda *_a, **_k: True)
 
     async def _both() -> None:
         tasks = [
             asyncio.create_task(
-                daemon._submit_normalized_discord_signal(
-                    deployment.account_id,
-                    adapter,
-                    deployment,
-                    _exit_trade_signal(),
-                    signal_timeframe="1h",
-                    wait_enabled=False,
+                daemon._submit_internal_strategy_signal(
+                    adapter, deployment, _exit_trade_signal()
                 )
             )
             for deployment in (first, second)
@@ -1791,35 +2186,79 @@ def test_the_submitted_log_records_the_order_actually_sent(monkeypatch, caplog) 
         _run_submit(adapter, deployment, _exit_trade_signal(side="short"))
 
     assert adapter.submitted[0][0].action == "buy"
-    submitted = _records_at(caplog, logging.INFO, "Discord signal submitted")
+    submitted = _records_at(caplog, logging.INFO, "Trade signal submitted")
     assert len(submitted) == 1
     assert submitted[0].data["action"] == "buy"
     assert submitted[0].data["exit"] is True
 
 
-@pytest.mark.parametrize("exit_signal", [True, False], ids=["exit", "entry"])
-def test_a_stale_exit_is_logged_at_warning_an_entry_at_info(caplog, exit_signal) -> None:
-    from datetime import datetime, timedelta, timezone
 
+
+
+def test_entries_are_skipped_while_the_reconciliation_halt_is_set(
+    monkeypatch, caplog
+) -> None:
+    """#303: the entry-only halt blocks new entries but never exits.
+
+    The halt is enforced inside the atomic submission claim
+    (``refuse_entries_halt``), so the stub mirrors that fact: entries lose the
+    claim while halted, exits are claimed normally.
+    """
     import live_runner.daemon as daemon
 
-    signal = _exit_trade_signal() if exit_signal else _sell_trade_signal()
-    stale_at = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
-    signal = dataclasses.replace(
-        signal,
-        action="sell" if exit_signal else "buy",
-        metadata={**signal.metadata, "received_at": stale_at},
-    )
+    deployment = _deployment(allow_short=True)
+    adapter = _Adapter([])
+    adapter.demo = True  # skip the promotion gate; the halt is the point
 
-    with caplog.at_level(logging.INFO):
-        prepared = asyncio.run(
-            daemon._prepare_discord_signal_for_submission(
-                "acc", _deployment(allow_short=False), signal,
-                signal_timeframe="1h", wait_enabled=False,
-            )
+    async def _quote(_symbol: str):
+        from live_runner.base_adapter import LiveQuote
+
+        return LiveQuote(
+            bid=100.0,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
         )
 
-    assert prepared is None
-    level = logging.WARNING if exit_signal else logging.INFO
-    assert _records_at(caplog, level, "stale discord signal")
-    assert not _records_at(caplog, logging.INFO if exit_signal else logging.WARNING, "stale")
+    adapter.get_quote = _quote  # entries need a fresh quote for the deviation gate
+    original_claim = daemon.claim_live_deployment_submission
+    original_release = daemon.release_live_deployment_submission
+    daemon.claim_live_deployment_submission = lambda _did, _token, **kw: not kw.get(
+        "refuse_entries_halt"
+    )
+    daemon.release_live_deployment_submission = lambda *_a, **_k: True
+    entry = TradeSignal(
+        action="buy",
+        symbol="AAPL",
+        entry_price=100.0,
+        stop_loss=95.0,
+        take_profit=110.0,
+        timeframe="1h",
+        metadata=dict(_sell_trade_signal().metadata),
+    )
+
+    try:
+        with caplog.at_level(logging.INFO):
+            asyncio.run(
+                daemon._submit_internal_strategy_signal(adapter, deployment, entry)
+            )
+
+        assert adapter.submitted == []
+        assert any(
+            "no longer ACTIVE at submission claim" in record.getMessage()
+            for record in caplog.records
+        )
+
+        # An exit on the same halted deployment still reaches the broker.
+        _patch_ledger(monkeypatch, deployment, 10.0)
+        adapter.positions = [{"symbol": "AAPL", "qty": 10.0}]
+        asyncio.run(
+            daemon._submit_internal_strategy_signal(
+                adapter, deployment, _exit_trade_signal()
+            )
+        )
+    finally:
+        daemon.claim_live_deployment_submission = original_claim
+        daemon.release_live_deployment_submission = original_release
+    assert len(adapter.submitted) == 1

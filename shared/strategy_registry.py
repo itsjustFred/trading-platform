@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,9 +18,12 @@ from typing import Any
 
 from shared.atomic_io import write_text_atomically
 from shared.models import StrategyType
+from shared.paths import PathContainmentError, safe_join
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STRATEGIES_DIR = PROJECT_ROOT / "strategies"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -39,7 +44,7 @@ class StrategyEntry:
         configured = str(self.meta.get("engine") or "").strip().lower()
         if configured:
             return configured
-        return "pynecore" if self.file_path.stem.startswith("pynecore_") else "vectorbt"
+        return "pynecore" if self.file_path.stem.startswith("pynecore_") else "native"
 
     @property
     def created_at(self) -> str:
@@ -51,13 +56,190 @@ class StrategyEntry:
             return ""
 
 
+#: Signal-dict keys no supported engine executes. Empty since #525: the
+#: native engine now honours ``entry_stop`` as a pending stop-entry level
+#: (the D2-strict vectorbt fill it replaced), so no published key is dead.
+#: ``exit_reason`` is a label the native engine replaces with its own exit
+#: reasons, not a fill-semantics input. ``atr*``-prefixed signals are NOT
+#: dead keys: the native engine sizes risk from the first ``atr*`` value on
+#: bars with no finite stop, the same rule the removed adapter applied
+#: (multiplier 1.0, sizing-only — see ``TradeEngine._atr_sizing_distance``),
+#: so they need no refusal group. The detection machinery stays: a future
+#: engine-unsupported key lands here and is refused on key presence.
+#: The name is historical — the set is engine-agnostic now that the native
+#: engine honours every formerly vectorbt-only key.
+VECTORBT_ONLY_SIGNAL_KEYS = frozenset()
+
+
+def _meta_value_node_ids(tree: ast.Module) -> set[int]:
+    """``id()`` of every ``STRATEGY_META`` value subtree root.
+
+    ``STRATEGY_META`` is configuration, not signal publication: its
+    ``parameters`` dict names tuning knobs (``atr_period``,
+    ``entry_stop_timeout``, …) that the naive key scan would misread as
+    published signal series. ``STRATEGY_META`` is the only supported
+    metadata name — ``load_strategy_meta`` reads nothing else — so a
+    strategy keeping config under another name gets no skip and its knob
+    names are scanned like any other literal (fail-loud, never silent).
+    """
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        if any(
+            isinstance(target, ast.Name) and target.id == "STRATEGY_META"
+            for target in targets
+        ) and isinstance(node.value, ast.expr):
+            ids.add(id(node.value))
+    return ids
+
+
+def _walk_signal_nodes(tree: ast.Module):
+    """Yield every node except ``STRATEGY_META`` value subtrees."""
+    skip = _meta_value_node_ids(tree)
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if id(node) in skip:
+            continue
+        yield node
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _published_signal_keys(path: Path) -> frozenset[str]:
+    """All signal-series keys a strategy file publishes, lowercased.
+
+    Publication forms: dict literal keys, subscript *writes*
+    (``indicators["entry_stop"] = ...`` — reads like ``params["x"]`` are not
+    publications), ``dict(key=...)`` keywords and ``setdefault("key", ...)``
+    positionals. ``STRATEGY_META`` subtrees are configuration, not signals.
+    Dynamic keys are undetectable statically — the scan is best-effort.
+    """
+    source = _read_source(path)
+    if source is None:
+        return frozenset()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return frozenset()
+    found: set[str] = set()
+    for node in _walk_signal_nodes(tree):
+        candidates: list[ast.expr] = []
+        if isinstance(node, ast.Dict):
+            candidates = [key for key in node.keys if key is not None]
+        elif isinstance(node, ast.Subscript):
+            # Only a Store-context subscript publishes a key; a Load read
+            # (``params["atr_period"]``, ``signals["stop_loss"]``) does not.
+            if isinstance(node.ctx, ast.Store):
+                candidates = [node.slice]
+        elif isinstance(node, ast.Call):
+            # ``dict(entry_stop=...)`` publishes the key as a keyword name;
+            # ``mapping.setdefault("entry_stop", ...)`` as a positional
+            # constant. Both are publication forms a dict literal misses.
+            if isinstance(node.func, ast.Name) and node.func.id == "dict":
+                candidates.extend(
+                    ast.Constant(value=keyword.arg)
+                    for keyword in node.keywords
+                    if keyword.arg is not None
+                )
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "setdefault"
+                and node.args
+            ):
+                candidates.append(node.args[0])
+        else:
+            continue
+        for candidate in candidates:
+            if isinstance(candidate, ast.Constant) and isinstance(candidate.value, str):
+                found.add(candidate.value.lower())
+    return frozenset(found)
+
+
+def engine_dead_signal_keys(keys: Iterable[str]) -> frozenset[str]:
+    """Published signal keys no supported engine executes, lowercased.
+
+    Used for *runtime* key sets — e.g. the indicator dict
+    ``generate_signals`` actually returned, which catches keys built
+    dynamically that the static :func:`_published_signal_keys` scan cannot
+    see (#484). ``atr*`` keys are consumed by native ATR sizing and are not
+    dead.
+    """
+    published = frozenset(str(key).lower() for key in keys)
+    return published & VECTORBT_ONLY_SIGNAL_KEYS
+
+
+def engine_dead_signal_keys_for_path(path: Path) -> frozenset[str]:
+    """Path-based :func:`engine_dead_signal_keys` — one AST scan."""
+    return engine_dead_signal_keys(_published_signal_keys(path))
+
+
+def vectorbt_only_signal_keys(path: Path) -> frozenset[str]:
+    """Legacy name kept for callers; see :func:`engine_dead_signal_keys_for_path`."""
+    return engine_dead_signal_keys_for_path(path)
+
+
+#: Directories inside ``strategies/`` that hold source/reference material, not
+#: runnable strategies. They are ignored even when a contained file happens to
+#: match the folder/file naming rule (for example ``mt5/mt5.py``). The names
+#: are reserved: a strategy slug must not collide with them. When adding a
+#: name here, update the matching ``pyproject.toml`` excludes (wheel packages,
+#: ruff ``extend-exclude``, mypy ``exclude``) — pinned by
+#: ``test_auxiliary_dir_exclusions_cover_ignore_set``.
+_STRATEGY_IGNORED_DIRS = frozenset(
+    {"mt5", "reference", "_template", "original_xlsx"}
+)
+
+
+def is_ignored_strategy_dir_name(name: str) -> bool:
+    """Return whether ``name`` is a reserved auxiliary directory under ``strategies/``.
+
+    Discovery ignores these names; callers that resolve a strategy by name
+    (e.g. promotion) must refuse them too, or they would load code the
+    registry never lists.
+    """
+    return name in _STRATEGY_IGNORED_DIRS
+
+
 def iter_strategy_files(strategies_dir: Path = DEFAULT_STRATEGIES_DIR) -> list[Path]:
     if not strategies_dir.exists():
         return []
 
+    root = strategies_dir.resolve()
     files: list[Path] = []
     for path in strategies_dir.rglob("*.py"):
         if path.name.startswith("__") or path.stem.endswith("_context"):
+            continue
+        try:
+            # Resolve before the ignore check: a strategy-named symlink into an
+            # auxiliary dir (or outside the tree) must not be discovered.
+            # ``resolve()`` is load-bearing here — dropping it re-opens the
+            # symlink bypass pinned by the tests below. RuntimeError covers
+            # symlink loops (ELOOP) on Python 3.12.
+            resolved = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            logger.warning("strategy discovery: cannot resolve %s: %s", path, exc)
+            continue
+        try:
+            # ValueError here means the resolved path escapes the strategies
+            # tree — the intended containment skip.
+            resolved_parts = resolved.relative_to(root).parts[:-1]
+        except ValueError:
+            continue
+        try:
+            # The resolved target can also hide the auxiliary location: a
+            # symlink inside ``foo/reference/`` pointing at ``foo/foo.py``
+            # resolves to parents with no ignored dir. Check the candidate's
+            # own path as well.
+            candidate_parts = path.relative_to(strategies_dir).parts[:-1]
+        except ValueError:
+            candidate_parts = ()
+        if _STRATEGY_IGNORED_DIRS.intersection(resolved_parts) or (
+            _STRATEGY_IGNORED_DIRS.intersection(candidate_parts)
+        ):
             continue
         if path.parent != strategies_dir and path.parent.name != path.stem:
             continue
@@ -121,6 +303,32 @@ def load_strategy_module(path: Path, strategies_dir: Path = DEFAULT_STRATEGIES_D
     return module
 
 
+def _strategy_meta_statements(tree: ast.Module) -> list[ast.stmt]:
+    """Top-level statements that bind ``STRATEGY_META``, in source order.
+
+    The single walker both metadata readers share: ``Assign``,
+    ``AnnAssign`` and ``AugAssign`` all count as bindings, so a parser
+    improvement lands in listing-time and run-time reads at once instead of
+    drifting apart. Callers decide what an unreadable binding means — the
+    lenient reader skips it, the strict reader raises.
+    """
+    statements: list[ast.stmt] = []
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
+        if any(
+            isinstance(target, ast.Name) and target.id == "STRATEGY_META"
+            for target in targets
+        ):
+            statements.append(node)
+    return statements
+
+
 def _strategy_meta_literal(source: str) -> dict[str, Any] | None:
     """Return the STRATEGY_META literal parsed from source, or None.
 
@@ -132,22 +340,22 @@ def _strategy_meta_literal(source: str) -> dict[str, Any] | None:
         tree = ast.parse(source)
     except SyntaxError:
         return None
-    for node in tree.body:
-        targets: list[ast.expr] = []
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign):
-            targets = [node.target]
-        if not any(
-            isinstance(target, ast.Name) and target.id == "STRATEGY_META" for target in targets
-        ):
-            continue
+    meta: dict[str, Any] | None = None
+    for node in _strategy_meta_statements(tree):
+        if isinstance(node, ast.AugAssign):
+            # `STRATEGY_META += ...` mutates a binding the literal reader
+            # cannot resolve; skipping it would look like "no metadata".
+            return None
         try:
             value = ast.literal_eval(node.value)
         except (ValueError, TypeError):
             return None
-        return dict(value) if isinstance(value, dict) else None
-    return None
+        if not isinstance(value, dict):
+            return None
+        # Last assignment wins, matching module semantics: an earlier literal
+        # is not the metadata the module would actually expose.
+        meta = dict(value)
+    return meta
 
 
 def _read_source(path: Path) -> str | None:
@@ -167,10 +375,17 @@ def _contained_strategy_source(path: Path, strategies_dir: Path) -> str | None:
     only ever inspects the strategy tree, never arbitrary files.
     """
     try:
-        root = strategies_dir.resolve()
-        resolved = path.resolve()
-        resolved.relative_to(root)
-    except (OSError, ValueError):
+        # Resolved first so a relative path keeps its old meaning: relative to
+        # the cwd, not to ``strategies_dir``. Callers pass
+        # ``strategies/<slug>/<slug>.py`` while running from the repo root, and
+        # joining that onto the strategies dir again would read nothing and
+        # silently return no metadata. The strategies dir itself is allowed:
+        # _read_source answers a directory with an OSError, which callers
+        # already treat as "unreadable".
+        resolved = safe_join(
+            strategies_dir, path.resolve(), allow_absolute=True, allow_base=True
+        )
+    except (PathContainmentError, OSError, RuntimeError):
         return None
     return _read_source(resolved)
 
@@ -190,6 +405,82 @@ def load_strategy_meta(
         return {}
     meta = _strategy_meta_literal(source)
     return dict(meta) if isinstance(meta, dict) else {}
+
+
+def load_strategy_meta_strict(
+    path: Path, strategies_dir: Path | None = None
+) -> dict[str, Any]:
+    """Like :func:`load_strategy_meta`, but raises when metadata cannot load.
+
+    Listing-time lookups stay lenient (``{}`` for anything unreadable or
+    dynamic); engine runs need the opposite: a strategy whose ``STRATEGY_META``
+    cannot be read must not silently run on caller-supplied overrides alone.
+    A module with no ``STRATEGY_META`` assignment is legitimate and returns
+    ``{}`` — only unreadable source, invalid syntax, or a present-but-not-a-
+    literal-dict assignment is an error. A path that does not exist at all
+    also returns ``{}``: there is no metadata to silently drop, and the
+    engine's own module import fails loudly on the missing file.
+    """
+    strategies_dir = strategies_dir or DEFAULT_STRATEGIES_DIR
+    try:
+        contained = safe_join(
+            strategies_dir, path.resolve(), allow_absolute=True, allow_base=True
+        )
+    except (PathContainmentError, OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: {exc}"
+        ) from exc
+    if not contained.exists():
+        return {}
+    source = _contained_strategy_source(path, strategies_dir)
+    if source is None:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: strategy source is "
+            "unreadable or outside its allowed directory"
+        )
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise ValueError(
+            f"cannot load strategy metadata for {path}: invalid Python syntax ({exc})"
+        ) from exc
+    meta: dict[str, Any] | None = None
+    for node in _strategy_meta_statements(tree):
+        if isinstance(node, ast.AugAssign):
+            # An augmented assignment cannot be resolved to a literal dict
+            # statically; treating it as "no metadata" would let the run
+            # proceed on overrides alone.
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META "
+                "uses an augmented assignment, not a literal dict"
+            )
+        try:
+            value = ast.literal_eval(node.value)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META is not a "
+                "literal dict"
+            ) from exc
+        if not isinstance(value, dict):
+            raise ValueError(
+                f"cannot load strategy metadata for {path}: STRATEGY_META is not a dict"
+            )
+        # Last assignment wins, matching module semantics.
+        meta = dict(value)
+    return meta if meta is not None else {}
+
+
+def read_strategy_source(path: Path, strategies_dir: Path | None = None) -> str | None:
+    """Return a strategy file's source without executing it.
+
+    Uses the same containment rule as :func:`load_strategy_meta`: the default
+    root is the repository strategy tree, while engine callers pass the file's
+    own directory — ``resolved.parent`` — which makes the containment check
+    vacuous (a file is always inside its own parent). Engine callers therefore
+    bypass containment entirely and rely on the path already being trusted
+    (see :func:`runner.engines.base.resolve_strategy_parameters`).
+    """
+    return _contained_strategy_source(path, strategies_dir or DEFAULT_STRATEGIES_DIR)
 
 
 def _strategy_type_from_meta(meta: dict[str, Any]) -> StrategyType | None:

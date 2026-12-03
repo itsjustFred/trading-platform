@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from risk.config import RiskConfig
+from risk.config import DEFAULT_MAX_NOTIONAL_PER_TRADE, RiskConfig
 from risk.engine import RiskEngine
 from signal_bots.nitro import NitroSignalProcessor
 from signal_bots.ramjet import RamJetSignalProcessor
@@ -38,18 +38,6 @@ def _risk_engine() -> RiskEngine:
     )
 
 
-def test_signal_processors_are_importable_with_process_signal() -> None:
-    processors = [
-        RamJetSignalProcessor({"ram_jet": {"candle_timeframe": "5Min"}}),
-        RocketFuelSignalProcessor(
-            {"rocket_fuel": {"candle_timeframe": "5Min", "variant": "longsonly"}}
-        ),
-        NitroSignalProcessor({"ram_jet": {"candle_timeframe": "5Min"}}),
-    ]
-    for processor in processors:
-        assert callable(getattr(processor, "process_signal", None))
-
-
 def test_signal_with_sl_sizes_from_stop_distance() -> None:
     engine = _risk_engine()
     processor = RamJetSignalProcessor({"ram_jet": {"atr_period": 14, "sl_multiplier": 2.0}})
@@ -64,10 +52,13 @@ def test_signal_with_sl_sizes_from_stop_distance() -> None:
         pip_value=1.0,
         current_exposure=0.0,
     )
-    risk_distance = abs(signal.entry_price - float(signal.stop_loss))
+    risk_distance = abs(signal.entry_price - float(sized.resolved_stop_loss))
     assert risk_distance > 0
     assert sized.risk_amount == pytest.approx(1_000.0)
-    notional_cap = 100_000.0 * engine.config.max_notional_per_trade
+    # Unset config cap resolves to the shared 1.0 default for a direct
+    # RiskEngine caller (N01); the engine re-validates the caller ceiling.
+    assert engine.config.max_notional_per_trade is None
+    notional_cap = 100_000.0 * DEFAULT_MAX_NOTIONAL_PER_TRADE
     expected = min(1_000.0 / risk_distance, notional_cap / signal.entry_price)
     assert sized.position_size == pytest.approx(expected)
 
@@ -90,9 +81,41 @@ def test_signal_without_sl_uses_atr_fallback_stop() -> None:
         pip_value=1.0,
         current_exposure=0.0,
     )
-    assert signal.stop_loss is not None
-    assert signal.metadata["resolved_stop_loss"] == signal.stop_loss
+    assert sized.resolved_stop_loss is not None
+    # The resolved fallback is returned, not written back onto the signal.
+    assert signal.stop_loss is None
+    assert "resolved_stop_loss" not in signal.metadata
     assert sized.position_size > 0
+
+
+def test_rocketfuel_preserves_caller_metadata() -> None:
+    """Caller metadata survives the processor's own stamping.
+
+    The processor seeds its metadata from the caller's dict (when it is one)
+    and then adds its own keys. Dropping the caller's dict lost idempotency
+    keys and trailing-stop config silently: every asserted key on a bare signal
+    is one the processor itself adds, so the loss was invisible.
+    """
+    processor = RocketFuelSignalProcessor(
+        {"rocket_fuel": {"atr_period": 14, "sl_multiplier": 3.0, "variant": "longsonly"}}
+    )
+    signal = processor.process_signal(
+        {
+            "symbol": "AAPL",
+            "action": "BUY",
+            "timestamp": "2026-01-01T12:00:00Z",
+            "metadata": {
+                "idempotency_key": "k1",
+                "trailing_sl_config": {"mode": "percent", "percent": 0.02},
+            },
+        },
+        _sample_market_data(),
+    )
+
+    assert signal.metadata["idempotency_key"] == "k1"
+    assert signal.metadata["trailing_sl_config"] == {"mode": "percent", "percent": 0.02}
+    # The processor's own keys are still stamped, alongside the caller's.
+    assert signal.metadata["source"] == "rocketfuel"
 
 
 def test_trailing_sl_signal_sizes_then_updates_stop() -> None:
@@ -144,3 +167,16 @@ def test_exposure_limit_reduces_position_size() -> None:
     assert reduced.risk_percent < baseline.risk_percent
     assert reduced.position_size < baseline.position_size
     assert reduced.position_size > 0.0
+
+
+@pytest.mark.parametrize("value", [0, -1, 0.5])
+def test_rocketfuel_rejects_non_positive_atr_period(value) -> None:
+    with pytest.raises(ValueError, match="atr_period"):
+        RocketFuelSignalProcessor(
+            {
+                "rocket_fuel": {
+                    "atr_period": value,
+                    "variant": "longsonly",
+                }
+            }
+        )

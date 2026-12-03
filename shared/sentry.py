@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -13,12 +14,17 @@ import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
 
 import shared.constants  # noqa: F401
-from shared.logging import _SENSITIVE_MARKERS, redact_text, redact_value
+from shared.logging import get_logger, redact_value
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _INITIALIZED = False
 _INITIALIZED_SERVICE: str | None = None
+# ``initialize_sentry`` (via ``initialize_runtime``), ``flush_sentry`` and
+# ``_reset_for_tests`` are reachable from worker threads in embedders, so
+# the ``_INITIALIZED`` check-and-set must be atomic: two callers racing
+# past the check would init the SDK twice.
+_INIT_LOCK = threading.RLock()
 _REDACTED = "[Filtered]"
 
 
@@ -114,42 +120,43 @@ def initialize_sentry(
     """
 
     global _INITIALIZED, _INITIALIZED_SERVICE
-    if _INITIALIZED:
+    with _INIT_LOCK:
+        if _INITIALIZED:
+            return True
+
+        resolved = config or SentryConfig.from_env()
+        if not resolved.enabled:
+            return False
+
+        sentry_integrations = [
+            LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
+            *(integrations or ()),
+        ]
+        sentry_sdk.init(
+            dsn=resolved.dsn,
+            environment=resolved.environment,
+            release=resolved.release,
+            sample_rate=resolved.sample_rate,
+            traces_sample_rate=resolved.traces_sample_rate,
+            profiles_sample_rate=resolved.profiles_sample_rate,
+            send_default_pii=resolved.send_default_pii,
+            enable_logs=resolved.enable_logs,
+            debug=resolved.debug,
+            attach_stacktrace=resolved.attach_stacktrace,
+            integrations=sentry_integrations,
+            before_send=_before_send,
+        )
+        sentry_sdk.set_tag("service", service_name)
+        sentry_sdk.set_context(
+            "trading_platform",
+            {
+                "service": service_name,
+                "environment": resolved.environment,
+            },
+        )
+        _INITIALIZED = True
+        _INITIALIZED_SERVICE = service_name
         return True
-
-    resolved = config or SentryConfig.from_env()
-    if not resolved.enabled:
-        return False
-
-    sentry_integrations = [
-        LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
-        *(integrations or ()),
-    ]
-    sentry_sdk.init(
-        dsn=resolved.dsn,
-        environment=resolved.environment,
-        release=resolved.release,
-        sample_rate=resolved.sample_rate,
-        traces_sample_rate=resolved.traces_sample_rate,
-        profiles_sample_rate=resolved.profiles_sample_rate,
-        send_default_pii=resolved.send_default_pii,
-        enable_logs=resolved.enable_logs,
-        debug=resolved.debug,
-        attach_stacktrace=resolved.attach_stacktrace,
-        integrations=sentry_integrations,
-        before_send=_before_send,
-    )
-    sentry_sdk.set_tag("service", service_name)
-    sentry_sdk.set_context(
-        "trading_platform",
-        {
-            "service": service_name,
-            "environment": resolved.environment,
-        },
-    )
-    _INITIALIZED = True
-    _INITIALIZED_SERVICE = service_name
-    return True
 
 
 def capture_exception(
@@ -192,22 +199,42 @@ def capture_message(
     return str(event_id) if event_id is not None else None
 
 
+def flush_sentry(timeout: float) -> bool:
+    """Flush the Sentry queue, at most ``timeout`` seconds. False when idle.
+
+    The SDK flushes its queue through an ``atexit`` hook, so a caller that leaves
+    the process by any other means loses every event it emitted: the live daemon
+    shutdown path ends in ``os._exit`` (``live_runner/daemon.py``), which runs no
+    atexit hook at all. The ERROR events a shutdown emits - a drain timeout, an
+    exit path that gave up on a task - are exactly the ones an operator needs to
+    see outside the log file, so that path flushes explicitly.
+
+    Bounded, because the flush is a network wait and a shutdown has a budget: the
+    daemon counts this figure in the exit window its runbook and its systemd unit
+    publish. A flush that raises is reported and treated as nothing flushed
+    rather than propagated: the caller is on its way out, and losing the exit
+    code it is about to report costs more than losing the events.
+    """
+    with _INIT_LOCK:
+        if not _INITIALIZED:
+            return False
+    try:
+        sentry_sdk.flush(timeout=timeout)
+    except Exception:
+        # Resolved here rather than at import: a logger created by this module
+        # adds a log file to every process that imports it, and nothing else in
+        # here writes one.
+        get_logger("shared.sentry").warning(
+            "Flushing Sentry failed; the events it had queued are lost",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 def _before_send(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
     del hint
-    return _redact_value(event)
-
-
-def _is_sensitive_key(key: object) -> bool:
-    normalized = str(key).strip().lower().replace("-", "_")
-    return any(marker in normalized for marker in _SENSITIVE_MARKERS)
-
-
-def _redact_value(value: Any) -> Any:
-    return redact_value(value)
-
-
-def _redact_string(value: str) -> str:
-    return redact_text(value)
+    return redact_value(event)
 
 
 def _parse_bool(value: str | None, *, name: str, default: bool | None = None) -> bool:
@@ -270,5 +297,6 @@ def _detect_release() -> str | None:
 
 def _reset_for_tests() -> None:
     global _INITIALIZED, _INITIALIZED_SERVICE
-    _INITIALIZED = False
-    _INITIALIZED_SERVICE = None
+    with _INIT_LOCK:
+        _INITIALIZED = False
+        _INITIALIZED_SERVICE = None

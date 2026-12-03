@@ -1,9 +1,16 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { ArrowRight, Download, Loader2, RotateCcw } from "lucide-react";
 
-import { downloadData, getDukascopyGenesis } from "../api/client";
-import type { DukascopyGenesisResponse } from "../api/types";
+import {
+  downloadData,
+  getDukascopyGenesis,
+  getDukascopyInstruments,
+} from "../api/client";
+import type {
+  DukascopyGenesisResponse,
+  DukascopyInstrument,
+} from "../api/types";
 import { isTerminalTaskStatus } from "../lib/taskStatus";
 import { LiveTerminal } from "./LiveTerminal";
 import { Modal } from "./Modal";
@@ -24,59 +31,66 @@ const TIMEFRAME_OPTIONS = [
   "mn1",
 ];
 
+// The Dukascopy pipeline serves every timeframe the feed provides: tick and
+// 1-second bars come from the hourly tick feed, the rest are resampled from
+// M1 (#488 scope extension).
+const DUKASCOPY_TIMEFRAME_OPTIONS = [
+  "tick",
+  "s1",
+  "m1",
+  "m5",
+  "m15",
+  "m30",
+  "h1",
+  "h4",
+  "d1",
+  "w1",
+  "mn1",
+];
+const DUKASCOPY_TIMEFRAME_SET = new Set(DUKASCOPY_TIMEFRAME_OPTIONS);
+
+// Tick and 1-second scopes fetch hourly bi5 files; the pipeline refuses
+// them without an explicit start date, so the dialog defaults one in
+// (#488 review).
+const TICK_SCOPE_TIMEFRAMES = new Set(["tick", "s1"]);
+const TICK_SCOPE_LOOKBACK_DAYS = 7;
+
+function defaultTickStartDate(endDate: string): string {
+  const end = endDate
+    ? new Date(`${endDate}T00:00:00Z`)
+    : new Date();
+  end.setUTCDate(end.getUTCDate() - TICK_SCOPE_LOOKBACK_DAYS);
+  return end.toISOString().slice(0, 10);
+}
+
 // The genesis-coverage endpoint proxies an external provider; debounced so typing
 // in the symbols field does not fire one request per keystroke.
 const COVERAGE_DEBOUNCE_MS = 400;
 
+// Fallback picker entries used until the full instrument registry loads;
+// the live list comes from /api/data/dukascopy/instruments (~1600 entries).
 const DUKASCOPY_INSTRUMENTS = [
   "EURUSD",
   "GBPUSD",
   "USDJPY",
-  "AUDUSD",
-  "USDCAD",
   "USDCHF",
-  "NZDUSD",
-  "EURGBP",
-  "EURJPY",
-  "GBPJPY",
-  "EURCHF",
-  "EURCAD",
-  "EURAUD",
-  "GBPCAD",
-  "GBPCHF",
-  "AUDJPY",
-  "AUDCAD",
-  "AUDCHF",
-  "AUDNZD",
-  "CADJPY",
-  "CHFJPY",
-  "NZDJPY",
-  "NZDCAD",
-  "NZDCHF",
-  "CADCHF",
+  "USDCAD",
+  "AUDUSD",
   "XAUUSD",
   "XAGUSD",
+  "NAS100",
+  "SP500",
   "US30",
-  "US500",
+  "DAX",
+  "EURO50",
+  "FTSE100",
+  "BRENT",
+  "CRUDE",
+  "US100",
   "USTEC",
-  "USA30IDXUSD",
-  "USA500IDXUSD",
-  "USATECHIDXUSD",
-  "DEUIDXEUR",
-  "GBRIDXGBP",
-  "AUSIDXAUD",
-  "FRAIDXEUR",
-  "ESPIDXEUR",
-  "HKGIDXHKD",
-  "EUSIDXEUR",
-  "CHEIDXCHF",
-  "JPNIDXJPY",
-  "UKOIL",
+  "US500",
   "USOIL",
-  "BRENTCMDUSD",
-  "LIGHTCMDUSD",
-  "DOLLARIDXUSD",
-  "VOLIDXUSD",
+  "UKOIL",
 ];
 
 function normalizeGenesisTimeframe(timeframe: string): string {
@@ -90,6 +104,7 @@ function normalizeGenesisTimeframe(timeframe: string): string {
     "1h": "h1",
     "4h": "h4",
     "1d": "d1",
+    "1w": "w1",
   };
   return aliases[normalized] ?? normalized;
 }
@@ -152,10 +167,6 @@ interface DownloadFormSnapshot {
   symbols: string;
   selectedTimeframes: string[];
   startDate: string;
-  batchSize: number;
-  pauseMs: number;
-  isDukascopy: boolean;
-  isDukascopyOrJForex: boolean;
   dukascopyMinStart: string;
 }
 
@@ -168,7 +179,7 @@ function validateDownloadForm(form: DownloadFormSnapshot): string | null {
     return "Select at least one timeframe.";
   }
   if (
-    form.isDukascopy &&
+    form.source === "dukascopy" &&
     form.dukascopyMinStart &&
     form.startDate &&
     form.startDate < form.dukascopyMinStart
@@ -176,22 +187,16 @@ function validateDownloadForm(form: DownloadFormSnapshot): string | null {
     return `Explicit start date must be on or after ${form.dukascopyMinStart} for all selected instruments and timeframes with Dukascopy coverage.`;
   }
   if (
-    form.isDukascopy &&
-    (!Number.isFinite(form.batchSize) || form.batchSize < 1)
+    form.source === "dukascopy" &&
+    !form.startDate &&
+    form.selectedTimeframes.some((tf) =>
+      TICK_SCOPE_TIMEFRAMES.has(normalizeGenesisTimeframe(tf)),
+    )
   ) {
-    return "Batch Size must be at least 1.";
-  }
-  if (
-    form.isDukascopy &&
-    (!Number.isFinite(form.pauseMs) || form.pauseMs < 0)
-  ) {
-    return "Pause between batches must be 0 ms or greater.";
+    return "Tick and 1-second downloads require an explicit start date.";
   }
   return null;
 }
-
-/** Offer side / price type selector values. */
-type DownloadPriceTypeValue = "bid" | "ask" | "both";
 
 interface DownloadSourceFieldsProps {
   source: string;
@@ -201,6 +206,8 @@ interface DownloadSourceFieldsProps {
   inputStyle: CSSProperties;
   isDukascopy: boolean;
   symbolsPlaceholder: string;
+  dukascopyInstruments: DukascopyInstrument[] | null;
+  dukascopyRegistryFailed: boolean;
 }
 
 function DownloadSourceFields({
@@ -211,6 +218,8 @@ function DownloadSourceFields({
   inputStyle,
   isDukascopy,
   symbolsPlaceholder,
+  dukascopyInstruments,
+  dukascopyRegistryFailed,
 }: Readonly<DownloadSourceFieldsProps>) {
   return (
     <div
@@ -231,7 +240,6 @@ function DownloadSourceFields({
           style={inputStyle}
         >
           <option value="dukascopy">Dukascopy</option>
-          <option value="jforex">JForex</option>
           <option value="yfinance">Yahoo Finance</option>
           <option value="huggingface">HuggingFace (OHLCV-1m)</option>
           <option value="alpaca">Alpaca</option>
@@ -253,10 +261,29 @@ function DownloadSourceFields({
         />
         {isDukascopy && (
           <datalist id="dukascopy-instruments">
-            {DUKASCOPY_INSTRUMENTS.map((inst) => (
-              <option key={inst} value={inst} />
-            ))}
+            {dukascopyInstruments
+              ? dukascopyInstruments.map((inst) => (
+                  <option
+                    key={inst.symbol}
+                    value={inst.symbol}
+                    label={`${inst.name} · ${inst.asset_class}`}
+                  />
+                ))
+              : DUKASCOPY_INSTRUMENTS.map((inst) => (
+                  <option key={inst} value={inst} />
+                ))}
           </datalist>
+        )}
+        {isDukascopy && dukascopyInstruments === null && dukascopyRegistryFailed && (
+          <span
+            style={{
+              fontSize: "0.72rem",
+              color: "var(--color-text-muted)",
+            }}
+          >
+            Instrument suggestions unavailable — type any Dukascopy symbol
+            (e.g. EURUSD); the backend validates on submit.
+          </span>
         )}
       </div>
     </div>
@@ -311,235 +338,6 @@ function DownloadDateFields({
           value={endDate}
           onChange={(e) => onEndDateChange(e.target.value)}
           style={inputStyle}
-        />
-      </div>
-    </div>
-  );
-}
-
-interface DownloadAdvancedSettingsProps {
-  show: boolean;
-  onToggle: () => void;
-  batchSize: number;
-  pauseMs: number;
-  onBatchSizeChange: (value: number) => void;
-  onPauseMsChange: (value: number) => void;
-  inputStyle: CSSProperties;
-}
-
-function DownloadAdvancedSettings({
-  show,
-  onToggle,
-  batchSize,
-  pauseMs,
-  onBatchSizeChange,
-  onPauseMsChange,
-  inputStyle,
-}: Readonly<DownloadAdvancedSettingsProps>) {
-  return (
-    <div
-      style={{
-        display: "grid",
-        gap: "12px",
-        padding: "14px",
-        borderRadius: "16px",
-        border: "1px solid rgba(148, 163, 184, 0.16)",
-        background: "rgba(15, 23, 42, 0.56)",
-      }}
-    >
-      <button
-        type="button"
-        onClick={onToggle}
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: "12px",
-          border: "none",
-          background: "transparent",
-          color: "var(--color-text)",
-          padding: 0,
-          cursor: "pointer",
-          textAlign: "left",
-        }}
-      >
-        <div>
-          <div style={fieldLabelStyle}>Advanced settings</div>
-          <div
-            style={{
-              marginTop: "4px",
-              fontSize: "0.84rem",
-              color: "var(--color-text-muted)",
-            }}
-          >
-            Control Dukascopy batch concurrency and pacing.
-          </div>
-        </div>
-        <div
-          style={{
-            fontSize: "0.82rem",
-            color: "#7dd3fc",
-            fontWeight: 700,
-          }}
-        >
-          {show ? "Hide" : "Show"}
-        </div>
-      </button>
-
-      {show && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            gap: "14px",
-          }}
-        >
-          <div style={{ display: "grid", gap: "8px" }}>
-            <label htmlFor="download-batch-size" style={fieldLabelStyle}>
-              Batch Size
-            </label>
-            <input
-              id="download-batch-size"
-              type="number"
-              min={1}
-              value={batchSize}
-              onChange={(event) =>
-                onBatchSizeChange(
-                  Number.isFinite(event.target.valueAsNumber)
-                    ? Math.max(1, Math.floor(event.target.valueAsNumber))
-                    : 1,
-                )
-              }
-              style={inputStyle}
-            />
-            <div
-              style={{
-                fontSize: "0.76rem",
-                color: "var(--color-text-muted)",
-              }}
-            >
-              Maximum URLs fetched in one batch.
-            </div>
-          </div>
-
-          <div style={{ display: "grid", gap: "8px" }}>
-            <label htmlFor="download-pause-ms" style={fieldLabelStyle}>
-              Pause between batches (ms)
-            </label>
-            <input
-              id="download-pause-ms"
-              type="number"
-              min={0}
-              step={100}
-              value={pauseMs}
-              onChange={(event) =>
-                onPauseMsChange(
-                  Number.isFinite(event.target.valueAsNumber)
-                    ? Math.max(0, Math.floor(event.target.valueAsNumber))
-                    : 0,
-                )
-              }
-              style={inputStyle}
-            />
-            <div
-              style={{
-                fontSize: "0.76rem",
-                color: "var(--color-text-muted)",
-              }}
-            >
-              Applied after every batch; the downloader doubles it automatically
-              when rate-limit signals appear.
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-interface DownloadPriceTypeProps {
-  priceType: DownloadPriceTypeValue;
-  onPriceTypeChange: (value: DownloadPriceTypeValue) => void;
-  mergeTick: boolean;
-  mergeS1: boolean;
-  hasTickSelected: boolean;
-  hasS1Selected: boolean;
-  onMergeTickChange: (checked: boolean) => void;
-  onMergeS1Change: (checked: boolean) => void;
-}
-
-function DownloadPriceType({
-  priceType,
-  onPriceTypeChange,
-  mergeTick,
-  mergeS1,
-  hasTickSelected,
-  hasS1Selected,
-  onMergeTickChange,
-  onMergeS1Change,
-}: Readonly<DownloadPriceTypeProps>) {
-  return (
-    <div style={{ display: "grid", gap: "8px" }}>
-      <span id="download-price-type" style={fieldLabelStyle}>
-        Price type
-      </span>
-      <fieldset
-        aria-labelledby="download-price-type"
-        style={{
-          display: "flex",
-          gap: "10px",
-          flexWrap: "wrap",
-          border: "none",
-          margin: 0,
-          padding: 0,
-        }}
-      >
-        {(["bid", "ask", "both"] as const).map((option) => {
-          const active = priceType === option;
-          return (
-            <button
-              key={option}
-              type="button"
-              onClick={() => onPriceTypeChange(option)}
-              style={{
-                ...tfButtonStyle(active),
-                padding: "9px 14px",
-                textTransform: "uppercase",
-              }}
-            >
-              {option}
-            </button>
-          );
-        })}
-      </fieldset>
-      <div
-        style={{
-          display: "grid",
-          gap: "10px",
-          marginTop: "2px",
-        }}
-      >
-        <MergeOptionCard
-          checked={mergeTick}
-          disabled={!hasTickSelected}
-          label="Merge Bid & Ask for Tick data"
-          hint={
-            hasTickSelected
-              ? "When active, tick downloads ignore Price Type and store bid + ask together."
-              : "Select the tick timeframe to enable merged tick downloads."
-          }
-          onChange={onMergeTickChange}
-        />
-        <MergeOptionCard
-          checked={mergeS1}
-          disabled={!hasS1Selected}
-          label="Merge Bid & Ask for 1-Second (s1) data"
-          hint={
-            hasS1Selected
-              ? "When active, s1 downloads ignore Price Type and store bid + ask together."
-              : "Select the s1 timeframe to enable merged 1-second downloads."
-          }
-          onChange={onMergeS1Change}
         />
       </div>
     </div>
@@ -780,12 +578,6 @@ export function DownloadModal({
   );
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  const [priceType, setPriceType] = useState<DownloadPriceTypeValue>("bid");
-  const [mergeTick, setMergeTick] = useState(false);
-  const [mergeS1, setMergeS1] = useState(false);
-  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
-  const [batchSize, setBatchSize] = useState(10);
-  const [pauseMs, setPauseMs] = useState(1000);
   const [error, setError] = useState("");
   const [jobId, setJobId] = useState<string | null>(null);
   const [jobStatus, setJobStatus] = useState("idle");
@@ -801,10 +593,14 @@ export function DownloadModal({
   // changed request drops the stale map without a state write in an effect.
   const [coverageResult, setCoverageResult] =
     useState<CoverageResult | null>(null);
+  const [dukascopyInstruments, setDukascopyInstruments] = useState<
+    DukascopyInstrument[] | null
+  >(null);
+  const [dukascopyRegistryFailed, setDukascopyRegistryFailed] = useState(false);
 
-  const isDukascopy = source === "dukascopy";
-  const isJForex = source === "jforex";
-  const isDukascopyOrJForex = isDukascopy || isJForex;
+  // "jforex" was the retired spelling of the Dukascopy dataset; the backend
+  // still accepts it as an alias, but the picker only offers "dukascopy".
+  const isDukascopy = source === "dukascopy" || source === "jforex";
   const symbolsPlaceholder =
     source === "dolthub"
       ? "No symbol required"
@@ -833,6 +629,19 @@ export function DownloadModal({
     }
     return ordered;
   }, [selectedTimeframes]);
+  const requestsTickScope =
+    isDukascopy &&
+    requestedTimeframes.some((tf) => TICK_SCOPE_TIMEFRAMES.has(tf));
+  // Tick/s1 scopes require an explicit start date; default it to 7 days
+  // before the end (or today when no end is set) so the field shows a
+  // valid value instead of the provider's entire history (#488 review).
+  // Render-time adjustment — the same pattern as the reopen reset below —
+  // avoids a setState-in-effect cascade; it settles after one render
+  // because `startDate` is then non-empty.
+  if (requestsTickScope && !startDate) {
+    setStartDate(defaultTickStartDate(endDate));
+  }
+
   const debouncedCoverageSymbols = useDebouncedValue(parsedSymbols, COVERAGE_DEBOUNCE_MS);
   // The key names the debounced list, so it must be gated on that list too. The
   // debounce is seeded from the value at mount (empty while the modal is shut),
@@ -939,22 +748,43 @@ export function DownloadModal({
   if (wasOpen !== open) {
     setWasOpen(open);
     if (open) {
-      setSource(defaultSource);
+      // Retired "jforex" defaults open as the Dukascopy pipeline source.
+      setSource(defaultSource === "jforex" ? "dukascopy" : defaultSource);
       setSymbols(defaultSymbols);
       setSelectedTimeframes(normalizedDefaultTimeframes);
       setStartDate("");
       setEndDate("");
-      setPriceType("bid");
-      setMergeTick(false);
-      setMergeS1(false);
-      setShowAdvancedSettings(false);
-      setBatchSize(10);
-      setPauseMs(1000);
       setError("");
       setJobId(null);
       setJobStatus("idle");
     }
   }
+
+  // The full feed registry (~1600 instruments) backs the searchable symbol
+  // field; fetched once per modal session, failures keep the fallback list.
+  useEffect(() => {
+    if (!open || !isDukascopy || dukascopyInstruments !== null) {
+      return;
+    }
+    let cancelled = false;
+    getDukascopyInstruments()
+      .then((res) => {
+        if (!cancelled) {
+          setDukascopyInstruments(res.instruments || []);
+        }
+      })
+      .catch(() => {
+        // Keep the fallback list and say so; the backend still validates
+        // on submit, but a silent 34-entry datalist looks like the whole
+        // registry (#489 code review).
+        if (!cancelled) {
+          setDukascopyRegistryFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isDukascopy, dukascopyInstruments]);
 
   useEffect(() => {
     if (coverageRequestKey === null) {
@@ -1030,8 +860,23 @@ export function DownloadModal({
     );
   };
 
-  const hasTickSelected = selectedTimeframes.includes("tick");
-  const hasS1Selected = selectedTimeframes.includes("s1");
+  const handleSourceChange = (value: string) => {
+    setSource(value);
+    if (value === "dukascopy") {
+      // Defensive: the pipeline now serves the full timeframe set, but keep
+      // selections inside its whitelist so a future option cannot slip a
+      // 400 through from another source's picker.
+      setSelectedTimeframes((prev) =>
+        prev.filter((tf) =>
+          DUKASCOPY_TIMEFRAME_SET.has(normalizeGenesisTimeframe(tf)),
+        ),
+      );
+    }
+  };
+
+  const timeframeOptions = isDukascopy
+    ? DUKASCOPY_TIMEFRAME_OPTIONS
+    : TIMEFRAME_OPTIONS;
 
   const resetStream = () => {
     setJobId(null);
@@ -1047,10 +892,6 @@ export function DownloadModal({
       symbols,
       selectedTimeframes,
       startDate,
-      batchSize,
-      pauseMs,
-      isDukascopy,
-      isDukascopyOrJForex,
       dukascopyMinStart,
     });
     if (validationError) {
@@ -1065,21 +906,17 @@ export function DownloadModal({
         timeframes: selectedTimeframes.join(","),
         start: startDate || undefined,
         end: endDate || undefined,
-        // Preferred new field
-        offer_side: isDukascopyOrJForex ? priceType : undefined,
-        // Legacy compatibility
-        price_type: isDukascopyOrJForex ? priceType : undefined,
-        merge_tick: isDukascopy ? mergeTick : undefined,
-        merge_s1: isDukascopy ? mergeS1 : undefined,
-        batch_size: isDukascopy ? batchSize : undefined,
-        pause_ms: isDukascopy ? pauseMs : undefined,
       });
       onTaskStarted?.(res.task_id);
+      // Keep the dialog open on the task stream: the form promises inline
+      // logs, so the started job's LiveTerminal stays visible until it
+      // reaches a terminal status (#489).
+      setJobId(res.task_id);
+      setJobStatus("running");
       showToast(
-        "Download started. Check Task Manager in the top right.",
+        "Download started — tailing the task log below.",
         "success",
       );
-      onClose();
     } catch (err: unknown) {
       setError(
         err instanceof Error && err.message
@@ -1151,11 +988,13 @@ export function DownloadModal({
               <DownloadSourceFields
                 source={source}
                 symbols={symbols}
-                onSourceChange={setSource}
+                onSourceChange={handleSourceChange}
                 onSymbolsChange={setSymbols}
                 inputStyle={inputStyle}
                 isDukascopy={isDukascopy}
                 symbolsPlaceholder={symbolsPlaceholder}
+                dukascopyInstruments={dukascopyInstruments}
+                dukascopyRegistryFailed={dukascopyRegistryFailed}
               />
 
               {source !== "dolthub" && (
@@ -1183,7 +1022,7 @@ export function DownloadModal({
                         padding: 0,
                       }}
                     >
-                      {TIMEFRAME_OPTIONS.map((tf) => (
+                      {timeframeOptions.map((tf) => (
                         <button
                           key={tf}
                           type="button"
@@ -1196,31 +1035,20 @@ export function DownloadModal({
                     </fieldset>
                   </div>
 
-                  {isDukascopyOrJForex && (
-                    <DownloadPriceType
-                      priceType={priceType}
-                      onPriceTypeChange={setPriceType}
-                      mergeTick={mergeTick}
-                      mergeS1={mergeS1}
-                      hasTickSelected={hasTickSelected}
-                      hasS1Selected={hasS1Selected}
-                      onMergeTickChange={setMergeTick}
-                      onMergeS1Change={setMergeS1}
-                    />
-                  )}
-
                   {isDukascopy && (
-                    <DownloadAdvancedSettings
-                      show={showAdvancedSettings}
-                      onToggle={() =>
-                        setShowAdvancedSettings((current) => !current)
-                      }
-                      batchSize={batchSize}
-                      pauseMs={pauseMs}
-                      onBatchSizeChange={setBatchSize}
-                      onPauseMsChange={setPauseMs}
-                      inputStyle={inputStyle}
-                    />
+                    <div
+                      style={{
+                        fontSize: "0.8rem",
+                        color: "var(--color-text-muted)",
+                        lineHeight: 1.6,
+                      }}
+                    >
+                      Dukascopy downloads run the in-repo pipeline: minute
+                      data is fetched once and every selected timeframe is
+                      published with both bid and ask sides. Tick and
+                      1-second bars come from the hourly tick feed; 30-minute
+                      and monthly bars are resampled like the rest.
+                    </div>
                   )}
 
                   <DownloadDateFields
@@ -1265,7 +1093,7 @@ export function DownloadModal({
                   />
                 </div>
               )}
-            {isDukascopy && !startDate && (
+            {isDukascopy && !startDate && !requestsTickScope && (
               <div
                 style={{
                   fontSize: "0.78rem",
@@ -1275,6 +1103,18 @@ export function DownloadModal({
                 If Start Date is empty, the download will start from the
                 earliest known date for each timeframe (or provider default when
                 coverage is unknown).
+              </div>
+            )}
+            {isDukascopy && requestsTickScope && (
+              <div
+                style={{
+                  fontSize: "0.78rem",
+                  color: "var(--color-text-muted)",
+                }}
+              >
+                Tick and 1-second downloads require an explicit start date —
+                the field is pre-filled with the last {TICK_SCOPE_LOOKBACK_DAYS}{" "}
+                days; adjust it to widen or narrow the window.
               </div>
             )}
             {error && (
@@ -1439,61 +1279,3 @@ export function DownloadModal({
     </Modal>
   );
 }
-
-const MergeOptionCard = memo(function MergeOptionCard({
-  checked,
-  disabled,
-  label,
-  hint,
-  onChange,
-}: {
-  checked: boolean;
-  disabled: boolean;
-  label: string;
-  hint: string;
-  onChange: (checked: boolean) => void;
-}) {
-  return (
-    <label
-      style={{
-        display: "flex",
-        alignItems: "flex-start",
-        gap: "12px",
-        padding: "14px 16px",
-        borderRadius: "16px",
-        border: `1px solid ${checked ? "rgba(96, 165, 250, 0.3)" : "rgba(148, 163, 184, 0.18)"}`,
-        background: checked
-          ? "rgba(37, 99, 235, 0.12)"
-          : "rgba(15, 23, 42, 0.58)",
-        cursor: disabled ? "not-allowed" : "pointer",
-        opacity: disabled ? 0.58 : 1,
-      }}
-    >
-      <input
-        type="checkbox"
-        aria-label={label}
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-        style={{ marginTop: "2px" }}
-      />
-      <div style={{ display: "grid", gap: "4px" }}>
-        <div
-          style={{ fontWeight: 700, color: "var(--color-text)" }}
-          aria-hidden
-        >
-          {label}
-        </div>
-        <div
-          style={{
-            fontSize: "0.78rem",
-            color: "var(--color-text-muted)",
-            lineHeight: 1.6,
-          }}
-        >
-          {hint}
-        </div>
-      </div>
-    </label>
-  );
-});

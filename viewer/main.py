@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures.thread
+import copy
 import errno
 import json
 import logging
@@ -12,17 +12,15 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import uuid
-import weakref
-from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Awaitable, BinaryIO, Callable, Literal, NamedTuple
@@ -41,9 +39,9 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import Field as PydanticField
+from pydantic import ValidationError
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlmodel import SQLModel
@@ -54,6 +52,7 @@ from data_tools import cache_manager
 from data_tools.auto_download import reload_coverage_windows
 from data_tools.catalog_builder import merge_ohlcv_entries
 from data_tools.signal_import import load_signals_from_csv
+from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -65,10 +64,11 @@ from shared.constants import (
     DATA_DIR as RESOLVED_DATA_DIR,
 )
 from shared.constants import (
-    LOG_DIR as RESOLVED_LOG_DIR,
+    DATA_MERGE_SENTINEL,
+    normalize_timeframe,
 )
 from shared.constants import (
-    normalize_timeframe,
+    LOG_DIR as RESOLVED_LOG_DIR,
 )
 
 DATA_DIR = RESOLVED_DATA_DIR
@@ -78,33 +78,49 @@ os.environ.setdefault("TRADING_DATA_DIR", str(DATA_DIR))
 LOG_DIR = RESOLVED_LOG_DIR
 os.environ.setdefault("LOG_DIR", str(LOG_DIR))
 
+from live_runner.broker_reconciliation import load_reconciliation_report
 from live_runner.ctrader_deployment import build_ctrader_deployment_plan
-from live_runner.promotion import enforce_promotion_gate, is_real_money
-from live_runner.stockkit_routing import validate_stockkit_deployment_route
+from live_runner.kill_switch import (
+    KillSwitchMode,
+    kill_switch_payload,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+    read_kill_switch_state,
+)
+from live_runner.promotion import (
+    enforce_promotion_gate,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+    is_real_money,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
+from live_runner.stockkit_routing import (
+    validate_stockkit_deployment_route,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
 from risk.config import RiskConfig
 from risk.live import entry_gate_settings
 from runner.agent_process import build_backtest_child_env
+from runner.engines.base import native_strategy_parameter_errors
 from runner.engines.signal_replay_adapter import ReplaySignal, SignalReplayAdapter
 from runner.grid_identity import data_staleness_reason, read_identity
-from runner.promotion_gate import StrategyNotPromotedError
-from shared.database import (
-    DB_PATH as BACKTEST_DB_PATH,
+from runner.promotion_gate import (
+    StrategyNotPromotedError,  # noqa: F401 - resolved via viewer.main by viewer.live_control
 )
 from shared.database import (
-    LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
+    BROKER_CLOSE_SIGNAL_SOURCE,
+    ENTRIES_HALT_SETTINGS_KEY,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     LiveDeploymentInUseError,
     LiveDeploymentSubmissionClaim,
+    clear_live_kill_switch,
     create_live_deployment,
     create_service,
     delete_background_task_record,
     delete_backtest,
     delete_live_deployment,
     delete_service,
-    ensure_live_account,
+    deployments_with_broker_order_conflicts,
+    ensure_live_account,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+    entries_halt_marker_is_halted,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     get_background_task_record,
     get_latest_live_balances,
     get_live_account,
     get_live_deployment,
+    get_live_kill_switch_state,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     get_service,
     init_db,
     list_background_task_records,
@@ -127,19 +143,22 @@ from shared.database import (
     load_backtest_equity_preview_points,
     load_backtest_metadata_row,
     load_backtest_result,
-    load_live_account_stats_inputs,
     mark_background_tasks_interrupted,
     migrate_json_to_sqlite,
     normalize_task_status,
-    record_live_control_audit,
+    record_live_control_audit,  # noqa: F401 - resolved via viewer.main by viewer.live_control
     save_result_to_sqlite,
+    set_live_kill_switch,
     update_live_deployment_account,
     update_live_deployment_status,
     update_service_status,
     upsert_background_task_record,
     upsert_live_accounts,
     upsert_verification_evidence,
-    utcnow_naive,
+    utcnow_naive,  # noqa: F401 - resolved via viewer.main by viewer.live_control
+)
+from shared.database import (
+    DB_PATH as BACKTEST_DB_PATH,
 )
 from shared.database import (
     delete_portfolio as delete_portfolio_record,
@@ -153,7 +172,7 @@ from shared.database import (
 from shared.database import (
     save_portfolio as save_portfolio_record,
 )
-from shared.logging import get_logger, redact_text, redact_value
+from shared.logging import ensure_log_dir, get_logger, redact_text, redact_value
 from shared.models import (
     BacktestResult,
     EquityPoint,
@@ -164,7 +183,6 @@ from shared.models import (
     TradeContractError,
     VerificationEvidenceRecord,
     VerificationEvidenceSummary,
-    execution_price_is_usable,
     resolve_defined_stat,
 )
 from shared.models import (
@@ -173,6 +191,7 @@ from shared.models import (
 from shared.models import (
     PortfolioComponent as PortfolioComponentModel,
 )
+from shared.paths import PathContainmentError, safe_join
 from shared.sentry import initialize_sentry
 from signal_bots.registry import get_signal_processor, list_signal_processor_options
 
@@ -183,8 +202,13 @@ except ModuleNotFoundError:  # pragma: no cover - optional dependency for accoun
         return []
 
 from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
+from live_runner.broker_order_conflicts import (
+    CONFLICT_SCAN_LIMIT,
+    resolve_broker_order_conflicts,
+)
 from live_runner.market_data_stream import LiveMarketDataStreamService
 from runner.capm import align_return_series, calculate_capm
+from shared.broker_facts import KNOWN_BROKER_NAMES
 from shared.models import (
     LiveControlConfirmation,
     LiveDeploymentAccountUpdateRequest,
@@ -204,6 +228,14 @@ from shared.strategy_registry import (
     strategy_slug_for_path,
 )
 from viewer import core as legacy_viewer
+from viewer import (
+    live_control,
+    live_stats,  # module attribute: tests patch viewer.main.live_stats.<name>
+)
+from viewer import state as _viewer_state
+from viewer.tasks import recovery as _task_recovery
+from viewer.utils import safe_float as _safe_float
+from viewer.utils import serialize_live_timestamp as _serialize_live_timestamp
 
 initialize_sentry(
     "viewer",
@@ -224,6 +256,7 @@ MATRIX_GRID_OVERVIEW_FILE = "matrix-grid-overview.json"
 MATRIX_GRID_OVERVIEW_PATH = PROJECT_ROOT / "frontend" / "public" / MATRIX_GRID_OVERVIEW_FILE
 LIVE_DEPLOYMENTS_PATH = "/api/live/deployments"
 TASK_NOT_FOUND_DETAIL = "Task not found"
+INVALID_TASK_LOG_PATH_DETAIL = "Invalid task log path"
 PARQUET_SUFFIX = ".parquet"
 NOT_FOUND_DETAIL = "Not found"
 SAVED_TO_PREFIX = "saved to:"
@@ -232,7 +265,7 @@ SERVICE_NOT_FOUND_DETAIL = "Service not found"
 PORTFOLIOS_DIR = DATA_DIR / "portfolios"
 STRATEGIES_DIR = DEFAULT_STRATEGIES_DIR
 REACT_DIST = PROJECT_ROOT / "frontend" / "dist"
-STATIC_DIR = REACT_DIST if REACT_DIST.exists() else Path(__file__).resolve().parent / "static"
+STATIC_DIR = REACT_DIST
 _STATIC_ASSET_SUFFIXES = {
     ".js",
     ".mjs",
@@ -257,6 +290,7 @@ _STATIC_ASSET_SUFFIXES = {
 LOGS_DIR = LOG_DIR
 TASK_LOGS_DIR = LOG_DIR / "tasks"
 OPTIMIZATIONS_DIR = legacy_viewer.OPTIMIZATIONS_DIR
+JSON_FILE_GLOB = legacy_viewer.JSON_FILE_GLOB
 ALL_LOGS_NAME = legacy_viewer.ALL_LOGS_NAME
 BARS_BEFORE = legacy_viewer.BARS_BEFORE
 BARS_AFTER = legacy_viewer.BARS_AFTER
@@ -383,8 +417,6 @@ def _register_job(job_id: str, job: dict[str, Any]) -> None:
 
 _refresh_catalog = legacy_viewer._refresh_catalog
 _LEGACY_START_DATA_TASK = legacy_viewer._start_data_task
-_LEGACY_START_DUKASCOPY_TASK = legacy_viewer._start_dukascopy_task
-_LEGACY_START_JFOREX_TASK = legacy_viewer._start_jforex_task
 _create_task_record = legacy_viewer._create_task_record
 _set_task_status = legacy_viewer._set_task_status
 _update_task_progress = legacy_viewer._update_task_progress
@@ -436,89 +468,6 @@ _LEGACY_SNAPSHOT_TASK = _snapshot_task
 _LEGACY_GET_TASK = _get_task
 _LEGACY_SERIALIZE_TASK = _serialize_task
 
-_JSON_MIGRATION_STATUS_LOCK = threading.Lock()
-_JSON_MIGRATION_STATUS = "pending"
-
-
-class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
-    """``ThreadPoolExecutor`` whose workers do not pin interpreter shutdown.
-
-    ``concurrent.futures.ThreadPoolExecutor`` hardcodes non-daemon workers and,
-    in ``_adjust_thread_count``, registers each one in the module-level
-    ``_threads_queues`` map. Two independent joins then wait on those workers:
-
-    * ``threading._shutdown`` joins every **non-daemon** thread via
-      ``_shutdown_locks``, and
-    * ``concurrent.futures.thread._python_exit`` walks ``_threads_queues`` and
-      calls ``t.join()`` on every entry — *regardless of the daemon flag*.
-
-    So neither mechanism alone is sufficient, and both deviations below are
-    load-bearing:
-
-    1. ``daemon=True`` keeps the worker out of ``threading._shutdown``'s
-       non-daemon join.
-    2. This override deliberately **does not** populate ``_threads_queues``, so
-       ``_python_exit`` never sees the worker. ``daemon`` alone would not be
-       enough — ``_python_exit`` joins daemon and non-daemon entries alike.
-
-    **Do not "restore" the missing ``_threads_queues[t] = self._work_queue``
-    line.** Copying it back from CPython would re-arm ``_python_exit`` and
-    re-introduce the very interpreter-exit hang this class exists to remove.
-
-    Startup prewarms fan out into blocking database scans; a worker that is cut
-    off at teardown is the intended trade-off — shutdown must never wait on
-    them.
-
-    The override mirrors CPython's private ``ThreadPoolExecutor`` internals
-    (``_worker``, ``_idle_semaphore``, ``_threads`` and the weakref callback)
-    and is validated against CPython 3.12, the interpreter this project pins
-    (``requires-python``, the CI matrix and ``sonar.python.version`` all set
-    3.12). ``_adjust_thread_count`` therefore fails fast on any other minor
-    version rather than silently mis-mirroring the internals; widen the guard
-    only after re-checking the upstream source against the new interpreter.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        if sys.version_info[:2] != (3, 12):
-            raise RuntimeError(
-                "_DaemonThreadPoolExecutor mirrors CPython 3.12 private "
-                "ThreadPoolExecutor internals; revalidate against "
-                f"{sys.version_info.major}.{sys.version_info.minor} before use"
-            )
-        super().__init__(*args, **kwargs)
-
-    def _adjust_thread_count(self) -> None:
-        if self._idle_semaphore.acquire(timeout=0):
-            return
-
-        def weakref_cb(_, q=self._work_queue):
-            q.put(None)
-
-        num_threads = len(self._threads)
-        if num_threads < self._max_workers:
-            thread_name = "%s_%d" % (self._thread_name_prefix or self, num_threads)
-            thread = threading.Thread(
-                name=thread_name,
-                target=concurrent.futures.thread._worker,
-                args=(
-                    weakref.ref(self, weakref_cb),
-                    self._work_queue,
-                    self._initializer,
-                    self._initargs,
-                ),
-                daemon=True,
-            )
-            thread.start()
-            self._threads.add(thread)
-
-
-# Dedicated daemon-thread pool for fire-and-forget startup cache prewarms.
-# Daemon threading (see above) keeps the event loop's default-executor join and
-# the interpreter-exit thread join from waiting on in-flight blocking scans.
-_BACKGROUND_PREWARM_EXECUTOR = _DaemonThreadPoolExecutor(
-    max_workers=4, thread_name_prefix="viewer-prewarm"
-)
-
 
 def _run_background_job(job):
     """Schedule the blocking callable ``job`` on the daemon-thread prewarm pool.
@@ -529,7 +478,7 @@ def _run_background_job(job):
     ``wait=True`` — so an event-loop shutdown (e.g. a ``TestClient`` lifespan
     exit, or uvicorn draining) blocks until every in-flight blocking scan
     finishes, which can be unbounded on a populated database. Routing these
-    fire-and-forget cache warmers at :class:`_DaemonThreadPoolExecutor` decouples
+    fire-and-forget cache warmers at ``viewer.state._DaemonThreadPoolExecutor`` decouples
     shutdown from both the loop's default executor and the interpreter-exit
     thread join.
 
@@ -543,7 +492,7 @@ def _run_background_job(job):
     reconcile.
     """
     return asyncio.get_running_loop().run_in_executor(
-        _BACKGROUND_PREWARM_EXECUTOR, job
+        _viewer_state._BACKGROUND_PREWARM_EXECUTOR, job
     )
 
 
@@ -552,22 +501,21 @@ async def _run_background_job_async(job):
 
 
 def _run_json_to_sqlite_migration() -> None:
-    global _JSON_MIGRATION_STATUS
-    with _JSON_MIGRATION_STATUS_LOCK:
-        if _JSON_MIGRATION_STATUS in {"running", "completed"}:
+    with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+        if _viewer_state._JSON_MIGRATION_STATUS in {"running", "completed"}:
             return
-        _JSON_MIGRATION_STATUS = "running"
+        _viewer_state._JSON_MIGRATION_STATUS = "running"
     try:
         summary = migrate_json_to_sqlite()
         logger.info(
             "Startup JSON→SQLite migration finished",
             extra={"data": {"summary": summary}},
         )
-        with _JSON_MIGRATION_STATUS_LOCK:
-            _JSON_MIGRATION_STATUS = "completed"
+        with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+            _viewer_state._JSON_MIGRATION_STATUS = "completed"
     except Exception as exc:
-        with _JSON_MIGRATION_STATUS_LOCK:
-            _JSON_MIGRATION_STATUS = "failed"
+        with _viewer_state._JSON_MIGRATION_STATUS_LOCK:
+            _viewer_state._JSON_MIGRATION_STATUS = "failed"
         logger.warning("Startup JSON→SQLite migration failed: %s", exc)
 
 async def _prewarm_data_views_background() -> None:
@@ -617,39 +565,6 @@ async def _prewarm_tasks_cache_background() -> None:
         logger.warning("Task cache prewarm failed: %s", exc)
 
 
-async def _prewarm_jforex_jvm_background() -> None:
-    try:
-        from data_tools.downloaders import jforex_dl
-
-        # Called directly, NOT via asyncio.to_thread: JPype requires the JVM to
-        # be started from the main thread, and this coroutine already runs there
-        # because the lifespan schedules it with asyncio.create_task. Handing it
-        # to a worker thread starts the JVM off the main thread, and JPype's
-        # atexit shutdown then deadlocks - the process hangs forever after the
-        # tests report success, holding its RAM. Verified both directions: a
-        # main-thread start exits in ~1s, a worker-thread start hangs, and a
-        # main-thread shutdownJVM() does not rescue a worker-thread start.
-        # Losing the ~1s of loop blocking is the point: it is a background task,
-        # so the server is not delayed by it.
-        jforex_dl.prewarm_jvm()
-        logger.info("JVM prewarmed for JForex")
-    except ImportError:
-        logger.info("JPype not available, JForex disabled")
-    except RuntimeError as exc:
-        message = str(exc).lower()
-        if (
-            "jpype is required" in message
-            or "failed to import 'com.dukascopy'" in message
-            or "jforex sdk classpath" in message
-            or "failed to start jvm" in message
-        ):
-            logger.info("JPype not available, JForex disabled")
-            return
-        logger.warning("JForex JVM prewarm failed: %s", exc)
-    except Exception as exc:
-        logger.warning("JForex JVM prewarm failed: %s", exc)
-
-
 def _run_coroutine_sync(coroutine_factory: Callable[[], Any]) -> Any:
     """Drive an async helper from sync code without `asyncio.run()`.
 
@@ -686,543 +601,71 @@ def _run_backtest_sync(runner: Callable[[Any], Any], payload: Any) -> Any:
     return _run_coroutine_sync(lambda: _invoke())
 
 
-_RECOVERY_SPEC_VERSION = 1
-_RECOVERY_BACKTEST_ENGINES = {"native", "vectorbt", "lean", "pynecore"}
-_RECOVERY_DOWNLOAD_SOURCES = {"yfinance", "huggingface", "alpaca", "dolthub", "dukascopy", "jforex"}
-_RECOVERY_OPERATIONS = {"download", "resample", "harvest", "validate", "calibrate"}
-_RECOVERY_SYMBOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+:-]{0,63}$")
-_RECOVERY_TIMEFRAME_RE = re.compile(r"^[A-Za-z0-9]{1,16}$")
-_RECOVERY_EXECUTABLE_KEYS = {
-    "argv",
-    "cmd",
-    "command",
-    "commandline",
-    "entrypoint",
-    "executable",
-    "shell",
-}
+_RECOVERY_SPEC_VERSION = _task_recovery.RECOVERY_SPEC_VERSION
+_RECOVERY_BACKTEST_ENGINES = _task_recovery.RECOVERY_BACKTEST_ENGINES
+_RECOVERY_DOWNLOAD_SOURCES = _task_recovery.RECOVERY_DOWNLOAD_SOURCES
+_RECOVERY_OPERATIONS = _task_recovery.RECOVERY_OPERATIONS
+_RECOVERY_SYMBOL_RE = _task_recovery.RECOVERY_SYMBOL_RE
+_RECOVERY_TIMEFRAME_RE = _task_recovery.RECOVERY_TIMEFRAME_RE
+_RECOVERY_EXECUTABLE_KEYS = _task_recovery.RECOVERY_EXECUTABLE_KEYS
+_is_executable_recovery_key = _task_recovery.is_executable_recovery_key
+_contains_executable_command = _task_recovery.contains_executable_command
+_strip_executable_command_fields = _task_recovery.strip_executable_command_fields
+_BacktestRecoveryParameters = _task_recovery.BacktestRecoveryParameters
+_BacktestRecoverySpec = _task_recovery.BacktestRecoverySpec
+_DataRecoverySpec = _task_recovery.DataRecoverySpec
+_parse_recovery_spec = _task_recovery.parse_recovery_spec
+_recovery_spec = _task_recovery.recovery_spec
+_recovery_backtest_spec = _task_recovery.recovery_backtest_spec
+_recovery_list = _task_recovery.recovery_list
+_recovery_symbols = _task_recovery.recovery_symbols
+_recovery_timeframes = _task_recovery.recovery_timeframes
+_recovery_date = _task_recovery.recovery_date
+_recovery_bool = _task_recovery.recovery_bool
+_recovery_int = _task_recovery.recovery_int
+_backtest_request_from_recovery_spec = _task_recovery.backtest_request_from_recovery_spec
+_download_request_from_recovery_spec = _task_recovery.download_request_from_recovery_spec
+_mark_task_manual_required = _task_recovery.mark_task_manual_required
+_queue_unrecoverable_task = _task_recovery.queue_unrecoverable_task
+_dispatch_typed_data_recovery = _task_recovery.dispatch_typed_data_recovery
+_resume_interrupted_tasks = _task_recovery.resume_interrupted_tasks
+_resume_interrupted_backtest_task = _task_recovery.resume_interrupted_backtest_task
+_resume_interrupted_data_task = _task_recovery.resume_interrupted_data_task
+_resume_interrupted_downloader_task = _task_recovery.resume_interrupted_downloader_task
+_download_task_spec = _task_recovery.download_task_spec
 
-
-def _is_executable_recovery_key(key: object) -> bool:
-    normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
-    return normalized in _RECOVERY_EXECUTABLE_KEYS
-
-
-def _contains_executable_command(value: Any) -> bool:
-    if isinstance(value, dict):
-        return any(
-            _is_executable_recovery_key(key) or _contains_executable_command(child)
-            for key, child in value.items()
-        )
-    if isinstance(value, (list, tuple)):
-        return any(_contains_executable_command(child) for child in value)
-    return False
-
-
-def _strip_executable_command_fields(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _strip_executable_command_fields(child)
-            for key, child in value.items()
-            if not _is_executable_recovery_key(key)
-        }
-    if isinstance(value, list):
-        return [_strip_executable_command_fields(child) for child in value]
-    if isinstance(value, tuple):
-        return tuple(_strip_executable_command_fields(child) for child in value)
-    return value
-
-
-class _BacktestRecoveryParameters(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    strategy: str
-    engine: str = "native"
-    symbols: list[str]
-    timeframe: str = "1d"
-    data_source: str = ""
-    start: str = ""
-    end: str = ""
-    capital: float = 100000.0
-    risk_per_trade_pct: float | None = None
-    max_position_pct: float | None = None
-    max_leverage: float | None = None
-    modeling_resolution: str | None = None
-    intrabar_resolution: str | None = None
-    parameters: dict[str, Any] = PydanticField(default_factory=dict)
-
-
-class _BacktestRecoverySpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[1]
-    kind: Literal["backtest"]
-    operation: Literal["run"]
-    parameters: _BacktestRecoveryParameters
-
-
-class _DataRecoverySpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[1]
-    kind: Literal["data"]
-    operation: Literal["download", "resample", "harvest", "validate", "calibrate"]
-    source: str | None = None
-    symbols: list[str] | str | None = None
-    timeframes: list[str] | str | None = None
-    target_timeframes: list[str] | str | None = None
-    symbol: str | None = None
-    start: str | None = None
-    end: str | None = None
-    offer_side: str | None = None
-    price_type: str | None = None
-    merge_tick: bool = False
-    merge_s1: bool = False
-    batch_size: int | None = None
-    pause_ms: int | None = None
-    query_timeout_seconds: int | None = None
-    source_path: str | None = None
-    asset_class: str | None = None
-    report: str | None = None
-    start_year: int | None = None
-    min_year: int | None = None
-    force: bool = False
-    verbose: bool = False
-    parameters: dict[str, Any] = PydanticField(default_factory=dict)
-
-
-def _parse_recovery_spec(
-    raw_config: dict[str, Any], expected_kind: Literal["backtest", "data"]
-) -> _BacktestRecoverySpec | _DataRecoverySpec | None:
-    if not isinstance(raw_config, dict):
-        return None
-    candidate = raw_config.get("task_spec")
-    if not isinstance(candidate, dict):
-        return None
-    if _contains_executable_command(candidate):
-        return None
-    kind = str(candidate.get("kind") or "").strip().lower()
-    if kind != expected_kind:
-        return None
-    if kind == "data":
-        model_candidate = dict(candidate)
-        nested = model_candidate.pop("parameters", None)
-        if isinstance(nested, dict):
-            for key, value in nested.items():
-                model_candidate.setdefault(key, value)
-        try:
-            return _DataRecoverySpec.model_validate(model_candidate)
-        except ValidationError:
-            return None
-    try:
-        return _BacktestRecoverySpec.model_validate(candidate)
-    except ValidationError:
-        return None
-
-
-def _recovery_spec(raw_config: dict[str, Any], kind: str) -> dict[str, Any] | None:
-    if kind not in {"backtest", "data"}:
-        return None
-    spec = _parse_recovery_spec(raw_config, kind)
-    return spec.model_dump() if spec is not None else None
-
-
-def _recovery_backtest_spec(raw_config: dict[str, Any]) -> dict[str, Any] | None:
-    spec = _parse_recovery_spec(raw_config, "backtest")
-    return spec.model_dump() if spec is not None else None
-
-
-def _recovery_list(payload: dict[str, Any], key: str, *, required: bool) -> list[str]:
-    raw = payload.get(key)
-    if raw is None and not required:
-        return []
-    if isinstance(raw, str):
-        raw = [item for item in raw.split(",") if item.strip()]
-    if not isinstance(raw, list):
-        raise ValueError(f"{key} must be a list")
-    values: list[str] = []
-    for item in raw:
-        value = str(item or "").strip()
-        if not value or value in values:
-            continue
-        values.append(value)
-    if required and not values:
-        raise ValueError(f"{key} is required")
-    if len(values) > 256:
-        raise ValueError(f"{key} has too many values")
-    return values
-
-
-def _recovery_symbols(payload: dict[str, Any], *, required: bool) -> list[str]:
-    values = _recovery_list(payload, "symbols", required=required)
-    for value in values:
-        if _RECOVERY_SYMBOL_RE.fullmatch(value) is None:
-            raise ValueError("invalid recovery symbol")
-    return [value.upper() for value in values]
-
-
-def _recovery_timeframes(payload: dict[str, Any], *, required: bool) -> list[str]:
-    values = _recovery_list(payload, "timeframes", required=required)
-    for value in values:
-        if _RECOVERY_TIMEFRAME_RE.fullmatch(value) is None:
-            raise ValueError("invalid recovery timeframe")
-    return [value.lower() for value in values]
-
-
-def _recovery_date(payload: dict[str, Any], key: str) -> str | None:
-    value = str(payload.get(key) or "").strip()
-    if not value:
-        return None
-    if len(value) > 64 or pd.isna(pd.to_datetime(value, utc=True, errors="coerce")):
-        raise ValueError(f"invalid recovery {key}")
-    return value
-
-
-def _recovery_bool(payload: dict[str, Any], key: str, default: bool = False) -> bool:
-    value = payload.get(key, default)
-    if not isinstance(value, bool):
-        raise ValueError(f"invalid recovery {key}")
-    return value
-
-
-def _recovery_int(payload: dict[str, Any], key: str, default: int, low: int, high: int) -> int:
-    value = payload.get(key, default)
-    if value is None:
-        value = default
-    if isinstance(value, bool):
-        raise ValueError(f"invalid recovery {key}")
-    try:
-        normalized = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"invalid recovery {key}") from exc
-    if normalized < low or normalized > high:
-        raise ValueError(f"recovery {key} is out of range")
-    return normalized
-
-
-def _backtest_request_from_recovery_spec(
-    spec: _BacktestRecoverySpec | dict[str, Any],
-) -> BacktestRunRequest:
-    if isinstance(spec, BaseModel):
-        spec = spec.model_dump()
-    nested_parameters = spec.get("parameters")
-    if isinstance(nested_parameters, dict) and "strategy" in nested_parameters:
-        payload = nested_parameters
-    else:
-        payload = spec
-    strategy = str(payload.get("strategy") or "").strip()
-    engine = str(payload.get("engine") or "native").strip().lower()
-    symbols = _recovery_symbols(payload, required=True)
-    timeframe = str(payload.get("timeframe") or "1d").strip().lower()
-    if not strategy or engine not in _RECOVERY_BACKTEST_ENGINES:
-        raise ValueError("invalid recovery backtest configuration")
-    if _RECOVERY_TIMEFRAME_RE.fullmatch(timeframe) is None:
-        raise ValueError("invalid recovery timeframe")
-    capital = _safe_float(payload.get("capital"), 100000.0)
-    if not math.isfinite(capital) or capital <= 0:
-        raise ValueError("invalid recovery capital")
-    parameters = payload.get("parameters")
-    if parameters is not None and not isinstance(parameters, dict):
-        raise ValueError("invalid recovery parameters")
-    return BacktestRunRequest(
-        strategy=strategy,
-        engine=engine,
-        symbols=symbols,
-        timeframe=timeframe,
-        data_source=str(payload.get("data_source") or ""),
-        start=str(payload.get("start") or ""),
-        end=str(payload.get("end") or ""),
-        capital=capital,
-        risk_per_trade_pct=payload.get("risk_per_trade_pct"),
-        max_position_pct=payload.get("max_position_pct"),
-        max_leverage=payload.get("max_leverage"),
-        modeling_resolution=(
-            str(payload["modeling_resolution"])
-            if payload.get("modeling_resolution") is not None
-            else None
-        ),
-        intrabar_resolution=(
-            str(payload["intrabar_resolution"])
-            if payload.get("intrabar_resolution") is not None
-            else None
-        ),
-        parameters=dict(parameters or {}),
-    )
-
-
-def _download_request_from_recovery_spec(
-    spec: _DataRecoverySpec | dict[str, Any],
-) -> _PreparedDownloadRequest:
-    if isinstance(spec, BaseModel):
-        spec = spec.model_dump()
-    source = str(spec.get("source") or "").strip().lower()
-    if source not in _RECOVERY_DOWNLOAD_SOURCES:
-        raise ValueError("unsupported recovery download source")
-    symbols = _recovery_symbols(spec, required=source != "dolthub")
-    timeframes = _recovery_timeframes(spec, required=source != "dolthub")
-    offer_side = str(spec.get("offer_side") or spec.get("price_type") or "bid").strip().lower()
-    if offer_side not in {"bid", "ask", "both"}:
-        raise ValueError("invalid recovery offer side")
-    request = _PreparedDownloadRequest(
-        source=source,
-        symbols=",".join(symbols),
-        timeframes=",".join(timeframes),
-        start=_recovery_date(spec, "start") or "",
-        end=_recovery_date(spec, "end") or "",
-        offer_side=offer_side,
-        merge_tick=_recovery_bool(spec, "merge_tick"),
-        merge_s1=_recovery_bool(spec, "merge_s1"),
-        batch_size=_recovery_int(spec, "batch_size", 10, 1, 50),
-        pause_ms=_recovery_int(spec, "pause_ms", 1000, 0, 60000),
-        query_timeout_seconds=_recovery_int(
-            spec,
-            "query_timeout_seconds",
-            900,
-            30,
-            int(legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS),
-        ),
-        symbol_list=symbols,
-        timeframe_list=timeframes,
-    )
-    _validate_download_limits(request)
-    return request
-
-
-def _mark_task_manual_required(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any], reason: str
-) -> None:
-    config = dict(raw_config)
-    for key in _RECOVERY_EXECUTABLE_KEYS:
-        config.pop(key, None)
-    config.pop("restart_config", None)
-    config["recovery_rejected"] = redact_text(str(reason))
-    config["recovery_mode"] = "manual"
-    config = _strip_executable_command_fields(config)
-    task = None
-    with DATA_TASKS_LOCK:
-        task = DATA_TASKS.get(task_id)
-        if task is not None:
-            was_failed = str(task.get("status") or "").lower() == "failed"
-            for key in _RECOVERY_EXECUTABLE_KEYS:
-                task.pop(key, None)
-            task.pop("restart_config", None)
-            task["status"] = "manual_required"
-            task["error"] = config["recovery_rejected"]
-            task["recovery_rejected"] = config["recovery_rejected"]
-            task["recovery_mode"] = "manual"
-            if was_failed:
-                progress_detail = dict(task.get("progress_detail") or {})
-                progress_detail["failed"] = max(1, int(progress_detail.get("failed", 0) or 0))
-                progress_detail["percent"] = 100.0
-                progress_detail["current"] = "Manual recovery required"
-                task["progress_detail"] = progress_detail
-                task["progress"] = 100.0
-            task["finished_at"] = _now_iso()
-            task["updated_at"] = task["finished_at"]
-            task_snapshot = dict(task)
-        else:
-            task_snapshot = None
-    if task_snapshot is not None:
-        _persist_task_snapshot(task_id, task_snapshot)
-        config["progress_detail"] = _json_safe(task_snapshot.get("progress_detail"))
-        config["progress_percent"] = float(task_snapshot.get("progress", 100.0) or 100.0)
-        config["finished_at"] = task_snapshot.get("finished_at")
-        config["error"] = config["recovery_rejected"]
-    upsert_background_task_record(
-        task_id=task_id,
-        task_type=str(record.get("type") or "data"),
-        status="manual_required",
-        config_json=config,
-        progress_message="Manual recovery required; typed operation was not executed",
-        name=str(record.get("name") or ""),
-        description=str(record.get("description") or ""),
-        source=str(record.get("source") or ""),
-        created_at=str(record.get("created_at") or ""),
-        updated_at=_now_iso(),
-    )
-
-
-def _queue_unrecoverable_task(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any], reason: str
-) -> None:
-    _mark_task_manual_required(record, task_id, raw_config, reason)
-
-
-def _dispatch_typed_data_recovery(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any], spec: _DataRecoverySpec
-) -> bool:
-    payload = spec.model_dump()
-    operation = spec.operation
-    if operation not in {"download", "resample"}:
-        _mark_task_manual_required(
-            record,
-            task_id,
-            raw_config,
-            f"typed data operation '{operation}' is unsupported for automatic recovery",
-        )
-        return False
-    try:
-        if operation == "download":
-            request = _download_request_from_recovery_spec(spec)
-            name = str(record.get("name") or "Recovered data task")
-            description = str(record.get("description") or "")
-            if request.source in {"dukascopy", "jforex"}:
-                _start_jforex_download(task_id, request, name=name, description=description)
-            else:
-                _start_generic_download(task_id, request, name=name, description=description)
-            return True
-        source_path = _contained_client_data_file(
-            str(payload.get("source_path") or ""), allowed_suffix=OHLCV_PARQUET_SUFFIX
-        )
-        target_timeframes = _recovery_timeframes(
-            {"timeframes": payload.get("target_timeframes")}, required=True
-        )
-        if source_path is None or not target_timeframes:
-            raise ValueError("invalid recovery resample input")
-        command = [
-            sys.executable,
-            "-u",
-            "-m",
-            "data_tools.resample",
-            "--source",
-            str(source_path),
-            "--timeframes",
-            ",".join(target_timeframes),
-        ]
-        _start_data_task(
-            task_id,
-            command,
-            total_items=1,
-            name=str(record.get("name") or "Recovered resample task"),
-            description=str(record.get("description") or ""),
-            source="resample",
-        )
-        _apply_recovery_data_metadata(
-            task_id,
-            command=command,
-            downloader="resample",
-            task_spec=payload,
-        )
-        return True
-    except Exception as exc:
-        _mark_task_manual_required(record, task_id, raw_config, str(exc))
-        return False
-
-
-def _resume_interrupted_tasks() -> None:
-    if not _LEGACY_HOOKS_INSTALLED:
-        raise RuntimeError(
-            "install_legacy_task_hooks() must run before _resume_interrupted_tasks: "
-            "the resume path writes task records through the persistence-aware "
-            "implementations, which only exist once the hooks are installed."
-        )
-    records = list_background_task_records(statuses=["interrupted", "queued"])
-    for record in records:
-        try:
-            task_id = str(record.get("id") or "").strip()
-            if not task_id or _TASK_ID_RE.fullmatch(task_id) is None:
-                continue
-            task_type = str(record.get("type") or "").strip().lower()
-            raw_config = dict(record.get("config_json") or {})
-            if task_type == "backtest":
-                _resume_interrupted_backtest_task(record, task_id, raw_config)
-            elif task_type == "data":
-                _resume_interrupted_data_task(record, task_id, raw_config)
-        except Exception as exc:
-            logger.warning("Failed to recover interrupted task %s: %s", record.get("id"), exc)
-
-
-def _resume_interrupted_backtest_task(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any]
-) -> None:
-    spec = _parse_recovery_spec(raw_config, "backtest")
-    if spec is None:
-        _mark_task_manual_required(record, task_id, raw_config, "missing typed backtest spec")
-        return
-    try:
-        request_payload = _backtest_request_from_recovery_spec(spec)
-    except (TypeError, ValueError) as exc:
-        _mark_task_manual_required(record, task_id, raw_config, str(exc))
-        return
-    logger.info(
-        "Auto-restarting backtest task %s (%s %s %s)",
-        task_id,
-        request_payload.strategy,
-        ",".join(request_payload.symbols),
-        request_payload.timeframe,
-    )
-    try:
-        restarted = _run_backtest_sync(run_backtest, request_payload)
-    except Exception as exc:
-        _mark_task_manual_required(
-            record,
-            task_id,
-            raw_config,
-            f"backtest recovery failed: {exc}",
-        )
-        return
-    restarted_task_id = restarted.get("task_id") if isinstance(restarted, dict) else None
-    upsert_background_task_record(
-        task_id=task_id,
-        task_type=str(record.get("type") or "backtest"),
-        status="completed",
-        config_json=_strip_executable_command_fields(raw_config),
-        progress_message=(
-            f"Auto-restarted as task {restarted_task_id}"
-            if restarted_task_id
-            else "Auto-restarted as new task"
-        ),
-        name=str(record.get("name") or ""),
-        description=str(record.get("description") or ""),
-        source=str(record.get("source") or ""),
-        created_at=str(record.get("created_at") or ""),
-        updated_at=_now_iso(),
-    )
-
-
-def _resume_interrupted_data_task(
-    record: dict[str, Any], task_id: str, raw_config: dict[str, Any]
-) -> None:
-    spec = _parse_recovery_spec(raw_config, "data")
-    if spec is None:
-        _mark_task_manual_required(record, task_id, raw_config, "missing typed data spec")
-        return
-    _dispatch_typed_data_recovery(record, task_id, raw_config, spec)
-
-
-def _resume_interrupted_downloader_task(
-    *,
-    record: dict[str, Any],
-    task_id: str,
-    raw_config: dict[str, Any],
-    downloader: str,
-    symbols: list[str],
-    timeframes: list[str],
-    total_items: int,
-    name: str,
-    description: str,
-    start: str | None,
-    end: str | None,
-) -> None:
-    spec = _parse_recovery_spec(raw_config, "data")
-    if spec is None or spec.operation != "download":
-        _mark_task_manual_required(record, task_id, raw_config, "missing typed downloader spec")
-        return
-    requested_source = str(spec.source or "").strip().lower()
-    if requested_source not in {"dukascopy", "jforex"}:
-        _mark_task_manual_required(
-            record, task_id, raw_config, "downloader source is not allowlisted"
-        )
-        return
-    if requested_source != downloader:
-        _mark_task_manual_required(record, task_id, raw_config, "downloader source mismatch")
-        return
-    if not _dispatch_typed_data_recovery(record, task_id, raw_config, spec):
-        return
+_live_control_actor = live_control.live_control_actor
+_require_live_control_confirmation = live_control.require_live_control_confirmation
+_audit_live_control = live_control.audit_live_control
+_log_live_endpoint_request = live_control.log_live_endpoint_request
+_ensure_live_account_for_deployment = live_control.ensure_live_account_for_deployment
+_serialize_live_deployment_payload = live_control.serialize_live_deployment_payload
+_resolve_live_deployment_signal_source = live_control.resolve_live_deployment_signal_source
+_PAUSE_REASON_LIVE = live_control._PAUSE_REASON_LIVE
+_PAUSE_REASON_UNKNOWN = live_control._PAUSE_REASON_UNKNOWN
+_pause_non_demo_deployments = live_control.pause_non_demo_deployments
+_broker_reported_demo_flag = live_control.broker_reported_demo_flag
+_promotion_gate_refusal = live_control.promotion_gate_refusal
+_require_promotion_gate = live_control.require_promotion_gate
+_validate_live_deployment_route = live_control.validate_live_deployment_route
+LiveSubmissionDrainOutcome = live_control.LiveSubmissionDrainOutcome
+LiveSubmissionDrainResult = live_control.LiveSubmissionDrainResult
+_drain_live_deployment_submissions = live_control.drain_live_deployment_submissions
+_reverify_account_against_broker = live_control.reverify_account_against_broker
+LiveKillSwitchHaltRequest = live_control.LiveKillSwitchHaltRequest
+LiveKillSwitchResumeRequest = live_control.LiveKillSwitchResumeRequest
+_require_kill_switch_confirmation = live_control.require_kill_switch_confirmation
+_kill_switch_details = live_control.kill_switch_details
+_live_kill_switch_state_payload = live_control.live_kill_switch_state_payload
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # ``get_logger`` creates the file lazily now (G28); uvicorn imports this
+    # module to start the service, so ``ensure_log_dir`` runs here at startup
+    # instead of at import. Sentry stays at import time (web integrations must
+    # patch route/middleware construction, which happens before lifespan).
+    ensure_log_dir()
     await asyncio.to_thread(init_db)
     await asyncio.to_thread(_recover_maintenance_deletes)
     json_migration_task = asyncio.create_task(
@@ -1234,7 +677,6 @@ async def lifespan(app: FastAPI):
     backtests_meta_prewarm_task = asyncio.create_task(_prewarm_backtest_metadata_background())
     portfolios_meta_prewarm_task = asyncio.create_task(_prewarm_portfolio_metadata_background())
     task_cache_prewarm_task = asyncio.create_task(_prewarm_tasks_cache_background())
-    jforex_jvm_prewarm_task = asyncio.create_task(_prewarm_jforex_jvm_background())
     live_market_data_sync_task = asyncio.create_task(_sync_live_market_data_stream_background())
     app.state.json_migration_task = json_migration_task
     app.state.data_views_prewarm_task = data_views_prewarm_task
@@ -1243,7 +685,6 @@ async def lifespan(app: FastAPI):
     app.state.backtests_meta_prewarm_task = backtests_meta_prewarm_task
     app.state.portfolios_meta_prewarm_task = portfolios_meta_prewarm_task
     app.state.task_cache_prewarm_task = task_cache_prewarm_task
-    app.state.jforex_jvm_prewarm_task = jforex_jvm_prewarm_task
     app.state.live_market_data_sync_task = live_market_data_sync_task
     await asyncio.to_thread(
         mark_background_tasks_interrupted,
@@ -1267,7 +708,6 @@ async def lifespan(app: FastAPI):
             backtests_meta_prewarm_task,
             portfolios_meta_prewarm_task,
             task_cache_prewarm_task,
-            jforex_jvm_prewarm_task,
             live_market_data_sync_task,
         ):
             if not task.done():
@@ -1280,13 +720,12 @@ async def lifespan(app: FastAPI):
             backtests_meta_prewarm_task,
             portfolios_meta_prewarm_task,
             task_cache_prewarm_task,
-            jforex_jvm_prewarm_task,
             live_market_data_sync_task,
         ):
             with suppress(asyncio.CancelledError):
                 await task
         with suppress(Exception):
-            await _LIVE_STREAM_BROKER.shutdown()
+            await _viewer_state._LIVE_STREAM_BROKER.shutdown()
         with suppress(Exception):
             await _live_market_data_service.stop()
 
@@ -1405,7 +844,9 @@ class BacktestRunRequest(SQLModel):
     end: str = ""
     capital: float = 100000.0
     risk_per_trade_pct: float | None = PydanticField(default=None, ge=0.0, lt=1.0)
-    max_position_pct: float | None = PydanticField(default=None, gt=0.0, le=1.0)
+    # #240: above 1 is leverage; the engine bounds the notional by
+    # max_leverage (1x when unset) — no upper bound here.
+    max_position_pct: float | None = PydanticField(default=None, gt=0.0)
     max_leverage: float | None = PydanticField(default=None, gt=0.0)
     modeling_resolution: str | None = "open_close"
     intrabar_resolution: str | None = None
@@ -1436,7 +877,22 @@ class BacktestRunSignalsRequest(SQLModel):
     risk_per_trade_pct: float | None = None
     max_position_pct: float | None = None
     max_positions: int | None = None
+    # #240: per-position notional ceiling as a fraction of equity; values
+    # above 1 are leverage bounded by max_leverage (1x when unset).
+    max_notional_per_trade: float | None = None
+    max_leverage: float | None = None
     auto_download: bool = True
+    # #130: optional fill-price slippage declaration (same spellings as the
+    # CLI); absent means the per-asset-class auto model.
+    slippage: str | None = None
+    slippage_bps: float | None = None
+    slippage_default_bps: float | None = None
+    # #361/#84: the replay adapter fails closed without an explicit fee
+    # declaration; the viewer requires the caller to declare costs up front —
+    # fees_zero for a conscious no-cost run, or fee_rate/fee_flat_per_trade.
+    fee_rate: float | bool | None = None
+    fee_flat_per_trade: float | bool | None = None
+    fees_zero: bool = False
 
 
 class BacktestRunFromSignalsRequest(SQLModel):
@@ -1451,7 +907,15 @@ class BacktestRunFromSignalsRequest(SQLModel):
     risk_per_trade_pct: float | None = None
     max_position_pct: float | None = None
     max_positions: int | None = None
+    max_notional_per_trade: float | None = None
+    max_leverage: float | None = None
     auto_download: bool = True
+    slippage: str | None = None
+    slippage_bps: float | None = None
+    slippage_default_bps: float | None = None
+    fee_rate: float | bool | None = None
+    fee_flat_per_trade: float | bool | None = None
+    fees_zero: bool = False
 
 
 class PortfolioStrategyConfig(SQLModel):
@@ -1630,46 +1094,10 @@ class PortfoliosDeduplicateRequest(SQLModel):
     ids: list[str] = PydanticField(default_factory=list)
 
 
-_SAFE_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
-
-def _safe_asset_id(raw_id: object) -> str:
-    """Normalize a client-supplied asset id for file-backed operations.
-
-    Returns an empty string for ids that are blank or that could participate
-    in a path traversal (path separators, ``..`` segments). Ids are only ever
-    joined onto a fixed directory below, and the join is containment-checked
-    again by :func:`_contained_asset_path`.
-    """
-    normalized = str(raw_id or "").strip()
-    if not normalized:
-        return ""
-    if normalized in {".", ".."}:
-        return ""
-    if not _SAFE_ASSET_ID_RE.match(normalized):
-        return ""
-    return normalized
-
-
-def _contained_asset_path(base_dir: Path, asset_id: str, suffix: str) -> Path | None:
-    """Join ``asset_id`` onto ``base_dir`` if the result stays inside it.
-
-    The resolved candidate must be contained in the resolved base directory,
-    otherwise ``None`` is returned so the caller never builds an unlink path
-    from raw input. See :func:`_contained_client_data_file` for the
-    client-path variant of the same containment contract.
-    """
-    normalized = _safe_asset_id(asset_id)
-    if not normalized:
-        return None
-    base = base_dir.resolve()
-    raw_candidate = base_dir / f"{normalized}{suffix}"
-    if raw_candidate.is_symlink():
-        return None
-    candidate = raw_candidate.resolve()
-    if candidate.parent != base:
-        return None
-    return candidate
+# The id→path containment contract lives in ONE place (viewer.core, #230);
+# these aliases keep the historical viewer.main names for routes and tests.
+_safe_asset_id = legacy_viewer._safe_asset_id
+_contained_asset_path = legacy_viewer._contained_asset_path
 
 
 def _contained_client_data_file(
@@ -1682,17 +1110,25 @@ def _contained_client_data_file(
     parquet under ``DATA_DIR / "ohlcv"``) and must carry the expected suffix,
     so requests can neither read arbitrary files nor point a subprocess at
     code outside the data directory. ``base_dir`` narrows the tree for
-    callers that manage a single subtree.
+    callers that manage a single subtree. Containment is
+    :func:`shared.paths.safe_join`'s decision; absolute paths are accepted
+    here because the client sends one, and are still checked against ``base``.
     """
     normalized = str(raw_path or "").strip()
     if not normalized:
         return None
-    base = (base_dir or DATA_DIR).resolve()
+    base = base_dir or DATA_DIR
     try:
-        candidate = Path(normalized).expanduser().resolve()
-    except (OSError, ValueError):
+        # Resolved first so the value keeps its old meaning: a relative path is
+        # relative to the viewer's cwd (never inside DATA_DIR), and an absolute
+        # one with a ``..`` that lands inside the tree is accepted. Containment
+        # is safe_join's decision.
+        resolved = Path(normalized).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
         return None
-    if not candidate.is_relative_to(base):
+    try:
+        candidate = safe_join(base, resolved, allow_absolute=True)
+    except PathContainmentError:
         return None
     if candidate.suffix.lower() != allowed_suffix.lower():
         return None
@@ -1704,6 +1140,7 @@ _QUIET_EXACT_PATHS = {
     "/api/data/tasks",
     "/api/live/accounts",
     LIVE_DEPLOYMENTS_PATH,
+    "/api/live/reconciliation",
 }
 _QUIET_PREFIX_PATHS = (
     "/api/tasks/",
@@ -1770,8 +1207,8 @@ async def _sync_live_market_data_stream_background() -> None:
             account_lookup = {account.id: account for account in accounts}
             # C1: quotes resolve credentials from the same file-first source
             # as execution, never bare process env.
-            from live_runner.credential_env import load_accounts_env_values
-            from live_runner.service_discovery import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import DEFAULT_ACCOUNTS_ENV
+            from live_runner.accounts_env import load as load_accounts_env_values
 
             env_values = await asyncio.to_thread(
                 load_accounts_env_values, DEFAULT_ACCOUNTS_ENV
@@ -1790,6 +1227,19 @@ def _is_static_asset_request(path: str) -> bool:
     return Path(path).suffix.lower() in _STATIC_ASSET_SUFFIXES
 
 
+def _static_asset_path(rel_path: str) -> Path | None:
+    """The static file ``rel_path`` names, or None when it is missing or escapes.
+
+    Containment is :func:`shared.paths.safe_join`'s decision; ``None`` keeps the
+    middleware's two answers (serve the file, or fall through) in one branch.
+    """
+    try:
+        candidate = safe_join(STATIC_DIR, rel_path)
+    except PathContainmentError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
 @app.middleware("http")
 async def static_spa_middleware(request: Request, call_next):
     path = request.url.path
@@ -1802,8 +1252,8 @@ async def static_spa_middleware(request: Request, call_next):
     ):
         rel_path = path.strip("/")
         if rel_path:
-            candidate = (STATIC_DIR / rel_path).resolve()
-            if candidate.is_file() and candidate.is_relative_to(STATIC_DIR.resolve()):
+            candidate = _static_asset_path(rel_path)
+            if candidate is not None:
                 return FileResponse(candidate)
             if _is_static_asset_request(rel_path):
                 # Missing static asset must not fall back to index.html,
@@ -1812,6 +1262,14 @@ async def static_spa_middleware(request: Request, call_next):
         index_file = STATIC_DIR / "index.html"
         if index_file.exists():
             return FileResponse(index_file)
+        return HTMLResponse(
+            "<!doctype html><title>Trading Platform</title>"
+            "<h1>Frontend not built</h1>"
+            "<p>The React frontend has not been built. Run "
+            "<code>npm run build</code> in <code>frontend/</code>, or use the "
+            "Vite dev server for development.</p>",
+            status_code=503,
+        )
     return await call_next(request)
 
 
@@ -1908,12 +1366,14 @@ def _load_result(backtest_id: str) -> BacktestResult | None:
     if result is not None:
         return result
 
-    path = BACKTESTS_DIR / f"{backtest_id}.trades.json"
-    if not path.exists():
+    # Containment, not a bare join: the id is a route parameter, and an
+    # unresolved `..`/absolute form must never read outside BACKTESTS_DIR (#230).
+    path = _contained_asset_path(BACKTESTS_DIR, backtest_id, BACKTEST_TRADES_SUFFIX)
+    if path is None or not path.exists():
         return None
 
     try:
-        fallback_result = BacktestResult.load(str(path))
+        fallback_result = BacktestResult.load(path, root=BACKTESTS_DIR)
         save_result_to_sqlite(fallback_result)
         return fallback_result
     except Exception as exc:
@@ -1930,16 +1390,12 @@ def _validated_task_id(task_id: str) -> str:
 
 def _validated_task_log_path(task_id: str) -> Path:
     normalized = _validated_task_id(task_id)
-    if TASK_LOGS_DIR.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    root = TASK_LOGS_DIR.resolve()
-    raw_candidate = root / f"task_{normalized}.log"
-    if raw_candidate.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    candidate = raw_candidate.resolve()
-    if candidate.parent != root or candidate.is_symlink():
-        raise HTTPException(status_code=400, detail="Invalid task log path")
-    return candidate
+    try:
+        # Symlinks are refused outright: this path is read and appended to, and
+        # a swap between check and use must not redirect either.
+        return safe_join(TASK_LOGS_DIR, f"task_{normalized}.log", refuse_symlinks=True)
+    except PathContainmentError:
+        raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL) from None
 
 
 def _task_for_log_access(task_id: str) -> tuple[str, dict[str, Any], Path]:
@@ -1957,13 +1413,13 @@ def _task_for_log_access(task_id: str) -> tuple[str, dict[str, Any], Path]:
             configured_raw = Path(str(configured_log))
             configured_path = configured_raw.resolve()
         except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid task log path") from exc
+            raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL) from exc
         if (
             configured_raw.is_symlink()
             or configured_path != log_file
             or configured_path.is_symlink()
         ):
-            raise HTTPException(status_code=400, detail="Invalid task log path")
+            raise HTTPException(status_code=400, detail=INVALID_TASK_LOG_PATH_DETAIL)
     return normalized, task, log_file
 
 
@@ -2065,21 +1521,6 @@ def _restart_interrupted_task(task_id: str) -> dict[str, Any]:
     raise HTTPException(status_code=409, detail=f"Task type '{task_type}' does not support restart")
 
 
-_DATA_VIEWS_CACHE_LOCK = threading.RLock()
-_DATA_VIEWS_CACHE: dict[str, Any] = {
-    "key": None,
-    "overview_categories": [],
-    "category_symbols": {},
-    "symbols_payload": {"symbols": [], "categories": {}},
-}
-_DATA_VIEWS_PREWARM_DONE = False
-_LIVE_ACCOUNTS_CACHE_LOCK = threading.RLock()
-_LIVE_ACCOUNTS_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": [], "provider_marker": None}
-_LIVE_ACCOUNTS_CACHE_TTL_SECONDS = 30.0
-_STRATEGIES_CACHE_LOCK = threading.RLock()
-_STRATEGIES_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": []}
-_STRATEGIES_CACHE_TTL_SECONDS = 60.0
-_LIVE_WS_QUEUE_MAX_SIZE = 64
 _LIVE_WS_HEARTBEAT_SECONDS = 15.0
 # Live streams refresh every few seconds (not 1 Hz): each poll fans out DB
 # and broker requests, and the previous 1 Hz default rate-limited brokers.
@@ -2087,158 +1528,7 @@ _LIVE_WS_ACCOUNTS_POLL_SECONDS = 5.0
 _LIVE_WS_SIGNALS_POLL_SECONDS = 3.0
 _LIVE_WS_EXECUTIONS_POLL_SECONDS = 3.0
 _LIVE_WS_POSITIONS_POLL_SECONDS = 3.0
-_BACKTEST_META_CACHE_LOCK = threading.RLock()
-_BACKTEST_META_CACHE: dict[str, dict[str, Any]] = {}
-_BACKTEST_META_CACHE_SOURCE_MTIME_NS = 0
-_BACKTEST_EQUITY_PREVIEW_CACHE_LOCK = threading.RLock()
-_BACKTEST_EQUITY_PREVIEW_CACHE: dict[tuple[str, int], list[float]] = {}
-_PORTFOLIO_META_CACHE_LOCK = threading.RLock()
-_PORTFOLIO_META_CACHE: dict[str, dict[str, Any]] = {}
-_PORTFOLIO_META_CACHE_WARMED = False
-_TASK_CACHE_HYDRATION_LOCK = threading.RLock()
-_TASK_CACHE_HYDRATED = False
-_TASK_STATUS_WEIGHTS: dict[str, float] = {
-    "queued": 5.0,
-    "starting": 10.0,
-    "running": 50.0,
-    "paused": 50.0,
-    "completed": 100.0,
-    "failed": 100.0,
-    "cancelled": 100.0,
-    "interrupted": 100.0,
-    "partial": 100.0,
-    "skipped": 100.0,
-    "manual_required": 100.0,
-    "cleanup_pending": 100.0,
-    "cleanup_exhausted": 100.0,
-}
 
-
-@dataclass
-class _LiveStreamTopicState:
-    topic: str
-    fetch_payload: Callable[[], Awaitable[dict[str, Any]]]
-    poll_seconds: float
-    subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
-    last_signature: str | None = None
-    last_payload: dict[str, Any] | None = None
-    producer_task: asyncio.Task[None] | None = None
-
-
-class _LiveStreamBroker:
-    def __init__(self) -> None:
-        self._topics: dict[str, _LiveStreamTopicState] = {}
-        self._lock = asyncio.Lock()
-
-    async def subscribe(
-        self,
-        *,
-        topic: str,
-        fetch_payload: Callable[[], Awaitable[dict[str, Any]]],
-        poll_seconds: float,
-        seed_payload: dict[str, Any] | None = None,
-    ) -> asyncio.Queue[dict[str, Any]]:
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_LIVE_WS_QUEUE_MAX_SIZE)
-        async with self._lock:
-            state = self._topics.get(topic)
-            if state is None:
-                state = _LiveStreamTopicState(
-                    topic=topic,
-                    fetch_payload=fetch_payload,
-                    poll_seconds=poll_seconds,
-                )
-                self._topics[topic] = state
-            else:
-                state.fetch_payload = fetch_payload
-                state.poll_seconds = poll_seconds
-
-            if seed_payload is not None and state.last_signature is None:
-                state.last_payload = seed_payload
-                state.last_signature = _stable_payload_signature(seed_payload)
-
-            state.subscribers.add(queue)
-            if state.producer_task is None or state.producer_task.done():
-                state.producer_task = asyncio.create_task(
-                    self._run_topic(state),
-                    name=f"ws-live-topic-{topic}",
-                )
-        return queue
-
-    async def unsubscribe(self, topic: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
-        producer_task: asyncio.Task[None] | None = None
-        async with self._lock:
-            state = self._topics.get(topic)
-            if state is None:
-                return
-            state.subscribers.discard(queue)
-            if state.subscribers:
-                return
-            producer_task = state.producer_task
-            state.producer_task = None
-            self._topics.pop(topic, None)
-        if producer_task is not None and not producer_task.done():
-            producer_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await producer_task
-
-    async def _broadcast(
-        self,
-        state: _LiveStreamTopicState,
-        payload: dict[str, Any],
-    ) -> None:
-        subscribers = tuple(state.subscribers)
-        for queue in subscribers:
-            await _queue_live_ws_message(queue, payload)
-
-    async def _run_topic(self, state: _LiveStreamTopicState) -> None:
-        while True:
-            await asyncio.sleep(max(0.1, state.poll_seconds))
-            try:
-                payload = await state.fetch_payload()
-            except Exception as exc:
-                await self._broadcast(
-                    state,
-                    {
-                        "type": "error",
-                        "topic": state.topic,
-                        "error": _live_ws_error_detail(exc),
-                        "ts": time.time(),
-                    },
-                )
-                continue
-
-            signature = _stable_payload_signature(payload)
-            is_initial = state.last_signature is None
-            if signature == state.last_signature:
-                continue
-            state.last_signature = signature
-            state.last_payload = payload
-            if is_initial:
-                continue
-            await self._broadcast(
-                state,
-                {
-                    "type": "update",
-                    "topic": state.topic,
-                    "data": payload,
-                    "ts": time.time(),
-                },
-            )
-
-    async def shutdown(self) -> None:
-        states: list[_LiveStreamTopicState]
-        async with self._lock:
-            states = list(self._topics.values())
-            self._topics.clear()
-        for state in states:
-            task = state.producer_task
-            if task is not None and not task.done():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-
-
-_LIVE_STREAM_BROKER = _LiveStreamBroker()
 
 _DATA_SYMBOL_METADATA_KEYS = {
     "symbol",
@@ -2254,6 +1544,7 @@ _DATA_SYMBOL_METADATA_KEYS = {
     "sources",
     "asset_class",
     "asset_classes",
+    "columns",
     "last_updated",
     "validation",
     "warning_message",
@@ -2262,6 +1553,7 @@ _DATA_SYMBOL_METADATA_KEYS = {
     "repo",
     "segment_count",
     "segments",
+    "source_details",
 }
 _DATA_SEGMENT_METADATA_KEYS = {
     "path",
@@ -2273,24 +1565,9 @@ _DATA_SEGMENT_METADATA_KEYS = {
     "last_updated",
     "validation",
     "error",
+    "source",
+    "asset_class",
 }
-
-
-# Residual position size below this threshold is treated as flat. Broker
-# fills and aggregated quantities are floats; exact-zero equality (S1244)
-# leaves dust positions open and pollutes the average price of the next fill.
-# 1e-6 also absorbs the float error of closing fills that overshoot by dust.
-LIVE_POSITION_FLAT_THRESHOLD = 1e-6
-
-
-def _safe_float(value: object, default: float = 0.0) -> float:
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(numeric):
-        return default
-    return numeric
 
 
 def _optional_float(value: object) -> float | None:
@@ -2397,7 +1674,7 @@ def _task_status_or_manual(value: object) -> str:
 
 
 def _task_status_weight(value: object) -> float:
-    return _TASK_STATUS_WEIGHTS.get(_task_status_or_manual(value), 100.0)
+    return _viewer_state._TASK_STATUS_WEIGHTS.get(_task_status_or_manual(value), 100.0)
 
 
 def _ensure_task_runtime_metadata(task: dict[str, Any]) -> None:
@@ -2444,7 +1721,7 @@ def _task_elapsed_seconds(task: dict[str, Any], status: str) -> int | None:
     elapsed = (ended - started).total_seconds()
     if elapsed < 0:
         return 0
-    return int(round(elapsed))
+    return round(elapsed)
 
 
 def _task_eta_seconds(task: dict[str, Any], status: str, elapsed_seconds: int | None) -> int | None:
@@ -2457,7 +1734,7 @@ def _task_eta_seconds(task: dict[str, Any], status: str, elapsed_seconds: int | 
     eta = elapsed_seconds * (100.0 - progress) / progress
     if not math.isfinite(eta):
         return None
-    return max(0, int(round(eta)))
+    return max(0, round(eta))
 
 
 def _json_safe(value: Any) -> Any:
@@ -2494,14 +1771,48 @@ def _normalize_backtest_sort(value: str) -> str:
     return "created_at"
 
 
+#: Backtest-list sort fields whose payload value is a measurement: ``None``
+#: (or a non-finite leftover) means "not measured" and must sort last in BOTH
+#: directions, never as a fabricated 0.0.
+_BACKTEST_MEASURED_SORT_FIELDS = {
+    "trade_count",
+    "win_rate",
+    "total_return",
+    "sharpe_ratio",
+    "cagr",
+    "psr",
+    "p_value",
+    "max_drawdown",
+}
+
+
 def _backtest_sort_key(item: dict[str, Any], sort_field: str) -> Any:
-    if sort_field in {"trade_count"}:
-        return int(item.get(sort_field, 0) or 0)
-    if sort_field == "win_rate":
-        return _normalize_win_rate(item.get("win_rate")) or 0.0
-    if sort_field in {"total_return", "sharpe_ratio", "cagr", "psr", "p_value", "max_drawdown"}:
-        return float(item.get(sort_field, 0.0) or 0.0)
+    # The measured branch derives from _BACKTEST_MEASURED_SORT_FIELDS so a new
+    # numeric field cannot be added to the set yet still sort as a string.
+    if sort_field in _BACKTEST_MEASURED_SORT_FIELDS:
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        if sort_field == "trade_count":
+            return int(_safe_float(value, 0.0) or 0)
+        if sort_field == "win_rate":
+            return _normalize_win_rate(value)
+        numeric = _safe_float(value, float("nan"))
+        return numeric if math.isfinite(numeric) else None
     return str(item.get(sort_field, "") or "")
+
+
+def _measured_last_sort_key(value: Any, *, descending: bool) -> tuple[int, float]:
+    """Ascending key that keeps unmeasured values last in both directions.
+
+    ``(0, oriented)`` for a measurement — negated when descending so the
+    ascending sort still yields largest-first — and ``(1, 0.0)`` for unknown,
+    which sorts after every measured value either way.
+    """
+    numeric = _safe_float(value, float("nan")) if value is not None else float("nan")
+    if not math.isfinite(numeric):
+        return (1, 0.0)
+    return (0, -numeric if descending else numeric)
 
 
 def _normalize_portfolio_sort(value: str) -> str:
@@ -2527,13 +1838,32 @@ def _normalize_portfolio_sort(value: str) -> str:
     return "created_at"
 
 
+_PORTFOLIO_MEASURED_SORT_FIELDS = {
+    "trade_count",
+    "total_return",
+    "sharpe_ratio",
+    "psr",
+    "p_value",
+    "cagr",
+    "max_drawdown",
+    "win_rate",
+}
+
+
 def _portfolio_sort_key(item: dict[str, Any], sort_field: str) -> Any:
     if sort_field in {"trade_count"}:
-        return int(_safe_float(item.get("trade_count"), 0))
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        return int(_safe_float(value, 0.0) or 0)
     if sort_field == "created_at":
         return str(item.get("created_at") or "")
-    if sort_field in {"total_return", "sharpe_ratio", "psr", "p_value", "cagr", "max_drawdown", "win_rate"}:
-        return float(_safe_float(item.get(sort_field), 0.0))
+    if sort_field in _PORTFOLIO_MEASURED_SORT_FIELDS:
+        value = item.get(sort_field)
+        if value is None:
+            return None
+        numeric = _safe_float(value, float("nan"))
+        return numeric if math.isfinite(numeric) else None
     return str(item.get(sort_field) or "")
 
 
@@ -2597,7 +1927,7 @@ def _downsample_numeric_minmax(values: list[float], *, limit: int) -> list[float
     sampled.append(float(values[-1]))
     # Hard cap in case bucket logic overshoots.
     if len(sampled) > normalized_limit:
-        sampled = sampled[: normalized_limit - 1] + [float(values[-1])]
+        sampled = [*sampled[: normalized_limit - 1], float(values[-1])]
     return sampled
 
 
@@ -2666,11 +1996,15 @@ def _portfolio_summary_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 account_capital=account_capital,
             ),
         }
-    cagr = _safe_float(stats.get("cagr"), 0.0)
-    max_drawdown = abs(_safe_float(stats.get("max_drawdown"), 0.0))
-    net_profit = _safe_float(stats.get("net_profit"), 0.0)
-    total_return = _safe_float(stats.get("total_return"), 0.0)
-    win_rate = _normalize_win_rate(stats.get("win_rate")) or 0.0
+    # None stays None: combined_stats carries null for a metric the producer
+    # named in undefined_metrics, and coercing it to 0.0 here would publish a
+    # fabricated measurement that sorts as measured zero.
+    cagr = _optional_float(stats.get("cagr"))
+    max_drawdown_raw = _optional_float(stats.get("max_drawdown"))
+    max_drawdown = abs(max_drawdown_raw) if max_drawdown_raw is not None else None
+    net_profit = _optional_float(stats.get("net_profit"))
+    total_return = _optional_float(stats.get("total_return"))
+    win_rate = _normalize_win_rate(stats.get("win_rate"))
     p_value = _optional_float(stats.get("p_value"))
     components = payload.get("components") if isinstance(payload.get("components"), list) else []
     return {
@@ -2679,16 +2013,22 @@ def _portfolio_summary_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "account_capital": account_capital,
         "strategy_count": len(components),
         "total_return": total_return,
-        "sharpe_ratio": round(_safe_float(stats.get("sharpe"), 0.0), 6),
-        "sharpe": round(_safe_float(stats.get("sharpe"), 0.0), 3),
-        "cagr": round(cagr * 100.0, 2),
+        "sharpe_ratio": _round_optional(_optional_float(stats.get("sharpe")), 6),
+        "sharpe": _round_optional(_optional_float(stats.get("sharpe")), 3),
+        "cagr": _round_optional(cagr * 100.0 if cagr is not None else None, 2),
         "max_drawdown": max_drawdown,
-        "max_drawdown_pct": round(max_drawdown * 100.0, 2),
-        "net_profit": round(net_profit, 2),
-        "net_profit_pct": round(net_profit / account_capital * 100, 2) if account_capital else 0.0,
+        "max_drawdown_pct": _round_optional(
+            max_drawdown * 100.0 if max_drawdown is not None else None, 2
+        ),
+        "net_profit": _round_optional(net_profit, 2),
+        "net_profit_pct": _round_optional(
+            net_profit / account_capital * 100 if net_profit is not None else None, 2
+        ),
         "psr": stats.get("psr"),
         "p_value": round(p_value, 6) if p_value is not None else None,
-        "win_rate": round(win_rate * 100.0, 2),
+        "win_rate": _round_optional(
+            win_rate * 100.0 if win_rate is not None else None, 2
+        ),
         "trade_count": int(_safe_float(stats.get("trade_count"), len(normalized_trades))),
         "equity_mini": _portfolio_equity_preview(payload.get("combined_equity", []), limit=50),
         "created_at": str(payload.get("created_at", "")),
@@ -2703,25 +2043,24 @@ def _refresh_portfolio_meta_cache() -> int:
         if not portfolio_id:
             continue
         next_cache[portfolio_id] = _portfolio_summary_from_payload(payload)
-    global _PORTFOLIO_META_CACHE_WARMED
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE.clear()
-        _PORTFOLIO_META_CACHE.update(next_cache)
-        _PORTFOLIO_META_CACHE_WARMED = True
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE.clear()
+        _viewer_state._PORTFOLIO_META_CACHE.update(next_cache)
+        _viewer_state._PORTFOLIO_META_CACHE_WARMED = True
     return len(next_cache)
 
 
 def _ensure_portfolio_meta_cache() -> None:
-    with _PORTFOLIO_META_CACHE_LOCK:
-        if _PORTFOLIO_META_CACHE_WARMED:
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        if _viewer_state._PORTFOLIO_META_CACHE_WARMED:
             return
     _refresh_portfolio_meta_cache()
 
 
 def _snapshot_portfolio_meta_cache() -> list[dict[str, Any]]:
     _ensure_portfolio_meta_cache()
-    with _PORTFOLIO_META_CACHE_LOCK:
-        return [dict(item) for item in _PORTFOLIO_META_CACHE.values()]
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        return [dict(item) for item in _viewer_state._PORTFOLIO_META_CACHE.values()]
 
 
 def _upsert_portfolio_meta_cache_from_payload(payload: dict[str, Any]) -> None:
@@ -2729,10 +2068,9 @@ def _upsert_portfolio_meta_cache_from_payload(payload: dict[str, Any]) -> None:
     if not portfolio_id:
         return
     summary = _portfolio_summary_from_payload(payload)
-    global _PORTFOLIO_META_CACHE_WARMED
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE[portfolio_id] = summary
-        _PORTFOLIO_META_CACHE_WARMED = True
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE[portfolio_id] = summary
+        _viewer_state._PORTFOLIO_META_CACHE_WARMED = True
 
 
 def _upsert_portfolio_meta_cache(portfolio_id: str) -> None:
@@ -2747,8 +2085,8 @@ def _remove_portfolio_meta_cache(portfolio_id: str) -> None:
     normalized_id = str(portfolio_id or "").strip()
     if not normalized_id:
         return
-    with _PORTFOLIO_META_CACHE_LOCK:
-        _PORTFOLIO_META_CACHE.pop(normalized_id, None)
+    with _viewer_state._PORTFOLIO_META_CACHE_LOCK:
+        _viewer_state._PORTFOLIO_META_CACHE.pop(normalized_id, None)
 
 
 def _sanitize_portfolio_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2777,7 +2115,7 @@ def _snapshot_portfolio_payloads() -> list[dict[str, Any]]:
     by_id: dict[str, dict[str, Any]] = {}
     PORTFOLIOS_DIR.mkdir(parents=True, exist_ok=True)
 
-    for file_path in sorted(PORTFOLIOS_DIR.glob("*.json")):
+    for file_path in sorted(PORTFOLIOS_DIR.glob(JSON_FILE_GLOB)):
         try:
             data = _normalize_portfolio_payload(json.loads(file_path.read_text(encoding="utf-8")))
         except (OSError, TypeError, ValueError) as exc:
@@ -3462,23 +2800,22 @@ def _refresh_backtest_meta_cache() -> int:
         (backtest_id, 50): list(preview_map.get(backtest_id, []))
         for backtest_id in backtest_ids
     }
-    global _BACKTEST_META_CACHE_SOURCE_MTIME_NS
-    with _BACKTEST_META_CACHE_LOCK:
-        _BACKTEST_META_CACHE.clear()
-        _BACKTEST_META_CACHE.update(next_cache)
-        _BACKTEST_META_CACHE_SOURCE_MTIME_NS = source_mtime_ns
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        _BACKTEST_EQUITY_PREVIEW_CACHE.clear()
-        _BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        _viewer_state._BACKTEST_META_CACHE.clear()
+        _viewer_state._BACKTEST_META_CACHE.update(next_cache)
+        _viewer_state._BACKTEST_META_CACHE_SOURCE_MTIME_NS = source_mtime_ns
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.clear()
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.update(next_preview_cache)
     return len(next_cache)
 
 
 def _ensure_backtest_meta_cache() -> None:
     source_mtime_ns = _current_backtest_store_mtime_ns()
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         if (
-            _BACKTEST_META_CACHE
-            and _BACKTEST_META_CACHE_SOURCE_MTIME_NS >= source_mtime_ns
+            _viewer_state._BACKTEST_META_CACHE
+            and _viewer_state._BACKTEST_META_CACHE_SOURCE_MTIME_NS >= source_mtime_ns
         ):
             return
     _refresh_backtest_meta_cache()
@@ -3541,43 +2878,51 @@ def _upsert_backtest_meta_cache(backtest_id: str) -> None:
             except (TypeError, ValueError):
                 continue
 
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         if row is None:
-            _BACKTEST_META_CACHE.pop(normalized_id, None)
+            _viewer_state._BACKTEST_META_CACHE.pop(normalized_id, None)
         else:
-            _BACKTEST_META_CACHE[normalized_id] = dict(row)
+            _viewer_state._BACKTEST_META_CACHE[normalized_id] = dict(row)
 
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        stale_keys = [key for key in _BACKTEST_EQUITY_PREVIEW_CACHE if key[0] == normalized_id]
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        stale_keys = [
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+            if key[0] == normalized_id
+        ]
         for key in stale_keys:
-            _BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
         if row is not None:
-            _BACKTEST_EQUITY_PREVIEW_CACHE[(normalized_id, 50)] = list(preview_values)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[(normalized_id, 50)] = list(preview_values)
 
 
 def _remove_backtest_meta_cache(backtest_id: str) -> None:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
         return
-    with _BACKTEST_META_CACHE_LOCK:
-        _BACKTEST_META_CACHE.pop(normalized_id, None)
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        _viewer_state._BACKTEST_META_CACHE.pop(normalized_id, None)
     _remove_backtest_equity_preview_cache(normalized_id)
 
 
 def _snapshot_backtest_meta_cache() -> list[dict[str, Any]]:
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
-        return [dict(item) for item in _BACKTEST_META_CACHE.values()]
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        return [dict(item) for item in _viewer_state._BACKTEST_META_CACHE.values()]
 
 
 def _remove_backtest_equity_preview_cache(backtest_id: str) -> None:
     normalized_id = str(backtest_id or "").strip()
     if not normalized_id:
         return
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        stale_keys = [key for key in _BACKTEST_EQUITY_PREVIEW_CACHE if key[0] == normalized_id]
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        stale_keys = [
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE
+            if key[0] == normalized_id
+        ]
         for key in stale_keys:
-            _BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.pop(key, None)
 
 
 def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> list[float]:
@@ -3592,8 +2937,8 @@ def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> lis
     normalized_limit = max(1, min(normalized_limit, 200))
 
     cache_key = (normalized_id, normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        cached = _BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        cached = _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
         if cached is not None:
             return list(cached)
 
@@ -3605,8 +2950,8 @@ def _cached_backtest_equity_preview(backtest_id: str, *, limit: int = 80) -> lis
         except (TypeError, ValueError):
             continue
 
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        _BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
     return values
 
 
@@ -3622,18 +2967,20 @@ def _cached_backtest_equity_preview_only(backtest_id: str, *, limit: int = 50) -
     normalized_limit = max(1, min(normalized_limit, 200))
 
     cache_key = (normalized_id, normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
-        cached = _BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+        cached = _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(cache_key)
         if cached is not None:
             return list(cached)
 
         fallback_keys = [
-            key for key in _BACKTEST_EQUITY_PREVIEW_CACHE.keys() if key[0] == normalized_id
+            key
+            for key in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.keys()
+            if key[0] == normalized_id
         ]
         if not fallback_keys:
             return []
         fallback_keys.sort(key=lambda key: key[1], reverse=True)
-        return list(_BACKTEST_EQUITY_PREVIEW_CACHE.get(fallback_keys[0], []))
+        return list(_viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE.get(fallback_keys[0], []))
 
 
 def _bulk_warm_backtest_equity_preview(backtest_ids: list[str], *, limit: int = 50) -> None:
@@ -3648,20 +2995,20 @@ def _bulk_warm_backtest_equity_preview(backtest_ids: list[str], *, limit: int = 
     normalized_limit = max(1, min(normalized_limit, 200))
 
     missing_ids: list[str] = []
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         for backtest_id in normalized_ids:
             cache_key = (backtest_id, normalized_limit)
-            if cache_key not in _BACKTEST_EQUITY_PREVIEW_CACHE:
+            if cache_key not in _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE:
                 missing_ids.append(backtest_id)
     if not missing_ids:
         return
 
     preview_map = load_backtest_equity_preview_map(missing_ids, limit=normalized_limit)
-    with _BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
+    with _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE_LOCK:
         for backtest_id in missing_ids:
             cache_key = (backtest_id, normalized_limit)
             values = preview_map.get(backtest_id, [])
-            _BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
+            _viewer_state._BACKTEST_EQUITY_PREVIEW_CACHE[cache_key] = list(values)
 
 
 def _warm_backtest_equity_preview_cache(limit: int = 50) -> None:
@@ -3673,7 +3020,11 @@ def _warm_backtest_equity_preview_cache(limit: int = 50) -> None:
 def _normalize_win_rate(value: Any) -> float | None:
     if value is None:
         return None
-    numeric = _safe_float(value, default=0.0)
+    # _optional_float, not _safe_float: a NaN/inf/unparseable stored value is
+    # unmeasured (None), not a measured 0% win rate.
+    numeric = _optional_float(value)
+    if numeric is None:
+        return None
     if numeric > 1.0 and numeric <= 100.0:
         numeric = numeric / 100.0
     if numeric < 0.0:
@@ -3695,13 +3046,19 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
     timeframe = normalize_timeframe(str(meta.get("timeframe") or ""))
     start = str(meta.get("start_date") or "")
     end = str(meta.get("end_date") or "")
-    total_return_decimal = _safe_float(meta.get("total_return"), 0.0)
-    total_pnl = _safe_float(meta.get("total_pnl"), 0.0)
+    total_return_decimal = _optional_float(meta.get("total_return"))
+    # _optional_float, not _safe_float: an undefined total_pnl (null in the
+    # stored stats) is unmeasured, not a measured 0.00 profit.
+    total_pnl = _optional_float(meta.get("total_pnl"))
     initial_capital = _safe_float(meta.get("initial_capital"), 0.0)
     net_profit_pct = (
         total_pnl / initial_capital * 100.0
-        if initial_capital > 0
-        else total_return_decimal * 100.0
+        if total_pnl is not None and initial_capital > 0
+        else (
+            total_return_decimal * 100.0
+            if total_return_decimal is not None
+            else None
+        )
     )
     # An undefined CAGR (ruined run, #132) stays undefined: falling back to the
     # total return would publish a measured-looking annualised figure.
@@ -3713,7 +3070,7 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
     sharpe_ratio = _optional_float(meta.get("sharpe_ratio"))
     psr = _optional_float(meta.get("psr"))
     p_value = _optional_float(meta.get("p_value"))
-    max_drawdown_decimal = abs(_safe_float(meta.get("max_drawdown"), 0.0))
+    max_drawdown_decimal = _magnitude_or_none(meta.get("max_drawdown"))
     trade_count = max(int(meta.get("trade_count", 0) or 0), 0)
     backtest_id = str(meta.get("id") or "").strip()
     win_rate = _normalize_win_rate(meta.get("win_rate"))
@@ -3737,9 +3094,13 @@ def _backtest_summary_from_meta(meta: dict[str, Any]) -> dict[str, Any]:
         "sharpe": sharpe_ratio,
         "sharpe_ratio": sharpe_ratio,
         "cagr": round(cagr_decimal * 100.0, 2) if cagr_decimal is not None else None,
-        "max_drawdown_pct": round(max_drawdown_decimal * 100.0, 2),
-        "net_profit": round(total_pnl, 6),
-        "net_profit_pct": round(net_profit_pct, 2),
+        "max_drawdown_pct": (
+            round(max_drawdown_decimal * 100.0, 2)
+            if max_drawdown_decimal is not None
+            else None
+        ),
+        "net_profit": round(total_pnl, 6) if total_pnl is not None else None,
+        "net_profit_pct": _round_optional(net_profit_pct, 2),
         "psr": _round_optional(psr, 4),
         "p_value": _round_optional(p_value, 6),
         "win_rate": round(win_rate, 6) if win_rate is not None else None,
@@ -3812,6 +3173,19 @@ def _backtest_fingerprint(item: dict[str, Any]) -> str:
 def _backtest_meta_list_sorted(sort_field: str, order: str) -> list[dict[str, Any]]:
     items = _snapshot_backtest_meta_cache()
     reverse = order == "desc"
+    if sort_field in _BACKTEST_MEASURED_SORT_FIELDS:
+        # Unmeasured metrics sort last in BOTH directions (never as 0.0).
+        # This MUST stay a stable two-pass sort: collapsing it into one
+        # ``reverse=reverse`` sort would invert the (1, 0.0) unmeasured
+        # bucket to first place. Stable two-pass keeps the id tiebreak in
+        # the requested direction.
+        items.sort(key=lambda item: str(item.get("id") or ""), reverse=reverse)
+        items.sort(
+            key=lambda item: _measured_last_sort_key(
+                _backtest_sort_key(item, sort_field), descending=reverse
+            )
+        )
+        return items
     items.sort(
         key=lambda item: (_backtest_sort_key(item, sort_field), str(item.get("id") or "")),
         reverse=reverse,
@@ -4364,7 +3738,7 @@ def _coalesced_cleanup_state_path() -> Path:
 
 
 def _load_coalesced_cleanup_state() -> dict[str, dict[str, Any]]:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         try:
             payload = json.loads(_coalesced_cleanup_state_path().read_text(encoding="utf-8"))
         except (OSError, TypeError, ValueError):
@@ -4384,13 +3758,13 @@ def _load_coalesced_cleanup_state() -> dict[str, dict[str, Any]]:
                 "attempts": attempts,
                 "exhausted": bool(entry.get("exhausted")),
             }
-            if len(state) >= _COALESCED_CLEANUP_MAX_ENTRIES:
+            if len(state) >= _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES:
                 break
         return state
 
 
 def _write_coalesced_cleanup_state(state: dict[str, dict[str, Any]]) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         path = _coalesced_cleanup_state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomically(path, json.dumps(state, sort_keys=True))
@@ -4399,19 +3773,19 @@ def _write_coalesced_cleanup_state(state: dict[str, dict[str, Any]]) -> None:
 def _update_coalesced_cleanup_state(
     task_id: str, *, attempts: int, exhausted: bool
 ) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         state = _load_coalesced_cleanup_state()
         state[task_id] = {
             "attempts": max(0, int(attempts)),
             "exhausted": bool(exhausted),
         }
-        while len(state) > _COALESCED_CLEANUP_MAX_ENTRIES:
+        while len(state) > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES:
             state.pop(next(iter(state)))
         _write_coalesced_cleanup_state(state)
 
 
 def _clear_coalesced_cleanup_state(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         state = _load_coalesced_cleanup_state()
         if task_id not in state:
             return
@@ -4478,41 +3852,39 @@ def _coalesced_cleanup_attempts(
             )
         except (TypeError, ValueError):
             config_attempts = 0
-    return max(persisted, config_attempts, _COALESCED_CLEANUP_ATTEMPTS.get(task_id, 0))
-
-
-_COALESCED_CLEANUP_PENDING: set[str] = set()
-_COALESCED_CLEANUP_ORDER: list[str] = []
-_COALESCED_CLEANUP_ATTEMPTS: dict[str, int] = {}
-_COALESCED_CLEANUP_EXHAUSTED: set[str] = set()
-_COALESCED_CLEANUP_MAX_ENTRIES = 1024
-_COALESCED_CLEANUP_MAX_ATTEMPTS = 5
-_COALESCED_CLEANUP_STATE_LOCK = threading.RLock()
+    return max(
+        persisted,
+        config_attempts,
+        _viewer_state._COALESCED_CLEANUP_ATTEMPTS.get(task_id, 0),
+    )
 
 
 def _remember_coalesced_cleanup(task_id: str) -> tuple[str, ...]:
     evicted: list[str] = []
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        if task_id not in _COALESCED_CLEANUP_PENDING:
-            _COALESCED_CLEANUP_PENDING.add(task_id)
-            while task_id in _COALESCED_CLEANUP_ORDER:
-                _COALESCED_CLEANUP_ORDER.remove(task_id)
-            _COALESCED_CLEANUP_ORDER.append(task_id)
-        while len(_COALESCED_CLEANUP_ORDER) > _COALESCED_CLEANUP_MAX_ENTRIES:
-            oldest = _COALESCED_CLEANUP_ORDER.pop(0)
-            _COALESCED_CLEANUP_PENDING.discard(oldest)
-            _COALESCED_CLEANUP_ATTEMPTS.pop(oldest, None)
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        if task_id not in _viewer_state._COALESCED_CLEANUP_PENDING:
+            _viewer_state._COALESCED_CLEANUP_PENDING.add(task_id)
+            while task_id in _viewer_state._COALESCED_CLEANUP_ORDER:
+                _viewer_state._COALESCED_CLEANUP_ORDER.remove(task_id)
+            _viewer_state._COALESCED_CLEANUP_ORDER.append(task_id)
+        while (
+            len(_viewer_state._COALESCED_CLEANUP_ORDER)
+            > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES
+        ):
+            oldest = _viewer_state._COALESCED_CLEANUP_ORDER.pop(0)
+            _viewer_state._COALESCED_CLEANUP_PENDING.discard(oldest)
+            _viewer_state._COALESCED_CLEANUP_ATTEMPTS.pop(oldest, None)
             evicted.append(oldest)
     return tuple(evicted)
 
 
 def _forget_coalesced_cleanup(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        _COALESCED_CLEANUP_PENDING.discard(task_id)
-        _COALESCED_CLEANUP_ATTEMPTS.pop(task_id, None)
-        _COALESCED_CLEANUP_EXHAUSTED.discard(task_id)
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        _viewer_state._COALESCED_CLEANUP_PENDING.discard(task_id)
+        _viewer_state._COALESCED_CLEANUP_ATTEMPTS.pop(task_id, None)
+        _viewer_state._COALESCED_CLEANUP_EXHAUSTED.discard(task_id)
         try:
-            _COALESCED_CLEANUP_ORDER.remove(task_id)
+            _viewer_state._COALESCED_CLEANUP_ORDER.remove(task_id)
         except ValueError:
             pass
 
@@ -4567,14 +3939,17 @@ def _persist_coalesced_cleanup_state(
 
 
 def _remember_coalesced_cleanup_exhausted(task_id: str) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
-        _COALESCED_CLEANUP_EXHAUSTED.add(task_id)
-        while len(_COALESCED_CLEANUP_EXHAUSTED) > _COALESCED_CLEANUP_MAX_ENTRIES:
-            _COALESCED_CLEANUP_EXHAUSTED.pop()
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+        _viewer_state._COALESCED_CLEANUP_EXHAUSTED.add(task_id)
+        while (
+            len(_viewer_state._COALESCED_CLEANUP_EXHAUSTED)
+            > _viewer_state._COALESCED_CLEANUP_MAX_ENTRIES
+        ):
+            _viewer_state._COALESCED_CLEANUP_EXHAUSTED.pop()
 
 
 def _exhaust_coalesced_cleanup(task_id: str, attempts: int) -> None:
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         _forget_coalesced_cleanup(task_id)
     _remember_coalesced_cleanup_exhausted(task_id)
     _persist_coalesced_cleanup_state(task_id, attempts=attempts, exhausted=True)
@@ -4585,10 +3960,10 @@ def _retry_coalesced_cleanup(task_id: str) -> bool:
         delete_background_task_record(task_id)
     except Exception as exc:
         attempts = _coalesced_cleanup_attempts(task_id) + 1
-        with _COALESCED_CLEANUP_STATE_LOCK:
-            _COALESCED_CLEANUP_ATTEMPTS[task_id] = attempts
+        with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
+            _viewer_state._COALESCED_CLEANUP_ATTEMPTS[task_id] = attempts
             _remember_coalesced_cleanup(task_id)
-        if attempts >= _COALESCED_CLEANUP_MAX_ATTEMPTS:
+        if attempts >= _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS:
             _exhaust_coalesced_cleanup(task_id, attempts)
         else:
             _persist_coalesced_cleanup_state(
@@ -4600,7 +3975,7 @@ def _retry_coalesced_cleanup(task_id: str) -> bool:
             exc,
         )
         return False
-    with _COALESCED_CLEANUP_STATE_LOCK:
+    with _viewer_state._COALESCED_CLEANUP_STATE_LOCK:
         _forget_coalesced_cleanup(task_id)
     try:
         _clear_coalesced_cleanup_state(task_id)
@@ -4615,8 +3990,8 @@ def _get_task(task_id: str) -> dict[str, Any] | None:
         return None
     task_id = normalized
     with DATA_TASKS_LOCK:
-        cleanup_pending = task_id in _COALESCED_CLEANUP_PENDING
-        cleanup_exhausted = task_id in _COALESCED_CLEANUP_EXHAUSTED
+        cleanup_pending = task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+        cleanup_exhausted = task_id in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
         if cleanup_pending or cleanup_exhausted:
             DATA_TASKS.pop(task_id, None)
     if cleanup_exhausted:
@@ -4671,10 +4046,10 @@ def _evict_coalesced_cleanup_tasks() -> tuple[set[str], int]:
     with DATA_TASKS_LOCK:
         cleanup_ids = {
             task_id
-            for task_id in _COALESCED_CLEANUP_PENDING
-            if task_id not in _COALESCED_CLEANUP_EXHAUSTED
+            for task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+            if task_id not in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
         }
-        for task_id in set(_COALESCED_CLEANUP_PENDING):
+        for task_id in set(_viewer_state._COALESCED_CLEANUP_PENDING):
             DATA_TASKS.pop(task_id, None)
         return cleanup_ids, len(DATA_TASKS)
 
@@ -4684,12 +4059,15 @@ def _hydrate_background_task_records(
 ) -> tuple[set[str], int]:
     cleanup_ids: set[str] = {
         task_id
-        for task_id in _COALESCED_CLEANUP_PENDING
-        if task_id not in _COALESCED_CLEANUP_EXHAUSTED
+        for task_id in _viewer_state._COALESCED_CLEANUP_PENDING
+        if task_id not in _viewer_state._COALESCED_CLEANUP_EXHAUSTED
     }
     exhausted_ids: set[str] = set()
     with DATA_TASKS_LOCK:
-        for task_id in set(_COALESCED_CLEANUP_PENDING) | _COALESCED_CLEANUP_EXHAUSTED:
+        for task_id in (
+            set(_viewer_state._COALESCED_CLEANUP_PENDING)
+            | _viewer_state._COALESCED_CLEANUP_EXHAUSTED
+        ):
             DATA_TASKS.pop(task_id, None)
         for record in records:
             task_id = str(record.get("id") or "").strip()
@@ -4701,7 +4079,10 @@ def _hydrate_background_task_records(
                 continue
             if _is_coalesced_cleanup_pending(record):
                 DATA_TASKS.pop(task_id, None)
-                if _coalesced_cleanup_attempts(task_id, record) >= _COALESCED_CLEANUP_MAX_ATTEMPTS:
+                if (
+                    _coalesced_cleanup_attempts(task_id, record)
+                    >= _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS
+                ):
                     exhausted_ids.add(task_id)
                 else:
                     _remember_coalesced_cleanup(task_id)
@@ -4725,15 +4106,18 @@ def _hydrate_background_task_records(
                 DATA_TASKS.pop(task_id, None)
     for task_id in exhausted_ids:
         _exhaust_coalesced_cleanup(
-            task_id, max(_COALESCED_CLEANUP_MAX_ATTEMPTS, _coalesced_cleanup_attempts(task_id))
+            task_id,
+            max(
+                _viewer_state._COALESCED_CLEANUP_MAX_ATTEMPTS,
+                _coalesced_cleanup_attempts(task_id),
+            ),
         )
     return cleanup_ids, len(DATA_TASKS)
 
 
 def _hydrate_task_cache_once(force: bool = False) -> int:
-    global _TASK_CACHE_HYDRATED
-    with _TASK_CACHE_HYDRATION_LOCK:
-        if _TASK_CACHE_HYDRATED and not force:
+    with _viewer_state._TASK_CACHE_HYDRATION_LOCK:
+        if _viewer_state._TASK_CACHE_HYDRATED and not force:
             cleanup_ids, size = _evict_coalesced_cleanup_tasks()
             for task_id in cleanup_ids:
                 _retry_coalesced_cleanup(task_id)
@@ -4742,7 +4126,7 @@ def _hydrate_task_cache_once(force: bool = False) -> int:
         cleanup_ids, size = _hydrate_background_task_records(records)
         for task_id in cleanup_ids:
             _retry_coalesced_cleanup(task_id)
-        _TASK_CACHE_HYDRATED = True
+        _viewer_state._TASK_CACHE_HYDRATED = True
         return size
 
 
@@ -4842,35 +4226,144 @@ def _discard_coalesced_download_registration(task_id: str) -> None:
         )
 
 
+def _dukascopy_scope_identity(
+    identity: dict[str, Any],
+    dukascopy_pipeline: Any,
+    dukascopy_scoped: bool,
+) -> dict[str, Any]:
+    """Single-flight scope fields, derived from ``SCOPED_FETCH_PARAMS`` (#488).
+
+    Every field the pipeline's ``update_dataset`` honours must participate
+    in the key, so the field set is read from ``SCOPED_FETCH_PARAMS`` — not
+    hard-coded — and each value is normalised from the parameter's declared
+    default (``bool`` flags coerce with ``bool()``, string/``None`` fields
+    with ``str()``). ``timeframes`` is excluded: it is already a top-level
+    genesis-normalized key. When the pipeline does not honour scoped
+    fetching yet, every field collapses to its type-empty so differently
+    scoped requests still share one key.
+    """
+    import inspect
+
+    params = inspect.signature(dukascopy_pipeline.update_dataset).parameters
+    scope: dict[str, Any] = {}
+    for param_name in dukascopy_pipeline.SCOPED_FETCH_PARAMS:
+        if param_name == "timeframes":
+            continue
+        default = params[param_name].default if param_name in params else None
+        if not dukascopy_scoped:
+            scope[param_name] = _dukascopy_scope_default(default)
+            continue
+        scope[param_name] = _dukascopy_scope_value(identity, param_name, default)
+    return scope
+
+
+def _dukascopy_scope_default(default: Any) -> Any:
+    """Type-empty scope value used when scoped fetching is unsupported."""
+    if isinstance(default, bool):
+        return False
+    if isinstance(default, str) or default is None:
+        return ""
+    return None
+
+
+def _dukascopy_scope_value(identity: dict[str, Any], param_name: str, default: Any) -> Any:
+    """Normalise one request field the way ``update_dataset`` declares it."""
+    value = identity.get(param_name)
+    if param_name == "price_type":
+        value = value or identity.get("offer_side")
+    if isinstance(default, bool):
+        return bool(value)
+    if isinstance(default, str) or default is None:
+        return str(value or "")
+    return value
+
+
+def _dukascopy_request_identity(identity: dict[str, Any]) -> dict[str, Any]:
+    """Single-flight identity fields for a dukascopy download request (#488).
+
+    Symbols key on their canonical pipeline name so an alias request and a
+    canonical request coalesce instead of running two pipeline updates on the
+    same dataset; timeframes key on genesis spellings; ``end`` is clamped to
+    the last complete UTC day exactly as ``_dukascopy_download_command`` does,
+    or identical commands would get distinct keys and duplicate updates.
+    """
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    symbols = [
+        canonical_symbol(str(symbol)) or str(symbol).strip().upper()
+        for symbol in identity.get("symbols", [])
+    ]
+    # ``supports_scoped_fetch`` is derived from ``update_dataset``'s
+    # signature, so the collapse below tracks the implemented capability —
+    # there is no flag to flip ahead of the implementation (#488).
+    dukascopy_scoped = dukascopy_pipeline.supports_scoped_fetch()
+    if dukascopy_scoped:
+        # Genesis spellings (m1, h1, ...) are the canonical key form; a
+        # caller bypassing _prepare_download_request could pass platform
+        # spellings (1m, 1h) that would otherwise split the single-flight
+        # key for the same dataset (#488).
+        timeframes = list(
+            dict.fromkeys(
+                _normalize_dukascopy_genesis_timeframe(str(t))
+                for t in identity.get("timeframes", [])
+            )
+        )
+    else:
+        timeframes = []
+    end = identity.get("end") or None
+    if end:
+        end_day = _iso_date_or_none(end)
+        last_complete = dukascopy_pipeline.last_complete_utc_day()
+        if end_day is not None and end_day > last_complete:
+            end = last_complete.isoformat()
+    return {
+        "symbols": symbols,
+        "timeframes": timeframes,
+        "end": end,
+        "scope": _dukascopy_scope_identity(identity, dukascopy_pipeline, dukascopy_scoped),
+    }
+
+
 def _download_request_key_for_source(identity: dict[str, Any]) -> str:
-    source = str(identity.get("source") or "")
+    source = _normalize_download_source(identity.get("source"))
+    if source == "dukascopy":
+        dukascopy_identity = _dukascopy_request_identity(identity)
+        symbols = dukascopy_identity["symbols"]
+        timeframes = dukascopy_identity["timeframes"]
+        end = dukascopy_identity["end"]
+        scope = dukascopy_identity["scope"]
+    else:
+        symbols = [
+            str(symbol).strip().upper() for symbol in identity.get("symbols", [])
+        ]
+        timeframes = identity.get("timeframes", [])
+        end = identity.get("end") or None
+        scope = {}
     request_identity = {
         "source": source,
-        "symbols": identity.get("symbols", []),
-        "timeframes": identity.get("timeframes", []),
+        "symbols": symbols,
+        "timeframes": timeframes,
         "start": identity.get("start") or None,
-        "end": identity.get("end") or None,
-        "price_type": "",
-        "merge_tick": False,
-        "merge_s1": False,
+        "end": end,
+        # ``scope`` carries exactly the fields in
+        # ``dukascopy_pipeline.SCOPED_FETCH_PARAMS`` (derived, not
+        # hard-coded) when the pipeline honours them; pacing and
+        # validation-only options always collapse because ``update_dataset``
+        # manages its own pacing (#488).
+        "scope": scope,
         "batch_size": 0,
         "pause_ms": 0,
         "options": {},
     }
     if source == "dolthub":
+        # Invariant (#157): a DoltHub download is always the full dataset -
+        # `_generic_download_command` runs `dolthub_manager update`, which
+        # takes no symbol/timeframe/date arguments - so every request shares
+        # one single-flight key and scoping fields are deliberately dropped.
+        # If dolthub_manager ever gains scoped updates, this collapse becomes
+        # a bug: a differently scoped request would merge into the running one.
         request_identity.update(symbols=[], timeframes=[], start=None, end=None)
-    if source in {"dukascopy", "jforex"}:
-        request_identity["price_type"] = identity.get("offer_side", "")
-        request_identity["options"] = {
-            "query_timeout_seconds": identity.get("query_timeout_seconds", 900)
-        }
-    if source in {"dukascopy", "jforex"}:
-        request_identity.update(
-            merge_tick=bool(identity.get("merge_tick")),
-            merge_s1=bool(identity.get("merge_s1")),
-            batch_size=identity.get("batch_size", 0),
-            pause_ms=identity.get("pause_ms", 0),
-        )
     return legacy_viewer._download_request_key(request_identity)
 
 
@@ -4936,52 +4429,6 @@ def _start_data_task(
     )
 
 
-def _start_dukascopy_task(
-    task_id: str, cmd: list[str], **kwargs: Any
-) -> dict[str, Any]:
-    request_key = _download_request_key_for_source(
-        {
-            "source": "dukascopy",
-            "symbols": kwargs.get("symbols", []),
-            "timeframes": kwargs.get("timeframes", []),
-            "start": kwargs.get("start"),
-            "end": kwargs.get("end"),
-            "offer_side": kwargs.get("price_type", "bid"),
-            "merge_tick": kwargs.get("merge_tick", False),
-            "merge_s1": kwargs.get("merge_s1", False),
-            "batch_size": kwargs.get("batch_size", 10),
-            "pause_ms": kwargs.get("pause_ms", 1000),
-            "query_timeout_seconds": kwargs.get("query_timeout_seconds", 900),
-        }
-    )
-    return _start_singleflight_download(
-        task_id, request_key, _LEGACY_START_DUKASCOPY_TASK, cmd, **kwargs
-    )
-
-
-def _start_jforex_task(
-    task_id: str, cmd: list[str], **kwargs: Any
-) -> dict[str, Any]:
-    request_key = _download_request_key_for_source(
-        {
-            "source": kwargs.get("source_label", "jforex"),
-            "symbols": kwargs.get("symbols", []),
-            "timeframes": kwargs.get("timeframes", []),
-            "start": kwargs.get("start"),
-            "end": kwargs.get("end"),
-            "offer_side": kwargs.get("offer_side", "bid"),
-            "merge_tick": kwargs.get("merge_tick", False),
-            "merge_s1": kwargs.get("merge_s1", False),
-            "batch_size": kwargs.get("batch_size", 10),
-            "pause_ms": kwargs.get("pause_ms", 1000),
-            "query_timeout_seconds": kwargs.get("query_timeout_seconds", 900),
-        }
-    )
-    return _start_singleflight_download(
-        task_id, request_key, _LEGACY_START_JFOREX_TASK, cmd, **kwargs
-    )
-
-
 def _serialize_task(
     task_id: str,
     task: dict[str, Any],
@@ -5034,18 +4481,18 @@ def _serialize_task(
     return safe_payload if isinstance(safe_payload, dict) else {}
 
 
-_LEGACY_HOOKS_INSTALLED = False
-
-
 def install_legacy_task_hooks() -> None:
     """Wire the persistence-aware task wrappers into the legacy core module.
 
     Explicit injection (called from lifespan startup) instead of import-time
     attribute reassignment: behavior no longer depends on which module was
-    imported first and the wrapper chain is visible to static analysis.
+    imported first and the wrapper chain is visible to static analysis. It must
+    run before any helper that creates or updates task records — writes made
+    before installation land on the in-memory originals and never persist.
+    ``_resume_interrupted_tasks`` enforces this with a RuntimeError; the other
+    helpers rely on the lifespan calling this first.
     """
-    global _LEGACY_HOOKS_INSTALLED
-    if _LEGACY_HOOKS_INSTALLED:
+    if _viewer_state._LEGACY_HOOKS_INSTALLED:
         return
     legacy_viewer._create_task_record = _create_task_record
     legacy_viewer._get_task = _get_task
@@ -5055,28 +4502,7 @@ def install_legacy_task_hooks() -> None:
     legacy_viewer._update_task_progress = _update_task_progress
     legacy_viewer._mark_task_finished = _mark_task_finished
     legacy_viewer._serialize_task = _serialize_task
-    _LEGACY_HOOKS_INSTALLED = True
-
-
-def _serialize_live_timestamp(value: datetime | str | None) -> tuple[str, float]:
-    if isinstance(value, datetime):
-        ts = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    elif isinstance(value, str):
-        parsed = pd.to_datetime(value, utc=True, errors="coerce")
-        if pd.isna(parsed):
-            return "", 0.0
-        ts = parsed.to_pydatetime()
-    else:
-        return "", 0.0
-    return ts.isoformat(), float(ts.timestamp())
-
-
-def _stable_payload_signature(payload: Any) -> str:
-    try:
-        safe_payload = redact_value(payload)
-        return json.dumps(safe_payload, sort_keys=True, default=str, separators=(",", ":"))
-    except Exception:
-        return redact_text(repr(payload))
+    _viewer_state._LEGACY_HOOKS_INSTALLED = True
 
 
 def _redact_ws_message(message: Any) -> dict[str, Any]:
@@ -5173,7 +4599,7 @@ async def _stream_live_payload(
         )
     )
 
-    queue = await _LIVE_STREAM_BROKER.subscribe(
+    queue = await _viewer_state._LIVE_STREAM_BROKER.subscribe(
         topic=topic,
         fetch_payload=fetch_payload,
         poll_seconds=poll_seconds,
@@ -5202,7 +4628,7 @@ async def _stream_live_payload(
             with suppress(asyncio.CancelledError):
                 await consumer_task
         if queue is not None:
-            await _LIVE_STREAM_BROKER.unsubscribe(topic, queue)
+            await _viewer_state._LIVE_STREAM_BROKER.unsubscribe(topic, queue)
 
 
 def _serialize_live_account_payload(account: Any) -> dict[str, Any]:
@@ -5219,37 +4645,34 @@ def _serialize_live_account_payload(account: Any) -> dict[str, Any]:
     }
 
 
-def _serialize_live_deployment_payload(deployment: LiveDeploymentConfig) -> dict[str, Any]:
-    # STOPPED is a request, not a fact. The daemon marks
-    # `stopped_enforced_at` only after a *complete* cancel-and-flatten sweep, so
-    # a STOPPED row without that stamp still has exposure at the broker. The
-    # payload says so explicitly; a bare `status: STOPPED` is what let the
-    # dashboard report a stop that had only partially happened.
-    stopped_enforced_at = deployment.stopped_enforced_at
-    exposure_may_be_open = (
-        str(deployment.status or "").strip().upper() == "STOPPED"
-        and stopped_enforced_at is None
-    )
-    payload = {
-        "id": str(deployment.id),
-        "strategy_name": deployment.strategy_name,
-        "account_id": deployment.account_id,
-        "symbols": deployment.symbols,
-        "timeframe": deployment.timeframe,
-        "status": deployment.status,
-        "stopped_enforced_at": (
-            stopped_enforced_at.isoformat() if stopped_enforced_at is not None else None
-        ),
-        "exposure_may_be_open": exposure_may_be_open,
-        "signal_source_type": deployment.signal_source_type,
-        "signal_source_id": deployment.signal_source_id,
-        "symbol_filter": deployment.symbol_filter,
-        "signal_source": deployment.signal_source,
-        "signal_config": deployment.signal_config,
-        "settings": deployment.settings,
+#: How many conflicting signals one deployment's payload may carry before the viewer
+#: truncates the list. The halt is binary; the ids are the evidence an operator needs
+#: to reconcile, so the cap is generous and states itself when it bites.
+MAX_BROKER_ORDER_CONFLICT_ROWS = 20
+
+
+def _broker_order_conflict_health(
+    grouped: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Fleet-wide unresolved broker order id conflicts (#126), for the dashboard.
+
+    Same read as :func:`live_runner.broker_order_conflicts.check_broker_order_conflicts`,
+    kept here because the payload caps how many rows it carries: the daemon loop wants
+    every one, a dashboard wants the shape of the problem.
+
+    ``grouped`` is the already-read mapping. The dashboard needs it anyway to annotate
+    its ACTIVE rows, and the read is a full scan of the signal table, so a caller that
+    has it passes it rather than scanning twice for one response.
+    """
+    if grouped is None:
+        grouped = deployments_with_broker_order_conflicts(limit=CONFLICT_SCAN_LIMIT)
+    conflicts = [conflict for rows in grouped.values() for conflict in rows]
+    return {
+        "status": "error" if conflicts else "ok",
+        "deployment_ids": sorted(grouped),
+        "conflicts": conflicts[:MAX_BROKER_ORDER_CONFLICT_ROWS],
+        "truncated": len(conflicts) > MAX_BROKER_ORDER_CONFLICT_ROWS,
     }
-    safe_payload = redact_value(payload)
-    return safe_payload if isinstance(safe_payload, dict) else {}
 
 
 #: A service that has not reported activity for this long is reported stale. The
@@ -5292,6 +4715,10 @@ def _serialize_service_payload(service: Service) -> dict[str, Any]:
         # one, which is exactly the ambiguity a heartbeat exists to remove.
         "last_activity_age_seconds": None if age_seconds is None else max(0.0, age_seconds),
         "is_stale": last_activity is None or age_seconds > SERVICE_STALE_AFTER_SECONDS,
+        # Discord signal ingestion was removed: stored discord_bot rows are
+        # retired - nothing runs them, so the UI marks them instead of
+        # showing a RUNNING nothing executes.
+        "retired": service.type == ServiceType.DISCORD_BOT,
         "created_at": service.created_at.isoformat(),
     }
     safe_payload = redact_value(payload)
@@ -5362,21 +4789,23 @@ def _discover_live_accounts_payload() -> list[dict[str, Any]]:
 def _cached_live_accounts_payload(*, force_refresh: bool = False) -> list[dict[str, Any]]:
     now = time.monotonic()
     provider_marker = id(discover_configured_accounts)
-    with _LIVE_ACCOUNTS_CACHE_LOCK:
+    with _viewer_state._LIVE_ACCOUNTS_CACHE_LOCK:
         if (
             not force_refresh
-            and now < float(_LIVE_ACCOUNTS_CACHE.get("expires_at", 0.0))
-            and _LIVE_ACCOUNTS_CACHE.get("provider_marker") == provider_marker
+            and now < float(_viewer_state._LIVE_ACCOUNTS_CACHE.get("expires_at", 0.0))
+            and _viewer_state._LIVE_ACCOUNTS_CACHE.get("provider_marker") == provider_marker
         ):
-            cached = _LIVE_ACCOUNTS_CACHE.get("payload", [])
+            cached = _viewer_state._LIVE_ACCOUNTS_CACHE.get("payload", [])
             if isinstance(cached, list):
                 return [dict(item) for item in cached if isinstance(item, dict)]
 
     payload = _discover_live_accounts_payload()
-    with _LIVE_ACCOUNTS_CACHE_LOCK:
-        _LIVE_ACCOUNTS_CACHE["payload"] = [dict(item) for item in payload]
-        _LIVE_ACCOUNTS_CACHE["expires_at"] = time.monotonic() + _LIVE_ACCOUNTS_CACHE_TTL_SECONDS
-        _LIVE_ACCOUNTS_CACHE["provider_marker"] = provider_marker
+    with _viewer_state._LIVE_ACCOUNTS_CACHE_LOCK:
+        _viewer_state._LIVE_ACCOUNTS_CACHE["payload"] = [dict(item) for item in payload]
+        _viewer_state._LIVE_ACCOUNTS_CACHE["expires_at"] = (
+            time.monotonic() + _viewer_state._LIVE_ACCOUNTS_CACHE_TTL_SECONDS
+        )
+        _viewer_state._LIVE_ACCOUNTS_CACHE["provider_marker"] = provider_marker
         return [dict(item) for item in payload]
 
 
@@ -5442,16 +4871,20 @@ def _list_strategies_payload() -> list[dict[str, Any]]:
 
 def _cached_strategies_payload(*, force_refresh: bool = False) -> list[dict[str, Any]]:
     now = time.monotonic()
-    with _STRATEGIES_CACHE_LOCK:
-        if not force_refresh and now < float(_STRATEGIES_CACHE.get("expires_at", 0.0)):
-            cached = _STRATEGIES_CACHE.get("payload", [])
+    with _viewer_state._STRATEGIES_CACHE_LOCK:
+        if not force_refresh and now < float(
+            _viewer_state._STRATEGIES_CACHE.get("expires_at", 0.0)
+        ):
+            cached = _viewer_state._STRATEGIES_CACHE.get("payload", [])
             if isinstance(cached, list):
                 return [dict(item) for item in cached if isinstance(item, dict)]
 
     payload = _list_strategies_payload()
-    with _STRATEGIES_CACHE_LOCK:
-        _STRATEGIES_CACHE["payload"] = [dict(item) for item in payload]
-        _STRATEGIES_CACHE["expires_at"] = time.monotonic() + _STRATEGIES_CACHE_TTL_SECONDS
+    with _viewer_state._STRATEGIES_CACHE_LOCK:
+        _viewer_state._STRATEGIES_CACHE["payload"] = [dict(item) for item in payload]
+        _viewer_state._STRATEGIES_CACHE["expires_at"] = (
+            time.monotonic() + _viewer_state._STRATEGIES_CACHE_TTL_SECONDS
+        )
         return [dict(item) for item in payload]
 
 
@@ -5601,351 +5034,6 @@ def _waiting_countdown(signal_metadata: dict[str, Any], signal_time_unix: float)
     close_unix = ((int(signal_reference) // timeframe_seconds) + 1) * timeframe_seconds
     remaining = int(max(0, math.ceil(close_unix - now)))
     return remaining
-
-
-def _live_control_actor(request: Request | None = None) -> str:
-    """Who to attribute a live control to.
-
-    There is no authentication on this platform, so this is attribution by
-    claim, not proof. It is recorded rather than left blank because an
-    unattributed change to a live deployment is worse than a self-declared one:
-    "who did this" is answerable, and a wrong answer is visible.
-    """
-    header = None
-    if request is not None:
-        try:
-            header = request.headers.get("X-Operator")
-        except Exception:  # pragma: no cover - defensive
-            header = None
-    return str(header or "local-operator").strip() or "local-operator"
-
-
-async def _require_live_control_confirmation(
-    *,
-    action: str,
-    deployment_id: str,
-    confirmation: LiveControlConfirmation | None,
-    request: Request | None,
-) -> None:
-    """Refuse a state-changing live control that was not explicitly confirmed.
-
-    A confirmation dialog in the UI is not a control. The API is directly
-    callable, by a script, a stale tab, or anything that can reach the port - so
-    the constraint has to live here, on the server, or it constrains nothing but
-    the UI's own politeness.
-
-    Two things are checked, and the second is the one that matters. Presence
-    alone is satisfied by a client that always sends the field; echoing the
-    deployment id back proves the operator confirmed *this* row, which is the
-    mistake that actually happens when several similar deployments are stacked
-    in a list and the wrong one is deleted or re-pointed.
-
-    A missing confirmation is reported as 428 Precondition Required rather than
-    400, so a caller can tell "you did not confirm this" apart from "your
-    payload was malformed" - the first is a deliberate step, not a bug.
-    """
-    if confirmation is None:
-        await _audit_live_control(
-            action=action,
-            target_type="live_deployment",
-            target_id=deployment_id,
-            request=request,
-            succeeded=False,
-            detail={"reason": "no confirmation supplied"},
-        )
-        raise HTTPException(
-            status_code=428,
-            detail=(
-                f"'{action}' changes live trading state and must be confirmed. "
-                f"Send confirmation.confirmed_deployment_id='{deployment_id}'."
-            ),
-        )
-    confirmed = str(confirmation.confirmed_deployment_id or "").strip()
-    if confirmed != str(deployment_id).strip():
-        await _audit_live_control(
-            action=action,
-            target_type="live_deployment",
-            target_id=deployment_id,
-            request=request,
-            succeeded=False,
-            detail={
-                "reason": "confirmation named a different deployment",
-                "confirmed_deployment_id": confirmed,
-            },
-        )
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Confirmation does not match this deployment "
-                f"(confirmed '{confirmed}', requested '{deployment_id}')."
-            ),
-        )
-
-
-async def _audit_live_control(
-    *,
-    action: str,
-    target_type: str,
-    target_id: str,
-    request: Request | None = None,
-    succeeded: bool = True,
-    detail: dict[str, Any] | None = None,
-) -> None:
-    """Record one state-changing live control, success or refusal alike.
-
-    A refused attempt is the more interesting half: it is how you find out that
-    something was trying to arm a deployment it should not have been able to.
-
-    Never raises. An audit write that could abort the operation it is recording
-    would be a worse failure than the missing record, and
-    ``record_live_control_audit`` already swallows its own database errors; this
-    is the belt to that braces.
-    """
-    try:
-        await asyncio.to_thread(
-            record_live_control_audit,
-            action=action,
-            target_type=target_type,
-            target_id=target_id,
-            actor=_live_control_actor(request),
-            succeeded=succeeded,
-            detail=detail or {},
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("Could not audit a live control: %r", exc)
-
-
-def _log_live_endpoint_request(endpoint: str, **params: Any) -> None:
-    logger.debug(
-        "Live API request params",
-        extra={"data": {"endpoint": endpoint, "params": params}},
-    )
-
-
-def _calculate_realized_live_pnl(
-    rows: list[dict[str, Any]],
-) -> tuple[float, int, int]:
-    positions: dict[str, dict[str, float]] = {}
-    total_pnl = 0.0
-    wins = 0
-    losses = 0
-
-    ordered_rows = sorted(
-        rows,
-        key=lambda row: _serialize_live_timestamp(row.get("execution_timestamp"))[1],
-    )
-    for row in ordered_rows:
-        symbol = str(row.get("symbol") or "UNKNOWN").upper()
-        action = str(row.get("action") or "").strip().lower()
-        if action == "buy":
-            direction = 1.0
-        elif action == "sell":
-            direction = -1.0
-        else:
-            continue
-
-        quantity = abs(_safe_float(row.get("filled_qty"), 0.0))
-        price = _safe_float(row.get("actual_price"), 0.0)
-        if quantity <= 0.0 or price <= 0.0:
-            continue
-
-        delta = quantity * direction
-        state = positions.setdefault(symbol, {"qty": 0.0, "avg": 0.0})
-        current_qty = state["qty"]
-        current_avg = state["avg"]
-
-        if abs(current_qty) < LIVE_POSITION_FLAT_THRESHOLD:
-            state["qty"] = delta
-            state["avg"] = price
-            continue
-
-        if current_qty * delta > 0:
-            combined_qty = abs(current_qty) + abs(delta)
-            if combined_qty > 0:
-                state["avg"] = ((abs(current_qty) * current_avg) + (abs(delta) * price)) / combined_qty
-            state["qty"] = current_qty + delta
-            continue
-
-        closed_qty = min(abs(current_qty), abs(delta))
-        if closed_qty > 0:
-            side_sign = 1.0 if current_qty > 0 else -1.0
-            realized = (price - current_avg) * closed_qty * side_sign
-            total_pnl += realized
-            if realized > 0:
-                wins += 1
-            elif realized < 0:
-                losses += 1
-
-        new_qty = current_qty + delta
-        if abs(new_qty) < LIVE_POSITION_FLAT_THRESHOLD:
-            state["qty"] = 0.0
-            state["avg"] = 0.0
-        elif current_qty * new_qty > 0:
-            state["qty"] = new_qty
-        else:
-            state["qty"] = new_qty
-            state["avg"] = price
-
-    return total_pnl, wins, losses
-
-
-def _live_commission_totals(rows: list[dict[str, Any]]) -> tuple[float | None, int]:
-    """The summed commission of ``rows`` and how many are unknown; the sum is None if any is.
-
-    An unknown (NULL) commission is "the broker has not told us yet" - Alpaca posts crypto fees end
-    of day (#124). Netting it as zero would overstate net PnL, so one unknown row makes the total
-    unknown rather than a smaller number that looks complete.
-    """
-    total = 0.0
-    unknown = 0
-    for row in rows:
-        commission = row.get("commission")
-        if commission is None:
-            unknown += 1
-            continue
-        total += _safe_float(commission, 0.0)
-    return (None if unknown else total), unknown
-
-
-def _live_unpriced_fill_count(rows: list[dict[str, Any]]) -> int:
-    """How many buy/sell fills carry real quantity at an unusable price (#124, review of #143).
-
-    Such a fill (stored at 0.0 with `sent_bad`, `absent` or `derived_unavailable`, served as
-    `actual_price: None`) still moved the position. `_calculate_realized_live_pnl` cannot price
-    it, so every realized number after it is unknown rather than a smaller real number.
-    """
-    count = 0
-    for row in rows:
-        action = str(row.get("action") or "").strip().lower()
-        if action not in ("buy", "sell") or abs(_safe_float(row.get("filled_qty"), 0.0)) <= 0.0:
-            continue
-        if not execution_price_is_usable(row.get("actual_price"), row.get("actual_price_observed")):
-            count += 1
-    return count
-
-
-def _live_account_stats_payload(account_id: str) -> dict[str, Any]:
-    balances, execution_rows = load_live_account_stats_inputs(account_id)
-
-    total_pnl_realized, wins, losses = _calculate_realized_live_pnl(execution_rows)
-    # A fill at an unknown price makes realized PnL unknown, like an unknown fee makes net PnL
-    # unknown: never a 0.0 price.
-    price_unknown_count = _live_unpriced_fill_count(execution_rows)
-    pnl_complete = price_unknown_count == 0
-    # `total_pnl` is gross (price PnL of closed round trips). Net PnL subtracts every execution's
-    # commission and is reported only when every commission is known.
-    total_commission, commission_unknown_count = _live_commission_totals(execution_rows)
-    net_pnl = (
-        round(total_pnl_realized - total_commission, 2)
-        if total_commission is not None and pnl_complete
-        else None
-    )
-    # Win rate denominators are closed round trips (a win or a loss), never raw
-    # execution rows: partial fills would otherwise deflate the ratio.
-    total_trades = wins + losses
-    win_rate = (wins / total_trades * 100.0) if total_trades else 0.0
-    # The counts come from the same walk as `total_pnl`, so they are just as incomplete when a
-    # fill's price is unknown: report them as unknown, never as a measured win or loss.
-    win_loss_fields: dict[str, Any] = (
-        {
-            "total_trades": total_trades,
-            "winning_trades": wins,
-            "losing_trades": losses,
-            "win_rate": round(win_rate, 2),
-        }
-        if pnl_complete
-        else {
-            "total_trades": None,
-            "winning_trades": None,
-            "losing_trades": None,
-            "win_rate": None,
-        }
-    )
-
-    max_drawdown = 0.0
-    max_drawdown_pct = 0.0
-    peak_balance = 0.0
-    current_balance = 0.0
-    current_equity = 0.0
-    for record in balances:
-        balance_value = float(record.balance)
-        equity_value = float(record.equity)
-        current_balance = balance_value
-        current_equity = equity_value
-        peak_balance = max(peak_balance, balance_value)
-        if peak_balance > 0:
-            max_drawdown = max(max_drawdown, peak_balance - balance_value)
-            drawdown = ((peak_balance - balance_value) / peak_balance) * 100.0
-            max_drawdown_pct = max(max_drawdown_pct, drawdown)
-
-    return {
-        "account_id": account_id,
-        **win_loss_fields,
-        "total_pnl": round(total_pnl_realized, 2) if pnl_complete else None,
-        "pnl_complete": pnl_complete,
-        "price_unknown_count": price_unknown_count,
-        "total_commission": (
-            round(total_commission, 2) if total_commission is not None else None
-        ),
-        "commission_unknown_count": commission_unknown_count,
-        "net_pnl": net_pnl,
-        "net_pnl_complete": pnl_complete and commission_unknown_count == 0,
-        "max_drawdown": round(max_drawdown, 2),
-        "max_drawdown_pct": round(max_drawdown_pct, 2),
-        "current_balance": round(current_balance, 2),
-        "current_equity": round(current_equity, 2),
-    }
-
-
-def _ensure_live_account_for_deployment(account_id: str) -> dict[str, Any]:
-    existing_accounts = {account.id: account for account in list_live_accounts()}
-    current = existing_accounts.get(account_id)
-    if current is not None:
-        return _serialize_live_account_payload(current)
-
-    try:
-        discovered_payload = _cached_live_accounts_payload(force_refresh=True)
-    except Exception as exc:
-        logger.warning(
-            "Could not discover broker accounts while creating deployment",
-            extra={"data": {"account_id": account_id, "error": str(exc)}},
-        )
-        discovered_payload = []
-
-    discovered = next(
-        (
-            item
-            for item in discovered_payload
-            if str(item.get("id") or "").strip() == account_id
-        ),
-        None,
-    )
-    if isinstance(discovered, dict):
-        broker = str(discovered.get("broker") or "").strip().lower() or "unknown"
-        name = str(discovered.get("name") or "").strip() or account_id
-        ctid = str(discovered.get("ctid") or "").strip() or None
-        broker_login = (
-            str(discovered.get("broker_login") or discovered.get("login") or "").strip() or None
-        )
-        account = ensure_live_account(
-            account_id,
-            broker,
-            name=name,
-            ctid=ctid,
-            broker_login=broker_login,
-        )
-        return _serialize_live_account_payload(account)
-
-    persisted = get_live_account(account_id)
-    if persisted is not None:
-        return _serialize_live_account_payload(persisted)
-
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            f"Unknown live account '{account_id}'. Select an account from /api/live/accounts."
-        ),
-    )
 
 
 def _ensure_equity_curve(result: BacktestResult, initial_capital: float) -> list[EquityPoint]:
@@ -6790,47 +5878,63 @@ def _compute_portfolio_contributions(
     return contributions
 
 
-def _empty_contribution_metrics() -> dict[str, float]:
+def _empty_contribution_metrics() -> dict[str, float | None]:
+    # None, not 0/1: a component with no linked stats has *unmeasured* metrics,
+    # and the fold must skip them rather than average a fabricated zero in.
     return {
-        "sharpe_ratio": 0.0,
-        "psr": 0.0,
-        "p_value": 1.0,
-        "max_drawdown": 0.0,
-        "win_rate": 0.0,
-        "cagr": 0.0,
-        "total_return": 0.0,
+        "sharpe_ratio": None,
+        "psr": None,
+        "p_value": None,
+        "max_drawdown": None,
+        "win_rate": None,
+        "cagr": None,
+        "total_return": None,
     }
 
 
 def _collect_component_contribution_metrics(
     components: list[dict[str, Any]],
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, float | None]]:
     """Load per-component stats from the linked backtest results."""
-    component_metrics: dict[str, dict[str, float]] = {}
+    component_metrics: dict[str, dict[str, float | None]] = {}
     for component in components:
         component_id = str(component.get("component_id") or "").strip()
         if not component_id:
             continue
         raw_win_rate = _normalize_win_rate(component.get("win_rate"))
         metrics = _empty_contribution_metrics()
-        metrics["win_rate"] = raw_win_rate if raw_win_rate is not None else 0.0
+        metrics["win_rate"] = raw_win_rate
         backtest_id = str(component.get("backtest_id") or "").strip()
         if backtest_id:
             result = _load_result(backtest_id)
             if result is not None:
                 try:
                     raw = legacy_viewer._canonical_stats_from_result(result)
-                    max_drawdown = abs(
-                        _safe_float(raw.get("max_drawdown_pct"), _safe_float(raw.get("max_drawdown"), 0.0))
-                    )
+                    if "max_drawdown_pct" in raw:
+                        drawdown_value = _optional_float(
+                            resolve_defined_stat(raw, "max_drawdown_pct", None)
+                        )
+                    else:
+                        drawdown_value = _optional_float(raw.get("max_drawdown"))
                     metrics = {
-                        "sharpe_ratio": _safe_float(raw.get("sharpe_ratio"), 0.0),
-                        "psr": _safe_float(raw.get("psr"), 0.0),
-                        "p_value": _safe_float(raw.get("p_value"), 1.0),
-                        "max_drawdown": max_drawdown,
-                        "win_rate": _normalize_win_rate(raw.get("win_rate")) or 0.0,
-                        "cagr": _safe_float(raw.get("cagr"), 0.0),
-                        "total_return": _safe_float(raw.get("total_return"), 0.0),
+                        # resolve_defined_stat honours undefined_metrics: a QS
+                        # failure publishes sharpe_ratio as null and named, so
+                        # the contribution fold skips it instead of averaging 0.
+                        "sharpe_ratio": _optional_float(
+                            resolve_defined_stat(raw, "sharpe_ratio", None)
+                        ),
+                        "psr": _optional_float(resolve_defined_stat(raw, "psr", None)),
+                        "p_value": _optional_float(resolve_defined_stat(raw, "p_value", None)),
+                        "max_drawdown": (
+                            abs(drawdown_value) if drawdown_value is not None else None
+                        ),
+                        "win_rate": _normalize_win_rate(
+                            resolve_defined_stat(raw, "win_rate", None)
+                        ),
+                        "cagr": _optional_float(resolve_defined_stat(raw, "cagr", None)),
+                        "total_return": _optional_float(
+                            resolve_defined_stat(raw, "total_return", None)
+                        ),
                     }
                 except Exception as exc:
                     logger.warning(
@@ -6871,7 +5975,6 @@ def _new_contribution_bucket(
         "pnl_total": 0.0,
         "pnl_contribution": 0.0,
         "pnl_contribution_pct": 0.0,
-        "metric_weight": 0.0,
         "sharpe_sum": 0.0,
         "psr_sum": 0.0,
         "p_value_sum": 0.0,
@@ -6879,6 +5982,13 @@ def _new_contribution_bucket(
         "win_rate_sum": 0.0,
         "cagr_sum": 0.0,
         "total_return_sum": 0.0,
+        "sharpe_weight": 0.0,
+        "psr_weight": 0.0,
+        "p_value_weight": 0.0,
+        "max_drawdown_weight": 0.0,
+        "win_rate_weight": 0.0,
+        "cagr_weight": 0.0,
+        "total_return_weight": 0.0,
     }
 
 
@@ -6939,7 +6049,10 @@ def _derived_contribution(
 
 
 def _fold_contribution_values(
-    bucket: dict[str, Any], component: dict[str, Any], metrics: dict[str, float], weight: float
+    bucket: dict[str, Any],
+    component: dict[str, Any],
+    metrics: dict[str, float | None],
+    weight: float,
 ) -> None:
     return_contribution = _derived_contribution(
         component.get("return_contribution"),
@@ -6956,31 +6069,48 @@ def _fold_contribution_values(
     )
 
 
+#: Metrics folded per-component into a weighted group average. ``None`` means
+#: unmeasured: it is skipped for THAT metric only, so an unknown Sharpe does
+#: not drag the group's Sharpe to 0 while its measured siblings still count.
+_FOLDABLE_CONTRIBUTION_METRICS = (
+    "sharpe_ratio",
+    "psr",
+    "p_value",
+    "max_drawdown",
+    "win_rate",
+    "cagr",
+    "total_return",
+)
+
+
 def _fold_metric_sums(
-    bucket: dict[str, Any], metrics: dict[str, float], weight: float
+    bucket: dict[str, Any], metrics: dict[str, float | None], weight: float
 ) -> None:
     """Accumulate weighted metric sums into the group bucket."""
     metric_weight = max(weight, 0.000001)
-    bucket["metric_weight"] = _safe_float(bucket.get("metric_weight"), 0.0) + metric_weight
-    bucket["sharpe_sum"] = _safe_float(bucket.get("sharpe_sum"), 0.0) + _safe_float(
-        metrics.get("sharpe_ratio"), 0.0
-    ) * metric_weight
-    bucket["psr_sum"] = _safe_float(bucket.get("psr_sum"), 0.0) + _safe_float(
-        metrics.get("psr"), 0.0
-    ) * metric_weight
-    bucket["p_value_sum"] = _safe_float(bucket.get("p_value_sum"), 0.0) + _safe_float(
-        metrics.get("p_value"), 1.0
-    ) * metric_weight
-    bucket["max_drawdown_sum"] = _safe_float(bucket.get("max_drawdown_sum"), 0.0) + abs(
-        _safe_float(metrics.get("max_drawdown"), 0.0)
-    ) * metric_weight
-    bucket["win_rate_sum"] = _safe_float(bucket.get("win_rate_sum"), 0.0) + (
-        _normalize_win_rate(metrics.get("win_rate")) or 0.0
-    ) * metric_weight
-    bucket["cagr_sum"] = _safe_float(bucket.get("cagr_sum"), 0.0) + _safe_float(metrics.get("cagr"), 0.0) * metric_weight
-    bucket["total_return_sum"] = _safe_float(bucket.get("total_return_sum"), 0.0) + _safe_float(
-        metrics.get("total_return"), 0.0
-    ) * metric_weight
+    for key in _FOLDABLE_CONTRIBUTION_METRICS:
+        numeric = _optional_float(metrics.get(key))
+        if numeric is None:
+            continue
+        if key == "max_drawdown":
+            numeric = abs(numeric)
+        bucket[f"{key}_sum"] = _safe_float(bucket.get(f"{key}_sum"), 0.0) + numeric * metric_weight
+        bucket[f"{key}_weight"] = (
+            _safe_float(bucket.get(f"{key}_weight"), 0.0) + metric_weight
+        )
+
+
+def _folded_metric(bucket: dict[str, Any], key: str) -> float | None:
+    """Weighted mean of one folded metric, or None when nothing was measured.
+
+    The denominator MUST be the per-metric ``{key}_weight`` accumulated only
+    over components that measured ``key`` — never a bucket-wide weight, or an
+    unmeasured metric would be averaged in as 0.
+    """
+    weight = _safe_float(bucket.get(f"{key}_weight"), 0.0)
+    if weight <= 0:
+        return None
+    return _safe_float(bucket.get(f"{key}_sum"), 0.0) / weight
 
 
 def _accumulate_trade_pnls(
@@ -7041,13 +6171,13 @@ def _portfolio_contribution_payload(
     drawdown_pct = 0.0 if total_drawdown == 0 else (drawdown_value / total_drawdown) * 100.0
     pnl_value = _safe_float(bucket.get("pnl_total"), 0.0)
     pnl_pct = 0.0 if total_pnl == 0 else (pnl_value / total_pnl) * 100.0
-    metric_weight = _safe_float(bucket.get("metric_weight"), 0.0) or 1.0
-    sharpe_ratio = _safe_float(bucket.get("sharpe_sum"), 0.0) / metric_weight
-    psr = _safe_float(bucket.get("psr_sum"), 0.0) / metric_weight
-    p_value = _safe_float(bucket.get("p_value_sum"), 1.0) / metric_weight
-    max_drawdown = _safe_float(bucket.get("max_drawdown_sum"), 0.0) / metric_weight
-    metric_win_rate = _safe_float(bucket.get("win_rate_sum"), 0.0) / metric_weight
-    cagr = _safe_float(bucket.get("cagr_sum"), 0.0) / metric_weight
+    sharpe_ratio = _folded_metric(bucket, "sharpe_ratio")
+    psr = _folded_metric(bucket, "psr")
+    p_value = _folded_metric(bucket, "p_value")
+    max_drawdown = _folded_metric(bucket, "max_drawdown")
+    metric_win_rate = _folded_metric(bucket, "win_rate")
+    cagr = _folded_metric(bucket, "cagr")
+    total_return = _folded_metric(bucket, "total_return")
     display_value = _portfolio_contribution_display_value(
         bucket, group, str(bucket.get("group_value") or "")
     )
@@ -7065,13 +6195,16 @@ def _portfolio_contribution_payload(
         "drawdown_contribution": round(drawdown_value, 8),
         "drawdown_contribution_pct": round(drawdown_pct, 3),
         "trade_count": trade_count,
-        "win_rate": round(metric_win_rate * 100.0, 2),
+        "win_rate": (
+            round(metric_win_rate * 100.0, 2) if metric_win_rate is not None else None
+        ),
         "wins": wins,
         "sharpe_ratio": _round_optional(sharpe_ratio, 6),
         "psr": _round_optional(psr, 6),
         "p_value": _round_optional(p_value, 6),
-        "max_drawdown": round(max_drawdown, 6),
-        "cagr": round(cagr, 6),
+        "max_drawdown": _round_optional(max_drawdown, 6),
+        "cagr": _round_optional(cagr, 6),
+        "total_return": _round_optional(total_return, 6),
         "pnl_total": round(pnl_value, 6),
         "pnl_contribution": round(pnl_value, 6),
         "pnl_contribution_pct": round(pnl_pct, 3),
@@ -7683,66 +6816,6 @@ def _infer_symbol_category(path_value: str, fallback_asset_class: str) -> str:
     return (fallback_asset_class or "other").lower()
 
 
-_TIMEFRAME_REGEX = r"(?:tick|mn1|(?:\d+)?(?:s|sec|m|min|h|d|w|mo)|[smhdw]\d+)"
-_TIMEFRAME_PATTERN = re.compile(rf"^{_TIMEFRAME_REGEX}$", re.IGNORECASE)
-_SEGMENTED_TIMEFRAME_PATTERN = re.compile(
-    rf"^(?P<timeframe>{_TIMEFRAME_REGEX})(?:[_-].+)$",
-    re.IGNORECASE,
-)
-_SYMBOL_PREFIXED_TIMEFRAME_PATTERN = re.compile(
-    rf"^(?P<symbol>.+?)[_-](?P<timeframe>{_TIMEFRAME_REGEX})(?:[_-](?P<segment>.+))?$",
-    re.IGNORECASE,
-)
-
-
-def _looks_like_timeframe(value: str) -> bool:
-    normalized = str(value or "").strip().lower()
-    return bool(normalized) and bool(_TIMEFRAME_PATTERN.match(normalized))
-
-
-def _extract_timeframe_and_segment(stem: str) -> tuple[str | None, str | None]:
-    normalized = str(stem or "").strip()
-    if not normalized:
-        return None, None
-    if _looks_like_timeframe(normalized):
-        return normalize_timeframe(normalized), None
-
-    segmented_match = _SEGMENTED_TIMEFRAME_PATTERN.match(normalized)
-    if segmented_match is None:
-        return None, None
-
-    timeframe = normalize_timeframe(str(segmented_match.group("timeframe") or ""))
-    separator_index = len(timeframe)
-    segment = (
-        normalized[separator_index + 1 :].strip()
-        if len(normalized) > separator_index + 1
-        else ""
-    )
-    return timeframe, (segment or None)
-
-
-def _extract_symbol_timeframe_and_segment(
-    stem: str,
-) -> tuple[str | None, str | None, str | None]:
-    normalized = str(stem or "").strip()
-    if not normalized:
-        return None, None, None
-
-    timeframe, segment = _extract_timeframe_and_segment(normalized)
-    if timeframe is not None:
-        return None, timeframe, segment
-
-    prefixed_match = _SYMBOL_PREFIXED_TIMEFRAME_PATTERN.match(normalized)
-    if prefixed_match is None:
-        return None, None, None
-
-    symbol = str(prefixed_match.group("symbol") or "").strip()
-    timeframe_value = normalize_timeframe(str(prefixed_match.group("timeframe") or "").strip())
-    segment_value = str(prefixed_match.group("segment") or "").strip()
-    if not symbol or not timeframe_value:
-        return None, None, None
-    return symbol, timeframe_value, (segment_value or None)
-
 
 def _format_catalog_date(value: object) -> str | None:
     if value is None:
@@ -7751,6 +6824,20 @@ def _format_catalog_date(value: object) -> str | None:
     if pd.isna(timestamp):
         return None
     return timestamp.date().isoformat()
+
+
+def _manifest_stat_date(value: object) -> str | None:
+    """Date for a manifest ``first``/``last`` stat — ISO fast path, pandas fallback."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return _format_catalog_date(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).date().isoformat()
 
 
 def _catalog_timestamp_to_epoch(value: object) -> float | None:
@@ -7817,15 +6904,16 @@ def _read_row_group_stat(
 def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     parquet_file = pq.ParquetFile(parquet_path)
     metadata = parquet_file.metadata
+    columns = list(parquet_file.schema_arrow.names)
     summary: dict[str, Any] = {
         "rows": metadata.num_rows if metadata is not None else None,
         "start": None,
         "end": None,
+        "columns": columns,
     }
     if metadata is None or metadata.num_rows == 0 or metadata.num_row_groups == 0:
         return summary
 
-    columns = list(parquet_file.schema_arrow.names)
     lowered = {column.lower(): column for column in columns}
     timestamp_column = None
     for candidate in ("timestamp", "datetime", "date", "time"):
@@ -7861,63 +6949,6 @@ def _read_parquet_summary(parquet_path: Path) -> dict[str, Any]:
     return summary
 
 
-def _parse_ohlcv_path(parquet_path: Path, ohlcv_root: Path) -> dict[str, Any] | None:
-    try:
-        rel = parquet_path.relative_to(ohlcv_root)
-    except ValueError:
-        return None
-
-    parts = rel.parts
-    if len(parts) < 3:
-        return None
-
-    source = parts[0]
-    asset_class = parts[1]
-    stem = parquet_path.stem
-    stem_symbol, timeframe, segment = _extract_symbol_timeframe_and_segment(stem)
-    region: str | None = None
-
-    if len(parts) >= 5:
-        region = parts[-3]
-        symbol = parts[-2]
-        timeframe_value = timeframe or "1d"
-    elif len(parts) == 4:
-        parent = parts[-2]
-        if timeframe:
-            timeframe_value = timeframe
-            if stem_symbol and stem_symbol.lower() != parent.lower():
-                region = parent
-                symbol = stem_symbol
-            else:
-                symbol = parent
-        else:
-            region = parent
-            symbol = stem
-            timeframe_value = "1d"
-    else:
-        if timeframe and stem_symbol:
-            symbol = stem_symbol
-            timeframe_value = timeframe
-        elif timeframe:
-            return None
-        else:
-            symbol = stem
-            timeframe_value = "1d"
-
-    entry: dict[str, Any] = {
-        "source": source,
-        "asset_class": asset_class,
-        "symbol": symbol,
-        "timeframe": normalize_timeframe(timeframe_value),
-        "path": str(parquet_path),
-    }
-    if region:
-        entry["region"] = region
-    if segment:
-        entry["segment"] = segment
-    return entry
-
-
 def _scan_single_file_ohlcv_entries(
     metadata_by_path: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -7929,51 +6960,112 @@ def _scan_single_file_ohlcv_entries(
         catalog_entries, _ = _load_catalog_ohlcv_entries()
         metadata_by_path = _catalog_metadata_by_path(catalog_entries)
 
-    entries: list[dict[str, Any]] = []
-    for parquet_path in sorted(ohlcv_root.rglob("*.parquet")):
-        parsed = _parse_ohlcv_path(parquet_path, ohlcv_root)
-        if parsed is None:
-            continue
+    try:
+        datasets = ohlcv_store.list_datasets(DATA_DIR)
+    except Exception as exc:
+        logger.warning("Could not list OHLCV datasets: %s", exc)
+        return []
 
-        path_key = str(parquet_path)
-        cached_entry = metadata_by_path.get(path_key)
+    manifest_mtime_by_source: dict[str, int | None] = {}
 
-        try:
-            file_mtime = os.path.getmtime(parquet_path)
-        except OSError:
-            file_mtime = None
-
-        used_cached_summary = False
-        if (
-            file_mtime is not None
-            and _should_reuse_cached_parquet_entry(cached_entry, file_mtime)
-            and isinstance(cached_entry, dict)
-        ):
-            for key in ("rows", "size_bytes", "columns", "start", "end", "last_updated"):
-                if cached_entry.get(key) is not None:
-                    parsed[key] = cached_entry.get(key)
-            used_cached_summary = True
-
-        if not used_cached_summary:
+    def _source_manifest_mtime_ns(source: str) -> int | None:
+        if source not in manifest_mtime_by_source:
             try:
-                parsed.update(_read_parquet_summary(parquet_path))
-            except (OSError, ValueError, KeyError) as exc:
-                logger.warning("Could not read date range from %s: %s", parquet_path, exc)
-
-        if parsed.get("size_bytes") is None:
-            try:
-                parsed["size_bytes"] = os.path.getsize(parquet_path)
+                manifest_mtime_by_source[source] = os.stat(
+                    ohlcv_store.manifest_path(DATA_DIR, source)
+                ).st_mtime_ns
             except OSError:
-                parsed["size_bytes"] = 0
+                manifest_mtime_by_source[source] = None
+        return manifest_mtime_by_source[source]
 
-        entries.append(parsed)
+    entries: list[dict[str, Any]] = []
+    for dataset in datasets:
+        manifest_mtime_ns = _source_manifest_mtime_ns(dataset.source)
+        file_stats = dataset.file_stats
+        file_columns = dataset.file_columns
+        for parquet_path in sorted(dataset.segments):
+            # One lstat covers is_file() + is_symlink(): only real files.
+            try:
+                file_stat = os.lstat(parquet_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(file_stat.st_mode):
+                continue
+            file_mtime = file_stat.st_mtime
+            segment = dataset.segment_label(parquet_path)
+            parsed: dict[str, Any] = {
+                "source": dataset.source,
+                "asset_class": dataset.asset_class,
+                "symbol": dataset.symbol,
+                "timeframe": dataset.timeframe,
+                "path": str(parquet_path),
+            }
+            if dataset.region:
+                parsed["region"] = dataset.region
+            if segment:
+                parsed["segment"] = segment
+            # Schema declared at publish time: the manifest fast path never
+            # opens the parquet, so columns (e.g. the two-sided bid_*/ask_*
+            # marker) come from the manifest when the writer recorded them.
+            declared_columns = file_columns.get(parquet_path.name)
+            if declared_columns:
+                parsed["columns"] = list(declared_columns)
+
+            path_key = str(parquet_path)
+            cached_entry = metadata_by_path.get(path_key)
+
+            used_cached_summary = False
+            if (
+                _should_reuse_cached_parquet_entry(cached_entry, file_mtime)
+                and isinstance(cached_entry, dict)
+            ):
+                for key in ("rows", "size_bytes", "columns", "start", "end", "last_updated"):
+                    if cached_entry.get(key) is not None:
+                        parsed[key] = cached_entry.get(key)
+                used_cached_summary = True
+
+            if not used_cached_summary:
+                # Manifest stats are authoritative while the parquet is not
+                # newer than the manifest that declared it — writers always
+                # publish data first and manifest last. A file touched after
+                # its manifest falls back to a footer read.
+                stat_row = file_stats.get(parquet_path.name)
+                start_value = end_value = None
+                rows = None
+                if (
+                    stat_row is not None
+                    and manifest_mtime_ns is not None
+                    and file_stat.st_mtime_ns <= manifest_mtime_ns
+                ):
+                    rows, first, last = stat_row
+                    start_value = _manifest_stat_date(first)
+                    end_value = _manifest_stat_date(last)
+                if rows is not None and (start_value is not None or end_value is not None):
+                    parsed["rows"] = rows
+                    parsed["start"] = start_value
+                    parsed["end"] = end_value
+                else:
+                    try:
+                        parsed.update(_read_parquet_summary(parquet_path))
+                    except (OSError, ValueError, KeyError) as exc:
+                        logger.warning("Could not read date range from %s: %s", parquet_path, exc)
+
+            if parsed.get("size_bytes") is None:
+                parsed["size_bytes"] = file_stat.st_size
+
+            entries.append(parsed)
 
     return entries
 
 
+
 def _cached_catalog_ohlcv_entries() -> list[dict[str, Any]]:
+    # Peek only: a full catalog build scans every parquet footer and the
+    # fundamentals tree — far too slow for a listing endpoint on large
+    # stores. Without a usable catalog the manifest store scan below answers
+    # the same question directly from manifest.json.
     try:
-        entries = cache_manager.get_catalog_ohlcv_entries(DATA_DIR, unsafe_no_copy=True)
+        entries = cache_manager.peek_catalog_ohlcv_entries(DATA_DIR)
     except Exception as exc:
         logger.warning("Catalog cache load failed, falling back to catalog/file scan: %s", exc)
         entries = []
@@ -7982,13 +7074,10 @@ def _cached_catalog_ohlcv_entries() -> list[dict[str, Any]]:
         entries = []
 
     if not entries:
-        legacy_entries, used_legacy_catalog = _load_catalog_ohlcv_entries()
-        if used_legacy_catalog and isinstance(legacy_entries, list):
-            return [
-                dict(entry)
-                for entry in legacy_entries
-                if isinstance(entry, dict) and str(entry.get("path", "")).endswith(OHLCV_PARQUET_SUFFIX)
-            ]
+        # No usable catalog: peek already rejected a stale catalog.json, so
+        # re-reading that same file raw would serve exactly what the
+        # fingerprint check refused. The manifest store scan is the source
+        # of truth for the listing.
         return _scan_single_file_ohlcv_entries({})
 
     include_last_updated = (DATA_DIR / "catalog.json").exists()
@@ -8032,7 +7121,12 @@ def _data_views_cache_key() -> tuple[Any, ...]:
     except Exception:
         cache_stamp = None
 
-    return str(DATA_DIR), catalog_stamp, cache_stamp
+    try:
+        store_stamp = ohlcv_store.store_signature(DATA_DIR)
+    except Exception:
+        store_stamp = ()
+
+    return str(DATA_DIR), catalog_stamp, cache_stamp, store_stamp
 
 
 def _metadata_only_segment(segment: dict[str, Any]) -> dict[str, Any]:
@@ -8106,18 +7200,18 @@ def _build_symbols_payload(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _invalidate_data_views_cache() -> None:
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_CACHE["key"] = None
-        _DATA_VIEWS_CACHE["overview_categories"] = []
-        _DATA_VIEWS_CACHE["category_symbols"] = {}
-        _DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_CACHE["key"] = None
+        _viewer_state._DATA_VIEWS_CACHE["overview_categories"] = []
+        _viewer_state._DATA_VIEWS_CACHE["category_symbols"] = {}
+        _viewer_state._DATA_VIEWS_CACHE["symbols_payload"] = {"symbols": [], "categories": {}}
 
 
 def _get_data_views() -> dict[str, Any]:
     key = _data_views_cache_key()
-    with _DATA_VIEWS_CACHE_LOCK:
-        if _DATA_VIEWS_CACHE.get("key") == key:
-            return _DATA_VIEWS_CACHE
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        if _viewer_state._DATA_VIEWS_CACHE.get("key") == key:
+            return _viewer_state._DATA_VIEWS_CACHE
 
     entries = _cached_catalog_ohlcv_entries()
     logical_entries = _aggregate_symbol_timeframe_entries(
@@ -8141,9 +7235,9 @@ def _get_data_views() -> dict[str, Any]:
         "symbols_payload": _build_symbols_payload(logical_entries),
     }
 
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_CACHE.update(computed)
-        return _DATA_VIEWS_CACHE
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_CACHE.update(computed)
+        return _viewer_state._DATA_VIEWS_CACHE
 
 
 def _normalize_coverage_date(value: str | None) -> str | None:
@@ -8156,15 +7250,54 @@ def _normalize_coverage_date(value: str | None) -> str | None:
     return parsed.date().isoformat()
 
 
+def _availability_entry_span(entry: dict[str, Any]) -> tuple[int, int]:
+    """(coverage span in days, row count) for picking the widest alias entry."""
+
+    def _day(value: Any) -> date | None:
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            return None
+
+    start = _day(entry.get("start") or entry.get("start_date"))
+    end = _day(entry.get("end") or entry.get("end_date"))
+    span = (end - start).days if start is not None and end is not None and end >= start else 0
+    try:
+        rows = int(entry.get("row_count") or 0)
+    except (TypeError, ValueError):
+        rows = 0
+    return span, rows
+
+
 def _build_ohlcv_availability_index() -> dict[tuple[str, str], dict[str, Any]]:
+    from data_tools.dukascopy.convert import canonical_symbol
+
     entries = _aggregate_symbol_timeframe_entries(_cached_catalog_ohlcv_entries())
     index: dict[tuple[str, str], dict[str, Any]] = {}
+    canonical_keys: set[tuple[str, str]] = set()
     for entry in entries:
-        symbol = str(entry.get("symbol") or "").strip().upper()
+        raw_symbol = str(entry.get("symbol") or "").strip().upper()
         timeframe = normalize_timeframe(str(entry.get("timeframe") or "").strip())
-        if not symbol or not timeframe:
+        if not raw_symbol or not timeframe:
             continue
-        index[(symbol, timeframe)] = entry
+        # Legacy spellings in older catalog entries resolve to the canonical
+        # pipeline name so canonicalized requests still find them (#488). The
+        # widest coverage wins — a short-range alias must not hide a longer
+        # dataset — and an entry stored under the canonical spelling wins
+        # every span tie.
+        symbol = canonical_symbol(raw_symbol) or raw_symbol
+        key = (symbol, timeframe)
+        is_canonical = symbol == raw_symbol
+        span = _availability_entry_span(entry)
+        existing = index.get(key)
+        if existing is None or span > _availability_entry_span(existing) or (
+            span == _availability_entry_span(existing)
+            and is_canonical
+            and key not in canonical_keys
+        ):
+            index[key] = entry
+            if is_canonical:
+                canonical_keys.add(key)
     return index
 
 
@@ -8278,6 +7411,11 @@ def _data_check_result(
     if not normalized_symbol or not normalized_timeframe:
         return {"available": False, "missing_range": {"start": "", "end": ""}}
 
+    # The index is keyed by canonical pipeline names; resolve legacy
+    # spellings so alias and canonical requests see the same coverage (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    normalized_symbol = canonical_symbol(normalized_symbol) or normalized_symbol
     index = availability_index if availability_index is not None else _build_ohlcv_availability_index()
     entry = index.get((normalized_symbol, normalized_timeframe))
     available, missing_range = _check_entry_range_coverage(
@@ -8288,66 +7426,10 @@ def _data_check_result(
     return {"available": available, "missing_range": missing_range}
 
 
-US_INTRADAY_TIMEFRAMES = {"1m", "5m", "15m", "30m", "1h"}
-# Vendor intraday coverage windows live in data_tools.auto_download and are
-# configurable via HF_INTRADAY_COVERAGE_END / ALPACA_INTRADAY_START env vars;
-# _auto_download_source_plan re-reads them, so no module-level mirror here.
-_US_STOCK_SYMBOL_PATTERN = re.compile(r"^[A-Z][A-Z.\-]{0,9}$")
-
-
-def _is_forex_symbol(symbol: str) -> bool:
-    normalized_symbol = str(symbol or "").strip().upper()
-    if "/" in normalized_symbol:
-        return True
-    if len(normalized_symbol) == 6 and normalized_symbol.isalpha():
-        return True
-
-    try:
-        from data_tools.downloaders.dukascopy_native import SYMBOL_CONFIG
-
-        known_forex_symbols = {
-            key.upper()
-            for key, value in SYMBOL_CONFIG.items()
-            if str(value.get("asset_class", "")).strip().lower() == "forex"
-        }
-    except Exception:
-        known_forex_symbols = set()
-
-    return normalized_symbol in known_forex_symbols
-
-
-def _is_dukascopy_symbol(symbol: str) -> bool:
-    normalized_symbol = str(symbol or "").strip().upper()
-    try:
-        from data_tools.downloaders.dukascopy_native import SYMBOL_CONFIG
-
-        return normalized_symbol in {key.upper() for key in SYMBOL_CONFIG}
-    except Exception:
-        return False
-
-
-def _is_us_intraday_stock(symbol: str, timeframe: str) -> bool:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if normalized_timeframe not in US_INTRADAY_TIMEFRAMES:
-        return False
-    if _is_forex_symbol(normalized_symbol) or _is_dukascopy_symbol(normalized_symbol):
-        return False
-    if not _US_STOCK_SYMBOL_PATTERN.fullmatch(normalized_symbol):
-        return False
-    if normalized_symbol.endswith("USD") and len(normalized_symbol) > 5:
-        return False
-    return True
-
-
 def _auto_download_source(symbol: str, timeframe: str) -> str:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(str(timeframe or "").strip())
-    if _is_dukascopy_symbol(normalized_symbol) or _is_forex_symbol(normalized_symbol):
-        return "dukascopy"
-    if _is_us_intraday_stock(normalized_symbol, normalized_timeframe):
-        return "huggingface"
-    return "yfinance"
+    """Vendor plan source; the routing rules live in data_tools.auto_download."""
+    return _auto_download_config.auto_download_source(symbol, timeframe)
+
 
 
 def _auto_download_source_plan(
@@ -8359,7 +7441,7 @@ def _auto_download_source_plan(
 ) -> list[dict[str, str | None]]:
     """Shared vendor plan from data_tools.auto_download (env-configurable)."""
     reload_coverage_windows()
-    return _auto_download_config._auto_download_source_plan(
+    return _auto_download_config.auto_download_source_plan(
         symbol=symbol,
         timeframe=timeframe,
         start=start or None,
@@ -8375,103 +7457,19 @@ def _download_missing_ohlcv_data(
     end: str | None,
     source: str,
 ) -> None:
-    normalized_symbol = str(symbol or "").strip().upper()
-    normalized_timeframe = normalize_timeframe(timeframe) or "1d"
-    selected_source = str(source or "").strip().lower() or "dukascopy"
+    """Dispatch through the shared ``data_tools.auto_download`` implementation.
 
-    if selected_source == "huggingface":
-        from data_tools.downloaders.huggingface_dl import HuggingFaceDownloader
-
-        downloader = HuggingFaceDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if selected_source == "alpaca":
-        from data_tools.downloaders.alpaca_dl import AlpacaDownloader
-
-        try:
-            downloader = AlpacaDownloader()
-            downloader.download(
-                symbol=normalized_symbol,
-                timeframe=normalized_timeframe,
-                output_dir=DATA_DIR,
-                start=start or None,
-                end=end or None,
-            )
-        except RuntimeError as exc:
-            message = str(exc)
-            if "Missing Alpaca credentials" not in message:
-                raise
-            logger.warning(
-                "Alpaca credentials missing for auto-download; falling back to yfinance",
-                extra={
-                    "data": {
-                        "symbol": normalized_symbol,
-                        "timeframe": normalized_timeframe,
-                        "start": start,
-                        "end": end,
-                    }
-                },
-            )
-            from data_tools.downloaders.yfinance_dl import YFinanceDownloader
-
-            fallback = YFinanceDownloader()
-            fallback.download(
-                symbol=normalized_symbol,
-                timeframe=normalized_timeframe,
-                output_dir=DATA_DIR,
-                start=start or None,
-                end=end or None,
-            )
-        return
-
-    if selected_source == "yfinance":
-        from data_tools.downloaders.yfinance_dl import YFinanceDownloader
-
-        downloader = YFinanceDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if selected_source == "dolthub":
-        from data_tools.downloaders.dolthub_dl import DolthubDownloader
-
-        downloader = DolthubDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-        )
-        return
-
-    if selected_source in {"dukascopy", "jforex"}:
-        from data_tools.downloaders.dukascopy_native import DukascopyNativeDownloader
-
-        downloader = DukascopyNativeDownloader()
-        downloader.download(
-            symbol=normalized_symbol,
-            timeframe=normalized_timeframe,
-            output_dir=DATA_DIR,
-            start=start or None,
-            end=end or None,
-            offer_side="bid",
-        )
-        return
-
-    raise ValueError(f"Unsupported auto-download source '{selected_source}' for {normalized_symbol}")
+    The viewer roots downloads at ``DATA_DIR``; vendor selection and the
+    Alpaca→yfinance credential fallback live in ``download_missing_ohlcv_data``.
+    """
+    _auto_download_config.download_missing_ohlcv_data(
+        data_root=DATA_DIR,
+        symbol=symbol,
+        timeframe=timeframe,
+        start=start or None,
+        end=end or None,
+        source=source,
+    )
 
 
 def _collect_missing_backtest_data(
@@ -8499,7 +7497,7 @@ def _collect_missing_backtest_data(
                 "symbol": symbol,
                 "timeframe": timeframe,
                 "missing_range": availability.get("missing_range"),
-                "source": _auto_download_source(symbol, timeframe),
+                "source": _auto_download_config.auto_download_source(symbol, timeframe),
             }
         )
     return missing_items
@@ -8514,7 +7512,11 @@ def _verify_missing_download_coverage(
     log_callback: Callable[[str], None] | None = None,
 ) -> None:
     """Re-check coverage after an auto-download; tolerate only small boundary gaps."""
+    from data_tools.dukascopy.convert import canonical_symbol
+
     availability_index = _build_ohlcv_availability_index()
+    canonical = canonical_symbol(symbol) or str(symbol).strip().upper()
+    timeframe_key = normalize_timeframe(str(timeframe or "").strip())
     verification = _data_check_result(
         symbol=symbol,
         timeframe=timeframe,
@@ -8524,7 +7526,7 @@ def _verify_missing_download_coverage(
     )
     if verification.get("available"):
         return
-    coverage_entry = availability_index.get((symbol, timeframe))
+    coverage_entry = availability_index.get((canonical, timeframe_key))
     tolerated_gap = False
     tolerated_reason: str | None = None
     if isinstance(coverage_entry, dict):
@@ -8563,7 +7565,7 @@ def _download_and_verify_missing_data(
     for index, missing in enumerate(missing_items, start=1):
         progress_before = 10.0 + ((index - 1) / total_missing) * 35.0
         if progress_callback is not None:
-            progress_callback(progress_before, f"Downloading data... {int(round(progress_before))}%")
+            progress_callback(progress_before, f"Downloading data... {round(progress_before)}%")
 
         symbol = str(missing["symbol"])
         source = str(missing["source"])
@@ -8619,7 +7621,7 @@ def _download_and_verify_missing_data(
 
         progress_after = 10.0 + (index / total_missing) * 35.0
         if progress_callback is not None:
-            progress_callback(progress_after, f"Downloading data... {int(round(progress_after))}%")
+            progress_callback(progress_after, f"Downloading data... {round(progress_after)}%")
 
 
 def _ensure_backtest_data_availability(
@@ -8635,6 +7637,20 @@ def _ensure_backtest_data_availability(
     symbol_list = [str(symbol or "").strip().upper() for symbol in symbols if str(symbol or "").strip()]
     if not symbol_list or not normalized_timeframe:
         return []
+
+    # Legacy spellings (US100 -> NAS100) must resolve to the canonical names
+    # the pipeline publishes, or the availability check, the download and the
+    # post-download verify would each key on a different symbol (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    deduped_symbols: list[str] = []
+    seen_symbols: set[str] = set()
+    for symbol in symbol_list:
+        resolved = canonical_symbol(symbol) or symbol
+        if resolved not in seen_symbols:
+            seen_symbols.add(resolved)
+            deduped_symbols.append(resolved)
+    symbol_list = deduped_symbols
 
     missing_items = _collect_missing_backtest_data(
         symbol_list=symbol_list,
@@ -8659,9 +7675,8 @@ def _ensure_backtest_data_availability(
 
 
 def _prewarm_data_views_once() -> None:
-    global _DATA_VIEWS_PREWARM_DONE
-    with _DATA_VIEWS_CACHE_LOCK:
-        if _DATA_VIEWS_PREWARM_DONE:
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        if _viewer_state._DATA_VIEWS_PREWARM_DONE:
             return
 
     try:
@@ -8670,8 +7685,8 @@ def _prewarm_data_views_once() -> None:
         logger.warning("Data views prewarm failed: %s", exc)
         return
 
-    with _DATA_VIEWS_CACHE_LOCK:
-        _DATA_VIEWS_PREWARM_DONE = True
+    with _viewer_state._DATA_VIEWS_CACHE_LOCK:
+        _viewer_state._DATA_VIEWS_PREWARM_DONE = True
 
 
 def _needs_data_views_cache(path: str) -> bool:
@@ -8689,7 +7704,7 @@ async def data_views_prewarm_middleware(request: Request, call_next):
         if isinstance(prewarm_task, asyncio.Task) and not prewarm_task.done():
             with suppress(asyncio.CancelledError):
                 await asyncio.shield(prewarm_task)
-        elif not _DATA_VIEWS_PREWARM_DONE:
+        elif not _viewer_state._DATA_VIEWS_PREWARM_DONE:
             await asyncio.to_thread(_prewarm_data_views_once)
     return await call_next(request)
 
@@ -8753,6 +7768,195 @@ def _normalize_ohlcv_validation(
     return normalized_validation
 
 
+#: Manifest ``asset_class`` → overview category name. Store paths carry no
+#: asset-class segment, so ``_categorize_path`` alone cannot classify them.
+_ASSET_CLASS_CATEGORIES = {
+    "equity": "Equities",
+    "equities": "Equities",
+    "stock": "Equities",
+    "stocks": "Equities",
+    "etf": "ETFs",
+    "etfs": "ETFs",
+    "forex": "Forex",
+    "metals": "Metals",
+    "metal": "Metals",
+    "indices": "Indices",
+    "index": "Indices",
+    "idx": "Indices",
+    "energy": "Energy",
+    "crypto": "Crypto",
+    "rates": "Rates",
+    "earnings": "Earnings",
+    "options": "Options",
+}
+
+
+# Specific asset classes win the category vote over generic equity/stock
+# labels when a symbol is merged across sources: a name held as equity by
+# one source and ETF by another is an ETF, not "mixed"/"Other" (#514).
+_PREFERRED_ASSET_CLASS_ORDER = (
+    "etf",
+    "etfs",
+    "index",
+    "indices",
+    "idx",
+    "forex",
+    "fx",
+    "metals",
+    "metal",
+    "xauusd",
+    "energy",
+    "crypto",
+    "rates",
+    "options",
+    "earnings",
+)
+
+
+_GENERIC_EQUITY_CLASSES = frozenset({"equity", "equities", "stock", "stocks"})
+
+
+def _preferred_asset_class(values: list[str]) -> str:
+    normalized = sorted({str(v).strip().lower() for v in values if str(v or "").strip()})
+    if not normalized:
+        return ""
+    for preferred in _PREFERRED_ASSET_CLASS_ORDER:
+        if preferred in normalized:
+            return preferred
+    # A class not yet in the preference list still beats a generic equity
+    # label: "bond"+"equity" is a bond, not an equity (#514 pre-mortem).
+    non_generic = [v for v in normalized if v not in _GENERIC_EQUITY_CLASSES]
+    if non_generic:
+        return non_generic[0]
+    return normalized[0]
+
+
+def _entry_source_key(
+    record: dict[str, Any],
+    entry_source_fallback: str,
+) -> str:
+    source = str(record.get("source") or "").strip()
+    if source and source != DATA_MERGE_SENTINEL:
+        return source
+    parsed = ohlcv_store.parse_dataset_path(
+        DATA_DIR, str(record.get("path") or "")
+    )
+    if parsed:
+        return str(parsed[0])
+    return entry_source_fallback or "unknown"
+
+
+def _entry_source_details(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Per-source breakdown for a (possibly merged) OHLCV entry (#514).
+
+    Each group carries that source's own date range, row count and a
+    representative file path so a symbol present in several sources lists
+    every source instead of collapsing into one "mixed" row.
+    """
+    raw_segments = entry.get("segments")
+    records = (
+        [segment for segment in raw_segments if isinstance(segment, dict)]
+        if isinstance(raw_segments, list)
+        else []
+    )
+    entry_source = str(entry.get("source") or "").strip()
+    if entry_source == DATA_MERGE_SENTINEL:
+        entry_source = ""
+
+    if not records:
+        file_paths = [
+            str(path_value).strip()
+            for path_value in (
+                entry.get("files") if isinstance(entry.get("files"), list) else []
+            )
+            if str(path_value).strip()
+        ]
+        if not file_paths and str(entry.get("path") or "").strip():
+            file_paths = [str(entry.get("path") or "").strip()]
+        # Entry-level stats describe the whole (single-file) entry; only
+        # attribute them when there is exactly one file to own them.
+        attach_stats = len(file_paths) == 1
+        records = [
+            {
+                "path": path_value,
+                "source": entry_source,
+                "asset_class": entry.get("asset_class"),
+                "start": (
+                    (entry.get("start") or entry.get("start_date"))
+                    if attach_stats
+                    else None
+                ),
+                "end": (
+                    (entry.get("end") or entry.get("end_date"))
+                    if attach_stats
+                    else None
+                ),
+                "rows": entry.get("row_count", entry.get("rows")) if attach_stats else None,
+                "size_bytes": entry.get("size_bytes") if attach_stats else None,
+            }
+            for path_value in file_paths
+        ]
+
+    groups: dict[str, dict[str, Any]] = {}
+    for record in records:
+        source_key = _entry_source_key(record, entry_source)
+        group = groups.setdefault(
+            source_key,
+            {
+                "source": source_key,
+                "asset_class": "",
+                "files": [],
+                "rows_total": 0,
+                "rows_seen": False,
+                "start": None,
+                "end": None,
+                "size_bytes": 0,
+            },
+        )
+        path_value = str(record.get("path") or "").strip()
+        if path_value:
+            group["files"].append(path_value)
+        asset_class = str(record.get("asset_class") or "").strip().lower()
+        if asset_class and asset_class != DATA_MERGE_SENTINEL and not group["asset_class"]:
+            group["asset_class"] = asset_class
+        rows_value = record.get("rows", record.get("row_count"))
+        try:
+            group["rows_total"] += max(int(rows_value), 0)
+            group["rows_seen"] = True
+        except (TypeError, ValueError):
+            pass
+        size_value = record.get("size_bytes")
+        try:
+            group["size_bytes"] += max(int(size_value), 0)
+        except (TypeError, ValueError):
+            pass
+        start_value = record.get("start", record.get("start_date"))
+        end_value = record.get("end", record.get("end_date"))
+        if start_value and (group["start"] is None or str(start_value) < str(group["start"])):
+            group["start"] = start_value
+        if end_value and (group["end"] is None or str(end_value) > str(group["end"])):
+            group["end"] = end_value
+
+    details: list[dict[str, Any]] = []
+    for source_key in sorted(groups):
+        group = groups[source_key]
+        files = sorted(set(group["files"]))
+        detail: dict[str, Any] = {
+            "source": source_key,
+            "path": files[0] if files else "",
+            "files": files,
+            "file_count": len(files),
+            "rows": group["rows_total"] if group["rows_seen"] else None,
+            "start": group["start"],
+            "end": group["end"],
+            "size_mb": round(group["size_bytes"] / (1024 * 1024), 2),
+        }
+        if group["asset_class"]:
+            detail["asset_class"] = group["asset_class"]
+        details.append(detail)
+    return details
+
+
 def _aggregate_ohlcv_entry_payload(
     entry: dict[str, Any],
     *,
@@ -8760,7 +7964,21 @@ def _aggregate_ohlcv_entry_payload(
     include_size_bytes: bool = False,
 ) -> dict[str, Any]:
     path_value = str(entry.get("path") or "")
-    category = _categorize_path(path_value) if include_category else ""
+    asset_class_values = [
+        str(item).strip()
+        for item in (
+            entry.get("asset_classes")
+            if isinstance(entry.get("asset_classes"), list)
+            else []
+        )
+        if str(item).strip() and str(item).strip() != DATA_MERGE_SENTINEL
+    ]
+    asset_class = str(entry.get("asset_class") or "").strip().lower()
+    if asset_class == DATA_MERGE_SENTINEL or (not asset_class and asset_class_values):
+        asset_class = _preferred_asset_class(asset_class_values)
+    category = (
+        _ASSET_CLASS_CATEGORIES.get(asset_class) or _categorize_path(path_value)
+    ) if include_category else ""
     start_value = entry.get("start") or entry.get("start_date")
     end_value = entry.get("end") or entry.get("end_date")
     size_bytes = _entry_size_bytes(entry)
@@ -8784,6 +8002,11 @@ def _aggregate_ohlcv_entry_payload(
     source_values = [
         str(item).strip()
         for item in (entry.get("sources") if isinstance(entry.get("sources"), list) else [])
+        if str(item).strip() and str(item).strip() != DATA_MERGE_SENTINEL
+    ]
+    column_values = [
+        str(item).strip()
+        for item in (entry.get("columns") if isinstance(entry.get("columns"), list) else [])
         if str(item).strip()
     ]
 
@@ -8804,6 +8027,15 @@ def _aggregate_ohlcv_entry_payload(
         output_entry["row_count"] = row_count
     if source_values:
         output_entry["sources"] = sorted(set(source_values))
+    if asset_class:
+        output_entry["asset_class"] = asset_class
+    if asset_class_values:
+        output_entry["asset_classes"] = sorted(set(asset_class_values))
+    source_details = _entry_source_details(entry)
+    if len(source_details) > 1:
+        output_entry["source_details"] = source_details
+    if column_values:
+        output_entry["columns"] = sorted(set(column_values))
     if include_size_bytes:
         output_entry["size_bytes"] = size_bytes
 
@@ -8854,14 +8086,14 @@ def _aggregate_symbol_timeframe_entries(
 ) -> list[dict[str, Any]]:
     logical_entries: list[dict[str, Any]] = []
     merged_entries = merge_ohlcv_entries([entry for entry in entries if isinstance(entry, dict)])
-    for entry in merged_entries:
-        logical_entries.append(
-            _aggregate_ohlcv_entry_payload(
-                entry,
-                include_category=include_category,
-                include_size_bytes=include_size_bytes,
-            )
+    logical_entries.extend(
+        _aggregate_ohlcv_entry_payload(
+            entry,
+            include_category=include_category,
+            include_size_bytes=include_size_bytes,
         )
+        for entry in merged_entries
+    )
 
     logical_entries.sort(
         key=lambda item: (
@@ -8888,14 +8120,10 @@ async def list_signal_processors() -> list[dict[str, str]]:
 def _codegen_gate_strategy_path(relative_file: str) -> Path:
     """Resolve a strategy relative file inside the strategies dir (traversal-safe)."""
     normalized = str(relative_file or "").strip()
-    if not normalized or ".." in normalized or normalized.startswith("/"):
-        raise _invalid_strategy_file_path_error()
-    candidate = (STRATEGIES_DIR / normalized).resolve()
     try:
-        candidate.relative_to(STRATEGIES_DIR.resolve())
-    except ValueError:
+        return safe_join(STRATEGIES_DIR, normalized)
+    except PathContainmentError:
         raise _invalid_strategy_file_path_error() from None
-    return candidate
 
 
 def _invalid_strategy_file_path_error() -> HTTPException:
@@ -9007,30 +8235,28 @@ def _contained_in_results_dir(path: Path) -> bool:
     The directory itself is refused: it is contained, and handing it out would
     send a caller (or a response) at a directory instead of a file.
     """
-    base = MATRIX_RESULTS_DIR.resolve()
-    return path != base and path.is_relative_to(base)
+    try:
+        safe_join(MATRIX_RESULTS_DIR, path, allow_absolute=True)
+    except PathContainmentError:
+        return False
+    return True
 
 
 def _matrix_result_path(filename: str) -> Path:
     """Return the resolved path of a matrix result file inside MATRIX_RESULTS_DIR.
 
     Separator and drive forms are refused up front so the same input is rejected
-    on Linux, Windows and macOS alike. The candidate is then resolved (following
-    symlinks) and must stay inside the resolved results directory (#155).
+    on Linux, Windows and macOS alike; containment itself is
+    :func:`shared.paths.safe_join`'s decision, which resolves symlinks and keeps
+    the candidate inside the resolved results directory (#155).
     """
     normalized = str(filename or "").strip()
-    if (
-        not normalized
-        or ".." in normalized
-        or normalized.startswith("/")
-        or "\\" in normalized
-        or ":" in normalized
-    ):
+    if not normalized or "\\" in normalized or ":" in normalized:
         raise HTTPException(status_code=400, detail="Invalid matrix filename")
-    resolved = (MATRIX_RESULTS_DIR / normalized).resolve()
-    if not _contained_in_results_dir(resolved):
-        raise HTTPException(status_code=400, detail="Invalid matrix filename")
-    return resolved
+    try:
+        return safe_join(MATRIX_RESULTS_DIR, normalized)
+    except PathContainmentError:
+        raise HTTPException(status_code=400, detail="Invalid matrix filename") from None
 
 
 class _CheckedMatrixResult(NamedTuple):
@@ -9769,7 +8995,11 @@ async def rename_backtest(backtest_id: str, payload: NameUpdateRequest) -> dict[
 
     result.meta.notes = updated_name
     BACKTESTS_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = BACKTESTS_DIR / f"{backtest_id}.trades.json"
+    # The write side of the same id→path join the loader contains (#230): a
+    # stored row loaded by id must never be written outside BACKTESTS_DIR.
+    output_path = _contained_asset_path(BACKTESTS_DIR, backtest_id, BACKTEST_TRADES_SUFFIX)
+    if output_path is None:
+        raise HTTPException(status_code=400, detail="Invalid backtest id")
     try:
         result.save(output_path)
         save_result_to_sqlite(result)
@@ -9937,8 +9167,8 @@ async def get_backtest_equity_preview(
         raise HTTPException(status_code=400, detail="Backtest id is required")
 
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
-        exists = normalized_id in _BACKTEST_META_CACHE
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
+        exists = normalized_id in _viewer_state._BACKTEST_META_CACHE
     if not exists:
         raise HTTPException(status_code=404, detail=f"Backtest '{normalized_id}' not found")
     return _cached_backtest_equity_preview(normalized_id, limit=limit)
@@ -9962,9 +9192,11 @@ async def get_backtest_equity_preview_batch(
     requested_ids = requested_ids[:100]
 
     _ensure_backtest_meta_cache()
-    with _BACKTEST_META_CACHE_LOCK:
+    with _viewer_state._BACKTEST_META_CACHE_LOCK:
         existing_ids = [
-            backtest_id for backtest_id in requested_ids if backtest_id in _BACKTEST_META_CACHE
+            backtest_id
+            for backtest_id in requested_ids
+            if backtest_id in _viewer_state._BACKTEST_META_CACHE
         ]
     if not existing_ids:
         return {}
@@ -10210,7 +9442,7 @@ def _replay_keep_mask_from_trades(df: pd.DataFrame, trade_payloads: list[dict[st
     event_count = max(1, int(event_ns.size))
     budget_per_event = max(REPLAY_MIN_BARS_PER_EVENT, REPLAY_TARGET_BARS // event_count)
     bars_per_event = min(REPLAY_MAX_BARS_PER_EVENT, budget_per_event)
-    window_before = max(1, int(round(bars_per_event * 0.6)))
+    window_before = max(1, round(bars_per_event * 0.6))
     window_after = max(1, bars_per_event - window_before)
     insert_idx = np.searchsorted(timestamp_values, event_ns, side="left")
     insert_idx = np.clip(insert_idx, 0, len(df) - 1)
@@ -10913,7 +10145,7 @@ def _backtest_runner_stage(message: str) -> tuple[float, str] | None:
             progress_message = payload[2].strip() or "Running backtest..."
             scaled = 45.0 + (max(0.0, min(percent, 100.0)) * 0.55)
             if progress_message:
-                return (scaled, f"Running backtest... {int(round(scaled))}%")
+                return (scaled, f"Running backtest... {round(scaled)}%")
             return (scaled, "Running backtest...")
         return None
     if "auto-detected date range" in normalized:
@@ -10943,6 +10175,18 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
     if not strategy or not symbols:
         raise HTTPException(status_code=400, detail="strategy and symbols required")
 
+    # Legacy spellings (US100 -> NAS100) resolve to the canonical names the
+    # OHLCV store publishes, so the availability check, the download and the
+    # runner all read the same dataset (#488).
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    symbols = list(
+        dict.fromkeys(
+            canonical_symbol(str(symbol)) or str(symbol).strip().upper()
+            for symbol in symbols
+        )
+    )
+
     params = payload.parameters or {}
     if not isinstance(params, dict):
         raise HTTPException(status_code=400, detail="'parameters' must be an object")
@@ -10952,6 +10196,15 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"Strategy '{strategy}' not found")
 
     engine = str(payload.engine or "native").strip() or "native"
+    if engine.casefold() == "native":
+        try:
+            parameter_errors = native_strategy_parameter_errors(strategy_path, params)
+        except ValueError as exc:
+            # Unreadable/non-literal STRATEGY_META is a client-fixable refusal,
+            # not a server fault.
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if parameter_errors:
+            raise HTTPException(status_code=400, detail="; ".join(parameter_errors))
     timeframe = normalize_timeframe(str(payload.timeframe or "1d"))
     data_source = str(payload.data_source or "").strip()
     start = str(payload.start or "")
@@ -11180,13 +10433,13 @@ async def run_backtest(payload: BacktestRunRequest) -> dict[str, Any]:
                 # collects the exit status after EOF (or after the kill).
                 try:
                     returncode = proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as exc:
                     if proc.poll() is None:
                         watchdog_timed_out.set()
                         _kill_process_group(proc)
                     raise subprocess.SubprocessError(
                         f"Backtest timed out after {BACKTEST_WATCHDOG_TIMEOUT_SECONDS:.0f} seconds"
-                    )
+                    ) from exc
                 if watchdog_timed_out.is_set():
                     # The watchdog killed the child, so its returncode is the
                     # signal that terminated it (-9), not a real exit status.
@@ -11277,6 +10530,16 @@ def _validate_positive_payload_float(value: Any, *, default: float, field: str) 
     return normalized
 
 
+def _validate_optional_positive_payload_float(value: Any, *, field: str) -> float | None:
+    """Like :func:`_validate_positive_payload_float` but preserves ``None``."""
+    if value is None:
+        return None
+    normalized = float(value)
+    if not math.isfinite(normalized) or normalized <= 0:
+        raise HTTPException(status_code=400, detail=f"{field} must be a finite number > 0")
+    return normalized
+
+
 async def _collect_source_signals(
     *,
     normalized_source: str,
@@ -11360,7 +10623,16 @@ def _public_value_error_detail(exc: Exception) -> str:
 def _validated_signal_replay_request(
     payload: BacktestRunSignalsRequest,
 ) -> tuple[
-    list[dict[str, Any]], str, str, str, str, float, float, int
+    list[dict[str, Any]],
+    str,
+    str,
+    str,
+    str,
+    float,
+    float,
+    int,
+    float | None,
+    float | None,
 ]:
     """Validate a run-signals request; returns the normalized request fields."""
     direct_signals_payload = list(payload.signals or [])
@@ -11389,6 +10661,14 @@ def _validated_signal_replay_request(
     max_positions = int(payload.max_positions or 5)
     if max_positions <= 0:
         raise HTTPException(status_code=400, detail="max_positions must be > 0")
+    # #240: optional leverage declarations — the notional ceiling and the
+    # broker maximum it is bounded by. Both fail closed downstream when unset.
+    max_notional_per_trade = _validate_optional_positive_payload_float(
+        payload.max_notional_per_trade, field="max_notional_per_trade"
+    )
+    max_leverage = _validate_optional_positive_payload_float(
+        payload.max_leverage, field="max_leverage"
+    )
     return (
         direct_signals_payload,
         source_name,
@@ -11398,23 +10678,87 @@ def _validated_signal_replay_request(
         risk_per_trade_pct,
         max_position_pct,
         max_positions,
+        max_notional_per_trade,
+        max_leverage,
     )
+
+
+def _validated_signal_replay_fee_params(payload: BacktestRunSignalsRequest) -> dict[str, Any]:
+    """Resolve the replay fee declaration (#361), failing closed like #84.
+
+    ``SignalReplayAdapter.run`` refuses to run without an explicit fee model
+    (``resolve_fee_model`` raises on missing config), so the viewer requires
+    the caller to declare costs in the request — ``fees_zero`` for a conscious
+    no-cost run, or ``fee_rate``/``fee_flat_per_trade`` mirroring the CLI
+    flags — instead of letting every replay task die inside the worker with a
+    config error. The flags conflict exactly like ``--fees-zero`` does on the
+    CLI.
+    """
+    fee_rate = payload.fee_rate
+    fee_flat_per_trade = payload.fee_flat_per_trade
+    # #361: reject bool/negative/NaN/inf declarations here — this boundary
+    # mirrors ``NotionalFeeModel``/``resolve_fee_model`` validation so a bad
+    # request is a 400 instead of a silent zero-cost run or non-finite fees.
+    for field_name, value in (
+        ("fee_rate", fee_rate),
+        ("fee_flat_per_trade", fee_flat_per_trade),
+    ):
+        if value is not None and (
+            isinstance(value, bool)
+            or not math.isfinite(float(value))
+            or float(value) < 0.0
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{field_name} must be a finite, non-negative number",
+            )
+    if payload.fees_zero:
+        if fee_rate is not None or fee_flat_per_trade is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="fees_zero conflicts with fee_rate/fee_flat_per_trade",
+            )
+        return {"fees": "zero"}
+    fee_params: dict[str, Any] = {}
+    if fee_rate is not None:
+        fee_params["fee_rate"] = float(fee_rate)
+    if fee_flat_per_trade is not None:
+        fee_params["fee_flat_per_trade"] = float(fee_flat_per_trade)
+    if not fee_params:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "fee configuration required: pass fee_rate/fee_flat_per_trade "
+                "or fees_zero=true (#84 fail-closed)"
+            ),
+        )
+    return fee_params
+
+
+@dataclass(frozen=True)
+class _SignalReplayTaskSpec:
+    """Validated replay request fields bundled for task registration (S107)."""
+
+    symbols: list[str]
+    normalized_signals: list[dict[str, Any]]
+    replay_source_label: str
+    account_id: str
+    signal_processor_name: str
+    risk_per_trade_pct: float
+    max_position_pct: float
+    max_positions: int
+    max_notional_per_trade: float | None
+    max_leverage: float | None
+    timeframe: str
+    start_dt: datetime
+    end_dt: datetime
+    fee_params: dict[str, Any]
 
 
 def _register_signal_replay_task(
     *,
     payload: BacktestRunSignalsRequest,
-    symbols: list[str],
-    normalized_signals: list[dict[str, Any]],
-    replay_source_label: str,
-    account_id: str,
-    signal_processor_name: str,
-    risk_per_trade_pct: float,
-    max_position_pct: float,
-    max_positions: int,
-    timeframe: str,
-    start_dt: datetime,
-    end_dt: datetime,
+    spec: _SignalReplayTaskSpec,
 ) -> tuple[str, Any, int]:
     """Create the replay task record, restart config and job placeholder."""
     task_id = str(uuid.uuid4())[:8]
@@ -11423,10 +10767,10 @@ def _register_signal_replay_task(
     stage_total = 5
     record = _create_task_record(
         task_id,
-        name=_signal_replay_task_name(replay_source_label),
+        name=_signal_replay_task_name(spec.replay_source_label),
         description=(
-            f"Replay {len(normalized_signals)} signals "
-            f"for {', '.join(symbols)} ({timeframe})."
+            f"Replay {len(spec.normalized_signals)} signals "
+            f"for {', '.join(spec.symbols)} ({spec.timeframe})."
         ),
         kind="backtest",
         source="signal-replay",
@@ -11441,17 +10785,20 @@ def _register_signal_replay_task(
     _update_task_fields(
         task_id,
         restart_config={
-            "signal_source": replay_source_label,
-            "account_id": account_id,
-            "start_date": start_dt.date().isoformat(),
-            "end_date": end_dt.date().isoformat(),
-            "timeframe": timeframe,
+            "signal_source": spec.replay_source_label,
+            "account_id": spec.account_id,
+            "start_date": spec.start_dt.date().isoformat(),
+            "end_date": spec.end_dt.date().isoformat(),
+            "timeframe": spec.timeframe,
             "capital": float(payload.capital or 100000.0),
-            "risk_per_trade_pct": risk_per_trade_pct,
-            "max_position_pct": max_position_pct,
-            "max_positions": max_positions,
-            "signal_processor": signal_processor_name or None,
-            "signal_count": len(normalized_signals),
+            "risk_per_trade_pct": spec.risk_per_trade_pct,
+            "max_position_pct": spec.max_position_pct,
+            "max_positions": spec.max_positions,
+            "max_notional_per_trade": spec.max_notional_per_trade,
+            "max_leverage": spec.max_leverage,
+            "signal_processor": spec.signal_processor_name or None,
+            "signal_count": len(spec.normalized_signals),
+            "fee_params": dict(spec.fee_params),
         },
     )
     _running_jobs[task_id] = {
@@ -11523,7 +10870,13 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
         risk_per_trade_pct,
         max_position_pct,
         max_positions,
+        max_notional_per_trade,
+        max_leverage,
     ) = _validated_signal_replay_request(payload)
+    # #361: resolve the fee declaration BEFORE registering the task — a
+    # missing/conflicting declaration is a 400, not a task that dies in the
+    # worker on the adapter's fail-closed fee check.
+    fee_params = _validated_signal_replay_fee_params(payload)
 
     default_timeframe = requested_timeframe or "1h"
     normalized_signals, replay_source_label = await _gather_replay_signals(
@@ -11544,38 +10897,26 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
     symbols = sorted({str(item["symbol"]).strip().upper() for item in normalized_signals})
     start_str = start_dt.date().isoformat()
     end_str = end_dt.date().isoformat()
-    symbols = sorted({str(item["symbol"]).strip().upper() for item in normalized_signals})
     task_id, log_file, stage_total = _register_signal_replay_task(
         payload=payload,
-        symbols=symbols,
-        normalized_signals=normalized_signals,
-        replay_source_label=replay_source_label,
-        account_id=account_id,
-        signal_processor_name=signal_processor_name,
-        risk_per_trade_pct=risk_per_trade_pct,
-        max_position_pct=max_position_pct,
-        max_positions=max_positions,
-        timeframe=timeframe,
-        start_dt=start_dt,
-        end_dt=end_dt,
+        spec=_SignalReplayTaskSpec(
+            symbols=symbols,
+            normalized_signals=normalized_signals,
+            replay_source_label=replay_source_label,
+            account_id=account_id,
+            signal_processor_name=signal_processor_name,
+            risk_per_trade_pct=risk_per_trade_pct,
+            max_position_pct=max_position_pct,
+            max_positions=max_positions,
+            max_notional_per_trade=max_notional_per_trade,
+            max_leverage=max_leverage,
+            timeframe=timeframe,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            fee_params=fee_params,
+        ),
     )
     _set_task_status(task_id, "queued")
-    _update_task_fields(
-        task_id,
-        restart_config={
-            "signal_source": replay_source_label,
-            "account_id": account_id,
-            "start_date": start_str,
-            "end_date": end_str,
-            "timeframe": timeframe,
-            "capital": float(payload.capital or 100000.0),
-            "risk_per_trade_pct": risk_per_trade_pct,
-            "max_position_pct": max_position_pct,
-            "max_positions": max_positions,
-            "signal_processor": signal_processor_name or None,
-            "signal_count": len(normalized_signals),
-        },
-    )
     _register_job(
         task_id,
         {
@@ -11676,16 +11017,42 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                 ]
                 report_stage(handle, percent=60.0, message="Replaying signals...")
 
+                # #130: classify each replayed symbol from its OHLCV path
+                # (same convention as the native adapter) and forward any
+                # declared slippage params, so viewer replays price fills
+                # with the same model a CLI run would.
+                asset_class_by_symbol = {
+                    symbol: legacy_viewer.ohlcv_asset_class(symbol, timeframe)
+                    for symbol in symbols
+                }
+                slippage_params: dict[str, Any] = {}
+                if payload.slippage is not None:
+                    slippage_params["slippage"] = str(payload.slippage)
+                if payload.slippage_bps is not None:
+                    slippage_params["slippage_bps"] = float(payload.slippage_bps)
+                if payload.slippage_default_bps is not None:
+                    slippage_params["slippage_default_bps"] = float(
+                        payload.slippage_default_bps
+                    )
+                risk_config_kwargs: dict[str, Any] = {
+                    "max_risk_per_trade": risk_per_trade_pct,
+                    "max_total_exposure": max_position_pct,
+                    "max_positions": max_positions,
+                    "default_sl_atr_multiplier": 2.0,
+                }
+                if max_notional_per_trade is not None:
+                    # #240/N01: unset stays None on the RiskConfig — replay
+                    # resolves it to the declared-leverage bound.
+                    risk_config_kwargs["max_notional_per_trade"] = max_notional_per_trade
                 adapter = SignalReplayAdapter(
-                    risk_config=RiskConfig(
-                        max_risk_per_trade=risk_per_trade_pct,
-                        max_total_exposure=max_position_pct,
-                        max_positions=max_positions,
-                        default_sl_atr_multiplier=2.0,
-                    ),
+                    risk_config=RiskConfig(**risk_config_kwargs),
+                    max_leverage=max_leverage,
                     initial_capital=float(payload.capital or 100000.0),
                     default_timeframe=timeframe,
                     signal_processor_name=signal_processor_name or None,
+                    slippage_params=slippage_params,
+                    asset_class_by_symbol=asset_class_by_symbol,
+                    fee_params=fee_params,
                 )
                 result = adapter.run(
                     signals=replay_signals,
@@ -11698,6 +11065,9 @@ async def run_backtest_signals(payload: BacktestRunSignalsRequest) -> dict[str, 
                         "signal_processor": signal_processor_name or None,
                         "account_id": account_id or None,
                         "signal_count": len(replay_signals),
+                        # The adapter merges metadata into BacktestMeta.parameters,
+                        # so the saved result records which cost model produced it.
+                        "fee_params": dict(fee_params),
                     },
                     progress_callback=lambda percent, _message: report_stage(
                         handle,
@@ -11833,7 +11203,12 @@ async def _load_and_filter_csv_signals(
     "/api/backtests/run-from-signals",
     status_code=202,
     responses={
-        400: {"description": "Invalid signal_source, filepath, date range or no replayable signals"},
+        400: {
+            "description": (
+                "Invalid signal_source, filepath, date range, missing/conflicting "
+                "fee declaration, or no replayable signals"
+            )
+        },
         403: {"description": "Signal CSV is outside the OHLCV data directory"},
     },
 )
@@ -11851,7 +11226,15 @@ async def run_backtest_from_signals(payload: BacktestRunFromSignalsRequest) -> d
             risk_per_trade_pct=payload.risk_per_trade_pct,
             max_position_pct=payload.max_position_pct,
             max_positions=payload.max_positions,
+            max_notional_per_trade=payload.max_notional_per_trade,
+            max_leverage=payload.max_leverage,
             auto_download=payload.auto_download,
+            slippage=payload.slippage,
+            slippage_bps=payload.slippage_bps,
+            slippage_default_bps=payload.slippage_default_bps,
+            fee_rate=payload.fee_rate,
+            fee_flat_per_trade=payload.fee_flat_per_trade,
+            fees_zero=payload.fees_zero,
         )
         return await run_backtest_signals(replay_payload)
 
@@ -11898,7 +11281,15 @@ async def run_backtest_from_signals(payload: BacktestRunFromSignalsRequest) -> d
         risk_per_trade_pct=payload.risk_per_trade_pct,
         max_position_pct=payload.max_position_pct,
         max_positions=payload.max_positions,
+        max_notional_per_trade=payload.max_notional_per_trade,
+        max_leverage=payload.max_leverage,
         auto_download=payload.auto_download,
+        slippage=payload.slippage,
+        slippage_bps=payload.slippage_bps,
+        slippage_default_bps=payload.slippage_default_bps,
+        fee_rate=payload.fee_rate,
+        fee_flat_per_trade=payload.fee_flat_per_trade,
+        fees_zero=payload.fees_zero,
     )
     return await run_backtest_signals(replay_payload)
 
@@ -12037,7 +11428,7 @@ async def list_optimizations() -> list[dict[str, Any]]:
     if not OPTIMIZATIONS_DIR.exists():
         return results
 
-    for path in sorted(OPTIMIZATIONS_DIR.glob("*.json")):
+    for path in sorted(OPTIMIZATIONS_DIR.glob(JSON_FILE_GLOB)):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             results.append(_optimization_summary_payload(payload, path))
@@ -12078,8 +11469,8 @@ async def compare_portfolios(ids: str = Query(default="")) -> dict[str, Any]:
     portfolio_ids = [item.strip() for item in ids.split(",") if item.strip()]
     portfolios: list[dict[str, Any]] = []
     for portfolio_id in portfolio_ids:
-        path = PORTFOLIOS_DIR / f"{portfolio_id}.json"
-        if path.exists():
+        path = _contained_asset_path(PORTFOLIOS_DIR, portfolio_id, ".json")
+        if path is not None and path.exists():
             portfolios.append(_normalize_portfolio_payload(json.loads(path.read_text(encoding="utf-8"))))
             continue
         record = load_portfolio_record(portfolio_id)
@@ -12098,9 +11489,19 @@ async def list_portfolios(
     normalized_order = _normalize_order(order, default="desc")
     summaries = _snapshot_portfolio_meta_cache()
     summaries = _filter_portfolios_by_name(summaries, name)
+    descending = normalized_order == "desc"
+    if normalized_sort in _PORTFOLIO_MEASURED_SORT_FIELDS:
+        # Unmeasured metrics sort last in BOTH directions (never as 0.0).
+        summaries.sort(key=lambda item: str(item.get("id") or ""), reverse=descending)
+        summaries.sort(
+            key=lambda item: _measured_last_sort_key(
+                _portfolio_sort_key(item, normalized_sort), descending=descending
+            )
+        )
+        return summaries
     summaries.sort(
         key=lambda item: (_portfolio_sort_key(item, normalized_sort), str(item.get("id") or "")),
-        reverse=normalized_order == "desc",
+        reverse=descending,
     )
     return summaries
 
@@ -12480,7 +11881,17 @@ def _portfolio_combined_metrics(
     return correlation_matrix, combined_equity_points, stats_result
 
 
-@app.post("/api/portfolios", status_code=201)
+_PORTFOLIO_NOT_FOUND_DETAIL = "Portfolio not found"
+
+
+@app.post(
+    "/api/portfolios",
+    status_code=201,
+    responses={
+        400: {"description": "Invalid account_capital or no valid components"},
+        500: {"description": "Failed to resolve the portfolio output path"},
+    },
+)
 async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
     name = str(payload.name or "Untitled").strip() or "Untitled"
     account_capital = float(payload.account_capital or 100000.0)
@@ -12510,6 +11921,14 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
     )
 
     portfolio_id = _portfolio_identifier(name, now=now)
+    # Resolve and containment-check the output path before any DB write, so
+    # an id that cannot map inside PORTFOLIOS_DIR fails before half-applying
+    # (same ordering as rename_portfolio). The explicit parent check keeps
+    # the sanitiser visible at the write sink for static analysis.
+    portfolios_base = PORTFOLIOS_DIR.resolve()
+    output_path = _contained_asset_path(PORTFOLIOS_DIR, portfolio_id, ".json")
+    if output_path is None or output_path.parent != portfolios_base:
+        raise HTTPException(status_code=500, detail="Failed to resolve portfolio path")
     all_trades_timed.sort(key=_component_trade_time)
 
     portfolio = {
@@ -12585,20 +12004,19 @@ async def create_portfolio(payload: CreatePortfolioRequest) -> dict[str, Any]:
     )
 
     PORTFOLIOS_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = PORTFOLIOS_DIR / f"{portfolio_id}.json"
     output_path.write_text(json.dumps(normalized_portfolio, indent=2), encoding="utf-8")
     _upsert_portfolio_meta_cache_from_payload(normalized_portfolio)
     return normalized_portfolio
 
 
 def _load_portfolio_payload(portfolio_id: str) -> dict[str, Any]:
-    path = PORTFOLIOS_DIR / f"{portfolio_id}.json"
-    if path.exists():
+    path = _contained_asset_path(PORTFOLIOS_DIR, portfolio_id, ".json")
+    if path is not None and path.exists():
         return _normalize_portfolio_payload(json.loads(path.read_text(encoding="utf-8")))
 
     record = load_portfolio_record(portfolio_id)
     if record is None:
-        raise HTTPException(status_code=404, detail="Portfolio not found")
+        raise HTTPException(status_code=404, detail=_PORTFOLIO_NOT_FOUND_DETAIL)
     return _portfolio_record_to_payload(record)
 
 
@@ -12619,7 +12037,10 @@ async def delete_portfolios_bulk(payload: PortfoliosBulkDeleteRequest) -> dict[s
     return {"deleted": deleted, "items": items}
 
 
-@app.get("/api/portfolios/{portfolio_id}")
+@app.get(
+    "/api/portfolios/{portfolio_id}",
+    responses={404: {"description": _PORTFOLIO_NOT_FOUND_DETAIL}},
+)
 async def get_portfolio(portfolio_id: str) -> dict[str, Any]:
     payload = _load_portfolio_payload(portfolio_id)
     payload["combined_stats"] = legacy_viewer.PortfolioStats.from_dict(
@@ -12628,7 +12049,67 @@ async def get_portfolio(portfolio_id: str) -> dict[str, Any]:
     return payload
 
 
-@app.patch("/api/portfolios/{portfolio_id}")
+def _existing_portfolio_json_path(portfolio_id: str) -> Path | None:
+    """The on-disk ``{id}.json`` for an already-validated portfolio id.
+
+    The target is found by enumerating ``PORTFOLIOS_DIR`` and matching the
+    file stem, so the returned ``Path`` is a directory-listing fact rather
+    than a join of client-supplied input — the write sink never receives a
+    tainted path (SonarCloud pythonsecurity:S2083). Symlinked entries are
+    skipped: the read side (``_contained_asset_path``) already refuses them,
+    so a symlink must not become writable through the rename path.
+    """
+    base = PORTFOLIOS_DIR.resolve()
+    for path in PORTFOLIOS_DIR.glob(JSON_FILE_GLOB):
+        if path.stem != portfolio_id or path.is_symlink():
+            continue
+        resolved = path.resolve()
+        if resolved.parent == base:
+            return resolved
+    return None
+
+
+def _write_portfolio_json_atomically(output_path: Path, payload: dict[str, Any]) -> None:
+    """Serialise ``payload`` onto ``output_path`` without a torn write.
+
+    ``json.dump`` used to run before the file was opened on main, so a
+    non-serialisable value left the original intact; streaming into
+    ``open("w")`` truncates first and a mid-dump ``TypeError`` leaves a
+    permanently unreadable portfolio JSON (``_load_portfolio_payload`` has
+    no DB fallback once the file is corrupt). The document is serialised
+    into a temp file in the same directory and ``os.replace``d, so readers
+    see the old file or the new one, never a fragment. The temp file is
+    unlinked on any failure. ``output_path`` is the directory-enumerated
+    handle from ``_existing_portfolio_json_path``, never a join of client
+    input (SonarCloud pythonsecurity:S2083).
+    """
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle, indent=2)
+        os.replace(tmp_path, output_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+@app.patch(
+    "/api/portfolios/{portfolio_id}",
+    responses={
+        400: {"description": "Portfolio name cannot be empty"},
+        404: {"description": _PORTFOLIO_NOT_FOUND_DETAIL},
+        500: {"description": "Portfolio rename failed"},
+    },
+)
 async def rename_portfolio(portfolio_id: str, payload: NameUpdateRequest) -> dict[str, Any]:
     updated_name = str(payload.name or "").strip()
     if not updated_name:
@@ -12639,11 +12120,30 @@ async def rename_portfolio(portfolio_id: str, payload: NameUpdateRequest) -> dic
     normalized_portfolio = _normalize_portfolio_payload(portfolio_payload)
     normalized_portfolio["name"] = updated_name
 
+    # Resolve the write target by enumerating PORTFOLIOS_DIR instead of
+    # joining the client-supplied id, so the Path handed to write_text is a
+    # filesystem fact, not a tainted join. The safe-id guard keeps the same
+    # fail-closed ordering as create_portfolio: an id that cannot name a
+    # file inside PORTFOLIOS_DIR 404s before the DB write. A portfolio that
+    # exists only as a DB record has no JSON to update — the record save
+    # below already persists the rename, so the file write is skipped
+    # rather than 404ing a rename that succeeded.
+    safe_id = _safe_asset_id(portfolio_id)
+    if not safe_id:
+        raise HTTPException(status_code=404, detail=_PORTFOLIO_NOT_FOUND_DETAIL)
+    output_path = _existing_portfolio_json_path(safe_id)
+
     try:
         save_portfolio_record(_portfolio_payload_to_model(normalized_portfolio))
         PORTFOLIOS_DIR.mkdir(parents=True, exist_ok=True)
-        output_path = PORTFOLIOS_DIR / f"{portfolio_id}.json"
-        output_path.write_text(json.dumps(normalized_portfolio, indent=2), encoding="utf-8")
+        if output_path is not None:
+            # Off the event loop: the serialise-and-swap is synchronous file
+            # I/O (SonarCloud pythonsecurity:S7493), and the temp-file +
+            # os.replace inside keeps the write atomic and the sink
+            # enumerated rather than client-derived (S2083).
+            await asyncio.to_thread(
+                _write_portfolio_json_atomically, output_path, normalized_portfolio
+            )
     except Exception as exc:
         logger.exception(
             "Failed to rename portfolio",
@@ -12655,12 +12155,22 @@ async def rename_portfolio(portfolio_id: str, payload: NameUpdateRequest) -> dic
     return {"id": portfolio_id, "name": updated_name, "status": "updated"}
 
 
-@app.put("/api/portfolios/{portfolio_id}/name")
+@app.put(
+    "/api/portfolios/{portfolio_id}/name",
+    responses={
+        400: {"description": "Portfolio name cannot be empty"},
+        404: {"description": _PORTFOLIO_NOT_FOUND_DETAIL},
+        500: {"description": "Portfolio rename failed"},
+    },
+)
 async def rename_portfolio_name(portfolio_id: str, payload: NameUpdateRequest) -> dict[str, Any]:
     return await rename_portfolio(portfolio_id, payload)
 
 
-@app.get("/api/portfolios/{portfolio_id}/contributions")
+@app.get(
+    "/api/portfolios/{portfolio_id}/contributions",
+    responses={404: {"description": _PORTFOLIO_NOT_FOUND_DETAIL}},
+)
 async def get_portfolio_contributions(
     portfolio_id: str,
     group_by: str = Query(default="component"),
@@ -12669,7 +12179,10 @@ async def get_portfolio_contributions(
     return _compute_portfolio_contributions(portfolio=portfolio, group_by=group_by)
 
 
-@app.get("/api/portfolios/{portfolio_id}/trades")
+@app.get(
+    "/api/portfolios/{portfolio_id}/trades",
+    responses={404: {"description": _PORTFOLIO_NOT_FOUND_DETAIL}},
+)
 async def get_portfolio_trades(
     portfolio_id: str,
     strategy: str = Query(default=""),
@@ -12685,11 +12198,18 @@ async def get_portfolio_trades(
     )
 
 
-@app.delete("/api/portfolios/{portfolio_id}")
+@app.delete(
+    "/api/portfolios/{portfolio_id}",
+    responses={
+        404: {"description": _PORTFOLIO_NOT_FOUND_DETAIL},
+        500: {"description": "Portfolio deletion failed"},
+        503: {"description": "Portfolio deletion is pending cleanup"},
+    },
+)
 async def delete_portfolio(portfolio_id: str) -> dict[str, Any]:
     result = _delete_portfolio_with_artifacts(portfolio_id)
     if result.get("status") == "not_found":
-        raise HTTPException(status_code=404, detail="Portfolio not found")
+        raise HTTPException(status_code=404, detail=_PORTFOLIO_NOT_FOUND_DETAIL)
     if result.get("status") == "cleanup_pending":
         raise HTTPException(
             status_code=503,
@@ -12723,6 +12243,12 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
 
     trades: list[dict[str, Any]] = []
     for row in rows:
+        # #144: a broker-side close is a ledger row for a fill the broker made, not a
+        # trade of ours: it has no theoretical price, so any P&L or slippage computed
+        # from it would be fabricated (a stop at 95 would read as a -950 loss on 10
+        # shares). The realized-PnL stats path prices it from actual prices instead.
+        if str(row.get("source") or "") == BROKER_CLOSE_SIGNAL_SOURCE:
+            continue
         signal_metadata = row.get("signal_metadata")
         metadata = signal_metadata if isinstance(signal_metadata, dict) else {}
         signal_iso, signal_unix = _serialize_live_timestamp(row.get("signal_timestamp"))
@@ -12741,6 +12267,34 @@ async def _live_trades_payload(account_id: str) -> dict[str, Any]:
                 "actual_price_observed": row.get("actual_price_observed"),
                 "slippage": _optional_float(row.get("slippage")),
                 "slippage_bps": _optional_float(row.get("slippage_bps")),
+                # #134: the slippage split a later SlippageModel (#130) fits
+                # against. Each is None independently when its inputs are
+                # missing; quote_snapshot_missing flags a fill whose signal
+                # carries no usable quote snapshot - never silently zero.
+                "signal_delay_bps": _optional_float(row.get("signal_delay_bps")),
+                "execution_slippage_bps": _optional_float(
+                    row.get("execution_slippage_bps")
+                ),
+                "spread_bps": _optional_float(row.get("spread_bps")),
+                "quote_snapshot_missing": bool(row.get("quote_snapshot_missing")),
+                "quote_bid": _optional_float(row.get("quote_bid")),
+                "quote_ask": _optional_float(row.get("quote_ask")),
+                "quote_price": _optional_float(row.get("quote_price")),
+                "quote_time": _serialize_live_timestamp(row.get("quote_time"))[0]
+                or None,
+                "quote_source": row.get("quote_source"),
+                "order_type": row.get("order_type"),
+                "requested_qty": _optional_float(row.get("requested_qty")),
+                "producer_at": _serialize_live_timestamp(row.get("producer_at"))[0]
+                or None,
+                "message_received_at": (
+                    _serialize_live_timestamp(row.get("message_received_at"))[0] or None
+                ),
+                "order_submitted_at": (
+                    _serialize_live_timestamp(row.get("order_submitted_at"))[0] or None
+                ),
+                "broker_ack_at": _serialize_live_timestamp(row.get("broker_ack_at"))[0]
+                or None,
                 "filled_qty": float(row.get("filled_qty", 0.0)),
                 "position_size": _execution_risk_value(row, metadata, "position_size"),
                 "risk_amount": _execution_risk_value(row, metadata, "risk_amount"),
@@ -12783,7 +12337,16 @@ async def _live_signals_payload(account_id: str, *, limit: int = 200) -> dict[st
         signal_iso, signal_unix = _serialize_live_timestamp(row.get("signal_timestamp"))
         execution_iso, execution_unix = _serialize_live_timestamp(row.get("execution_timestamp"))
         raw_source = str(row.get("source") or signal_metadata.get("source") or "internal").lower()
-        source = "discord" if raw_source.startswith("discord") else "internal"
+        if raw_source.startswith("discord"):
+            source = "discord"
+        elif raw_source == "broker_close":
+            # A close the broker made (#144): not an entry of ours, so it gets
+            # its own label rather than reading as an internal signal. Its
+            # theoretical_price is 0.0 by construction - the marker price is the
+            # fill's actual_price, which the row already carries.
+            source = "broker_close"
+        else:
+            source = "internal"
         status = _signal_status_from_row(row)
         waiting_seconds = (
             _waiting_countdown(signal_metadata, signal_unix)
@@ -12901,7 +12464,7 @@ async def get_live_accounts() -> list[dict[str, Any]]:
     for item in discovered:
         broker = str(item.get("broker") or "").strip().lower()
         account_id = str(item.get("id") or "").strip()
-        if broker not in {"alpaca", "ctrader"} or not account_id:
+        if broker not in KNOWN_BROKER_NAMES or not account_id:
             continue
         persisted.append(
             LiveAccountConfig(
@@ -12943,6 +12506,14 @@ async def get_services_endpoint(
 
 @app.post("/api/services", status_code=201)
 async def create_service_endpoint(payload: ServiceCreateRequest) -> dict[str, Any]:
+    if str(payload.type or "").strip().lower() == ServiceType.DISCORD_BOT.value:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "service type 'discord_bot' is retired: Discord signal ingestion "
+                "was removed and nothing can run one"
+            ),
+        )
     try:
         service = Service(
             name=str(payload.name or "").strip(),
@@ -13166,69 +12737,32 @@ async def create_verification_evidence(
         raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
 
 
-async def _resolve_live_deployment_signal_source(
-    *,
-    signal_source_type: str,
-    strategy_name: str,
-    symbols: list[str],
-    symbol_filter: list[str],
-    signal_source_id: str,
-    signal_config_payload: dict[str, Any],
-) -> tuple[str, list[str], str, list[str], dict[str, Any]]:
-    """Validate/normalize the signal-source inputs for a live deployment."""
-    if signal_source_type == "internal":
-        if not strategy_name:
-            raise HTTPException(status_code=400, detail="strategy_name is required for internal signal source")
-        if not symbols:
-            raise HTTPException(status_code=400, detail="At least one symbol is required")
-        return "", [], strategy_name, symbols, signal_config_payload
-
-    matched_service: Service | None = None
-    if signal_source_id:
-        discord_services = await asyncio.to_thread(
-            list_services,
-            service_type=ServiceType.DISCORD_BOT,
-        )
-        matched_service = next(
-            (
-                service
-                for service in discord_services
-                if str(service.name or "").strip().lower() == signal_source_id.lower()
-            ),
-            None,
-        )
-        if matched_service is None:
-            raise HTTPException(status_code=404, detail="Discord signal source service not found")
-        signal_source_id = matched_service.name
-    elif not str(signal_config_payload.get("channel_id") or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="signal_source_id is required for discord signal source",
-        )
-    if not strategy_name:
-        strategy_name = (
-            f"discord::{signal_source_id.lower()}"
-            if signal_source_id
-            else "discord::legacy"
-        )
-    if not symbols and symbol_filter:
-        symbols = list(symbol_filter)
-    if not symbols:
-        symbols = ["*"]
-    if signal_source_id:
-        signal_config_payload.setdefault("service_name", signal_source_id)
-    if matched_service and isinstance(matched_service.config, dict):
-        channel_id = str(matched_service.config.get("channel_id") or "").strip()
-        if channel_id and not str(signal_config_payload.get("channel_id") or "").strip():
-            signal_config_payload["channel_id"] = channel_id
-    return signal_source_id, symbol_filter, strategy_name, symbols, signal_config_payload
-
-
 @app.get(LIVE_DEPLOYMENTS_PATH)
 async def get_live_deployments() -> list[dict[str, Any]]:
     _log_live_endpoint_request(LIVE_DEPLOYMENTS_PATH)
-    deployments = await asyncio.to_thread(list_live_deployments)
-    return [_serialize_live_deployment_payload(deployment) for deployment in deployments]
+    deployments, conflicts_by_deployment = await asyncio.gather(
+        asyncio.to_thread(list_live_deployments),
+        # The shared scan limit, not the database default: a deployment halted by a
+        # conflict older than the 200-row default would report no conflict and no halt
+        # reason, which is the one fact this payload exists to carry.
+        asyncio.to_thread(deployments_with_broker_order_conflicts, CONFLICT_SCAN_LIMIT),
+    )
+    return [
+        _serialize_live_deployment_payload(
+            # Read, and none: an empty list. `None` means the ledger was not read at
+            # all (see the serializer), which is a different answer to give.
+            deployment,
+            conflicts_by_deployment.get(str(deployment.id), []),
+        )
+        for deployment in deployments
+    ]
+
+
+@app.get("/api/live/reconciliation")
+async def get_live_broker_reconciliation() -> dict[str, Any]:
+    """Latest periodic broker-reconciliation report (#303), read-only."""
+    _log_live_endpoint_request("/api/live/reconciliation")
+    return await asyncio.to_thread(load_reconciliation_report)
 
 
 @app.get("/api/live/dashboard")
@@ -13245,20 +12779,31 @@ async def get_live_dashboard() -> dict[str, Any]:
     active_deployments = [
         deployment for deployment in deployments if str(deployment.status).upper() == "ACTIVE"
     ]
+    conflicts_by_deployment = await asyncio.to_thread(
+        deployments_with_broker_order_conflicts, CONFLICT_SCAN_LIMIT
+    )
 
     # Fetch stats and trades for all accounts concurrently instead of
     # serially awaiting a full stats+trades scan per account.
     stats_list = await asyncio.gather(
         *(
-            asyncio.to_thread(_live_account_stats_payload, account.id)
+            asyncio.to_thread(live_stats.live_account_stats_payload, account.id)
             for account in accounts
         )
     )
     trades_payloads = await asyncio.gather(
         *(_live_trades_payload(account.id) for account in accounts)
     )
+    # Read once for the whole dashboard: the conflict ledger is fleet-wide state, not
+    # per-account state (#126), and this response already needs the grouping to
+    # annotate its own rows.
+    conflict_health = _broker_order_conflict_health(conflicts_by_deployment)
 
-    for account, stats, trades_payload in zip(accounts, stats_list, trades_payloads):
+    # Both payload lists come from `asyncio.gather` over the same `accounts`
+    # comprehension, so all three are the same length; `strict=True` turns a
+    # dropped gather result into an error instead of into another account's
+    # trades being shown under this one.
+    for account, stats, trades_payload in zip(accounts, stats_list, trades_payloads, strict=True):
         equity = _safe_float(stats.get("current_equity"), 0.0) or 0.0
         total_equity += equity
         account_payloads.append(
@@ -13289,7 +12834,10 @@ async def get_live_dashboard() -> dict[str, Any]:
         )
         active_strategies.append(
             {
-                **_serialize_live_deployment_payload(deployment),
+                **_serialize_live_deployment_payload(
+                    deployment,
+                    conflicts_by_deployment.get(str(deployment.id), []),
+                ),
                 "capital_allocation": round(allocation, 6),
                 "account_equity": round(account_equity, 2),
             }
@@ -13300,6 +12848,11 @@ async def get_live_dashboard() -> dict[str, Any]:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "accounts": account_payloads,
         "active_strategies": active_strategies,
+        # (#126) Fleet health for the one failure a dashboard of ACTIVE rows cannot
+        # show: a deployment halted because a duplicate live signal carried a broker
+        # order id the ledger does not track is not in `active_strategies` at all, so
+        # the conflict has to be reported on its own or the halt is invisible.
+        "broker_order_conflicts": conflict_health,
         "capital": {
             "total_equity": round(total_equity, 2),
             "active_account_count": len(account_payloads),
@@ -13339,7 +12892,8 @@ async def deploy_top_ctrader_strategies(payload: CTraderTopDeployRequest) -> dic
         )
 
     # Promotion gate (#165), before the dry-run return on purpose: a plan that
-    # could not be deployed must not be presented as deployable.
+    # could not be deployed must not be presented as deployable. Its verdict does
+    # not depend on the status, so the pause below is free to change it afterwards.
     demo_flags: dict[str, bool | None] = {}
     for deployment in plan:
         if deployment.account_id not in demo_flags:
@@ -13348,11 +12902,16 @@ async def deploy_top_ctrader_strategies(payload: CTraderTopDeployRequest) -> dic
             )
         _require_promotion_gate(deployment, demo_flag=demo_flags[deployment.account_id])
 
+    # #261, and before the dry-run return on purpose as well: a preview showing
+    # ACTIVE rows would advertise a deploy the account cannot have.
+    plan, paused_as_real_money = _pause_non_demo_deployments(plan, demo_flags)
+
     if payload.dry_run:
         return {
             "status": "planned",
             "dry_run": True,
             "deployments": [_serialize_live_deployment_payload(item) for item in plan],
+            "paused_as_real_money": paused_as_real_money,
         }
 
     created: list[dict[str, Any]] = []
@@ -13366,104 +12925,19 @@ async def deploy_top_ctrader_strategies(payload: CTraderTopDeployRequest) -> dic
         "status": "created",
         "dry_run": False,
         "deployments": created,
+        "paused_as_real_money": paused_as_real_money,
     }
-
-
-async def _broker_reported_demo_flag(account_id: str) -> bool | None:
-    """What broker discovery says about ``account_id``: demo, not demo, or unknown.
-
-    The promotion gate's real-money verdict for deployment create and the
-    cTrader top-N deploy (#165). It asks broker discovery directly, bypassing the
-    30 s discovery cache, so a broker that reclassifies the account is seen at
-    once, as activation's re-verification sees it. It never reads the stored
-    account row. ``None`` means discovery failed, did not return the account, or
-    did not assert the flag; the gate treats that as real money.
-    """
-    try:
-        discovered = await asyncio.to_thread(
-            _cached_live_accounts_payload, force_refresh=True
-        )
-    except Exception as exc:
-        logger.warning(
-            "Broker discovery failed; the promotion gate treats the account as real money",
-            extra={"data": {"account_id": account_id, "error": repr(exc)}},
-        )
-        return None
-    for account in discovered:
-        if str(account.get("id") or "") != str(account_id):
-            continue
-        if account.get("is_demo_asserted") is not True:
-            return None
-        return account.get("is_demo") is True
-    return None
-
-
-def _promotion_gate_refusal(
-    deployment: LiveDeploymentConfig, *, demo_flag: bool | None
-) -> str | None:
-    """The promotion gate's refusal for ``deployment``, or None when it passes.
-
-    The single viewer-side call into :func:`enforce_promotion_gate`; create,
-    activate and the cTrader top-N deploy all go through here.
-    """
-    try:
-        enforce_promotion_gate(deployment, real_money=is_real_money(demo_flag))
-    except StrategyNotPromotedError as exc:
-        return str(exc)
-    return None
-
-
-def _require_promotion_gate(
-    deployment: LiveDeploymentConfig, *, demo_flag: bool | None
-) -> None:
-    refusal = _promotion_gate_refusal(deployment, demo_flag=demo_flag)
-    if refusal is not None:
-        raise HTTPException(status_code=409, detail=refusal)
-
-
-def _validate_live_deployment_route(
-    deployment: LiveDeploymentConfig, account_payload: dict[str, Any]
-) -> None:
-    """Run the shared routing check, mapping its refusal onto a 400.
-
-    The accounts-env values are loaded here rather than left to the shared
-    resolver's ``os.environ`` fallback: ``.accounts.env`` is never installed into
-    the environment, so without them the per-route account number resolves empty
-    and the check cannot run at all. ``account_broker_login`` is the
-    *broker-reported* number, not the local account id - they are different
-    identifier spaces, and comparing the local id would reject every correctly
-    routed deployment.
-    """
-    from live_runner.credential_env import load_accounts_env_values
-    from live_runner.service_discovery import DEFAULT_ACCOUNTS_ENV
-
-    try:
-        accounts_env_values = load_accounts_env_values(DEFAULT_ACCOUNTS_ENV)
-    except Exception as exc:
-        # Same fallback the database layer uses: validation still runs and fails
-        # closed for a route it can no longer resolve, but it is not silent.
-        logger.warning(
-            "Could not load the accounts env for StockKit route validation: %s", exc
-        )
-        accounts_env_values = {}
-    try:
-        validate_stockkit_deployment_route(
-            deployment,
-            account_broker_login=str(
-                account_payload.get("broker_login") or account_payload.get("ctid") or ""
-            ),
-            accounts_env_values=accounts_env_values,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400, detail=_public_value_error_detail(exc)
-        ) from exc
 
 
 @app.post(
     LIVE_DEPLOYMENTS_PATH,
     status_code=201,
-    responses={409: {"description": "The deployment is refused by the promotion gate (#165)"}},
+    responses={
+        400: {
+            "description": "The payload is refused (retired source, bad fields or config)"
+        },
+        409: {"description": "The deployment is refused by the promotion gate (#165)"},
+    },
 )
 async def create_live_deployment_endpoint(
     payload: LiveDeploymentCreateRequest,
@@ -13481,12 +12955,17 @@ async def create_live_deployment_endpoint(
         signal_source_id=payload.signal_source_id,
         symbol_filter=payload.symbol_filter,
     )
-    if signal_source_type not in {"internal", "discord"}:
-        raise HTTPException(status_code=400, detail="signal_source_type must be 'discord' or 'internal'")
+    if signal_source_type == "discord":
+        raise HTTPException(
+            status_code=400,
+            detail="signal_source 'discord' is retired: Discord signal ingestion was removed",
+        )
+    if signal_source_type != "internal":
+        raise HTTPException(status_code=400, detail="signal_source_type must be 'internal'")
 
     account_payload = await asyncio.to_thread(_ensure_live_account_for_deployment, payload.account_id)
     inferred_broker = str(account_payload.get("broker", "")).strip().lower()
-    if inferred_broker not in {"alpaca", "ctrader"}:
+    if inferred_broker not in KNOWN_BROKER_NAMES:
         raise HTTPException(status_code=400, detail="Unknown broker for account")
 
     strategy_name = str(payload.strategy_name or "").strip()
@@ -13516,12 +12995,9 @@ async def create_live_deployment_endpoint(
         strategy_name,
         symbols,
         signal_config_payload,
-    ) = await _resolve_live_deployment_signal_source(
-        signal_source_type=signal_source_type,
+    ) = _resolve_live_deployment_signal_source(
         strategy_name=strategy_name,
         symbols=symbols,
-        symbol_filter=symbol_filter,
-        signal_source_id=signal_source_id,
         signal_config_payload=signal_config_payload,
     )
 
@@ -13558,159 +13034,16 @@ async def create_live_deployment_endpoint(
     return _serialize_live_deployment_payload(created)
 
 
-class LiveSubmissionDrainOutcome(str, Enum):
-    """What a PAUSE can honestly claim about orders that were already at the broker."""
-
-    #: Every lease held when the status changed was released before its TTL.
-    DRAINED = "DRAINED"
-    #: A dispatcher still holds a live lease, so an order may still be in flight.
-    IN_FLIGHT = "IN_FLIGHT"
-    #: A lease expired without being released, so whether its order landed is
-    #: unknown. Never reported as a clean drain.
-    INDETERMINATE = "INDETERMINATE"
-
-
-@dataclass(frozen=True)
-class LiveSubmissionDrainResult:
-    outcome: LiveSubmissionDrainOutcome
-    in_flight: int
-    expired_unreleased: int
-
-    @property
-    def complete(self) -> bool:
-        return self.outcome is LiveSubmissionDrainOutcome.DRAINED
-
-
-async def _drain_live_deployment_submissions(
-    deployment_id: str,
-    *,
-    timeout_seconds: float = LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS,
-    initial_claims: Sequence[LiveDeploymentSubmissionClaim] | None = None,
-) -> LiveSubmissionDrainResult:
-    """Wait out the submission leases held when a status change was applied.
-
-    The budget defaults to :data:`LIVE_SUBMISSION_DRAIN_BUDGET_SECONDS`, which is
-    derived from the claim TTL so the drain can always outlast the lease it is
-    waiting on. A drain that gave up before the lease expired would report "in
-    flight" for perfectly healthy submissions.
-
-    ``initial_claims`` is the inventory taken *before* the status write and seeds
-    the ledger. Without it there is a window in which a lease could expire and be
-    reaped by a later claim attempt before the first poll ever saw it, and the
-    drain would then report a clean stop for a submission nobody observed. Seeds
-    and observations together cover every lease: a lease taken after the snapshot
-    is seen by the poll loop, and one that existed at the snapshot is accounted
-    for by the ledger.
-
-    The verdict is deliberately one-directional. ``DRAINED`` is returned only
-    when every lease seen during the drain was still within its TTL at the
-    moment it disappeared, i.e. it was released by a live claimor. A lease that
-    was ever observed expired, or that vanished only after its TTL had passed, is
-    reported as ``INDETERMINATE`` instead: the row disappearing proves nothing,
-    because the reaper in ``claim_live_deployment_submission`` deletes exactly the
-    same rows. Under-reporting progress is safe here; under-reporting the doubt
-    is not, so an ambiguous end state can never be reported as a clean stop.
-    Exactly one lease can exist per deployment (``UNIQUE(deployment_id)`` on the
-    claim table), so a lease that is still live is the only thing worth waiting
-    for.
-    """
-    deadline = asyncio.get_running_loop().time() + max(float(timeout_seconds), 0.0)
-    expired_seen: set[str] = set()
-    leases: dict[str, datetime] = {}
-    for claim in initial_claims or ():
-        leases[claim.token] = claim.expires_at
-        if claim.expired:
-            expired_seen.add(claim.token)
-    while True:
-        observed = await asyncio.to_thread(
-            list_live_deployment_submission_claims, deployment_id
-        )
-        present: dict[str, datetime] = {}
-        for claim in observed:
-            present[claim.token] = claim.expires_at
-            if claim.expired:
-                expired_seen.add(claim.token)
-        # A lease that vanished after its own TTL lapsed was either reaped or
-        # released too late to tell apart, so it can no longer vouch for a stop.
-        for token, expires_at in leases.items():
-            if token not in present and utcnow_naive() >= expires_at:
-                expired_seen.add(token)
-        leases = present
-
-        if not present:
-            if expired_seen:
-                return LiveSubmissionDrainResult(
-                    outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                    in_flight=0,
-                    expired_unreleased=len(expired_seen),
-                )
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.DRAINED,
-                in_flight=0,
-                expired_unreleased=0,
-            )
-        # A lease that has already outlived its TTL settles the verdict on its
-        # own: waiting cannot help, because a claimor that releases it later is
-        # still indistinguishable from the reaper deleting it. Say so now rather
-        # than holding the operator's request open for the whole budget.
-        if all(token in expired_seen for token in present):
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                in_flight=0,
-                expired_unreleased=len(expired_seen),
-            )
-        if asyncio.get_running_loop().time() >= deadline:
-            if expired_seen:
-                return LiveSubmissionDrainResult(
-                    outcome=LiveSubmissionDrainOutcome.INDETERMINATE,
-                    in_flight=len([t for t in present if t not in expired_seen]),
-                    expired_unreleased=len(expired_seen),
-                )
-            return LiveSubmissionDrainResult(
-                outcome=LiveSubmissionDrainOutcome.IN_FLIGHT,
-                in_flight=len(present),
-                expired_unreleased=0,
-            )
-        await asyncio.sleep(0.05)
-
-
-async def _reverify_account_against_broker(account_id: str) -> bool:
-    """Ask the broker whether ``account_id`` is still a demo account.
-
-    Returns True only when discovery positively reports the account as demo and
-    the fresh verification is persisted. Any error, missing account, or non-demo
-    answer returns False so the caller fails closed.
-    """
-    try:
-        discovered = await asyncio.to_thread(_discover_live_accounts_payload)
-    except Exception as exc:
-        logger.error(
-            "Broker re-verification failed; refusing activation",
-            extra={"data": {"account_id": account_id, "error": repr(exc)}},
-        )
-        return False
-
-    for account in discovered:
-        if str(account.get("id") or "") != str(account_id):
-            continue
-        if not bool(account.get("is_demo")):
-            logger.error(
-                "Broker reports account is not a demo account; refusing activation",
-                extra={"data": {"account_id": account_id}},
-            )
-            return False
-        return True
-
-    logger.error(
-        "Broker discovery did not return the account; refusing activation",
-        extra={"data": {"account_id": account_id}},
-    )
-    return False
-
-
 @app.put(
     "/api/live/deployments/{deployment_id}/status",
-    responses={409: {"description": "Activation is refused by the promotion gate (#165)"}},
+    responses={
+        409: {
+            "description": (
+                "Activation is refused by the promotion gate (#165) or by an "
+                "unresolved broker order id conflict (#126)"
+            )
+        }
+    },
 )
 async def update_live_deployment_status_endpoint(
     deployment_id: str,
@@ -13737,10 +13070,53 @@ async def update_live_deployment_status_endpoint(
         if deployment is None:
             raise HTTPException(status_code=404, detail="Live deployment not found")
 
+        # Fail closed (#126): a deployment that still carries a broker order id conflict is
+        # halted, and this endpoint is the documented way back - so it must not be the way
+        # *out*. Writing ACTIVE here re-opens ENTRY_DISPATCH_STATUSES and the submission
+        # claim immediately, while `enforce_broker_order_conflict_halts` only re-pauses it
+        # on the next service-sync tick: an entry accepted inside that window is a live
+        # order on a deployment whose broker exposure the ledger cannot explain. One extra
+        # read per operator action, on a path that is about to spend broker round-trips.
+        recorded_conflicts = await asyncio.to_thread(
+            deployments_with_broker_order_conflicts, CONFLICT_SCAN_LIMIT
+        )
+        conflicting_ids = sorted(
+            {
+                str(conflicting_id)
+                for conflict in recorded_conflicts.get(deployment_id, [])
+                for conflicting_id in conflict["conflicting_broker_order_ids"]
+            }
+        )
+        if conflicting_ids:
+            await _audit_live_control(
+                action="deployment.status",
+                target_type="live_deployment",
+                target_id=deployment_id,
+                request=request,
+                succeeded=False,
+                detail={
+                    "requested_status": requested_status,
+                    "reason": "unresolved broker order id conflict",
+                    "account_id": str(deployment.account_id or ""),
+                    "conflicting_broker_order_ids": conflicting_ids,
+                },
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This deployment is halted for an unresolved broker order id "
+                    f"conflict (conflicting ids: {', '.join(conflicting_ids)}). An "
+                    "untracked broker order may exist, so it cannot be activated. "
+                    "Reconcile the conflicting id with the broker, then clear it with "
+                    f"POST /api/live/deployments/{deployment_id}/broker-order-conflicts/resolve"
+                    " before resuming."
+                ),
+            )
+
         # Check what can actually trade before spending a broker round-trip on
-        # it. An internal-source deployment has no live evaluator, so no account
-        # verification can make it capable of trading, and a 409 naming that
-        # reason is far more actionable than a broker error.
+        # it. An internal-source deployment has no viewer arm path, so no
+        # account verification can make it capable of trading, and a 409 naming
+        # that reason is far more actionable than a broker error.
         source_type = str(deployment.signal_source_type or "").strip().lower()
         if source_type == "internal":
             await _audit_live_control(
@@ -13759,9 +13135,45 @@ async def update_live_deployment_status_endpoint(
                 status_code=409,
                 detail=(
                     "This deployment uses the 'internal' signal source, which has "
-                    "no live evaluator, so it can never produce a signal. Arming "
-                    "it would report it as trading while it never can. Use a "
-                    "Discord signal source, or build the evaluator first."
+                    "no live evaluator on this path, so it can never produce a "
+                    "signal. Arming it would report it as trading while it never "
+                    "can."
+                ),
+            )
+
+        # A retired source (discord) can never produce a signal either; refuse
+        # it with the policy's own reason instead of spending broker
+        # round-trips on a deployment that is recognised but inert.
+        from live_runner.deployment_policy import (
+            RETIRED_DISCORD_SIGNAL_SOURCE,
+            normalize_signal_source,
+            untradeable_signal_source_reason,
+        )
+
+        untradeable_reason = untradeable_signal_source_reason(deployment.signal_source)
+        if (
+            untradeable_reason is not None
+            and normalize_signal_source(deployment.signal_source)
+            == RETIRED_DISCORD_SIGNAL_SOURCE
+        ):
+            await _audit_live_control(
+                action="deployment.status",
+                target_type="live_deployment",
+                target_id=deployment_id,
+                request=request,
+                succeeded=False,
+                detail={
+                    "requested_status": requested_status,
+                    "reason": untradeable_reason,
+                    "account_id": str(deployment.account_id or ""),
+                },
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This deployment cannot trade: "
+                    f"{untradeable_reason} Arming it would report it as trading "
+                    "while it never can."
                 ),
             )
 
@@ -13897,6 +13309,366 @@ async def update_live_deployment_status_endpoint(
                 },
             )
     return payload
+
+
+@app.post(
+    "/api/live/deployments/{deployment_id}/broker-order-conflicts/resolve",
+    responses={
+        400: {"description": "The resolution carries no reason"},
+        428: {"description": "The control was not confirmed"},
+        404: {"description": "Live deployment not found"},
+    },
+)
+async def resolve_live_deployment_broker_order_conflicts_endpoint(
+    deployment_id: str,
+    payload: LiveControlConfirmation | None = None,
+    request: Request = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Record that a deployment's broker order id conflicts were reconciled (#126).
+
+    The way out of a conflict halt. While a conflict is recorded the daemon keeps
+    the deployment paused, so a resolution cannot be a status write and nothing
+    else: this clears the recorded ids and reports what it cleared, and the
+    operator then resumes the deployment through the status endpoint (which does
+    its own broker re-verification).
+
+    The confirmation and the reason are required on purpose. Clearing one of these
+    says "there is no untracked broker order any more", which is a statement about
+    the broker, not about the UI; the reason is the evidence of the reconciliation
+    and it goes into the audit trail next to who made it.
+    """
+    _log_live_endpoint_request(
+        "/api/live/deployments/{deployment_id}/broker-order-conflicts/resolve",
+        deployment_id=deployment_id,
+    )
+    await _require_live_control_confirmation(
+        action="deployment.broker_order_conflict.resolve",
+        deployment_id=deployment_id,
+        confirmation=payload,
+        request=request,
+    )
+    reason = str(payload.reason or "").strip()
+    if not reason:
+        await _audit_live_control(
+            action="deployment.broker_order_conflict.resolve",
+            target_type="live_deployment",
+            target_id=deployment_id,
+            request=request,
+            succeeded=False,
+            detail={"reason": "no resolution reason supplied"},
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Record what you reconciled at the broker in confirmation.reason; "
+                "resolving a conflict says there is no untracked broker order, "
+                "and that has to be attributable."
+            ),
+        )
+    deployment = await asyncio.to_thread(get_live_deployment, deployment_id)
+    if deployment is None:
+        await _audit_live_control(
+            action="deployment.broker_order_conflict.resolve",
+            target_type="live_deployment",
+            target_id=deployment_id,
+            request=request,
+            succeeded=False,
+            detail={"reason": "deployment not found", "resolution_reason": reason},
+        )
+        raise HTTPException(status_code=404, detail="Live deployment not found")
+
+    # Inventory the leases before clearing anything: an exit already in flight was
+    # sized against a ledger that has not seen its fill yet, so the operator has to
+    # hear about it while deciding to resume.
+    pending_claims = await asyncio.to_thread(
+        list_live_deployment_submission_claims, deployment_id
+    )
+    drain = await _drain_live_deployment_submissions(
+        deployment_id, initial_claims=pending_claims
+    )
+    resolved = await asyncio.to_thread(resolve_broker_order_conflicts, deployment_id)
+
+    await _audit_live_control(
+        action="deployment.broker_order_conflict.resolve",
+        target_type="live_deployment",
+        target_id=deployment_id,
+        request=request,
+        detail={
+            "resolution_reason": reason,
+            "account_id": str(deployment.account_id or ""),
+            "resolved": resolved,
+            "submission_drain_outcome": drain.outcome.value,
+            "in_flight_submissions": drain.in_flight,
+            "expired_unreleased_submissions": drain.expired_unreleased,
+        },
+    )
+    if not drain.complete:
+        logger.error(
+            "Broker order id conflict resolved while submissions were still "
+            "unaccounted for; verify the broker before resuming the deployment",
+            extra={
+                "data": {
+                    "deployment_id": deployment_id,
+                    "submission_drain_outcome": drain.outcome.value,
+                    "in_flight_submissions": drain.in_flight,
+                    "expired_unreleased_submissions": drain.expired_unreleased,
+                }
+            },
+        )
+
+    response: dict[str, Any] = {
+        "deployment_id": deployment_id,
+        "resolved": resolved,
+        "resolved_count": len(resolved),
+        "submission_drain_outcome": drain.outcome.value,
+        "submission_drain_complete": drain.complete,
+        "in_flight_submissions": drain.in_flight,
+        "expired_unreleased_submissions": drain.expired_unreleased,
+    }
+    # Both warnings are kept, in one message: the drain outcome and the resolution are
+    # different facts about the same call, and the second used to overwrite the first -
+    # dropping "verify the broker" for exactly the operator who most needs it.
+    warnings: list[str] = []
+    if not drain.complete:
+        warnings.append(
+            "The conflicts are resolved, but submissions were still unaccounted "
+            "for at the broker. Verify the broker before resuming the deployment."
+        )
+    if not resolved:
+        warnings.append(
+            "This deployment had no recorded broker order id conflict."
+        )
+    if warnings:
+        response["warning"] = " ".join(warnings)
+    return response
+
+
+# ── Kill switch (#300) ───────────────────────────────────────────────────────
+#
+# The viewer's half of the operator halt. What it writes is the same row the CLI
+# writes and the daemon reads before every entry and on every tick, so a halt
+# from the dashboard holds across a restart exactly like one from a shell.
+
+
+@app.get("/api/live/kill-switch")
+async def get_live_kill_switch() -> dict[str, Any]:
+    """The halt state. Read-only: it touches no trading state."""
+    _log_live_endpoint_request("/api/live/kill-switch")
+    return await _live_kill_switch_state_payload()
+
+
+@app.post(
+    "/api/live/kill-switch/halt",
+    responses={
+        400: {"description": "Unknown scope, or a mode this build cannot interpret"},
+        428: {"description": "A money-moving mode was not confirmed"},
+        409: {"description": "The confirmation named a different scope"},
+    },
+)
+async def halt_live_kill_switch(
+    payload: LiveKillSwitchHaltRequest,
+    request: Request = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Halt one scope. The daemon enforces it on its next tick.
+
+    The scope must name a real account: the database refuses one that does not,
+    because a halt that covers nothing while the dashboard reads it as armed is
+    worse than no halt at all. That refusal is a 400 and it is audited.
+    """
+    scope = str(payload.scope or "").strip()
+    mode = str(payload.mode or "").strip().lower()
+    _log_live_endpoint_request("/api/live/kill-switch/halt", scope=scope, mode=mode)
+    if KillSwitchMode.parse(mode) is None:
+        await _audit_live_control(
+            action="kill_switch.halt",
+            target_type="live_kill_switch",
+            target_id=scope,
+            request=request,
+            succeeded=False,
+            detail={"reason": "unknown mode", "mode": mode},
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown kill switch mode '{payload.mode}'; expected one of "
+                f"{', '.join(item.value for item in KillSwitchMode)}"
+            ),
+        )
+    if mode != KillSwitchMode.ENTRIES.value:
+        await _require_kill_switch_confirmation(
+            action="kill_switch.halt",
+            scope=scope,
+            confirmed_scope=payload.confirmed_scope,
+            request=request,
+            why=(
+                f"in '{mode}' mode cancels working orders"
+                + (
+                    " and closes positions"
+                    if mode == KillSwitchMode.FLATTEN.value
+                    else ""
+                )
+                + ", so it must be confirmed."
+            ),
+        )
+    try:
+        halted = await asyncio.to_thread(
+            set_live_kill_switch,
+            scope,
+            mode,
+            actor=_live_control_actor(request),
+            reason=str(payload.reason or ""),
+        )
+    except ValueError as exc:
+        await _audit_live_control(
+            action="kill_switch.halt",
+            target_type="live_kill_switch",
+            target_id=scope,
+            request=request,
+            succeeded=False,
+            detail={"reason": str(exc), "mode": mode},
+        )
+        raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
+    except Exception as exc:
+        # A database failure is not a client error, but the attempt still
+        # belongs in the audit trail: an operator asking "did anyone try to
+        # halt this" must not get silence because the write 500'd. The original
+        # failure is logged first so an audit problem can never be the
+        # exception the caller sees instead of it.
+        logger.exception("Kill switch halt write failed")
+        await _audit_live_control(
+            action="kill_switch.halt",
+            target_type="live_kill_switch",
+            target_id=scope,
+            request=request,
+            succeeded=False,
+            detail={"reason": f"{type(exc).__name__}: {exc}", "mode": mode},
+        )
+        raise
+    await _audit_live_control(
+        action="kill_switch.halt",
+        target_type="live_kill_switch",
+        target_id=halted.scope,
+        request=request,
+        succeeded=True,
+        detail={"mode": halted.mode, "reason": halted.reason},
+    )
+    logger.warning(
+        "Kill switch halt written by the viewer",
+        extra={
+            "data": {
+                "scope": halted.scope,
+                "mode": halted.mode,
+                "actor": _live_control_actor(request),
+                "reason": halted.reason,
+            }
+        },
+    )
+    return {
+        "halted": True,
+        "scope": halted.scope,
+        "mode": halted.mode,
+        "halted_at": halted.halted_at,
+        "halted_by": halted.halted_by,
+        "reason": halted.reason,
+        # Read back rather than echoed: what the daemon enforces is the combined
+        # state (a global halt covers this account too), and a caller that
+        # echoed its own write would report a weaker halt than the one in force.
+        "state": await _live_kill_switch_state_payload(),
+    }
+
+
+@app.post(
+    "/api/live/kill-switch/resume",
+    responses={
+        428: {"description": "The resume was not confirmed"},
+        409: {"description": "The confirmation named a different scope"},
+    },
+)
+async def resume_live_kill_switch(
+    payload: LiveKillSwitchResumeRequest,
+    request: Request = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Lift the halt on one scope, so the daemon may trade it again.
+
+    Idempotent: resuming a scope that is not halted reports ``lifted: false``
+    rather than failing, because the state the caller wants is the state that
+    results. Confirmed anyway - it is the action that re-enables trading.
+    """
+    scope = str(payload.scope or "").strip()
+    _log_live_endpoint_request("/api/live/kill-switch/resume", scope=scope)
+    await _require_kill_switch_confirmation(
+        action="kill_switch.resume",
+        scope=scope,
+        confirmed_scope=payload.confirmed_scope,
+        request=request,
+        why="re-enables trading on this scope, so it must be confirmed.",
+    )
+    try:
+        lifted = await asyncio.to_thread(
+            clear_live_kill_switch, scope, actor=_live_control_actor(request)
+        )
+    except ValueError as exc:
+        # An empty or mis-cased scope is a client error, not a server one, and
+        # the refusal is the event worth recording.
+        await _audit_live_control(
+            action="kill_switch.resume",
+            target_type="live_kill_switch",
+            target_id=scope,
+            request=request,
+            succeeded=False,
+            detail={"reason": str(exc)},
+        )
+        raise HTTPException(status_code=400, detail=_public_value_error_detail(exc)) from exc
+    except Exception as exc:
+        # Same rule as the halt route: a failed write is still an attempt, and
+        # the audit trail is where an operator looks for it. The original
+        # failure is logged first so an audit problem can never be the
+        # exception the caller sees instead of it.
+        logger.exception("Kill switch resume write failed")
+        await _audit_live_control(
+            action="kill_switch.resume",
+            target_type="live_kill_switch",
+            target_id=scope,
+            request=request,
+            succeeded=False,
+            detail={"reason": f"{type(exc).__name__}: {exc}"},
+        )
+        raise
+    await _audit_live_control(
+        action="kill_switch.resume",
+        target_type="live_kill_switch",
+        target_id=scope,
+        request=request,
+        succeeded=lifted,
+        detail={"lifted": lifted},
+    )
+    if not lifted:
+        logger.info(
+            "Kill switch resume found no halt in force",
+            extra={"data": {"scope": scope}},
+        )
+    else:
+        logger.warning(
+            "Kill switch halt lifted by the viewer",
+            extra={
+                "data": {
+                    "scope": scope,
+                    "actor": _live_control_actor(request),
+                }
+            },
+        )
+    # ``halted`` answers "is this scope still covered by a halt", not "was this
+    # scope's own row lifted": a global halt still covers the account after its
+    # own halt is resumed, and reporting ``halted: false`` there would tell the
+    # operator trading may resume when it may not. Read once, after the clear,
+    # so the answer and the embedded state describe the same observation.
+    state = await asyncio.to_thread(read_kill_switch_state)
+    return {
+        "halted": state.mode_for_account(scope) is not None,
+        "lifted": lifted,
+        "scope": scope,
+        "state": await _live_kill_switch_state_payload(state),
+    }
 
 
 @app.put("/api/live/deployments/{deployment_id}/account")
@@ -14110,7 +13882,10 @@ async def delete_live_deployment_endpoint(
     if status_gated:
         try:
             gated = await asyncio.to_thread(
-                update_live_deployment_status, deployment_id, "PAUSED"
+                update_live_deployment_status,
+                deployment_id,
+                "PAUSED",
+                release_entries_halt=False,
             )
         except ValueError as exc:
             raise HTTPException(
@@ -14141,8 +13916,16 @@ async def delete_live_deployment_endpoint(
         restored_to: str | None = None
         if status_gated:
             try:
+                # release_entries_halt=False: this write only restores the
+                # status the refused delete borrowed. It is not an operator
+                # resume, so it must not clear a broker-reconciliation entry
+                # halt - entries would otherwise reopen on a known-mismatched
+                # account until the next pass.
                 await asyncio.to_thread(
-                    update_live_deployment_status, deployment_id, original_status
+                    update_live_deployment_status,
+                    deployment_id,
+                    original_status,
+                    release_entries_halt=False,
                 )
                 restored_to = original_status
             except Exception as restore_exc:  # pragma: no cover - defensive
@@ -14293,7 +14076,7 @@ async def get_live_stats(account_id: str) -> dict[str, Any]:
         "/api/live/stats/{account_id}",
         account_id=account_id,
     )
-    return await asyncio.to_thread(_live_account_stats_payload, account_id)
+    return await asyncio.to_thread(live_stats.live_account_stats_payload, account_id)
 
 
 def _fallback_live_quote_payload(symbol: str, *, limit: int = 500) -> dict[str, Any] | None:
@@ -14442,6 +14225,20 @@ async def invalidate_data_cache(
     )
 
 
+_DUKASCOPY_SOURCE_ALIASES = frozenset({"jforex"})
+
+
+def _normalize_download_source(source: object) -> str:
+    """Collapse retired download-source spellings to the canonical name.
+
+    "jforex" is the retired spelling of the same Dukascopy dataset; every
+    request-prep, keying and recovery path routes it through the in-repo
+    pipeline (#488).
+    """
+    normalized = str(source or "").strip().lower()
+    return "dukascopy" if normalized in _DUKASCOPY_SOURCE_ALIASES else normalized
+
+
 @dataclass(frozen=True)
 class _PreparedDownloadRequest:
     source: str
@@ -14479,7 +14276,7 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
         raise HTTPException(status_code=400, detail="batch_size must be between 1 and 50")
     if request.pause_ms < 0 or request.pause_ms > 60000:
         raise HTTPException(status_code=400, detail="pause_ms must be between 0 and 60000")
-    if request.source in {"dukascopy", "jforex"} and (
+    if request.source == "dukascopy" and (
         request.query_timeout_seconds < 30
         or request.query_timeout_seconds > legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS
     ):
@@ -14490,20 +14287,163 @@ def _validate_download_limits(request: _PreparedDownloadRequest) -> None:
                 f"{int(legacy_viewer.MAX_DATA_QUERY_TIMEOUT_SECONDS)}"
             ),
         )
+    if request.source == "dukascopy":
+        _validate_dukascopy_download_scope(request)
+
+
+def _validate_dukascopy_download_scope(request: _PreparedDownloadRequest) -> None:
+    """Pipeline-specific request checks for ``source == "dukascopy"`` (#488)."""
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
+    from data_tools.dukascopy.convert import (
+        TICK_TIMEFRAMES,
+        canonical_symbol,
+        platform_timeframe_spelling,
+    )
+
+    # Requests carry genesis spellings (m1, h1, ...); compare in
+    # platform-token space against the pipeline whitelist so a new
+    # timeframe cannot drift out of sync with the spelling map. Unknown
+    # spellings still fail loudly here.
+    unsupported = sorted(
+        timeframe
+        for timeframe in request.timeframe_list
+        if platform_timeframe_spelling(timeframe)
+        not in dukascopy_pipeline.TIMEFRAME_WHITELIST
+    )
+    if unsupported:
+        supported = sorted(
+            {
+                _normalize_dukascopy_genesis_timeframe(platform)
+                for platform in dukascopy_pipeline.TIMEFRAME_WHITELIST
+            }
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Dukascopy pipeline downloads support timeframes "
+                + ", ".join(supported)
+                + "; got unsupported: "
+                + ", ".join(unsupported)
+            ),
+        )
+    # Tick/s1 scopes fetch hourly bi5 files; without an explicit start the
+    # pipeline would pull every tick hour since the instrument's first tick
+    # — years of data. Refuse at the boundary with a clear 400 (#488).
+    tick_platform_tokens = {
+        ohlcv_store.platform_timeframe(token) for token in TICK_TIMEFRAMES
+    }
+    requests_tick = any(
+        platform_timeframe_spelling(timeframe) in tick_platform_tokens
+        for timeframe in request.timeframe_list
+    )
+    if requests_tick and not str(request.start or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "tick/s1 downloads require an explicit start date; "
+                "without one the fetch covers every hourly tick file "
+                "since the instrument's first tick"
+            ),
+        )
+    # Symbols the pipeline cannot fetch must fail at the request
+    # boundary, not inside the download subprocess (#488).
+    unserved = sorted(
+        {
+            symbol
+            for symbol in request.symbol_list
+            if canonical_symbol(symbol) is None
+        }
+    )
+    if unserved:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Dukascopy pipeline does not serve symbol(s): "
+                + ", ".join(unserved)
+            ),
+        )
+    # The pipeline's date parser accepts ISO datetimes as well as dates;
+    # reject malformed values here so the request fails with 400 instead
+    # of crashing the task.
+    for label, value in (("start", request.start), ("end", request.end)):
+        text = str(value or "").strip()
+        if not text:
+            continue
+        try:
+            datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label} must be an ISO date (YYYY-MM-DD)",
+            ) from exc
+    # The pipeline clamps ``end`` to the last complete UTC day internally;
+    # a ``start`` beyond it can never be served, so refuse it here with a
+    # clear 400 instead of a failed download task (#488).
+    start_day = _iso_date_or_none(request.start)
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    if start_day is not None and start_day > last_complete:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"start {request.start} is after the last complete UTC day "
+                f"({last_complete.isoformat()}); Dukascopy has published "
+                "no data beyond it"
+            ),
+        )
+
+
+def _iso_date_or_none(value: object) -> date | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").strip())
+    except ValueError:
+        return None
+    # Match pipeline._parse_date: aware datetimes resolve to the UTC day,
+    # not the wall-clock day (#488).
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.date()
+
+
+def _dukascopy_genesis_violations(
+    request: _PreparedDownloadRequest, genesis_index: dict[str, dict[str, str]]
+) -> dict[str, str]:
+    """``{symbol/timeframe: genesis}`` pairs the request start precedes."""
+    from data_tools.dukascopy.convert import canonical_symbol
+
+    # Compare parsed dates, not strings: request.start may be an ISO datetime
+    # and genesis keys are zero-padded dates, so lexical order can disagree
+    # with chronological order (#488).
+    request_start = _iso_date_or_none(request.start)
+    too_early: dict[str, str] = {}
+    for symbol in request.symbol_list:
+        # The genesis index is keyed by canonical names; legacy spellings
+        # (US100 -> NAS100) must resolve before the lookup or the guard is
+        # silently skipped (#488).
+        canonical = canonical_symbol(symbol)
+        if canonical is None:
+            continue
+        symbol_data = genesis_index.get(canonical, {})
+        for timeframe in request.timeframe_list:
+            genesis = symbol_data.get(timeframe)
+            if not genesis:
+                continue
+            genesis_day = _iso_date_or_none(genesis)
+            precedes = (
+                request_start < genesis_day
+                if request_start is not None and genesis_day is not None
+                else request.start < genesis
+            )
+            if precedes:
+                too_early[f"{symbol}/{timeframe}"] = genesis
+    return too_early
 
 
 def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
-    if request.source not in {"dukascopy", "jforex"} or not request.start:
+    if request.source != "dukascopy" or not request.start:
         return
 
     genesis_index = _load_dukascopy_genesis()
-    too_early: dict[str, str] = {}
-    for symbol in request.symbol_list:
-        symbol_data = genesis_index.get(symbol, {})
-        for timeframe in request.timeframe_list:
-            genesis = symbol_data.get(timeframe)
-            if genesis and request.start < genesis:
-                too_early[f"{symbol}/{timeframe}"] = genesis
+    too_early = _dukascopy_genesis_violations(request, genesis_index)
     if not too_early:
         return
 
@@ -14517,8 +14457,12 @@ def _validate_download_genesis(request: _PreparedDownloadRequest) -> None:
 
 
 def _prepare_download_request(payload: DataDownloadRequest) -> _PreparedDownloadRequest:
+    # "jforex" is the retired spelling of the same Dukascopy dataset; both
+    # route to the in-repo pipeline, which is the only writer of
+    # ohlcv/dukascopy (#488).
+    source = _normalize_download_source(payload.source or "dukascopy")
     request = _PreparedDownloadRequest(
-        source=str(payload.source or "dukascopy").strip().lower(),
+        source=source,
         symbols=payload.symbols,
         timeframes=payload.timeframes,
         start=payload.start,
@@ -14542,83 +14486,81 @@ def _prepare_download_request(payload: DataDownloadRequest) -> _PreparedDownload
     return request
 
 
-def _download_task_spec(
-    request: _PreparedDownloadRequest, *, source: str | None = None
-) -> dict[str, Any]:
-    return {
-        "version": _RECOVERY_SPEC_VERSION,
-        "kind": "data",
-        "operation": "download",
-        "source": str(source or request.source).strip().lower(),
-        "symbols": list(request.symbol_list),
-        "timeframes": list(request.timeframe_list),
-        "start": request.start or None,
-        "end": request.end or None,
-        "offer_side": request.offer_side,
-        "merge_tick": request.merge_tick,
-        "merge_s1": request.merge_s1,
-        "batch_size": request.batch_size,
-        "pause_ms": request.pause_ms,
-        "query_timeout_seconds": request.query_timeout_seconds,
-    }
+def _dukascopy_download_command(request: _PreparedDownloadRequest) -> list[str]:
+    """Pipeline command for a manual Dukascopy download (#488).
 
+    Runs ``python -m data_tools.dukascopy update`` against DATA_DIR *without*
+    ``--upload``: only the weekly cron mirrors the dataset to R2. The pipeline
+    fetches bi5, stores two-sided bid/ask M1 and rebuilds the requested
+    candle timeframes from M1; ``tick``/``s1`` come from the hourly tick
+    feed as monthly segment files. Offer side, merge flags, batch/pause do
+    not appear here — the published layout is always two-sided.
+    """
+    from data_tools.dukascopy import pipeline as dukascopy_pipeline
 
-def _jforex_download_command(request: _PreparedDownloadRequest) -> list[str]:
     cmd = [
         sys.executable,
         "-u",
         "-m",
-        "data_tools.downloaders.jforex_dl",
+        "data_tools.dukascopy",
+        "update",
+        "--data-dir",
+        str(DATA_DIR),
         "--symbols",
         ",".join(request.symbol_list),
         "--timeframes",
         ",".join(request.timeframe_list),
-        "--query-timeout-seconds",
-        str(request.query_timeout_seconds),
     ]
     if request.start:
         cmd.extend(["--start", request.start])
-    if request.end:
-        cmd.extend(["--end", request.end])
-    if request.offer_side:
-        cmd.extend(["--price-type", request.offer_side])
+    # The UI end date is inclusive; the pipeline fetch window is exclusive.
+    # Clamp it to the last complete UTC day here too so the recorded command
+    # matches what the pipeline will actually fetch — today's bi5 files are
+    # still unpublished (#488).
+    end = request.end or None
+    end_day = _iso_date_or_none(end)
+    last_complete = dukascopy_pipeline.last_complete_utc_day()
+    if end_day is not None and end_day > last_complete:
+        end = last_complete.isoformat()
+    exclusive_end = dukascopy_pipeline.exclusive_end_for_inclusive(end)
+    if exclusive_end:
+        cmd.extend(["--end", exclusive_end])
     return cmd
 
 
-def _start_jforex_download(
+def _start_dukascopy_download(
     task_id: str,
     request: _PreparedDownloadRequest,
     *,
     name: str,
     description: str,
 ) -> dict[str, Any]:
-    source_label = "dukascopy" if request.source == "dukascopy" else "jforex"
-    cmd = _jforex_download_command(request)
-    result = _start_jforex_task(
+    cmd = _dukascopy_download_command(request)
+    request_key = _download_request_key_for_source(
+        {
+            "source": "dukascopy",
+            "symbols": request.symbol_list,
+            "timeframes": request.timeframe_list,
+            "start": request.start or None,
+            "end": request.end or None,
+        }
+    )
+    result = _start_singleflight_download(
         task_id,
+        request_key,
+        _LEGACY_START_DATA_TASK,
         cmd,
-        source_label=source_label,
-        allow_native_fallback=(source_label == "dukascopy"),
-        symbols=request.symbol_list,
-        timeframes=request.timeframe_list,
-        start=request.start or None,
-        end=request.end or None,
-        offer_side=request.offer_side,
-        merge_tick=request.merge_tick,
-        merge_s1=request.merge_s1,
-        batch_size=request.batch_size,
-        pause_ms=request.pause_ms,
-        query_timeout_seconds=request.query_timeout_seconds,
-        total_items=max(len(request.symbol_list) * len(request.timeframe_list), 1),
+        total_items=max(len(request.symbol_list), 1),
         name=name,
         description=description,
+        source="dukascopy",
     )
     if not result.get("coalesced"):
         _apply_recovery_data_metadata(
             task_id,
             command=[str(part) for part in cmd],
-            downloader=source_label,
-            task_spec=_download_task_spec(request, source=source_label),
+            downloader="dukascopy",
+            task_spec=_download_task_spec(request),
             symbols=request.symbol_list,
             timeframes=request.timeframe_list,
             start=request.start or None,
@@ -14641,6 +14583,9 @@ def _generic_download_command(request: _PreparedDownloadRequest) -> list[str]:
         "alpaca": "data_tools.downloaders.alpaca_dl",
     }
     if request.source == "dolthub":
+        # Full-dataset update only: no symbol/timeframe/date flags exist, so
+        # the request key collapses all DoltHub downloads into one
+        # single-flight slot (see `_download_request_key_for_source`, #157).
         return [sys.executable, "-u", "-m", "data_tools.dolthub_manager", "update"]
     if request.source not in module_names:
         raise HTTPException(status_code=400, detail="Unknown source")
@@ -14702,8 +14647,8 @@ async def data_download(payload: DataDownloadRequest) -> dict[str, Any]:
     name, description = _download_task_labels(
         request.source, request.symbol_list, request.timeframe_list
     )
-    if request.source in {"dukascopy", "jforex"}:
-        return _start_jforex_download(task_id, request, name=name, description=description)
+    if request.source == "dukascopy":
+        return _start_dukascopy_download(task_id, request, name=name, description=description)
     return _start_generic_download(task_id, request, name=name, description=description)
 
 
@@ -14791,6 +14736,32 @@ async def get_dukascopy_genesis(
     return {
         "source": "dukascopy",
         "coverage": coverage,
+    }
+
+
+@app.get("/api/data/dukascopy/instruments")
+async def get_dukascopy_instruments() -> dict[str, Any]:
+    """Every instrument the Dukascopy feed registry can serve.
+
+    The download modal's symbol picker is searchable over this list; the
+    registry (~1600 entries) is the same one ``update_dataset`` resolves
+    against, so anything listed here passes request validation.
+    """
+    from data_tools.dukascopy import instruments as dukascopy_instruments
+
+    return {
+        "source": "dukascopy",
+        "instruments": [
+            {
+                "symbol": inst.symbol,
+                "name": inst.name,
+                "asset_class": inst.asset_class,
+                "start_tick": (
+                    inst.start_tick.isoformat() if inst.start_tick else None
+                ),
+            }
+            for inst in dukascopy_instruments.registry()
+        ],
     }
 
 
@@ -15201,7 +15172,43 @@ async def delete_symbol_data(path: str = Query(default="")) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
-        file_path.unlink()
+        # Keep the source manifest consistent: a deleted parquet must not
+        # stay declared or every store reader would keep resolving it. The
+        # manifest is rewritten BEFORE the unlink, inside the source lock,
+        # and rolled back if the unlink fails: an error then leaves the
+        # file on disk still declared (recoverable) instead of a manifest
+        # entry pointing at a missing parquet. A hard crash between the
+        # manifest write and the unlink still leaves an undeclared orphan —
+        # the unavoidable residue of a two-file commit.
+        entry = ohlcv_store.entry_for_path(DATA_DIR, file_path)
+        if entry is not None:
+            with ohlcv_store.manifest_update_lock(DATA_DIR, entry.source):
+                # read_manifest returns a private copy of the cached
+                # payload, safe to mutate below.
+                manifest = ohlcv_store.read_manifest(DATA_DIR, entry.source)
+                # Snapshot for rollback: if the unlink below fails, the
+                # parquet is still on disk and must stay declared or the
+                # dataset silently disappears from every store reader.
+                manifest_snapshot = copy.deepcopy(manifest)
+                meta = manifest.get(entry.symbol)
+                files = meta.get("files") if isinstance(meta, dict) else None
+                if isinstance(files, dict):
+                    files.pop(file_path.name, None)
+                    if files:
+                        ohlcv_store.write_manifest(DATA_DIR, entry.source, manifest)
+                    else:
+                        manifest.pop(entry.symbol, None)
+                        ohlcv_store.write_manifest(DATA_DIR, entry.source, manifest)
+                try:
+                    file_path.unlink()
+                except OSError:
+                    with suppress(OSError):
+                        ohlcv_store.write_manifest(
+                            DATA_DIR, entry.source, manifest_snapshot
+                        )
+                    raise
+        else:
+            file_path.unlink()
         cache_manager.invalidate_cache(DATA_DIR, reason="manual")
         _invalidate_data_views_cache()
         _refresh_catalog()
@@ -15223,14 +15230,14 @@ async def list_logs() -> list[LogFileModel]:
     logs: list[LogFileModel] = [
         LogFileModel(name=ALL_LOGS_NAME, size_bytes=total_size, modified=latest_modified)
     ]
-    for log_file in log_files:
-        logs.append(
-            LogFileModel(
-                name=log_file.name,
-                size_bytes=log_file.stat().st_size,
-                modified=datetime.fromtimestamp(log_file.stat().st_mtime, tz=timezone.utc).isoformat(),
-            )
+    logs.extend(
+        LogFileModel(
+            name=log_file.name,
+            size_bytes=log_file.stat().st_size,
+            modified=datetime.fromtimestamp(log_file.stat().st_mtime, tz=timezone.utc).isoformat(),
         )
+        for log_file in log_files
+    )
     return logs
 
 
@@ -15244,12 +15251,17 @@ async def get_log(
     if log_name == ALL_LOGS_NAME:
         paths = legacy_viewer._available_log_files()
     else:
+        # A NUL byte is an unparseable name rather than an escape: keep the
+        # 400 this endpoint has always answered for it, and the 403 for a
+        # name that resolves outside the log directory. safe_join refuses both
+        # with PathContainmentError, which the branch below maps to 403, so
+        # this guard is what preserves the historical 400 for the NUL case.
+        if "\x00" in log_name:
+            raise HTTPException(status_code=400, detail="Invalid log path")
         try:
-            path = (LOG_DIR / log_name).resolve()
-            if not path.is_relative_to(LOG_DIR.resolve()):
-                raise HTTPException(status_code=403, detail="Access denied")
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid log path") from exc
+            path = safe_join(LOG_DIR, log_name)
+        except PathContainmentError:
+            raise HTTPException(status_code=403, detail="Access denied") from None
         paths = [path] if path.exists() else []
 
     if log_name != ALL_LOGS_NAME and not paths:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from textwrap import dedent
@@ -51,8 +52,18 @@ _YAML_ONE = """
 """
 
 
+def _config(*, discord_stored: bool = False, **fields) -> LiveDeploymentConfig:
+    """Build a config; discord sources only exist on stored rows now."""
+    if discord_stored:
+        from shared.models import STORED_ROW_CONTEXT
+
+        return LiveDeploymentConfig.model_validate(fields, context={STORED_ROW_CONTEXT: True})
+    return LiveDeploymentConfig(**fields)
+
+
 def _yaml_one(signal_source: str = "internal", signal_source_id: str = "") -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
+    return _config(
+        discord_stored=signal_source == "discord",
         strategy_name="equity_momentum",
         account_id="alpaca-paper",
         symbols=["AAPL"],
@@ -84,7 +95,8 @@ def _seed(
 ) -> str:
     database.ensure_live_account(account_id, "alpaca", name=account_id)
     created = database.create_live_deployment(
-        LiveDeploymentConfig(
+        _config(
+            discord_stored=signal_source == "discord",
             strategy_name=strategy,
             account_id=account_id,
             symbols=list(symbols),
@@ -233,15 +245,6 @@ def test_signal_source_drift_between_db_and_yaml_is_reported(isolated_db) -> Non
 
     assert report.errors == []
     assert any("signal_source" in w for w in report.warnings), report.warnings
-
-
-def test_matching_signal_source_is_not_reported(isolated_db) -> None:
-    database = isolated_db[0]
-    _seed(database, signal_source="discord", signal_source_id="news-svc")
-
-    report = run_db_preflight([_yaml_one("discord", "news-svc")], db_path=_db_path(database))
-
-    assert report.warnings == [], report.warnings
 
 
 def test_empty_stored_signal_source_falls_back_to_the_type_like_the_daemon(isolated_db) -> None:
@@ -446,6 +449,39 @@ def test_resolve_db_path_drops_a_query_string_from_the_url(tmp_path: Path, monke
     monkeypatch.setenv("DATABASE_URL", f"{_url(path)}?timeout=30&mode=ro")
 
     assert resolve_db_path() == path
+
+
+def test_resolve_db_path_normalizes_the_sqlite_uri_form(tmp_path: Path, monkeypatch) -> None:
+    """``sqlite:///file:/abs/db.db?uri=true`` addresses the same file as ``sqlite:////abs/db.db``.
+
+    The ``file:`` prefix is URI syntax the SQLite driver parses, not a directory: a working
+    database was reported as "Database file not found" while the parser kept the prefix in the
+    path.
+    """
+    path = tmp_path / "backtests.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///file:{path.as_posix()}?uri=true")
+
+    assert resolve_db_path() == path
+
+
+def test_sqlite_url_file_strips_the_slash_before_a_windows_drive_letter(monkeypatch) -> None:
+    """``file:///C:/x.db?uri=true`` is ``C:/x.db`` on Windows.
+
+    SQLite drops the leading slash before a drive letter on Windows only; keeping it would
+    resolve the database - and the daemon's single-instance lock beside it - to ``/C:/x.db``,
+    a file the engine never opens.
+    """
+    from shared.database import sqlite_url_file
+
+    monkeypatch.setattr(os, "name", "nt")
+    assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "C:/data/live.db"
+
+
+def test_sqlite_url_file_keeps_the_slash_before_a_drive_letter_on_posix() -> None:
+    """On POSIX ``/C:/x.db`` is a literal absolute path, not a drive letter."""
+    from shared.database import sqlite_url_file
+
+    assert sqlite_url_file("sqlite:///file:///C:/data/live.db?uri=true") == "/C:/data/live.db"
 
 
 def test_resolve_db_path_decodes_a_percent_encoded_url(tmp_path: Path, monkeypatch) -> None:
@@ -707,7 +743,8 @@ def test_padded_stored_signal_source_is_an_error_not_a_clean_match(isolated_db) 
 
     report = run_db_preflight(
         [
-            LiveDeploymentConfig(
+            _config(
+                discord_stored=True,
                 strategy_name="equity_momentum",
                 account_id="alpaca-paper",
                 symbols=["AAPL"],
@@ -794,3 +831,74 @@ def test_symbol_filter_is_normalized_on_write_and_on_read(isolated_db) -> None:
     read_back = database.get_live_deployment(str(created.id))
     assert read_back is not None
     assert read_back.symbol_filter == ["AAPL"]
+
+
+# ── ACTIVE rows nothing can trade (#242) ─────────────────────────────────────
+
+
+def test_active_internal_db_row_without_yaml_twin_warns_no_runner(isolated_db) -> None:
+    """A DB-only internal row gets the same no-runner warning the daemon logs."""
+    database = isolated_db[0]
+    _seed(database)
+
+    report = run_db_preflight([], db_path=_db_path(database))
+
+    assert any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_active_discord_db_row_does_not_warn_no_runner(isolated_db) -> None:
+    database = isolated_db[0]
+    _seed(database, signal_source="discord", signal_source_id="news-svc")
+
+    report = run_db_preflight(
+        [
+            _config(
+                discord_stored=True,
+                strategy_name="equity_momentum",
+                account_id="alpaca-paper",
+                symbols=["AAPL"],
+                timeframe="1h",
+                signal_source="discord",
+                signal_source_id="news-svc",
+                signal_config={"channel_id": "123456789012345678"},
+            )
+        ],
+        db_path=_db_path(database),
+    )
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_internal_db_row_with_yaml_twin_is_not_double_warned(isolated_db) -> None:
+    """The YAML-side check reports it once; the DB diff does not repeat it."""
+    database = isolated_db[0]
+    _seed(database)
+
+    report = run_db_preflight([_yaml_one()], db_path=_db_path(database))
+
+    assert not any("will never trade" in w for w in report.warnings), report.warnings
+
+
+def test_internal_db_row_with_an_untradeable_yaml_twin_is_not_double_warned(
+    isolated_db,
+) -> None:
+    """A discord twin is itself untradeable now, so the YAML preflight reports the
+    row and the DB diff does not repeat it; the source drift is still named."""
+    database = isolated_db[0]
+    _seed(database)
+
+    report = run_db_preflight([_yaml_one("discord", "news-svc")], db_path=_db_path(database))
+
+    warnings = [warning for warning in report.warnings if "will never trade" in warning]
+    assert warnings == [], report.warnings
+    assert any("signal_source differs" in w for w in report.warnings), report.warnings
+
+
+def test_a_discord_db_row_with_a_discord_yaml_twin_stays_quiet(isolated_db) -> None:
+    """The row above is a defect report, not a report on every row."""
+    database = isolated_db[0]
+    _seed(database, signal_source="discord", signal_source_id="news-svc")
+
+    report = run_db_preflight([_yaml_one("discord", "news-svc")], db_path=_db_path(database))
+
+    assert report.warnings == [], report.warnings

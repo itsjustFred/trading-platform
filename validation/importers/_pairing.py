@@ -24,14 +24,22 @@ class PositionFills:
 
 
 def _quantity(value: Any) -> float:
+    """Coerce a fill quantity; absent means 0.0, corrupt data raises.
+
+    ``None``/bool mean "no quantity information" (0.0) — the same default
+    ``_row_quantity`` uses for rows without a quantity key. Anything that
+    is present but unparseable, negative or non-finite is corrupt input
+    and fails closed like the importer's other guards, instead of
+    silently zeroing a fill and misgrouping the position.
+    """
     if value is None or isinstance(value, bool):
         return 0.0
     try:
         number = float(value)
-    except (TypeError, ValueError):
-        return 0.0
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"unparseable fill quantity {value!r}") from exc
     if not math.isfinite(number) or number < 0.0:
-        return 0.0
+        raise ValueError(f"invalid fill quantity {value!r}")
     return number
 
 
@@ -51,22 +59,48 @@ def _quantity_tolerance(quantity: float) -> float:
     return max(1e-9, abs(quantity) * 1e-9)
 
 
+def _derive_quantities(
+    position: PositionFills,
+    quantity_of: Callable[[dict[str, Any]], Any] | None,
+) -> None:
+    """Fill entry/exit quantities from rows when not already set."""
+    if quantity_of is not None:
+        position.entry_quantity = sum(
+            _row_quantity(row, quantity_of) for row in position.entries
+        )
+        position.exit_quantity = sum(
+            _row_quantity(row, quantity_of) for row in position.exits
+        )
+        return
+    if not position.entry_quantity:
+        position.entry_quantity = sum(
+            _row_quantity(row, None) for row in position.entries
+        )
+    if not position.exit_quantity:
+        position.exit_quantity = sum(
+            _row_quantity(row, None) for row in position.exits
+        )
+    if (
+        not (position.entry_quantity or position.exit_quantity)
+        and (position.entries or position.exits)
+    ):
+        # Rows carried no quantity keys and no callback was given: leaving
+        # both at 0.0 would silently classify the position closed, so fail
+        # closed like the other quantity guards.
+        raise ValueError(
+            "Cannot derive fill quantities for position "
+            f"{position.position_id!r}: rows carry no quantity "
+            "and no quantity_of was provided"
+        )
+
+
 def classify_position_fills(
     fills: Sequence[PositionFills],
     quantity_of: Callable[[dict[str, Any]], Any] | None = None,
 ) -> list[PositionFills]:
     """Classify each position from its entry and exit quantities."""
     for position in fills:
-        if quantity_of is None and position.entry_quantity == position.exit_quantity == 0.0:
-            position.entry_quantity = sum(_row_quantity(row, None) for row in position.entries)
-            position.exit_quantity = sum(_row_quantity(row, None) for row in position.exits)
-        elif quantity_of is not None:
-            position.entry_quantity = sum(
-                _row_quantity(row, quantity_of) for row in position.entries
-            )
-            position.exit_quantity = sum(
-                _row_quantity(row, quantity_of) for row in position.exits
-            )
+        _derive_quantities(position, quantity_of)
 
         entry_quantity = position.entry_quantity
         exit_quantity = position.exit_quantity
@@ -206,7 +240,11 @@ def group_position_fills(
         remaining = remaining_by_scope.setdefault(scope, [])
         position_ids = position_ids_by_scope.setdefault(scope, [])
         if direction == "in":
-            for index, open_quantity in enumerate(remaining):
+            # `index` is used by the loop's `else` arm ("no slot had capacity")
+            # and then again below, so B007's "not used within the loop body"
+            # does not realise this loop's body is only a scan for the first
+            # reusable slot - see `position_id = position_ids[index]` below.
+            for index, open_quantity in enumerate(remaining):  # noqa: B007
                 if open_quantity <= _quantity_tolerance(open_quantity):
                     continue
                 break

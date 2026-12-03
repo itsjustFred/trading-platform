@@ -6,7 +6,7 @@ import pandas as pd
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of mutating another tree's schema. See
 # tests/test_script_import_origin.py; run as:
@@ -17,7 +17,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("seed_demo_backtests")
 # --- end import-origin guard ---
@@ -26,6 +26,7 @@ _guard.ensure_own_checkout("seed_demo_backtests")
 # scripts that must carry the guard. Kept deliberately, and silenced rather than removed:
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
+from shared import ohlcv_store
 from shared.constants import DATA_DIR
 from shared.database import init_db, save_result_to_sqlite
 from shared.models import (
@@ -54,9 +55,9 @@ def mk_ohlcv(symbol: str, base: float, source: str, asset_class: str, timeframe:
         l = min(o, c) - 0.3
         rows.append({"timestamp": t, "open": o, "high": h, "low": l, "close": c, "volume": 1000 + i})
     df = pd.DataFrame(rows)
-    path = DATA_DIR / "ohlcv" / source / asset_class / symbol / f"{timeframe}.parquet"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(path, index=False)
+    ohlcv_store.write_frame(
+        DATA_DIR, source, symbol, timeframe, df, asset_class=asset_class
+    )
 
 
 def main() -> None:

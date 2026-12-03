@@ -10,13 +10,11 @@ Januar = EST, d.h. NY-Mitternacht = 05:00 UTC):
 """
 
 import importlib.util
-import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
-
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 STRATEGY_PATH = PROJECT_ROOT / "strategies" / "us100_scalper" / "us100_scalper.py"
@@ -52,8 +50,10 @@ def _frame(with_stop_hit: bool = False) -> pd.DataFrame:
     highs[at("2024-01-02 18:00")] = 20100.0
     closes[at("2024-01-02 18:00")] = 20090.0
     if with_stop_hit:
-        lows[at("2024-01-02 15:00")] = 19900.0
-        closes[at("2024-01-02 15:00")] = 19950.0
+        # SL muss NACH dem prognostizierten Fill (18:00 UTC, High 20100 >=
+        # Stop-Niveau) liegen: ein Low davor gehoert noch zum Fill-Loch.
+        lows[at("2024-01-02 19:00")] = 19900.0
+        closes[at("2024-01-02 19:00")] = 19950.0
     else:
         for ts in ("2024-01-02 14:00", "2024-01-02 15:00", "2024-01-02 20:00"):
             lows[at(ts)] = 20020.0
@@ -80,20 +80,37 @@ def test_returns_four_tuple_contract():
 
 
 def test_breakout_arms_and_single_fill_then_eod_flatten():
+    """#525: ``entries`` is now the pending-order contract — True on every
+    entry-window bar until the predicted fill, not once on the touch bar.
+
+    On this frame the buy-stop is re-signalled on the 08:00-12:00 ET bars
+    (13:00-17:00 UTC) and the strategy predicts the fill on the 18:00 UTC
+    bar (high 20100 >= level 20030), so exactly five entry bars precede it.
+    """
     module = _load_module()
     df = _frame()
     entries, exits, indicators, _ = module.generate_signals(df, {})
     entry_idx = entries[entries].index.tolist()
-    assert len(entry_idx) == 1, f"genau ein Fill pro Tag erwartet, gefunden: {entry_idx}"
-    entry_bar = df.loc[entry_idx[0], "timestamp"]
-    assert entry_bar == pd.Timestamp("2024-01-02 13:00", tz="UTC")
+    assert entry_idx == list(range(9, 14)), (
+        f"Entry-Signale auf den Window-Bars 13:00-17:00 UTC erwartet: {entry_idx}"
+    )
+    assert df.loc[entry_idx[0], "timestamp"] == pd.Timestamp("2024-01-02 13:00", tz="UTC")
     assert indicators["direction"].loc[entry_idx[0]] == "LONG"
+    # Stop-Level = prev-H1-Close (12:00 -> 20000) + 30 Punkte.
+    assert indicators["entry_stop"].loc[entry_idx[0]] == pytest.approx(20030.0)
     # SL = prev-H1-Close (12:00 -> 20000) minus 25 Punkte.
     assert indicators["sl_price"].loc[entry_idx[0]] == pytest.approx(19975.0)
-    # EOD-Flatten an der 16:00-ET-Bar (21:00 UTC).
+    # Die Order laeuft nur bis zum 16:00-ET-Flatten (21:00 UTC).
+    assert indicators["entry_expiry_time"].loc[entry_idx[0]] == (
+        "2024-01-02T21:00:00+00:00"
+    )
+    # EOD-Flatten: Signal auf der Bar VOR 16:00 ET (15:00-ET-Bar = 20:00 UTC, deren
+    # Ende 16:00 erreicht); next_open fuellt dann am 16:00-ET-Open. Kein
+    # expliziter exit_price (Market-Exit, kein Level).
     exit_idx = exits[exits].index.tolist()
-    assert exit_idx == [df.index[df["timestamp"] == pd.Timestamp("2024-01-02 21:00", tz="UTC")][0]]
+    assert exit_idx == [df.index[df["timestamp"] == pd.Timestamp("2024-01-02 20:00", tz="UTC")][0]]
     assert indicators["exit_reason"].loc[exit_idx[0]] == "time_exit_eod"
+    assert indicators["exit_price"].isna().all()
 
 
 def test_no_breakout_no_trade():
@@ -108,7 +125,7 @@ def test_stop_loss_exit():
     module = _load_module()
     df = _frame(with_stop_hit=True)
     entries, exits, indicators, _ = module.generate_signals(df, {})
-    assert entries.sum() == 1
+    assert len(entries[entries]) == 5
     exit_idx = exits[exits].index.tolist()
     assert len(exit_idx) == 1
     assert indicators["exit_reason"].loc[exit_idx[0]] == "stop_loss"
@@ -119,25 +136,29 @@ def test_day_reset_flattens_without_eod_bar():
     """B-H1: offene Position wird am Day-Reset geflattet (kein Phantom-Trade).
 
     Fehlt jede Post-16:00-ET-Bar des Entry-Tages (Session-Data-Gap), feuert
-    der time_exit_eod nie. Der Day-Rollover muss den Exit auf der letzten
-    Bar des Vortages zum Close buchen statt die Position still zu droppen.
+    der time_exit_eod nie. Der Day-Rollover signalisiert den Exit auf der
+    ERSTEN Bar des neuen ET-Tages (kein Look-ahead: die letzte Bar des
+    Vortages kann nicht wissen, dass sie die letzte ist); der Market-Exit
+    fuellt dann am naechsten Open.
     """
     module = _load_module()
     df = _frame()
     ny = df["timestamp"].dt.tz_convert("America/New_York")
     et_day = ny.dt.date.astype(str)
     mins = ny.dt.hour * 60 + ny.dt.minute
-    df_gap = df[~((et_day == "2024-01-02") & (mins >= 16 * 60))].reset_index(drop=True)
+    # Auch die Bar VOR 16:00 ET (15:00-ET-Bar, die den EOD-Exit ausloest) fehlt.
+    df_gap = df[~((et_day == "2024-01-02") & (mins >= 15 * 60))].reset_index(drop=True)
     entries, exits, indicators, _ = module.generate_signals(df_gap, {})
-    assert entries.sum() == 1
+    assert len(entries[entries]) == 5
     exit_idx = exits[exits].index.tolist()
     assert len(exit_idx) == 1, "Day-Reset muss genau einen Exit buchen"
     assert indicators["exit_reason"].loc[exit_idx[0]] == "day_reset_flatten"
-    # Letzte Bar des ET-Tages 2024-01-02 = 20:00 UTC (15:00 ET), Close 20035.
+    # Erste Bar des ET-Tages 2024-01-03 = 05:00 UTC (00:00 ET); Market-Exit
+    # ohne expliziten Preis (fuellt am naechsten Open).
     assert df_gap.loc[exit_idx[0], "timestamp"] == pd.Timestamp(
-        "2024-01-02 20:00", tz="UTC"
+        "2024-01-03 05:00", tz="UTC"
     )
-    assert indicators["exit_price"].loc[exit_idx[0]] == pytest.approx(20035.0)
+    assert pd.isna(indicators["exit_price"].loc[exit_idx[0]])
 
 
 def test_code_values_win_over_infos_txt():
@@ -172,43 +193,100 @@ def test_index_only_frame_matches_timestamp_column():
         ind_a["exit_reason"].fillna("").tolist()
         == ind_b["exit_reason"].fillna("").tolist()
     )
-    assert entries_b.sum() == 1, "Index-Pfad muss denselben Fill finden"
+    assert entries_b.sum() == 5, "Index-Pfad muss dieselben Entry-Signale finden"
 
 
 def test_frame_end_flattens_open_position():
     """B-H1-Edge: Frame endet mid-day mit offener Position (kein EOD/Day-Reset).
 
-    Entry 13:00 UTC, Frame endet 15:00 UTC (vor 16:00-ET-EOD, kein Tag 2):
-    Exit muss auf der letzten Bar zum Close als day_reset_flatten gebucht
-    werden statt die Position still zu droppen.
+    Der prognostizierte Fill liegt auf der 18:00-UTC-Bar (Idx 14); der Frame
+    endet 19:00 UTC (14:00 ET, vor dem 16:00-ET-EOD, kein Tag 2): Exit muss
+    auf der letzten Bar zum Close als day_reset_flatten gebucht werden statt
+    die Position still zu droppen.
     """
     module = _load_module()
     df = _frame()
-    end = df.index[df["timestamp"] == pd.Timestamp("2024-01-02 15:00", tz="UTC")][0]
+    end = df.index[df["timestamp"] == pd.Timestamp("2024-01-02 19:00", tz="UTC")][0]
     df_cut = df.iloc[: end + 1].reset_index(drop=True)
     entries, exits, indicators, _ = module.generate_signals(df_cut, {})
-    assert entries.sum() == 1
+    assert len(entries[entries]) == 5
     exit_idx = exits[exits].index.tolist()
     assert exit_idx == [df_cut.index[-1]], "Exit muss auf der letzten Bar liegen"
     assert indicators["exit_reason"].iloc[-1] == "day_reset_flatten"
-    assert indicators["exit_price"].iloc[-1] == pytest.approx(
-        float(df_cut["close"].iloc[-1])
-    )
+    assert pd.isna(indicators["exit_price"].iloc[-1])
 
 
 def test_frame_end_flatten_skips_same_bar_entry():
-    """PM11: Entry auf der letzten Bar bekommt keinen Flatten-Exit auf derselben Bar.
+    """PM11: Entry-Signal auf der letzten Bar bekommt keinen Flatten-Exit.
 
-    Der Frame endet exakt auf der Touch-Bar des Buy-Stops. Ein day_reset_flatten
-    auf derselben Bar wuerde einen Phantom-Roundtrip buchen (Entry zum Stop-Level,
-    Exit zum Close), obwohl die Position nie bestand. Ohne Flatten-Exit faengt
-    der naechste Frame (Day-Reset oder EOD) die Position ab.
+    Der Frame endet auf der ersten Window-Bar (13:00 UTC): das Pending-Stop-
+    Signal kann fruehestens auf der Naechstbar fuellen, also ist die Position
+    auf dieser Bar unmoeglich — ein day_reset_flatten auf derselben Bar
+    wuerde einen Phantom-Roundtrip buchen. Ohne Flatten-Exit faengt der
+    naechste Frame (Day-Reset oder EOD) die evtl. spaetere Position ab.
     """
     module = _load_module()
     df = _frame()
     last = df.index[df["timestamp"] == pd.Timestamp("2024-01-02 13:00", tz="UTC")][0]
     df_cut = df.iloc[: last + 1].reset_index(drop=True)
     entries, exits, indicators, _ = module.generate_signals(df_cut, {})
-    assert entries.sum() == 1, "Entry-Touch auf der letzten Bar muss als Entry erkannt sein"
+    assert entries.sum() == 1, "Erstes Window-Signal auf der letzten Bar"
     assert not exits.any(), "Kein Exit auf derselben Bar wie der Entry"
     assert indicators["exit_reason"].isna().all()
+
+
+def _minute_frame() -> pd.DataFrame:
+    """1m bars 2024-01-02 (EST): breakout armed overnight, entry at 08:00 ET, flat afterwards."""
+    stamps = pd.date_range("2024-01-02 05:00", "2024-01-03 02:00", freq="1min", tz="UTC", inclusive="left")
+    n = len(stamps)
+    df = pd.DataFrame(
+        {"timestamp": stamps, "open": 20000.0, "high": 20005.0, "low": 19995.0, "close": 20000.0, "volume": 10.0}
+    )
+    df.loc[df["timestamp"] == pd.Timestamp("2024-01-02 10:00", tz="UTC"), "high"] = 20050.0
+    touch = df["timestamp"] == pd.Timestamp("2024-01-02 14:00", tz="UTC")
+    df.loc[touch, "high"] = 20040.0
+    df.loc[df["timestamp"] > pd.Timestamp("2024-01-02 14:00", tz="UTC"), ["low", "close", "open"]] = [20020.0, 20035.0, 20035.0]
+    assert n > 0
+    return df
+
+
+def test_eod_flatten_signal_is_the_1559_bar_on_1m_data():
+    """1m: the exit is raised on the 15:59 ET bar so next_open fills at the 16:00 open.
+
+    #525: ``entries`` fires on every 1m bar of the entry window until the
+    predicted fill — 60 bars (13:00-13:59 UTC) before the 14:00 UTC touch.
+    """
+    module = _load_module()
+    df = _minute_frame()
+    entries, exits, indicators, _ = module.generate_signals(df, {})
+    assert entries.sum() == 60
+    (exit_idx,) = exits[exits].index.tolist()
+    ts_et = df.loc[exit_idx, "timestamp"].tz_convert("America/New_York")
+    assert ts_et.strftime("%H:%M") == "15:59"
+    assert indicators["exit_reason"].loc[exit_idx] == "time_exit_eod"
+    assert indicators["exit_price"].isna().all()
+
+
+def test_partial_nan_ask_high_fill_prediction_uses_bid_plus_spread():
+    """#525 review: on a two-sided frame the engine prices a missing
+    ``ask_high`` as bid high + the row's quoted spread — the strategy's
+    fill prediction must agree or `traded` desyncs from engine fills."""
+    module = _load_module()
+    df = _frame()
+    # Two-sided frame: ask = bid + 5 on every bar.
+    for col in ("open", "high", "low", "close"):
+        df[f"ask_{col}"] = df[col].astype(float) + 5.0
+    touch = df["timestamp"] == pd.Timestamp("2024-01-02 18:00", tz="UTC")
+    # The touch bar: bid high 20028 sits BELOW the 20030 level, but the
+    # engine's derived ask high (20028 + 5 = 20033) reaches it. ask_high
+    # itself is NaN while the other ask columns still quote the spread.
+    df.loc[touch, "high"] = 20028.0
+    df.loc[touch, "ask_high"] = np.nan
+
+    entries, exits, _, _ = module.generate_signals(df, {})
+    entry_idx = entries[entries].index.tolist()
+    # Predicted fill still lands on the 18:00 UTC bar -> entries stop there.
+    assert entry_idx == list(range(9, 14)), (
+        f"Ein predicted Fill auf 18:00 UTC erwartet, Entries: {entry_idx}"
+    )
+    assert len(exits[exits]) == 1

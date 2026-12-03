@@ -8,14 +8,52 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts import live_smoke
 from scripts.live_smoke import (
     SmokeCheck,
     SmokeReport,
     _ensure_ctrader_smoke_deployment,
     _position_qty_for_symbol,
     main,
-    run_smoke,
 )
+
+
+def test_alpaca_crypto_roundtrip_awaits_every_account_iteration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The three-iteration crypto roundtrip must await each iteration.
+
+    A PERF401 rewrite once put the ``await`` inside the generator expression
+    handed to ``list.extend``: the genexp became an async generator, so
+    ``extend`` raised ``TypeError: 'async_generator' object is not iterable``
+    and the crypto roundtrip never ran on any of the three accounts.
+    """
+    seen: list[int] = []
+
+    async def _fake_iteration(
+        env: dict[str, str],
+        *,
+        index: int,
+        symbol: str,
+        notional: float,
+        timeout_seconds: int,
+    ) -> SmokeCheck:
+        seen.append(index)
+        return SmokeCheck(name=f"crypto-acc{index}", ok=True, details={"index": index})
+
+    monkeypatch.setattr(live_smoke, "_run_alpaca_crypto_iteration", _fake_iteration)
+
+    checks = asyncio.run(
+        live_smoke._alpaca_crypto_roundtrip(
+            {},
+            symbol="BTC/USD",
+            notional=25.0,
+            timeout_seconds=5,
+        )
+    )
+
+    assert seen == [1, 2, 3]
+    assert [check.name for check in checks] == ["crypto-acc1", "crypto-acc2", "crypto-acc3"]
 
 
 def test_position_qty_for_symbol_matches_crypto_slash_alias() -> None:
@@ -166,64 +204,7 @@ def test_the_smoke_deployment_is_idempotent_per_account(isolated_db) -> None:
     assert len(_smoke_rows(database)) == 1, "a second deployment row was created for one label"
 
 
-def test_discord_replay_smoke_routes_to_fake_order() -> None:
-    report = asyncio.run(
-        run_smoke(
-            mode="discord-replay",
-            accounts_env=Path(".accounts.env"),
-            alpaca_symbol="BTC/USD",
-            alpaca_notional=10.0,
-            ctrader_symbol="EURUSD",
-            ctrader_volume=100000,
-            timeout_seconds=1,
-        )
-    )
 
-    assert report.ok is True
-    assert report.checks[0].name == "discord-replay-routing"
-    assert report.checks[0].details["symbol"] == "AAPL"
-    assert report.checks[0].details["broker_order_id"] == "discord-smoke-order"
-
-
-def test_stockkit_smoke_signal_validates_against_the_resolved_broker_login(monkeypatch) -> None:
-    """The smoke deployment is validated against the account it really trades.
-
-    Passing the number the route *expects* makes the check compare a value to
-    itself, so a mis-resolved credential would still pass. The broker login the
-    smoke run actually resolved is the only meaningful comparison.
-    """
-    import live_runner.credential_env as credential_env
-    from scripts.live_smoke import _stockkit_deployment_and_signal
-
-    monkeypatch.setattr(
-        credential_env, "load_accounts_env_values", lambda *_args, **_kwargs: {}
-    )
-
-    trade_signal, deployment, _live_signal = _stockkit_deployment_and_signal(
-        {"DISCORD_BOT_RAMJET_CHANNEL_ID": "100000000000000002"},
-        route="ramjet",
-        account_id="acc-1",
-        broker_login="PA3T0MQAGQ51",
-        symbol="AAPL",
-        message_price=200.0,
-        stock_prices={"reference": 200.0, "buy_limit": 201.0},
-        extended_hours=False,
-    )
-
-    assert trade_signal.symbol == "AAPL"
-    assert deployment.account_id == "acc-1"
-
-    with pytest.raises(ValueError, match="must route to Alpaca account"):
-        _stockkit_deployment_and_signal(
-            {"DISCORD_BOT_RAMJET_CHANNEL_ID": "100000000000000002"},
-            route="ramjet",
-            account_id="acc-1",
-            broker_login="PA-SOMEONE-ELSE",
-            symbol="AAPL",
-            message_price=200.0,
-            stock_prices={"reference": 200.0, "buy_limit": 201.0},
-            extended_hours=False,
-        )
 
 
 # --- cTrader smoke order: live quote and real SL/TP (#184 finding 4) -------------------------
@@ -489,3 +470,27 @@ def test_strategy_e2e_worker_signal_carries_live_price_and_sl_tp(monkeypatch) ->
         stub, signal, metadata["stop_loss"], metadata["take_profit"]
     )
     assert relative_stop > 0 and relative_take > 0
+
+
+def test_env_values_reads_the_accounts_env_file(tmp_path: Path) -> None:
+    env_file = tmp_path / ".accounts.env"
+    env_file.write_text("ALPACA_API_KEY=smoke-key\n", encoding="utf-8")
+
+    assert live_smoke._env_values(env_file)["ALPACA_API_KEY"] == "smoke-key"  # noqa: SLF001
+
+
+def test_env_values_fails_fast_on_an_unreadable_accounts_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import live_runner.accounts_env as accounts_env_module
+
+    env_file = tmp_path / ".accounts.env"
+    env_file.write_text("A=1\n", encoding="utf-8")
+
+    def _raise_oserror(_path: object) -> dict[str, str]:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(accounts_env_module, "dotenv_values", _raise_oserror)
+
+    with pytest.raises(PermissionError):
+        live_smoke._env_values(env_file)  # noqa: SLF001

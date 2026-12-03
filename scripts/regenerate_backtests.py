@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
@@ -45,7 +44,7 @@ from sqlalchemy.engine import make_url
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of mutating another tree's schema. See
 # tests/test_script_import_origin.py; run as:
@@ -56,7 +55,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("regenerate_backtests")
 # --- end import-origin guard ---
@@ -67,7 +66,9 @@ _guard.ensure_own_checkout("regenerate_backtests")
 import shared  # noqa: F401
 from runner.cli import get_engine
 from runner.engines.base import BacktestConfig, resolve_strategy_parameters
+from runner.engines.contract import default_signal_exit_fill_for_engine
 from runner.stats import compute_stats_for_result
+from shared import ohlcv_store
 from shared.database import (
     BacktestRecord,
     DrawingRecord,
@@ -97,7 +98,6 @@ DATA_DIR = (
 )
 BACKTESTS_DIR = DATA_DIR / "backtests"
 TIMEFRAME_PRIORITY = ["1h", "4h", "1d", "15m", "5m", "30m", "1m"]
-TIMEFRAME_PATTERN = re.compile(r"^(?:tick|s1|mn1|\d+[smhdw])$", re.IGNORECASE)
 
 _SQLITE_BACKUP_TABLES = (
     "backtests",
@@ -108,46 +108,14 @@ _SQLITE_BACKUP_TABLES = (
 )
 
 
-def _looks_like_timeframe(value: str) -> bool:
-    return bool(TIMEFRAME_PATTERN.match(str(value or "").strip().lower()))
-
-
-def _parse_symbol_timeframe(parquet_path: Path, ohlcv_root: Path) -> tuple[str, str] | None:
-    try:
-        rel = parquet_path.relative_to(ohlcv_root)
-    except ValueError:
-        return None
-    parts = rel.parts
-    if len(parts) < 4:
-        return None
-
-    stem = parquet_path.stem
-    if len(parts) >= 5:
-        symbol = parts[-2]
-        timeframe = stem if _looks_like_timeframe(stem) else "1d"
-        return symbol.upper(), timeframe.lower()
-
-    if _looks_like_timeframe(stem):
-        symbol = parts[-2]
-        timeframe = stem
-        return symbol.upper(), timeframe.lower()
-
-    return stem.upper(), "1d"
-
-
 def _build_symbol_index(data_dir: Path) -> dict[str, dict[str, list[Path]]]:
-    ohlcv_root = data_dir / "ohlcv"
     index: dict[str, dict[str, list[Path]]] = {}
-    if not ohlcv_root.exists():
-        return index
-
-    for parquet_path in sorted(ohlcv_root.rglob("*.parquet")):
-        parsed = _parse_symbol_timeframe(parquet_path, ohlcv_root)
-        if parsed is None:
-            continue
-        symbol, timeframe = parsed
-        index.setdefault(symbol, {}).setdefault(timeframe, []).append(parquet_path)
+    for entry in ohlcv_store.list_datasets(data_dir):
+        index.setdefault(entry.symbol.upper(), {}).setdefault(
+            entry.timeframe, []
+        ).extend(entry.segments)
     return index
+
 
 
 ASSET_CLASS_CANDIDATES: list[tuple[tuple[str, ...], list[str]]] = [
@@ -192,7 +160,7 @@ def _select_symbol_timeframe(
         if not timeframe_map:
             continue
         for timeframe in TIMEFRAME_PRIORITY:
-            if timeframe in timeframe_map and timeframe_map[timeframe]:
+            if timeframe_map.get(timeframe):
                 return symbol, timeframe, timeframe_map[timeframe][0]
         first_timeframe = min(timeframe_map)
         return symbol, first_timeframe, timeframe_map[first_timeframe][0]
@@ -371,7 +339,7 @@ def _read_table_rows(source: sqlite3.Connection, tables: Iterable[str]) -> dict[
         try:
             cursor = source.execute(f'SELECT * FROM "{table}"')
             columns = [description[0] for description in cursor.description]
-            rows[table] = [dict(zip(columns, row)) for row in cursor.fetchall()]
+            rows[table] = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
         except sqlite3.OperationalError:
             rows[table] = []
     return rows
@@ -485,7 +453,7 @@ def plan_regeneration(
             plan.skipped.append(f"{strategy_path.name}: could not determine date range ({exc})")
             continue
 
-        engine_name = "pynecore" if strategy_path.stem.startswith("pynecore_") else "vectorbt"
+        engine_name = "pynecore" if strategy_path.stem.startswith("pynecore_") else "native"
         plan.entries.append(
             {
                 "strategy": strategy_path.stem,
@@ -533,6 +501,9 @@ def _run_strategy(
             modeling_resolution="open_close",
             data_dir=str(data_dir),
             parameters=parameters,
+            # Frozen engines (pynecore here) refuse next_open; declare
+            # the legacy close fill they simulate so meta stays truthful.
+            signal_exit_fill=default_signal_exit_fill_for_engine(engine_name),
         )
     except ValidationError as exc:
         raise BacktestRunError(f"{strategy_name}: invalid config ({exc})") from exc

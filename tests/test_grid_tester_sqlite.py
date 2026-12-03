@@ -44,8 +44,8 @@ def test_run_strategy_grid_persists_to_sqlite(monkeypatch, tmp_path, isolated_db
     """
     scipy_module = types.ModuleType("scipy")
     scipy_stats_module = types.ModuleType("scipy.stats")
-    setattr(scipy_stats_module, "norm", lambda *args, **kwargs: 0.5)
-    setattr(scipy_stats_module, "ttest_1samp", lambda *args, **kwargs: None)
+    scipy_stats_module.norm = lambda *args, **kwargs: 0.5
+    scipy_stats_module.ttest_1samp = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "scipy", scipy_module)
     monkeypatch.setitem(sys.modules, "scipy.stats", scipy_stats_module)
     import runner.grid_tester as grid_tester_module
@@ -169,6 +169,27 @@ def test_save_grid_result_function(isolated_db) -> None:
 
     assert len(saved) == 1, "save_grid_result should persist to SQLite"
     assert saved[0]["results"]["TSLA"]["1d"]["sharpe"] == 2.0
+
+
+def test_save_grid_result_defaults_to_native_engine(isolated_db) -> None:
+    """save_grid_result without an explicit engine persists engine="native"."""
+    database_module, _engine, _data_dir = isolated_db
+    database_module.init_db()
+
+    grid_id = f"test_grid_default_engine_{datetime.now(timezone.utc).strftime('%H%M%S%f')}"
+
+    save_grid_result(
+        grid_id=grid_id,
+        strategy="test_strat",
+        symbols=["TSLA"],
+        timeframes=["1d"],
+        results={"TSLA": {"1d": {"sharpe": 1.0, "status": "success"}}},
+    )
+
+    saved = [r for r in get_grid_results(limit=100) if r["id"] == grid_id]
+
+    assert len(saved) == 1
+    assert saved[0]["engine"] == "native"
 
 
 def test_get_grid_results_returns_newest_first(isolated_db) -> None:

@@ -9,42 +9,83 @@ import re
 import tempfile
 import time
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
+import pandas as pd
+
+from live_runner.accounts_env import (
+    DEFAULT_ACCOUNTS_ENV,
+    parse_bool_env,
+    resolve_env_value,
+)
+from live_runner.accounts_env import (
+    read_file as read_accounts_env_file,
+)
+from live_runner.accounts_env import (
+    resolve_path as resolve_accounts_env_path,
+)
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
+    ORDER_STATE_FILLED,
+    ORDER_STATE_TERMINAL,
+    ORDER_STATE_WORKING,
     BaseLiveAdapter,
+    BrokerOrderRejectedError,
+    BrokerOrderView,
     ControlOutcome,
+    InstrumentSpec,
     LivePipValue,
     LiveQuote,
     coerce_positive_live_qty,
-    commission_cost,
+    commission_from_signed_cash_flow,
     is_unbounded_tp,
     money_digits_from_trader,
     money_scale,
     order_not_submitted,
     validate_live_quote_prices,
 )
-from live_runner.credential_env import resolve_env_value
-from live_runner.exit_signals import ExitBelowStepError, round_exit_qty_down
+from live_runner.brokers.ctrader import (
+    ACCESS_TOKEN_ENV,
+    APP_ID_ENV,
+    APP_SECRET_ENV,
+    DEMO_ENV,
+    REFRESH_TOKEN_ENV,
+)
+from live_runner.exit_signals import ExitBelowStepError
+from live_runner.ledger import writer as ledger_writer
+from live_runner.reconciliation.ctrader_scan import CTraderBrokerCloseScan
+from risk.signal_levels import (
+    SL_METADATA_KEYS,
+    TP_METADATA_KEYS,
+    resolve_signal_level,
+)
+from shared import venue_calendar
+from shared.constants import DATA_DIR
 from shared.database import (
     find_live_signal_id_by_broker_order_id,
+    find_live_signal_ids_by_broker_order_id,
+    get_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
+    get_live_signal_account_id,
     get_live_signal_broker_order_id,
     get_live_signal_metadata,
     get_live_signal_reconciliation_cursor,
     get_live_signal_timestamp,
+    is_exit_only_signal_metadata,
+    list_live_account_open_position_lots,
     list_live_signal_ids_for_reconciliation,
     save_live_execution,
     save_live_execution_up_to_cumulative,
     save_live_signal,
+    set_live_adapter_state,  # noqa: F401 - read by reconciliation.ctrader_scan via this module
     set_live_signal_broker_order_id,
 )
 from shared.logging import get_logger
+from shared.lot_grid import STEP_NOISE, floor_qty_to_step
 from shared.models import (
     PRICE_ABSENT,
     PRICE_OBSERVED,
@@ -52,12 +93,11 @@ from shared.models import (
     LiveExecution,
     LiveSignal,
 )
+from shared.money import parse_money, parse_optional
 
 logger = get_logger("live-runner")
 
 _ASYNCIO_REACTOR_VALIDATED = False
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ACCOUNTS_ENV = PROJECT_ROOT / ".accounts.env"
 
 
 class CTraderApiError(RuntimeError):
@@ -74,35 +114,73 @@ class CTraderAuthTerminalError(RuntimeError):
         super().__init__(message)
 
 
-_TRUE_BOOL_TOKENS = {"1", "true", "yes", "y", "on"}
-_FALSE_BOOL_TOKENS = {"0", "false", "no", "n", "off"}
+class CTraderUnknownOutcomeError(RuntimeError):
+    """A control response whose outcome cannot be classified.
 
-
-def _parse_bool_env(name: str, value: str | None, *, default: bool) -> bool:
-    if value is None:
-        return default
-    token = value.strip().lower()
-    if token in _TRUE_BOOL_TOKENS:
-        return True
-    if token in _FALSE_BOOL_TOKENS:
-        return False
-    valid = ", ".join(sorted(_TRUE_BOOL_TOKENS | _FALSE_BOOL_TOKENS))
-    raise ValueError(
-        f"Invalid boolean value for {name}: {value!r}. Valid values are: {valid}."
-    )
-
-
-def _format_key_quantity(value: float) -> str:
-    """A stable text form for a quantity inside a dedupe key.
-
-    `:g` switches to exponent notation at 1e6, so two different volumes could still render
-    differently depending on magnitude and a key built yesterday would stop matching one built
-    today. Integral volumes are rendered as integers, everything else at full precision.
+    Raised for an execution event whose ``executionType`` is absent,
+    unreadable or a member this build does not know: the request may or may
+    not have landed, so the answer is neither a refusal nor a success. It is
+    deliberately NOT a ``CTraderApiError`` - the broker did not refuse
+    anything - and NOT a ``CTraderAuthTerminalError`` - the connection is
+    fine. The cancel/flatten sweeps catch it per item, record the item under
+    ``ControlOutcome.unknown`` and continue with the rest; every other caller
+    treats it like any other RuntimeError (an unknown outcome to reconcile).
     """
-    numeric = float(value)
-    if numeric.is_integer():
-        return str(int(numeric))
-    return repr(numeric)
+
+
+class CTraderConnectionLostError(ConnectionError):
+    """An in-flight cTrader request was abandoned by a session teardown.
+
+    Upstream ``Client._disconnected`` clears pending response Deferreds
+    without errbacking them, which would leave every in-flight
+    ``_send_request`` waiting out its own response timeout after the socket
+    is already gone. Teardown fails them with this instead. It is
+    deliberately a plain connection error: the request may already have been
+    written, so callers must treat the outcome as unknown - never as
+    provably-not-submitted and never as a broker refusal.
+    """
+
+
+class _BudgetFreeFillRetentionError(ValueError):
+    """Base for fill retentions that must not spend the retry budget.
+
+    ``listen_executions`` parks these in ``_unresolved_execution_events`` and
+    requeues them on each paced reconciliation pass WITHOUT counting against
+    ``EXECUTION_RETRY_LIMIT``: the cause is expected to outlive the budget
+    many times over, and a budgeted requeue would crash-loop the listener -
+    delaying every other fill on the account. ``park_reason`` names the cause
+    in the park log so a new subclass cannot silently mislabel it.
+    """
+
+    park_reason = ""
+
+
+class _PendingCloseFillRetentionError(_BudgetFreeFillRetentionError):
+    """A position-close fill retained while its own close submit is unresolved.
+
+    Subclasses ``ValueError`` so every existing retain-for-reconciliation
+    handler still applies, but ``listen_executions`` recognises it and parks
+    the event in ``_unresolved_execution_events`` WITHOUT spending the retry
+    budget: a pending mark can live up to ``_PENDING_CLOSE_POSITION_TTL_SECONDS``
+    (an unknown-outcome submit), and a budgeted requeue would crash-loop the
+    listener - delaying every other fill on the account - for that whole
+    window.
+    """
+
+    park_reason = "its close submit is still in flight"
+
+
+class _PositionOrdersUnreadableRetentionError(_BudgetFreeFillRetentionError):
+    """A position-close fill retained while the broker's order list is unreadable.
+
+    ``_try_record_position_close`` flags the deal ``position_orders_unreadable``
+    - a transient broker-read failure the reconcile pass already retries - and
+    raises this so the listener parks the event budget-free instead of
+    spending ``EXECUTION_RETRY_LIMIT``: every SL/TP close now reaches this
+    path (#519), and a flapping order-list read must not end the listener.
+    """
+
+    park_reason = "the position's order list is unreadable"
 
 
 def _to_datetime_from_ms(timestamp_ms: int | float | None) -> datetime:
@@ -124,21 +202,6 @@ def _to_float(value: Any, *, default: float = 0.0) -> float:
         return default
 
 
-def _first_metadata_float(
-    metadata: Mapping[str, Any], keys: tuple[str, ...]
-) -> float | None:
-    for key in keys:
-        if key not in metadata:
-            continue
-        value = metadata.get(key)
-        if value is None:
-            continue
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(f"Invalid {key}: {value!r}") from exc
-        return parsed
-    return None
 # ── cTrader volume unit contract ───────────────────────────────────────────────
 #
 # ONE unit contract for every quantity in the cTrader path:
@@ -180,6 +243,291 @@ MAX_CONVERSION_HOPS = 3
 CTRADER_RELATIVE_PRICE_UNIT_DIVISOR = 100_000
 EXECUTION_RETRY_LIMIT = 3
 UNRESOLVED_EXECUTION_EVENT_LIMIT = 1000
+#: How long a ``ClosePositionReq`` submit keeps its position marked pending
+#: (position_id -> (signal_id, monotonic timestamp)). ``ProtoOAClosePositionReq``
+#: carries no ``clientOrderId`` of ours, so while the submit is in flight - or
+#: after an unknown-outcome submit until reconciliation persists the broker
+#: order id - a fill on the position can only be retained, not attributed.
+#: The mark expires so a failed submit cannot hold a genuine broker-side
+#: close on the position out of the stream path indefinitely. The TTL is a
+#: bound, not a guarantee: a submit whose broker outcome stays unknown past
+#: it loses retention, and a later fill on the position books as a
+#: broker-side close - acceptable because an unknown-outcome submit is
+#: already an operator-visible reconciliation case. The TTL must stay well
+#: above the reconciliation cadence so an ordinary in-flight submit cannot
+#: outlive it.
+_PENDING_CLOSE_POSITION_TTL_SECONDS = 3600.0
+#: How often a parked budget-free fill triggers a reconciliation pass while
+#: its cause is still live. Budget-free parking would otherwise never re-arm
+#: the pass that can resolve it (recover a close's broker order id, retry an
+#: unreadable position-order list).
+_BUDGET_FREE_FILL_RECONCILE_SECONDS = 30.0
+#: Sentinel queued on ``_execution_queue`` to wake ``listen_executions`` for a
+#: pending broker reconciliation instead of letting it sleep out the 30 s
+#: ``queue.get`` timeout. Never a real execution payload.
+_EXECUTION_RECONCILE_WAKE = object()
+
+#: How long after our own token rotation (refresh or adoption of a sibling's
+#: persisted pair) a ``ProtoOAAccountsTokenInvalidatedEvent`` is treated as
+#: the echo of THAT rotation rather than a fresh invalidation of the current
+#: token. cTrader emits the event when a token is refreshed, so the echo can
+#: arrive after our re-auth and even after the resent request; tearing the
+#: session down then would turn a recoverable submit into an unknown outcome.
+#: A genuinely invalidated current token still surfaces through the next
+#: request's auth error, which drives the refresh path - so a bounded window
+#: errs toward keeping a healthy session. The window must stay larger than
+#: cTrader's invalidation-event delivery latency or a late echo for the OLD
+#: token would tear down the re-authenticated session. The grace applies ONLY
+#: when the session already re-authenticated on the current token
+#: (``_session_access_token == access_token``): while a rotation+re-auth is
+#: still in flight the explicit ``_own_token_rotation_in_flight`` flag is the
+#: skip signal instead, and a stale session token means the session is dead.
+_TOKEN_INVALIDATION_OWN_ROTATION_GRACE_SECONDS = 60.0
+
+#: Minimum interval between ``listen_executions`` reconnect attempts after a
+#: session teardown. The teardown wakes the listener immediately (it used to
+#: wait out the 30 s queue timeout); without a floor, a broker that keeps
+#: dropping the session right after auth would produce an unbounded
+#: connect/auth/disconnect loop bounded only by connect latency.
+_LISTENER_RECONNECT_MIN_INTERVAL_SECONDS = 2.0
+
+#: One refresh lock per (event loop, accounts env file). Every cTrader
+#: adapter in the process shares the same persisted token pair, and a cTrader
+#: refresh token is single-use: without serialization two adapters could
+#: spend the same refresh token concurrently and the loser would latch
+#: terminal. Keyed by loop because ``asyncio.Lock`` binds to the loop that
+#: first contends it; the daemon runs a single loop, so this is exact there.
+#: Adapters refreshing from more than one event loop in the same process are
+#: NOT serialized by this dict - that configuration is unsupported.
+_SHARED_TOKEN_REFRESH_LOCKS: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = {}
+
+
+def _shared_token_refresh_lock(accounts_env_path: Path) -> asyncio.Lock:
+    # Canonicalize so adapters constructed with differently-formed paths to
+    # the same env file (relative vs absolute, symlink variants) share one
+    # lock - otherwise their refreshes are not serialized.
+    key = (
+        asyncio.get_running_loop(),
+        str(accounts_env_path.expanduser().resolve()),
+    )
+    lock = _SHARED_TOKEN_REFRESH_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SHARED_TOKEN_REFRESH_LOCKS[key] = lock
+    return lock
+
+
+# ── Trendbar market data (#168) ────────────────────────────────────────────────
+#
+# ProtoOATrendbar is delta-encoded against its own LOW, not the previous close:
+#   low    = absolute price in 1/100000 units (int64)
+#   open   = (low + deltaOpen) / 100000
+#   close  = (low + deltaClose) / 100000
+#   high   = (low + deltaHigh) / 100000
+#   utcTimestampInMinutes = unix minutes of the bar's nominal open
+# (cTrader Open API model-messages docs; verified against the installed
+# ctrader_open_api 0.9.2 descriptors.)
+
+#: Deployment/signal timeframe spelling -> ProtoOATrendbarPeriod member name.
+#: Only periods the enum actually defines are mapped (there is no H2/H3/H6).
+_TRENDBAR_PERIOD_BY_TIMEFRAME: dict[str, str] = {
+    "1m": "M1",
+    "1min": "M1",
+    "2m": "M2",
+    "3m": "M3",
+    "4m": "M4",
+    "5m": "M5",
+    "5min": "M5",
+    "10m": "M10",
+    "15m": "M15",
+    "15min": "M15",
+    "30m": "M30",
+    "30min": "M30",
+    "1h": "H1",
+    "60min": "H1",
+    "4h": "H4",
+    "12h": "H12",
+    "1d": "D1",
+    "1w": "W1",
+}
+
+#: Seconds per ProtoOATrendbarPeriod member (the enum has no H2/H3/H6/D2+).
+_TRENDBAR_PERIOD_SECONDS: dict[str, int] = {
+    "M1": 60,
+    "M2": 120,
+    "M3": 180,
+    "M4": 240,
+    "M5": 300,
+    "M10": 600,
+    "M15": 900,
+    "M30": 1800,
+    "H1": 3600,
+    "H4": 14400,
+    "H12": 43200,
+    "D1": 86400,
+    "W1": 604800,
+    "MN1": 2_592_000,
+}
+
+#: Canonical deployment timeframes the cTrader adapter can serve for market
+#: data (#168). Only sub-day bars: the broker anchors ``4h``/``1d``/``1w`` to
+#: its server day/week, which is not provably the UTC alignment replay uses.
+CTRADER_MARKET_DATA_TIMEFRAMES: frozenset[str] = frozenset(
+    {"1m", "5m", "15m", "30m", "1h"}
+)
+
+
+def _trendbar_period_for_timeframe(timeframe: str) -> str | None:
+    """The ProtoOATrendbarPeriod member name for a deployment timeframe."""
+    normalized = str(timeframe or "").strip().lower()
+    return _TRENDBAR_PERIOD_BY_TIMEFRAME.get(normalized)
+
+
+def _decode_trendbar_price(raw_value: Any, *, price_digits: int) -> float:
+    """One 1/100000-unit price field -> a symbol-precision float, fail closed."""
+    try:
+        raw = float(raw_value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"cTrader trendbar price is not numeric: {raw_value!r}") from exc
+    if not math.isfinite(raw):
+        raise ValueError(f"cTrader trendbar price is not finite: {raw_value!r}")
+    price = raw / CTRADER_RELATIVE_PRICE_UNIT_DIVISOR
+    # Round to the symbol's own digits, exactly like the broker-doc recipe:
+    # the integer protocol value can carry sub-tick noise the symbol cannot.
+    return round(price, max(0, int(price_digits)))
+
+
+def _trendbar_present(bar: Any, has_field: Any, name: str) -> bool:
+    if has_field is None:
+        return getattr(bar, name, None) is not None
+    try:
+        return bool(has_field(name))
+    except (TypeError, ValueError):
+        return getattr(bar, name, None) is not None
+
+
+def _trendbar_field(bar: Any, name: str) -> float:
+    try:
+        return float(getattr(bar, name))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError(f"cTrader trendbar field {name!r} is unreadable") from exc
+
+
+def _require_trendbar_fields(bar: Any, has_field: Any) -> None:
+    for name in ("low", "deltaOpen", "deltaClose", "deltaHigh"):
+        if not _trendbar_present(bar, has_field, name):
+            raise ValueError(f"cTrader trendbar is missing required field {name!r}")
+
+
+def _validate_trendbar_prices(prices: Mapping[str, float]) -> None:
+    if min(prices.values()) <= 0:
+        raise ValueError(
+            "cTrader trendbar decoded a non-positive price: "
+            f"O={prices['open']!r} H={prices['high']!r} "
+            f"L={prices['low']!r} C={prices['close']!r}"
+        )
+    if prices["high"] < max(prices["open"], prices["close"], prices["low"]) or (
+        prices["low"] > min(prices["open"], prices["close"])
+    ):
+        raise ValueError(
+            "cTrader trendbar OHLC is inconsistent: "
+            f"O={prices['open']!r} H={prices['high']!r} "
+            f"L={prices['low']!r} C={prices['close']!r}"
+        )
+
+
+def _trendbar_open_time(bar: Any, timestamp_ms_fallback: int | None) -> datetime:
+    open_minutes = _optional_int(getattr(bar, "utcTimestampInMinutes", None))
+    if open_minutes is not None and open_minutes > 0:
+        return datetime.fromtimestamp(open_minutes * 60, tz=timezone.utc)
+    if timestamp_ms_fallback is not None and timestamp_ms_fallback > 0:
+        return datetime.fromtimestamp(timestamp_ms_fallback / 1000.0, tz=timezone.utc)
+    raise ValueError("cTrader trendbar has no usable open timestamp")
+
+
+def decode_trendbar(
+    bar: Any,
+    *,
+    price_digits: int,
+    timestamp_ms_fallback: int | None = None,
+) -> dict[str, Any]:
+    """Decode one ``ProtoOATrendbar`` into an OHLCV row.
+
+    ``timestamp_ms_fallback`` is the deprecated parallel ``timestamp`` array
+    entry (unix ms), used only when the bar carries no
+    ``utcTimestampInMinutes``. Raises ``ValueError`` on any missing or
+    unusable field: a bar this decoder cannot read must not be guessed into
+    the series a workflow trades on.
+    """
+    has_field = getattr(bar, "HasField", None)
+    _require_trendbar_fields(bar, has_field)
+    low_raw = _trendbar_field(bar, "low")
+    prices = {
+        "open": _decode_trendbar_price(
+            low_raw + _trendbar_field(bar, "deltaOpen"), price_digits=price_digits
+        ),
+        "high": _decode_trendbar_price(
+            low_raw + _trendbar_field(bar, "deltaHigh"), price_digits=price_digits
+        ),
+        "low": _decode_trendbar_price(low_raw, price_digits=price_digits),
+        "close": _decode_trendbar_price(
+            low_raw + _trendbar_field(bar, "deltaClose"), price_digits=price_digits
+        ),
+    }
+    _validate_trendbar_prices(prices)
+    return {
+        "timestamp": _trendbar_open_time(bar, timestamp_ms_fallback),
+        "open": prices["open"],
+        "high": prices["high"],
+        "low": prices["low"],
+        "close": prices["close"],
+        "volume": float(getattr(bar, "volume", 0) or 0),
+    }
+
+
+def decode_trendbars_response(
+    response: Any, *, symbol: str, price_digits: int
+) -> list[dict[str, Any]]:
+    """Decode every bar of one ``ProtoOAGetTrendbarsRes``, oldest first.
+
+    Bars carry their own ``utcTimestampInMinutes``; a per-bar fallback array is
+    only honoured when the response's deprecated ``timestamp`` field is
+    genuinely iterable (it is a singular int64 in the shipped proto).
+    """
+    bars = list(getattr(response, "trendbar", []) or [])
+    # ``ProtoOAGetTrendbarsRes.timestamp`` is a singular deprecated int64 (an
+    # echo of the request's ``toTimestamp`` - cTrader's docs say "simply don't
+    # use this field"), NOT the parallel per-bar unix-ms array an older proto
+    # shape had. Iterating the scalar raised ``TypeError: 'int' object is not
+    # iterable`` on every fetch the broker populated it on, which is what
+    # failed every cTrader internal-runner symbol in the 2026-11-24 soak. Only
+    # a genuinely iterable value can serve as a per-bar fallback; a scalar is
+    # ignored and bars keep their own ``utcTimestampInMinutes``.
+    raw_timestamps = getattr(response, "timestamp", None)
+    if isinstance(raw_timestamps, int):
+        raw_timestamps = None
+    timestamps = [int(value) for value in (raw_timestamps or [])]
+    rows: list[dict[str, Any]] = []
+    for index, bar in enumerate(bars):
+        fallback = timestamps[index] if index < len(timestamps) else None
+        try:
+            rows.append(
+                decode_trendbar(
+                    bar,
+                    price_digits=price_digits,
+                    timestamp_ms_fallback=fallback,
+                )
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"cTrader trendbar {index} for {symbol} is unusable: {exc}"
+            ) from exc
+    rows.sort(key=lambda row: row["timestamp"])
+    return rows
+
+
+#: Pace deal-list reads below the documented 5/s historical-data limit.
+BROKER_CLOSE_RECONCILE_DEAL_LIST_MIN_INTERVAL_SECONDS = 0.25
 
 
 def _power_of_ten_exponent(value: int) -> int:
@@ -203,7 +551,7 @@ def _relative_distance(
 
     Floors toward the entry so a stop never widens beyond the risk the position was
     sized for. A stop under one tick is refused; a take-profit under one tick is
-    sent as one tick (0 would mean "no TP").
+    sent as one tick.
     """
     leg = "SL" if is_stop else "TP"
     if math.isnan(price) or math.isinf(price) or price <= 0:
@@ -252,21 +600,96 @@ class _SpotWaiter:
     received_at: datetime | None = None
 
 
-def _present_proto_field(payload: Any, name: str) -> Any | None:
+# Sentinel returned by ``_present_proto_field`` when field presence cannot be
+# proven. For refusal classification "absent" would release the order lease,
+# so an unanswerable ``HasField`` must read as "present / unknown" instead.
+_PRESENT_BUT_UNKNOWN = object()
+
+#: ``ProtoOAExecutionType`` members that ARE a refusal, named explicitly.
+#: ``ORDER_REJECTED`` is the operation itself refused; ``ORDER_CANCEL_REJECTED``
+#: is a refused cancel. The proto defines no amend-specific rejection, so a
+#: refused amend surfaces as one of them (#439). The set is exhaustive on
+#: purpose: a future member in neither this set nor
+#: ``_NON_REJECTION_EXECUTION_TYPES`` is unclassifiable and fails closed.
+_REJECTION_EXECUTION_TYPES = frozenset(
+    {
+        "ORDER_REJECTED",
+        "ORDER_CANCEL_REJECTED",
+    }
+)
+
+#: ``ProtoOAExecutionType`` members that are never a refusal. The classifier
+#: in ``_execution_event_rejection`` accepts a member as a non-rejection only
+#: when its name is in this set; a member in neither set fails closed to
+#: unclassifiable so a future enum member cannot pass as success. The two
+#: sets must stay disjoint - ``test_execution_type_classifier_covers_every_
+#: proto_member`` asserts every loaded member lands in exactly one of them.
+#: Classification rule for a new member: it is a refusal if the broker could
+#: be answering "no" to the request (rejected, refused, denied, failed); it
+#: belongs in ``_REJECTION_EXECUTION_TYPES``. Anything else - accepted,
+#: filled, replaced, cancelled, expired, partial fill, swap, deposit -
+#: belongs here. When in doubt leave it out of both: unclassifiable fails
+#: closed, miscatalogued-as-non-rejection passes a refusal as success.
+_NON_REJECTION_EXECUTION_TYPES = frozenset(
+    {
+        "ORDER_ACCEPTED",
+        "ORDER_FILLED",
+        "ORDER_REPLACED",
+        "ORDER_CANCELLED",
+        "ORDER_EXPIRED",
+        "ORDER_PARTIAL_FILL",
+        "SWAP",
+        "DEPOSIT_WITHDRAW",
+        "BONUS_DEPOSIT_WITHDRAW",
+    }
+)
+
+
+def _present_proto_field(
+    payload: Any, name: str, *, fail_closed: bool = False
+) -> Any | None:
     """The field's value when it was sent, else ``None``.
 
     Spot ``bid``/``ask`` are ``optional uint64``: ``HasField`` tells an omitted
     side from a sent one. A payload without ``HasField`` (a test double) falls
-    back to attribute presence.
+    back to attribute presence. With ``fail_closed`` a ``HasField`` failure
+    reports the field as present but unknown (the sentinel) rather than
+    absent, for callers where "absent" is the unsafe direction.
     """
     has_field = getattr(payload, "HasField", None)
     if has_field is not None:
         try:
             if not bool(has_field(name)):
                 return None
-        except (TypeError, ValueError):
+        except Exception:  # except-kind: money-decision
+            # Presence is unanswerable: fail_closed callers get the sentinel,
+            # everyone else reads the field as absent - never as proof. The
+            # catch is deliberately wider than (TypeError, ValueError):
+            # HasField is protobuf-version-dependent and test doubles raise
+            # arbitrary errors, and EVERY exception here means the same thing -
+            # presence could not be proven - so the fail-closed policy applies
+            # uniformly. Logged because a swallowed HasField failure is
+            # otherwise invisible.
+            logger.warning(
+                "cTrader HasField(%s) failed; treating field presence as "
+                "unanswerable",
+                name,
+                exc_info=True,
+            )
+            if fail_closed:
+                return _PRESENT_BUT_UNKNOWN
             return None
     return getattr(payload, name, None)
+
+
+def _present_proto_field_fail_closed(payload: Any, name: str) -> Any | None:
+    """``_present_proto_field`` for refusal classification.
+
+    Every field check on the order-refusal path MUST go through this wrapper:
+    an unanswerable ``HasField`` reads as present-but-unknown, never absent,
+    because "absent" is the direction that would release the submission lease.
+    """
+    return _present_proto_field(payload, name, fail_closed=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -461,9 +884,12 @@ def _qty_to_broker_volume(qty: float, volume_per_qty: float = QTY_VOLUME_SCALE) 
     if not math.isfinite(float(volume_per_qty)) or float(volume_per_qty) <= 0:
         raise ValueError("volume_per_qty must be finite and positive")
     # Floor, never round: rounding to nearest can size up by half a volume unit
-    # and put the loss at the stop above the risk budget. The relative nudge
-    # only absorbs binary float error (0.29 * 100 == 28.999999999999996).
-    volume = math.floor(qty_value * float(volume_per_qty) * (1.0 + 1e-12))
+    # and put the loss at the stop above the risk budget. The shared lot-grid
+    # floor's decimal noise band absorbs binary float error
+    # (0.29 * 100 == 28.999999999999996) and can return a value up to 1e-6 of
+    # a unit above a real fraction that close to the next unit -- below every
+    # broker's volume resolution -- #278.
+    volume = int(floor_qty_to_step(qty_value * float(volume_per_qty), 1.0))
     if volume <= 0:
         raise ValueError(
             f"qty {qty_value!r} is below one broker volume unit at "
@@ -473,6 +899,29 @@ def _qty_to_broker_volume(qty: float, volume_per_qty: float = QTY_VOLUME_SCALE) 
     return int(volume)
 
 
+def _validate_broker_volume(volume: Any, *, field_name: str) -> int:
+    """Validate the broker volume a request builder was handed, failing closed.
+
+    Both builders receive the volume ``submit_order`` resolved once, as a
+    Python ``int`` count of whole broker volume units - the protocol fields are
+    int32, and a whole-valued ``float`` is refused rather than accepted: this
+    seam is a typed contract, not a coercion point. A fractional, boolean or
+    textual value means the caller handed this seam something else - qty, or a
+    scaled quantity - and rounding it would put a size on the wire that nobody
+    decided on. The two builders must agree on this contract, so the check
+    lives here rather than in each of them.
+    """
+    if isinstance(volume, bool) or not isinstance(volume, int):
+        raise ValueError(
+            f"{field_name} must be an int count of broker volume units, got "
+            f"{volume!r}; refusing to round or coerce a size."
+        )
+    broker_volume = int(volume)
+    if broker_volume <= 0:
+        raise ValueError(f"{field_name} must be a positive integer.")
+    return broker_volume
+
+
 def _floor_to_volume_step(volume: int, step_volume: int) -> int:
     """Floor *volume* onto the broker's volume grid.
 
@@ -480,6 +929,9 @@ def _floor_to_volume_step(volume: int, step_volume: int) -> int:
     ``stepVolume`` (``TRADING_BAD_VOLUME``). A risk-sized volume almost never
     lands on that grid, so it is rounded DOWN: rounding up would exceed the
     risk budget. A result below the broker minimum is refused by the caller.
+    Both operands are integers, so ``//`` is already the exact floor -- there
+    is no float dust for the shared lot-grid floor (#278) to absorb, and
+    routing ints through it could only add error.
     """
     step = int(step_volume)
     if step <= 1:
@@ -489,7 +941,14 @@ def _floor_to_volume_step(volume: int, step_volume: int) -> int:
 
 def _broker_volume_to_qty(volume: float, volume_per_qty: float = QTY_VOLUME_SCALE) -> float:
     """Convert broker volume units into qty units (risk-engine units)."""
-    return _to_float(volume, default=0.0) / float(volume_per_qty)
+    return parse_money(volume) / float(volume_per_qty)
+
+
+def _enum_name_or_none(name_fn: Any, value: int) -> str | None:
+    try:
+        return str(name_fn(value))
+    except Exception:  # except-kind: loop-survival
+        return None
 
 
 def _light_symbol_assets(symbol: Any) -> tuple[int, int] | None:
@@ -530,26 +989,66 @@ def _deal_id_or_none(deal: Any | None) -> int | None:
     return deal_id if deal_id > 0 else None
 
 
-def _deal_commission(deal: Any | None) -> float:
-    """A deal's commission in account currency, as a positive cost.
+def _lot_timestamp_ms(lot: Mapping[str, Any]) -> int | None:
+    """An open-lot timestamp as unix ms, tolerant of DB datetime or epoch values."""
+    timestamp = lot.get("timestamp")
+    if isinstance(timestamp, datetime):
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return int(timestamp.timestamp() * 1000)
+    if isinstance(timestamp, (int, float)) and timestamp > 0:
+        return int(timestamp)
+    return None
+
+
+def _deal_commission(
+    deal: Any | None, *, rebate_logged: set[int] | None = None
+) -> float | None:
+    """A deal's commission in account currency, as a positive cost — or ``None``.
 
     cTrader reports a charge as a NEGATIVE ``commission`` (a signed cash flow). It is stored as a
     positive cost, the ``live_executions.commission`` convention shared with Alpaca (see
-    ``base_adapter.commission_cost``).
+    ``base_adapter.commission_from_signed_cash_flow``).
 
     ``ProtoOADeal.commission`` is an ``int64`` in minor units: it is scaled by the deal's own
     ``moneyDigits`` exactly like ``ProtoOATrader.balance`` is by the trader's. Storing the raw
     integer records a 2-digit-account commission of 3.50 as 350. A deal that carries no
     commission (an unset int64 reads as ``0``) is ``0.0`` without consulting ``moneyDigits``, so
     only a real charge can trigger the "digits missing" fallback warning.
+
+    A positive broker cash flow is a REBATE: the converted cost is negative, which the
+    ``commission`` write guard refuses. Refusing the ``LiveExecution`` would drop the whole
+    fill — the stream caller retains the event for reconciliation forever and the row never
+    reaches ``live_executions``, the lost-fill the persist path exists to prevent — so the
+    rebate is stored as ``None`` ("fee unknown"; readers already treat it as net-PnL
+    incomplete) and logged at ERROR with the deal id and the raw value. How a rebate should
+    be represented is an open maintainer decision (#285); until then the fill is kept.
     """
     if deal is None:
         return 0.0
-    raw = _to_float(getattr(deal, "commission", 0))
+    raw = parse_money(getattr(deal, "commission", 0))
     # Truthiness, not float equality: an unset int64 (and a test double's 0.0) is falsy.
-    if not raw or not math.isfinite(raw):
+    if not raw:
         return 0.0
-    return commission_cost(raw / money_scale(money_digits_from_trader(deal)))
+    cost = commission_from_signed_cash_flow(raw / money_scale(money_digits_from_trader(deal)))
+    if cost < 0:
+        deal_id = _deal_id_or_none(deal)
+        # ERROR once per deal id per adapter: reconciliation re-reads the same deals on
+        # every pass, and each ERROR is a Sentry event — the anomaly is logged loudly
+        # once, not once per pass.
+        if rebate_logged is None or deal_id is None or deal_id not in rebate_logged:
+            logger.error(
+                "cTrader deal %s reported a rebate: commission=%r converts to cost=%r, which "
+                "the write guard refuses; storing commission=NULL so the fill is kept and "
+                "net PnL stays flagged incomplete (#285)",
+                deal_id,
+                raw,
+                cost,
+            )
+            if rebate_logged is not None and deal_id is not None:
+                rebate_logged.add(deal_id)
+        return None
+    return cost
 
 
 _NOT_AUTHORIZED_MARKER = "not authorized"
@@ -568,7 +1067,7 @@ def _twisted_deferred_timeout_class() -> type[BaseException] | None:
     """
     try:
         from twisted.internet import defer
-    except Exception:  # pragma: no cover - Twisted is absent
+    except Exception:  # pragma: no cover - Twisted is absent  # except-kind: loop-survival
         return None
     return getattr(defer, "TimeoutError", None)
 
@@ -606,14 +1105,68 @@ def _classify_deferred_response_timeout(
         if args and isinstance(args[0], int) and not isinstance(args[0], bool):
             seconds = int(args[0])
     return True, seconds
+
+
+def _payload_ctid_trader_account_id(payload: Any) -> int:
+    """``ctidTraderAccountId`` on an inbound payload, ``0`` when unset or unreadable.
+
+    ``ProtoOAErrorRes.ctidTraderAccountId`` is proto3-optional: unset reads back
+    as ``0``, which is never a real cTrader account id, so ``0`` doubles as
+    "not set" and the caller only compares when the result is non-zero.
+    Non-positive values are clamped to ``0`` for the same reason
+    ``_payload_ctid_trader_account_ids`` drops them: a negative id cannot be
+    proven foreign, and treating it as a foreign account would silently drop
+    (e.g.) a disconnect event that should tear the session down.
+    """
+    try:
+        account_id = int(getattr(payload, "ctidTraderAccountId", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return account_id if account_id > 0 else 0
+
+
+def _payload_ctid_trader_account_ids(payload: Any) -> tuple[int, ...]:
+    """``ctidTraderAccountIds`` on an inbound payload, ``()`` when unset.
+
+    ``ProtoOAAccountsTokenInvalidatedEvent`` carries a *repeated* account-id
+    field, so the singular ``_payload_ctid_trader_account_id`` helper cannot
+    read it. Non-positive entries are dropped for the same reason the
+    singular helper treats ``0`` as unset: ``0`` is never a real cTrader
+    account id. An empty tuple means the event names no account: it cannot be
+    proven foreign, so callers treat it like an own-account event.
+    """
+    try:
+        return tuple(
+            account_id
+            for account_id in (
+                int(raw_id)
+                for raw_id in (getattr(payload, "ctidTraderAccountIds", None) or ())
+            )
+            if account_id > 0
+        )
+    except (TypeError, ValueError):
+        return ()
+
+
 _CTRADER_AUTH_FAILURE_FALLBACK = "cTrader account authorization failed"
+
+#: ``ProtoOAAccountType`` numbers -> lowercase names. Mirrored here so the
+#: account-type read does not depend on the proto enum object being bound
+#: (tests stub ``_fetch_trader`` without loading the openapi types).
+_CTRADER_ACCOUNT_TYPES = {0: "hedged", 1: "netted", 2: "spread_betting"}
+
+#: Seconds an unreadable ``account_type`` read is negatively cached. Every
+#: runner pass on an ``internal_max_open_per_symbol > 1`` cTrader deployment
+#: asks again; without the window an unreachable broker would cost a full
+#: request timeout on every pass while the refusal already fails closed.
+_ACCOUNT_TYPE_RETRY_SECONDS = 60.0
 
 
 def _reason_to_text(reason: Any) -> str:
     if hasattr(reason, "getErrorMessage"):
         try:
             return str(reason.getErrorMessage())
-        except Exception:
+        except Exception:  # except-kind: loop-survival
             return str(reason)
     return str(reason)
 
@@ -669,7 +1222,12 @@ def _exclusive_file_lock(handle: Any) -> Iterator[None]:
         while True:
             handle.seek(0)
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                # `msvcrt` is a Windows-only stdlib module (typeshed gates it on
+                # `sys_platform == "win32"`), so mypy on the Linux CI runner cannot
+                # see its members at all: `attr-defined` is about the platform, not
+                # about a runtime value. The `os.name == "nt"` guard is what makes
+                # this branch reachable only where the module exists.
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
                 break
             except OSError:
                 time.sleep(0.05)
@@ -677,7 +1235,7 @@ def _exclusive_file_lock(handle: Any) -> Iterator[None]:
             yield
         finally:
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]  # Windows-only module, see the lock call above
         return
 
     import fcntl
@@ -750,7 +1308,18 @@ def _ensure_asyncio_twisted_reactor(loop: asyncio.AbstractEventLoop) -> None:
             pass
         _ASYNCIO_REACTOR_VALIDATED = True
 
-    from twisted.internet import reactor
+    from twisted.internet import reactor as _reactor
+
+    # `twisted.internet.reactor` is a *module* at import time and the installed
+    # reactor *instance* at run time: `installReactor()` rebinds
+    # sys.modules["twisted.internet.reactor"] to the instance, which is why
+    # `__class__.__module__` names the reactor class below. The static type is
+    # therefore the module, so `running`/`startRunning` are genuinely not on it.
+    # Take it as Any instead of two `# type: ignore[attr-defined]` comments:
+    # those are unused whenever Twisted's own (partial) types are absent, and
+    # `warn_unused_ignores` turns an unused ignore into a failure - so the same
+    # source would type-check in CI and fail in a dev-extra-only checkout.
+    reactor: Any = _reactor
 
     reactor_module = reactor.__class__.__module__
     if "asyncioreactor" not in reactor_module:
@@ -762,13 +1331,52 @@ def _ensure_asyncio_twisted_reactor(loop: asyncio.AbstractEventLoop) -> None:
         reactor.startRunning(installSignalHandlers=False)
 
 
-class CTraderLiveAdapter(BaseLiveAdapter):
+_CONNECTION_SCOPED_TCP_PROTOCOL: Any = None
+
+
+def _connection_scoped_tcp_protocol() -> Any:
+    """``TcpProtocol`` whose send queue is private to each connection.
+
+    ctrader-open-api 0.9.2 declares ``_send_queue`` as a CLASS attribute on
+    ``TcpProtocol`` (a ``deque`` that ``send()``/``_sendStrings()`` never
+    rebind), so every protocol instance in the process drains ONE shared
+    deque: whichever connection's ``LoopingCall`` pops an entry writes those
+    bytes on ITS socket. ``_send_task`` and ``_lastSendMessageTime`` are also
+    class attributes upstream, but they are only ever READ before being
+    ASSIGNED per instance (``connectionMade``/``_sendStrings``), so they were
+    already effectively per connection; re-declaring all three here is
+    defensive and keeps the intent explicit if upstream changes that.
+    The daemon runs one ``CTraderLiveAdapter`` per cTrader account -
+    each with its own ``Client``/TCP connection but the same app credentials -
+    so an ``ProtoOAAccountAuthReq`` queued by one adapter can be sent on
+    another adapter's session. The broker then authorises the wrong account on
+    each connection, the response resolves on the wrong ``Client``
+    (``clientMsgId`` is only unique per client, so it is dropped), the real
+    request times out, and exactly one account ends up authenticated per
+    daemon start with the winner decided by queue ordering. Instantiating the
+    three attributes per protocol gives each Twisted connection (one protocol
+    instance per TCP connection) its own queue, send task and heartbeat clock.
+    """
+    global _CONNECTION_SCOPED_TCP_PROTOCOL
+    if _CONNECTION_SCOPED_TCP_PROTOCOL is not None:
+        return _CONNECTION_SCOPED_TCP_PROTOCOL
+    from ctrader_open_api import TcpProtocol
+
+    class _ConnectionScopedTcpProtocol(TcpProtocol):
+        def __init__(self) -> None:
+            super().__init__()
+            self._send_queue: deque[Any] = deque()
+            self._send_task = None
+            self._lastSendMessageTime = None
+
+    _CONNECTION_SCOPED_TCP_PROTOCOL = _ConnectionScopedTcpProtocol
+    return _CONNECTION_SCOPED_TCP_PROTOCOL
+
+
+class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
     """cTrader live adapter backed by OpenApiPy."""
 
     broker_name = "ctrader"
-    # No `supports_stop_amendment`: the daemon has no cTrader market data to
-    # trail on, so this adapter stays on trailing mode "none" (issue #167; see
-    # `shared.trailing.LIVE_SUPPORTED_TRAILING_MODES_BY_BROKER`).
 
     def __init__(
         self,
@@ -785,13 +1393,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         connect_timeout_seconds: float | None = None,
         env_values: Mapping[str, str] | None = None,
     ):
-        # C1: file-first credential precedence (see credential_env).
-        self.app_id = app_id or resolve_env_value(env_values, "CTRADER_APP_ID")
-        self.app_secret = app_secret or resolve_env_value(env_values, "CTRADER_APP_SECRET")
-        self.access_token = access_token or resolve_env_value(env_values, "CTRADER_ACCESS_TOKEN")
-        self.refresh_token = refresh_token or resolve_env_value(env_values, "CTRADER_REFRESH_TOKEN")
-        self.accounts_env_path = (
-            Path(accounts_env_path) if accounts_env_path else DEFAULT_ACCOUNTS_ENV
+        # C1: file-first credential precedence (see accounts_env).
+        self.app_id = app_id or resolve_env_value(env_values, APP_ID_ENV)
+        self.app_secret = app_secret or resolve_env_value(env_values, APP_SECRET_ENV)
+        self.access_token = access_token or resolve_env_value(env_values, ACCESS_TOKEN_ENV)
+        self.refresh_token = refresh_token or resolve_env_value(env_values, REFRESH_TOKEN_ENV)
+        self.accounts_env_path = resolve_accounts_env_path(
+            accounts_env_path or None, default=DEFAULT_ACCOUNTS_ENV
         )
         raw_account_id = str(account_id or account_config_id).strip()
         self.ctid_trader_account_id = int(raw_account_id) if raw_account_id else 0
@@ -802,28 +1410,26 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # empty string and applied the default instead. preflight and daemon both refuse on
         # `CTRADER_DEMO=""`; this is the reader that opens the socket, and with `default=False`
         # the same blank would have selected live trading silently.
-        demo_configured = (env_values is not None and "CTRADER_DEMO" in env_values) or (
-            "CTRADER_DEMO" in os.environ
+        demo_configured = (env_values is not None and DEMO_ENV in env_values) or (
+            DEMO_ENV in os.environ
         )
-        self.demo = (
-            _parse_bool_env(
-                "CTRADER_DEMO",
-                resolve_env_value(env_values, "CTRADER_DEMO") if demo_configured else None,
-                default=True,
+        if demo is None:
+            demo_env_value = (
+                resolve_env_value(env_values, DEMO_ENV) if demo_configured else None
             )
-            if demo is None
-            else demo
-        )
+            self.demo = parse_bool_env(DEMO_ENV, demo_env_value, default=True)
+        else:
+            self.demo = demo
         self.account_config_id = account_config_id or raw_account_id
         self.connect_max_attempts = connect_max_attempts
         self.connect_timeout_seconds = connect_timeout_seconds
 
         if not self.app_id:
-            raise ValueError("Missing CTRADER_APP_ID.")
+            raise ValueError(f"Missing {APP_ID_ENV}.")
         if not self.app_secret:
-            raise ValueError("Missing CTRADER_APP_SECRET.")
+            raise ValueError(f"Missing {APP_SECRET_ENV}.")
         if not self.access_token:
-            raise ValueError("Missing CTRADER_ACCESS_TOKEN.")
+            raise ValueError(f"Missing {ACCESS_TOKEN_ENV}.")
         if self.ctid_trader_account_id <= 0:
             raise ValueError(
                 "Missing or invalid cTrader account id. Provide account_id/account_config_id."
@@ -834,13 +1440,65 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._connected_event = asyncio.Event()
         self._execution_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=5000)
         self._execution_retry_counts: dict[int, int] = {}
+        self._rebate_logged_deal_ids: set[int] = set()
         self._unresolved_execution_events: deque[Any] = deque()
+        # Deal ids already flagged ledger_reconciliation_required this process.
+        # The reconcile pass re-reads the same 7-day window on every connect and
+        # every pending retry; without this each unattributable deal would write
+        # a new audit row and a new ERROR alert per pass, drowning the next real
+        # flag in repeats. Deliberately NOT cleared on disconnect: a reconnect
+        # is exactly when the pass re-runs.
+        self._flagged_broker_close_deals: set[int] = set()
+        # One ERROR alert per process per coverage gap: the scan cursor
+        # leaves the same uncovered range pending on every pass until it is
+        # scanned, and alerting each time would drown the channel.
+        self._broker_close_coverage_alert_sent = False
+        self._broker_close_deal_list_min_interval_seconds = (
+            BROKER_CLOSE_RECONCILE_DEAL_LIST_MIN_INTERVAL_SECONDS
+        )
         self._reconciliation_required = False
         self._reconciliation_retry_at = 0.0
         self._connected = False
         self._authenticated = False
         self._connect_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
+        # The access token the CURRENT session authenticated with ("" when no
+        # session is authenticated). ``ProtoOAAccountsTokenInvalidatedEvent``
+        # names accounts, not tokens, so the invalidation handler compares
+        # this against ``self.access_token`` to tell "our own refresh already
+        # replaced the dead token" apart from "the session's token died".
+        self._session_access_token = ""
+        # ``time.monotonic()`` of the last token-pair rotation this adapter
+        # knows about (own refresh or adoption of a sibling's persisted pair);
+        # 0.0 when none happened this process.
+        self._token_pair_rotated_at = 0.0
+        # Depth counter: ``> 0`` from the moment an own token rotation
+        # starts until its re-auth completes. A counter, not a bool, so two
+        # concurrent auth-error rotations cannot clear each other's
+        # in-flight marker. ``ProtoOAAccountsTokenInvalidatedEvent`` names
+        # accounts, not tokens, so this explicit in-flight signal - not the
+        # token comparison - is what protects the window between refresh
+        # completion and the AccountAuthRes from a teardown.
+        self._own_token_rotation_in_flight = 0
+        # ``time.monotonic()`` of the last session teardown or transport
+        # loss; ``listen_executions`` waits out
+        # ``_LISTENER_RECONNECT_MIN_INTERVAL_SECONDS`` from it before
+        # reconnecting so a flapping broker cannot spin the loop. This is
+        # monotonic history for the process lifetime - never reset on
+        # (re)connect, or the floor silently disappears.
+        self._last_session_teardown_at = 0.0
+        # Deferreds handed out by ``_client.send`` and still awaiting a
+        # response. Upstream ``Client._disconnected`` clears
+        # ``_responseDeferreds`` BEFORE our disconnect callback runs, so a
+        # plain transport loss cannot enumerate them there - the adapter
+        # tracks them itself to errback promptly instead of letting each
+        # caller wait out its response timeout.
+        self._in_flight_request_deferreds: set[Any] = set()
+        # Bumped by every ``_fail_in_flight_requests`` run; ``_send_request``
+        # compares it across the send→track window so a deferred created
+        # while teardown was already failing the previous batch is failed
+        # promptly instead of sitting out its response timeout.
+        self._in_flight_fail_generation = 0
         self._symbol_name_to_id: dict[str, int] = {}
         # #125: pending get_quote calls by symbolId, and one lock per symbol
         # (cTrader allows a single spot subscription per symbol and session).
@@ -853,17 +1511,67 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # #146: (baseAssetId, quoteAssetId) per upper symbol name, from the
         # light symbol list, and the account's deposit asset. Session state.
         self._symbol_assets: dict[str, tuple[int, int]] = {}
+        # #240: ProtoOASymbol.leverageId per upper symbol name, captured with
+        # the symbol props; resolved to a leverage via GetDynamicLeverageByID.
+        self._symbol_leverage_ids: dict[str, int] = {}
         self._deposit_asset_id: int | None = None
         self._asset_names: dict[int, str] = {}
         self._asset_names_task: asyncio.Task[dict[int, str]] | None = None
         self._position_ids_by_symbol: dict[str, tuple[int, ...]] = {}
+        # Broker volume per open position id, refreshed by ``get_positions``
+        # alongside ``_position_ids_by_symbol``. The exit-target resolver's
+        # order cache uses it to prove its read is not stale: a cached order
+        # list may never be the proof that pins a lot to a position when the
+        # position's volume has moved since the fetch (#382 maintainer
+        # decision - a netted book's opener set only grows).
+        self._position_volumes: dict[int, int] = {}
+        # #382: position id -> (monotonic timestamp, order list, volume at
+        # fetch) for the exit-target resolver. A per-lot exit fan-out would
+        # otherwise spend one broker round trip per open position *per exit*
+        # inside the account lock; the TTL bounds staleness and the recorded
+        # volume invalidates the entry the moment the position's size moves,
+        # which is the only way a netted position's opener set can change.
+        self._position_orders_cache: dict[int, tuple[float, Any, int | None]] = {}
+        # ``ProtoOAAccountType`` name ("hedged"/"netted"/"spread_betting"),
+        # cached after the first successful ``_fetch_trader`` read. An
+        # unreadable read is negatively cached for
+        # ``_ACCOUNT_TYPE_RETRY_SECONDS`` (monotonic timestamp below) so a
+        # broker outage cannot stall every runner pass; "unknown" is never
+        # pinned permanently - the next read after the window retries.
+        self._account_type: str | None = None
+        self._account_type_unreadable_at: float | None = None
         self._order_id_to_signal_id: dict[int, str] = {}
+        # position_id -> {signal_id: monotonic timestamp}: a ClosePositionReq
+        # has no clientOrderId of ours, so until its broker order id is known
+        # a fill on the position is retained for reconciliation rather than
+        # booked as a broker-side close (see _close_position_fill_pending).
+        # Keyed per signal so two concurrent close submits on one position do
+        # not clear each other's guard when the first finishes.
+        self._pending_close_positions: dict[int, dict[str, float]] = {}
+        # id()s of execution events parked in ``_unresolved_execution_events``
+        # WITHOUT spending the retry budget. Two causes share this set:
+        # the fill's own close submit still in flight (the pending mark can
+        # live up to the TTL) and the position's order list unreadable -
+        # each would otherwise crash-loop the listener on a budgeted
+        # requeue. Requeued after a reconciliation pass without counting
+        # against EXECUTION_RETRY_LIMIT.
+        self._budget_free_fill_event_ids: set[int] = set()
         # #80: order id -> upper symbol name (for order-only fills whose
         # payload carries no symbolId).
         self._order_id_to_symbol: dict[int, str] = {}
         self._terminal_auth_failure_reason = ""
         self._terminal_auth_failure_code = ""
         self._already_logged_in_notified = False
+        # Payload types already reported by the foreign-account drop guard in
+        # ``_on_message``; only SpotEvent is rate-limited this way (a steady
+        # drip cannot flood), every other dropped payload is logged each time.
+        self._dropped_foreign_account_payload_types: set[int] = set()
+        # Monotonic per-adapter suffix plus a per-adapter random token for the
+        # ``clientMsgId`` ``_send_request`` puts on the wire, so a NO RESPONSE
+        # log line identifies the request and two adapters can never mint the
+        # same id for the same request sequence.
+        self._client_msg_seq = 0
+        self._client_msg_token = uuid4().hex[:12]
         self._refresh_flow = False
 
         self._client_class: Any = None
@@ -883,6 +1591,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._ProtoOAExecutionEvent: Any = None
         self._ProtoOAOrderErrorEvent: Any = None
         self._ProtoOAErrorRes: Any = None
+        self._ProtoOAAccountDisconnectEvent: Any = None
+        self._ProtoOAAccountsTokenInvalidatedEvent: Any = None
         self._ProtoOATraderReq: Any = None
         self._ProtoOATraderRes: Any = None
         self._ProtoOAOrderDetailsReq: Any = None
@@ -891,6 +1601,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._ProtoOAOrderListRes: Any = None
         self._ProtoOAOrderListByPositionIdReq: Any = None
         self._ProtoOAOrderListByPositionIdRes: Any = None
+        self._ProtoOADealListReq: Any = None
+        self._ProtoOADealListRes: Any = None
         self._ProtoOAReconcileReq: Any = None
         self._ProtoOAReconcileRes: Any = None
         self._ProtoOARefreshTokenReq: Any = None
@@ -901,16 +1613,29 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._ProtoOAOrderType: Any = None
         self._ProtoOATradeSide: Any = None
         self._ProtoOAExecutionType: Any = None
+        # (enum object, member list) extracted once at load; a swapped test
+        # double is a different object and gets its own extraction.
+        self._execution_type_members_cache: tuple[Any, list[tuple[str, int]]] | None = None
         self._ProtoOATimeInForce: Any = None
 
         self._ProtoOASubscribeSpotsReq: Any = None
         self._ProtoOAUnsubscribeSpotsReq: Any = None
+        self._ProtoOAGetDynamicLeverageByIDReq: Any = None
+        self._ProtoOAGetDynamicLeverageByIDRes: Any = None
+        self._ProtoOAGetPositionUnrealizedPnLReq: Any = None
+        self._ProtoOAGetPositionUnrealizedPnLRes: Any = None
+
+        self._ProtoOAGetTrendbarsReq: Any = None
+        self._ProtoOAGetTrendbarsRes: Any = None
+        self._ProtoOATrendbarPeriod: Any = None
 
         self._heartbeat_payload_type: int | None = None
         self._spot_payload_type: int | None = None
         self._execution_payload_type: int | None = None
         self._error_payload_type: int | None = None
         self._order_error_payload_type: int | None = None
+        self._account_disconnect_payload_type: int | None = None
+        self._accounts_token_invalidated_payload_type: int | None = None
 
     def _load_openapi_types(self) -> None:
         if self._client_class is not None:
@@ -918,17 +1643,27 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         assert self._loop is not None
         _ensure_asyncio_twisted_reactor(self._loop)
         try:
-            from ctrader_open_api import Client, EndPoints, Protobuf, TcpProtocol
+            from ctrader_open_api import Client, EndPoints, Protobuf
             from ctrader_open_api.messages.OpenApiCommonMessages_pb2 import ProtoHeartbeatEvent
             from ctrader_open_api.messages.OpenApiMessages_pb2 import (
                 ProtoOAAccountAuthReq,
                 ProtoOAAccountAuthRes,
+                ProtoOAAccountDisconnectEvent,
+                ProtoOAAccountsTokenInvalidatedEvent,
                 ProtoOAApplicationAuthReq,
                 ProtoOAApplicationAuthRes,
                 ProtoOACancelOrderReq,
                 ProtoOAClosePositionReq,
+                ProtoOADealListReq,
+                ProtoOADealListRes,
                 ProtoOAErrorRes,
                 ProtoOAExecutionEvent,
+                ProtoOAGetDynamicLeverageByIDReq,
+                ProtoOAGetDynamicLeverageByIDRes,
+                ProtoOAGetPositionUnrealizedPnLReq,
+                ProtoOAGetPositionUnrealizedPnLRes,
+                ProtoOAGetTrendbarsReq,
+                ProtoOAGetTrendbarsRes,
                 ProtoOANewOrderReq,
                 ProtoOAOrderDetailsReq,
                 ProtoOAOrderDetailsRes,
@@ -957,6 +1692,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 ProtoOAPositionStatus,
                 ProtoOATimeInForce,
                 ProtoOATradeSide,
+                ProtoOATrendbarPeriod,
             )
         except ModuleNotFoundError as exc:
             raise RuntimeError(
@@ -964,7 +1700,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             ) from exc
 
         self._client_class = Client
-        self._TcpProtocol = TcpProtocol
+        self._TcpProtocol = _connection_scoped_tcp_protocol()
         self._EndPoints = EndPoints
         self._Protobuf = Protobuf
         self._ProtoHeartbeatEvent = ProtoHeartbeatEvent
@@ -980,14 +1716,22 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._ProtoOAExecutionEvent = ProtoOAExecutionEvent
         self._ProtoOAOrderErrorEvent = ProtoOAOrderErrorEvent
         self._ProtoOAErrorRes = ProtoOAErrorRes
+        self._ProtoOAAccountDisconnectEvent = ProtoOAAccountDisconnectEvent
+        self._ProtoOAAccountsTokenInvalidatedEvent = ProtoOAAccountsTokenInvalidatedEvent
         self._ProtoOATraderReq = ProtoOATraderReq
         self._ProtoOATraderRes = ProtoOATraderRes
         self._ProtoOAOrderDetailsReq = ProtoOAOrderDetailsReq
         self._ProtoOAOrderDetailsRes = ProtoOAOrderDetailsRes
         self._ProtoOAOrderListReq = ProtoOAOrderListReq
         self._ProtoOAOrderListRes = ProtoOAOrderListRes
+        self._ProtoOAGetDynamicLeverageByIDReq = ProtoOAGetDynamicLeverageByIDReq
+        self._ProtoOAGetDynamicLeverageByIDRes = ProtoOAGetDynamicLeverageByIDRes
+        self._ProtoOAGetPositionUnrealizedPnLReq = ProtoOAGetPositionUnrealizedPnLReq
+        self._ProtoOAGetPositionUnrealizedPnLRes = ProtoOAGetPositionUnrealizedPnLRes
         self._ProtoOAOrderListByPositionIdReq = ProtoOAOrderListByPositionIdReq
         self._ProtoOAOrderListByPositionIdRes = ProtoOAOrderListByPositionIdRes
+        self._ProtoOADealListReq = ProtoOADealListReq
+        self._ProtoOADealListRes = ProtoOADealListRes
         self._ProtoOAReconcileReq = ProtoOAReconcileReq
         self._ProtoOAReconcileRes = ProtoOAReconcileRes
         self._ProtoOARefreshTokenReq = ProtoOARefreshTokenReq
@@ -1002,12 +1746,38 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
         self._ProtoOASubscribeSpotsReq = ProtoOASubscribeSpotsReq
         self._ProtoOAUnsubscribeSpotsReq = ProtoOAUnsubscribeSpotsReq
+        self._ProtoOAGetTrendbarsReq = ProtoOAGetTrendbarsReq
+        self._ProtoOAGetTrendbarsRes = ProtoOAGetTrendbarsRes
+        self._ProtoOATrendbarPeriod = ProtoOATrendbarPeriod
 
         self._heartbeat_payload_type = ProtoHeartbeatEvent().payloadType
         self._spot_payload_type = ProtoOASpotEvent().payloadType
         self._execution_payload_type = ProtoOAExecutionEvent().payloadType
         self._error_payload_type = ProtoOAErrorRes().payloadType
         self._order_error_payload_type = ProtoOAOrderErrorEvent().payloadType
+        self._account_disconnect_payload_type = ProtoOAAccountDisconnectEvent().payloadType
+        self._accounts_token_invalidated_payload_type = (
+            ProtoOAAccountsTokenInvalidatedEvent().payloadType
+        )
+
+        # Refusal classification depends on reading every execution-type
+        # member; an enum shape this adapter cannot enumerate - or a proto
+        # bump that renamed the classified members out from under the
+        # explicit sets - would make every control response fail closed (or
+        # worse, pass a refusal as success) at request time, so fail at
+        # load instead.
+        members = self._execution_type_members(ProtoOAExecutionType)
+        member_names = {name for name, _ in members}
+        stale = (_REJECTION_EXECUTION_TYPES | _NON_REJECTION_EXECUTION_TYPES) - member_names
+        if not members or stale:
+            raise RuntimeError(
+                "ProtoOAExecutionType member extraction cannot classify "
+                f"this proto build (missing: {sorted(stale) or 'all members'}); "
+                "refusal classification cannot run against it."
+            )
+        # The classifier reuses this extraction per event instead of walking
+        # the descriptor again on every execution event.
+        self._execution_type_members_cache = (ProtoOAExecutionType, members)
 
     def _raise_if_terminal_auth_failed(self) -> None:
         if not self._terminal_auth_failure_reason:
@@ -1023,6 +1793,159 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._terminal_auth_failure_code = _normalize_error_code(error_code)
         self._authenticated = False
 
+    def _note_session_access_token(self, access_token: str | None = None) -> None:
+        """Record the access token the current session authenticated with.
+
+        ``access_token`` overrides the recorded value: callers that just
+        confirmed an ``AccountAuthRes`` pass the token the request actually
+        carried, so a sibling-pair adoption during the flight cannot make
+        the record describe a token the session never authenticated with.
+        """
+        self._session_access_token = (
+            access_token if access_token is not None else self.access_token
+        )
+
+    def _clear_session_rotation_state(self) -> None:
+        """Drop the recorded session token and any in-flight rotation marker.
+
+        Every session-death path (``_teardown_client``, ``_on_disconnected``,
+        ``disconnect``) must call this: a stale ``_session_access_token`` or
+        a latched ``_own_token_rotation_in_flight`` would let
+        ``_token_invalidation_skip_reason`` treat a genuine invalidation as
+        our own rotation echo and never tear the dead session down. The
+        invalidation handler also self-heals a latched flag on a dead
+        session as a backstop for any future path that forgets.
+        """
+        self._session_access_token = ""
+        self._own_token_rotation_in_flight = 0
+
+    def _self_heal_rotation_marker_on_dead_session(self) -> None:
+        """Clear stale session-rotation state on a dead session.
+
+        ``_session_access_token`` and ``_own_token_rotation_in_flight`` only
+        mean something while a session is connected: no live session can be
+        mid-rotation, and the recorded token describes a session that no
+        longer exists. A session-death path that forgets
+        ``_clear_session_rotation_state`` leaves both behind, which would
+        let ``_token_invalidation_skip_reason`` treat a genuine invalidation
+        as our own rotation echo (latched counter, or the grace branch on a
+        stale session token) and never tear the session down. Kept out of
+        the skip-reason check itself so that check stays pure.
+        """
+        if not self._connected and (
+            self._own_token_rotation_in_flight or self._session_access_token
+        ):
+            self._clear_session_rotation_state()
+
+    def _adopt_persisted_token_pair(self) -> bool:
+        """Adopt the token pair persisted in the accounts env file when it differs.
+
+        Every cTrader adapter in the process shares ONE
+        ``CTRADER_ACCESS_TOKEN``/``CTRADER_REFRESH_TOKEN`` pair, and a cTrader
+        refresh rotates BOTH tokens and invalidates the old ones - so a
+        sibling adapter's refresh leaves this adapter's in-memory copy dead.
+        The accounts env file is the only place the rotated pair survives
+        (file-first credential precedence), so it is re-read here rather than
+        trusting memory. Token values are never logged.
+
+        Returns True when a different complete pair was adopted; the caller
+        then knows the previously held pair was stale and must not spend its
+        (possibly already-consumed) refresh token.
+        """
+        try:
+            file_values = read_accounts_env_file(self.accounts_env_path)
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Could not re-read cTrader accounts env file for token adoption",
+                extra={
+                    "data": {
+                        "account_id": self.ctid_trader_account_id,
+                        "env_path": str(self.accounts_env_path),
+                        "error": str(exc),
+                    }
+                },
+            )
+            return False
+        file_access = str(file_values.get(ACCESS_TOKEN_ENV) or "").strip()
+        file_refresh = str(file_values.get(REFRESH_TOKEN_ENV) or "").strip()
+        if not file_access or not file_refresh:
+            return False
+        if file_access == self.access_token and file_refresh == self.refresh_token:
+            return False
+        self.access_token = file_access
+        self.refresh_token = file_refresh
+        self._token_pair_rotated_at = time.monotonic()
+        logger.info(
+            "Adopted newer persisted cTrader token pair",
+            extra={
+                "data": {
+                    "account_id": self.ctid_trader_account_id,
+                    "account_config_id": self.account_config_id,
+                    "env_path": str(self.accounts_env_path),
+                }
+            },
+        )
+        return True
+
+    def _token_rotation_in_flight(self) -> bool:
+        """A token refresh or own rotation+re-auth is in flight here.
+
+        ``_refresh_lock`` covers the refresh itself; the lock is released
+        before the re-auth await, which ``_own_token_rotation_in_flight``
+        (a depth counter) spans instead.
+        """
+        return self._refresh_lock.locked() or (
+            self._own_token_rotation_in_flight > 0
+        )
+
+    def _token_invalidation_skip_reason(self) -> str | None:
+        """Why a token-invalidation event must NOT tear down this session.
+
+        ``ProtoOAAccountsTokenInvalidatedEvent`` names accounts, not tokens,
+        and cTrader emits it for EVERY token rotation - including the
+        ``_refresh_access_token`` this adapter (or a sibling sharing the same
+        persisted pair) just performed and the re-auth that followed. Tearing
+        down a session the refresh path already re-authenticated - or is
+        re-authenticating right now - would turn a recoverable submit into an
+        unknown outcome, so the teardown is skipped when:
+
+        - a refresh is in flight on this adapter (``_refresh_lock`` held);
+        - this adapter's own token rotation is still being re-authenticated
+          (``_own_token_rotation_in_flight``: a depth counter incremented
+          when the refresh starts and decremented when the rotation's
+          re-auth completes - this covers the gap between refresh
+          completion and re-auth that a token comparison cannot);
+        - the session already re-authenticated on the current access token
+          and a token-pair rotation completed within
+          ``_TOKEN_INVALIDATION_OWN_ROTATION_GRACE_SECONDS`` (a late event
+          for the OLD token arriving after our re-auth).
+
+        A session token that differs from the current access token is NOT a
+        skip reason: it means the session authenticated with a token that a
+        rotation has since replaced, so the session is dead (a sibling's
+        rotation terminates every account session on the pair) and must be
+        torn down so the next ``connect()`` re-authenticates.
+        """
+        if self._token_rotation_in_flight():
+            if self._refresh_lock.locked():
+                return "a token refresh is in flight on this adapter"
+            return (
+                "this adapter's own token rotation is being "
+                "re-authenticated"
+            )
+        rotated_at = self._token_pair_rotated_at
+        if (
+            self._session_access_token
+            and self.access_token == self._session_access_token
+            and rotated_at
+            and (
+                time.monotonic() - rotated_at
+                < _TOKEN_INVALIDATION_OWN_ROTATION_GRACE_SECONDS
+            )
+        ):
+            return "a token rotation completed moments ago"
+        return None
+
     async def _refresh_access_token(self, *, failed_access_token: str | None = None) -> bool:
         """Refresh cTrader OAuth tokens via Open API and persist them safely."""
         if not self.refresh_token or self._ProtoOARefreshTokenReq is None:
@@ -1031,8 +1954,45 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 extra={"data": {"account_id": self.ctid_trader_account_id}},
             )
             return False
+        # Defensive: the adapter holds an access token the session never
+        # authenticated with and no OTHER own rotation is in flight - the
+        # session is dead (a sibling rotated the shared pair, or our own
+        # earlier rotation's re-auth failed after its refresh succeeded),
+        # not the token. The caller re-authenticates with the adopted pair;
+        # spending the shared single-use refresh token here would rotate
+        # the pair AGAIN and invalidate every sibling account on it.
+        # ``<= 1`` because the production caller
+        # (``_rotate_token_pair_and_reauthenticate``) increments
+        # ``_own_token_rotation_in_flight`` BEFORE calling this, so "no own
+        # rotation in flight" can only mean "no rotation but this one" -
+        # a plain truthiness check would make this guard dead on the real
+        # path. A count above 1 means a concurrent rotation is also in
+        # flight; it adopts-or-refreshes inside the lock below instead.
+        if (
+            self._session_access_token
+            and self.access_token != self._session_access_token
+            and self._own_token_rotation_in_flight <= 1
+        ):
+            # Adopt before re-authenticating: a sibling may have persisted
+            # an even newer pair since this adapter's in-memory copy, and
+            # re-authenticating with a stale access token would just fail
+            # again. Read-only - no refresh token is spent either way.
+            self._adopt_persisted_token_pair()
+            return True
         refresh_token_before_lock = self.refresh_token
-        async with self._refresh_lock:
+        # All cTrader adapters share one persisted token pair and a cTrader
+        # refresh token is single-use: the per-file lock serializes refreshes
+        # so two adapters never spend the same refresh token concurrently.
+        async with _shared_token_refresh_lock(
+            self.accounts_env_path
+        ), self._refresh_lock:
+            # A sibling adapter may already have rotated the shared pair;
+            # the persisted file is the freshest truth. Adopting it IS the
+            # refresh outcome the callers need (they re-authenticate with
+            # ``self.access_token``), and it must happen BEFORE spending a
+            # refresh token that may already have been consumed.
+            if self._adopt_persisted_token_pair():
+                return True
             if failed_access_token is not None and self.access_token != failed_access_token:
                 return True
             if self.refresh_token != refresh_token_before_lock and self.access_token:
@@ -1078,11 +2038,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 _write_env_keys(
                     self.accounts_env_path,
                     {
-                        "CTRADER_ACCESS_TOKEN": access_token,
-                        "CTRADER_REFRESH_TOKEN": refresh_token,
+                        ACCESS_TOKEN_ENV: access_token,
+                        REFRESH_TOKEN_ENV: refresh_token,
                     },
                 )
-            except Exception as exc:
+            except Exception as exc:  # except-kind: money-decision
                 logger.warning(
                     "cTrader tokens refreshed but could not be persisted",
                     extra={
@@ -1097,6 +2057,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
             self.access_token = access_token
             self.refresh_token = refresh_token
+            self._token_pair_rotated_at = time.monotonic()
             # The accounts file is the source of truth (file-first precedence):
             # refreshed tokens are persisted above and must NOT be mirrored into
             # os.environ, where a stale copy would shadow the fresh file value
@@ -1155,6 +2116,27 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._authenticated = False
         self._already_logged_in_notified = False
         self._connected_event.clear()
+        # The session is dead with the transport: drop the recorded session
+        # token and any in-flight rotation marker so a stale value cannot
+        # make a later invalidation event look like our own rotation echo.
+        # (An in-flight rotation cannot survive this anyway - its pending
+        # send is errbacked by ``_fail_in_flight_requests`` below and the
+        # helper's ``finally`` clears the flag on the way out.)
+        self._clear_session_rotation_state()
+        self._last_session_teardown_at = time.monotonic()
+        # Upstream ``Client._disconnected`` clears ``_responseDeferreds``
+        # BEFORE invoking this callback, so the dict enumeration in
+        # ``_fail_in_flight_requests`` finds nothing - the adapter-side
+        # ``_in_flight_request_deferreds`` set is what still names the
+        # pending requests. Without the errback each in-flight caller would
+        # wait out its own response timeout on a socket that is already gone;
+        # the error is a connection-lost, which every caller classifies as
+        # an UNKNOWN outcome - never as not-submitted.
+        self._fail_in_flight_requests()
+        # Executions may have been missed while the transport was down; flag
+        # broker reconciliation and wake the listener now rather than after
+        # its 30 s queue timeout, same as a session teardown.
+        self._flag_reconciliation_and_wake_listener()
         logger.warning(
             "cTrader transport disconnected",
             extra={
@@ -1173,8 +2155,39 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             return
         try:
             payload = self._Protobuf.extract(message)
-        except Exception as exc:
+        except Exception as exc:  # except-kind: money-decision
+            if payload_type == self._execution_payload_type:
+                self._reconciliation_required = True
+                self._reconciliation_retry_at = 0.0
+                with contextlib.suppress(asyncio.QueueFull):
+                    self._execution_queue.put_nowait(_EXECUTION_RECONCILE_WAKE)
             logger.warning("Could not decode cTrader payload", extra={"data": {"error": str(exc)}})
+            return
+
+        if payload_type in self._account_scoped_payload_types():
+            payload_account_id = _payload_ctid_trader_account_id(payload)
+            if payload_account_id and payload_account_id != self.ctid_trader_account_id:
+                self._drop_foreign_account_payload(
+                    payload_type, payload, payload_account_id
+                )
+                return
+
+        # Server-initiated lifecycle events are not in
+        # ``_account_scoped_payload_types``: they do their own account check
+        # (the invalidation event carries a repeated id list) and log foreign
+        # events at DEBUG rather than the WARNING drop path.
+        if (
+            self._account_disconnect_payload_type is not None
+            and payload_type == self._account_disconnect_payload_type
+        ):
+            self._handle_account_disconnect_event(payload)
+            return
+
+        if (
+            self._accounts_token_invalidated_payload_type is not None
+            and payload_type == self._accounts_token_invalidated_payload_type
+        ):
+            self._handle_accounts_token_invalidated_event(payload)
             return
 
         if self._spot_payload_type is not None and payload_type == self._spot_payload_type:
@@ -1186,6 +2199,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 self._execution_queue.put_nowait(payload)
             except asyncio.QueueFull:
                 self._reconciliation_required = True
+                with contextlib.suppress(asyncio.QueueFull):
+                    self._execution_queue.put_nowait(_EXECUTION_RECONCILE_WAKE)
                 logger.warning(
                     "cTrader execution queue is full; broker reconciliation required"
                 )
@@ -1253,12 +2268,298 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             },
         )
 
+    def _handle_account_disconnect_event(self, payload: Any) -> None:
+        """Server ended this account's session (``ProtoOAAccountDisconnectEvent``).
+
+        Transient by contract: the event carries no terminal reason, so the
+        session state is dropped and the ordinary ``connect()`` path - with
+        its existing retry backoff - re-authenticates on next use. No
+        terminal auth latch is set. Foreign-account events are ignored at
+        DEBUG: a lifecycle event for another account says nothing about this
+        session.
+        """
+        payload_account_id = _payload_ctid_trader_account_id(payload)
+        if payload_account_id and payload_account_id != self.ctid_trader_account_id:
+            logger.debug(
+                "Ignoring cTrader account-disconnect event for a different account",
+                extra={
+                    "data": {
+                        "account_id": self.ctid_trader_account_id,
+                        "payload_account_id": payload_account_id,
+                    }
+                },
+            )
+            return
+        logger.warning(
+            "cTrader account disconnect event: the broker ended this account's "
+            "session; re-authenticating on the next connect",
+            extra={
+                "data": {
+                    "account_id": self.ctid_trader_account_id,
+                    "account_config_id": self.account_config_id,
+                    "payload_account_id": payload_account_id,
+                }
+            },
+        )
+        self._teardown_client()
+
+    def _handle_accounts_token_invalidated_event(self, payload: Any) -> None:
+        """Server invalidated this account's access token
+        (``ProtoOAAccountsTokenInvalidatedEvent``).
+
+        The event names accounts, not tokens, and cTrader emits it for EVERY
+        token rotation - including the ``_refresh_access_token`` this adapter
+        just performed on this same connection. Tearing down a session the
+        refresh path already re-authenticated (or is re-authenticating right
+        now) would turn a recoverable submit into an unknown outcome, so the
+        teardown is skipped when ``_token_invalidation_skip_reason`` finds
+        the event is the echo of a rotation we already handled. Otherwise
+        the dead token must never carry another order: the session is torn
+        down and the next ``connect()`` re-authenticates.
+
+        Sibling caveat: every cTrader adapter shares ONE persisted token
+        pair, and a refresh by adapter A invalidates the tokens adapter B
+        holds in memory AND terminates B's account session. B cannot heal
+        that by spending the shared refresh token again - it is
+        single-use and may already be consumed, so B would rotate the pair
+        a second time and invalidate every sibling in turn. Instead B
+        adopts the persisted pair here (``_adopt_persisted_token_pair``)
+        and drops the dead session; the next ``connect()``
+        re-authenticates with the adopted access token through
+        ``_send_account_auth_with_recovery`` and spends no refresh token.
+        """
+        account_ids = _payload_ctid_trader_account_ids(payload)
+        if account_ids and self.ctid_trader_account_id not in account_ids:
+            logger.debug(
+                "Ignoring cTrader token-invalidation event for different accounts",
+                extra={
+                    "data": {
+                        "account_id": self.ctid_trader_account_id,
+                        "payload_account_ids": list(account_ids),
+                    }
+                },
+            )
+            return
+        reason = str(getattr(payload, "reason", "") or "").strip()
+        # A sibling adapter may already have rotated the shared pair; adopt
+        # the persisted pair BEFORE deciding, so the token comparison below
+        # sees the freshest credentials. Skipped while our own rotation is
+        # in flight - ``_refresh_lock`` held during the refresh, or
+        # ``_own_token_rotation_in_flight`` during the re-auth await (the
+        # lock is already released by then): mutating the pair mid-rotation
+        # could clobber the credentials the in-flight AccountAuthReq carries
+        # and the rotation the refresh is about to persist, and the event is
+        # our own rotation echo anyway (``_token_invalidation_skip_reason``
+        # skips it either way).
+        self._self_heal_rotation_marker_on_dead_session()
+        if not self._token_rotation_in_flight():
+            self._adopt_persisted_token_pair()
+        skip_reason = self._token_invalidation_skip_reason()
+        if skip_reason is not None:
+            logger.info(
+                "cTrader accounts token invalidated event ignored: %s",
+                skip_reason,
+                extra={
+                    "data": {
+                        "account_id": self.ctid_trader_account_id,
+                        "account_config_id": self.account_config_id,
+                        "reason": reason,
+                        "payload_account_ids": list(account_ids),
+                    }
+                },
+            )
+            return
+        logger.warning(
+            "cTrader accounts token invalidated event (reason: %s); "
+            "dropping the session so the next connect refreshes the token "
+            "and re-authenticates",
+            reason or "not given",
+            extra={
+                "data": {
+                    "account_id": self.ctid_trader_account_id,
+                    "account_config_id": self.account_config_id,
+                    "reason": reason,
+                    "payload_account_ids": list(account_ids),
+                }
+            },
+        )
+        self._teardown_client()
+
+    def _account_scoped_payload_types(self) -> frozenset[int]:
+        """Inbound payload types that name a ``ctidTraderAccountId``.
+
+        These are the payloads the foreign-account drop guard in
+        ``_on_message`` covers (spot quotes, executions, order errors, error
+        responses); the server lifecycle events do their own account check
+        with DEBUG-level foreign logging. A payload of any other type is
+        ignored here anyway. Computed per message because tests bind the
+        ``_*_payload_type`` attributes directly without
+        ``_load_openapi_types``.
+        """
+        return frozenset(
+            payload_type
+            for payload_type in (
+                self._spot_payload_type,
+                self._execution_payload_type,
+                self._error_payload_type,
+                self._order_error_payload_type,
+            )
+            if payload_type is not None
+        )
+
+    def _drop_foreign_account_payload(
+        self, payload_type: int, payload: Any, payload_account_id: int
+    ) -> None:
+        """Drop an event/error that names a different cTrader account.
+
+        The per-connection send queue removed the known way one account's
+        ``AccountAuthReq`` could land on another account's socket, but nothing
+        else stops a misrouted ``ExecutionEvent``/``SpotEvent``/``ErrorRes``
+        from being queued, persisted or latched under THIS account's
+        ``account_config_id``. The payload is dropped, not re-routed: the
+        owning adapter's connection never sees it either way, and booking it
+        here would misattribute the fill.
+
+        ``SpotEvent`` is the only type logged once per adapter: quotes arrive
+        on every tick, so a steady drip of foreign quotes would flood the
+        log. A dropped ``ExecutionEvent``/``OrderErrorEvent``/``ErrorRes`` is
+        a real fill, rejection or error on another account that nobody here
+        will book, so every one is logged at WARNING with its order/deal ids
+        for manual reconciliation.
+        """
+        is_spot = (
+            self._spot_payload_type is not None
+            and payload_type == self._spot_payload_type
+        )
+        if is_spot and payload_type in self._dropped_foreign_account_payload_types:
+            return
+        if is_spot:
+            self._dropped_foreign_account_payload_types.add(payload_type)
+        data: dict[str, Any] = {
+            "account_id": self.ctid_trader_account_id,
+            "payload_account_id": payload_account_id,
+            "payload_type": payload_type,
+            "payload_class": type(payload).__name__,
+        }
+        # ``ExecutionEvent`` nests its ids under ``order``/``deal``/``position``
+        # submessages; collect whichever ids the payload actually carries so
+        # the drop can be reconciled against the owning account's records.
+        sources = [payload] + [
+            getattr(payload, name, None) for name in ("order", "deal", "position")
+        ]
+        for source in sources:
+            if source is None:
+                continue
+            for name in (
+                "orderId",
+                "dealId",
+                "positionId",
+                "symbolId",
+                "executionType",
+                "errorCode",
+            ):
+                if name in data:
+                    continue
+                value = getattr(source, name, None)
+                if value not in (None, "", 0):
+                    data[name] = value
+        logger.warning(
+            "Dropping cTrader payload for a different account",
+            extra={"data": data},
+        )
+
     async def _send_request(self, request: Any, *, timeout_seconds: int = 10) -> Any:
         if self._client is None or self._loop is None:
             raise RuntimeError("cTrader client is not initialized.")
-        deferred = self._client.send(request, responseTimeoutInSeconds=timeout_seconds)
-        response_message = await deferred.asFuture(self._loop)
+        # An explicit clientMsgId (upstream would use ``str(id(deferred))``)
+        # makes the id self-describing and lets a NO RESPONSE log line name
+        # the request that was lost instead of only its account. The id is
+        # account-scoped AND process-unique: upstream resolves pending
+        # Deferreds by clientMsgId alone, so ``<PayloadType>-<seq>`` would let
+        # one adapter's response satisfy another adapter's identical pending
+        # request if a payload is ever misrouted again.
+        self._client_msg_seq += 1
+        client_msg_id = (
+            f"{self.ctid_trader_account_id}-{self._client_msg_token}-"
+            f"{type(request).__name__}-{self._client_msg_seq}"
+        )
+        client = self._client
+        # Capture BEFORE send: moving this after ``client.send`` would miss a
+        # ``_fail_in_flight_requests`` that ran during the send, leaving the
+        # new deferred untracked until its response timeout.
+        fail_generation = self._in_flight_fail_generation
+        deferred = client.send(
+            request,
+            clientMsgId=client_msg_id,
+            responseTimeoutInSeconds=timeout_seconds,
+        )
+        self._in_flight_request_deferreds.add(deferred)
+        if self._in_flight_fail_generation != fail_generation:
+            # ``_fail_in_flight_requests`` ran between send() returning and
+            # the deferred being tracked: it can no longer see this deferred,
+            # which would sit until its own response timeout. Fail it now.
+            self._in_flight_request_deferreds.discard(deferred)
+            errback = getattr(deferred, "errback", None)
+            if callable(errback):
+                with contextlib.suppress(Exception):
+                    errback(
+                        CTraderConnectionLostError(
+                            "cTrader connection lost before the response arrived"
+                        )
+                    )
+            raise CTraderConnectionLostError(
+                "cTrader connection lost before the response arrived"
+            )
+        try:
+            response_message = await deferred.asFuture(self._loop)
+        except Exception as exc:  # except-kind: money-decision
+            request_exc: Any = exc
+            with contextlib.suppress(AttributeError):
+                request_exc.ctrader_request_payload_type = type(request).__name__
+                request_exc.ctrader_client_msg_id = client_msg_id
+            # A request timeout is logged HERE, at the point it happens, for
+            # every request type - orders included - not only when a connect
+            # retry finally gives up and ``_log_connect_failure`` runs.
+            is_response_timeout, timeout_s = _classify_deferred_response_timeout(
+                exc, str(exc)
+            )
+            if is_response_timeout:
+                logger.warning(
+                    "cTrader request timed out with no response",
+                    extra={
+                        "data": {
+                            "account_id": self.ctid_trader_account_id,
+                            "request_payload_type": type(request).__name__,
+                            "client_msg_id": client_msg_id,
+                            "response_timeout_s": timeout_s,
+                        }
+                    },
+                )
+            raise
+        finally:
+            self._in_flight_request_deferreds.discard(deferred)
         payload = self._Protobuf.extract(response_message)
+        # Upstream resolves the pending Deferred by clientMsgId alone; the
+        # ``_on_message`` foreign-account guard never sees this path. A
+        # response naming a different account must never be booked here.
+        payload_account_id = _payload_ctid_trader_account_id(payload)
+        if payload_account_id and payload_account_id != self.ctid_trader_account_id:
+            logger.error(
+                "Dropping cTrader response for a different account",
+                extra={
+                    "data": {
+                        "account_id": self.ctid_trader_account_id,
+                        "payload_account_id": payload_account_id,
+                        "payload_class": type(payload).__name__,
+                        "client_msg_id": client_msg_id,
+                    }
+                },
+            )
+            raise RuntimeError(
+                f"cTrader response for foreign account {payload_account_id} "
+                f"on adapter for account {self.ctid_trader_account_id}; "
+                "refusing to use it."
+            )
         if isinstance(payload, self._ProtoOAErrorRes):
             raise CTraderApiError(
                 error_code=str(getattr(payload, "errorCode", "")),
@@ -1284,26 +2585,81 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         except CTraderApiError as exc:
             error_code = _normalize_error_code(exc.error_code)
             error_text = str(exc)
-            if _is_terminal_auth_error(error_code, error_text) and await self._refresh_access_token(
+            if not _is_terminal_auth_error(error_code, error_text):
+                raise
+            if not await self._rotate_token_pair_and_reauthenticate(
                 failed_access_token=access_token_before_send
             ):
-                # Token was refreshed successfully; re-authorize the account and
-                # retry once with the new token.
-                if (
-                    self._ProtoOAAccountAuthReq is not None
-                    and self._ProtoOAAccountAuthRes is not None
-                ):
-                    account_auth_res = await self._send_account_auth_request(timeout_seconds=15)
-                    if not isinstance(account_auth_res, self._ProtoOAAccountAuthRes):
-                        raise RuntimeError(
-                            "Unexpected account auth response after refresh: "
-                            f"{type(account_auth_res).__name__}"
-                        )
-                    self._authenticated = True
-                return await self._send_request_with_refresh_retry(
-                    request, timeout_seconds=timeout_seconds, _depth=_depth + 1
+                raise
+            if (
+                self._ProtoOAAccountAuthReq is not None
+                and self._ProtoOAAccountAuthRes is not None
+            ):
+                self._authenticated = True
+            return await self._send_request_with_refresh_retry(
+                request, timeout_seconds=timeout_seconds, _depth=_depth + 1
+            )
+
+    async def _rotate_token_pair_and_reauthenticate(
+        self, *, failed_access_token: str | None = None
+    ) -> bool:
+        """Refresh-or-adopt the shared token pair and re-authenticate the account.
+
+        Returns True when the pair is usable: either the account re-auth
+        request was confirmed (``_note_session_access_token`` records the
+        token the request actually carried), or the OpenAPI auth types are
+        not loaded and the caller retries the original request. Returns
+        False when no usable pair could be produced; whatever the refresh
+        or re-auth raised propagates.
+
+        ``_own_token_rotation_in_flight`` spans the whole refresh+re-auth
+        window - incremented here and decremented unconditionally by the
+        ``finally``. It is a depth counter, not a bool: two requests can hit
+        an auth error concurrently and run overlapping rotations, and a
+        bool would let the first ``finally`` clear the second rotation's
+        marker. While the count is non-zero a
+        ``ProtoOAAccountsTokenInvalidatedEvent`` landing anywhere inside the
+        window (including between refresh completion and the AccountAuthRes)
+        is recognised as our own rotation echo, not a fresh invalidation.
+        The ``finally`` is deliberate: a count left set makes
+        ``_token_invalidation_skip_reason`` ignore every later invalidation
+        event, so a dead session would never be torn down.
+        """
+        self._own_token_rotation_in_flight += 1
+        try:
+            refreshed = await self._refresh_access_token(
+                failed_access_token=failed_access_token
+            )
+            if not refreshed:
+                return False
+            if (
+                self._ProtoOAAccountAuthReq is None
+                or self._ProtoOAAccountAuthRes is None
+            ):
+                # No re-auth will run, so nothing will note the new session
+                # token; the flag must not outlive this rotation attempt.
+                return True
+            # The token the AccountAuthReq carries is fixed at send time; a
+            # sibling-pair adoption during the flight must not make the
+            # session record describe a token the session never
+            # authenticated with.
+            auth_token = self.access_token
+            account_auth_res = await self._send_account_auth_request(
+                timeout_seconds=15
+            )
+            if not isinstance(account_auth_res, self._ProtoOAAccountAuthRes):
+                raise RuntimeError(
+                    "Unexpected account auth response after refresh: "
+                    f"{type(account_auth_res).__name__}"
                 )
-            raise
+            self._note_session_access_token(auth_token)
+            return True
+        finally:
+            # Clamped: a session-death path may have zeroed the counter
+            # while this rotation was still unwinding.
+            self._own_token_rotation_in_flight = max(
+                0, self._own_token_rotation_in_flight - 1
+            )
 
     async def _send_account_auth_request(self, *, timeout_seconds: int = 15) -> Any:
         account_auth_req = self._ProtoOAAccountAuthReq()
@@ -1330,6 +2686,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             )
 
     async def _send_account_auth_with_recovery(self) -> None:
+        auth_token = self.access_token
         try:
             account_auth_res = await self._send_account_auth_request(timeout_seconds=15)
         except CTraderApiError as exc:
@@ -1339,6 +2696,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 raise RuntimeError(
                     f"Unexpected account auth response: {type(account_auth_res).__name__}"
                 )
+            self._note_session_access_token(auth_token)
 
     async def _recover_account_auth_failure(self, exc: CTraderApiError) -> None:
         error_code = _normalize_error_code(exc.error_code)
@@ -1351,16 +2709,10 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             return
         if not _is_terminal_auth_error(error_code, error_text):
             raise exc
-        if not await self._refresh_access_token():
+        if not await self._rotate_token_pair_and_reauthenticate():
             reason = exc.description or error_text or _CTRADER_AUTH_FAILURE_FALLBACK
             self._mark_terminal_auth_failure(reason, error_code=error_code)
             raise CTraderAuthTerminalError(reason, error_code=error_code) from exc
-        account_auth_res = await self._send_account_auth_request(timeout_seconds=15)
-        if not isinstance(account_auth_res, self._ProtoOAAccountAuthRes):
-            raise RuntimeError(
-                "Unexpected account auth response after refresh: "
-                f"{type(account_auth_res).__name__}"
-            )
 
     def _scale_for(self, symbol: str) -> SymbolScale:
         """Return the per-symbol broker scale, failing closed (#80).
@@ -1407,6 +2759,74 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             )
         return position_ids[0]
 
+    async def resolve_exit_position_target(
+        self, symbol: str, entry_signal_id: str
+    ) -> int | None:
+        """The open position ``entry_signal_id``'s order opened (#382).
+
+        Each candidate position's orders are read and the opening order's
+        ``clientOrderId`` (the persisted signal id, account-validated by
+        :meth:`_signal_id_for_position_order`) decides the match. ``None``
+        means no open position resolves to that entry - the caller then
+        fails closed on a multi-position book. An unreadable order list or a
+        signal matching several positions raises: guessing which lot a close
+        belongs to is exactly what this method exists to prevent.
+        """
+        upper = str(symbol or "").strip().upper()
+        position_ids = self._position_ids_by_symbol.get(upper, ())
+        if not position_ids:
+            return None
+        wanted = str(entry_signal_id or "").strip()
+        if not wanted:
+            return None
+        matches = await self._entry_matching_position_ids(position_ids, wanted, upper)
+        if len(matches) > 1:
+            raise ValueError(
+                f"cTrader entry {wanted} matches several open positions on "
+                f"{upper} ({matches}); refusing to guess the exit target."
+            )
+        return matches[0] if matches else None
+
+    async def _entry_matching_position_ids(
+        self, position_ids: tuple[int, ...], wanted: str, upper: str
+    ) -> list[int]:
+        """The positions whose opening orders belong exclusively to ``wanted``.
+
+        A position resolves only when its distinct opening-order identities
+        are exactly ``{wanted}``: every non-closing order must resolve to that
+        one entry signal, and no other opener - a sibling lot's signal, a
+        manual order, an exit signal this build cannot attribute - may share
+        the position (#382 maintainer decision). On a netted book several
+        entries merge into one position; matching it for one lot would let a
+        broker-sized full exit close the siblings' quantity too, so a shared
+        position returns no match and the exit sizes off the lot residual
+        instead. On a hedging book each position has exactly one opening
+        order, so the rule is a no-op there.
+        """
+        matches: list[int] = []
+        for position_id in position_ids:
+            orders = await self._position_orders_for_exit_target(position_id)
+            if orders is None:
+                raise ValueError(
+                    f"cTrader position {position_id} order list is unreadable; "
+                    "cannot resolve the exit target for "
+                    f"{wanted} on {upper}."
+                )
+            openers: set[str] = set()
+            for index, order in enumerate(getattr(orders, "order", []) or []):
+                if bool(getattr(order, "closingOrder", False)):
+                    continue
+                signal_id = await self._signal_id_for_position_order(order)
+                if signal_id:
+                    openers.add(signal_id)
+                else:
+                    # An opener this build cannot attribute still counts: it
+                    # is proof the position is NOT exclusively ``wanted``'s.
+                    openers.add(f"__unresolved_opener__{index}")
+            if openers == {wanted}:
+                matches.append(position_id)
+        return matches
+
     def _requested_exit_position_id(self, metadata: Mapping[str, Any]) -> int | None:
         raw_position_id = metadata.get("position_id")
         raw_position_ids = metadata.get("position_ids")
@@ -1444,6 +2864,43 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             "refusing to scale its volume with a guessed symbol."
         )
 
+    def _order_type_name(self, order: Any) -> str | None:
+        """The order's type name as the broker stated it (#134), or ``None``.
+
+        ``orderType`` is the protobuf enum's int value; the adapter's
+        ``ProtoOAOrderType`` wrapper names it. ``None`` when the payload or
+        the enum wrapper does not state one - never a fabricated type.
+        """
+        if order is None:
+            return None
+        raw = getattr(order, "orderType", None)
+        if raw is None:
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        name_fn = getattr(self._ProtoOAOrderType, "Name", None)
+        if not callable(name_fn):
+            return None
+        return _enum_name_or_none(name_fn, value)
+
+    def _requested_order_qty(self, order: Any, symbol: str) -> float | None:
+        """The order's requested volume converted to qty units (#134).
+
+        ``ProtoOAOrder`` carries no root ``volume``: the requested volume lives
+        in ``order.tradeData.volume`` in broker volume units, converted with
+        the same symbol scale the fill uses. ``None`` when the order is absent
+        or states no positive volume - never an invented quantity.
+        """
+        if order is None:
+            return None
+        trade_data = getattr(order, "tradeData", None)
+        volume = _to_float(getattr(trade_data, "volume", 0), default=0.0)
+        if volume <= 0.0:
+            return None
+        return _broker_volume_to_qty(volume, self._scale_for(symbol).volume_per_qty)
+
     async def _load_symbols_into_cache(self) -> None:
         symbols_req = self._ProtoOASymbolsListReq()
         symbols_req.ctidTraderAccountId = self.ctid_trader_account_id
@@ -1463,10 +2920,15 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._symbol_name_to_id = symbol_name_to_id
         self._symbol_assets = symbol_assets
         # #80: broker-API symbol properties (digits/lotSize/minVolume) are the
-        # source of truth for per-symbol scales. Best-effort: the light list
-        # above stays authoritative for ids when the detail fetch fails.
+        # source of truth for per-symbol scales. Required: a failed or
+        # unexpected detail fetch aborts authentication rather than letting
+        # _scale_for fall back to static scales that can misstate size.
         await self._load_symbol_props_into_cache(symbol_name_to_id)
         self._authenticated = True
+        # Covers the ALREADY_LOGGED_IN path too: no AccountAuthRes was
+        # confirmed there, so the current access token is the best record of
+        # what the session runs on (a wrong guess only errs toward teardown).
+        self._note_session_access_token()
 
     async def _load_symbol_props_into_cache(self, symbol_name_to_id: dict[str, int]) -> None:
         """Fetch full ProtoOASymbol properties per symbol id (#80).
@@ -1478,9 +2940,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         """
         if not symbol_name_to_id:
             self._symbol_props.clear()
+            self._symbol_leverage_ids.clear()
             return
         for name in symbol_name_to_id:
             self._symbol_props.pop(name, None)
+            self._symbol_leverage_ids.pop(name, None)
         try:
             from ctrader_open_api.messages.OpenApiMessages_pb2 import (
                 ProtoOASymbolByIdReq,
@@ -1496,23 +2960,38 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             detail_res = await self._send_request_with_refresh_retry(
                 detail_req, timeout_seconds=15
             )
-        except Exception:
+        except Exception as exc:  # except-kind: money-decision
             logger.warning(
-                "cTrader symbol-props fetch failed; using fallback scales",
-                extra={"data": {"account_id": self.ctid_trader_account_id}},
+                "cTrader symbol-props fetch failed; refusing fallback scales",
+                extra={
+                    "data": {
+                        "account_id": self.ctid_trader_account_id,
+                        "error": str(exc),
+                    }
+                },
             )
-            return
+            raise
         if not isinstance(detail_res, ProtoOASymbolByIdRes):
-            return
+            raise RuntimeError(
+                f"Unexpected symbol-props response: {type(detail_res).__name__}; "
+                "refusing to authenticate with fallback scales."
+            )
         # Archived entries first so live properties always win on collision.
         for detail in list(getattr(detail_res, "archivedSymbol", [])) + list(detail_res.symbol):
             try:
                 sid = int(detail.symbolId)
             except (TypeError, ValueError):
                 continue
-            name = id_to_name.get(sid)
+            name = id_to_name.get(sid)  # type: ignore[assignment]  # name reused with a wider type across branches
             if name is None:
                 continue
+            # #240: the symbol's dynamic-leverage id rides on the same detail
+            # payload. Archived entries come first, so a live entry's id wins.
+            leverage_id = _optional_int(getattr(detail, "leverageId", None))
+            if leverage_id is not None and leverage_id > 0:
+                self._symbol_leverage_ids[name] = leverage_id
+            else:
+                self._symbol_leverage_ids.pop(name, None)
             fallback = _fallback_symbol_scale(name) if _fallback_scale_class(name) else None
             scale = _symbol_scale_from_broker_props(
                 digits=getattr(detail, "digits", None),
@@ -1523,6 +3002,42 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             )
             if scale is not None:
                 self._symbol_props[name] = scale
+            self._persist_symbol_venue_calendar(detail, name)
+
+    def _persist_symbol_venue_calendar(self, detail: Any, name: str) -> None:
+        """Cache ProtoOASymbol schedule/timezone/holidays as a venue calendar.
+
+        The same ProtoOASymbolById response already carries the broker's
+        session schedule; persisting it lets coverage gates and live checks
+        share one authoritative calendar (#133). Best-effort per symbol.
+        """
+        try:
+            schedule = list(getattr(detail, "schedule", []) or [])
+            holidays = list(getattr(detail, "holiday", []) or [])
+            if not schedule and not holidays:
+                return
+            timezone_name = str(getattr(detail, "scheduleTimeZone", "") or "")
+            if not timezone_name.strip():
+                # Schedule seconds are relative to the broker zone; caching
+                # them as UTC would misplace every session boundary, so an
+                # absent timezone means no cache — the venue stays unresolved
+                # and coverage fails closed.
+                return
+            payload = venue_calendar.ctrader_schedule_payload(
+                symbol=name,
+                schedule=schedule,
+                schedule_timezone=timezone_name,
+                holidays=holidays,
+            )
+            venue_calendar.save_cached_calendar(
+                data_dir=DATA_DIR, source="ctrader", symbol=name, payload=payload
+            )
+        except Exception:  # except-kind: loop-survival
+            logger.warning(
+                "cTrader venue-calendar cache write failed for %s",
+                name,
+                exc_info=True,
+            )
 
     def _extract_order_id_from_payload(self, payload: Any) -> int | None:
         if isinstance(payload, self._ProtoOAExecutionEvent):
@@ -1533,6 +3048,19 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if hasattr(payload, "orderId") and int(getattr(payload, "orderId", 0)) > 0:
             return int(payload.orderId)
         return None
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """cTrader's grid from the symbol scale (#80): the volume step and
+        half-step tolerance in qty units, the price tick from the symbol's
+        ``price_digits`` and the minimum order volume in qty units. Raises
+        like :meth:`_scale_for` for an unknown symbol."""
+        scale = self._scale_for(symbol)
+        return InstrumentSpec(
+            qty_step=self.exit_qty_step(symbol),
+            qty_tolerance=self.position_qty_tolerance(symbol),
+            price_tick=10.0 ** -int(scale.price_digits),
+            min_qty=float(scale.min_volume) / float(scale.volume_per_qty),
+        )
 
     def exit_qty_step(self, symbol: str) -> float:
         """The symbol's volume step in qty units: what an exit is floored to."""
@@ -1548,7 +3076,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         when less than one step remains.
         """
         step_qty = float(max(int(scale.step_volume), 1)) / float(scale.volume_per_qty)
-        floored_qty = round_exit_qty_down(qty, step_qty)
+        floored_qty = floor_qty_to_step(qty, step_qty)
         if floored_qty <= 0.0:
             raise ExitBelowStepError(
                 f"cTrader exit for {symbol} ignored: the requested qty {qty:g} is below "
@@ -1556,11 +3084,73 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 requested_qty=qty,
                 qty_step=step_qty,
             )
-        # A whole number of steps: round() only removes float noise here.
-        return int(round(floored_qty * float(scale.volume_per_qty)))
+        # A whole number of steps: round() on a float returns an int, and this
+        # only removes float noise.
+        return round(floored_qty * float(scale.volume_per_qty))
+
+    def _verify_sizing_scale(
+        self, *, symbol: str, metadata: Mapping[str, Any], scale: SymbolScale
+    ) -> None:
+        """The #146 guard: refuse a qty sized against a scale that moved.
+
+        The daemon sizes this qty with a pip value derived from the symbol
+        scale at sizing time and records it as
+        ``pip_value_units_per_qty``. If the scale changed since (e.g. a
+        reconnect whose props fetch failed fell back to the static table), the
+        same qty would be a different position size, so the submit fails closed.
+        A caller pip value carries no units-per-qty, so the check cannot run
+        for it: converting the sized qty with whatever scale is current could
+        be a different position size (#146), and that fails closed too.
+
+        Called from :meth:`_resolve_order_volume` and again by ``submit_order``
+        immediately before the request is built, because a symbol scale can
+        move across that submit's awaits (a reconnect's props refresh inside
+        ``_resolve_symbol_id``) and the resolved volume is pinned, not
+        re-resolved, against the new scale.
+        """
+        sized_units = metadata.get("pip_value_units_per_qty")
+        if sized_units is None and metadata.get("pip_value_source") == "caller":
+            # An explicit caller pip value carries no units-per-qty, so the
+            # submit-time scale check cannot run; converting the sized qty with
+            # whatever scale is current could be a different position size
+            # (#146). Fail closed instead of skipping the check.
+            raise ValueError(
+                f"cTrader cannot verify the volume scale for {symbol}: the "
+                "caller-supplied pip value carries no pip_value_units_per_qty; "
+                "refusing to submit a qty whose sizing scale is unknown."
+            )
+        if sized_units is None:
+            return
+        current_units = scale.volume_per_qty / CTRADER_VOLUME_PER_BASE_UNIT
+        try:
+            sized_units_value = float(sized_units)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"Invalid pip_value_units_per_qty for {symbol}: {sized_units!r}"
+            ) from exc
+        if not math.isclose(sized_units_value, current_units, rel_tol=1e-9, abs_tol=0.0):
+            raise ValueError(
+                f"cTrader volume scale for {symbol} changed since sizing "
+                f"({sized_units_value!r} -> {current_units!r} units per qty); "
+                "refusing to submit a qty sized for a different contract."
+            )
 
     def _resolve_order_volume(self, signal: LiveSignal) -> int:
-        """Resolve broker volume from the binding risk-engine ``qty``."""
+        """Resolve the binding risk-engine ``qty`` into broker volume units.
+
+        Returns a whole number of broker volume units as a builtin ``int`` -
+        the request seams are typed to that and refuse anything else, so a
+        refactor returning a float would fail closed at the builders rather
+        than change a size.
+
+        Reads only the sizing metadata (``qty``, the pip value and
+        ``risk_sizing_mode``). In particular it reads no position or exit
+        metadata, which is why ``submit_order`` does not re-resolve the exit
+        path after it records the broker position id: a resolver that starts
+        reading that metadata must restore the re-resolution (and its
+        idempotency compare) with it - see
+        ``test_ctrader_resolved_volume_ignores_exit_position_metadata``.
+        """
         scale = self._scale_for(signal.symbol)
         metadata = signal.metadata or {}
         raw_keys = [key for key in ("ctrader_volume", "volume") if key in metadata]
@@ -1582,35 +3172,9 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 "Signal has no positive quantity ('qty'); refusing to "
                 "submit an order with a default size."
             ) from exc
-        sized_units = metadata.get("pip_value_units_per_qty")
-        if sized_units is None and metadata.get("pip_value_source") == "caller":
-            # An explicit caller pip value carries no units-per-qty, so the
-            # submit-time scale check below cannot run; converting the sized
-            # qty with whatever scale is current could be a different
-            # position size (#146). Fail closed instead of skipping the check.
-            raise ValueError(
-                f"cTrader cannot verify the volume scale for {signal.symbol}: the "
-                "caller-supplied pip value carries no pip_value_units_per_qty; "
-                "refusing to submit a qty whose sizing scale is unknown."
-            )
-        if sized_units is not None:
-            # #146: the daemon sized this qty with a pip value derived from the
-            # symbol scale at sizing time. If the scale changed since (e.g. a
-            # reconnect whose props fetch failed fell back to the static
-            # table), the same qty would be a different position size.
-            current_units = scale.volume_per_qty / CTRADER_VOLUME_PER_BASE_UNIT
-            try:
-                sized_units_value = float(sized_units)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError(
-                    f"Invalid pip_value_units_per_qty for {signal.symbol}: {sized_units!r}"
-                ) from exc
-            if not math.isclose(sized_units_value, current_units, rel_tol=1e-9, abs_tol=0.0):
-                raise ValueError(
-                    f"cTrader volume scale for {signal.symbol} changed since sizing "
-                    f"({sized_units_value!r} -> {current_units!r} units per qty); "
-                    "refusing to submit a qty sized for a different contract."
-                )
+        self._verify_sizing_scale(
+            symbol=signal.symbol, metadata=metadata, scale=scale
+        )
         if str(metadata.get("risk_sizing_mode") or "") == EXIT_ONLY_RISK_SIZING_MODE:
             volume = self._exit_volume(signal.symbol, qty, scale)
         else:
@@ -1670,7 +3234,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 except CTraderAuthTerminalError as exc:
                     self._handle_terminal_auth_failure(exc)
                     raise
-                except Exception as exc:
+                except Exception as exc:  # except-kind: money-decision
                     await self._retry_or_raise_connect_failure(
                         exc, attempt, max_attempts, base_delay
                     )
@@ -1696,7 +3260,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             await self.reconcile_executions()
         except CTraderAuthTerminalError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # except-kind: money-decision
             self._reconciliation_required = True
             self._reconciliation_retry_at = 0.0
             logger.warning(
@@ -1779,7 +3343,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             await asyncio.sleep(delay)
             return
         self._log_connect_failure(exc, error_text, message)
-        raise
+        raise exc
 
     def _log_connect_failure(
         self, exc: Exception, error_text: str, message: str
@@ -1796,18 +3360,26 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 if response_timeout_s is not None
                 else "within the configured response timeout"
             )
+            timeout_data: dict[str, Any] = {
+                "account_id": self.ctid_trader_account_id,
+                "error": error_text,
+                "response_timeout_s": response_timeout_s,
+            }
+            # ``_send_request`` stamps the request that was lost on the
+            # exception; without it a timed-out order request is
+            # indistinguishable from a timed-out auth request in the logs.
+            request_payload_type = getattr(exc, "ctrader_request_payload_type", None)
+            if request_payload_type is not None:
+                timeout_data["request_payload_type"] = request_payload_type
+            client_msg_id = getattr(exc, "ctrader_client_msg_id", None)
+            if client_msg_id is not None:
+                timeout_data["client_msg_id"] = client_msg_id
             logger.info(
                 "cTrader request written but NO RESPONSE %s; the transport is up, so this is "
                 "not a credentials problem and not a TLS handshake failure. The request reached "
                 "the socket and nothing came back.",
                 waited,
-                extra={
-                    "data": {
-                        "account_id": self.ctid_trader_account_id,
-                        "error": error_text,
-                        "response_timeout_s": response_timeout_s,
-                    }
-                },
+                extra={"data": timeout_data},
             )
         elif "token" in message or "auth" in message:
             logger.info(
@@ -1864,6 +3436,85 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         client.setMessageReceivedCallback(self._on_message)
         return client
 
+    def _fail_in_flight_requests(self, client: Any | None = None) -> None:
+        """Errback every pending request deferred.
+
+        Sources: the adapter-side ``_in_flight_request_deferreds`` set (which
+        survives upstream's ``_responseDeferreds.clear()`` on disconnect) and,
+        when ``client`` is given and not yet cleared, the client's
+        ``_responseDeferreds`` dict. Upstream ``Client._disconnected`` only
+        ``clear()``s ``_responseDeferreds`` without errbacking them, so each
+        in-flight ``_send_request`` would otherwise sit until its own
+        ``addTimeout`` fires (up to the request timeout) even though the
+        socket is already gone. Failing them promptly frees callers sooner;
+        the error is a connection-lost, which every caller classifies as an
+        UNKNOWN outcome (the request may already have been written) - never
+        as not-submitted and never as a broker refusal.
+        """
+        self._in_flight_fail_generation += 1
+        pending: list[Any] = []
+        seen: set[int] = set()
+        adapter_pending = list(self._in_flight_request_deferreds)
+        self._in_flight_request_deferreds.clear()
+        client_pending: list[Any] = []
+        if client is not None:
+            try:
+                deferreds = getattr(client, "_responseDeferreds", None)
+                if deferreds is None:
+                    # The attribute itself is gone (ctrader-open-api bump):
+                    # adapter-tracked deferreds are still errbacked below,
+                    # but the miss must not be silent.
+                    logger.warning(
+                        "cTrader client exposes no _responseDeferreds; "
+                        "only adapter-tracked in-flight requests are failed",
+                        extra={"data": {"account_id": self.ctid_trader_account_id}},
+                    )
+                elif deferreds:
+                    # Tolerate a non-mapping shape (list/set) in case a
+                    # ctrader-open-api bump changes the container type.
+                    values = (
+                        deferreds.values()
+                        if hasattr(deferreds, "values")
+                        else deferreds
+                    )
+                    client_pending = list(values)
+            except Exception as exc:  # except-kind: loop-survival
+                # A ctrader-open-api bump that renames or reshapes
+                # ``_responseDeferreds`` must not abort the rest of teardown
+                # (``stopService``, the event clear and the listener wake),
+                # but the missed errbacks must not be silent either.
+                logger.warning(
+                    "Could not enumerate in-flight cTrader requests during teardown",
+                    extra={"data": {"error": str(exc)}},
+                )
+        for deferred in adapter_pending + client_pending:
+            if id(deferred) in seen:
+                continue
+            seen.add(id(deferred))
+            pending.append(deferred)
+        if not pending:
+            return
+        errback_failures = 0
+        for deferred in pending:
+            if getattr(deferred, "called", False):
+                # Already resolved (response arrived or timed out); errback
+                # would raise AlreadyCalledError.
+                continue
+            try:
+                deferred.errback(
+                    CTraderConnectionLostError(
+                        "cTrader connection lost before the response arrived"
+                    )
+                )
+            except Exception:  # except-kind: loop-survival
+                errback_failures += 1
+        if errback_failures:
+            logger.warning(
+                "Could not errback %d in-flight cTrader request(s) during "
+                "teardown; their awaiters will hit their own timeout",
+                errback_failures,
+            )
+
     def _teardown_client(self) -> None:
         """Drop the current client and ask Twisted to stop its service so a later
         connect() attempt can build a fresh one. Safe to call when no client exists.
@@ -1873,17 +3524,42 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._connected = False
         self._authenticated = False
         self._already_logged_in_notified = False
+        self._clear_session_rotation_state()
+        self._last_session_teardown_at = time.monotonic()
         if client is not None:
+            self._fail_in_flight_requests(client)
             try:
                 stop = getattr(client, "stopService", None)
                 if stop is not None:
                     stop()
-            except Exception:
+            except Exception:  # except-kind: loop-survival  # noqa: S110
                 pass
         try:
             self._connected_event.clear()
-        except Exception:
+        except Exception:  # except-kind: loop-survival  # noqa: S110
             pass
+        self._flag_reconciliation_and_wake_listener()
+
+    def _flag_reconciliation_and_wake_listener(self) -> None:
+        """Flag broker reconciliation and wake ``listen_executions`` now.
+
+        The teardown/disconnect wakes the listener so the gap is reconciled
+        immediately - it would otherwise sleep out its 30 s ``queue.get``
+        timeout before reconnecting and reconciling. If the queue is full
+        the wake is dropped, so reconciliation is flagged explicitly. Any
+        stale retry backoff is cleared too, or the flagged reconcile would
+        wait out a prior failure's ``_reconciliation_retry_at``.
+        """
+        self._reconciliation_required = True
+        self._reconciliation_retry_at = 0.0
+        try:
+            self._execution_queue.put_nowait(_EXECUTION_RECONCILE_WAKE)
+        except asyncio.QueueFull:
+            logger.warning(
+                "cTrader execution queue full on session loss; "
+                "listener wake dropped, reconciliation already flagged",
+                extra={"data": {"account_id": self.ctid_trader_account_id}},
+            )
 
     async def _recover_broker_order_id(
         self,
@@ -1936,12 +3612,24 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             )
             return None
         if position_id is None:
-            matches = [
+            candidates = [
                 order
                 for order in getattr(response, "order", [])
                 if str(getattr(order, "clientOrderId", "") or "").strip() == signal_id
                 and int(getattr(order, "orderId", 0) or 0) > 0
             ]
+            # #523: a broker-side SL/TP close order can echo the entry
+            # order's clientOrderId; prefer non-closing candidates so the
+            # echo never counts toward uniqueness. Closing orders stay
+            # eligible as a fallback: on netted accounts a position-reducing
+            # entry can be flagged closingOrder, and dropping it outright
+            # would make a recoverable signal unrecoverable.
+            non_closing = [
+                order
+                for order in candidates
+                if not bool(getattr(order, "closingOrder", False))
+            ]
+            matches = non_closing if non_closing else candidates
         else:
             matches = [
                 order
@@ -2004,7 +3692,32 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 broker_order_id=broker_order_id,
                 details_res=details_res,
             )
+        # #144: broker-side position closes have no signal of ours, so the
+        # per-signal pass above can never see them; the account deal list can.
+        # The scan floor is the oldest ledger lot still holding quantity: a
+        # close can only belong to a position the ledger still holds, so flat
+        # history must not widen the scan. The flat 7-day window this replaced
+        # let a close older than a week - a daemon down that long, or a
+        # position held for months - keep the ledger permanently mismatched
+        # (the 2026-11-24 soak's stale EURUSD lot).
+        open_lots = await asyncio.to_thread(
+            list_live_account_open_position_lots, self.account_config_id
+        )
+        recovered += await self._reconcile_broker_side_closes(
+            not_before_ms=self._oldest_open_exposure_ms(open_lots),
+            open_lots=open_lots,
+        )
         return recovered
+
+    @staticmethod
+    def _oldest_open_exposure_ms(open_lots: list[dict[str, Any]]) -> int | None:
+        """The oldest open ledger lot's timestamp in ms, or ``None``."""
+        timestamps = [
+            timestamp
+            for timestamp in (_lot_timestamp_ms(lot) for lot in open_lots)
+            if timestamp is not None
+        ]
+        return min(timestamps) if timestamps else None
 
     def _parse_signal_uuid(self, signal_id: str) -> UUID | None:
         try:
@@ -2053,9 +3766,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
     async def _persisted_exit_position_id(self, signal_id: str) -> int | None:
         metadata = await asyncio.to_thread(get_live_signal_metadata, signal_id)
-        if not metadata:
-            return None
-        if str(metadata.get("risk_sizing_mode") or "") != EXIT_ONLY_RISK_SIZING_MODE:
+        if not metadata or not is_exit_only_signal_metadata(metadata):
             return None
         return self._requested_exit_position_id(metadata)
 
@@ -2079,6 +3790,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             )
             return None
         self._order_id_to_signal_id[int(broker_order_id)] = signal_id
+        if position_id is not None:
+            # The close's broker order id is known now: fills on the position
+            # can attribute to this exit signal, so the pending mark has done
+            # its job (an unknown-outcome submit may have left it behind).
+            self._clear_pending_close_mark(position_id, signal_id)
         return broker_order_id
 
     async def _fetch_reconciliation_order_details(
@@ -2188,10 +3904,17 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             actual_price=self._resolve_execution_price(order=order, deal=deal),
             actual_price_observed=self._execution_price_presence(order=order, deal=deal),
             filled_qty=filled_qty,
-            commission=_deal_commission(deal),
+            commission=_deal_commission(
+                deal,
+                # ``getattr``: tests build partial adapters via ``__new__`` without
+                # ``__init__``; a missing set only means the ERROR is not deduped.
+                rebate_logged=getattr(self, "_rebate_logged_deal_ids", None),
+            ),
             timestamp=_to_datetime_from_ms(timestamp_ms),
             broker_order_id=broker_order_id,
-            dedupe_key=f"ctrader:deal:{deal_id}",
+            dedupe_key=ledger_writer.ctrader_deal_dedupe_key(deal_id),
+            order_type=self._order_type_name(order),
+            requested_qty=self._requested_order_qty(order, deal_symbol),
             # The deal id is positive here - this path returns early when `deal_id <= 0` - so the
             # stored value is the broker's real id, not a sentinel.
             broker_fill_id=_deal_id_or_none(deal),
@@ -2224,25 +3947,28 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # smaller volume and has since been amended upward would never grow here - and a deal
             # skipped by the stream's cumulative cap (out-of-order delivery) is healed here
             # because the order's *final* cumulative leaves room for it.
-            cumulative_qty = 0.0
-            cumulative_volume = self._resolve_order_cumulative_volume(details_order)
-            if cumulative_volume > 0:
-                deal_symbol = self._reconciled_deal_symbol(
+            stated_volume = self._stated_order_cumulative_volume(details_order)
+            deal_symbol = (
+                self._reconciled_deal_symbol(
                     deal, broker_order_id=broker_order_id, order=details_order
                 )
-                if deal_symbol is not None:
-                    cumulative_qty = _broker_volume_to_qty(
-                        cumulative_volume, self._scale_for(deal_symbol).volume_per_qty
-                    )
-            if cumulative_qty > 0:
-                persisted = (
-                    await asyncio.to_thread(
-                        save_live_execution_up_to_cumulative, execution, cumulative_qty
-                    )
-                    > 0.0
+                if stated_volume is not None
+                and math.isfinite(stated_volume)
+                and stated_volume > 0
+                else None
+            )
+            cumulative_qty = self._cumulative_qty_for_write(stated_volume, deal_symbol)
+            persisted = (
+                await ledger_writer.record_fill(
+                    execution,
+                    cumulative_filled_qty=cumulative_qty,
+                    save_live_execution=save_live_execution,
+                    save_live_execution_up_to_cumulative=(
+                        save_live_execution_up_to_cumulative
+                    ),
+                    account_id=self.account_config_id,
                 )
-            else:
-                persisted = await asyncio.to_thread(save_live_execution, execution)
+            ).stored
             if persisted:
                 recovered += 1
                 logger.info(
@@ -2267,13 +3993,18 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         self._connected = False
         self._connected_event.clear()
         self._already_logged_in_notified = False
+        self._clear_session_rotation_state()
         self._symbol_name_to_id.clear()
         self._order_id_to_signal_id.clear()
+        self._pending_close_positions.clear()
         self._position_ids_by_symbol.clear()
+        self._position_volumes.clear()
+        self._position_orders_cache.clear()
         # #80: props and order-symbol mappings are session state — a
         # reconnect must re-fetch broker props, never trade on stale scales,
         # and the order map must not grow unboundedly across sessions.
         self._symbol_props.clear()
+        self._symbol_leverage_ids.clear()
         self._symbol_assets.clear()
         self._deposit_asset_id = None
         self._asset_names.clear()
@@ -2281,11 +4012,29 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             self._asset_names_task.cancel()
             self._asset_names_task = None
         self._order_id_to_symbol.clear()
+        # The queue swap and clears below discard unprocessed execution
+        # events, stored unresolved events and any pending reconcile wake;
+        # if any existed, flag broker reconciliation so the next listener
+        # run reconciles the gap instead of losing the fills silently.
+        had_pending_execution_work = (
+            not self._execution_queue.empty()
+            or bool(self._unresolved_execution_events)
+        )
         self._execution_queue = asyncio.Queue(maxsize=5000)
         self._execution_retry_counts.clear()
         self._unresolved_execution_events.clear()
+        if had_pending_execution_work:
+            self._reconciliation_required = True
+            self._reconciliation_retry_at = 0.0
+        self._budget_free_fill_event_ids.clear()
         self._terminal_auth_failure_reason = ""
         self._terminal_auth_failure_code = ""
+        # A deliberate disconnect leaves the same in-flight requests pending
+        # as a transport loss: fail them now instead of letting each caller
+        # wait out its response timeout. ``_on_disconnected`` cannot cover
+        # this path - ``self._client`` is already None here, so its
+        # identity check returns early.
+        self._fail_in_flight_requests(client)
 
         if client is None:
             return
@@ -2324,6 +4073,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # the broker sees an order, so a failure here is marked and the caller
         # can safely retry instead of treating the outcome as unknown. The
         # `_submit_new_order_request` call below is deliberately outside.
+        close_position_id: int | None = None
         with order_not_submitted():
             self._raise_if_terminal_auth_failed()
             signal_id = str(signal.id)
@@ -2373,7 +4123,57 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 str((signal.metadata or {}).get("risk_sizing_mode") or "")
                 == EXIT_ONLY_RISK_SIZING_MODE
             )
-            self._resolve_order_volume(signal)
+            # Resolve the broker volume ONCE, here, from the binding qty, and
+            # hand this value to the request builders below. They must not
+            # resolve again: submit_order awaits several times after this
+            # point, and a resolution that reads the scale fresh could size
+            # the wire request off a scale that moved in the meantime - a
+            # volume the persisted qty below no longer describes.
+            order_volume = self._resolve_order_volume(signal)
+            # Persist the quantity the broker is actually asked for, not the
+            # unrounded risk-sized one: the volume grid floor can drop a
+            # sub-step remainder the broker can never work, and a persisted
+            # requested qty larger than the fill reads as a working-order
+            # expectation forever in broker reconciliation. Normalizing from
+            # the volume resolved above keeps the persisted qty and the wire
+            # request on one number.
+            scale = self._scale_for(signal.symbol)
+            submitted_qty = _broker_volume_to_qty(order_volume, scale.volume_per_qty)
+            # Only the lot-grid noise band (<= 1e-6 of a step, see
+            # floor_qty_to_step/_qty_to_broker_volume) may push the normalized
+            # qty an ulp above the binding qty; anything more means volume
+            # resolution rounded up. The allowance is absolute qty units
+            # scaled to the grid step - a relative tolerance would hide a
+            # small overshoot on a large qty. The band tracks the shared
+            # lot-grid floor's own noise constant (2x for float margin) so
+            # the two cannot drift apart.
+            step_qty = float(max(int(scale.step_volume), 1)) / float(
+                scale.volume_per_qty
+            )
+            if submitted_qty > qty_value and not math.isclose(
+                submitted_qty,
+                qty_value,
+                rel_tol=0.0,
+                abs_tol=2.0 * float(STEP_NOISE) * step_qty,
+            ):
+                # Volume resolution floors, so this can only happen if a
+                # future change rounds up: persisting an oversized qty would
+                # both place an oversized order and hide the excess from
+                # reconciliation. Fail closed instead.
+                raise ValueError(
+                    f"cTrader normalized qty {submitted_qty!r} exceeds the "
+                    f"binding qty {qty_value!r} for {signal.symbol}; refusing "
+                    "to submit an order larger than the risk-sized quantity."
+                )
+            signal = signal.model_copy(
+                update={
+                    "metadata": {
+                        **(signal.metadata or {}),
+                        "qty": submitted_qty,
+                        "explicit_qty": submitted_qty,
+                    }
+                }
+            )
             signal = signal.model_copy(
                 update={
                     "metadata": {
@@ -2383,6 +4183,24 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     }
                 }
             )
+            # The ONE deliberate re-resolution: the signal's input CHANGED
+            # since the call above - its qty is now the volume-grid quantity
+            # the broker can work, not the binding qty - so resolving again is
+            # not a duplicate, it is the guard that the persisted quantity
+            # still resolves to the volume we are about to send. The float
+            # round-trip (volume -> qty -> volume) stays far inside the
+            # lot-grid floor's 1e-6-unit noise band for every volume a broker
+            # int32 can express (~5e-7 units at INT32_MAX), so an exact int
+            # compare cannot false-positive.
+            reresolved_volume = self._resolve_order_volume(signal)
+            if reresolved_volume != order_volume:
+                raise RuntimeError(
+                    "cTrader volume resolution is not idempotent under qty "
+                    f"normalization for {signal.symbol}: resolved "
+                    f"{order_volume} from the binding qty but "
+                    f"{reresolved_volume} from the normalized qty; "
+                    "refusing to submit."
+                )
             persisted_timestamp = await asyncio.to_thread(
                 get_live_signal_timestamp, signal_id
             )
@@ -2407,6 +4225,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 position_id = self._position_id_for_exit(
                     signal.symbol, requested_position_id
                 )
+                close_position_id = position_id
+                # Records which broker position this close addresses. There is
+                # deliberately no re-resolution here: _resolve_order_volume reads
+                # neither position_id nor any other exit metadata, so this key
+                # cannot change the volume - the volume resolved above stays the
+                # one to send. If the resolver ever starts reading position or
+                # exit metadata, the re-resolution must come back with it.
                 signal = signal.model_copy(
                     update={
                         "metadata": {
@@ -2415,25 +4240,65 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                         }
                     }
                 )
-                self._resolve_order_volume(signal)
+
+            # Build the broker request BEFORE persisting: a refusal here
+            # (unknown symbol, missing SL/TP) must not leave a live_signals
+            # row that reads as "an order may exist" and routes retries into
+            # the persisted-signal recovery path.
+            symbol_id = await self._resolve_symbol_id(signal.symbol)
+            # #146: the request builders used to re-resolve the volume, which
+            # re-ran the "scale changed since sizing" check after these awaits -
+            # so a symbol scale that moved in this window (a reconnect's props
+            # refresh inside ``_resolve_symbol_id``) refused the submit. The
+            # volume is now resolved once and passed down, so the check is
+            # re-run here instead, against the scale as it stands right before
+            # the request is built and before anything is persisted.
+            self._verify_sizing_scale(
+                symbol=signal.symbol,
+                metadata=signal.metadata or {},
+                scale=self._scale_for(signal.symbol),
+            )
+            if exit_only:
+                if position_id is None:
+                    raise RuntimeError("cTrader exit-only position id was not resolved.")
+                request = self._build_close_position_request(
+                    position_id=position_id,
+                    volume=order_volume,
+                )
+            else:
+                request = self._build_new_order_request(
+                    signal, symbol_id=symbol_id, volume=order_volume
+                )
 
             canonical_signal_id, created = await asyncio.to_thread(
                 save_live_signal, signal
             )
             if not created:
                 return await self._recover_duplicate_signal_order_id(canonical_signal_id)
-
-            symbol_id = await self._resolve_symbol_id(signal.symbol)
-            if exit_only:
-                if position_id is None:
-                    raise RuntimeError("cTrader exit-only position id was not resolved.")
-                request = self._build_close_position_request(
-                    position_id=position_id,
-                    volume=self._resolve_order_volume(signal),
-                )
-            else:
-                request = self._build_new_order_request(signal, symbol_id=symbol_id)
-        response = await self._submit_new_order_request(request)
+        # #134: bracket the broker call with the order-timing stamps, persisted
+        # with the order id once the broker answers.
+        submitted_at = datetime.now(timezone.utc)
+        if close_position_id is not None:
+            # A ClosePositionReq carries no clientOrderId of ours: until the
+            # broker order id is known, a fill on this position can only be
+            # retained for reconciliation, not attributed - mark the position
+            # so the listener does not book our own exit as a broker-side
+            # close. The mark is per signal so a second concurrent close on
+            # the same position keeps its own guard, and is lifted once this
+            # submit's ownership is recorded below, or expires on its own
+            # after an unknown-outcome submit.
+            self._pending_close_positions.setdefault(close_position_id, {})[
+                canonical_signal_id
+            ] = time.monotonic()
+        try:
+            response = await self._submit_new_order_request(request)
+        except BrokerOrderRejectedError:
+            # A definitive refusal created no order: nothing can fill, so the
+            # pending mark has nothing left to cover.
+            if close_position_id is not None:
+                self._clear_pending_close_mark(close_position_id, canonical_signal_id)
+            raise
+        acknowledged_at = datetime.now(timezone.utc)
 
         order_id = self._extract_order_id_from_payload(response)
         if order_id is None:
@@ -2446,14 +4311,27 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 "cannot be tracked or retried safely."
             )
         broker_order_id = str(order_id)
-        persisted = await asyncio.to_thread(
-            set_live_signal_broker_order_id, canonical_signal_id, broker_order_id
-        )
-        if not persisted:
-            raise RuntimeError("Failed to persist cTrader broker order id.")
+        # Ownership is registered BEFORE the persist await: a fill event the
+        # listener processes while the DB write is in flight still resolves to
+        # this signal. A persist failure rolls the registration back; the
+        # pending mark stays so fills keep being retained until reconciliation
+        # recovers the broker order id.
         self._order_id_to_signal_id[order_id] = canonical_signal_id
         # #80: remember the symbol for order-only fills (no symbolId).
         self._order_id_to_symbol[order_id] = str(signal.symbol).strip().upper()
+        persisted = await asyncio.to_thread(
+            set_live_signal_broker_order_id,
+            canonical_signal_id,
+            broker_order_id,
+            submitted_at=submitted_at,
+            acknowledged_at=acknowledged_at,
+        )
+        if not persisted:
+            self._order_id_to_signal_id.pop(order_id, None)
+            self._order_id_to_symbol.pop(order_id, None)
+            raise RuntimeError("Failed to persist cTrader broker order id.")
+        if close_position_id is not None:
+            self._clear_pending_close_mark(close_position_id, canonical_signal_id)
 
         logger.info(
             "Submitted cTrader live order",
@@ -2491,6 +4369,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if not persisted:
             raise RuntimeError(unpersisted_error)
         self._order_id_to_signal_id[int(recovered_order_id)] = signal_id
+        if position_id is not None:
+            self._clear_pending_close_mark(position_id, signal_id)
         return recovered_order_id
 
     async def _recover_duplicate_signal_order_id(self, canonical_signal_id: str) -> str:
@@ -2504,6 +4384,12 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     "Persisted cTrader broker order id is invalid; refusing duplicate submission."
                 )
             self._order_id_to_signal_id[normalized_order_id] = canonical_signal_id
+            position_id = await self._persisted_exit_position_id(canonical_signal_id)
+            if position_id is not None:
+                # The close's broker order id is already known, so a pending
+                # mark this exit left on its position has done its job (same
+                # lift as the order-id recovery paths).
+                self._clear_pending_close_mark(position_id, canonical_signal_id)
             return str(normalized_order_id)
         canonical_timestamp = await asyncio.to_thread(
             get_live_signal_timestamp, canonical_signal_id
@@ -2520,7 +4406,12 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             ),
         )
 
-    async def _resolve_symbol_id(self, symbol: str) -> int | None:
+    async def _resolve_symbol_id(self, symbol: str) -> int:
+        """Resolve a symbol to its broker id, raising when it is unknown.
+
+        The return is declared ``int``, never ``int | None``: both lookup
+        misses raise, so a ``None`` return would be unrepresentable.
+        """
         symbol_id = self._symbol_name_to_id.get(symbol.upper())
         if symbol_id is None:
             await self._authenticate()
@@ -2533,6 +4424,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         return symbol_id
 
     def _build_close_position_request(self, *, position_id: int, volume: int) -> Any:
+        """Build the position-addressed close for an already-resolved *volume*.
+
+        ``submit_order`` resolves the volume exactly once and passes it here,
+        exactly as it does for the entry request.
+        """
         if self._ProtoOAClosePositionReq is None:
             raise RuntimeError("cTrader close-position request type is unavailable.")
         if isinstance(position_id, bool):
@@ -2545,17 +4441,30 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             isinstance(position_id, float) and position_id != position_id_value
         ):
             raise ValueError("cTrader close position id must be positive integer.")
-        volume_value = coerce_positive_live_qty(volume, field_name="cTrader close volume")
-        broker_volume = int(round(volume_value))
-        if broker_volume <= 0:
-            raise ValueError("cTrader close volume must be a positive integer.")
+        broker_volume = _validate_broker_volume(
+            volume, field_name="cTrader close volume"
+        )
         request = self._ProtoOAClosePositionReq()
         request.ctidTraderAccountId = self.ctid_trader_account_id
         request.positionId = position_id_value
         request.volume = broker_volume
         return request
 
-    def _build_new_order_request(self, signal: LiveSignal, *, symbol_id: int) -> Any:
+    def _build_new_order_request(
+        self, signal: LiveSignal, *, symbol_id: int, volume: int
+    ) -> Any:
+        """Build the entry request for an already-resolved broker *volume*.
+
+        ``submit_order`` resolves the volume exactly once (from the binding
+        qty, then guards the normalized one) and passes it in: the request must
+        carry that volume, not a fresh resolution against a scale that may have
+        moved across the submit's awaits.
+
+        ``volume`` is therefore required and must never gain a default that
+        resolves it here - that would reintroduce exactly the divergence the
+        single resolution removed, and the resolver-call-count spy tests are
+        what catch it.
+        """
         if signal.action not in {"buy", "sell"}:
             raise ValueError(f"Unsupported signal action: {signal.action}")
         metadata = signal.metadata or {}
@@ -2570,13 +4479,21 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         request.tradeSide = (
             self._ProtoOATradeSide.BUY if signal.action == "buy" else self._ProtoOATradeSide.SELL
         )
-        request.volume = self._resolve_order_volume(signal)
+        # The volume no longer arrives validated from the resolver, so validate
+        # it here, on the same contract the close request uses: whole broker
+        # volume units or nothing.
+        request.volume = _validate_broker_volume(
+            volume, field_name="cTrader new-order volume"
+        )
         request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
         request.clientOrderId = str(signal.id)
-        stop_loss = _first_metadata_float(
-            metadata, ("stop_loss", "sl_price", "stop_price", "resolved_stop_loss")
-        )
-        take_profit = _first_metadata_float(metadata, ("take_profit", "tp_price"))
+        # One allowlist and one resolver for both levels (G19). Money parsing
+        # is the only mode (maintainer decision 2026-11-29): a boolean level
+        # refuses here instead of reaching the broker as the price 1.0, and a
+        # non-finite or non-positive level is still refused in
+        # _resolve_relative_sl_tp, after the missing-level guard below.
+        stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+        take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
         unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
         if stop_loss is None or (take_profit is None and not unbounded_tp):
             missing = [
@@ -2593,12 +4510,17 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             signal, stop_loss, take_profit
         )
         request.relativeStopLoss = relative_stop
-        request.relativeTakeProfit = relative_take
+        if relative_take is not None and relative_take > 0:
+            # proto2 optional int64: assigning 0 would make the field PRESENT
+            # and the broker validates a present relativeTakeProfit as > 0
+            # ("SL/TP have to be positive"). "No take profit" means the field
+            # is absent, so it is only ever assigned a positive distance.
+            request.relativeTakeProfit = relative_take
         return request
 
     def _resolve_relative_sl_tp(
         self, signal: LiveSignal, stop_loss: float, take_profit: float | None
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int | None]:
         """Convert absolute SL/TP prices into cTrader relative units.
 
         Per the cTrader Open API docs, ProtoOANewOrderReq's absolute
@@ -2614,8 +4536,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         to the symbol grid of ``10 ** (5 - price_digits)`` units (1 when the symbol
         is finer than 5 digits), i.e. toward the entry, so the real risk never
         exceeds the sized risk (docs/live-risk-consistency.md). A take-profit under
-        one tick is sent as one tick (0 would mean "no TP"); a stop-loss under one
-        tick is refused, because widening it would exceed the sized risk.
+        one tick is sent as one tick; a stop-loss under one tick is refused,
+        because widening it would exceed the sized risk.
+
+        Returns ``(relative_stop, relative_take)`` where ``relative_take`` is
+        ``None`` for the explicit unbounded-TP policy: the caller must leave
+        ``relativeTakeProfit`` unset on the wire, because a present zero is a
+        broker rejection, not "no take profit".
         """
         reference_price = float(signal.theoretical_price)
         if not math.isfinite(reference_price) or reference_price <= 0:
@@ -2645,9 +4572,10 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 f"reference={reference_price!r}; refusing to submit."
             )
         if take_profit is None:
-            # C1: explicit unbounded policy — stop-only order. cTrader treats
-            # a zero relativeTakeProfit as "no take profit".
-            return (distance(stop_loss, is_stop=True), 0)
+            # C1: explicit unbounded policy — stop-only order. cTrader has no
+            # "no take profit" value for a present field: the field must be
+            # left unset entirely (None here -> the caller never assigns it).
+            return (distance(stop_loss, is_stop=True), None)
         take_outward = take_profit - reference_price if buy else reference_price - take_profit
         if take_outward <= 0:
             raise ValueError(
@@ -2663,11 +4591,272 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         except CTraderApiError as exc:
             self._raise_terminal_auth_from_api_error(exc)
             raise
-        if isinstance(response, self._ProtoOAOrderErrorEvent):
-            raise RuntimeError(
-                f"Order rejected ({response.errorCode}): {response.description or 'no description'}"
-            )
+        self._raise_for_refused_submit_response(response, request)
         return response
+
+    @staticmethod
+    def _classify_and_raise_refusal(
+        message: str, *, error_code: str, definitive: bool
+    ) -> None:
+        """A refusal is ``BrokerOrderRejectedError`` only when definitive."""
+        if not definitive:
+            raise RuntimeError(message)
+        raise BrokerOrderRejectedError(message, error_code=error_code)
+
+    def _raise_for_refused_submit_response(self, response: Any, request: Any) -> None:
+        """Raise for a correlated refusal payload; return for anything else.
+
+        cTrader answers a refused NewOrderReq/ClosePositionReq either with a
+        ProtoOAOrderErrorEvent or with a ProtoOAExecutionEvent whose
+        executionType is ORDER_REJECTED; both are matched to THIS request by
+        clientMsgId. Timeouts and transport failures never reach here: the
+        request may have landed, so they stay ordinary exceptions (unknown
+        outcome).
+        """
+        if self._ProtoOAOrderErrorEvent is not None and isinstance(
+            response, self._ProtoOAOrderErrorEvent
+        ):
+            # Only an error event with no broker order id is a clean refusal:
+            # a non-zero orderId means the broker created an order record, and
+            # for a new-order request a non-zero positionId is not provably
+            # pre-position either. A close request echoes positionId, so only
+            # its orderId decides.
+            order_id = _present_proto_field_fail_closed(response, "orderId")
+            position_id = _present_proto_field_fail_closed(response, "positionId")
+            definitive_refusal = order_id in (None, 0) and (
+                self._is_close_position_request(request)
+                or position_id in (None, 0)
+            )
+            message = (
+                f"Order rejected ({getattr(response, 'errorCode', '') or ''}): "
+                f"{getattr(response, 'description', '') or 'no description'}"
+            )
+            self._classify_and_raise_refusal(
+                message,
+                error_code=str(getattr(response, "errorCode", "") or ""),
+                definitive=definitive_refusal,
+            )
+        # Only ProtoOAExecutionEvent carries ``executionType`` in the proto
+        # schema, so this attribute sniff is a fallback for an unloaded class,
+        # not a general detector: ``executionType`` alone decides (requiring
+        # more attributes would let a partially-populated event bypass
+        # classification and pass as submitted), and an unclassifiable event
+        # must fail closed below, never pass.
+        is_execution_event = (
+            isinstance(response, self._ProtoOAExecutionEvent)
+            if self._ProtoOAExecutionEvent is not None
+            else getattr(response, "executionType", None) is not None
+        )
+        if is_execution_event:
+            rejection, unclassifiable = self._execution_event_rejection(response)
+            if unclassifiable:
+                # The event's type cannot be classified (proto types not fully
+                # loaded, or an unreadable executionType): it may be the
+                # ORDER_REJECTED refusal this path exists to catch, so it must
+                # not fall through and be reported as a submitted order.
+                # Removing this raise reopens #428.
+                raise RuntimeError(
+                    "cTrader order response was an execution event whose "
+                    "executionType could not be classified; the outcome is "
+                    "unknown and must be reconciled."
+                )
+            if rejection is not None:
+                # Unlike the OrderErrorEvent above, the event typically still
+                # carries an `order` object with a broker-assigned orderId, so
+                # the orderId cannot decide: definiteness comes from the
+                # order's terminal status and the absence of any created
+                # state instead. Only ORDER_REJECTED can be definitive here -
+                # ORDER_CANCEL_REJECTED describes a refused cancel, which the
+                # state checks were not built to prove, so it stays an
+                # unknown outcome.
+                error_code = str(getattr(response, "errorCode", "") or "")
+                message = (
+                    f"Order rejected ({error_code or rejection}): "
+                    f"{getattr(response, 'description', '') or 'no description'}"
+                )
+                self._classify_and_raise_refusal(
+                    message,
+                    error_code=error_code,
+                    definitive=(
+                        rejection == "ORDER_REJECTED"
+                        and self._execution_rejection_is_definitive(
+                            response, request
+                        )
+                    ),
+                )
+
+    def _is_close_position_request(self, request: Any) -> bool:
+        """Whether the request is a ClosePositionReq.
+
+        ``_ProtoOAClosePositionReq`` is loaded with the other proto types
+        before any submit; if it were missing this returns False and a close
+        rejection is evaluated as a new-order one - with the position echo
+        that stays unknown, i.e. fail-closed.
+        """
+        return (
+            self._ProtoOAClosePositionReq is not None
+            and isinstance(request, self._ProtoOAClosePositionReq)
+        )
+
+    @staticmethod
+    def _execution_type_members(enum: Any) -> list[tuple[str, int]]:
+        """``(name, number)`` pairs for an execution-type enum or test double.
+
+        The real ``ProtoOAExecutionType`` is an ``EnumTypeWrapper`` with a
+        ``DESCRIPTOR`` (a protobuf-version-dependent shape); test doubles
+        are plain namespaces, where ``dir`` yields the members. Anything
+        unreadable falls through to ``dir`` and ultimately fails closed to
+        an empty list, which makes the caller treat the event as
+        unclassifiable - never a pass.
+        """
+        try:
+            descriptor = getattr(enum, "DESCRIPTOR", None)
+            values = getattr(descriptor, "values_by_name", None)
+            if values is not None:
+                try:
+                    return [
+                        (name, int(member.number))
+                        for name, member in values.items()
+                    ]
+                except Exception:  # except-kind: money-decision  # noqa: S110 - fall through to the dir-based extraction
+                    pass
+        except Exception:  # except-kind: money-decision  # noqa: S110 - fall through to dir()
+            pass
+        members: list[tuple[str, int]] = []
+        for name in dir(enum):
+            if name.startswith("_"):
+                continue
+            try:
+                members.append((name, int(getattr(enum, name))))
+            except Exception:  # except-kind: money-decision
+                continue
+        return members
+
+    def _execution_event_rejection(self, event: Any) -> tuple[str | None, bool]:
+        """Classify an execution event's ``executionType``.
+
+        Returns ``(rejection_name, False)`` for a rejection, ``(None, False)``
+        for a classified non-rejection and ``(None, True)`` when the type
+        cannot be classified. A rejection is a member of
+        ``_REJECTION_EXECUTION_TYPES`` - ``ORDER_REJECTED`` (the operation
+        itself was refused) and ``ORDER_CANCEL_REJECTED`` (a cancel was
+        refused); the proto defines no amend-specific rejection, so a refused
+        ``ProtoOAAmendPositionSLTPReq`` or ``ProtoOAAmendOrderReq`` surfaces
+        as one of them (#439). The sets are explicit, not name-derived: a
+        member in neither fails closed to unclassifiable, so a future
+        rejection type cannot pass as success even if it is miscatalogued.
+
+        ``(None, True)`` - the unclassifiable outcome - covers proto types
+        not fully loaded, an ``executionType`` whose presence cannot be
+        proven, an unreadable value, and a value that is not a member of the
+        loaded enum at all: the caller must treat it as an unknown outcome,
+        never as a success.
+        """
+        enum = getattr(self, "_ProtoOAExecutionType", None)
+        if enum is None:
+            return None, True
+        # Presence decides before the value is ever read. For a required
+        # proto2 enum, ``HasField`` False means the field was never sent -
+        # either an unset message or a value protobuf moved to the unknown
+        # fields because this build cannot name it. A future member reads
+        # back as the ORDER_ACCEPTED default, so reading the attribute alone
+        # would pass a refusal as success (#439).
+        try:
+            raw_type = _present_proto_field_fail_closed(event, "executionType")
+        except Exception:  # except-kind: money-decision
+            return None, True
+        if raw_type is None or raw_type is _PRESENT_BUT_UNKNOWN:
+            return None, True
+        try:
+            value = int(raw_type)
+        except Exception:  # except-kind: money-decision
+            # Any unreadable type is "unclassifiable", never a pass: the
+            # caller must not let the event through as success.
+            return None, True
+        cached = getattr(self, "_execution_type_members_cache", None)
+        if cached is not None and cached[0] is enum:
+            members = cached[1]
+        else:
+            members = self._execution_type_members(enum)
+            self._execution_type_members_cache = (enum, members)
+        if not members:
+            logger.warning(
+                "cTrader ProtoOAExecutionType member extraction returned "
+                "nothing; every execution event will fail closed as "
+                "unclassifiable until the enum shape is understood."
+            )
+            return None, True
+        known = {number for _, number in members}
+        if value not in known:
+            return None, True
+        matched = {name for name, number in members if number == value}
+        # Membership in the explicit sets decides: a rejection name wins
+        # over a non-rejection alias on the same number. The non-rejection
+        # side is a SUBSET check, not an intersection - every name the value
+        # resolves to must be a known non-rejection, so an alias pair like
+        # {ORDER_FILLED, SOME_FUTURE_TYPE} fails closed instead of passing.
+        rejections = matched & _REJECTION_EXECUTION_TYPES
+        if rejections:
+            return min(rejections), False
+        if matched <= _NON_REJECTION_EXECUTION_TYPES:
+            return None, False
+        return None, True
+
+    def _execution_rejection_is_definitive(self, event: Any, request: Any) -> bool:
+        """Whether an ORDER_REJECTED execution event proves nothing was opened.
+
+        Safe means two things: the order can never execute, and no state was
+        created. The event's ``order`` must report ``ORDER_STATUS_REJECTED``
+        (terminal - a rejected order does not fill later), no ``deal`` may be
+        attached (a deal is an execution record, so its presence means an
+        execution may exist), and a new-order request must not carry a
+        ``position`` (a created position is exactly the state a rejection
+        must not have produced). A close request echoes the still-open
+        position it failed to close, so position does not decide there -
+        the same rule the OrderErrorEvent path applies to ``positionId``.
+        Unanswerable field presence fails closed to "unknown".
+
+        Invariant: EVERY presence check in this method goes through
+        ``_present_proto_field_fail_closed`` and every attached-message check
+        stays an ``is not None`` identity test - presence comes only from
+        ``HasField`` (via the fail-closed wrapper); truthiness is not a
+        presence test (a protobuf sub-message's truthiness says nothing about
+        ``HasField``, and test doubles differ), so it must never decide
+        whether a deal/position is attached.
+        """
+        order = _present_proto_field_fail_closed(event, "order")
+        if order is _PRESENT_BUT_UNKNOWN or order is None:
+            return False
+        status_enum = getattr(self, "_ProtoOAOrderStatus", None)
+        rejected_status = (
+            getattr(status_enum, "ORDER_STATUS_REJECTED", None)
+            if status_enum is not None
+            else None
+        )
+        order_status = getattr(order, "orderStatus", None)
+        if order_status is None or rejected_status is None:
+            return False
+        try:
+            if int(order_status) != int(rejected_status):
+                return False
+        except (TypeError, ValueError):
+            return False
+        # ``is not None``, never truthiness: presence comes from ``HasField``
+        # via the fail-closed wrapper, truthiness is not a presence test, and
+        # an attached-but-empty deal is still an execution record whose
+        # presence cannot be proven harmless.
+        if _present_proto_field_fail_closed(event, "deal") is not None:
+            return False
+        position = _present_proto_field_fail_closed(event, "position")
+        if position is _PRESENT_BUT_UNKNOWN:
+            return False
+        if self._is_close_position_request(request):
+            return True
+        # For a new order ANY attached position - even one whose positionId
+        # reads as unset; presence comes from ``HasField`` so this must stay
+        # an identity check, not truthiness - is state the rejection must
+        # not have produced.
+        return position is None
 
     def _handle_spot_event(self, payload: Any) -> None:
         """Feed a spot event to the pending :meth:`get_quote` for its symbol."""
@@ -2726,7 +4915,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         request.symbolId.append(int(symbol_id))
         try:
             await self._send_request_with_refresh_retry(request, timeout_seconds=10)
-        except Exception as exc:
+        except Exception as exc:  # except-kind: loop-survival
             logger.warning(
                 "cTrader spot unsubscribe failed",
                 extra={
@@ -2781,6 +4970,106 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             finally:
                 self._spot_waiters.pop(symbol_id, None)
                 await self._unsubscribe_spot(symbol_id)
+
+    def supports_market_data_timeframe(self, timeframe: str) -> bool:
+        """Whether :meth:`get_market_data` can serve ``timeframe``.
+
+        Only canonical deployment spellings count: the per-broker gates
+        compare the raw timeframe string, so an alias like ``60min`` must
+        not pass here and then fail there (or vice versa).
+        ``get_market_data`` itself accepts the aliases.
+        """
+        normalized = str(timeframe or "").strip().lower()
+        return normalized in CTRADER_MARKET_DATA_TIMEFRAMES
+
+    async def get_market_data(
+        self,
+        symbol: str,
+        *,
+        timeframe: str,
+        limit: int = 200,
+    ) -> pd.DataFrame:
+        """Recent closed trendbars for ``symbol`` on ``timeframe``.
+
+        Fetches ``ProtoOAGetTrendbarsReq`` history and decodes the
+        delta-encoded ``ProtoOATrendbar`` rows into the same OHLCV frame
+        shape the Alpaca adapter returns (``timestamp`` tz-aware UTC,
+        ascending, ``tail(limit)``). The still-forming bar is excluded: a
+        bar counts only once ``open + period <= now``, so no consumer can
+        read a close that has not happened yet.
+
+        Raises ``ValueError`` on an unsupported timeframe, an unknown
+        symbol, an unusable bar or an empty result — a workflow that cannot
+        see its bars must not guess at them.
+        """
+        self._raise_if_terminal_auth_failed()
+        normalized = str(symbol or "").strip().upper()
+        if not normalized:
+            raise ValueError("symbol is required for cTrader market data")
+        period_name = _trendbar_period_for_timeframe(timeframe)
+        if period_name is None:
+            raise ValueError(
+                f"cTrader cannot serve {timeframe!r} market data "
+                f"(supported: {', '.join(sorted(CTRADER_MARKET_DATA_TIMEFRAMES))})"
+            )
+        period_seconds = _TRENDBAR_PERIOD_SECONDS[period_name]
+        if (
+            self._ProtoOAGetTrendbarsReq is None
+            or self._ProtoOAGetTrendbarsRes is None
+            or self._ProtoOATrendbarPeriod is None
+        ):
+            raise RuntimeError("cTrader trendbar message types are not loaded")
+        if not self._connected or not self._authenticated:
+            await self.connect()
+        self._raise_if_terminal_auth_failed()
+        symbol_id = await self._resolve_symbol_id(normalized)
+        scale = self._scale_for(normalized)
+        bounded_limit = max(1, min(int(limit), 1000))
+        now = _utc_now()
+        # The window is wider than count*period on purpose: weekends and
+        # session gaps mean `count` calendar periods hold fewer bars, and a
+        # too-narrow window would silently truncate the history a strategy's
+        # indicator warm-up needs.
+        window_seconds = period_seconds * bounded_limit * 3
+        request = self._ProtoOAGetTrendbarsReq()
+        request.ctidTraderAccountId = self.ctid_trader_account_id
+        request.symbolId = int(symbol_id)
+        request.period = getattr(self._ProtoOATrendbarPeriod, period_name)
+        request.count = bounded_limit
+        request.fromTimestamp = int((now - timedelta(seconds=window_seconds)).timestamp() * 1000)
+        request.toTimestamp = int(now.timestamp() * 1000)
+        try:
+            response = await self._send_request_with_refresh_retry(
+                request, timeout_seconds=20
+            )
+        except CTraderApiError as exc:
+            self._raise_terminal_auth_from_api_error(exc)
+            raise
+        if not isinstance(response, self._ProtoOAGetTrendbarsRes):
+            raise RuntimeError(
+                f"Unexpected cTrader trendbars response: {type(response).__name__}"
+            )
+        rows = decode_trendbars_response(
+            response, symbol=normalized, price_digits=scale.price_digits
+        )
+        frame = pd.DataFrame(rows)
+        if frame.empty:
+            raise ValueError(
+                f"cTrader returned no {timeframe} trendbars for {normalized}"
+            )
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+        # Closed-bar detection: the bar whose period has not fully elapsed is
+        # still forming and must not reach a consumer as if it were closed.
+        closed = frame[
+            frame["timestamp"] + pd.to_timedelta(period_seconds, unit="s") <= now
+        ]
+        frame = closed.tail(bounded_limit).reset_index(drop=True)
+        if frame.empty:
+            raise ValueError(
+                f"cTrader returned only the still-forming {timeframe} bar for "
+                f"{normalized}; no closed bar is available yet"
+            )
+        return frame
 
     async def get_pip_value(self, symbol: str) -> LivePipValue:
         """Account-currency value of one qty unit per 1.0 price move (#146).
@@ -2892,7 +5181,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 self._asset_names = {
                     int(asset.assetId): str(asset.name) for asset in response.asset
                 }
-        except Exception as exc:
+        except Exception as exc:  # except-kind: loop-survival
             logger.warning(
                 "cTrader asset list unavailable; pip value record keeps asset ids",
                 extra={"data": {"account_id": self.ctid_trader_account_id, "error": str(exc)}},
@@ -2971,6 +5260,114 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             raise ValueError(f"cTrader conversion rate for {label} is not positive: {rate!r}")
         return rate, tuple(symbols), tuple(quotes)
 
+    async def get_max_leverage(self, symbol: str) -> float | None:
+        """The broker's maximum leverage for this account and ``symbol`` (#240).
+
+        Two broker-granted ceilings bound the answer and the tighter one wins:
+
+        * the symbol's dynamic-leverage tiers — ``ProtoOASymbol.leverageId``,
+          captured with the symbol props, resolves through
+          ``ProtoOAGetDynamicLeverageByIDReq`` into volume tiers sorted
+          ascending by volume. ``ProtoOADynamicLeverageTier.leverage`` is in
+          the cents convention (1:200 is ``20000``): Spotware's own Open API
+          example divides the field by 100 before display, so the plain ratio
+          is ``value / 100``. Leverage shrinks as position volume grows, so
+          the maximum sits in the first tier — an upper bound: a larger order
+          is margined at a lower tier, which the broker still enforces;
+        * the account's own leverage — ``ProtoOATrader.leverageInCents`` is
+          the leverage the account actually trades at. Spotware's example
+          computes the effective leverage as
+          ``min(trader.leverageInCents, tier.leverage) / 100``, so an account
+          set to 1:50 on a symbol offering 1:500 is capped at 50 — the tier
+          alone would overstate what the broker will margin.
+          ``ProtoOATrader.maxLeverage`` is deliberately *not* read: it is a
+          plain uint32 named without an "InCents" suffix (Spotware uses it to
+          validate leverage *changes*, not margining), the broker already
+          validates ``leverageInCents`` against it so it can never be the
+          tighter bound, and reading it in the wrong unit would silently
+          shrink every order.
+
+        The account leg degrades on its own (no readable trader record or an
+        unset/nonpositive field contributes nothing), while a failed tier
+        request fails the whole lookup closed — ``None``, never a partial
+        answer — so callers treat ``None`` as 1x.
+        """
+        try:
+            self._raise_if_terminal_auth_failed()
+            if not self._connected or not self._authenticated:
+                await self.connect()
+            self._raise_if_terminal_auth_failed()
+
+            account_cents = await self._account_leverage_cents()
+
+            tier_cents: float | None = None
+            if (
+                self._ProtoOAGetDynamicLeverageByIDReq is not None
+                and self._ProtoOAGetDynamicLeverageByIDRes is not None
+            ):
+                leverage_id = self._symbol_leverage_ids.get(
+                    str(symbol or "").strip().upper()
+                )
+                if leverage_id is not None:
+                    request = self._ProtoOAGetDynamicLeverageByIDReq()
+                    request.ctidTraderAccountId = self.ctid_trader_account_id
+                    request.leverageId = int(leverage_id)
+                    response = await self._send_request_with_refresh_retry(
+                        request, timeout_seconds=10
+                    )
+                    if isinstance(
+                        response, self._ProtoOAGetDynamicLeverageByIDRes
+                    ):
+                        leverage_msg = getattr(response, "leverage", None)
+                        tiers = (
+                            getattr(leverage_msg, "tiers", None)
+                            if leverage_msg is not None
+                            else None
+                        )
+                        values = [
+                            value
+                            for tier in tiers or []
+                            if (value := _optional_float(getattr(tier, "leverage", None)))
+                            is not None
+                            and math.isfinite(value)
+                            and value > 0
+                        ]
+                        if values:
+                            tier_cents = max(values)
+
+            candidates = [cents for cents in (tier_cents, account_cents) if cents is not None]
+            return min(candidates) / 100.0 if candidates else None
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "cTrader max leverage lookup failed; treating it as unknown (1x)",
+                extra={"data": {"symbol": symbol, "error": repr(exc)}},
+            )
+            return None
+
+    async def _account_leverage_cents(self) -> float | None:
+        """The account's own leverage in cents, or ``None``.
+
+        Reads ``ProtoOATrader.leverageInCents`` — the leverage the account
+        actually trades at — which is the account-side bound the symbol
+        tiers are clamped against. ``maxLeverage`` is not read: its unit is
+        unverified and it is only the broker's ceiling for *changing*
+        leverage, which ``leverageInCents`` is already validated against.
+        An unreadable trader record or an unset/nonpositive field degrades
+        to ``None`` — the tier leg may still answer on its own.
+        """
+        try:
+            trader = await self._fetch_trader()
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "cTrader trader leverage lookup failed; using the symbol tiers only",
+                extra={"data": {"error": repr(exc)}},
+            )
+            return None
+        value = _optional_float(getattr(trader, "leverageInCents", None))
+        if value is None or not math.isfinite(value) or value <= 0:
+            return None
+        return value
+
     async def _fetch_trader(self) -> Any:
         """The account's ``ProtoOATrader`` (balance, money digits, deposit asset)."""
         self._raise_if_terminal_auth_failed()
@@ -2992,15 +5389,177 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             raise RuntimeError(f"Unexpected trader response: {type(trader_res).__name__}")
         return trader_res.trader
 
+    async def account_type(self) -> str | None:
+        """The account's ``ProtoOAAccountType`` as ``hedged``/``netted``/``spread_betting``.
+
+        ``None`` when the trader record cannot be read or carries a type this
+        build does not know - callers must treat "not proven hedged" as the
+        unsafe case (#382: ``internal_max_open_per_symbol > 1`` is refused on
+        cTrader accounts that cannot prove they hedge positions). Only a
+        successful read is cached permanently; an unreadable read is
+        negatively cached for ``_ACCOUNT_TYPE_RETRY_SECONDS`` so a broker
+        outage does not cost a request timeout on every runner pass, and
+        never pins "unknown" past the window.
+        """
+        if self._account_type is not None:
+            return self._account_type
+        now = time.monotonic()
+        if (
+            self._account_type_unreadable_at is not None
+            and now - self._account_type_unreadable_at < _ACCOUNT_TYPE_RETRY_SECONDS
+        ):
+            return None
+        try:
+            trader = await self._fetch_trader()
+        except Exception:  # except-kind: money-decision
+            self._account_type_unreadable_at = now
+            return None
+        # ``accountType`` is a proto2 optional whose declared default is
+        # HEDGED: a trader record that does not carry the field reads as
+        # ``0`` -> "hedged", which would fail OPEN on exactly the guard this
+        # read exists for. ``HasField`` is the only proof the broker stated
+        # a type; stubs without it (SimpleNamespace) keep the getattr path.
+        if hasattr(trader, "HasField") and not trader.HasField("accountType"):
+            self._account_type_unreadable_at = time.monotonic()
+            return None
+        try:
+            raw_type = int(getattr(trader, "accountType", -1))
+        except (TypeError, ValueError):
+            self._account_type_unreadable_at = time.monotonic()
+            return None
+        name = _CTRADER_ACCOUNT_TYPES.get(raw_type)
+        if name is None:
+            self._account_type_unreadable_at = time.monotonic()
+            return None
+        self._account_type = name
+        return name
+
+    async def _fetch_position_unrealized_pnl(self, fallback_money_digits: int) -> float:
+        """Summed net unrealized P&L of all open positions, in account currency.
+
+        ``ProtoOAGetPositionUnrealizedPnLRes`` reports one entry per open
+        position with ``grossUnrealizedPnL``/``netUnrealizedPnL`` in money
+        digits; the net figure (after accrued swap/commission) is what the
+        account's equity actually carries. The response carries its own
+        ``moneyDigits``; the trader's digits are the fallback when it is unset.
+        Any failure raises - the caller treats unreadable equity as unreadable,
+        never as "no unrealized loss".
+        """
+        from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+            ProtoOAGetPositionUnrealizedPnLReq,
+            ProtoOAGetPositionUnrealizedPnLRes,
+        )
+
+        self._raise_if_terminal_auth_failed()
+        if not self._connected or not self._authenticated:
+            await self.connect()
+
+        self._raise_if_terminal_auth_failed()
+        request = ProtoOAGetPositionUnrealizedPnLReq()
+        request.ctidTraderAccountId = self.ctid_trader_account_id
+        try:
+            response = await self._send_request_with_refresh_retry(
+                request, timeout_seconds=15
+            )
+        except CTraderApiError as exc:
+            self._raise_terminal_auth_from_api_error(exc)
+            raise
+        if not isinstance(response, ProtoOAGetPositionUnrealizedPnLRes):
+            raise RuntimeError(
+                f"Unexpected unrealized PnL response: {type(response).__name__}"
+            )
+        digits = int(getattr(response, "moneyDigits", 0) or 0)
+        if digits <= 0:
+            digits = int(fallback_money_digits or 0)
+        scale = money_scale(digits)
+        total = 0.0
+        for position_pnl in response.positionUnrealizedPnL:
+            # Fail closed per entry (#302): an unreadable or non-finite
+            # netUnrealizedPnL read as 0.0 would understate a losing position
+            # and overstate equity - the unsafe direction for both the loss
+            # breaker and the pre-submit caps' free-margin ceiling.
+            # ``parse_money`` raises ``MoneyParseError`` on a missing or
+            # garbage field, so the whole equity read fails closed.
+            total += parse_money(getattr(position_pnl, "netUnrealizedPnL", None)) / scale
+        return total
+
     async def get_balance(self) -> tuple[float, float]:
         trader = await self._fetch_trader()
         money_digits = money_digits_from_trader(trader)
         scale = money_scale(money_digits)
-        balance = _to_float(getattr(trader, "balance", 0)) / scale
+        balance = parse_money(getattr(trader, "balance", 0)) / scale
         equity = balance
         if hasattr(trader, "equity"):
-            equity = _to_float(getattr(trader, "equity", balance)) / scale
+            raw_equity = parse_optional(getattr(trader, "equity", None))
+            if raw_equity is not None:
+                equity = raw_equity / scale
         return balance, equity
+
+    async def get_used_margin(self) -> float | None:
+        """Margin held against open positions, summed in account currency (#359).
+
+        Sums the broker-reported ``ProtoOAPosition.usedMargin`` of every OPEN
+        position — cTrader has already applied each position's own leverage
+        (account leverage clamped by the symbol's volume tier), so no leverage
+        lookup is needed here. ``None`` when the reconcile or any open
+        position's margin figure is unreadable: a partial sum would understate
+        used margin and overstate the free margin the pre-submit caps judge
+        the order against.
+        """
+        try:
+            self._raise_if_terminal_auth_failed()
+            if not self._connected or not self._authenticated:
+                await self.connect()
+            reconcile_res = await self._reconcile_state()
+            total = 0.0
+            for position in getattr(reconcile_res, "position", []) or []:
+                status = int(getattr(position, "positionStatus", 0) or 0)
+                if status != self._ProtoOAPositionStatus.POSITION_STATUS_OPEN:
+                    continue
+                used = _optional_float(getattr(position, "usedMargin", None))
+                digits = getattr(position, "moneyDigits", None)
+                if used is None or used < 0 or digits is None:
+                    return None
+                try:
+                    digits_int = int(digits)
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                if digits_int < 0:
+                    return None
+                total += used / money_scale(digits_int)
+            return total
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "cTrader used-margin lookup failed; treating it as unknown",
+                extra={"data": {"error": repr(exc)}},
+            )
+            return None
+
+    async def get_equity(self) -> float:
+        """Account equity including unrealized P&L, for the loss breaker (#301).
+
+        Deliberately a separate path from :meth:`get_balance`: the #267
+        maintainer decision keeps position sizing on realized balance, so
+        ``get_balance`` must not start carrying unrealized P&L. The loss
+        breaker (#301) and the pre-submit caps' free-margin ceiling (#302,
+        #359) read this. ``ProtoOATrader`` has no equity field, so equity
+        is balance plus the summed net unrealized P&L of open positions -
+        reporting balance here would hide an open losing position until it
+        closes. Any failure raises: unreadable equity is never "no loss".
+        """
+        trader = await self._fetch_trader()
+        money_digits = money_digits_from_trader(trader)
+        scale = money_scale(money_digits)
+        balance = parse_money(getattr(trader, "balance", None)) / scale
+        if hasattr(trader, "equity"):
+            # A trader payload that carries its own equity field is trusted to
+            # include unrealized P&L already (ProtoOATrader does not). An
+            # absent field falls back to balance plus unrealized P&L; a
+            # present-but-unreadable one raises via parse_optional.
+            raw_equity = parse_optional(getattr(trader, "equity", None))
+            if raw_equity is not None:
+                return raw_equity / scale
+        return balance + await self._fetch_position_unrealized_pnl(money_digits)
 
     @property
     def supports_cancel_orders(self) -> bool:
@@ -3174,22 +5733,93 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             return None
         return parsed if parsed > 0 else None
 
-    def _raise_if_order_error_event(self, response: Any) -> None:
-        """Turn a trading refusal into a `CTraderApiError`.
+    def _raise_for_refused_control_response(self, response: Any) -> None:
+        """Turn a control-path trading refusal into a `CTraderApiError`.
 
-        `_send_request` only raises for `ProtoOAErrorRes`. cTrader reports trading refusals
-        (``MARKET_CLOSED``, ``POSITION_NOT_FOUND``, ``TRADING_BAD_VOLUME``, ...) as a
-        `ProtoOAOrderErrorEvent`, which arrives as an ordinary *successful* response. A control
-        sweep that only watches for `CTraderApiError` would count a refused close or cancel as
-        completed, and the daemon would then stamp the deployment as enforced while the position
-        is still open. The submit path performs the same check in `_submit_new_order_request`.
+        `_send_request` only raises for `ProtoOAErrorRes`. cTrader reports
+        trading refusals on the cancel, flatten and amend paths
+        (``MARKET_CLOSED``, ``POSITION_NOT_FOUND``, ``TRADING_BAD_VOLUME``,
+        ...) either as a `ProtoOAOrderErrorEvent` or as a correlated
+        `ProtoOAExecutionEvent` whose ``executionType`` is a rejection - a
+        member of ``_REJECTION_EXECUTION_TYPES`` (``ORDER_REJECTED`` and
+        ``ORDER_CANCEL_REJECTED``; the proto defines no amend-specific
+        rejection, so a refused amend surfaces as one of them, #439).
+        Either payload means the operation changed nothing, so the refusal
+        raises `CTraderApiError` exactly like the OrderErrorEvent did: the
+        sweeps record the item as failed - a refused cancel leaves the order
+        working, a refused flatten leaves the position open - and the amend
+        propagates as a definite refusal with the previous SL/TP in force.
+
+        An execution event whose ``executionType`` cannot be classified is
+        neither a refusal nor a success: the outcome is unknown, so it raises
+        ``CTraderUnknownOutcomeError``. On the amend path that becomes the
+        send error the caller resolves against broker state; on the sweeps it
+        is caught per item, recorded under ``ControlOutcome.unknown`` and the
+        remaining items are still attempted - a sweep that cannot read one
+        answer must not strand the positions after it. Only a
+        ``CTraderAuthTerminalError`` or any other RuntimeError still aborts.
         """
-        event_type = self._ProtoOAOrderErrorEvent
-        if event_type is not None and isinstance(response, event_type):
-            raise CTraderApiError(
-                error_code=str(getattr(response, "errorCode", "")),
-                description=str(getattr(response, "description", "")) or "no description",
+        refusal = self._order_error_event_refusal(response)
+        if refusal is not None:
+            raise refusal
+        # Only ProtoOAExecutionEvent carries ``executionType`` in the proto
+        # schema, so this attribute sniff is a fallback for an unloaded class,
+        # not a general detector: ``executionType`` alone decides (requiring
+        # more attributes would let a partially-populated event bypass
+        # classification), and an unclassifiable event must fail closed
+        # below, never pass as done.
+        execution_event_type = getattr(self, "_ProtoOAExecutionEvent", None)
+        is_execution_event = (
+            isinstance(response, execution_event_type)
+            if execution_event_type is not None
+            else getattr(response, "executionType", None) is not None
+        )
+        if not is_execution_event:
+            return
+        rejection, unclassifiable = self._execution_event_rejection(response)
+        if unclassifiable:
+            raise CTraderUnknownOutcomeError(
+                "cTrader control response was an execution event whose "
+                "executionType could not be classified; the outcome is "
+                "unknown and must be reconciled."
             )
+        if rejection is not None:
+            error_code = str(getattr(response, "errorCode", "") or "") or rejection
+            detail = str(getattr(response, "description", "") or "")
+            raise CTraderApiError(
+                error_code=error_code,
+                description=(
+                    f"cTrader execution event {rejection} refused the request"
+                    + (f": {detail}" if detail else "")
+                ),
+            )
+
+    def _order_error_event_refusal(self, response: Any) -> CTraderApiError | None:
+        """The `CTraderApiError` for a `ProtoOAOrderErrorEvent` refusal, or ``None``."""
+        event_type = getattr(self, "_ProtoOAOrderErrorEvent", None)
+        if event_type is not None:
+            if isinstance(response, event_type):
+                return CTraderApiError(
+                    error_code=str(getattr(response, "errorCode", "")),
+                    description=str(getattr(response, "description", ""))
+                    or "no description",
+                )
+            return None
+        if (
+            getattr(response, "errorCode", None) is not None
+            and getattr(response, "executionType", None) is None
+        ):
+            # The error-event class is not loaded, so isinstance cannot
+            # prove this is NOT a ProtoOAOrderErrorEvent - and a real one
+            # carries errorCode and no executionType (its description may be
+            # unset, so it cannot be required here). Fail closed: a refusal
+            # must never pass as done.
+            return CTraderApiError(
+                error_code=str(getattr(response, "errorCode", "")),
+                description=str(getattr(response, "description", ""))
+                or "no description",
+            )
+        return None
 
     async def _cancel_order_id(self, order_id: int) -> None:
         """Send one cancel for a validated positive order id.
@@ -3201,7 +5831,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         cancel_req.orderId = order_id
         try:
             response = await self._send_request_with_refresh_retry(cancel_req, timeout_seconds=10)
-            self._raise_if_order_error_event(response)
+            self._raise_for_refused_control_response(response)
         except CTraderApiError as exc:
             self._raise_terminal_auth_from_api_error(exc)
             raise
@@ -3227,6 +5857,201 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 ids.add(client_order_id)
         return ids
 
+    async def list_reconciliation_orders(self) -> list[BrokerOrderView]:
+        """Working orders with client ids and position-protection marks (#303)."""
+        reconcile_res = await self._reconcile_state()
+        trade_side_enum = getattr(self, "_ProtoOATradeSide", None)
+        if trade_side_enum is None:
+            raise ValueError("cTrader trade-side enum is unavailable")
+        try:
+            buy_side = int(trade_side_enum.BUY)
+            sell_side = int(trade_side_enum.SELL)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError("cTrader trade-side enum is unreadable") from exc
+
+        def _trade_int(value: Any, field: str, order_key: str) -> int:
+            if isinstance(value, bool):
+                raise ValueError(
+                    f"cTrader working order {order_key} has unreadable tradeData.{field}"
+                )
+            try:
+                number = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"cTrader working order {order_key} has unreadable tradeData.{field}"
+                ) from exc
+            if isinstance(value, float) and not value.is_integer():
+                raise ValueError(
+                    f"cTrader working order {order_key} has unreadable tradeData.{field}"
+                )
+            return number
+
+        views: list[BrokerOrderView] = []
+        for order in getattr(reconcile_res, "order", []) or []:
+            if not self._is_working_order(order):
+                continue
+            try:
+                order_type = int(getattr(order, "orderType", 0) or 0)
+            except (TypeError, ValueError):
+                order_type = 0
+            order_id = self._positive_int(getattr(order, "orderId", 0))
+            client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
+            key = str(order_id) if order_id is not None else client_order_id
+            if not key:
+                continue
+
+            # ProtoOAOrder carries symbol, volume and side under tradeData,
+            # not at the message root. A missing or malformed tradeData makes
+            # the whole broker read unreadable: emitting a blank/zero view
+            # would let reconciliation treat an unpriced order as accounted
+            # for instead of failing closed.
+            trade_data = getattr(order, "tradeData", None)
+            if trade_data is None:
+                raise ValueError(f"cTrader working order {key} has no tradeData")
+            symbol_id = _trade_int(
+                getattr(trade_data, "symbolId", 0), "symbolId", key
+            )
+            if symbol_id <= 0:
+                raise ValueError(
+                    f"cTrader working order {key} has no tradeData.symbolId"
+                )
+            symbol = self._symbol_name_for_id(symbol_id)
+
+            volume_raw = getattr(trade_data, "volume", 0)
+            if isinstance(volume_raw, bool):
+                raise ValueError(
+                    f"cTrader working order {key} has unreadable tradeData.volume"
+                )
+            try:
+                volume = float(volume_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"cTrader working order {key} has unreadable tradeData.volume"
+                ) from exc
+            if not math.isfinite(volume) or volume <= 0:
+                raise ValueError(
+                    f"cTrader working order {key} has non-positive tradeData.volume"
+                )
+
+            trade_side = _trade_int(
+                getattr(trade_data, "tradeSide", 0), "tradeSide", key
+            )
+            if trade_side == buy_side:
+                side = "buy"
+            elif trade_side == sell_side:
+                side = "sell"
+            else:
+                raise ValueError(
+                    f"cTrader working order {key} has unknown tradeData.tradeSide"
+                )
+
+            scale = self._scale_for(symbol)
+            qty = _broker_volume_to_qty(volume, scale.volume_per_qty)
+            if not math.isfinite(qty) or qty <= 0:
+                raise ValueError(
+                    f"cTrader working order {key} has unreadable tradeData volume"
+                )
+
+            protection = order_type == int(self._ProtoOAOrderType.STOP_LOSS_TAKE_PROFIT)
+            views.append(
+                BrokerOrderView(
+                    order_id=key,
+                    client_order_id=client_order_id,
+                    symbol=symbol,
+                    side=side,
+                    qty=qty,
+                    order_type=str(order_type),
+                    protection=protection,
+                )
+            )
+        return views
+
+    async def get_order_state(self, order_id: str, *, client_order_id: str = "") -> str | None:
+        """Working/terminal state of one order for reconciliation (#303).
+
+        ``ProtoOAOrderDetailsReq`` answers for a specific order id, including
+        orders no longer working. ``None`` - a transport error, an unknown
+        order, a missing status or a status this client cannot name - always
+        fails closed: the reconciler keeps its finding.
+        """
+        order_id_int = self._coerce_broker_order_id(order_id)
+        if order_id_int is None:
+            return None
+        self._raise_if_terminal_auth_failed()
+        if not self._connected or not self._authenticated:
+            await self.connect()
+        self._raise_if_terminal_auth_failed()
+        if (
+            self._ProtoOAOrderDetailsReq is None
+            or self._ProtoOAOrderDetailsRes is None
+            or self._ProtoOAOrderStatus is None
+        ):
+            return None
+        details_req = self._ProtoOAOrderDetailsReq()
+        details_req.ctidTraderAccountId = self.ctid_trader_account_id
+        details_req.orderId = order_id_int
+        try:
+            details_res = await self._send_request_with_refresh_retry(
+                details_req, timeout_seconds=15
+            )
+        except CTraderApiError:
+            return None
+        if not isinstance(details_res, self._ProtoOAOrderDetailsRes):
+            return None
+        order = getattr(details_res, "order", None)
+        if order is None:
+            return None
+        # ``orderStatus`` defaults to ACCEPTED on an unset order, so a broker
+        # response without a real order id must read as unknown, not working.
+        if not getattr(order, "orderId", 0):
+            return None
+        raw_status = getattr(order, "orderStatus", None)
+        if raw_status is None:
+            raw_status = getattr(order, "status", None)
+        if raw_status is None:
+            return None
+        try:
+            status = int(raw_status)
+        except (TypeError, ValueError):
+            return None
+        status_enum = self._ProtoOAOrderStatus
+        if status == int(status_enum.ORDER_STATUS_ACCEPTED):
+            return ORDER_STATE_WORKING
+        if status == int(status_enum.ORDER_STATUS_FILLED):
+            return ORDER_STATE_FILLED
+        terminal = {
+            int(getattr(status_enum, name))
+            for name in (
+                "ORDER_STATUS_REJECTED",
+                "ORDER_STATUS_EXPIRED",
+                "ORDER_STATUS_CANCELLED",
+            )
+            if getattr(status_enum, name, None) is not None
+        }
+        if status in terminal:
+            return ORDER_STATE_TERMINAL
+        return None
+
+    async def get_order_details(self, order_id: int, *, timeout_seconds: int = 20) -> Any:
+        """Raw ``ProtoOAOrderDetailsRes`` for one order on this account.
+
+        Public read seam for operator tooling (``scripts/verify_ctrader_order.py``);
+        the caller must already be connected and authenticated. Unlike
+        :meth:`get_order_state` this does not fail closed - transport and auth
+        errors propagate so the verifier can report them.
+        """
+        if self._ProtoOAOrderDetailsReq is None:
+            raise RuntimeError(
+                "cTrader order-details protobuf is unavailable; "
+                "the ctrader-open-api package failed to load."
+            )
+        details_req = self._ProtoOAOrderDetailsReq()
+        details_req.ctidTraderAccountId = self.ctid_trader_account_id
+        details_req.orderId = int(order_id)
+        return await self._send_request_with_refresh_retry(
+            details_req, timeout_seconds=timeout_seconds
+        )
+
     def position_qty_tolerance(self, symbol: str) -> float:
         """Half of one broker volume unit, in qty units, for ``symbol``.
 
@@ -3248,9 +6073,11 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         removed by :meth:`cancel_orphaned_protections` instead.
 
         One refusal does not strand the rest: the remaining orders still need cancelling, and a
-        rejection on one says nothing about the next. Every refusal and every unaddressable
-        order is reported in the outcome, because a caller cannot tell a complete sweep from a
-        partial one by the count alone.
+        rejection on one says nothing about the next. An answer that cannot be classified is
+        recorded as ``unknown`` per item - never done, never refused - and the sweep continues
+        for the same reason. Every refusal, unknown outcome and unaddressable order is reported
+        in the outcome, because a caller cannot tell a complete sweep from a partial one by the
+        count alone.
         """
         reconcile_res = await self._reconcile_state()
 
@@ -3263,6 +6090,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         cancelled = 0
         unidentified: list[str] = []
         failed: list[str] = []
+        unknown: list[str] = []
         # `ProtoOAReconcileRes` names the repeated field `order`, not `orders`.
         for order in getattr(reconcile_res, "order", []) or []:
             try:
@@ -3292,11 +6120,130 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     exc,
                 )
                 continue
+            except CTraderUnknownOutcomeError as exc:
+                # The broker answered in a way that cannot be classified: the
+                # cancel may or may not have landed. Record it unknown -
+                # never done, never refused - and keep cancelling: leaving the
+                # other orders resting is the unsafe direction.
+                unknown.append(str(order_id))
+                logger.warning(
+                    "cTrader cancel of order %s returned an execution event "
+                    "whose outcome cannot be classified: %s. Recording it "
+                    "unknown and continuing the sweep.",
+                    order_id,
+                    exc,
+                )
+                continue
             cancelled += 1
         return ControlOutcome(
             completed=cancelled,
             unidentified=tuple(unidentified),
             failed=tuple(failed),
+            unknown=tuple(unknown),
+        )
+
+    async def cancel_orders(
+        self, order_refs: Collection[str], *, symbol: str
+    ) -> ControlOutcome:
+        """Cancel the working orders ``order_refs`` names on ``symbol`` (#382).
+
+        Matches a working order on its broker ``orderId`` or its
+        ``clientOrderId`` (the persisted signal id) and only when the order's
+        symbol is ``symbol``. The same type gate as
+        :meth:`cancel_open_orders` applies, so attached position protections
+        (``STOP_LOSS_TAKE_PROFIT``) can never be caught by a ref that
+        happens to collide: they are not in the cancellable set at all.
+        """
+        wanted_symbol = str(symbol or "").strip().upper()
+        refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}
+        if not refs or not wanted_symbol:
+            return ControlOutcome()
+        reconcile_res = await self._reconcile_state()
+        cancellable = {
+            int(self._ProtoOAOrderType.LIMIT),
+            int(self._ProtoOAOrderType.STOP),
+            int(self._ProtoOAOrderType.STOP_LIMIT),
+        }
+        cancelled = 0
+        unidentified: list[str] = []
+        failed: list[str] = []
+        unknown: list[str] = []
+        for order in getattr(reconcile_res, "order", []) or []:
+            try:
+                order_type = int(getattr(order, "orderType", 0) or 0)
+            except (TypeError, ValueError):
+                order_type = 0
+            if order_type not in cancellable:
+                continue
+            if not self._is_working_order(order):
+                continue
+            order_id = self._positive_int(getattr(order, "orderId", 0))
+            client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
+            matched = (
+                (order_id is not None and str(order_id) in refs)
+                or (client_order_id and client_order_id in refs)
+            )
+            if not matched:
+                continue
+            trade_data = getattr(order, "tradeData", None)
+            symbol_id = (
+                self._positive_int(getattr(trade_data, "symbolId", 0))
+                if trade_data is not None
+                else None
+            )
+            try:
+                order_symbol = (
+                    self._symbol_name_for_id(symbol_id).strip().upper()
+                    if symbol_id is not None
+                    else ""
+                )
+            except ValueError:
+                order_symbol = ""
+            if not order_symbol:
+                # A matched ref whose symbol cannot be resolved can be
+                # neither proven ours-for-this-symbol nor safely cancelled:
+                # report it rather than skip it silently.
+                unidentified.append(
+                    f"order:{order_id if order_id is not None else client_order_id}"
+                )
+                continue
+            if order_symbol != wanted_symbol:
+                continue
+            if order_id is None:
+                unidentified.append(
+                    f"order:{client_order_id or getattr(order, 'orderId', None)!r}"
+                )
+                continue
+            try:
+                await self._cancel_order_id(order_id)
+            except CTraderApiError as exc:
+                self._raise_terminal_auth_from_api_error(exc)
+                failed.append(str(order_id))
+                logger.warning(
+                    "cTrader refused to cancel named order %s: %s.",
+                    order_id,
+                    exc,
+                )
+                continue
+            except CTraderUnknownOutcomeError as exc:
+                # Same per-item rule as the blanket cancel: an answer that
+                # cannot be classified is unknown, not done - and the
+                # remaining refs are still attempted.
+                unknown.append(str(order_id))
+                logger.warning(
+                    "cTrader cancel of named order %s returned an execution "
+                    "event whose outcome cannot be classified: %s. Recording "
+                    "it unknown and continuing.",
+                    order_id,
+                    exc,
+                )
+                continue
+            cancelled += 1
+        return ControlOutcome(
+            completed=cancelled,
+            unidentified=tuple(unidentified),
+            failed=tuple(failed),
+            unknown=tuple(unknown),
         )
 
     async def cancel_orphaned_protections(self) -> ControlOutcome:
@@ -3327,6 +6274,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
         cancelled = 0
         failed: list[str] = []
+        unknown: list[str] = []
         for order in getattr(reconcile_res, "order", []) or []:
             try:
                 order_type = int(getattr(order, "orderType", 0) or 0)
@@ -3345,24 +6293,45 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             try:
                 await self._cancel_order_id(order_id)
             except CTraderApiError as exc:
+                # Narrow on purpose, same as the other sweeps: a terminal
+                # auth failure is a RuntimeError, not a CTraderApiError, and
+                # still aborts - the connection is unusable.
                 self._raise_terminal_auth_from_api_error(exc)
                 failed.append(str(order_id))
                 continue
+            except CTraderUnknownOutcomeError as exc:
+                # An answer that cannot be classified is unknown, not done -
+                # and the remaining protections are still attempted.
+                unknown.append(str(order_id))
+                logger.warning(
+                    "cTrader cancel of orphaned protection order %s returned "
+                    "an execution event whose outcome cannot be classified: "
+                    "%s. Recording it unknown and continuing.",
+                    order_id,
+                    exc,
+                )
+                continue
             cancelled += 1
-        return ControlOutcome(completed=cancelled, failed=tuple(failed))
+        return ControlOutcome(
+            completed=cancelled,
+            failed=tuple(failed),
+            unknown=tuple(unknown),
+        )
 
     async def close_all_positions(self) -> ControlOutcome:
         """Flatten every open position for this cTrader account, at market.
 
         A position whose id or volume cannot be read is reported as unidentifiable rather than
         skipped: it is still open, and a caller that only sees a count would read the sweep as
-        successful while exposure remains. The same holds for a broker refusal - the other
-        positions are still attempted, and the refusal is named in the outcome.
+        successful while exposure remains. The same holds for a broker refusal or an answer
+        that cannot be classified - the other positions are still attempted, and the item is
+        named in the outcome (``failed`` or ``unknown``).
         """
         positions = await self._fetch_open_positions()
         closed = 0
         unidentified: list[str] = []
         failed: list[str] = []
+        unknown: list[str] = []
         for position in positions:
             # `positionId` and `volume` are protobuf int64 fields: the string form cannot be
             # assigned, a float raises TypeError, and an unset volume serializes as 0, which
@@ -3372,9 +6341,17 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 unidentified.append(f"position:{getattr(position, 'positionId', None)!r}")
                 continue
             trade_data = getattr(position, "tradeData", None)
-            volume = self._positive_int(
-                _to_float(getattr(trade_data, "volume", 0)) if trade_data is not None else 0
-            )
+            try:
+                raw_volume = (
+                    parse_optional(getattr(trade_data, "volume", None))
+                    if trade_data is not None
+                    else None
+                )
+            except ValueError:
+                # An unreadable volume is unidentified, not a zero: reporting it
+                # keeps the flatten honest instead of closing nothing silently.
+                raw_volume = None
+            volume = self._positive_int(raw_volume)
             if volume is None:
                 unidentified.append(f"position:{position_id}:volume")
                 continue
@@ -3386,8 +6363,10 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 response = await self._send_request_with_refresh_retry(
                     close_req, timeout_seconds=15
                 )
-                self._raise_if_order_error_event(response)
+                self._raise_for_refused_control_response(response)
             except CTraderApiError as exc:
+                # Narrow on purpose: a terminal auth failure is a RuntimeError,
+                # not a CTraderApiError, and still aborts the flatten.
                 self._raise_terminal_auth_from_api_error(exc)
                 failed.append(str(position_id))
                 logger.warning(
@@ -3397,11 +6376,26 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     exc,
                 )
                 continue
+            except CTraderUnknownOutcomeError as exc:
+                # The close answer cannot be classified: the position may or
+                # may not be closed. Record it unknown - never done, never
+                # refused - and keep flattening: a position left open because
+                # an earlier answer was unreadable is the unsafe direction.
+                unknown.append(str(position_id))
+                logger.warning(
+                    "cTrader close of position %s returned an execution event "
+                    "whose outcome cannot be classified: %s. Recording it "
+                    "unknown and continuing the flatten.",
+                    position_id,
+                    exc,
+                )
+                continue
             closed += 1
         return ControlOutcome(
             completed=closed,
             unidentified=tuple(unidentified),
             failed=tuple(failed),
+            unknown=tuple(unknown),
         )
 
     async def get_positions(self) -> list[dict[str, Any]]:
@@ -3420,43 +6414,77 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         }
         payload: list[dict[str, Any]] = []
         observed_position_ids: dict[str, list[int]] = {}
+        observed_volumes: dict[int, int] = {}
         self._position_ids_by_symbol = {}
+        self._position_volumes = observed_volumes
         for position in open_positions:
-            trade_data = getattr(position, "tradeData", None)
-            if trade_data is None:
+            row = self._position_row(position, symbol_id_to_name)
+            if row is None:
                 continue
-            symbol_id = int(getattr(trade_data, "symbolId", 0) or 0)
-            # #80: unmapped ids fail closed (no guessed FX scale).
-            symbol = symbol_id_to_name.get(symbol_id)
-            if symbol is None:
-                raise ValueError(
-                    f"cTrader symbol id {symbol_id!r} is not in the symbols "
-                    "cache; refusing to scale its position with a guess."
+            payload.append(row["row"])
+            if row["position_id"] > 0:
+                observed_position_ids.setdefault(row["symbol"], []).append(
+                    row["position_id"]
                 )
-            volume = _to_float(getattr(trade_data, "volume", 0))
-            qty = _broker_volume_to_qty(
-                volume, self._scale_for(symbol).volume_per_qty
-            )
-            if int(getattr(trade_data, "tradeSide", 0) or 0) == self._ProtoOATradeSide.SELL:
-                qty = -qty
-            normalized_symbol = str(symbol).strip().upper()
-            row: dict[str, Any] = {
-                "symbol": normalized_symbol,
-                "qty": qty,
-                "entry_price": _to_float(getattr(position, "price", 0)),
-                "current_price": 0.0,
-                "unrealized_pnl": 0.0,
-            }
-            position_id = int(getattr(position, "positionId", 0) or 0)
-            if position_id > 0:
-                row["position_id"] = position_id
-                observed_position_ids.setdefault(normalized_symbol, []).append(position_id)
-            payload.append(row)
+                observed_volumes[row["position_id"]] = row["volume"]
         self._position_ids_by_symbol = {
             symbol: tuple(position_ids)
             for symbol, position_ids in observed_position_ids.items()
         }
         return payload
+
+    def _position_row(
+        self, position: Any, symbol_id_to_name: Mapping[int, str]
+    ) -> dict[str, Any] | None:
+        """One ``get_positions`` row, or ``None`` when there is no trade data."""
+        trade_data = getattr(position, "tradeData", None)
+        if trade_data is None:
+            return None
+        symbol_id = int(getattr(trade_data, "symbolId", 0) or 0)
+        # #80: unmapped ids fail closed (no guessed FX scale).
+        symbol = symbol_id_to_name.get(symbol_id)
+        if symbol is None:
+            raise ValueError(
+                f"cTrader symbol id {symbol_id!r} is not in the symbols "
+                "cache; refusing to scale its position with a guess."
+            )
+        volume = parse_money(getattr(trade_data, "volume", 0))
+        qty = _broker_volume_to_qty(
+            volume, self._scale_for(symbol).volume_per_qty
+        )
+        if int(getattr(trade_data, "tradeSide", 0) or 0) == self._ProtoOATradeSide.SELL:
+            qty = -qty
+        normalized_symbol = str(symbol).strip().upper()
+        # The position read carries the broker TP so a caller that manages
+        # the position's exits can verify the TP is the one it placed before
+        # changing anything: a foreign TP fails closed instead of being
+        # silently overwritten.
+        broker_tp = (
+            parse_optional(getattr(position, "takeProfit", None))
+            if self._has_proto_field(position, "takeProfit")
+            else None
+        )
+        position_id = int(getattr(position, "positionId", 0) or 0)
+        row: dict[str, Any] = {
+            "symbol": normalized_symbol,
+            "qty": qty,
+            "entry_price": parse_money(getattr(position, "price", 0)),
+            "current_price": 0.0,
+            "unrealized_pnl": 0.0,
+            "take_profit": (
+                float(broker_tp)
+                if broker_tp is not None and broker_tp > 0
+                else None
+            ),
+        }
+        if position_id > 0:
+            row["position_id"] = position_id
+        return {
+            "row": row,
+            "symbol": normalized_symbol,
+            "position_id": position_id if position_id > 0 else 0,
+            "volume": int(volume),
+        }
 
     async def _persist_execution_event(self, event: Any) -> None:
         execution_type = int(event.executionType)
@@ -3473,7 +6501,12 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         if not client_order_id and order_id is not None:
             client_order_id = (
                 await asyncio.to_thread(
-                    find_live_signal_id_by_broker_order_id,
+                    # mypy's `to_thread` signature demands a callable returning
+                    # non-Optional (`Callable[[str, str], str]`) and rejects this
+                    # one's `str | None` result; the lookup genuinely returns
+                    # None for an unknown order and the `or ""` below handles
+                    # it. The arguments themselves are both str.
+                    find_live_signal_id_by_broker_order_id,  # type: ignore[arg-type]
                     self.account_config_id,
                     str(order_id),
                 )
@@ -3483,7 +6516,54 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         signal_id = self._parse_client_order_id(
             client_order_id, order_id=order_id, execution_type=execution_type
         )
+        if signal_id is not None and self._event_is_position_close(order, deal):
+            # #519: a broker-side SL/TP close order can echo the ENTRY order's
+            # clientOrderId, so the fill resolves to the entry signal and the
+            # order's cumulative cap then swallows it as a "duplicate" - the
+            # close is only booked at the next reconnect. A deal that closes
+            # position volume may be booked as an ordinary fill ONLY by an
+            # exit-only signal; anything else falls through to the exit
+            # order-id fallback and then the broker-close path, which resolves
+            # the position's real opener and books the same synthetic close
+            # signal the reconnect reconcile would.
+            # Order identity comes first (#519 review): on a NETTED book our
+            # own entry in the opposite direction reduces the open position,
+            # so its deal legitimately carries closePositionDetail - but the
+            # fill's order id IS that entry's own order, so it is the entry's
+            # fill, not a broker-side close to reroute.
+            position_id = self._position_id_from_payload(order, deal)
+            if not await self._resolved_signal_owns_fill_order(
+                signal_id, order_id=order_id
+            ):
+                signal_id = await self._position_close_exit_claim(
+                    signal_id,
+                    position_id=position_id,
+                )
         if signal_id is None:
+            # A ClosePositionReq has no clientOrderId of ours: the fill's id
+            # is SDK-assigned, so the broker order id the submit persisted is
+            # the attribution. Only an exit signal may claim a position-close
+            # fill this way - an entry order's id on a close deal still takes
+            # the broker-close path, which resolves the real opener.
+            signal_id = await self._exit_signal_uuid_for_order_id(
+                order_id,
+                position_id=self._position_id_from_payload(order, deal),
+            )
+        if signal_id is None:
+            if self._close_position_fill_pending(order=order, deal=deal):
+                raise _PendingCloseFillRetentionError(
+                    "cTrader fill closes a position whose own close order is "
+                    "still in flight; retaining the event for reconciliation."
+                )
+            # #144: a broker-side position close (SL/TP, flatten, manual) names
+            # no signal of ours, but its deal still resolves to the position's
+            # opening order and through it to the parent signal's ledger. Only
+            # an unambiguous chain is booked; anything else is flagged for
+            # reconciliation, never guessed into a ledger.
+            if await self._try_record_position_close(
+                order=order, deal=deal, order_id=order_id, execution_type=execution_type
+            ):
+                return
             raise ValueError(
                 "cTrader fill could not be mapped to a persisted live signal; "
                 "retaining the event for reconciliation."
@@ -3516,12 +6596,8 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         # tell a redelivery from an amendment. Converted with the same symbol scale as the fill so
         # the cap and the stored rows are in one unit.
         cumulative_volume = self._resolve_order_cumulative_volume(order)
-        cumulative_qty = (
-            _broker_volume_to_qty(
-                cumulative_volume, self._scale_for(fill_symbol).volume_per_qty
-            )
-            if cumulative_volume > 0
-            else 0.0
+        cumulative_qty = self._cumulative_qty_for_write(
+            self._stated_order_cumulative_volume(order), fill_symbol
         )
         execution = LiveExecution(
             signal_id=signal_id,
@@ -3531,10 +6607,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # `actual_price` treats a non-answer as a price.
             actual_price_observed=self._execution_price_presence(order=order, deal=deal),
             filled_qty=filled_qty,
-            commission=_deal_commission(deal),
+            commission=_deal_commission(
+                deal,
+                rebate_logged=getattr(self, "_rebate_logged_deal_ids", None),
+            ),
             timestamp=_to_datetime_from_ms(timestamp_ms),
             broker_order_id=str(order_id or ""),
-            dedupe_key=self._build_dedupe_key(
+            dedupe_key=ledger_writer.ctrader_fill_dedupe_key(
                 deal,
                 order_id=order_id,
                 timestamp_ms=timestamp_ms,
@@ -3547,19 +6626,25 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             # `_deal_id_or_none` keeps the protobuf `0` sentinel out of the column, so "the broker
             # told us nothing" stays distinguishable from "the broker said zero".
             broker_fill_id=_deal_id_or_none(deal),
+            order_type=self._order_type_name(order),
+            requested_qty=self._requested_order_qty(order, fill_symbol),
         )
-        if cumulative_qty > 0:
-            # P1's amendment semantics, not a second insert: the same key with a *larger*
-            # quantity amends the stored row, the same quantity is a redelivery, and nothing is
-            # stored past the broker's own cumulative. That last part is what stops a repeated
-            # order-level snapshot - whose volume is cumulative, not incremental - from being
-            # added to the rows already stored for the signal.
-            persisted_qty = await asyncio.to_thread(
-                save_live_execution_up_to_cumulative, execution, cumulative_qty
+        # P1's amendment semantics, not a second insert: the same key with a *larger*
+        # quantity amends the stored row, the same quantity is a redelivery, and nothing is
+        # stored past the broker's own cumulative. That last part is what stops a repeated
+        # order-level snapshot - whose volume is cumulative, not incremental - from being
+        # added to the rows already stored for the signal.
+        persisted = (
+            await ledger_writer.record_fill(
+                execution,
+                cumulative_filled_qty=cumulative_qty,
+                save_live_execution=save_live_execution,
+                save_live_execution_up_to_cumulative=(
+                    save_live_execution_up_to_cumulative
+                ),
+                account_id=self.account_config_id,
             )
-            persisted = persisted_qty > 0.0
-        else:
-            persisted = await asyncio.to_thread(save_live_execution, execution)
+        ).stored
         if not persisted:
             # Either a redelivery of a fill already stored, or - when deals arrive out of order -
             # a fill the broker's cumulative cap has no room for yet (a later deal with a larger
@@ -3596,17 +6681,16 @@ class CTraderLiveAdapter(BaseLiveAdapter):
     def _extract_order_and_client_ids(
         self, order: Any | None, deal: Any | None
     ) -> tuple[int | None, str]:
+        # ``orderId`` is int64: ``_positive_int`` keeps the full precision -
+        # routing it through ``float`` would truncate ids above 2^53 and the
+        # order-identity check would compare a different order.
         order_id: int | None = None
         client_order_id = ""
         if order is not None:
-            raw_order_id = _to_float(getattr(order, "orderId", 0), default=0.0)
-            if raw_order_id > 0:
-                order_id = int(raw_order_id)
+            order_id = self._positive_int(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "")
         if order_id is None and deal is not None:
-            raw_order_id = _to_float(getattr(deal, "orderId", 0), default=0.0)
-            if raw_order_id > 0:
-                order_id = int(raw_order_id)
+            order_id = self._positive_int(getattr(deal, "orderId", 0))
         if not client_order_id and order_id is not None:
             client_order_id = self._order_id_to_signal_id.get(order_id, "")
         return order_id, client_order_id
@@ -3643,6 +6727,269 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 },
             )
             return None
+
+    async def _exit_signal_uuid_for_order_id(
+        self, order_id: int | None, *, position_id: int | None
+    ) -> UUID | None:
+        """The exit signal that owns this broker order id, or ``None``.
+
+        ``ProtoOAClosePositionReq`` has no ``clientOrderId`` field (its proto
+        fields are ``payloadType``, ``ctidTraderAccountId``, ``positionId``
+        and ``volume``), so a close we submitted fills under an SDK-assigned
+        id that parses as no signal. Attribution falls back to the broker
+        order id persisted at submit time - the in-memory map first, then the
+        database - but only when the resolved signal is itself an exit *as the
+        ledger defines it* (``is_exit_only_signal_metadata``): a
+        position-close deal carrying an *entry* order's id must still take
+        the broker-close path, which resolves the position's real opener.
+        ``position_id`` is the fill's own position: a resolved exit whose
+        recorded position id disagrees cannot be this fill's owner.
+        """
+        if order_id is None:
+            return None
+        resolved = self._order_id_to_signal_id.get(order_id)
+        if resolved is None:
+            owner_ids = await asyncio.to_thread(
+                find_live_signal_ids_by_broker_order_id,
+                self.account_config_id,
+                str(order_id),
+            )
+            if len(owner_ids) == 1:
+                resolved = owner_ids[0]
+            elif owner_ids:
+                # ``broker_order_id`` is indexed, not unique: a recovered
+                # duplicate can share one. Only an exit-only signal can
+                # claim a position-close fill this way, so when exactly one
+                # match is an exit it is the plausible owner; anything more
+                # ambiguous stays unresolved and takes the broker-close
+                # path, which resolves the position's real opener.
+                exit_owners: list[str] = []
+                for owner_id in owner_ids:
+                    owner_metadata = await asyncio.to_thread(
+                        get_live_signal_metadata, owner_id
+                    )
+                    if is_exit_only_signal_metadata(owner_metadata or {}):
+                        exit_owners.append(owner_id)
+                if len(exit_owners) == 1:
+                    resolved = exit_owners[0]
+        if not resolved:
+            return None
+        if not await self._exit_metadata_allows_position_close_claim(
+            str(resolved), position_id=position_id
+        ):
+            return None
+        try:
+            return UUID(str(resolved))
+        except (ValueError, AttributeError, TypeError):
+            return None
+
+    async def _exit_metadata_allows_position_close_claim(
+        self, signal_id: str, *, position_id: int | None
+    ) -> bool:
+        """Whether the persisted signal may claim a position-close fill.
+
+        THE shared exit-claim predicate for every attribution path (#441,
+        #519): the signal must live on THIS account, be an exit-only signal -
+        the ledger's own definition, ``is_exit_only_signal_metadata`` - and
+        have a recorded position id that does not disprove the match. A
+        signal with no position id recorded cannot disprove the match and
+        keeps the claim; malformed position metadata fails closed. The
+        account check lives here, not in the callers, so no attribution path
+        can invoke the metadata check without it.
+        """
+        account_id = await asyncio.to_thread(get_live_signal_account_id, signal_id)
+        if account_id is None or str(account_id) != str(self.account_config_id):
+            return False
+        metadata = await asyncio.to_thread(get_live_signal_metadata, signal_id)
+        # The LEDGER's exit predicate, not a looser one: a fill attributed to
+        # a signal the ledger counts as an entry would open quantity instead
+        # of reducing it.
+        if not is_exit_only_signal_metadata(metadata or {}):
+            return False
+        if position_id is not None:
+            # A broker order id is not unique, so the resolved exit can still
+            # be the wrong owner: its recorded position id is the last check
+            # that it closed THIS position. A signal with none recorded
+            # cannot disprove the match and keeps the attribution.
+            try:
+                owner_position_id = self._requested_exit_position_id(metadata or {})
+            except ValueError:
+                # Malformed position metadata cannot disprove the match, but
+                # a corrupt exit signal must not claim the fill either:
+                # fail closed to the broker-close path.
+                return False
+            if owner_position_id is not None and owner_position_id != position_id:
+                return False
+        return True
+
+    async def _resolved_signal_owns_fill_order(
+        self, signal_id: UUID, *, order_id: int | None
+    ) -> bool:
+        """Whether the fill's broker order id proves the resolved signal owns it.
+
+        Order identity, not the close marker, decides who a position-close
+        fill belongs to (#519 review): on a NETTED book our own entry in the
+        opposite direction reduces the open position, so its deal legitimately
+        carries ``closePositionDetail`` - and rerouting it to the broker-close
+        path would book that entry fill as a synthetic close of another
+        deployment's parent. The ``clientOrderId``-resolved signal stays the
+        owner whenever the fill's order id IS that signal's own order: the
+        in-memory submit map first, then the persisted ``broker_order_id`` -
+        and a persisted match only counts for a signal on THIS account,
+        because broker order ids are only unique per account. Any other
+        order id - including a broker-created SL/TP order echoing the entry's
+        ``clientOrderId`` - keeps the reroute to the exit claim and then the
+        broker-close path.
+
+        ``False`` means PROVEN mismatch only: the map or the persisted
+        ``broker_order_id`` names a different order, the signal lives on
+        another account, or the signal row is absent (signal rows are saved
+        before submit, so an absent row cannot be our own netted entry - the
+        broker-close path resolves the real opener). Everything else keeps
+        the resolved signal, exactly as before this check existed: no order
+        id to compare, an unparseable map value, or no persisted
+        ``broker_order_id`` yet (the crash window between the submit ack and
+        the persist) - the worst case is the original self-healing
+        "skipped beyond cumulative, booked at reconnect".
+        """
+        if order_id is None:
+            return True
+        mapped = self._order_id_to_signal_id.get(order_id)
+        if mapped is not None:
+            # Compare as UUIDs, not strings: the map and ``signal_id`` are
+            # both canonical today, but a casing/hyphenation drift must not
+            # silently reroute our own entry fills onto the broker-close path.
+            # A value that does not parse cannot be compared at all - that is
+            # not proof of mismatch, so the signal keeps the fill.
+            try:
+                return UUID(str(mapped)) == signal_id
+            except (ValueError, AttributeError, TypeError):
+                return True
+        account_id = await asyncio.to_thread(
+            get_live_signal_account_id, str(signal_id)
+        )
+        if account_id is None or str(account_id) != str(self.account_config_id):
+            # A signal on another account - or no signal row at all, which
+            # cannot be our own entry because rows are saved before submit -
+            # can never own this account's fill: disproven.
+            return False
+        persisted_order_id = await asyncio.to_thread(
+            get_live_signal_broker_order_id, str(signal_id)
+        )
+        if not persisted_order_id:
+            return True
+        return persisted_order_id == str(order_id)
+
+    async def _position_close_exit_claim(
+        self, signal_id: UUID, *, position_id: int | None
+    ) -> UUID | None:
+        """The signal a position-close fill's resolved id may claim, or ``None``.
+
+        A ``clientOrderId`` that parses to a signal is trusted for ordinary
+        fills because only this platform writes it - but a broker-side SL/TP
+        close order can ECHO the entry order's id onto the close (#519), and
+        booking that fill on the entry would add quantity on the wrong side
+        while the broker cumulative cap swallows the close until the next
+        reconnect. The rule ``_exit_signal_uuid_for_order_id`` applies to
+        broker order ids applies here too: only an exit-only signal of THIS
+        account may claim the fill. Anything else returns ``None`` so the
+        caller takes the exit order-id fallback and then the broker-close
+        path, which resolves the position's real opener.
+
+        In practice the positive branch cannot trigger on cTrader today:
+        exit signals are submitted as ``ProtoOAClosePositionReq``, which
+        carries no ``clientOrderId`` of ours, so a ``clientOrderId`` never
+        resolves to one. The claim stays anyway - it is the shared predicate
+        ``_exit_signal_uuid_for_order_id`` also relies on, and a future
+        client-order-id-bearing exit path must not silently bypass the
+        account/exit/position checks.
+        """
+        resolved = str(signal_id)
+        if not await self._exit_metadata_allows_position_close_claim(
+            resolved, position_id=position_id
+        ):
+            return None
+        return signal_id
+
+    def _close_position_fill_pending(self, *, order: Any | None, deal: Any | None) -> bool:
+        """Whether this position-close fill belongs to an in-flight close submit.
+
+        While ``submit_order`` waits on a ``ClosePositionReq`` response the
+        broker order id is still unknown, so the fill's order id resolves to
+        nothing and the event would be booked as a broker-side close - the
+        misattribution this guard exists to prevent. The submit registers its
+        position id for exactly that window; a fill on it is retained for
+        reconciliation, which re-reads it once ownership is recorded. Marks
+        expire so a failed submit cannot hold a genuine broker-side close on
+        the position out of the stream path indefinitely.
+        """
+        if not self._pending_close_positions:
+            return False
+        if not self._event_is_position_close(order, deal):
+            return False
+        position_id = self._position_id_from_payload(order, deal)
+        if position_id is None:
+            return False
+        return self._pending_close_position_active(position_id)
+
+    def _pending_close_position_active(self, position_id: int) -> bool:
+        """Whether an unexpired close submit still marks this position pending.
+
+        Marks are per submitting signal and expire individually; expired
+        entries are pruned here so a dead submit cannot hold the guard (or
+        the dict) forever.
+        """
+        marks = self._pending_close_positions.get(position_id)
+        if not marks:
+            return False
+        now = time.monotonic()
+        for signal_id in [
+            sid
+            for sid, marked_at in marks.items()
+            if now - marked_at > _PENDING_CLOSE_POSITION_TTL_SECONDS
+        ]:
+            del marks[signal_id]
+            # An expired mark means a submit's broker outcome stayed unknown
+            # past the TTL: retention is gone, so a later fill on this
+            # position books as a broker-side close. Surface it - silent
+            # expiry would hide exactly the mis-booking the mark prevents.
+            logger.warning(
+                "cTrader pending close mark expired before the submit's "
+                "broker order id was known; fills on the position may book "
+                "as broker-side closes",
+                extra={
+                    "data": {
+                        "account_id": self.account_config_id,
+                        "position_id": position_id,
+                        "signal_id": signal_id,
+                    }
+                },
+            )
+        if not marks:
+            self._pending_close_positions.pop(position_id, None)
+            return False
+        return True
+
+    def _clear_pending_close_mark(self, position_id: int, signal_id: str) -> None:
+        """Lift one submit's pending mark on a position.
+
+        Only this signal's entry is removed: a second close submit still in
+        flight on the same position keeps its own guard. When the position's
+        last mark lifts and fills are parked waiting on it, the next
+        reconciliation pass is expedited - the parked fill can attribute as
+        soon as the order id is known instead of waiting out the retry
+        interval.
+        """
+        marks = self._pending_close_positions.get(position_id)
+        if marks is None:
+            return
+        marks.pop(signal_id, None)
+        if marks:
+            return
+        self._pending_close_positions.pop(position_id, None)
+        if self._budget_free_fill_event_ids:
+            self._reconciliation_required = True
+            self._reconciliation_retry_at = 0.0
 
     @staticmethod
     def _resolve_execution_price(*, order: Any | None, deal: Any | None) -> float:
@@ -3755,52 +7102,43 @@ class CTraderLiveAdapter(BaseLiveAdapter):
         return 0.0
 
     @staticmethod
-    def _build_dedupe_key(
-        deal: Any | None,
-        *,
-        order_id: int | None,
-        timestamp_ms: int,
-        filled_volume: float,
-        order_cumulative_volume: float = 0.0,
-    ) -> str:
-        """A key that separates two fills without ever counting one twice.
+    def _stated_order_cumulative_volume(order: Any | None) -> float | None:
+        """``executedVolume`` exactly as the order states it, ``None`` when absent.
 
-        The broker's `dealId` is the only identifier that is unique per fill by construction,
-        so it is used whenever it is present. When it is not, identity has to come from
-        something else, and the previous fallback - `(order, timestamp, volume)` - collided on
-        exactly the fills it existed to separate: two equal-sized fills in the same millisecond
-        on one order produced one key, and the second was logged as a duplicate and dropped.
-        The position then ends up short with a log line arguing against it.
-
-        Two stronger fallbacks, in order:
-
-        - the order's **cumulative** executed volume, which strictly increases per fill, so two
-          distinct fills always differ and a repeat of the same value is a redelivery of the
-          same order state;
-        - a millisecond timestamp plus the volume, which is adequate but not proof.
-
-        When none of the three is available the key cannot be derived at all, and this raises
-        instead of inventing one. The neighbouring checks in `_persist_execution_event` refuse
-        the same way for a non-positive volume and an unresolvable symbol; the event is then
-        retained for reconciliation, which reads deals that *do* carry ids. Silently colliding
-        would lose a real fill, and inventing a per-event unique key would count a redelivery
-        twice - both are money errors, so neither is chosen.
+        ``ProtoOAOrder.executedVolume`` is ``optional``, so ``HasField`` (or
+        attribute presence on a test double) separates "the broker sent no
+        cumulative" - the plain-insert case - from a sent ``0``, negative or
+        non-finite value, which ``record_fill`` refuses rather than storing
+        uncapped. ``_resolve_order_cumulative_volume`` keeps its sanitized
+        ``0.0`` contract for the dedupe key and the broker-close cap, where
+        "unreadable" and "absent" are the same answer.
         """
-        deal_id = int(getattr(deal, "dealId", 0) or 0) if deal is not None else 0
-        if deal_id > 0:
-            return f"ctrader:deal:{deal_id}"
-        if order_cumulative_volume > 0:
-            cumulative_text = _format_key_quantity(order_cumulative_volume)
-            return f"ctrader:order:{order_id or ''}:cum:{cumulative_text}"
-        if timestamp_ms > 0:
-            return (
-                f"ctrader:order:{order_id or ''}:{timestamp_ms}:"
-                f"{_format_key_quantity(filled_volume)}"
-            )
-        raise ValueError(
-            "cTrader fill carries no deal id, no cumulative order volume and no timestamp, so "
-            "two distinct fills on this order would be indistinguishable; retaining the event "
-            "for reconciliation rather than storing it under a key that may collide."
+        if order is None or not CTraderLiveAdapter._has_proto_field(
+            order, "executedVolume"
+        ):
+            return None
+        return _to_float(getattr(order, "executedVolume", 0.0))
+
+    def _cumulative_qty_for_write(
+        self, stated_volume: float | None, symbol: str | None
+    ) -> float | None:
+        """The stated cumulative in qty units for ``record_fill``, ``None`` when absent.
+
+        A positive finite cumulative converts with the fill symbol's scale,
+        exactly as before; ``symbol=None`` (unresolvable) degrades to ``None``
+        - no cap could be applied anyway, the same plain insert the old
+        ``0.0`` produced. A stated non-finite or non-positive value is
+        returned unconverted: units are irrelevant because the writer refuses
+        it before any save runs.
+        """
+        if stated_volume is None:
+            return None
+        if not math.isfinite(stated_volume) or stated_volume <= 0:
+            return stated_volume
+        if symbol is None:
+            return None
+        return _broker_volume_to_qty(
+            stated_volume, self._scale_for(symbol).volume_per_qty
         )
 
     def _requeue_execution_event(self, event: Any) -> bool:
@@ -3825,6 +7163,78 @@ class CTraderLiveAdapter(BaseLiveAdapter):
 
     def _ack_execution_event(self, event: Any) -> None:
         self._execution_retry_counts.pop(id(event), None)
+        self._budget_free_fill_event_ids.discard(id(event))
+
+    def _park_budget_free_fill(self, event: Any, *, reason: str) -> None:
+        """Park a fill retained without spending the retry budget.
+
+        The event waits in ``_unresolved_execution_events`` - the same deque
+        every other retained fill uses - but never spends
+        ``EXECUTION_RETRY_LIMIT``: its cause (an in-flight close submit, an
+        unreadable position-order list) can outlive the budget many times
+        over, and a budgeted requeue would crash-loop the listener (and
+        delay every other fill on the account). Reconciliation is re-armed
+        on a paced interval instead: each pass may resolve the cause -
+        recover the close's broker order id, retry the order-list read -
+        and requeue the event for attribution. ``reason`` names the cause
+        in the park log.
+        """
+        if len(self._unresolved_execution_events) >= UNRESOLVED_EXECUTION_EVENT_LIMIT:
+            # Degenerate overflow: the deque is full, so fall back to the
+            # budgeted path rather than dropping the fill.
+            logger.warning(
+                "cTrader budget-free fill park overflowed the unresolved "
+                "deque; falling back to the budgeted requeue",
+                extra={"data": {"account_id": self.ctid_trader_account_id}},
+            )
+            if not self._requeue_execution_event(event):
+                raise RuntimeError(
+                    "cTrader execution event could not be requeued after "
+                    "budget-free retention; broker reconciliation is "
+                    "required."
+                )
+            return
+        self._reconciliation_required = True
+        self._reconciliation_retry_at = (
+            time.monotonic() + _BUDGET_FREE_FILL_RECONCILE_SECONDS
+        )
+        self._unresolved_execution_events.append(event)
+        self._budget_free_fill_event_ids.add(id(event))
+        logger.info(
+            "cTrader position-close fill retained without retry budget; "
+            "parked for reconciliation",
+            extra={
+                "data": {
+                    "account_id": self.ctid_trader_account_id,
+                    "reason": reason,
+                    "unresolved_events": len(self._unresolved_execution_events),
+                }
+            },
+        )
+
+    def _requeue_budget_free_fill(self, event: Any) -> bool:
+        """Return a parked budget-free fill to the queue without spending budget."""
+        try:
+            self._execution_queue.put_nowait(event)
+        except asyncio.QueueFull:
+            return False
+        return True
+
+    def _listener_reconnect_delay_seconds(self) -> float:
+        """Seconds ``listen_executions`` should still wait before reconnecting.
+
+        A teardown (or transport loss) wakes the listener immediately so the
+        gap is reconciled now rather than after the 30 s queue timeout, but a
+        broker that keeps dropping the session right after auth would
+        otherwise spin connect/auth/disconnect with no floor. Returns the
+        remaining fraction of ``_LISTENER_RECONNECT_MIN_INTERVAL_SECONDS``.
+        """
+        if not self._last_session_teardown_at:
+            return 0.0
+        elapsed = time.monotonic() - self._last_session_teardown_at
+        return max(
+            0.0, _LISTENER_RECONNECT_MIN_INTERVAL_SECONDS - elapsed
+        )
 
     async def listen_executions(self) -> None:
         backoff_seconds = 2
@@ -3832,11 +7242,16 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             event: Any | None = None
             try:
                 if not self._connected or not self._authenticated:
+                    reconnect_delay = self._listener_reconnect_delay_seconds()
+                    if reconnect_delay > 0:
+                        await asyncio.sleep(reconnect_delay)
                     await self.connect()
 
                 await self._run_pending_reconciliation(backoff_seconds)
 
                 event = await asyncio.wait_for(self._execution_queue.get(), timeout=30)
+                if event is _EXECUTION_RECONCILE_WAKE:
+                    continue
                 await self._persist_execution_event(event)
                 self._ack_execution_event(event)
                 backoff_seconds = 2
@@ -3853,7 +7268,17 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                     ) from exc
                 self._log_listener_terminal_auth_failure(exc)
                 return
-            except Exception as exc:
+            except Exception as exc:  # except-kind: money-decision
+                if event is not None and isinstance(
+                    exc, _BudgetFreeFillRetentionError
+                ):
+                    self._park_budget_free_fill(
+                        event,
+                        reason=exc.park_reason or type(exc).__name__,
+                    )
+                    continue
+                if event is not None:
+                    self._budget_free_fill_event_ids.discard(id(event))
                 if event is not None and not self._requeue_execution_event(event):
                     raise RuntimeError(
                         "cTrader execution event exhausted its retry budget; "
@@ -3883,7 +7308,7 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             await self.reconcile_executions()
         except CTraderAuthTerminalError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # except-kind: money-decision
             self._reconciliation_retry_at = time.monotonic() + backoff_seconds
             logger.warning(
                 "cTrader overflow reconciliation failed; queue processing continues",
@@ -3900,7 +7325,13 @@ class CTraderLiveAdapter(BaseLiveAdapter):
             self._unresolved_execution_events.clear()
             still_unresolved: list[Any] = []
             for pending_event in unresolved:
-                requeued = self._requeue_execution_event(pending_event)
+                if id(pending_event) in self._budget_free_fill_event_ids:
+                    # Parked budget-free (in-flight close submit, unreadable
+                    # order list): requeue WITHOUT spending the retry budget -
+                    # the cause can outlive the whole budget many times over.
+                    requeued = self._requeue_budget_free_fill(pending_event)
+                else:
+                    requeued = self._requeue_execution_event(pending_event)
                 if not requeued or any(
                     id(pending_event) == id(stored_event)
                     for stored_event in self._unresolved_execution_events
@@ -3911,9 +7342,17 @@ class CTraderLiveAdapter(BaseLiveAdapter):
                 self._unresolved_execution_events.extend(
                     still_unresolved[:UNRESOLVED_EXECUTION_EVENT_LIMIT]
                 )
+                # Forget ids of events that left the deque: an id() is only
+                # meaningful while its event object is still referenced, and
+                # a stale entry would budget-free-requeue an unrelated fill.
+                self._budget_free_fill_event_ids.intersection_update(
+                    id(stored_event)
+                    for stored_event in self._unresolved_execution_events
+                )
                 self._reconciliation_required = True
                 self._reconciliation_retry_at = time.monotonic() + backoff_seconds
                 return
+            self._budget_free_fill_event_ids.clear()
             self._reconciliation_required = False
             self._reconciliation_retry_at = 0.0
 

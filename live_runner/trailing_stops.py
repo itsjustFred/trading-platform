@@ -59,18 +59,25 @@ from typing import Any
 
 import pandas as pd
 
-from live_runner.base_adapter import BaseLiveAdapter, ProtectiveStop
-from live_runner.signal_sources.execution_timing import _timeframe_seconds
+from live_runner.base_adapter import (
+    BaseLiveAdapter,
+    ProtectiveStop,
+    adapter_implements,
+)
+from live_runner.shutdown import BrokerMutationGate
+from live_runner.signal_sources.execution_timing import timeframe_seconds
 from risk import RiskEngine, TradeSignal
 from shared.database import find_latest_filled_live_entry_signals
 from shared.logging import get_logger
 from shared.models import LiveDeploymentConfig
 from shared.sentry import capture_exception, capture_message
 from shared.trailing import (
+    REMOVED_TRAILING_MODES,
     TRAILING_MODE_NONE,
     TRAILING_SL_CONFIG_METADATA_KEY,
     live_supported_trailing_modes,
     live_trailing_timeframes,
+    normalize_trailing_mode,
     validate_live_trailing_timeframe,
     validate_trailing_sl_config,
 )
@@ -112,7 +119,9 @@ _STOP_QTY_TOLERANCE = 1e-9
 EntrySignalLoader = Callable[[list[str], list[str]], dict[str, dict[str, Any]]]
 
 
-def adapter_live_trailing_modes(adapter: Any) -> frozenset[str]:
+def adapter_live_trailing_modes(
+    adapter: BaseLiveAdapter | None,
+) -> frozenset[str]:
     """Trailing modes the live path executes through this adapter instance.
 
     The per-broker table in ``shared.trailing`` AND the adapter's own
@@ -123,14 +132,16 @@ def adapter_live_trailing_modes(adapter: Any) -> frozenset[str]:
     if adapter is None:
         return live_supported_trailing_modes(None, supports_stop_amendment=False)
     try:
-        broker = getattr(adapter, "broker_name", "")
-        can_amend = getattr(adapter, "supports_stop_amendment", False) is True
-    except Exception:
+        broker = adapter.broker_name
+        can_amend = adapter.supports_stop_amendment is True
+    except Exception:  # except-kind: money-decision
         return live_supported_trailing_modes(None, supports_stop_amendment=False)
     return live_supported_trailing_modes(broker, supports_stop_amendment=can_amend)
 
 
-def adapter_live_trailing_timeframes(adapter: Any) -> frozenset[str]:
+def adapter_live_trailing_timeframes(
+    adapter: BaseLiveAdapter | None,
+) -> frozenset[str]:
     """Signal timeframes the live path can trail on through this adapter instance.
 
     The per-broker table in ``shared.trailing`` AND the adapter's own market-data
@@ -139,11 +150,13 @@ def adapter_live_trailing_timeframes(adapter: Any) -> frozenset[str]:
     if adapter is None:
         return frozenset()
     try:
-        timeframes = live_trailing_timeframes(getattr(adapter, "broker_name", ""))
-        serves = getattr(adapter, "supports_market_data_timeframe", None)
-        if callable(serves):
-            timeframes = frozenset(item for item in timeframes if serves(item))
-    except Exception:
+        timeframes = live_trailing_timeframes(adapter.broker_name)
+        timeframes = frozenset(
+            item
+            for item in timeframes
+            if adapter.supports_market_data_timeframe(item)
+        )
+    except Exception:  # except-kind: money-decision
         return frozenset()
     return timeframes
 
@@ -222,8 +235,8 @@ def _normalize_symbol(value: object) -> str:
 
 
 def _signal_timeframe(deployment: LiveDeploymentConfig) -> str:
-    configured = (deployment.signal_config or {}).get("timeframe")
-    return str(configured or deployment.timeframe or "").strip()
+    """The deployment's own signal timeframe, resolved by the model."""
+    return deployment.signal_timeframe
 
 
 def _position_qty(position: Mapping[str, Any]) -> float:
@@ -256,9 +269,11 @@ class LiveTrailingStopManager:
         *,
         load_entry_signals: EntrySignalLoader = find_latest_filled_live_entry_signals,
         risk_engine: RiskEngine | None = None,
+        mutation_gate: BrokerMutationGate | None = None,
     ) -> None:
         self._load_entry_signals = load_entry_signals
         self._risk_engine = risk_engine or RiskEngine()
+        self._mutation_gate = mutation_gate
         self._trails: dict[tuple[str, str], _Trail] = {}
         self._schedules: dict[str, _AccountSchedule] = {}
 
@@ -293,7 +308,7 @@ class LiveTrailingStopManager:
             account_id: adapter
             for account_id, adapter in adapters.items()
             if account_id in active_by_account
-            and getattr(adapter, "supports_stop_amendment", False) is True
+            and adapter.supports_stop_amendment is True
         }
         # Accounts that left the eligible set keep no state: their positions
         # are no longer ours to trail, and a later return starts from the
@@ -312,7 +327,7 @@ class LiveTrailingStopManager:
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # except-kind: money-decision
                 self._surface(
                     "Live trailing-stop pass failed for account; broker-side stops are unchanged",
                     exc,
@@ -336,11 +351,19 @@ class LiveTrailingStopManager:
         deployments: list[LiveDeploymentConfig],
         moment: datetime,
     ) -> bool:
-        seconds = [
-            value
-            for value in (_timeframe_seconds(_signal_timeframe(item)) for item in deployments)
-            if value
-        ]
+        seconds = []
+        for item in deployments:
+            try:
+                value = timeframe_seconds(_signal_timeframe(item))
+            except ValueError:
+                # Unrecognised or variable-duration timeframe: it
+                # contributes no bar length here, and the per-position
+                # pass reports it as a permanent failure rather than
+                # letting the ``<n><unit>`` grammar size the schedule on
+                # a fabricated bar (#488).
+                continue
+            if value:
+                seconds.append(value)
         # A deployment without a usable timeframe still has to be visited so
         # the problem is reported per position; a minute is the fallback pace.
         slot_seconds = min(seconds) if seconds else 60
@@ -423,19 +446,38 @@ class LiveTrailingStopManager:
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # except-kind: money-decision
                 needs_retry |= self._record_failure(key, entry, exc, context, moment)
         return needs_retry
 
+    async def _amend_stop(
+        self, adapter: BaseLiveAdapter, current: ProtectiveStop, target: float
+    ) -> ProtectiveStop | None:
+        """Amend the broker-side stop under the shutdown drain guard.
+
+        ``None`` means the daemon refused to start this mutation because it is
+        shutting down; the caller then leaves the bars unprocessed. An amendment
+        that was allowed to start is registered on the shutdown ledger, so the
+        shutdown drain waits for it rather than cancelling a request whose
+        broker outcome is unknown.
+        """
+        if self._mutation_gate is None:
+            return await adapter.amend_protective_stop(current, target)
+        async with self._mutation_gate() as may_mutate:
+            if not may_mutate:
+                return None
+            return await adapter.amend_protective_stop(current, target)
+
     @staticmethod
     async def _read_positions(adapter: BaseLiveAdapter) -> dict[str, Mapping[str, Any]]:
-        get_positions = getattr(adapter, "get_positions", None)
-        if not callable(get_positions):
+        try:
+            rows = await adapter.get_positions()
+        except NotImplementedError:
             raise _TrailingFailure(
                 f"{type(adapter).__name__} cannot report positions to trail"
-            )
+            ) from None
         positions: dict[str, Mapping[str, Any]] = {}
-        for row in await get_positions():
+        for row in rows:
             symbol = _normalize_symbol(row.get("symbol"))
             if symbol:
                 positions[symbol] = row
@@ -473,7 +515,7 @@ class LiveTrailingStopManager:
             stops = list(await adapter.list_protective_stops())
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # except-kind: money-decision
             return None, self._record_outage(outage, exc, account_context, moment)
         self._resume(outage, account_context)
         return stops, False
@@ -576,6 +618,16 @@ class LiveTrailingStopManager:
         if entry is None:
             return None
         trailing_cfg = (entry.get("metadata") or {}).get(TRAILING_SL_CONFIG_METADATA_KEY)
+        # A persisted entry signal can still name a removed mode (e.g. a
+        # position opened before the workflow was deleted): the order is
+        # already at the broker, so there is nothing left to refuse — the
+        # position simply has no trailing, exactly as the removed
+        # ``supertrend_flip`` skip did on main. New signals naming a removed
+        # mode are still refused at submission and validation.
+        if isinstance(trailing_cfg, Mapping) and normalize_trailing_mode(
+            trailing_cfg.get("mode")
+        ) in REMOVED_TRAILING_MODES:
+            return None
         # A persisted signal whose mode this adapter cannot execute should
         # have been refused at submission; if one exists it is reported, never
         # silently skipped.
@@ -597,7 +649,10 @@ class LiveTrailingStopManager:
             )
         if (action == "buy") != (qty > 0):
             return None
-        return dict(trailing_cfg)
+        # ``validate_trailing_sl_config`` returns ``None`` for a ``None`` config
+        # and raises for anything that is not a mapping, so reaching here means
+        # ``trailing_cfg`` is a validated dict; mypy cannot follow that guard.
+        return dict(trailing_cfg)  # type: ignore[arg-type]
 
     # ── one position ─────────────────────────────────────────────────────
 
@@ -623,7 +678,14 @@ class LiveTrailingStopManager:
             self._trails[key] = trail
 
         timeframe = _signal_timeframe(deployment)
-        bar_seconds = _timeframe_seconds(timeframe)
+        try:
+            bar_seconds = timeframe_seconds(timeframe)
+        except ValueError as exc:
+            raise _TrailingFailure(
+                f"deployment timeframe {timeframe!r} is not a recognised "
+                "execution timeframe",
+                permanent=True,
+            ) from exc
         if not bar_seconds:
             raise _TrailingFailure(
                 f"deployment timeframe {timeframe!r} has no bar length to trail on",
@@ -702,7 +764,22 @@ class LiveTrailingStopManager:
         )
         if improves:
             context["target_stop"] = target
-            amended = await adapter.amend_protective_stop(current, target)
+            amended = await self._amend_stop(adapter, current, target)
+            if amended is None:
+                # The daemon is shutting down and refused to start a broker
+                # mutation: leave these bars unprocessed so the next pass
+                # recomputes the same target instead of skipping it, and come
+                # back early rather than recording progress that did not
+                # happen. The broker-side stop stays at the previous level, so
+                # say so: an operator reading the shutdown log has to know the
+                # stop was not moved.
+                logger.warning(
+                    "Trailing-stop amendment refused during shutdown; the "
+                    "broker-side stop stays at its previous level and the bars "
+                    "are retried",
+                    extra={"data": dict(context)},
+                )
+                return True
             logger.info(
                 "Trailed live stop",
                 extra={
@@ -726,14 +803,13 @@ class LiveTrailingStopManager:
 
     @staticmethod
     def _market_data_source(adapter: BaseLiveAdapter, timeframe: str) -> Callable[..., Any]:
-        get_market_data = getattr(adapter, "get_market_data", None)
-        if not callable(get_market_data):
+        get_market_data = adapter.get_market_data
+        if not adapter_implements(adapter, BaseLiveAdapter.get_market_data):
             raise _TrailingFailure(
                 f"{type(adapter).__name__} provides no market data to trail on",
                 permanent=True,
             )
-        serves = getattr(adapter, "supports_market_data_timeframe", None)
-        if (callable(serves) and not serves(timeframe)) or str(
+        if (not adapter.supports_market_data_timeframe(timeframe)) or str(
             timeframe
         ).strip().lower() not in adapter_live_trailing_timeframes(adapter):
             # No retry can make the broker serve this timeframe.
@@ -790,7 +866,7 @@ class LiveTrailingStopManager:
         if not math.isfinite(entry_price) or entry_price <= 0:
             entry_price = bars[0][1]
         signal = TradeSignal(
-            action=action,
+            action=action,  # type: ignore[arg-type]  # restricted to buy/sell by the guard above
             symbol=symbol,
             entry_price=entry_price,
             stop_loss=current.stop_price,
@@ -909,7 +985,10 @@ class LiveTrailingStopManager:
             raise _TrailingFailure("market data has no timestamp/close columns")
         bars: list[tuple[datetime, float]] = []
         ordered = frame.sort_values("timestamp")
-        for raw_time, raw_close in zip(ordered["timestamp"], ordered["close"]):
+        # Both are columns of the same sorted frame, so the two are the same
+        # length by construction: ``strict=True`` turns them getting out of step
+        # into an error instead of pairing a close with the wrong time.
+        for raw_time, raw_close in zip(ordered["timestamp"], ordered["close"], strict=True):
             opened = pd.Timestamp(raw_time)
             if opened.tzinfo is None:
                 opened = opened.tz_localize("UTC")
@@ -980,7 +1059,7 @@ async def run_trailing_stops_loop(
             await manager.run_once(eligible_adapters(), current_deployments())
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # except-kind: loop-survival
             LiveTrailingStopManager._surface(
                 "Live trailing-stop tick failed", exc, {"phase": "tick"}
             )

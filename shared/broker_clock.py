@@ -30,7 +30,7 @@ property of that broker's history, which only the history itself can tell.
 The profiles below are *empirical*: they are what the broker's tester history
 shows, not what the broker documents. Their evidence is recorded beside each
 profile and in
-``strategy-comparisons/intraday_volatility_breakout/audit/README.md``.
+``scripts/intraday_volatility_breakout_audit/README.md``.
 
 The conversion produces *naive* server wall-clock timestamps. pandas does not
 reliably accept a custom ``tzinfo`` for vectorised conversion, and a broker
@@ -47,6 +47,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 
 import numpy as np
 import pandas as pd
@@ -88,7 +89,7 @@ class BrokerClock:
             raise ValueError(
                 f"broker clock {self.name!r}: only the first segment may be open-ended"
             )
-        if any(later <= earlier for earlier, later in zip(starts, starts[1:])):
+        if any(later <= earlier for earlier, later in pairwise(starts)):
             raise ValueError(
                 f"broker clock {self.name!r}: segment starts must be strictly increasing"
             )

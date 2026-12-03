@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of mutating another tree's schema. See
 # tests/test_script_import_origin.py; run as:
@@ -35,7 +35,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("adaptive_harvester")
 # --- end import-origin guard ---
@@ -44,14 +44,15 @@ _guard.ensure_own_checkout("adaptive_harvester")
 # scripts that must carry the guard. Kept deliberately, and silenced rather than removed:
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
-from data_tools.downloaders.dukascopy_native import (
+from data_tools.dukascopy.native import (
     SYMBOL_CONFIG,
-    _get_decimal_factor,
     decompress_bi5,
     generate_tick_urls,
+    get_decimal_factor,
     parse_ticks,
 )
-from shared.atomic_io import write_text_atomically
+from shared import ohlcv_store
+from shared.atomic_io import write_parquet_atomically, write_text_atomically
 from shared.constants import resolve_genesis_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -466,7 +467,7 @@ def _assemble_tick_dataframe(
     successful_results: list[tuple[datetime, bytes]],
     instrument: str,
 ) -> pd.DataFrame:
-    decimal_factor = int(_get_decimal_factor(instrument))
+    decimal_factor = int(get_decimal_factor(instrument))
     all_ticks: list[tuple[datetime, float, float, float, float]] = []
     for hour_start, data in sorted(successful_results, key=lambda item: item[0]):
         raw = decompress_bi5(data)
@@ -488,7 +489,6 @@ def _assemble_tick_dataframe(
 
 async def _download_month(
     symbol: str,
-    asset_class: str,
     instrument: str,
     month_start: date,
     month_end_exclusive: date,
@@ -618,16 +618,15 @@ async def _download_month(
     if frame.empty:
         raise RuntimeError(f"[{_month_label(month_start)}] Parsed tick dataframe is empty.")
 
-    out_path = (
-        DATA_DIR
-        / "ohlcv"
-        / "dukascopy"
-        / asset_class
-        / symbol.upper()
-        / f"tick_{month_start.year:04d}_{month_start.month:02d}.parquet"
+    out_path = ohlcv_store.data_path(
+        DATA_DIR,
+        "dukascopy",
+        symbol.upper(),
+        "tick",
+        segment=f"{month_start.year:04d}_{month_start.month:02d}",
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(out_path, index=False)
+    write_parquet_atomically(out_path, frame)
     rows = len(frame)
     del frame
     del successful_results
@@ -720,7 +719,6 @@ def _run(
             result = asyncio.run(
                 _download_month(
                     symbol=symbol,
-                    asset_class=asset_class,
                     instrument=instrument,
                     month_start=month_start,
                     month_end_exclusive=month_end,
@@ -836,4 +834,4 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except KeyboardInterrupt:
-        raise SystemExit(130)
+        raise SystemExit(130) from None

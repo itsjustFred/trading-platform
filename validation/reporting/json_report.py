@@ -29,7 +29,11 @@ from validation.comparison.delta_report import (
 from validation.comparison.matcher import MatchResult, TradeMatcher
 from validation.comparison.tolerances import finite_tolerance, relative_difference
 from validation.readiness.models import ReadinessReport
-from validation.reference import ValidationReference
+from validation.reference import (
+    FRACTION_SCALE_FRAMEWORKS,
+    PERCENT_SCALE_FRAMEWORKS,
+    ValidationReference,
+)
 from validation.stats.calculator import TradeStatistics, compute_trade_statistics
 
 
@@ -63,12 +67,26 @@ def _sanitize_json_numbers(obj: Any) -> Any:
 
 def _stats_from_values(
     values: dict[str, Any],
-    source_framework: str | None = None,
+    source_framework: str,
 ) -> TradeStatistics:
     """Build canonical TradeStatistics from a raw stats mapping."""
     allowed_fields = set(TradeStatistics.model_fields.keys())
     filtered = {k: v for k, v in values.items() if k in allowed_fields}
-    if source_framework in {"mt5_xlsx", "mt5_html"}:
+    # MT5 reports print win_rate/max_drawdown_pct as percentages (0-100)
+    # while canonical stats use fractions. Opt-in per framework name via
+    # ``PERCENT_SCALE_FRAMEWORKS``, never a prefix match. A framework that
+    # is not classified in either scale set is a registration bug —
+    # fail closed rather than silently pick a scale.
+    if (
+        source_framework not in PERCENT_SCALE_FRAMEWORKS
+        and source_framework not in FRACTION_SCALE_FRAMEWORKS
+    ):
+        raise ValueError(
+            f"source_framework {source_framework!r} is not classified "
+            "for stat scaling; register it in PERCENT_SCALE_FRAMEWORKS "
+            "or FRACTION_SCALE_FRAMEWORKS"
+        )
+    if source_framework in PERCENT_SCALE_FRAMEWORKS:
         for field in ("win_rate", "max_drawdown_pct"):
             value = filtered.get(field)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -373,17 +391,17 @@ def _extract_risk_deltas(risk_delta_report: Any) -> list[StatDelta]:
     if hasattr(risk_delta_report, "trade_results"):
         for result in risk_delta_report.trade_results:
             field_results = getattr(result, "field_results", {}) or {}
-            for fcr in field_results.values():
-                risk_deltas.append(
-                    StatDelta(
-                        field=f"risk_{fcr.field}",
-                        expected=fcr.expected,
-                        actual=fcr.actual,
-                        passed=fcr.passed,
-                        explanation=fcr.message,
-                        severity="warning" if not fcr.passed else "info",
-                    )
+            risk_deltas.extend(
+                StatDelta(
+                    field=f"risk_{fcr.field}",
+                    expected=fcr.expected,
+                    actual=fcr.actual,
+                    passed=fcr.passed,
+                    explanation=fcr.message,
+                    severity="warning" if not fcr.passed else "info",
                 )
+                for fcr in field_results.values()
+            )
             if not field_results and not result.passed:
                 risk_deltas.append(
                     StatDelta(
@@ -817,8 +835,7 @@ def generate_markdown_report(
     explanations = data.get("explanations", [])
     if explanations:
         lines.append("## Explanations")
-        for exp in explanations:
-            lines.append(f"- {exp}")
+        lines.extend(f"- {exp}" for exp in explanations)
         lines.append("")
 
     # ── Trade Deltas ─────────────────────────────────────────────────────
@@ -859,8 +876,7 @@ def generate_markdown_report(
 
         for atype in sorted(grouped.keys()):
             lines.append(f"### {atype.replace('_', ' ').title()}")
-            for anom in grouped[atype]:
-                lines.append(f"- {anom.get('explanation', '')}")
+            lines.extend(f"- {anom.get("explanation", "")}" for anom in grouped[atype])
             lines.append("")
         lines.append("")
 

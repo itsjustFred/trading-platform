@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -27,7 +28,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from runner.engines.contract import parse_date_bound
+from shared import ohlcv_store
 from shared.constants import DATA_DIR
+from tests.helpers import resolve_ohlcv_root
 
 # Opt-in strict mode: missing local market data fails instead of skipping.
 FAIL_ON_MISSING_DATA = str(os.environ.get("FAIL_ON_MISSING_DATA", "")).strip().lower() in {
@@ -108,9 +111,39 @@ def _ohlcv_root() -> Path:
     """Dataset root the gate reads from: the explicit opt-in if set, else ``DATA_DIR/ohlcv``.
 
     Read-only by design, so pointing it at a real dataset cannot trip the repo data-dir guard.
+    Resolution is shared with the cross-directory dataset users through
+    :func:`tests.helpers.resolve_ohlcv_root`, so the gate and the engine tests
+    can never disagree about which directory the opt-in names.
     """
-    override = str(os.environ.get(TEST_OHLCV_DIR_ENV, "")).strip()
-    return Path(override) if override else Path(DATA_DIR) / "ohlcv"
+    return resolve_ohlcv_root(DATA_DIR)
+
+
+#: Cached ``<tmp>/ohlcv`` symlink dirs exposing a bare OHLCV root (one that is
+#: not literally named ``ohlcv``) to the manifest store, which resolves
+#: ``<data_root>/ohlcv``.
+_STORE_ROOT_LINKS: dict[Path, Path] = {}
+
+
+def _store_data_root(ohlcv_root: Path) -> Path:
+    """The data root whose ``ohlcv`` child is ``ohlcv_root``.
+
+    ``resolve_ohlcv_root`` yields the OHLCV root itself: ``DATA_DIR/ohlcv``
+    by default (so the data root is its parent), or whatever
+    ``TP_TEST_OHLCV_DIR`` names — which may be a data root containing
+    ``ohlcv/`` or a bare store root under any directory name. The last case
+    is exposed through a cached ``ohlcv`` symlink.
+    """
+    if (ohlcv_root / "ohlcv").is_dir():
+        return ohlcv_root
+    if ohlcv_root.name == "ohlcv":
+        return ohlcv_root.parent
+    linked = _STORE_ROOT_LINKS.get(ohlcv_root)
+    if linked is None:
+        holder = Path(tempfile.mkdtemp(prefix="tp-ohlcv-root-"))
+        (holder / "ohlcv").symlink_to(ohlcv_root, target_is_directory=True)
+        linked = holder
+        _STORE_ROOT_LINKS[ohlcv_root] = linked
+    return linked
 
 
 def _candidate_ohlcv_paths(symbol: str, timeframe: str) -> list[Path]:
@@ -123,12 +156,11 @@ def _candidate_ohlcv_paths(symbol: str, timeframe: str) -> list[Path]:
     if not symbol or not timeframe:
         return []
 
-    paths = list(root.rglob(f"{symbol}/**/{timeframe}.parquet"))
-
-    # Canonical layout: .../<symbol>/<timeframe>.parquet
-    if timeframe == "1d":
-        # Some datasets are exported as .../<symbol>.parquet (typically 1d).
-        paths.extend(root.rglob(f"{symbol}.parquet"))
+    paths: list[Path] = []
+    for entry in ohlcv_store.list_datasets(
+        _store_data_root(root), symbol=symbol, timeframe=timeframe
+    ):
+        paths.extend(entry.segments or (entry.path,))
 
     return sorted({path.resolve() for path in paths})
 
@@ -233,8 +265,10 @@ def _require_ohlcv_coverage(symbol: str, timeframe: str, start: str, end: str) -
     """
     paths = _candidate_ohlcv_paths(symbol, timeframe)
     if not paths:
+        window = f"{start}..{end}" if start or end else "the requested window"
         _data_gate_result(
-            f"missing OHLCV dataset for {symbol}/{timeframe} under {_ohlcv_root()} "
+            f"missing OHLCV dataset for {symbol}/{timeframe} covering {window} "
+            f"under {_ohlcv_root()} "
             f"(point {TEST_OHLCV_DIR_ENV} at a local dataset root to use one)"
         )
         return

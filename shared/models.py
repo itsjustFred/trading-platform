@@ -22,10 +22,22 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
+from shared import constants as _tf_constants
 from shared.atomic_io import write_text_atomically
-from shared.trailing import validate_live_deployment_trailing_override
+from shared.paths import PathContainmentError, safe_join
+from shared.trailing import (
+    validate_live_deployment_trailing_override,
+    validate_no_removed_flip_opt_in,
+)
 
 #: Validation-context flag set when a deployment is rehydrated from the DB.
 STORED_ROW_CONTEXT = "stored_row"
@@ -211,11 +223,47 @@ class LiveDeploymentConfig(BaseModel):
     signal_config: dict[str, Any] = Field(default_factory=dict)
     settings: dict[str, Any] = Field(default_factory=dict)
 
+    @property
+    def signal_timeframe(self) -> str:
+        """The timeframe this deployment signals on, trimmed, with a fallback.
+
+        ``signal_config.timeframe`` when it is not blank, else the deployment's
+        own timeframe. One definition, on the model: deployment validation, the
+        daemon's load path, the trailing loop and the signal-time gates all gate
+        a trailing mode on the timeframe, and three of them used to read a
+        whitespace-only override as "" while the daemon read it as the
+        deployment timeframe — so the same configuration was refused by one
+        stage and accepted by another.
+        """
+        configured = (self.signal_config or {}).get("timeframe")
+        override = str(configured or "").strip()
+        if override:
+            return override
+        return str(self.timeframe or "").strip()
+
+    @property
+    def signal_processor_name(self) -> str:
+        """Registered signal-processor id of this deployment, ``""`` when none.
+
+        One definition, on the model: the daemon's signal-processor gate and the
+        deployment-validation stages (``create_live_deployment``, the YAML
+        parser) resolve the id from the same place, so a processor that cannot
+        be built, or whose own default trailing mode the deployment's broker
+        cannot execute (#150), is caught at deployment validation instead of
+        per signal. The promotion gate hashes this id and is not a trailing
+        gate; it reads the same value through ``live_runner.promotion``.
+        """
+        configured = self.signal_config or {}
+        settings = self.settings or {}
+        return str(
+            configured.get("signal_processor") or settings.get("signal_processor") or ""
+        ).strip().lower()
+
     @model_validator(mode="after")
     def _validate_trailing_mode_override(self, info: ValidationInfo) -> "LiveDeploymentConfig":
         # Issue #150 fail closed, first stage: only the account id is known
         # here, not its broker, so this rejects a trailing mode that NO live
-        # broker executes (unknown modes, supertrend_flip). Live support is
+        # broker executes (unknown or removed modes). Live support is
         # per broker (#167): the broker-aware stage runs where the account is
         # resolved (`create_live_deployment`, `update_live_deployment_account`,
         # `parse_live_deployments_config`) and again at signal time against
@@ -229,6 +277,22 @@ class LiveDeploymentConfig(BaseModel):
         # logs the row at load.
         if isinstance(info.context, dict) and info.context.get(STORED_ROW_CONTEXT):
             return self
+        # Discord signal ingestion was removed (maintainer decision 2026-11-26):
+        # a NEW deployment cannot ask for it. Stored rows still carry the value
+        # and load through STORED_ROW_CONTEXT above - they stay listed and are
+        # skipped by the daemon, never an error here.
+        for source_field in (self.signal_source, self.signal_source_type):
+            if str(source_field or "").strip().lower() == "discord":
+                raise ValueError(
+                    f"Live deployment '{self.strategy_name}' uses signal source "
+                    "'discord', which was removed; Discord signal ingestion no "
+                    "longer exists. Use signal source 'internal' or retire the "
+                    "deployment."
+                )
+        validate_no_removed_flip_opt_in(
+            self.settings,
+            context=f"live deployment '{self.strategy_name}'",
+        )
         validate_live_deployment_trailing_override(
             self.signal_config,
             context=f"live deployment '{self.strategy_name}'",
@@ -351,6 +415,49 @@ def execution_price_is_usable(price: Any, verdict: Any) -> bool:
     return math.isfinite(number) and number > 0.0
 
 
+def _commission_input_repr(value: object) -> str:
+    """``repr`` that cannot itself fail: a huge int exceeds the int->str digit limit."""
+    try:
+        return repr(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+
+
+def validate_commission_cost(value: float | None) -> float | None:
+    """The ``live_executions.commission`` write guard (#285): a charge is a positive cost.
+
+    ``None`` is "fee not known yet" (#124) and ``0.0`` a known zero; both pass through. A
+    negative or non-finite value is refused because net PnL is ``gross - commission``
+    everywhere, so a wrong sign silently flips it. Broker-signed cash flows are converted
+    with ``live_runner.base_adapter.commission_from_signed_cash_flow`` before they get
+    here - that helper decides the sign, this guard decides what may be stored. A broker
+    rebate therefore cannot be stored as a negative cost: the cTrader adapter maps it to
+    ``None`` (fee unknown) before it reaches this guard.
+
+    Runs in ``mode="before"`` on the field, so ``True`` and numeric strings like ``"1.5"``
+    are refused here instead of being silently coerced to ``1.0``/``1.5`` first.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(
+            f"commission must be a finite number, got {_commission_input_repr(value)}"
+        )
+    try:
+        finite = math.isfinite(value)
+    except (TypeError, OverflowError):
+        # TypeError: not a number at all (e.g. a string). OverflowError: a huge int
+        # too large to convert to float - still not a storable commission.
+        raise ValueError(
+            f"commission must be a finite number, got {_commission_input_repr(value)}"
+        ) from None
+    if not finite:
+        raise ValueError(f"commission must be finite, got {value!r}")
+    if value < 0:
+        raise ValueError(f"commission must be a non-negative cost, got {value!r}")
+    return value
+
+
 class LiveExecution(BaseModel):
     """Execution fill received from broker for a previously emitted signal."""
 
@@ -361,10 +468,15 @@ class LiveExecution(BaseModel):
     # The fill's fee in account currency (USD), or ``None`` when it is not known (#124).
     #
     # ``0.0`` is a *known* zero (Alpaca equities are commission-free) and ``None`` is "the broker
-    # has not told us yet": Alpaca posts crypto fees end of day as ``CFEE`` account activities, so
-    # at fill time the fee is unknown and a later backfill fills it in. The field is required on
+    # has not told us yet": Alpaca reports crypto fees only as ``CFEE`` account activities
+    # posted in batches after the fill, so at fill time the fee is unknown and a later
+    # backfill fills it in. The field is required on
     # purpose - an adapter must decide which of the two it has, rather than inherit a default
     # zero that silently overstates net PnL. Readers treat ``None`` as "net PnL incomplete".
+    #
+    # Non-negative by construction (#285): a charge is stored as a positive cost and a wrong
+    # sign would silently flip ``gross - commission`` net PnL, so the field validator refuses
+    # a negative or non-finite value instead of storing it.
     commission: float | None
     timestamp: datetime
     broker_order_id: str
@@ -398,6 +510,21 @@ class LiveExecution(BaseModel):
     # which is different from a verdict of `observed`. Both cTrader and Alpaca (#124) classify.
     actual_price_observed: str | None = None
 
+    # Order context for the slippage decomposition (#134). `order_type` is the
+    # broker's own type label for the order this fill belongs to (e.g.
+    # "market", "MARKET", "LIMIT"); `requested_qty` is the quantity the order
+    # asked for, in the same qty units as `filled_qty`, so a row can show
+    # requested vs filled without joining back to the order. Both are read
+    # from the broker payload when it states them and stay ``None`` when it
+    # does not - a fill is never given an invented order type or quantity.
+    order_type: str | None = None
+    requested_qty: float | None = None
+
+    @field_validator("commission", mode="before")
+    @classmethod
+    def _commission_is_a_non_negative_cost(cls, value: float | None) -> float | None:
+        return validate_commission_cost(value)
+
 
 class LiveBalanceRecord(BaseModel):
     """Periodic balance/equity snapshot for a live broker account."""
@@ -407,6 +534,54 @@ class LiveBalanceRecord(BaseModel):
     timestamp: datetime
     balance: float
     equity: float
+
+
+class LiveLossBreakerRecord(BaseModel):
+    """Persisted loss circuit-breaker state for one scope (#301).
+
+    One row per scope: ``account:<account_id>`` covers every deployment on the
+    account and observes the broker account's equity; ``deployment:<id>``
+    covers that deployment alone and observes a synthetic equity anchored at
+    first observation - ``equity_anchor + own trading P&L`` - so the scope
+    moves only with its own deployment's P&L and is immune to P&L no
+    deployment owns, deposits/withdrawals and other deployments' P&L.
+    ``day_start_equity``/``peak_equity``/``last_equity`` are always in the
+    scope's own equity units.
+
+    ``equity_anchor`` is the deployment scope's anchored base: the scope's
+    equity with its own P&L removed (``scope_equity - own_pnl``), captured on
+    the first anchored observation and shifted by ``reset_live_loss_breaker_drawdown``
+    so an operator reset re-bases the series. It is ``None`` for account
+    scopes and for deployment rows written before the anchor existed; such a
+    row anchors on its next observation, continuing from its last observed
+    equity so migration itself cannot trip the breaker.
+
+    ``utc_day`` is the UTC day ``day_start_equity`` belongs to; the daily
+    breaker re-bases automatically when it changes. ``peak_equity`` is the
+    high-water mark the drawdown breaker measures from: it rises with every
+    observation and is re-based only by the explicit operator reset
+    (``reset_live_loss_breaker_drawdown``). ``*_breached`` flags latch: the
+    daily one clears on the day rollover, the drawdown one until
+    ``reset_live_loss_breaker_drawdown``.
+    """
+
+    scope: str
+    account_id: str
+    utc_day: str
+    day_start_equity: float
+    peak_equity: float
+    daily_breached: bool = False
+    drawdown_breached: bool = False
+    last_equity: float | None = None
+    last_observed_at: datetime | None = None
+    # Deployment scopes only: the anchored base the synthetic equity is
+    # measured from (``last_equity = equity_anchor + own trading P&L`` at the
+    # anchoring observation). ``None`` on account scopes and on deployment
+    # rows that have not anchored yet.
+    equity_anchor: float | None = None
+    # JSON detail of the most recent breach latch (kind, equity, threshold,
+    # observed loss/drawdown fraction, UTC instant) for `status` output.
+    breach_detail: dict[str, Any] | None = None
 
 
 # ─── Portfolio models ──────────────────────────────────────────────────────────
@@ -441,7 +616,19 @@ class Portfolio(BaseModel):
 
 # ─── Timeframe constants ────────────────────────────────────────────────────
 
-VALID_TIMEFRAMES = ("tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
+# The timeframe vocabulary is defined once in ``shared.constants`` and
+# re-exported here so execution-path modules keep importing
+# ``shared.models.VALID_TIMEFRAMES``: monthly data is downloadable and
+# analysable but refused on the execution paths. This is the import
+# execution-path code must use - ``shared.constants.STORE_TIMEFRAMES``
+# still contains the variable-duration tokens. Derived from the store set
+# so the two cannot silently drift; a test pins the exclusion (#514).
+STORE_TIMEFRAMES = _tf_constants.STORE_TIMEFRAMES
+VALID_TIMEFRAMES = _tf_constants.VALID_TIMEFRAMES
+VARIABLE_DURATION_TIMEFRAMES = _tf_constants.VARIABLE_DURATION_TIMEFRAMES
+_VARIABLE_DURATION_TIMEFRAMES = _tf_constants.VARIABLE_DURATION_TIMEFRAMES
+_FIXED_DURATION_TIMEFRAMES = _tf_constants.FIXED_DURATION_TIMEFRAMES
+
 VALID_DIRECTIONS = ("LONG", "SHORT")
 
 
@@ -673,13 +860,24 @@ class EquityPoint:
 # ─── Backtest metadata ──────────────────────────────────────────────────────
 
 
+#: ``signal_exit_fill`` of a persisted record that does not carry the key.
+#: Every reader (``BacktestMeta.from_dict``, the SQLite record loader, the
+#: optimizer's base-runtime reconstruction) must use this one value: before
+#: the 2026-11-13 next-open decision the default was ``"close"`` and
+#: ``to_dict`` omitted the key when it held that default, so a missing key
+#: means the record was produced with signal exits filled at the signal
+#: bar's close. Reading it as ``"next_open"`` would re-run (e.g. re-optimise)
+#: a legacy result under a different exit model than its stored stats.
+LEGACY_SIGNAL_EXIT_FILL = "close"
+
+
 @dataclass
 class BacktestMeta:
     """Metadata about a backtest run."""
 
     id: str  # unique id, e.g. "mr-rsi2-sp500-20260224-143022"
     created_at: str  # ISO 8601 UTC
-    engine: str  # "vectorbt", "lean", "pynecore"
+    engine: str  # "native", "lean", "pynecore"
 
     # Strategie(n) — kann eine oder mehrere sein
     strategies: list[str] = field(default_factory=list)  # Namen der Strategien
@@ -706,7 +904,15 @@ class BacktestMeta:
     max_position_exposure_pct: float | None = None
     max_leverage: float | None = None
     modeling_resolution: str = "main_timeframe"
-    signal_exit_fill: str = "close"
+    # Fill convention for signal-driven exits, as simulated by the engine that
+    # produced the record. ``None`` means "not modelled by this platform" —
+    # imported/external results (LEAN, StockKit, QC/validation imports, demo
+    # seeds) whose exit fills come from the source system, not from a platform
+    # engine, must NOT inherit the native ``next_open`` default. Engines that
+    # simulate the fills record the mode explicitly; ``BacktestMeta.to_dict``
+    # always writes the key (``null`` when unset) so a missing key keeps its
+    # legacy ``"close"`` meaning for pre-2026-11-13 records.
+    signal_exit_fill: str | None = None
     allow_fallback_stop: bool = True
     reject_missing_stop: bool = False
     require_explicit_column_roles: bool = False
@@ -749,8 +955,7 @@ class BacktestMeta:
                 d[name] = value
         if self.modeling_resolution != "main_timeframe":
             d["modeling_resolution"] = self.modeling_resolution
-        if self.signal_exit_fill != "close":
-            d["signal_exit_fill"] = self.signal_exit_fill
+        d["signal_exit_fill"] = self.signal_exit_fill
         if not self.allow_fallback_stop:
             d["allow_fallback_stop"] = False
         if self.reject_missing_stop:
@@ -783,7 +988,8 @@ class BacktestMeta:
             max_position_exposure_pct=d.get("max_position_exposure_pct"),
             max_leverage=d.get("max_leverage"),
             modeling_resolution=d.get("modeling_resolution", "main_timeframe"),
-            signal_exit_fill=d.get("signal_exit_fill", "close"),
+            # Missing key = record from before the 2026-11-13 next-open decision.
+            signal_exit_fill=d.get("signal_exit_fill", LEGACY_SIGNAL_EXIT_FILL),
             allow_fallback_stop=d.get("allow_fallback_stop", True),
             reject_missing_stop=d.get("reject_missing_stop", False),
             require_explicit_column_roles=d.get("require_explicit_column_roles", False),
@@ -1063,9 +1269,29 @@ class BacktestResult:
         return p
 
     @classmethod
-    def load(cls, path: str | Path) -> BacktestResult:
-        """Load from JSON file."""
+    def load(cls, path: str | Path, *, root: str | Path | None = None) -> BacktestResult:
+        """Load from JSON file.
+
+        ``root`` optionally confines the read: the resolved path must stay
+        inside the resolved root, so a caller that builds ``path`` from an
+        identifier cannot be walked out of its data directory (#230). Without
+        ``root`` the path is taken as given, which is what the CLI callers
+        need.
+        """
         p = Path(path)
+        if root is not None:
+            # S8707: the unconfined branch is intentional — CLI callers pass
+            # operator-chosen paths, and only viewer id-derived paths pass
+            # root= to confine the read to their data directory (#230).
+            # Resolved first so a relative path keeps its old meaning (cwd-
+            # relative), then checked with the shared containment helper. The
+            # root itself is allowed here because the is_file() check below
+            # answers a directory with FileNotFoundError, as before.
+            resolved = p.resolve()
+            try:
+                p = safe_join(root, resolved, allow_absolute=True, allow_base=True)
+            except PathContainmentError as exc:
+                raise ValueError(f"Backtest result path escapes root {root}: {path}") from exc
         if not p.is_file():
             raise FileNotFoundError(f"Backtest result file not found: {path}")
         return cls.from_json(p.read_text(encoding="utf-8"))

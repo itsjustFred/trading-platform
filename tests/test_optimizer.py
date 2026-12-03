@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 import runner.optimizer as optimizer_module
 from data_tools.auto_download import has_ohlcv_bars_in_range
-from shared.models import BacktestMeta, BacktestResult, Trade, TradeExit
+from shared.models import BacktestMeta, BacktestResult, EquityPoint, Trade, TradeExit
 
 
 def _optimization_config(*, train_split_pct: float) -> optimizer_module.OptimizationConfig:
@@ -107,7 +107,7 @@ def _write_base_backtest(
         meta=BacktestMeta(
             id="base-demo",
             created_at="2026-03-11T09:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["example_sma"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -122,10 +122,21 @@ def _write_base_backtest(
     result.save(backtests_dir / "base-demo.trades.json")
 
 
-def _write_ohlcv_bars(data_dir: Path, symbol: str, timestamps: list[str]) -> None:
-    path = data_dir / "ohlcv" / "test" / symbol / "1d.parquet"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
+def _write_ohlcv_bars(
+    data_dir: Path, symbol: str, timestamps: list[str], *, manifest: bool = True
+) -> None:
+    """Fixture bars in both layouts.
+
+    ``manifest=True`` writes through ``ohlcv_store.write_frame`` for the
+    migrated runner readers and also drops the legacy
+    ``ohlcv/<source>/<asset_class>/<symbol>/<tf>.parquet`` file that the
+    phase-2 ``auto_download`` coverage gates still scan. ``manifest=False``
+    writes only the legacy file — for cases whose timestamps violate the
+    store's write contract but that exercise ``auto_download`` directly.
+    """
+    from shared import ohlcv_store
+
+    frame = pd.DataFrame(
         {
             "timestamp": timestamps,
             "open": [100.0] * len(timestamps),
@@ -134,7 +145,28 @@ def _write_ohlcv_bars(data_dir: Path, symbol: str, timestamps: list[str]) -> Non
             "close": [100.5] * len(timestamps),
             "volume": [1000.0] * len(timestamps),
         }
-    ).to_parquet(path, index=False)
+    )
+    if manifest:
+        ohlcv_store.write_frame(
+            data_dir, "test", symbol, "1d", frame, asset_class="equities"
+        )
+    else:
+        # Manifest-declared but written directly so malformed timestamps reach
+        # the reader: list_datasets only sees manifest entries, and the legacy
+        # shallow path is no longer scanned by auto_download.
+        from shared import ohlcv_store as _store
+
+        path = _store.data_path(data_dir, "test", symbol, "1d")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(path, index=False)
+        manifest = _store.read_manifest(data_dir, "test")
+        meta = manifest.get(symbol, {})
+        meta.setdefault("files", {})[path.name] = {"rows": len(frame), "first": "", "last": ""}
+        meta["asset_class"] = "equities"
+        meta.setdefault("source_symbol", symbol)
+        manifest[symbol] = meta
+        _store.write_manifest(data_dir, "test", manifest)
+    return
 
 
 def test_has_ohlcv_bars_in_range_uses_exact_valid_utc_timestamps(tmp_path: Path):
@@ -142,6 +174,7 @@ def test_has_ohlcv_bars_in_range_uses_exact_valid_utc_timestamps(tmp_path: Path)
         tmp_path,
         "AAPL",
         ["invalid", "2024-01-02T00:00:00+00:00", "2024-01-09T00:00:00+00:00"],
+        manifest=False,
     )
 
     assert has_ohlcv_bars_in_range(
@@ -227,7 +260,7 @@ def _write_risk_parity_base_backtest(backtests_dir: Path, *, data_dir: Path | No
         meta=BacktestMeta(
             id="rp-base",
             created_at="2026-03-11T09:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["risk_parity"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -283,11 +316,20 @@ def _trial_result(config, *, metric: float, trade_count: int) -> BacktestResult:
         "total_return": round(metric * 0.05, 6),
         "max_drawdown_pct": -0.1 if trade_count > 0 else 0.0,
     }
+    # #133: the OOS holdout needs >=20 distinct DAILY observations before its
+    # statistics are trusted; the mock curve carries 25 daily points.
+    equity_curve = [
+        EquityPoint(
+            time=f"2024-02-{day:02d}T00:00:00+00:00",
+            equity=100_000.0 + day,
+        )
+        for day in range(1, 26)
+    ]
     return BacktestResult(
         meta=BacktestMeta(
             id="trial-demo",
             created_at="2026-03-11T09:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=[config.strategy_name],
             backtest_start=config.start_date,
             backtest_end=config.end_date,
@@ -296,7 +338,7 @@ def _trial_result(config, *, metric: float, trade_count: int) -> BacktestResult:
             parameters=config.parameters,
         ),
         trades=trades,
-        equity_curve=[],
+        equity_curve=equity_curve,
         stats=stats,
     )
 
@@ -309,12 +351,14 @@ def test_run_optimization_rejects_empty_test_bar_segment_before_study(
     data_dir = tmp_path / "market-data"
     backtests_dir.mkdir(parents=True, exist_ok=True)
     _write_base_backtest(backtests_dir, data_dir=data_dir)
-    # #86: dense TRAIN and VALIDATION coverage (01-01..01-07 daily) so their
-    # gates pass and the TEST gate (01-09..01-10, empty) is the one that fails.
+    # #86: dense TRAIN and VALIDATION coverage so their gates pass and the
+    # TEST gate is the one that fails. #133: weekend-dated stamps are surplus
+    # under the venue calendar, so validation's Jan-08 boundary bar must be a
+    # real weekday stamp.
     _write_ohlcv_bars(
         data_dir,
         "AAPL",
-        [f"2024-01-0{d}T00:00:00+00:00" for d in range(1, 8)],
+        [f"2024-01-{d:02d}T00:00:00+00:00" for d in range(1, 9)],
     )
 
     monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
@@ -341,7 +385,7 @@ def test_run_optimization_rejects_empty_test_bar_segment_before_study(
     monkeypatch.setattr(optimizer_module.optuna, "create_study", forbidden_create_study)
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         _forbid_call("Backtest started before exact bar coverage validation"),
     )
 
@@ -406,7 +450,7 @@ def test_run_optimization_checks_every_candidate_universe_symbol_before_study(
         [f"2024-01-{d:02d}T00:00:00+00:00" for d in range(1, 11)],
     )
     _write_ohlcv_bars(
-        data_dir, "MSFT", [f"2024-01-0{d}T00:00:00+00:00" for d in range(1, 8)]
+        data_dir, "MSFT", [f"2024-01-{d:02d}T00:00:00+00:00" for d in range(1, 9)]
     )
 
     monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
@@ -467,7 +511,7 @@ def test_run_optimization_saves_best_params_and_oos_stats(monkeypatch, tmp_path:
         trade_count = 0 if window == 1 else 1
         return _trial_result(config, metric=metric, trade_count=trade_count)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     progress_updates: list[tuple[float, str]] = []
     payload = optimizer_module.run_optimization(
@@ -481,6 +525,7 @@ def test_run_optimization_saves_best_params_and_oos_stats(monkeypatch, tmp_path:
         progress_callback=lambda percent, message: progress_updates.append((percent, message)),
     )
 
+    assert payload["engine"] == "native"
     assert payload["best_params"] == {"window": 3}
     assert payload["effective_best_parameters"] == {"fixed": 3, "window": 3}
     assert payload["train_stats"]["sharpe_ratio"] == 2.5
@@ -520,7 +565,7 @@ def test_run_optimization_persists_raw_metric_for_risk_adjusted_objective(
         metric = 2.0 if config.start_date.startswith("2024-01-01T00:00:00") else 1.0
         return _trial_result(config, metric=metric, trade_count=1)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
     monkeypatch.setattr(
         optimizer_module,
         "compute_stats_for_result",
@@ -558,7 +603,7 @@ def test_run_optimization_rejects_legacy_base_before_study(monkeypatch, tmp_path
         meta=BacktestMeta(
             id="legacy-demo",
             created_at="2024-01-01T00:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["example_sma"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -575,7 +620,7 @@ def test_run_optimization_rejects_legacy_base_before_study(monkeypatch, tmp_path
         _forbid_call("study must not be created for a legacy artifact"),
     )
 
-    with pytest.raises(ValueError, match="legacy artifact.*risk_per_trade_pct"):
+    with pytest.raises(ValueError, match=r"legacy artifact.*risk_per_trade_pct"):
         optimizer_module.run_optimization(
             optimizer_module.OptimizationConfig(
                 base_backtest_id="legacy-demo",
@@ -596,7 +641,7 @@ def test_run_optimization_propagates_explicit_base_risk_to_real_config(
         propagated.append(config.risk_per_trade_pct)
         return _trial_result(config, metric=1.0, trade_count=1)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -631,7 +676,7 @@ def test_run_optimization_passes_explicit_session_to_coverage_gate(
     monkeypatch.setattr(optimizer_module, "has_sufficient_segment_coverage", fake_coverage)
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial_result(config, metric=1.0, trade_count=1),
     )
 
@@ -652,7 +697,7 @@ def test_run_optimization_propagates_backtest_errors(monkeypatch, tmp_path: Path
     _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[2])
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         _forbid_call("strategy blew up", RuntimeError),
     )
 
@@ -696,7 +741,7 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
     )
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial_result(config, metric=1.25, trade_count=1),
     )
     monkeypatch.setattr(
@@ -716,6 +761,7 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
         )
     )
 
+    assert payload["engine"] == "native"
     assert payload["optimization_mode"] == "risk_parity_covariance"
     assert payload["target_metric"] == "risk_parity_score"
     assert payload["oos_status"] == "available"
@@ -729,6 +775,8 @@ def test_run_risk_parity_covariance_optimization_saves_weights(monkeypatch, tmp_
     assert payload["train_stats"]["risk_parity_sharpe"] is not None
     saved_files = list(optimizations_dir.glob("rp_cov_rp-base_*.json"))
     assert len(saved_files) == 1
+    saved_payload = json.loads(saved_files[0].read_text(encoding="utf-8"))
+    assert saved_payload["engine"] == "native"
 
 
 def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_path: Path):
@@ -743,7 +791,7 @@ def test_no_trade_trials_lose_against_honest_negative_trials(monkeypatch, tmp_pa
             return _trial_result(config, metric=-50.0, trade_count=0)
         return _trial_result(config, metric=-0.5, trade_count=1)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -792,7 +840,7 @@ def test_undefined_target_metric_trial_never_wins_the_study(monkeypatch, tmp_pat
             result.stats["undefined_metrics"] = ["sharpe_ratio"]
         return result
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -824,7 +872,7 @@ def test_zero_target_metric_trial_is_rankable(monkeypatch, tmp_path: Path):
         window = int(config.parameters["window"])
         return _trial_result(config, metric=0.0 if window == 1 else -0.5, trade_count=1)
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -855,7 +903,7 @@ def test_ruined_cagr_target_trial_never_wins_the_study(monkeypatch, tmp_path: Pa
         result.stats["ruined"] = window == 1
         return result
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -886,7 +934,7 @@ def test_degenerate_curve_total_return_target_never_wins_the_study(monkeypatch, 
             result.stats["undefined_metrics"] = ["total_return"]
         return result
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -920,7 +968,7 @@ def test_ruined_negative_equity_trial_with_raw_target_is_penalised_not_failed(
             result.stats["max_drawdown_pct"] = -1.5
         return result
 
-    monkeypatch.setattr(optimizer_module, "_run_vectorbt_backtest", fake_run_backtest)
+    monkeypatch.setattr(optimizer_module, "_run_native_backtest", fake_run_backtest)
 
     payload = optimizer_module.run_optimization(
         optimizer_module.OptimizationConfig(
@@ -993,7 +1041,7 @@ def test_metric_reaching_no_trade_penalty_floor_fails_loudly(monkeypatch, tmp_pa
     _patch_optimizer_env(monkeypatch, tmp_path, grid_choices=[2], pass_through_stats=True)
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         lambda config, strategy_path: _trial_result(
             config, metric=optimizer_module.NO_TRADE_PENALTY - 1.0, trade_count=1
         ),
@@ -1042,7 +1090,7 @@ def test_all_trials_failing_raises_informative_error(monkeypatch, tmp_path: Path
     )
     monkeypatch.setattr(
         optimizer_module,
-        "_run_vectorbt_backtest",
+        "_run_native_backtest",
         _forbid_call("strategy blew up", RuntimeError),
     )
 
@@ -1133,6 +1181,92 @@ class TestRiskAdjustedObjective:
             )
             assert value == 1.5
 
+    def test_unmeasurable_drawdown_gets_worst_case_haircut(self) -> None:
+        from runner.optimizer import _risk_adjusted_metric_value
+
+        # #286: since #250 a run whose equity is unreadable stores
+        # max_drawdown_pct=None (and names it in undefined_metrics). Reading it
+        # with `or 0.0` gave such a run FULL drawdown credit; an unmeasurable
+        # drawdown must instead take the worst-case haircut.
+        for stats in (
+            {"total_trades": 30, "max_drawdown_pct": None},
+            {
+                "total_trades": 30,
+                "max_drawdown_pct": 0.0,
+                "undefined_metrics": ["max_drawdown_pct"],
+            },
+            {"total_trades": 30, "max_drawdown_pct": float("nan")},
+            {"total_trades": 30, "max_drawdown_pct": float("inf")},
+        ):
+            value, terms = _risk_adjusted_metric_value(
+                100.0,
+                stats,
+                metric_key="total_pnl",
+                direction="maximize",
+            )
+            assert terms["drawdown_factor"] == 0.0
+            assert value == 0.0
+
+    def test_unparseable_drawdown_is_unmeasurable(self) -> None:
+        from runner.optimizer import _risk_adjusted_metric_value
+
+        # #320: a value that does not parse is as unmeasurable as None.
+        value, terms = _risk_adjusted_metric_value(
+            100.0,
+            {"total_trades": 30, "max_drawdown_pct": "abc"},
+            metric_key="total_pnl",
+            direction="maximize",
+        )
+        assert terms["drawdown_factor"] == 0.0
+        assert value == 0.0
+
+    def test_absent_drawdown_key_is_unmeasurable(self) -> None:
+        from runner.optimizer import _risk_adjusted_metric_value
+
+        # #320: "unmeasurable" is broader than corrupt artifacts - a stats
+        # dict with no max_drawdown_pct key at all takes the same worst-case
+        # haircut. (runner/stats.py itself never omits the key: a run whose
+        # equity curve has fewer than two points publishes the 0.0 placeholder
+        # and names the metric in `undefined_metrics` - covered above.)
+        value, terms = _risk_adjusted_metric_value(
+            100.0,
+            {"total_trades": 30},
+            metric_key="total_pnl",
+            direction="maximize",
+        )
+        assert terms["drawdown_factor"] == 0.0
+        assert value == 0.0
+
+    def test_drawdown_unmeasurable_classifier(self) -> None:
+        from runner.optimizer import _drawdown_unmeasurable
+
+        assert _drawdown_unmeasurable({"max_drawdown_pct": -0.25}) is False
+        assert _drawdown_unmeasurable({"max_drawdown_pct": "0.1"}) is False
+        assert _drawdown_unmeasurable({"max_drawdown_pct": "abc"}) is True
+        assert _drawdown_unmeasurable({"max_drawdown_pct": float("nan")}) is True
+        assert _drawdown_unmeasurable({"max_drawdown_pct": None}) is True
+        assert _drawdown_unmeasurable({}) is True
+        assert (
+            _drawdown_unmeasurable(
+                {"max_drawdown_pct": 0.0, "undefined_metrics": ["max_drawdown_pct"]}
+            )
+            is True
+        )
+        # Percent-scale stays "measurable" so the scale guard still raises.
+        assert _drawdown_unmeasurable({"max_drawdown_pct": -40.0}) is False
+
+    def test_measured_drawdown_still_haircuts(self) -> None:
+        from runner.optimizer import _risk_adjusted_metric_value
+
+        value, terms = _risk_adjusted_metric_value(
+            100.0,
+            {"total_trades": 30, "max_drawdown_pct": -0.25},
+            metric_key="total_pnl",
+            direction="maximize",
+        )
+        assert terms["drawdown_factor"] == 0.75
+        assert value == 75.0
+
     def test_percent_scaled_drawdown_fails_loud(self) -> None:
         import pytest
 
@@ -1190,7 +1324,7 @@ class TestGridHardening:
         meta = BacktestMeta(
             id="cell-1",
             created_at="2026-01-01T00:00:00+00:00",
-            engine="vectorbt",
+            engine="native",
             strategies=["sma"],
             backtest_start="2024-01-01",
             backtest_end="2024-01-10",
@@ -1205,7 +1339,7 @@ class TestGridHardening:
             timeframe="1d",
             start="2024-01-01",
             end="2024-01-10",
-            engine="vectorbt",
+            engine="native",
             capital=100000.0,
             risk_pct=0.01,
             params={"fast": 2},
@@ -1218,7 +1352,7 @@ class TestGridHardening:
             timeframe="1d",
             start="2024-01-01",
             end="2024-01-10",
-            engine="vectorbt",
+            engine="native",
             capital=100000.0,
             risk_pct=0.01,
             params={"fast": 3},
@@ -1264,3 +1398,165 @@ class TestMatrixOverviewContracts:
         assert "avg_sharpe" not in entry
         assert entry["best_sharpe"] == 2.0
         assert entry["total_trades"] == 30
+
+
+def test_risk_parity_withholds_test_stats_below_oos_minimum(
+    monkeypatch, tmp_path: Path
+):
+    """#133: with no overfitting verdict to carry the failure, the risk-parity
+    path withholds OOS statistics instead of publishing them as evidence."""
+    backtests_dir = tmp_path / "backtests"
+    optimizations_dir = tmp_path / "optimizations"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+    _write_risk_parity_base_backtest(backtests_dir, data_dir=backtests_dir)
+    for symbol in ("SPY", "TLT", "GLD"):
+        _write_ohlcv_bars(
+            backtests_dir,
+            symbol,
+            [f"2024-01-{day:02d}T00:00:00+00:00" for day in range(1, 11)],
+        )
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(optimizer_module, "OPTIMIZATIONS_DIR", optimizations_dir)
+    monkeypatch.setattr(
+        optimizer_module,
+        "find_strategy_entry",
+        lambda _: SimpleNamespace(
+            file_path=tmp_path / "strategies" / "risk_parity.py",
+            slug="risk_parity",
+        ),
+    )
+    monkeypatch.setattr(
+        optimizer_module,
+        "_run_native_backtest",
+        lambda config, strategy_path: _trial_result(config, metric=1.25, trade_count=1),
+    )
+    monkeypatch.setattr(
+        optimizer_module,
+        "compute_stats_for_result",
+        lambda result: dict(result.stats),
+    )
+    monkeypatch.setattr(
+        optimizer_module, "daily_observation_count", lambda *args, **kwargs: 3
+    )
+
+    payload = optimizer_module.run_optimization(
+        optimizer_module.OptimizationConfig(
+            base_backtest_id="rp-base",
+            target_metric="sharpe",
+            n_trials=5,
+            train_split_pct=0.7,
+            optimization_mode="risk_parity_covariance",
+            symbol_universes=[["SPY", "TLT"], ["SPY", "GLD"], ["SPY", "TLT", "GLD"]],
+        )
+    )
+
+    assert payload["oos_status"] == "insufficient_oos_bars"
+    assert payload["oos_daily_observations"] == 3
+    assert payload["min_oos_daily_observations"] == 20
+    # Risk-adjusted ratios are withheld; factual fields remain for diagnostics.
+    assert "sharpe_ratio" not in payload["test_stats"]
+    assert "max_drawdown_pct" not in payload["test_stats"]
+    assert payload["test_stats"]["total_pnl"] is not None
+
+
+@pytest.mark.parametrize(
+    "observations,expected_status",
+    [(19, "insufficient_oos_bars"), (20, "available")],
+)
+def test_risk_parity_oos_daily_observation_boundary(
+    monkeypatch, tmp_path: Path, observations: int, expected_status: str
+):
+    """The risk-parity OOS minimum is inclusive: exactly 20 daily observations
+    is available, 19 is insufficient. Pins the ``>=`` against ``>`` mutants."""
+    backtests_dir = tmp_path / "backtests"
+    optimizations_dir = tmp_path / "optimizations"
+    backtests_dir.mkdir(parents=True, exist_ok=True)
+    _write_risk_parity_base_backtest(backtests_dir, data_dir=backtests_dir)
+    for symbol in ("SPY", "TLT", "GLD"):
+        _write_ohlcv_bars(
+            backtests_dir,
+            symbol,
+            [f"2024-01-{day:02d}T00:00:00+00:00" for day in range(1, 11)],
+        )
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(optimizer_module, "OPTIMIZATIONS_DIR", optimizations_dir)
+    monkeypatch.setattr(
+        optimizer_module,
+        "find_strategy_entry",
+        lambda _: SimpleNamespace(
+            file_path=tmp_path / "strategies" / "risk_parity.py",
+            slug="risk_parity",
+        ),
+    )
+    monkeypatch.setattr(
+        optimizer_module,
+        "_run_native_backtest",
+        lambda config, strategy_path: _trial_result(config, metric=1.25, trade_count=1),
+    )
+    monkeypatch.setattr(
+        optimizer_module,
+        "compute_stats_for_result",
+        lambda result: dict(result.stats),
+    )
+    monkeypatch.setattr(
+        optimizer_module, "daily_observation_count", lambda *args, **kwargs: observations
+    )
+
+    payload = optimizer_module.run_optimization(
+        optimizer_module.OptimizationConfig(
+            base_backtest_id="rp-base",
+            target_metric="sharpe",
+            n_trials=5,
+            train_split_pct=0.7,
+            optimization_mode="risk_parity_covariance",
+            symbol_universes=[["SPY", "TLT"], ["SPY", "GLD"], ["SPY", "TLT", "GLD"]],
+        )
+    )
+
+    assert payload["oos_status"] == expected_status
+    assert payload["oos_daily_observations"] == observations
+    if expected_status == "available":
+        assert "sharpe_ratio" in payload["test_stats"]
+    else:
+        assert "sharpe_ratio" not in payload["test_stats"]
+        assert payload["test_stats"]["total_pnl"] is not None
+
+
+@pytest.mark.parametrize("engine", ["pynecore", "lean", "vectorbt"])
+def test_run_optimization_rejects_non_native_base_engine(
+    monkeypatch, tmp_path: Path, engine: str
+):
+    """#484: optimization is native-only; a stored lean/pynecore/vectorbt
+    base must refuse before a study is created."""
+    backtests_dir = tmp_path / "backtests"
+    backtests_dir.mkdir()
+    result = BacktestResult(
+        meta=BacktestMeta(
+            id=f"{engine}-demo",
+            created_at="2024-01-01T00:00:00+00:00",
+            engine=engine,
+            strategies=["example_sma"],
+            backtest_start="2024-01-01",
+            backtest_end="2024-01-10",
+            initial_capital=100_000.0,
+            data={"symbols": ["AAPL"], "timeframes": ["1d"]},
+        ),
+        trades=[],
+    )
+    result.save(backtests_dir / f"{engine}-demo.trades.json")
+    monkeypatch.setattr(optimizer_module, "BACKTESTS_DIR", backtests_dir)
+    monkeypatch.setattr(
+        optimizer_module.optuna,
+        "create_study",
+        _forbid_call("study must not be created for a non-native base"),
+    )
+
+    with pytest.raises(ValueError, match="native base backtests only"):
+        optimizer_module.run_optimization(
+            optimizer_module.OptimizationConfig(
+                base_backtest_id=f"{engine}-demo",
+                target_metric="sharpe",
+                n_trials=1,
+                parameter_ranges={"window": {"type": "int", "min": 2, "max": 2}},
+            )
+        )

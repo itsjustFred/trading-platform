@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
-# scripts/_import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
+# scripts/import_origin.py; only the invocation is per script. scripts/ goes on sys.path - never
 # the repo root, which would repair `import shared` and defeat the guard - so a direct run is
 # refused (exit 2) instead of mutating another tree's schema. See
 # tests/test_script_import_origin.py; run as:
@@ -34,7 +34,7 @@ from pathlib import Path as _path
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:
     _sys.path.insert(0, _scripts_dir)
-import _import_origin as _guard
+import import_origin as _guard
 
 _guard.ensure_own_checkout("overnight_strategy_discovery")
 # --- end import-origin guard ---
@@ -44,7 +44,7 @@ _guard.ensure_own_checkout("overnight_strategy_discovery")
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
 from runner.engines.base import BacktestConfig
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 
 try:
     from shared.constants import DATA_DIR
@@ -164,6 +164,8 @@ def run_discovery_batch(n_trials: int = 10, publish: bool = False) -> list[dict]
 
 
 if __name__ == "__main__":
+    # ``get_logger`` creates the file lazily now (G28); fail fast on a bad
+    # ``LOG_DIR`` here instead of at the first emitted record.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trials", type=int, default=20, help="Number of trial candidates")
     parser.add_argument(
@@ -172,6 +174,7 @@ if __name__ == "__main__":
         help="Write the candidates to the discovery directory consumed by the grid runner.",
     )
     args = parser.parse_args()
+    ensure_log_dir()
 
     logger.info("Overnight strategy discovery started")
     results = run_discovery_batch(n_trials=args.trials, publish=args.publish)

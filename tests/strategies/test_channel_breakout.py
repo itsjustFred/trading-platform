@@ -9,16 +9,13 @@ Symbol/Timeframe: US500 / 1h
 """
 
 import math
-import sys
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-
-from runner.engines.base import BacktestConfig
-from runner.engines.vectorbt_adapter import VectorbtAdapter
+from runner.engines.native_adapter import NativeAdapter
+from tests.builders import make_backtest_config
 
 STRATEGY_PATH = str(Path(__file__).parent.parent.parent / "strategies" / "channel_breakout" / "channel_breakout.py")
 # Window start moved 2025-04-01 -> 2025-04-02: the local US500/1h dataset starts
@@ -40,8 +37,8 @@ EXPECTED_NET_PROFIT = -688.18
 
 @pytest.fixture(scope="module")
 def backtest_result():
-    engine = VectorbtAdapter()
-    config = BacktestConfig(parameters={"fees": "zero"},
+    engine = NativeAdapter()
+    config = make_backtest_config(signal_exit_fill="close", parameters={"fees": "zero"},
         strategy_name="channel_breakout",
         symbols=[TEST_SYMBOL],
         timeframe=TEST_TIMEFRAME,
@@ -103,8 +100,7 @@ def _two_day_frame() -> pd.DataFrame:
     rows = []
     for day in ("2024-01-02", "2024-01-03"):
         base = pd.Timestamp(day + " 09:30", tz="America/New_York")
-        for k in range(14):
-            rows.append((base + pd.Timedelta(minutes=30 * k)).tz_convert("UTC"))
+        rows.extend((base + pd.Timedelta(minutes=30 * k)).tz_convert("UTC") for k in range(14))
     stamps = pd.DatetimeIndex(rows)
     n = len(stamps)
     close = [100.0] * n
@@ -174,4 +170,6 @@ def test_session_close_exit_fires_without_gap_filter():
     assert len(exit_idx) >= 1, "Session-Close muss flatten"
     last = exit_idx[-1]
     assert indicators["exit_reason"].loc[last] == "session_close"
-    assert df.loc[last, "timestamp"] == df["timestamp"].iloc[-1]
+    # next_open: signal on the SECOND-TO-LAST bar of the session so the fill is the
+    # last bar's open (a last-bar signal would fill in the next session).
+    assert df.loc[last, "timestamp"] == df["timestamp"].iloc[-2]

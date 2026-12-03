@@ -9,15 +9,14 @@ committed comparison cases, plus the remaining limitations.
 ## #228 — MT5 importers store fees as a positive cost
 
 - Changed behavior, protected files:
-  - `validation/importers/mt5_xlsx.py`, `validation/importers/mt5_html.py`:
+  - `validation/importers/mt5_xlsx.py` and the then-current HTML importer:
     `fees = -(Kommission + Swap)` (MT5 signs costs negative), so `fees` is a
     positive cost, a net swap credit a negative fee, and `net_pnl = pnl - fees`
     no longer adds costs to the net. `meta.commission` / `meta.swap` keep the raw
     signed MT5 values. An unparsable fee cell counts as 0 like an empty cell
     (pre-existing behaviour, maintainer decision: no fee-cell guard).
-  - Tests: `tests/validation/test_mt5_xlsx_importer.py`,
-    `tests/validation/test_mt5_html_importer.py`,
-    `tests/validation/test_golden_reconciliation.py` (now also pins the goldens'
+  - Tests: `tests/validation/test_mt5_xlsx_importer.py`, the then-current HTML
+    importer tests, and `tests/validation/test_golden_reconciliation.py` (now also pins the goldens'
     money fields to a fresh import of the tracked reports).
 - Why: before, every MT5 cost was added to the trade net instead of subtracted.
 - Before/after: Σ trade `net_pnl` of the three committed goldens now equals MT5
@@ -30,6 +29,50 @@ committed comparison cases, plus the remaining limitations.
     new report formats are verified by reading the report.
   - Per-exit `fees` in the goldens are `null`, so per-exit cost attribution is
     not recorded; costs are carried on the trade.
+
+## #259 — risk-parity 2% rebalance gate marks through the previous close
+
+- Changed behavior, protected files:
+  - `scripts/run_risk_parity_backtest.py`: the drifted-weight trade gate, the
+    trade delta and the realized-PnL check now key off the holding weight
+    marked through the PREVIOUS return bar — the
+    `HoldingsValue`/`TotalPortfolioValue` snapshot QC reads at its 10:00
+    Rebalance — instead of the rebalance day's own close. The carried weight
+    book (`next_weights`) and the published portfolio value still mark through
+    the rebalance-day close, the MOC fill bar. The mark-to-market math is
+    shared via `_drift_weights`; only the end bar differs.
+  - `tests/strategies/test_risk_parity.py`: new parametrized test
+    `test_trade_gate_ignores_the_rebalance_day_close` — a same-day SPY jump
+    does not trade, the previous-session jump does.
+  - `strategies/risk_parity/reference/risk_parity_reference.json`:
+    regenerated on yfinance data (see below); the platform artifact in
+    `data/backtests/` is not committed.
+- Why: maintainer decision on #259 (2026-11-18): the rebalance day's close is
+  not known at the 10:00 decision, so gating on it is a one-day look-ahead.
+  The other #188 no-look-ahead guarantees (covariance window, hedge SMA,
+  start date) are unchanged.
+- Before/after matrix: reference stats before -> after (QC run "Sleepy Tan
+  Coyote" truth in parentheses): total return 0.9296 -> 0.9500 (0.9378);
+  CAGR 7.58% -> 7.70% (7.62%); max drawdown -17.85% -> -17.66% (-17.70%);
+  Sharpe (rf 2.5%) 0.351 -> 0.361 (0.372); annual vol 8.76% -> 8.76% (8.7%).
+  Regenerated 2026-11-21 on the same yfinance `auto_adjust=True` download
+  convention as the 2026-11-13 artifact (`download_prices`,
+  `lean_statistics=True`, `risk_free_rate=0.025`); the platform artifact in
+  `data/backtests/` is not committed. yfinance revised the adjusted series
+  between the two downloads, so the before/after numbers above mix the code
+  change with a data revision: re-running the PRE-change code on the
+  2026-11-21 download gives 0.9354 return / 0.3535 Sharpe / 265 trades, i.e.
+  the code change alone is 0.9354 -> 0.9500 and 0.3535 -> 0.3606 on identical
+  data. Order-leg parity vs the QC "Sleepy Tan Coyote" orders is 250/264
+  identical in (date, symbol, sign), up from 249/264 on 2026-11-13.
+- Remaining limitations:
+  - Order sizing (`position_size`) and the realized-PnL factor still mark
+    the portfolio through the rebalance-day close; QC's `SetHoldings` sizes
+    off the same 10:00 snapshot. The gate — the decision #259 scoped — is
+    previous-close; sizing parity remains a documented residual.
+  - No fee model, fractional shares, QC sizing MOC orders at the previous
+    close, and yfinance-vs-QC adjusted-price differences (median fill gap
+    0.1%).
 
 ## #203 — comparison matrix reads MT5 reports on the broker clock
 
@@ -50,7 +93,7 @@ committed comparison cases, plus the remaining limitations.
     `tests/validation/test_cross_platform_metrics.py`, `tests/test_analyze_mt5_parity.py`.
 - Why: MT5 prints `TimeCurrent()`, the broker's server wall clock. That clock has
   three offset epochs; `Europe/Athens` matches only one of them. Evidence and
-  examples: `strategy-comparisons/intraday_volatility_breakout/audit/README.md`.
+  examples: `scripts/intraday_volatility_breakout_audit/README.md`.
   Example: SP500 server 2024-04-01 17:15 is 15:15Z on the broker clock, 14:15Z
   under Athens.
 - Before/after matrix: **not produced in this change**, for the same reason as
@@ -92,7 +135,8 @@ committed comparison cases, plus the remaining limitations.
     close. Legs within one day's drift of the gate can therefore flip; the 15+16
     unmatched QC legs sit within ~0.3pp of it. Moving the gate to the previous
     bar needs a regenerated reference and re-pinned stats (local data is not in
-    the repo), so it is left as a follow-up decision.
+    the repo), so it is left as a follow-up decision — resolved by #259 (see
+    the #259 entry above).
   - No fee model, fractional shares, QC sizing MOC orders at the previous close,
     and yfinance-vs-QC adjusted-price differences (median fill gap 0.1%).
 
@@ -112,7 +156,7 @@ committed comparison cases, plus the remaining limitations.
     script's case selection, EUR-account conversion gate and clock plumbing.
 - Why: the MT5 tester history builds D1 bars and the weekend/holiday rows on the
   broker's server clock; the UTC-day bars put the day boundaries in other places.
-  Evidence: `strategy-comparisons/intraday_volatility_breakout/audit/README.md`.
+  Evidence: `scripts/intraday_volatility_breakout_audit/README.md`.
 - Before/after matrix: **not produced in this change.** The platform artifacts in
   `data/backtests/` are generated locally (multi-GB data run) and are not
   committed, so the `build_comparison_matrix()` deltas cannot be recomputed from
@@ -145,7 +189,7 @@ committed comparison cases, plus the remaining limitations.
 ### Before/after matrix
 
 Method: `build_comparison_matrix()` over the committed references in
-`strategy-comparisons/` and the locally generated platform artifacts in `data/backtests/` (not committed), run
+`strategies/` and the locally generated platform artifacts in `data/backtests/` (not committed), run
 once on the pre-change `cross_platform.py` and once on the change. Every key of
 the payload except `generated_at` and the values below is identical between the
 two runs: reference/platform stats, `absolute_delta`, paths, notes, missing
@@ -191,3 +235,48 @@ shape is covered by unit tests instead of by this matrix.
 - The denominator guard test matches the literal `max(abs(a), abs(b))` spelling
   (single- or multi-line). A rewritten symmetric denominator, such as the
   matcher's, is a review question, not something the regex can detect.
+
+## #497 — MT5 HTML as the single report format (XLSX importer removed)
+
+- Changed behavior, protected files:
+  - `validation/importers/mt5_html.py` is now the only MT5 importer; the XLSX
+    importer is removed and the three committed reference reports plus two
+    test fixtures were converted `.xlsx` -> `.htm` (derived via
+    `scripts/mt5_xlsx_report_to_html.py`; originals archived unparsed in
+    `reference/original_xlsx/`).
+  - Importer semantics on the same reports: entry price is now the
+    volume-weighted average across entry fills (was the first fill's price);
+    `fees` is `0.0` instead of `None` when fee columns exist but net to zero,
+    and `meta.commission`/`meta.swap` now mirror that (real sums or `None`,
+    never mixed); drawdown compound cells are split by the '%' marker —
+    the maximal row's money lands in
+    `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` and the relative
+    row's money in the new `max_drawdown_rel_abs`/
+    `max_drawdown_equity_rel_abs` keys, none of which clobber the
+    separate "absolut" row's `max_drawdown_abs`/`max_drawdown_equity_abs`;
+    `source_path` stores the resolved
+    absolute path at import, and the golden generator rewrites it relative
+    to the golden file's directory for portability.
+  - Number locale: detected once per document from grouped numeric cells
+    only; no evidence defaults to ASCII and UI labels never select a
+    convention; ambiguous bare dot-grouped values are rejected rather than
+    guessed.
+  - `validation/statistics/cross_platform.py`: `_extract_mt5_period` removed;
+    the report period comes solely from the importer's parsed
+    `report_period` metadata.
+- Why: MT5 cannot write XLSX headless (N06 experiment, CI run 46284525972),
+  so HTML is the only format both GUI and CI can produce.
+- Before/after: matrix inputs verified identical — the same three reports
+  parsed through the old XLSX importer and the new HTML importer produce
+  identical trade lists (492/597/512 trades; every timestamp, price,
+  quantity, exit, PnL, SL/TP, direction and tag matches, including the
+  broker-clock conversion) and identical
+  `cagr`/`net_profit`/`sharpe_ratio`/`trade_count`/`win_rate` matrix
+  metrics. `deltas[]` values are unchanged.
+- Remaining limitations:
+  - The committed `.htm` baselines are derived, not real MT5 exports; a
+    maintainer may re-export them from the MT5 GUI. The real German-UI
+    number format is not yet pinned by a genuine export.
+  - `max_drawdown_max_abs`/`max_drawdown_equity_max_abs` and the new
+    `max_drawdown_rel_abs`/`max_drawdown_equity_rel_abs` are stats keys no
+    matrix row consumes today.

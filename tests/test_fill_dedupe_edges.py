@@ -28,6 +28,7 @@ import pytest
 from live_runner.ctrader_adapter import CTraderLiveAdapter
 from risk.models import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
+from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
 
 T0 = datetime(2026, 7, 15, 10, 0, 0, tzinfo=timezone.utc)
@@ -46,7 +47,7 @@ def database(isolated_db):
 
 
 def _persist_signal(database, *, deployment_id: str = DEP_1, broker_order_id: str = "") -> str:
-    signal = LiveSignal(
+    signal = make_live_signal(
         deployment_id=deployment_id,
         symbol="EURUSD",
         action="buy",
@@ -245,6 +246,10 @@ def _alpaca_capture(monkeypatch):
 
     adapter = module.AlpacaLiveAdapter(api_key="k", secret_key="s", paper=True)
     saved: list[tuple[LiveExecution, float]] = []
+    # These tests exercise dedupe keys, not attribution: the UUID client
+    # order ids they use name no persisted signal, so the stream's
+    # unknown-signal guard would flag them instead of reaching the pipeline.
+    monkeypatch.setattr(module, "get_live_signal_metadata", lambda _sid: {})
 
     def _capture_cumulative(execution: LiveExecution, cumulative_qty: float) -> float:
         saved.append((execution, cumulative_qty))
@@ -322,7 +327,7 @@ def test_c19b_alpaca_timestamp_fallback_key_keeps_microsecond_precision(monkeypa
 
 def test_c19a_alpaca_fallback_key_keeps_sub_cent_cumulative_distinct() -> None:
     """Fractional cumulative quantities below a cent must stay distinct fills."""
-    from live_runner.alpaca_adapter import _alpaca_fill_dedupe_key
+    from live_runner.ledger.writer import alpaca_fill_dedupe_key as _alpaca_fill_dedupe_key
 
     keys = {
         _alpaca_fill_dedupe_key(
@@ -372,7 +377,7 @@ def test_alpaca_execution_id_is_still_the_preferred_key(monkeypatch) -> None:
 
 
 def _deployment(deployment_id: str = DEP_1) -> LiveDeploymentConfig:
-    return LiveDeploymentConfig(
+    return make_live_deployment(
         id=deployment_id,
         strategy_name="demo",
         account_id="fixture-account",
@@ -392,7 +397,7 @@ def _live_signal(
     entry: float = 1.1,
     stamp: Any = "2026-07-15T10:00:00+00:00",
 ) -> LiveSignal:
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
     trade = TradeSignal(
         action=action,
@@ -403,7 +408,7 @@ def _live_signal(
         timeframe="1h",
         metadata={"signal_timestamp": stamp},
     )
-    return _trade_signal_to_live_signal(trade, _deployment(deployment_id))
+    return trade_signal_to_live_signal(trade, _deployment(deployment_id))
 
 
 def test_c18_safe_entry_exit_reentry_with_new_producer_stamps_are_three_signals(database) -> None:
@@ -429,7 +434,7 @@ def test_c18_safe_same_event_in_two_deployments_is_two_signals(database) -> None
 
 def test_c18_safe_every_keyed_field_separates_signals() -> None:
     """SAFE: price, action, SL/TP, timeframe and stamp each change the key."""
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
     def _key(**override: Any) -> str:
         fields: dict[str, Any] = dict(
@@ -442,7 +447,7 @@ def test_c18_safe_every_keyed_field_separates_signals() -> None:
             metadata={"signal_timestamp": "2026-07-15T10:00:00+00:00"},
         )
         fields.update(override)
-        live = _trade_signal_to_live_signal(TradeSignal(**fields), _deployment())
+        live = trade_signal_to_live_signal(TradeSignal(**fields), _deployment())
         return str(live.metadata["idempotency_key"])
 
     keys = {
@@ -492,7 +497,7 @@ def test_c18_distinct_instants_are_not_merged_by_stamp_normalisation() -> None:
 
 def test_c18_symbol_case_variant_is_one_key() -> None:
     """A redelivery spelling the symbol in another case is the same producer event."""
-    from live_runner.daemon import _trade_signal_to_live_signal
+    from live_runner.daemon import trade_signal_to_live_signal
 
     keys = set()
     for symbol in ("EURUSD", "Eurusd", "eurusd"):
@@ -505,7 +510,7 @@ def test_c18_symbol_case_variant_is_one_key() -> None:
             timeframe="1h",
             metadata={"signal_timestamp": "2026-07-15T10:00:00+00:00"},
         )
-        keys.add(_trade_signal_to_live_signal(trade, _deployment()).metadata["idempotency_key"])
+        keys.add(trade_signal_to_live_signal(trade, _deployment()).metadata["idempotency_key"])
     assert len(keys) == 1, keys
 
 
@@ -767,6 +772,56 @@ def test_c2_safe_a_capped_out_deal_is_healed_by_reconciliation_not_doubled(datab
     assert recovered == 1
     assert database.get_live_signal_filled_qty(signal) == pytest.approx(600.0)
     assert sorted(row[0] for row in _rows(database)) == ["ctrader:deal:1001", "ctrader:deal:1002"]
+
+
+def _commissions(database) -> list[float | None]:
+    import sqlite3
+
+    conn = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
+    try:
+        return [
+            row[0]
+            for row in conn.execute(
+                "SELECT commission FROM live_executions ORDER BY rowid"
+            )
+        ]
+    finally:
+        conn.close()
+
+
+def test_c2_a_ctrader_rebate_fill_is_stored_with_unknown_commission(database, caplog) -> None:
+    """#285: a rebate must not drop the fill. ``_deal_commission`` maps the negative
+    converted cost to NULL ("fee unknown") and logs ERROR; both the stream path
+    (``_persist_execution_event``) and reconciliation (``_persist_recovered_deals``)
+    persist the row instead of raising on every retry."""
+    signal = _seed_ctrader_signal(database, ENTRY_ORDER)
+    adapter = _ctrader_adapter()
+
+    stream = _stream_event(
+        signal_id=signal,
+        order_id=ENTRY_ORDER,
+        deal_id=1001,
+        volume=300_000,
+        cumulative=300_000,
+        execution_type=2,
+    )
+    stream.deal.commission = 350  # +3.50 cash flow at moneyDigits=2: a rebate
+    stream.deal.moneyDigits = 2
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(stream))
+
+    recovered = _recovered_deal(1002, ENTRY_ORDER, 300_000)
+    recovered.commission = 350
+    recovered.moneyDigits = 2
+    with caplog.at_level(logging.ERROR):
+        assert _reconcile(adapter, signal, ENTRY_ORDER, [recovered], 600_000) == 1
+        # A second reconciliation pass re-reads the same rebate deal: the row is a
+        # duplicate (nothing new stored) and the ERROR is not repeated per pass.
+        assert _reconcile(adapter, signal, ENTRY_ORDER, [recovered], 600_000) == 0
+
+    assert _commissions(database) == [None, None]
+    assert database.get_live_signal_filled_qty(signal) == pytest.approx(600.0)
+    assert sum("rebate" in r.message for r in caplog.records) == 2
 
 
 def test_c2_a_dedupe_key_owned_by_another_signal_is_never_amended(database, caplog) -> None:

@@ -14,16 +14,17 @@ import {
   getSignalProcessors,
   getLiveStats,
   getLiveTrades,
-  getServices,
   getStrategies,
   runBacktestSignals,
   updateLiveDeploymentStatus,
 } from "../api/client";
 import { liveWinRateToPoints } from "../api/metricScale";
+import { LiveKillSwitchPanel } from "../components/LiveKillSwitchPanel";
 import { Modal } from "../components/Modal";
 import { Sparkline } from "../components/Sparkline";
 import { SymbolInput } from "../components/SymbolInput";
 import { useLiveAccountsStream } from "../hooks/liveStreams";
+import { useLiveKillSwitch } from "../hooks/useLiveKillSwitch";
 import { useDebouncedCallback } from "../hooks/useDebouncedValue";
 import type {
   LiveAccount,
@@ -34,7 +35,6 @@ import type {
   LiveDeploymentStatus,
   LiveTradeSlippage,
   SignalProcessorOption,
-  Service,
   StrategyMeta,
 } from "../api/types";
 import { useToast } from "../components/toastContext";
@@ -70,8 +70,7 @@ type CreateDeploymentForm = {
   account_id: string;
   symbols_input: string;
   timeframe: string;
-  signal_source: "internal" | "discord";
-  signal_source_id: string;
+  signal_source: "internal";
   signal_processor: string;
   settings_json: string;
 };
@@ -94,36 +93,28 @@ type LiveHubAccountStats = {
 };
 
 
-/** Symbol list for a new deployment: explicit filter, wildcard for Discord. */
+/** Symbol list for a new deployment: the explicit symbol filter, if any. */
 function resolveCreateSymbols(
-  form: CreateDeploymentForm,
+  _form: CreateDeploymentForm,
   symbolFilter: string[],
 ): string[] {
-  if (symbolFilter.length > 0) {
-    return symbolFilter;
-  }
-  return form.signal_source === "discord" ? ["*"] : [];
+  return symbolFilter;
 }
 
 /** First validation problem for the create-deployment form, if any. */
 function validateCreateDeploymentForm(
-  source: CreateDeploymentForm["signal_source"],
   strategyName: string,
   accountId: string,
   symbols: string[],
-  sourceId: string,
 ): string | null {
-  if (source === "internal" && !strategyName) {
+  if (!strategyName) {
     return "Please enter a strategy name.";
   }
   if (!accountId) {
     return "Please choose an account.";
   }
-  if (source === "internal" && symbols.length === 0) {
+  if (symbols.length === 0) {
     return "Please provide at least one symbol.";
-  }
-  if (source === "discord" && !sourceId) {
-    return "Please select a Discord bot service.";
   }
   return null;
 }
@@ -178,6 +169,13 @@ const LiveDeploymentCard = memo(function LiveDeploymentCard({
   // exposure at the broker. Rendering the raw status would report a stop that
   // only partly happened.
   const stopPending = card.status === "STOPPED" && Boolean(card.exposure_may_be_open);
+  const entriesHalted = Boolean(card.entries_halted);
+  const entriesHaltDetail = [
+    card.entries_halted_by ? `by ${card.entries_halted_by}` : "",
+    card.entries_halted_at ? `at ${card.entries_halted_at}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <div
       key={card.id}
@@ -199,38 +197,42 @@ const LiveDeploymentCard = memo(function LiveDeploymentCard({
       />
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <div style={{ fontWeight: 600, fontSize: "0.87rem" }}>{card.strategy_name}</div>
-        <div
-          style={stopPending ? stopPendingChipStyle : statusChipStyle(card.status)}
-          title={
-            stopPending
-              ? "The daemon has not confirmed a complete cancel-and-flatten yet, so positions may still be open at the broker."
-              : undefined
-          }
-        >
-          {stopPending ? "STOPPING" : card.status}
+        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+          <div
+            style={stopPending ? stopPendingChipStyle : statusChipStyle(card.status)}
+            title={
+              stopPending
+                ? "The daemon has not confirmed a complete cancel-and-flatten yet, so positions may still be open at the broker."
+                : undefined
+            }
+          >
+            {stopPending ? "STOPPING" : card.status}
+          </div>
+          {entriesHalted && (
+            <div
+              style={entriesHaltChipStyle}
+              title={
+                entriesHaltDetail
+                  ? `Broker reconciliation halted new entries ${entriesHaltDetail}. Exits and in-flight orders continue.`
+                  : "Broker reconciliation halted new entries. Exits and in-flight orders continue."
+              }
+            >
+              ENTRIES HALTED
+            </div>
+          )}
         </div>
       </div>
       <div style={{ color: "var(--color-text-muted)", fontSize: "0.8rem", margin: "6px 0 8px" }}>
         {card.timeframe} · {card.symbols.join(", ")}
       </div>
       <div style={{ color: "var(--color-text-muted)", fontSize: "0.76rem", marginBottom: "8px" }}>
-        Source: {card.signal_source === "discord" ? "Discord Bot" : "Internal Strategy"}
+        Source:{" "}
         {card.signal_source === "discord"
-          ? ` · ${discordSourceLabel(card)}`
-          : ""}
-        {(() => {
-          if (card.signal_source !== "discord" || !card.signal_config) {
-            return "";
-          }
-          const waitValue = card.signal_config["wait_candle_close"];
-          if (typeof waitValue !== "boolean") {
-            return "";
-          }
-          return ` · Wait Candle Close: ${waitValue ? "On" : "Off"}`;
-        })()}
+          ? `Discord Bot (retired) · ${discordSourceLabel(card)}`
+          : "Internal Strategy"}
       </div>
       <div style={{ display: "flex", gap: "8px", position: "relative", zIndex: 2 }}>
-        {card.status === "PAUSED" && (
+        {card.status === "PAUSED" && card.signal_source !== "discord" && (
           <button
             type="button"
             onClick={(event) => onPlay(card, event)}
@@ -282,6 +284,17 @@ export function LiveHubPage() {
   const [cards, setCards] = useState<DeploymentCard[]>([]);
   const [statsByAccount, setStatsByAccount] = useState<Record<string, LiveHubAccountStats>>({});
   const [dashboard, setDashboard] = useState<LiveDashboardResponse | null>(null);
+  // The kill-switch state reads on its own mount effect and timer (see the
+  // hook): it must keep refreshing even when the accounts/deployments fetch
+  // below fails, and a halt written elsewhere still surfaces without waiting
+  // for account-stream traffic.
+  const {
+    state: killSwitch,
+    error: killSwitchError,
+    stale: killSwitchStale,
+    readAt: killSwitchReadAt,
+    onStateChange: handleKillSwitchStateChange,
+  } = useLiveKillSwitch();
   const [strategies, setStrategies] = useState<StrategyMeta[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -293,8 +306,6 @@ export function LiveHubPage() {
   const [isCreating, setIsCreating] = useState(false);
   const [isStartingReplay, setIsStartingReplay] = useState(false);
   const [strategiesLoading, setStrategiesLoading] = useState(false);
-  const [servicesLoading, setServicesLoading] = useState(false);
-  const [discordServices, setDiscordServices] = useState<Service[]>([]);
   const [signalProcessors, setSignalProcessors] = useState<SignalProcessorOption[]>([]);
   const [signalProcessorsLoading, setSignalProcessorsLoading] = useState(false);
   const [createForm, setCreateForm] = useState<CreateDeploymentForm>({
@@ -303,7 +314,6 @@ export function LiveHubPage() {
     symbols_input: "",
     timeframe: DEFAULT_TIMEFRAME,
     signal_source: "internal",
-    signal_source_id: "",
     signal_processor: "",
     settings_json: "{}",
   });
@@ -409,22 +419,6 @@ export function LiveHubPage() {
     }
   }, [showToast, strategiesLoading]);
 
-  const refreshDiscordServices = useCallback(async () => {
-    if (servicesLoading) {
-      return;
-    }
-    setServicesLoading(true);
-    try {
-      const payload = await getServices("discord_bot");
-      setDiscordServices(payload);
-    } catch {
-      setDiscordServices([]);
-      showToast("Could not load Discord bot services.", "warning");
-    } finally {
-      setServicesLoading(false);
-    }
-  }, [servicesLoading, showToast]);
-
   const refreshSignalProcessors = useCallback(async () => {
     if (signalProcessorsLoading) {
       return;
@@ -447,16 +441,6 @@ export function LiveHubPage() {
     }
     setCreateForm((current) => ({ ...current, account_id: accounts[0].id }));
   }, [accounts, createForm.account_id]);
-
-  useEffect(() => {
-    if (createForm.signal_source !== "discord" || createForm.signal_source_id) {
-      return;
-    }
-    if (discordServices.length === 0) {
-      return;
-    }
-    setCreateForm((current) => ({ ...current, signal_source_id: discordServices[0].name }));
-  }, [createForm.signal_source, createForm.signal_source_id, discordServices]);
 
   useEffect(() => {
     void refreshDeployments(false);
@@ -620,15 +604,11 @@ export function LiveHubPage() {
       .split(",")
       .map((item) => item.trim().toUpperCase())
       .filter(Boolean);
-    const sourceId = createForm.signal_source_id.trim();
-    const selectedProcessor = createForm.signal_processor.trim().toLowerCase();
     const symbols = resolveCreateSymbols(createForm, symbolFilter);
     const validationError = validateCreateDeploymentForm(
-      createForm.signal_source,
       strategyName,
       accountId,
       symbols,
-      sourceId,
     );
     if (validationError) {
       showToast(validationError, "warning");
@@ -650,14 +630,9 @@ export function LiveHubPage() {
         symbols,
         timeframe,
         signal_source_type: createForm.signal_source,
-        signal_source_id: createForm.signal_source === "discord" ? sourceId : undefined,
         symbol_filter: symbolFilter,
         signal_source: createForm.signal_source,
-        signal_config: buildSignalConfig(
-          createForm.signal_source,
-          sourceId,
-          selectedProcessor,
-        ),
+        signal_config: {},
         settings: settingsPayload,
       });
       setCreateOpenAccountId("");
@@ -667,13 +642,12 @@ export function LiveHubPage() {
         symbols_input: "",
         timeframe: DEFAULT_TIMEFRAME,
         signal_source: "internal",
-        signal_source_id: "",
         signal_processor: "",
         settings_json: "{}",
       }));
       await refreshDeployments(true);
       showToast(
-        `Created deployment for ${createForm.signal_source === "discord" ? sourceId : strategyName}.`,
+        `Created deployment for ${strategyName}.`,
         "success",
       );
     } catch (error_: unknown) {
@@ -693,13 +667,11 @@ export function LiveHubPage() {
       symbols_input: "",
       timeframe: DEFAULT_TIMEFRAME,
       signal_source: "internal",
-      signal_source_id: "",
       signal_processor: "",
       settings_json: "{}",
     });
     setCreateOpenAccountId(account?.id ?? accountId);
     void refreshStrategies();
-    void refreshDiscordServices();
     void refreshSignalProcessors();
   };
 
@@ -853,8 +825,7 @@ export function LiveHubPage() {
                 }))
               }
               style={fieldInputStyle}
-              required={createForm.signal_source === "internal"}
-              disabled={createForm.signal_source === "discord"}
+              required
             >
               <option value="">
                 {strategiesLoading ? "Loading strategies..." : "Select strategy"}
@@ -883,82 +854,14 @@ export function LiveHubPage() {
                 <input
                   type="radio"
                   name="signal_source"
-                  checked={createForm.signal_source === "discord"}
-                  onChange={() =>
-                    setCreateForm((current) => ({
-                      ...current,
-                      signal_source: "discord",
-                      signal_source_id: current.signal_source_id || discordServices[0]?.name || "",
-                    }))
-                  }
-                />{" "}
-                Discord Bot
-              </label>
-              <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
-                <input
-                  type="radio"
-                  name="signal_source"
-                  checked={createForm.signal_source === "internal"}
-                  onChange={() =>
-                    setCreateForm((current) => ({
-                      ...current,
-                      signal_source: "internal",
-                    }))
-                  }
+                  checked
+                  readOnly
                 />{" "}
                 Internal Strategy
               </label>
             </div>
           </div>
 
-          {createForm.signal_source === "discord" ? (
-            <label style={fieldLabelStyle}>
-              Discord Bot{" "}
-              <select
-                value={createForm.signal_source_id}
-                onChange={(event) =>
-                  setCreateForm((current) => ({
-                    ...current,
-                    signal_source_id: event.target.value,
-                  }))
-                }
-                style={fieldInputStyle}
-                required
-              >
-                <option value="">
-                  {servicesLoading ? "Loading Discord bots..." : "Select Discord bot"}
-                </option>
-                {discordServices.map((service) => (
-                  <option key={service.id} value={service.name}>
-                    {service.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-
-          <label style={fieldLabelStyle}>
-            Signal Processor (optional){" "}
-            <select
-              value={createForm.signal_processor}
-              onChange={(event) =>
-                setCreateForm((current) => ({
-                  ...current,
-                  signal_processor: event.target.value,
-                }))
-              }
-              style={fieldInputStyle}
-            >
-              <option value="">
-                {signalProcessorsLoading ? "Loading processors..." : "No processor override"}
-              </option>
-              {signalProcessors.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
 
           <label style={fieldLabelStyle}>
             Timeframe{" "}
@@ -1276,6 +1179,15 @@ export function LiveHubPage() {
           </strong>
         </div>
       </div>
+
+      <LiveKillSwitchPanel
+        state={killSwitch}
+        loadError={killSwitchError}
+        stale={killSwitchStale}
+        staleSince={killSwitchReadAt}
+        accounts={accounts}
+        onStateChange={handleKillSwitchStateChange}
+      />
 
       {loading && (
         <div style={{ color: "var(--color-text-muted)", textAlign: "center", padding: "48px 0" }}>
@@ -1638,24 +1550,6 @@ const WIN_RATE_TONES = {
   },
 } as const;
 
-type SignalConfigPayload = Record<string, string>;
-
-/** Builds the per-source signal config for a new deployment. */
-function buildSignalConfig(
-  source: string,
-  sourceId: string,
-  selectedProcessor: string,
-): SignalConfigPayload {
-  const config: SignalConfigPayload = {};
-  if (source === "discord") {
-    config.service_name = sourceId;
-  }
-  if (selectedProcessor) {
-    config.signal_processor = selectedProcessor;
-  }
-  return config;
-}
-
 function winRateTone(rate: number): keyof typeof WIN_RATE_TONES {
   if (rate >= 55) {
     return "strong";
@@ -1799,6 +1693,20 @@ const stopPendingChipStyle: React.CSSProperties = {
   background: "rgba(251, 146, 60, 0.16)",
   color: "#fdba74",
   letterSpacing: "0.03em",
+};
+
+const entriesHaltChipStyle: React.CSSProperties = {
+  marginBottom: "8px",
+  fontSize: "0.7rem",
+  display: "inline-flex",
+  alignItems: "center",
+  borderRadius: "999px",
+  padding: "3px 8px",
+  border: "1px solid rgba(248, 113, 113, 0.45)",
+  background: "rgba(248, 113, 113, 0.16)",
+  color: "#fecaca",
+  letterSpacing: "0.03em",
+  whiteSpace: "nowrap",
 };
 
 const addDeploymentBtnStyle: React.CSSProperties = {

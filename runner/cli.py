@@ -2,7 +2,7 @@
 Backtest Runner CLI — unified interface to run backtests on any engine.
 
 Usage:
-    python -m runner.cli run --engine vectorbt --strategy strategies/example_sma/example_sma.py \\
+    python -m runner.cli run --strategy strategies/example_sma/example_sma.py \\
         --symbols AAPL MSFT --timeframe 1h --start 2023-01-01 --end 2025-01-01
 
     python -m runner.converters.cli lean path/to/lean_result.json \\
@@ -28,8 +28,15 @@ from runner.approval_gate import require_generated_strategy_approval
 from runner.backtest_grid import DEFAULT_OUTPUT_DIR, parse_csv_list, parse_params, run_backtest_grid
 from runner.backtest_matrix import MATRIX_OUTPUT_DIR, run_backtest_matrix
 from runner.daily_equity import attach_daily_equity
-from runner.engines.base import BacktestConfig, EngineAdapter, resolve_strategy_parameters
+from runner.engines.base import (
+    BacktestConfig,
+    native_strategy_parameter_errors,
+    resolve_strategy_parameters,
+)
+from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.engines.registry import get_engine
 from runner.promotion_cli import add_promote_parser
+from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
 from runner.stats import merge_canonical_stats
 from runner.universe_provenance import (
     DEFAULT_UNIVERSE_PROVIDER,
@@ -40,14 +47,14 @@ from runner.universe_provenance import (
     universe_provenance,
 )
 from runner.walkforward import run_walkforward
+from shared import ohlcv_store
 from shared.constants import DATA_DIR, normalize_timeframe
 from shared.database import save_result_to_sqlite
-from shared.logging import get_logger
+from shared.logging import ensure_log_dir, get_logger
 from shared.models import StrategyType
 from shared.sentry import initialize_sentry
 from shared.strategy_registry import detect_strategy_type
 
-initialize_sentry("runner")
 logger = get_logger("runner")
 
 BACKTESTS_DIR = DATA_DIR / "backtests"
@@ -67,28 +74,6 @@ def _emit_progress(
         return
     bounded = max(0.0, min(100.0, float(percent)))
     callback(round(bounded, 2), str(message))
-
-
-def get_engine(name: str) -> EngineAdapter:
-    """Get an engine adapter by name."""
-    if name == "native":
-        from runner.engines.native_adapter import NativeAdapter
-
-        return NativeAdapter()
-    elif name == "vectorbt":
-        from runner.engines.vectorbt_adapter import VectorbtAdapter
-
-        return VectorbtAdapter()
-    elif name == "lean":
-        from runner.engines.lean_adapter import LeanAdapter
-
-        return LeanAdapter()
-    elif name == "pynecore":
-        from runner.engines.pynecore_adapter import PyneCoreAdapter
-
-        return PyneCoreAdapter()
-    else:
-        raise ValueError(f"Unknown engine: {name}. Available: native, vectorbt, lean, pynecore")
 
 
 def _resolve_strategy_type(strategy_path: str) -> StrategyType:
@@ -112,7 +97,8 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
     per-symbol facet in ``runner.backtest_grid._detect_date_range``; both share
     the same loud-failure contract (F19) over the same parquet layout.
     """
-    ohlcv_root = Path(data_dir) / "ohlcv" if data_dir else DATA_DIR / "ohlcv"
+    data_root = Path(data_dir) if data_dir else DATA_DIR
+    ohlcv_root = ohlcv_store.store_root(data_root)
     normalized_timeframe = normalize_timeframe(timeframe)
     starts, ends = [], []
 
@@ -122,37 +108,29 @@ def _detect_date_range(symbols: list[str], timeframe: str, data_dir: str = "") -
         )
 
     for symbol in symbols:
-        matches = sorted(
-            ohlcv_root.rglob(f"**/{symbol}/{normalized_timeframe}.parquet"),
-            key=lambda path: path.as_posix(),
+        entries = ohlcv_store.list_datasets(
+            data_root, symbol=symbol, timeframe=normalized_timeframe
         )
-        if not matches:
-            # Try without exact timeframe match — find any parquet for symbol
-            matches = sorted(
-                ohlcv_root.rglob(f"**/{symbol}/*.parquet"),
-                key=lambda path: path.as_posix(),
-            )
-        if not matches:
+        if not entries:
+            # Same fallback as the old scan: any timeframe stored for the
+            # symbol still contributes a covered period.
+            entries = ohlcv_store.list_datasets(data_root, symbol=symbol)
+        if not entries:
             raise ValueError(
                 f"No OHLCV data found for {symbol}/{normalized_timeframe} under "
                 f"{ohlcv_root}; refusing to fabricate a backtest date range"
             )
-        try:
-            import pandas as pd
-
-            df = pd.read_parquet(matches[0])
-            df.columns = [c.lower() for c in df.columns]
-            if "timestamp" in df.columns:
-                ts = pd.to_datetime(df["timestamp"])
-                starts.append(ts.min().strftime("%Y-%m-%d"))
-                ends.append(ts.max().strftime("%Y-%m-%d"))
-            else:
-                logger.warning(
-                    "No timestamp column in %s; symbol %s cannot contribute a date range",
-                    matches[0], symbol,
-                )
-        except Exception as e:
-            logger.warning("Could not read date range from %s: %s", matches[0], e)
+        entry = min(entries, key=lambda item: item.path.as_posix())
+        bounds = ohlcv_store.dataset_bounds(entry)
+        if bounds is None:
+            logger.warning(
+                "No timestamp bounds in %s; symbol %s cannot contribute a "
+                "date range",
+                entry.path, symbol,
+            )
+            continue
+        starts.append(bounds[0].strftime("%Y-%m-%d"))
+        ends.append(bounds[1].strftime("%Y-%m-%d"))
 
     # A symbol whose file could not be read must not silently shrink the
     # intersection — every requested symbol has to contribute a range.
@@ -213,8 +191,19 @@ def cmd_run(args):
         raise ValueError("--params must decode to a JSON object")
     resolved_parameters = resolve_strategy_parameters(args.strategy, parameter_overrides)
     # #84: explicit fee declaration rides into engine params (hard error
-    # downstream when absent).
-    resolved_parameters = {**resolved_parameters, **_fee_params_from_args(args)}
+    # downstream when absent). #130: slippage model params ride the same way.
+    resolved_parameters = {
+        **resolved_parameters,
+        **_fee_params_from_args(args),
+        **_slippage_params_from_args(args),
+    }
+    # #130: an engine outside the slippage scope must refuse a declared
+    # model rather than run gross while the user believes it applied.
+    assert_slippage_supported(engine.name, resolved_parameters)
+    if engine.name == "native":
+        parameter_errors = native_strategy_parameter_errors(args.strategy, resolved_parameters)
+        if parameter_errors:
+            raise ValueError("; ".join(parameter_errors))
 
     normalized_timeframe = normalize_timeframe(args.timeframe)
 
@@ -256,6 +245,14 @@ def cmd_run(args):
             max_position_exposure_pct=getattr(args, "max_position_exposure_pct", None),
             max_leverage=getattr(args, "max_leverage", None),
             modeling_resolution=getattr(args, "intrabar_resolution", "open_close") or "open_close",
+            # Frozen engines refuse next_open; when the operator did not pick
+            # a fill, declare the legacy close fill they actually simulate so
+            # the persisted meta stays truthful. An explicit --signal-exit-fill
+            # is passed through (next_open on a frozen engine then fails loud).
+            signal_exit_fill=(
+                str(getattr(args, "signal_exit_fill", "") or "").strip().lower()
+                or default_signal_exit_fill_for_engine(engine.name)
+            ),
             data_dir=args.data_dir or "",
             parameters=resolved_parameters,
         )
@@ -319,7 +316,25 @@ def cmd_run(args):
     result.meta.data["pnl_basis"] = {
         "pnl": "gross",
         "net_pnl": "net_after_fees",
+        # #130: on slippage-capable engines the fill-price model is
+        # embedded in entry/exit prices, so `pnl` is gross of fees but
+        # NET of slippage; out-of-scope engines stay fully gross.
+        "slippage_embedded": engine.name in SLIPPAGE_CAPABLE_ENGINES,
     }
+    # #130: every run records the slippage model used. The native and
+    # signal-replay adapters record their per-symbol models themselves;
+    # engines outside the #130 scope (pynecore, LEAN import-only
+    # per #318) get an explicit "not modeled" record, never silence.
+    result.meta.data.setdefault(
+        "slippage",
+        {
+            "models": {},
+            "note": (
+                f"engine '{engine.name}' does not apply a slippage model "
+                "(#130 scope: native + signal replay)"
+            ),
+        },
+    )
     result.meta.data["risk_config"] = {
         "risk_per_trade_pct": config.risk_per_trade_pct,
         "max_position_exposure_pct": config.max_position_exposure_pct,
@@ -327,11 +342,11 @@ def cmd_run(args):
         "modeling_resolution": config.modeling_resolution,
         "signal_exit_fill": config.signal_exit_fill,
         "warmup_start": config.warmup_start,
-        "max_position_exposure_semantics": (
-            "aggregate_open_risk"
-            if engine.name == "native"
-            else "per_position_notional"
-        ),
+        # Per-position notional ceiling on every engine — see
+        # docs/sizing-semantics.md. (The native engine's earlier
+        # "aggregate_open_risk" label was stale from before the #355/#387
+        # leverage rework; corrected in #541.)
+        "max_position_exposure_semantics": "per_position_notional",
     }
     result.meta.data["execution_context"] = {
         "engine": engine.name,
@@ -366,8 +381,8 @@ def cmd_run(args):
     if not getattr(args, "skip_sqlite", False):
         try:
             save_result_to_sqlite(result)
-        except Exception as exc:
-            logger.warning("Could not persist backtest to SQLite: %s", exc)
+        except Exception as exc:  # except-kind: best-effort - SQLite persist is best-effort
+            logger.warning("Could not persist backtest to SQLite: %s", exc, exc_info=True)
     logger.info(
         "Result: %d trades, total PnL: $%.2f", len(result.trades), sum(t.pnl for t in result.trades)
     )
@@ -379,9 +394,16 @@ def cmd_engines(args):
     """List available engines."""
     engines = [
         ("native", "Event-based bar-by-bar simulation engine (default)"),
-        ("vectorbt", "Python vectorized backtesting (simple signal-based strategies)"),
-        ("lean", "QuantConnect LEAN (complex event-driven strategies)"),
-        ("pynecore", "PyneCore Pine-style Python strategies (indicator-rich strategies)"),
+        (
+            "lean",
+            "FROZEN, import-only going forward (#318): QuantConnect LEAN "
+            "(complex event-driven strategies)",
+        ),
+        (
+            "pynecore",
+            "FROZEN, scheduled for deletion (#318): PyneCore Pine-style "
+            "Python strategies (indicator-rich strategies)",
+        ),
     ]
     print("\nAvailable engines:\n")
     for name, desc in engines:
@@ -393,7 +415,11 @@ def cmd_walkforward(args):
     """Run walk-forward validation for a strategy."""
     symbols = parse_csv_list(args.symbols)
     params = parse_params(args.params)
-    params = {**params, **_fee_params_from_args(args)}
+    params = {
+        **params,
+        **_fee_params_from_args(args),
+        **_slippage_params_from_args(args),
+    }
     result = run_walkforward(
         strategy=args.strategy,
         engine=get_engine(args.engine),
@@ -433,7 +459,11 @@ def cmd_grid(args):
         max_position_exposure_pct=args.max_position_exposure_pct,
         max_leverage=args.max_leverage,
         intrabar_resolution=args.intrabar_resolution,
-        params={**parse_params(args.params), **_fee_params_from_args(args)},
+        params={
+            **parse_params(args.params),
+            **_fee_params_from_args(args),
+            **_slippage_params_from_args(args),
+        },
         output_dir=args.output_dir,
         data_dir=args.data_dir or "",
         max_workers=args.max_workers,
@@ -462,7 +492,11 @@ def cmd_matrix(args):
         max_position_exposure_pct=args.max_position_exposure_pct,
         max_leverage=args.max_leverage,
         intrabar_resolution=args.intrabar_resolution,
-        params={**parse_params(args.params), **_fee_params_from_args(args)},
+        params={
+            **parse_params(args.params),
+            **_fee_params_from_args(args),
+            **_slippage_params_from_args(args),
+        },
         output_dir=args.output_dir,
         data_dir=args.data_dir or "",
         max_workers=args.max_workers,
@@ -547,15 +581,70 @@ def _add_fee_flags(parser: argparse.ArgumentParser) -> None:
 
 def _fee_params_from_args(args) -> dict:
     """Merge CLI fee flags into engine params, failing closed (#84)."""
-    params: dict = {}
+    raw: dict = {}
     if getattr(args, "fee_rate", None) is not None:
-        params["fee_rate"] = float(args.fee_rate)
+        raw["fee_rate"] = args.fee_rate
     if getattr(args, "fee_flat_per_trade", None) is not None:
-        params["fee_flat_per_trade"] = float(args.fee_flat_per_trade)
+        raw["fee_flat_per_trade"] = args.fee_flat_per_trade
     if getattr(args, "fees_zero", False):
-        if "fee_rate" in params or "fee_flat_per_trade" in params:
+        if raw:
             raise ValueError("--fees-zero conflicts with --fee-rate/--fee-flat-per-trade")
-        params["fees"] = "zero"
+        return {"fees": "zero"}
+    if not raw:
+        return {}
+    # Fail at the CLI boundary instead of letting invalid values reach a run.
+    from runner.fees import resolve_fee_model
+
+    resolve_fee_model(raw)
+    return {key: float(value) for key, value in raw.items()}
+
+
+def _add_slippage_flags(parser: argparse.ArgumentParser) -> None:
+    """Slippage declaration flags (#130: fill-price model, always recorded)."""
+    parser.add_argument(
+        "--slippage",
+        choices=["none", "zero", "spread", "bps", "auto"],
+        default=None,
+        help=(
+            "Slippage model applied to fill prices: 'none'/'zero' is the "
+            "explicit parity opt-out, 'spread' uses bar bid/ask data with a "
+            "bps fallback, 'bps' is a fixed-bps model (needs "
+            "--slippage-bps), 'auto' picks per asset class and REFUSES "
+            "when the class cannot be mapped (fail closed like fees). "
+            "Default: auto."
+        ),
+    )
+    parser.add_argument(
+        "--slippage-bps",
+        type=float,
+        default=None,
+        help="Fixed slippage in basis points per fill side (e.g. 5 = 0.05%%)",
+    )
+    parser.add_argument(
+        "--slippage-default-bps",
+        type=float,
+        default=None,
+        help="Fallback bps for the spread model when a bar has no bid/ask data",
+    )
+
+
+def _slippage_params_from_args(args) -> dict:
+    """Merge CLI slippage flags into engine params (#130)."""
+    params: dict = {}
+    slippage = getattr(args, "slippage", None)
+    if slippage is not None:
+        params["slippage"] = str(slippage)
+    if getattr(args, "slippage_bps", None) is not None:
+        params["slippage_bps"] = float(args.slippage_bps)
+    if getattr(args, "slippage_default_bps", None) is not None:
+        params["slippage_default_bps"] = float(args.slippage_default_bps)
+    if params.get("slippage") in {"none", "zero"} and "slippage_bps" in params:
+        raise ValueError("--slippage none/zero conflicts with --slippage-bps")
+    if params.get("slippage") == "auto" and "slippage_bps" in params:
+        raise ValueError(
+            "--slippage auto conflicts with --slippage-bps: auto picks the "
+            "per-class model; use --slippage bps to force fixed bps"
+        )
     return params
 
 
@@ -587,6 +676,10 @@ class _SizingAliasAction(argparse.Action):
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    # Runtime init after parse_args so ``--help`` stays side-effect free;
+    # same order as the daemon's ``initialize_runtime``.
+    ensure_log_dir()
+    initialize_sentry("runner")
     if not args.command:
         parser.print_help()
         sys.exit(1)
@@ -602,8 +695,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument(
         "--engine",
         "-e",
-        required=True,
-        help="Engine: native, vectorbt, lean, pynecore",
+        default="native",
+        help="Engine: native (default), lean, pynecore",
     )
     run_p.add_argument("--strategy", "-s", required=True, help="Path to strategy file")
     run_p.add_argument("--symbols", nargs="+", default=[], help="Symbols to trade")
@@ -613,12 +706,23 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--capital", type=float, default=100000, help="Initial capital")
     _add_sizing_flags(run_p, risk_default=None)
     _add_fee_flags(run_p)
+    _add_slippage_flags(run_p)
     run_p.add_argument(
         "--intrabar-resolution",
         default="open_close",
         help="Intrabar exit modeling: main_timeframe, open_close, or explicit finer timeframe",
     )
     run_p.add_argument("--name", "-n", help="Strategy name (default: filename)")
+    run_p.add_argument(
+        "--signal-exit-fill",
+        default="",
+        choices=["", "next_open", "close"],
+        help=(
+            "Signal-exit fill convention. Default: 'next_open' on native; the "
+            "frozen engines (pynecore, lean) only implement the legacy "
+            "signal-bar fills and default to 'close' — they refuse 'next_open'"
+        ),
+    )
     run_p.add_argument("--output", "-o", help="Output file path")
     run_p.add_argument("--result-id", help="Persisted BacktestMeta.id override")
     run_p.add_argument(
@@ -684,7 +788,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Walk-forward validation command
     wf_p = subparsers.add_parser("walkforward", help="Run walk-forward validation")
     wf_p.add_argument("--strategy", "-s", required=True, help="Strategy name or path")
-    wf_p.add_argument("--engine", default="vectorbt", help="Backtest engine")
+    wf_p.add_argument("--engine", default="native", help="Backtest engine")
     wf_p.add_argument("--symbols", required=True, help=HELP_COMMA_SEPARATED_SYMBOLS)
     wf_p.add_argument("--timeframe", "-tf", default="1d", help="Data timeframe")
     wf_p.add_argument("--start", required=True, help="Walk-forward start date")
@@ -709,6 +813,7 @@ def build_parser() -> argparse.ArgumentParser:
     wf_p.add_argument("--output-dir", default="", help="Override output directory")
     _add_sizing_flags(wf_p, risk_default=None)
     _add_fee_flags(wf_p)
+    _add_slippage_flags(wf_p)
     wf_p.add_argument("--intrabar-resolution", default="open_close")
     wf_p.add_argument("--params", default="", help="Strategy params JSON")
     wf_p.add_argument("--data-dir", default="", help=HELP_OVERRIDE_DATA_DIR)
@@ -729,10 +834,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grid_p.add_argument("--start", default="2020-01-01", help="Start date")
     grid_p.add_argument("--end", default="", help="End date, empty = auto-detect")
-    grid_p.add_argument("--engine", default="vectorbt", help="Backtest engine")
+    grid_p.add_argument("--engine", default="native", help="Backtest engine")
     grid_p.add_argument("--capital", type=float, default=100000, help="Initial capital")
     _add_sizing_flags(grid_p, risk_default=0.01)
     _add_fee_flags(grid_p)
+    _add_slippage_flags(grid_p)
     grid_p.add_argument("--intrabar-resolution", default="open_close")
     grid_p.add_argument("--params", default="", help='Strategy params JSON')
     grid_p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
@@ -789,6 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     matrix_p.add_argument("--capital", type=float, default=100000, help="Initial capital")
     _add_sizing_flags(matrix_p, risk_default=0.01)
     _add_fee_flags(matrix_p)
+    _add_slippage_flags(matrix_p)
     matrix_p.add_argument("--intrabar-resolution", default="open_close")
     matrix_p.add_argument("--params", default="", help='Strategy params JSON')
     matrix_p.add_argument("--output-dir", type=Path, default=MATRIX_OUTPUT_DIR)

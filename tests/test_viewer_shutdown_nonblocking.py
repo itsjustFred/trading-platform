@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import sandboxed_env
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
@@ -56,7 +58,6 @@ def test_lifespan_shutdown_does_not_block_on_inflight_prewarm(monkeypatch):
         "_prewarm_backtest_metadata_background",
         "_prewarm_portfolio_metadata_background",
         "_prewarm_tasks_cache_background",
-        "_prewarm_jforex_jvm_background",
         "_sync_live_market_data_stream_background",
     ):
         monkeypatch.setattr(viewer_main, name, _noop_async)
@@ -75,14 +76,14 @@ def test_lifespan_shutdown_does_not_block_on_inflight_prewarm(monkeypatch):
 
 def test_prewarm_workers_are_daemon_threads():
     """The prewarm pool must use daemon workers so teardown never joins them."""
-    from viewer import main as viewer_main
+    from viewer import state as state_module
 
     loop_ran = threading.Event()
 
     def _probe() -> None:
         loop_ran.set()
 
-    future = viewer_main._BACKGROUND_PREWARM_EXECUTOR.submit(_probe)
+    future = state_module._BACKGROUND_PREWARM_EXECUTOR.submit(_probe)
     assert loop_ran.wait(timeout=10), "prewarm worker never ran"
     future.result(timeout=10)
 
@@ -99,16 +100,24 @@ def test_interpreter_exit_is_not_pinned_by_inflight_prewarm():
     """A blocking prewarm on the pool must not delay interpreter shutdown."""
     script = textwrap.dedent(
         """
-        import asyncio, sys, time
+        import asyncio, sys, threading, time
         sys.path.insert(0, {repo!r})
         from viewer import main as viewer_main
+        from viewer import state as state_module
 
         async def main():
             loop = asyncio.get_running_loop()
+            started = threading.Event()
+
+            def blocking_prewarm():
+                started.set()
+                time.sleep(60)
+
             future = loop.run_in_executor(
-                viewer_main._BACKGROUND_PREWARM_EXECUTOR, lambda: time.sleep(60)
+                state_module._BACKGROUND_PREWARM_EXECUTOR, blocking_prewarm
             )
-            await asyncio.sleep(0.3)
+            if not await asyncio.to_thread(started.wait, 5):
+                raise RuntimeError("prewarm did not start")
             future.cancel()
 
         asyncio.run(main())
@@ -122,6 +131,7 @@ def test_interpreter_exit_is_not_pinned_by_inflight_prewarm():
         capture_output=True,
         text=True,
         timeout=30,
+        env=sandboxed_env(),
     )
     elapsed = time.monotonic() - started
 
