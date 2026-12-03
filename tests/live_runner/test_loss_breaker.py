@@ -45,6 +45,7 @@ from shared.database import (
     update_live_deployment_account,
 )
 from shared.models import LiveBalanceRecord, LiveDeploymentConfig, LiveSignal
+from tests.helpers.adapter import FakeLiveAdapter
 
 NO_ENV = {}
 DAY1 = datetime(2026, 11, 20, 12, 0, 0, tzinfo=timezone.utc)
@@ -122,10 +123,11 @@ def _entry_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
     )
 
 
-class _Adapter:
+class _Adapter(FakeLiveAdapter):
     demo = True
 
     def __init__(self, equity: float) -> None:
+        super().__init__()
         self._equity = equity
 
     async def get_balance(self):
@@ -947,15 +949,24 @@ def test_deployment_pnl_empty_ledger_returns_empty_map():
 # ─── Daemon wiring: poll, claim path, run_daemon (#301 review mutants) ─────────
 
 
-class _PollAdapter:
+class _PollAdapter(FakeLiveAdapter):
     """Balance-poll adapter: scripted equity, no positions, unit pip value."""
 
     def __init__(self, equities: list[float]) -> None:
+        super().__init__()
         self._equities = list(equities)
+        self._last_equity = float(equities[0]) if equities else 0.0
 
     async def get_balance(self):
         equity = self._equities.pop(0) if len(self._equities) > 1 else self._equities[0]
+        self._last_equity = equity
         return equity, equity
+
+    async def get_equity(self):
+        # ``get_balance`` pops the script, so the inherited ``get_equity``
+        # (which re-reads it) would consume the NEXT poll's equity. Report the
+        # equity this poll actually read instead.
+        return self._last_equity
 
     async def get_quote(self, symbol):
         return LiveQuote(bid=100.0, ask=100.0, timestamp=datetime.now(timezone.utc))
@@ -1511,6 +1522,10 @@ def test_poll_observes_equity_not_balance():
     class _SplitPollAdapter(_PollAdapter):
         async def get_balance(self):
             return 100_000.0, 94_000.0
+
+        async def get_equity(self):
+            _, equity = await self.get_balance()
+            return equity
 
     adapter = _SplitPollAdapter([1.0])
     asyncio.run(

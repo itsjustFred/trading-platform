@@ -73,6 +73,9 @@ class _ControlAdapter:
     async def get_balance(self) -> tuple[float, float]:
         return 100_000.0, 100_000.0
 
+    async def get_positions(self) -> list[dict]:
+        return []
+
     async def get_equity(self) -> float:
         return 100_000.0
 

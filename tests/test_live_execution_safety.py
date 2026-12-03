@@ -29,6 +29,7 @@ from risk.engine import RiskEngine
 from risk.models import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveExecution, LiveSignal
 from tests.conftest import seed_live_deployments
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _alpaca_order_id(label: str) -> str:
@@ -215,12 +216,14 @@ class _PositionsAdapter(BaseLiveAdapter):
 class _NoPositionsAdapter(_PositionsAdapter):
     """Adapter whose broker does not expose open positions (B-10 seam default).
 
-    ``get_positions`` support is probed with ``getattr(..., None)`` and a
-    ``callable`` check, so overriding it with ``None`` models an adapter (or
-    broker API) that cannot report open positions at all.
+    The capability contract declares ``get_positions`` on
+    ``BaseLiveAdapter``; an adapter that cannot report open positions raises
+    ``NotImplementedError``, which the callers treat exactly like the old
+    missing-method probe.
     """
 
-    get_positions = None  # type: ignore[assignment]
+    async def get_positions(self) -> list[dict[str, Any]]:
+        raise NotImplementedError
 
 
 def _deployment(**settings: Any) -> LiveDeploymentConfig:
@@ -908,7 +911,7 @@ def _exit_only_sell(deployment_id: str = "dep-1", **metadata: Any) -> LiveSignal
 def _prepare_exit_only(monkeypatch, positions, *, ledger_qty: float, **metadata: Any):
     from live_runner.daemon import prepare_order_with_risk
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return list(positions)
 
@@ -1027,7 +1030,7 @@ def _prepare_targeted_exit(
     import live_runner.daemon as daemon
     from live_runner.daemon import prepare_order_with_risk
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return list(positions)
 
@@ -1125,7 +1128,7 @@ def test_targeted_exit_unresolved_on_multi_position_book_fails_closed(monkeypatc
     """#382: no position resolved for the lot and several broker positions
     exist - the close is ambiguous and refused, never guessed."""
 
-    class _NoResolverAdapter:
+    class _NoResolverAdapter(FakeLiveAdapter):
         async def get_positions(self):
             return [
                 {"symbol": "EURUSD", "qty": 2.0, "position_id": 10},
@@ -1165,7 +1168,7 @@ def _assert_targeted_exit_in_flight(
     import live_runner.daemon as daemon
     from live_runner.daemon import ExitInFlightError, prepare_order_with_risk
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return list(positions)
 
@@ -7068,7 +7071,7 @@ def test_targeted_partial_exit_keeps_lot_residual_sizing(monkeypatch):
     import live_runner.daemon as daemon
     from live_runner.exit_signals import ExitInstruction
 
-    class _Adapter:
+    class _Adapter(FakeLiveAdapter):
         async def get_positions(self):
             return [
                 {"symbol": "EURUSD", "qty": 5.0, "position_id": 10},

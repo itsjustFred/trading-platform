@@ -21,6 +21,7 @@ from live_runner.internal_strategy_runner import (
 )
 from risk.models import TradeSignal
 from shared.models import LiveDeploymentConfig
+from tests.helpers.adapter import FakeLiveAdapter
 
 # Monday 10:00 ET — squarely inside the NYSE regular session, so equity
 # symbols resolve to trading bars under the venue calendar.
@@ -42,12 +43,13 @@ def _bars(count: int = 30, *, last_open: datetime = BASE, step_seconds: int = 60
     )
 
 
-class FakeAdapter:
+class FakeAdapter(FakeLiveAdapter):
     """Minimal BaseLiveAdapter stand-in: bars only, no broker."""
 
     demo = True
 
     def __init__(self, frame: pd.DataFrame | None = None, *, serve_bars: bool = True) -> None:
+        super().__init__()
         self.frame = frame if frame is not None else _bars()
         self.serve_bars = serve_bars
         self.calls: list[tuple[str, str, int]] = []

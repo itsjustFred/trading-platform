@@ -485,7 +485,12 @@ def test_order_preparation_lets_percent_through_on_a_trailing_adapter(monkeypatc
     )
     deployment = _deployment()
     # Provably demo, so the promotion gate (#165) lets the order reach sizing.
-    adapter = SimpleNamespace(broker_name="alpaca", supports_stop_amendment=True, demo=True)
+    adapter = SimpleNamespace(
+        broker_name="alpaca",
+        supports_stop_amendment=True,
+        supports_market_data_timeframe=lambda timeframe: True,
+        demo=True,
+    )
     preparation = daemon.prepare_order_with_risk(adapter, deployment, signal)
     with pytest.raises(RuntimeError, match="stop after the gate"):
         asyncio.run(preparation)

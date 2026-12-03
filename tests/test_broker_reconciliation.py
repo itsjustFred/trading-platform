@@ -30,12 +30,13 @@ from shared.database import (
 from shared.models import LiveDeploymentConfig, LiveExecution
 from tests.builders import make_live_deployment, make_live_signal
 from tests.conftest import seed_live_deployments
+from tests.helpers.adapter import FakeLiveAdapter
 
 ACCOUNT_ID = "acct-recon"
 DEPLOYMENT_ID = str(uuid4())
 
 
-class FakeAdapter:
+class FakeAdapter(FakeLiveAdapter):
     broker_name = "fake"
     # The reconciler only trusts protective-stop listings from adapters that
     # declare stop-amendment capability (cTrader deliberately does not, #168).
@@ -51,6 +52,7 @@ class FakeAdapter:
         positions_error=None,
         orders_error=None,
     ) -> None:
+        super().__init__()
         self.positions = list(positions or [])
         self.orders = list(orders or [])
         self.stops = list(stops or [])

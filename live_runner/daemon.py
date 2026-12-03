@@ -336,11 +336,9 @@ def _is_ctrader_pending_deferred_error(exc: BaseException) -> bool:
 
 
 def _adapter_is_ready(adapter: BaseLiveAdapter) -> bool:
-    connected = getattr(adapter, "_connected", None)
-    authenticated = getattr(adapter, "_authenticated", None)
-    if connected is False:
+    if adapter._connected is False:
         return False
-    if authenticated is False:
+    if adapter._authenticated is False:
         return False
     return True
 
@@ -932,14 +930,11 @@ async def _check_entry_deviation(
         "max_entry_deviation_sl_fraction": max_fraction,
         "max_entry_quote_age_seconds": max_age,
     }
-    get_quote = getattr(adapter, "get_quote", None)
     try:
-        if not callable(get_quote):
-            raise NotImplementedError(f"{type(adapter).__name__} has no get_quote")
         # Bounded here as well as in the adapters: a stalled broker call must
         # not stall dispatch. A late quote would fail the freshness rule anyway.
         quote = await asyncio.wait_for(
-            get_quote(signal.symbol), timeout=ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS
+            adapter.get_quote(signal.symbol), timeout=ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS
         )
     except Exception as exc:  # except-kind: money-decision
         logger.warning(
@@ -1085,12 +1080,9 @@ async def _resolve_live_pip_value(
             f"currency ({reason})."
         )
 
-    get_pip_value = getattr(adapter, "get_pip_value", None)
     try:
-        if not callable(get_pip_value):
-            raise NotImplementedError(f"{type(adapter).__name__} has no get_pip_value")
         resolved = await asyncio.wait_for(
-            get_pip_value(signal.symbol), timeout=PIP_VALUE_FETCH_TIMEOUT_SECONDS
+            adapter.get_pip_value(signal.symbol), timeout=PIP_VALUE_FETCH_TIMEOUT_SECONDS
         )
     except Exception as exc:  # except-kind: money-decision
         raise _refuse(f"{type(exc).__name__}: {exc}") from exc
@@ -1160,11 +1152,10 @@ def _position_qty_tolerance(adapter: BaseLiveAdapter, symbol: str) -> float:
     An adapter that cannot say (no method, an error, a nonsensical value) gets
     the strict default: an unknown precision must never widen the match.
     """
-    method = getattr(adapter, "position_qty_tolerance", None)
-    if not callable(method):
-        return DEFAULT_QTY_TOLERANCE
     try:
-        raw = method(symbol)
+        raw = adapter.position_qty_tolerance(symbol)
+    except NotImplementedError:
+        return DEFAULT_QTY_TOLERANCE
     except Exception as exc:  # except-kind: money-decision
         logger.warning(
             "Could not read the instrument quantity precision; using the strict default",
@@ -1190,10 +1181,10 @@ def _round_exit_qty_to_adapter_step(
     adapters name one and floor exits again themselves). Raises
     :class:`ExitBelowStepError` when less than one step remains.
     """
-    method = getattr(adapter, "exit_qty_step", None)
-    if not callable(method):
+    try:
+        step = float(adapter.exit_qty_step(symbol))
+    except NotImplementedError:
         return float(qty)
-    step = float(method(symbol))
     rounded = floor_qty_to_step(qty, step)
     if rounded <= 0.0:
         raise ExitBelowStepError(
@@ -1293,15 +1284,16 @@ async def _ensure_no_exit_in_flight(
     pending = [*own, *others]
     if not pending:
         return []
-    working_order_ids = getattr(adapter, "working_order_ids", None)
-    if not callable(working_order_ids):
+    try:
+        working = {
+            str(order_id) for order_id in await adapter.working_order_ids()
+        }
+    except NotImplementedError:
         raise ExitInFlightError(
             f"Refusing exit for {symbol}: a previous exit on this account is not "
             "known to be finished and this broker adapter cannot list its working "
             "orders to prove it."
-        )
-    try:
-        working = {str(order_id) for order_id in await working_order_ids()}
+        ) from None
     except Exception as exc:  # except-kind: money-decision
         raise ExitInFlightError(
             f"Refusing exit for {symbol}: a previous exit on this account is not "
@@ -1482,8 +1474,10 @@ async def prepare_exit_intent_order(
     # is what this order may take, and on a hedging broker the order is pinned
     # to the position that entry opened.
     target_signal_id = str(metadata.get("exit_target_signal_id") or "").strip()
-    get_positions = getattr(adapter, "get_positions", None)
-    if not callable(get_positions):
+    get_positions = adapter.get_positions
+    if getattr(get_positions, "__func__", get_positions) is (
+        BaseLiveAdapter.get_positions
+    ):
         raise ValueError("Exit signal requires a broker adapter with get_positions support")
     # One exit at a time per deployment, symbol and lot: a second exit sized
     # while the first is still working would size off a ledger without its
@@ -1538,11 +1532,11 @@ async def prepare_exit_intent_order(
         # On a hedging broker each lot is its own position: resolve which one
         # this entry opened so the close cannot take a sibling's quantity.
         # Netting adapters return None and the single broker row sizes it.
-        resolver = getattr(adapter, "resolve_exit_position_target", None)
-        if callable(resolver):
-            resolved = await resolver(signal.symbol, target_signal_id)
-            if resolved is not None:
-                exit_position_id = int(resolved)
+        resolved = await adapter.resolve_exit_position_target(
+            signal.symbol, target_signal_id
+        )
+        if resolved is not None:
+            exit_position_id = int(resolved)
         if exit_position_id is not None:
             sizing_positions = [
                 position
@@ -1905,9 +1899,11 @@ async def _broker_exposure_estimate(
     """
     open_positions_count: int | None = None
     broker_exposure = 0.0
-    get_positions = getattr(adapter, "get_positions", None)
-    if callable(get_positions):
-        positions = await get_positions()
+    try:
+        positions = await adapter.get_positions()
+    except NotImplementedError:
+        positions = None
+    if positions is not None:
         open_positions_count = _count_open_broker_positions(positions)
         # Conservative estimate: each open position was sized at max_risk_per_trade.
         risk_config = _risk_config_for_deployment(deployment)
@@ -3358,13 +3354,12 @@ async def _disconnect_adapter(
     path only wants the log, while the shutdown counts it as a failed phase (a
     session that did not close is not a clean stop).
     """
-    disconnect_method = getattr(adapter, "disconnect", None)
-    if not callable(disconnect_method):
-        return True
     try:
-        result = disconnect_method()
+        result = adapter.disconnect()
         if inspect.isawaitable(result):
             await result
+    except NotImplementedError:
+        return True
     except Exception as exc:  # except-kind: loop-survival
         logger.warning(
             "Adapter disconnect failed",
@@ -3527,17 +3522,13 @@ async def _poll_adapter_balance(
         # The breaker observes equity-with-unrealized-P&L through the adapter's
         # separate equity path (``get_equity``), NOT the balance snapshot's
         # equity slot: on cTrader that slot is realized balance by design
-        # (#267 - sizing stays on balance). An adapter without ``get_equity``
-        # (a test double) falls back to the tuple's equity slot. A failed
-        # equity read is logged distinctly here and skips only the breaker
-        # observation - the entry gate re-checks and fails closed.
-        get_equity = getattr(adapter, "get_equity", None)
+        # (#267 - sizing stays on balance). The base ``get_equity`` falls back
+        # to the tuple's equity slot, so an adapter that cannot split the two
+        # still reports the same figure the snapshot did. A failed equity read
+        # is logged distinctly here and skips only the breaker observation -
+        # the entry gate re-checks and fails closed.
         try:
-            breaker_equity = (
-                float(await get_equity())
-                if get_equity is not None
-                else float(equity)
-            )
+            breaker_equity = float(await adapter.get_equity())
         except Exception as exc:  # except-kind: loop-survival
             logger.warning(
                 "Loss breaker equity read failed; skipping breaker observation "
