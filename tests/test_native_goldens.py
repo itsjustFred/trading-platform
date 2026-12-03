@@ -11,11 +11,13 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from runner.job import JobSpec
 from scripts import generate_native_goldens as gen
 from scripts.ci import native_golden_requirements as requirements
+from shared import ohlcv_slice, ohlcv_store
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_STRATEGIES = {
@@ -214,10 +216,10 @@ def test_requirements_handles_missing_symbols_timeframes(
 
 def test_requirements_github_output_format(capsys: pytest.CaptureFixture[str]) -> None:
     assert requirements.main(["--github-output"]) == 0
-    lines = capsys.readouterr().out.strip().splitlines()
-    assert len(lines) == 2
-    assert lines[0].startswith("symbols=")
-    assert lines[1].startswith("timeframes=")
+    assert capsys.readouterr().out.splitlines() == [
+        "symbols=EURUSD XAUUSD",
+        "timeframes=1h",
+    ]
 
 
 def test_golden_rejects_invalid_slice_sha256(tmp_path: Path) -> None:
@@ -342,6 +344,34 @@ def test_regenerate_check_prints_diff_on_drift(
     assert "native_golden.json" in out
 
 
+def test_golden_rejects_wrong_engine(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["job"]["engine"] = "vectorbt"
+    with pytest.raises(ValueError, match=r"job\.engine must be 'platform'"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_wrong_job_version(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["job"]["version"] = 2
+    with pytest.raises(ValueError, match=r"job\.version must be 1"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_job_strategy_mismatch(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["job"]["strategy"] = "other_strategy"
+    with pytest.raises(ValueError, match=r"job\.strategy must equal"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_golden_rejects_empty_strategy(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["strategy"] = "  "
+    with pytest.raises(ValueError, match=r"strategy must be a non-empty"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
 def test_golden_rejects_null_regenerated_block(tmp_path: Path) -> None:
     payload = _fake_golden_payload()
     payload["regenerated"] = None
@@ -354,6 +384,132 @@ def test_golden_rejects_unknown_top_level_keys(tmp_path: Path) -> None:
     payload["unexpected"] = {"nested": True}
     with pytest.raises(ValueError, match=r"unknown top-level key"):
         gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_regenerate_write_skips_identical_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    golden_path = _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+    assert gen.regenerate(data_root=tmp_path, check=False, reason="same") == 0
+    before_bytes = golden_path.read_bytes()
+    before_mtime = golden_path.stat().st_mtime_ns
+    assert gen.regenerate(data_root=tmp_path, check=False, reason="same") == 0
+    assert golden_path.read_bytes() == before_bytes
+    assert golden_path.stat().st_mtime_ns == before_mtime
+
+
+def _two_sided_frame(periods: int = 400) -> pd.DataFrame:
+    """Deterministic oscillating prices, bid/ask layout like the job-spec fixture."""
+    closes: list[float] = []
+    price = 100.0
+    for _ in range(max(1, periods // 80)):
+        for _ in range(30):
+            price += 0.5
+            closes.append(price)
+        closes.extend(price for _ in range(20))
+        for _ in range(30):
+            price -= 0.5
+            closes.append(price)
+        closes.extend(price for _ in range(20))
+    closes = closes[:periods]
+    timestamps = pd.date_range("2024-01-01", periods=periods, freq="1h", tz="UTC")
+    spread = 0.02
+    return pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "bid_open": closes,
+            "bid_high": [c + 0.25 for c in closes],
+            "bid_low": [c - 0.25 for c in closes],
+            "bid_close": closes,
+            "bid_volume": [1000.0] * periods,
+            "ask_open": [c + spread for c in closes],
+            "ask_high": [c + 0.25 + spread for c in closes],
+            "ask_low": [c - 0.25 + spread for c in closes],
+            "ask_close": [c + spread for c in closes],
+            "ask_volume": [1000.0] * periods,
+        }
+    )
+
+
+def _synthetic_golden_payload() -> dict:
+    return {
+        "version": 1,
+        "strategy": "example_sma",
+        "job": {
+            "version": 1,
+            "engine": "platform",
+            "strategy": "example_sma",
+            "params": {"fast_length": 5, "slow_length": 20},
+            "symbols": ["PARITY"],
+            "timeframes": ["1h"],
+            "range": {"from": "2024-01-01", "to": "2024-01-31"},
+            "data": {"source": "testsrc"},
+            "fills": "bid_ask",
+            "fees": "zero",
+            "slippage": "none",
+            "initial_capital": 100000.0,
+            "modeling_resolution": "main_timeframe",
+            "risk_per_trade_pct": 0.01,
+        },
+        "slice": {
+            "source": "testsrc",
+            "symbol": "PARITY",
+            "timeframe": "1h",
+            "start": "2024-01-01",
+            "end": "2024-01-31",
+            "sha256": "0" * 64,
+        },
+        "expected": {"trades": [], "stats": {}},
+    }
+
+
+def test_regenerate_recomputes_slice_hash_and_expected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end on a synthetic store: the slice hash and expected outputs
+    must come from a real ``window_slice_hash``/``run_job``, not constants."""
+    data_root = tmp_path / "data"
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY",
+        "1h",
+        _two_sided_frame(),
+        asset_class="equities",
+    )
+    golden_path = (
+        tmp_path
+        / "strategies"
+        / "example_sma"
+        / "reference"
+        / "native_golden.json"
+    )
+    golden_path.parent.mkdir(parents=True)
+    golden_path.write_text(
+        gen.canonical_golden_text(_synthetic_golden_payload()), encoding="utf-8"
+    )
+    monkeypatch.setattr(gen, "ROOT", tmp_path)
+    assert (
+        gen.regenerate(
+            data_root=data_root, check=False, reason="seed synthetic golden"
+        )
+        == 0
+    )
+    payload = json.loads(golden_path.read_text(encoding="utf-8"))
+    expected_hash = ohlcv_slice.window_slice_hash(
+        data_root,
+        source="testsrc",
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-01-31",
+    )
+    assert payload["slice"]["sha256"] == expected_hash
+    assert payload["slice"]["sha256"] != "0" * 64
+    stats = payload["expected"]["stats"]
+    assert isinstance(payload["expected"]["trades"], list)
+    assert stats["total_trades"] == len(payload["expected"]["trades"])
 
 
 def test_regenerate_validates_new_payload_before_writing(
