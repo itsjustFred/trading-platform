@@ -277,3 +277,16 @@ def test_the_stream_fill_path_persists_the_deal_position_id(isolated_db: Any) ->
     assert 42 in [r[0] for r in rows], (
         f"the stream fill did not persist deal.positionId=42; rows={rows}"
     )
+
+
+def test_deal_position_id_zero_maps_to_none() -> None:
+    """``positionId=0`` is the protobuf default for "the broker stated no
+    position" - it must store NULL, exactly like ``_deal_id_or_none`` keeps a
+    ``dealId`` of 0 out of ``broker_fill_id``. The DB reader also filters
+    ``> 0``, so only a direct unit test pins this mapping."""
+    from live_runner.ctrader_adapter import _deal_position_id_or_none
+
+    assert _deal_position_id_or_none(SimpleNamespace(positionId=0)) is None
+    assert _deal_position_id_or_none(SimpleNamespace(positionId=42)) == 42
+    assert _deal_position_id_or_none(SimpleNamespace()) is None
+    assert _deal_position_id_or_none(None) is None

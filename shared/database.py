@@ -2406,10 +2406,6 @@ def _add_live_executions_broker_position_id(connection: Connection) -> None:
     opened - the exit resolver prefers it over re-deriving the mapping with an order-list
     read. Nullable with no default and no index: recorded evidence, not a constraint, exactly
     like `broker_fill_id`. No-ops when the column already exists.
-
-    Runs AFTER `_make_live_executions_commission_nullable`: that rebuild derives the new
-    table's CREATE text from the old one, so a column added before it would be dropped by the
-    copy.
     """
     column_names = _table_column_names(connection, "live_executions")
     if not column_names:
@@ -3103,11 +3099,10 @@ def _migrate_schema() -> None:
         _add_live_executions_broker_fill_id(connection)
         _add_live_executions_actual_price_observed(connection)
         _add_live_executions_order_context_columns(connection)
-        # Last of the additive columns before the rebuild: the rebuild copies every column,
-        # so the additive ones must already exist - and a column added before it would be
-        # dropped by the rebuild's own CREATE text, so this one goes after.
-        _make_live_executions_commission_nullable(connection)
         _add_live_executions_broker_position_id(connection)
+        # Last of the additive columns before the rebuild: the rebuild copies every column,
+        # so the additive ones must already exist.
+        _make_live_executions_commission_nullable(connection)
         # Independent of the rebuild (both run in one transaction); the rebuild copies whatever
         # sign the rows hold, so the order is not load-bearing.
         _migrate_ctrader_commission_to_cost(connection)
@@ -3806,8 +3801,10 @@ def save_live_execution_up_to_cumulative(
                     # The verdict describes the stored price, so it travels with it.
                     existing.actual_price_observed = record.actual_price_observed
                 if existing.broker_position_id is None and record.broker_position_id is not None:
-                    # A fill first stored before the column existed (or by a build
-                    # that did not record it) gains the id its amendment carries (#422).
+                    # Only a GROWING amendment reaches this line (delta > 0 above): a fill
+                    # first stored before the column existed (or by a build that did not
+                    # record it) gains the id its amendment carries; an unchanged
+                    # redelivery returns early and backfills nothing (#422).
                     existing.broker_position_id = record.broker_position_id
                 session.add(existing)
                 session.commit()

@@ -1176,8 +1176,33 @@ _CTRADER_ACCOUNT_TYPES = {0: "hedged", 1: "netted", 2: "spread_betting"}
 #: request timeout on every pass while the refusal already fails closed.
 _ACCOUNT_TYPE_RETRY_SECONDS = 60.0
 
-#: ``ProtoOANewOrderReq.label`` MaxLength per the cTrader Open API docs.
+#: ``ProtoOANewOrderReq.label`` MaxLength per the cTrader Open API docs (not
+#: enforced by the installed protos).
 CTRADER_ORDER_LABEL_MAX_LENGTH = 100
+
+#: The only characters an order label may carry (#422). The label is built
+#: from the user-chosen strategy name, and nothing proves the broker accepts
+#: arbitrary text - a reject would block the entry the label only decorates,
+#: so anything outside this set is replaced, never sent.
+_ORDER_LABEL_SAFE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+)
+
+
+def _sanitize_order_label(label: str) -> str:
+    """``label`` reduced to ``[A-Za-z0-9._-]``, capped at
+    ``CTRADER_ORDER_LABEL_MAX_LENGTH`` *bytes*.
+
+    The safe set is pure ASCII, so after sanitising the byte cap and the
+    character cap coincide; the encode/decode keeps the limit honest in bytes
+    whatever a future safe-set change does.
+    """
+    cleaned = "".join(
+        char if char in _ORDER_LABEL_SAFE_CHARS else "_" for char in str(label)
+    )
+    return cleaned.encode("utf-8")[:CTRADER_ORDER_LABEL_MAX_LENGTH].decode(
+        "utf-8", errors="ignore"
+    )
 
 #: Shortest deployment-id prefix the order label may use (#422): the
 #: maintainer's format is "first 8 characters of the deployment id plus the
@@ -4540,8 +4565,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
 
         Maintainer's format: the shortest deployment-id prefix of at least 8
         characters that is unique among this account's deployments, plus the
-        deployment's strategy name, truncated to the broker's 100-char label
-        limit. The label is for broker-side visibility and recovery only -
+        deployment's strategy name, sanitised to ``[A-Za-z0-9._-]`` and capped
+        at the broker's 100-byte label limit. The label is for broker-side
+        visibility and recovery only -
         attribution stays on ``clientOrderId = signal.id`` and ``positionId``.
 
         Synchronous and DB-backed; ``submit_order`` calls it through
@@ -4573,7 +4599,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             ).strip()
         prefix = _unique_order_label_prefix(deployment_id, sibling_ids)
         label = f"{prefix}-{strategy_name}" if strategy_name else prefix
-        return label[:CTRADER_ORDER_LABEL_MAX_LENGTH]
+        return _sanitize_order_label(label)
 
     def _build_new_order_request(
         self,
@@ -4618,9 +4644,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
         request.clientOrderId = str(signal.id)
         # #422: the deployment tag for broker-side visibility and recovery.
-        # Truncated here, at the wire boundary, so no caller can send an
-        # oversized label whatever it resolved.
-        order_label = str(label or "").strip()[:CTRADER_ORDER_LABEL_MAX_LENGTH]
+        # Sanitised and truncated here, at the wire boundary, so no caller can
+        # send an oversized or broker-rejected label whatever it resolved.
+        order_label = _sanitize_order_label(str(label or "").strip())
         if order_label:
             request.label = order_label
         # One allowlist and one resolver for both levels (G19). Money parsing

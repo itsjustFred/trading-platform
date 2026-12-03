@@ -980,6 +980,55 @@ def test_ctrader_submit_stamps_order_timing(db, monkeypatch) -> None:
     assert row.order_submitted_at <= row.broker_ack_at
 
 
+def test_ctrader_submit_puts_the_order_label_on_the_wire(db, monkeypatch) -> None:
+    """#422: ``submit_order`` must hand ``_build_order_label``'s result to the
+    request - dropping ``label=`` at the call site would silently remove the
+    feature while every builder-level test still passed."""
+    from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="46736452"
+    )
+    adapter._connected = True
+    adapter._authenticated = True
+    adapter._symbol_name_to_id = {"EURUSD": 1}
+    adapter._ProtoOAExecutionEvent = type("_NoExecutionEvent", (), {})
+
+    async def _symbol_id(_symbol):
+        return 1
+
+    sent = {}
+
+    async def _submit(request):
+        sent["request"] = request
+        return SimpleNamespace(orderId=654321)
+
+    monkeypatch.setattr(adapter, "_resolve_symbol_id", _symbol_id)
+    monkeypatch.setattr(
+        adapter,
+        "_build_new_order_request",
+        lambda signal, symbol_id, volume, label=None: SimpleNamespace(
+            volume=volume, label=label
+        ),
+    )
+    monkeypatch.setattr(adapter, "_submit_new_order_request", _submit)
+
+    signal = LiveSignal(
+        deployment_id=DEPLOYMENT,
+        symbol="EURUSD",
+        action="buy",
+        theoretical_price=1.2345,
+        timestamp=NOW,
+        metadata={"stop_loss": 1.23, "take_profit": 1.24},
+    )
+    assert asyncio.run(adapter.submit_order(signal, qty=1.0)) == "654321"
+
+    # DEPLOYMENT's seeded strategy is "quote-snapshot" on account
+    # 'acct-quote-snapshot'; the adapter's account has no sibling deployments,
+    # so the prefix stays at the 8-char minimum.
+    assert sent["request"].label == "12345678-quote-snapshot"
+
+
 def test_ctrader_requested_qty_reads_trade_data_volume_real_proto(tmp_path) -> None:
     """``ProtoOAOrder`` has no root ``volume``: the requested volume lives in
     ``tradeData.volume``. A fake shaped like the old (wrong) field hid the

@@ -5015,6 +5015,11 @@ def test_ctrader_new_order_request_carries_the_deployment_label() -> None:
     )
     assert oversized.label == "x" * 100
 
+    unsafe = adapter._build_new_order_request(
+        signal, symbol_id=7, volume=volume, label="bad label!"
+    )
+    assert unsafe.label == "bad_label_"
+
     unlabeled = adapter._build_new_order_request(signal, symbol_id=7, volume=volume)
     assert getattr(unlabeled, "label", "") in ("", None)
 

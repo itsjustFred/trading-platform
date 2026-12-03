@@ -5173,6 +5173,11 @@ def _resolver_adapter() -> CTraderLiveAdapter:
         account_id="46736452",
     )
     adapter._position_ids_by_symbol = {"EURUSD": (10, 11)}
+    # These tests exercise the order-list opener check, which is the
+    # not-proven-hedged path: pin the account type so ``account_type`` never
+    # reaches for the broker (an unstubbed ``_fetch_trader`` would try to
+    # connect). Tests that need hedged/unreadable override this.
+    adapter._account_type = "netted"
     return adapter
 
 
@@ -6605,11 +6610,13 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
 # still be open, and fails closed when the persisted evidence and the open
 # book disagree. ``request.label`` carries a short deployment tag for broker-
 # side visibility: an 8-char deployment-id prefix that stays unique among the
-# account's deployments (longer on collision) plus the strategy name, within
-# the broker's 100-char label limit.
+# account's deployments (longer on collision) plus the strategy name,
+# sanitised to ``[A-Za-z0-9._-]`` within the broker's 100-byte label limit.
 
 
-def _seed_positioned_entry(database, dep: str, *, position_id: int, symbol: str = "EURUSD"):
+def _seed_positioned_entry(
+    database, dep: str, *, position_id: int | None, symbol: str = "EURUSD"
+):
     """A persisted entry signal with one fill that recorded ``position_id``."""
     import uuid as _uuid
     from datetime import datetime, timezone
@@ -6724,6 +6731,97 @@ def test_resolve_exit_position_target_several_persisted_ids_fail_closed(
         asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id))
 
 
+def _shared_book_resolver(monkeypatch, adapter, signal_id: str):
+    """A two-position book where position 42 is SHARED: its opening orders
+    belong to ``signal_id`` and a sibling, so the exclusivity check resolves
+    it for neither. Returns the fetched-position list."""
+    import uuid as _uuid
+
+    other = str(_uuid.uuid4())
+    return _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            42: _position_orders(
+                _position_order(100, signal_id), _position_order(101, other)
+            ),
+            10: _position_orders(_position_order(102, str(_uuid.uuid4()))),
+        },
+    )
+
+
+def test_resolve_exit_position_target_ignores_persisted_id_on_a_netted_book(
+    isolated_db, monkeypatch
+) -> None:
+    """The persisted-id path is hedging-only. On a netted book several entries
+    merge into one ``positionId``, so a recorded id cannot prove which entry a
+    close belongs to - returning it here would pin a lot to a position its
+    siblings share, the #382 hazard the opener check exists to stop."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-netted"], account_id="acc-netted")
+    signal_id = _seed_positioned_entry(database, "dep-netted", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 10)}
+    adapter._account_type = "netted"
+    fetched = _shared_book_resolver(monkeypatch, adapter, signal_id)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == [42, 10], (
+        "a netted account must run the order-list opener check, not the "
+        "persisted-id shortcut"
+    )
+
+
+def test_resolve_exit_position_target_ignores_persisted_id_when_type_unreadable(
+    isolated_db, monkeypatch
+) -> None:
+    """An unreadable account type counts as not-hedged: the persisted path
+    stays off and the opener check decides, exactly like a proven netted
+    book."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-unknown"], account_id="acc-unknown")
+    signal_id = _seed_positioned_entry(database, "dep-unknown", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 10)}
+    adapter._account_type = None
+    adapter._account_type_unreadable_at = time.monotonic()
+    fetched = _shared_book_resolver(monkeypatch, adapter, signal_id)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == [42, 10]
+
+
+def test_resolve_exit_position_target_null_rows_fall_back_to_the_opener_read(
+    isolated_db, monkeypatch
+) -> None:
+    """Hedged account but every fill predates the column (NULL
+    ``broker_position_id``): the persisted lookup finds nothing and the
+    order-list opener check still resolves the exit."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-null"], account_id="acc-null")
+    signal_id = _seed_positioned_entry(database, "dep-null", position_id=None)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(
+        monkeypatch,
+        adapter,
+        {10: _position_orders(_position_order(100, signal_id))},
+    )
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) == 10
+    assert fetched == [10]
+
+
 def _seed_label_deployments(database, rows: list[tuple[str, str]]) -> None:
     """``(deployment_id, strategy_name)`` rows on account ``acc-label``."""
     with database.get_session() as session:
@@ -6804,3 +6902,73 @@ def test_order_label_is_truncated_to_the_broker_limit(isolated_db) -> None:
 
     assert len(label) <= 100
     assert label.startswith("dddddddd-")
+
+
+def test_unique_order_label_prefix_boundary_needs_one_more_character() -> None:
+    """``common >= length`` is the collision boundary: two ids sharing exactly
+    the 8-char minimum differ at the 9th, so each keeps its full id as prefix.
+    UUID deployment ids always differ earlier (the 9th char is ``-``), but a
+    non-UUID id can land exactly here."""
+    from live_runner.ctrader_adapter import _unique_order_label_prefix
+
+    assert _unique_order_label_prefix("abcdefgh1", ["abcdefgh2"]) == "abcdefgh1"
+    assert _unique_order_label_prefix("abcdefgh2", ["abcdefgh1"]) == "abcdefgh2"
+    # One character of disagreement inside the minimum is already unique.
+    assert _unique_order_label_prefix("abcdefg1x", ["abcdefg2y"]) == "abcdefg1"
+
+
+def test_order_label_lookup_failure_degrades_to_the_bare_prefix(
+    isolated_db, monkeypatch
+) -> None:
+    """The label is advisory: a DB-read failure must degrade to the deployment
+    id prefix - the exact call ``submit_order`` awaits - never raise and block
+    the entry."""
+    import live_runner.ctrader_adapter as ctrader_adapter
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "eeeeeeee-0000-4000-8000-000000000005"
+    _seed_label_deployments(database, [(dep, "grid-scalper")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    def _boom(_deployment_id):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ctrader_adapter, "get_live_deployment", _boom)
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "eeeeeeee"
+
+
+def test_order_label_is_restricted_to_safe_ascii(isolated_db) -> None:
+    """The strategy name is user-chosen free text; anything outside
+    ``[A-Za-z0-9._-]`` is replaced so a broker reject can never block the
+    entry the label decorates."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "ffffffff-0000-4000-8000-000000000006"
+    _seed_label_deployments(database, [(dep, "my strat!")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "ffffffff-my_strat_"
+
+
+def test_order_label_byte_cap_counts_bytes_not_characters(isolated_db) -> None:
+    """A multibyte strategy name sanitises to ``_`` per character; the cap is
+    the broker's 100 *bytes*, so the result is pure ASCII and <= 100 bytes."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "99999999-0000-4000-8000-000000000007"
+    _seed_label_deployments(database, [(dep, "é" * 200)])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert len(label.encode("utf-8")) <= 100
+    safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    assert all(char in safe for char in label)
