@@ -61,6 +61,7 @@ from live_runner.base_adapter import (
     BrokerOrderRejectedError,
     LivePipValue,
     LiveQuote,
+    adapter_implements,
     coerce_positive_live_qty,  # noqa: F401 - entry gate delegates via daemon attrs
     is_order_not_submitted,
     is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
@@ -1474,10 +1475,7 @@ async def prepare_exit_intent_order(
     # is what this order may take, and on a hedging broker the order is pinned
     # to the position that entry opened.
     target_signal_id = str(metadata.get("exit_target_signal_id") or "").strip()
-    get_positions = adapter.get_positions
-    if getattr(get_positions, "__func__", get_positions) is (
-        BaseLiveAdapter.get_positions
-    ):
+    if not adapter_implements(adapter, "get_positions"):
         raise ValueError("Exit signal requires a broker adapter with get_positions support")
     # One exit at a time per deployment, symbol and lot: a second exit sized
     # while the first is still working would size off a ledger without its
@@ -1488,7 +1486,7 @@ async def prepare_exit_intent_order(
         signal.symbol,
         target_signal_id=target_signal_id or None,
     )
-    positions = list(await get_positions())
+    positions = list(await adapter.get_positions())
     ledgers = await asyncio.to_thread(
         get_account_net_filled_qty_by_deployment, deployment.account_id, signal.symbol
     )
@@ -1902,15 +1900,14 @@ async def _broker_exposure_estimate(
     try:
         positions = await adapter.get_positions()
     except NotImplementedError:
-        positions = None
-    if positions is not None:
-        open_positions_count = _count_open_broker_positions(positions)
-        # Conservative estimate: each open position was sized at max_risk_per_trade.
-        risk_config = _risk_config_for_deployment(deployment)
-        broker_exposure = min(
-            open_positions_count * risk_config.max_risk_per_trade,
-            risk_config.max_total_exposure,
-        )
+        return None, 0.0
+    open_positions_count = _count_open_broker_positions(positions)
+    # Conservative estimate: each open position was sized at max_risk_per_trade.
+    risk_config = _risk_config_for_deployment(deployment)
+    broker_exposure = min(
+        open_positions_count * risk_config.max_risk_per_trade,
+        risk_config.max_total_exposure,
+    )
     return open_positions_count, broker_exposure
 
 

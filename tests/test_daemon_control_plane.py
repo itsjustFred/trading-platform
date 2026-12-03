@@ -74,7 +74,9 @@ class _ControlAdapter:
         return 100_000.0, 100_000.0
 
     async def get_positions(self) -> list[dict]:
-        return []
+        # Plain-class double: ``NotImplementedError`` reproduces what the old
+        # missing-member probe returned - "cannot report positions".
+        raise NotImplementedError
 
     async def get_equity(self) -> float:
         return 100_000.0

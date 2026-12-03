@@ -47,7 +47,11 @@ from typing import Any
 
 import pandas as pd
 
-from live_runner.base_adapter import BaseLiveAdapter, ProtectiveStop
+from live_runner.base_adapter import (
+    BaseLiveAdapter,
+    ProtectiveStop,
+    adapter_implements,
+)
 from live_runner.shutdown import BrokerMutationGate
 from live_runner.signal_sources.execution_timing import timeframe_seconds
 from risk import RiskEngine, TradeSignal
@@ -98,7 +102,9 @@ TRAILING_BAR_GRACE_SECONDS = 900
 EntrySignalLoader = Callable[[list[str], list[str]], dict[str, dict[str, Any]]]
 
 
-def adapter_live_trailing_modes(adapter: Any) -> frozenset[str]:
+def adapter_live_trailing_modes(
+    adapter: BaseLiveAdapter | None,
+) -> frozenset[str]:
     """Trailing modes the live path executes through this adapter instance.
 
     The per-broker table in ``shared.trailing`` AND the adapter's own
@@ -109,14 +115,16 @@ def adapter_live_trailing_modes(adapter: Any) -> frozenset[str]:
     if adapter is None:
         return live_supported_trailing_modes(None, supports_stop_amendment=False)
     try:
-        broker = adapter.broker_name
-        can_amend = adapter.supports_stop_amendment is True
+        broker = getattr(adapter, "broker_name", "")
+        can_amend = getattr(adapter, "supports_stop_amendment", False) is True
     except Exception:  # except-kind: money-decision
         return live_supported_trailing_modes(None, supports_stop_amendment=False)
     return live_supported_trailing_modes(broker, supports_stop_amendment=can_amend)
 
 
-def adapter_live_trailing_timeframes(adapter: Any) -> frozenset[str]:
+def adapter_live_trailing_timeframes(
+    adapter: BaseLiveAdapter | None,
+) -> frozenset[str]:
     """Signal timeframes the live path can trail on through this adapter instance.
 
     The per-broker table in ``shared.trailing`` AND the adapter's own market-data
@@ -125,9 +133,10 @@ def adapter_live_trailing_timeframes(adapter: Any) -> frozenset[str]:
     if adapter is None:
         return frozenset()
     try:
-        timeframes = live_trailing_timeframes(adapter.broker_name)
-        serves = adapter.supports_market_data_timeframe
-        timeframes = frozenset(item for item in timeframes if serves(item))
+        timeframes = live_trailing_timeframes(getattr(adapter, "broker_name", ""))
+        serves = getattr(adapter, "supports_market_data_timeframe", None)
+        if callable(serves):
+            timeframes = frozenset(item for item in timeframes if serves(item))
     except Exception:  # except-kind: money-decision
         return frozenset()
     return timeframes
@@ -737,16 +746,15 @@ class LiveTrailingStopManager:
     @staticmethod
     def _market_data_source(adapter: BaseLiveAdapter, timeframe: str) -> Callable[..., Any]:
         get_market_data = adapter.get_market_data
-        if getattr(get_market_data, "__func__", get_market_data) is (
-            BaseLiveAdapter.get_market_data
-        ):
+        if not adapter_implements(adapter, "get_market_data"):
             raise _TrailingFailure(
                 f"{type(adapter).__name__} provides no market data to trail on",
                 permanent=True,
             )
-        if not adapter.supports_market_data_timeframe(
+        serves = getattr(adapter, "supports_market_data_timeframe", None)
+        if (callable(serves) and not serves(timeframe)) or str(
             timeframe
-        ) or str(timeframe).strip().lower() not in adapter_live_trailing_timeframes(adapter):
+        ).strip().lower() not in adapter_live_trailing_timeframes(adapter):
             # No retry can make the broker serve this timeframe.
             raise _TrailingFailure(
                 f"{type(adapter).__name__} cannot serve {timeframe!r} market data, so a "

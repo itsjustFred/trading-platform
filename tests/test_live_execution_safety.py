@@ -7174,3 +7174,20 @@ def test_exit_intent_refuses_an_adapter_without_position_support() -> None:
                 instruction=ExitInstruction(fraction=1.0),
             )
         )
+
+
+def test_broker_exposure_estimate_fails_closed_on_a_none_positions_read():
+    """G01 review B1: ``get_positions`` returning ``None`` is a contract
+    violation, not "flat" - the count must raise so the entry is refused,
+    exactly as the missing-member probe did on main."""
+    from live_runner.daemon import _broker_exposure_estimate
+
+    class _NonePositionsAdapter(_PositionsAdapter):
+        async def get_positions(self):
+            return None
+
+    deployment = _deployment()
+    adapter = _NonePositionsAdapter()
+
+    with pytest.raises(TypeError):
+        asyncio.run(_broker_exposure_estimate(adapter, deployment))

@@ -606,7 +606,13 @@ class BaseLiveAdapter(ABC):
     # that cannot be provided raises ``NotImplementedError`` (the convention
     # ``get_quote``/``list_protective_stops`` already use), a query returns its
     # documented "cannot say" value, and ``supports_market_data_timeframe``
-    # returns ``False``.
+    # returns ``True``.
+    #
+    # ``NotImplementedError`` therefore means exactly one thing: "this adapter
+    # does not provide the capability". An implementation must never let
+    # ``NotImplementedError`` escape for any other reason — a genuine failure
+    # raises a different exception, which callers treat as unreadable rather
+    # than unsupported.
 
     async def disconnect(self) -> None:
         """Release broker clients and streams.
@@ -678,10 +684,16 @@ class BaseLiveAdapter(ABC):
     def supports_market_data_timeframe(self, timeframe: str) -> bool:
         """Whether :meth:`get_market_data` can serve ``timeframe``.
 
-        ``False`` means no retry can make the broker serve it, so callers
-        refuse the timeframe instead of polling a feed that cannot answer.
+        The default ``True`` preserves the pre-interface probe semantics: a
+        missing ``supports_market_data_timeframe`` used to mean "serves
+        everything". It is only meaningful on an adapter that overrides
+        ``get_market_data`` — every caller checks that override first, and an
+        adapter serving real bars should narrow this to the timeframes its
+        feed can actually provide. ``False`` means no retry can make the
+        broker serve it, so callers refuse the timeframe instead of polling
+        a feed that cannot answer.
         """
-        return False
+        return True
 
     async def account_type(self) -> str | None:
         """The account's proven type (``hedged``/``netted``/...) or ``None``.
@@ -827,3 +839,24 @@ class BaseLiveAdapter(ABC):
         fill, and overrides this (#124).
         """
         return 0
+
+
+def adapter_implements(adapter: BaseLiveAdapter, member_name: str) -> bool:
+    """Whether ``adapter`` provides its own callable ``member_name``.
+
+    ``False`` covers every case the old ``getattr`` + ``callable`` probes
+    treated as "not supported": the attribute is missing, is not callable,
+    or is still the ``BaseLiveAdapter`` default — detected by comparing the
+    bound method's ``__func__`` against the base function, so plain
+    overrides, mixin overrides, decorated overrides and ``unittest.mock``
+    doubles all classify correctly. A ``super()``-delegating override counts
+    as implemented; the call then raises ``NotImplementedError`` and the
+    caller's fail-closed branch applies anyway. For method members only —
+    a data attribute or property is never callable and reports ``False``.
+    """
+    bound = getattr(adapter, member_name, None)
+    if not callable(bound):
+        return False
+    return getattr(bound, "__func__", bound) is not getattr(
+        BaseLiveAdapter, member_name
+    )

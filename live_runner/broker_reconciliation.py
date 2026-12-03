@@ -42,6 +42,7 @@ from live_runner.base_adapter import (
     BaseLiveAdapter,
     BrokerOrderView,
     ProtectiveStop,
+    adapter_implements,
 )
 from live_runner.exit_signals import DEFAULT_QTY_TOLERANCE, usable_qty_tolerance
 from shared import constants as shared_constants
@@ -970,7 +971,7 @@ class BrokerReconciliationManager:
         if not any(f.kind == "missing_working_order" for f in findings):
             return findings
         lookup = adapter.get_order_state
-        if getattr(lookup, "__func__", lookup) is BaseLiveAdapter.get_order_state:
+        if not adapter_implements(adapter, "get_order_state"):
             return findings
         kept: list[ReconciliationFinding] = []
         terminal_ids: list[str] = []

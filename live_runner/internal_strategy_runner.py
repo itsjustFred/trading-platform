@@ -135,7 +135,11 @@ from typing import Any
 import pandas as pd
 
 from live_runner.account_order_lock import account_order_placement
-from live_runner.base_adapter import UNBOUNDED_TP_POLICY, BaseLiveAdapter
+from live_runner.base_adapter import (
+    UNBOUNDED_TP_POLICY,
+    BaseLiveAdapter,
+    adapter_implements,
+)
 from live_runner.exit_signals import (
     FULL_EXIT,
     SIGNAL_INTENT_EXIT,
@@ -242,12 +246,10 @@ def _deployment_symbols(deployment: LiveDeploymentConfig) -> list[str]:
 
 
 def _adapter_serves_bars(adapter: BaseLiveAdapter, timeframe: str) -> bool:
-    get_market_data = adapter.get_market_data
-    if getattr(get_market_data, "__func__", get_market_data) is (
-        BaseLiveAdapter.get_market_data
-    ):
+    if not adapter_implements(adapter, "get_market_data"):
         return False
-    if not adapter.supports_market_data_timeframe(timeframe):
+    serves = getattr(adapter, "supports_market_data_timeframe", None)
+    if callable(serves) and not serves(timeframe):
         return False
     return True
 
@@ -938,9 +940,7 @@ class InternalStrategyRunner:
         the same as mismatched.
         """
         resolver = adapter.resolve_exit_position_target
-        if getattr(resolver, "__func__", resolver) is (
-            BaseLiveAdapter.resolve_exit_position_target
-        ):
+        if not adapter_implements(adapter, "resolve_exit_position_target"):
             return False
         pending = {
             str(symbol).upper(): lots
@@ -1173,9 +1173,7 @@ class InternalStrategyRunner:
         # and the trailing-stop manager probe it: the base default raises
         # ``NotImplementedError``, which is the "cannot serve" branch.
         get_market_data = adapter.get_market_data
-        if getattr(get_market_data, "__func__", get_market_data) is (
-            BaseLiveAdapter.get_market_data
-        ):
+        if not adapter_implements(adapter, "get_market_data"):
             self._report_once(
                 state_key[0],
                 f"market_data:{state_key[1]}",

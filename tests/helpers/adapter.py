@@ -19,7 +19,8 @@ class FakeLiveAdapter(BaseLiveAdapter):
 
     Every optional capability inherits the base default: unsupported methods
     raise ``NotImplementedError``, ``account_type`` returns ``None`` and
-    ``supports_market_data_timeframe`` returns ``False`` — including
+    ``supports_market_data_timeframe`` returns ``True`` (the pre-interface
+    probe treated a missing serves-flag as "serves everything") — including
     ``disconnect``, which callers map ``NotImplementedError`` to "already
     disconnected". ``get_balance`` returns ``(balance, equity)`` from the
     constructor.
