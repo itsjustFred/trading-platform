@@ -74,6 +74,7 @@ env:
   PARITY_FILE: ${{ inputs.parity_file }}
   SOURCE: ${{ inputs.source }}
   DATA_DEST: ${{ inputs.data_dest }}
+  TESTER_LOGIN: "1000001"
 
 jobs:
   mt5:
@@ -291,10 +292,16 @@ jobs:
             $to = $run.to -replace '-', '.'
             $reportName = "mt5_ci_${env:STRATEGY}_${idx}_$($custom.ToLower())"
             $expert = "$env:STRATEGY\$env:EA_NAME.ex5"
-            # No [Common]/account section: the proven spike ini is [Tester]-only.
-            # A Login+Server block makes the terminal attempt account auth and
-            # exit before the tester ever runs.
+            # The tester refuses a bare [Tester] ini: "tester not started
+            # because the account is not specified". It only checks that an
+            # account is *configured* — authorization fails (Invalid account)
+            # yet the test runs on the emulated Deposit/Currency/Leverage
+            # account and local symbol history. Placeholders, no real account.
             $iniLines = @(
+              '[Common]',
+              "Login=$env:TESTER_LOGIN",
+              'Password=placeholder',
+              'Server=MetaQuotes-Demo',
               '[Tester]',
               "Expert=$expert",
               "Symbol=$custom",
