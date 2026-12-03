@@ -150,6 +150,13 @@ def validate_golden(payload: Any, path: Path) -> dict[str, Any]:
         _fail(path, "expected.trades must be a list")
     if not isinstance(expected.get("stats"), dict):
         _fail(path, "expected.stats must be a mapping")
+    trades = expected["trades"]
+    stats = expected["stats"]
+    if stats.get("total_trades") != len(trades):
+        _fail(
+            path,
+            "expected.stats.total_trades must equal len(expected.trades)",
+        )
 
     _validate_regenerated_block(golden, path)
     return golden
@@ -229,7 +236,7 @@ def run_golden(
 def _outputs_from_result(result: Any) -> dict[str, Any]:
     result_payload = json.loads(Path(result.result_path).read_text(encoding="utf-8"))
     stats = json.loads(Path(result.stats_path).read_text(encoding="utf-8"))
-    return {"trades": result_payload.get("trades", []), "stats": stats}
+    return {"trades": result_payload["trades"], "stats": stats}
 
 
 def slice_sha256_for_golden(golden: dict[str, Any], data_root: str | Path) -> str:
@@ -331,6 +338,14 @@ def regenerate(
                 )
             )
             continue
+        if not new_payload["expected"]["trades"]:
+            _fail(
+                path,
+                "refusing to write a golden whose regenerated "
+                "expected.trades is empty: an empty baseline pins nothing; "
+                "check the window and strategy produced trades before "
+                "re-baselining",
+            )
         validate_golden(new_payload, path)
         write_text_atomically(path, new_text)
         print(f"updated {path}")

@@ -14,7 +14,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from runner.job import JobSpec
+from runner.job import JobSpec, manifest_sha256
 from scripts import generate_native_goldens as gen
 from scripts.ci import native_golden_requirements as requirements
 from shared import ohlcv_slice, ohlcv_store
@@ -113,7 +113,10 @@ def _fake_golden_payload() -> dict:
             "end": "2025-03-31",
             "sha256": "0" * 64,
         },
-        "expected": {"trades": [], "stats": {}},
+        "expected": {
+            "trades": [{"trade_id": 1}],
+            "stats": {"total_trades": 1},
+        },
     }
 
 
@@ -223,7 +226,7 @@ def test_requirements_github_output_format(capsys: pytest.CaptureFixture[str]) -
 
 
 def test_golden_rejects_invalid_slice_sha256(tmp_path: Path) -> None:
-    for bad in ("abc", "g" * 64, "A" * 64):
+    for bad in ("abc", "g" * 64, "A" * 64, "0" * 65):
         payload = _fake_golden_payload()
         payload["slice"]["sha256"] = bad
         with pytest.raises(
@@ -255,6 +258,11 @@ def test_golden_rejects_multiple_symbols_or_timeframes(tmp_path: Path) -> None:
     for key, extra in (("symbols", "EURUSD"), ("timeframes", "4h")):
         payload = _fake_golden_payload()
         payload["job"][key] = [payload["job"][key][0], extra]
+        with pytest.raises(ValueError, match="exactly one"):
+            gen.validate_golden(payload, tmp_path / "native_golden.json")
+    for key in ("symbols", "timeframes"):
+        payload = _fake_golden_payload()
+        payload["job"][key] = []
         with pytest.raises(ValueError, match="exactly one"):
             gen.validate_golden(payload, tmp_path / "native_golden.json")
 
@@ -314,6 +322,13 @@ def test_golden_rejects_empty_slice_fields(tmp_path: Path) -> None:
         gen.validate_golden(payload, tmp_path / "native_golden.json")
 
 
+def test_golden_rejects_missing_range_to(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["job"]["range"] = {"from": "2025-01-01"}
+    with pytest.raises(ValueError, match=r"job\.range needs 'from' and 'to'"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
 def test_golden_rejects_wrong_expected_types(tmp_path: Path) -> None:
     payload = _fake_golden_payload()
     payload["expected"] = {"trades": {}, "stats": []}
@@ -321,6 +336,9 @@ def test_golden_rejects_wrong_expected_types(tmp_path: Path) -> None:
         gen.validate_golden(payload, tmp_path / "native_golden.json")
     payload["expected"] = {"trades": [], "stats": []}
     with pytest.raises(ValueError, match=r"expected\.stats must be a mapping"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+    payload["expected"] = {"trades": {}, "stats": {}}
+    with pytest.raises(ValueError, match=r"expected\.trades must be a list"):
         gen.validate_golden(payload, tmp_path / "native_golden.json")
 
 
@@ -352,10 +370,11 @@ def test_golden_rejects_wrong_engine(tmp_path: Path) -> None:
 
 
 def test_golden_rejects_wrong_job_version(tmp_path: Path) -> None:
-    payload = _fake_golden_payload()
-    payload["job"]["version"] = 2
-    with pytest.raises(ValueError, match=r"job\.version must be 1"):
-        gen.validate_golden(payload, tmp_path / "native_golden.json")
+    for bad in (0, 2):
+        payload = _fake_golden_payload()
+        payload["job"]["version"] = bad
+        with pytest.raises(ValueError, match=r"job\.version must be 1"):
+            gen.validate_golden(payload, tmp_path / "native_golden.json")
 
 
 def test_golden_rejects_job_strategy_mismatch(tmp_path: Path) -> None:
@@ -460,8 +479,57 @@ def _synthetic_golden_payload() -> dict:
             "end": "2024-01-31",
             "sha256": "0" * 64,
         },
-        "expected": {"trades": [], "stats": {}},
+        "expected": {"trades": [], "stats": {"total_trades": 0}},
     }
+
+
+def test_regenerate_strategy_filter_limits_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _stage_fake_golden(tmp_path)
+    other = _fake_golden_payload()
+    other["strategy"] = "other_strategy"
+    other["job"]["strategy"] = "other_strategy"
+    other_path = (
+        tmp_path
+        / "strategies"
+        / "other_strategy"
+        / "reference"
+        / "native_golden.json"
+    )
+    other_path.parent.mkdir(parents=True)
+    other_path.write_text(gen.canonical_golden_text(other), encoding="utf-8")
+    _stub_regenerate_io(monkeypatch, tmp_path)
+
+    def _drifted(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["expected"]["stats"] = {"drifted": True}
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _drifted)
+    assert (
+        gen.regenerate(data_root=tmp_path, check=True, only="fake_strategy") == 1
+    )
+    out = capsys.readouterr().out
+    assert "fake_strategy" in out
+    assert "other_strategy" not in out
+
+
+def test_job_spec_for_golden_uses_data_root_manifest(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    ohlcv_store.write_frame(
+        data_root,
+        "testsrc",
+        "PARITY",
+        "1h",
+        _two_sided_frame(),
+        asset_class="equities",
+    )
+    spec = gen.job_spec_for_golden(_synthetic_golden_payload(), data_root)
+    assert spec.data.manifest_sha == manifest_sha256(data_root, "testsrc")
+    assert spec.data.manifest_sha != "0" * 64
 
 
 def test_regenerate_recomputes_slice_hash_and_expected(
@@ -510,6 +578,37 @@ def test_regenerate_recomputes_slice_hash_and_expected(
     stats = payload["expected"]["stats"]
     assert isinstance(payload["expected"]["trades"], list)
     assert stats["total_trades"] == len(payload["expected"]["trades"])
+
+
+def test_golden_rejects_trades_stats_count_mismatch(tmp_path: Path) -> None:
+    payload = _fake_golden_payload()
+    payload["expected"] = {
+        "trades": [{"trade_id": 1}, {"trade_id": 2}],
+        "stats": {"total_trades": 5},
+    }
+    with pytest.raises(ValueError, match=r"total_trades must equal"):
+        gen.validate_golden(payload, tmp_path / "native_golden.json")
+
+
+def test_regenerate_refuses_to_write_empty_trades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    golden_path = _stage_fake_golden(tmp_path)
+    # The seed itself is valid: an empty expected with total_trades 0 reads
+    # fine — only the *regenerated* result must be non-empty.
+    assert gen.load_golden(golden_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+
+    def _empty(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = _fake_golden_payload()
+        payload["expected"] = {"trades": [], "stats": {"total_trades": 0}}
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _empty)
+    before = golden_path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match=r"expected\.trades is empty"):
+        gen.regenerate(data_root=tmp_path, check=False, reason="why")
+    assert golden_path.read_text(encoding="utf-8") == before
 
 
 def test_regenerate_validates_new_payload_before_writing(

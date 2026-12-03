@@ -97,7 +97,21 @@ jobs:
           TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
         run: >-
           uv run --no-sync --no-build pytest -q -p no:cacheprovider
-          tests/strategies --junitxml=ohlcv-strategy-junit.xml
+          --junitxml=ohlcv-strategy-junit.xml
+          tests/strategies --ignore=tests/strategies/test_native_goldens.py
+      - name: Native golden tests on the synced dataset
+        env:
+          TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
+          # Strict gate scoped to the golden module only: its slices are
+          # exactly what the fetch step above syncs, so a missing dataset
+          # must fail — a skip would silently unpin the goldens. Other
+          # strategy modules keep the lenient skip until their data is
+          # fetched too.
+          FAIL_ON_MISSING_DATA: "1"
+        run: >-
+          uv run --no-sync --no-build pytest -q -p no:cacheprovider
+          --junitxml=ohlcv-golden-junit.xml
+          tests/strategies/test_native_goldens.py
       - name: Real-data engine smoke test
         env:
           TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
@@ -112,4 +126,4 @@ jobs:
         # is money-path, so a silent skip there must fail loudly.
         run: >-
           uv run --no-sync --no-build python scripts/ci/skip_report.py
-          ohlcv-strategy-junit.xml ohlcv-smoke-junit.xml
+          ohlcv-strategy-junit.xml ohlcv-golden-junit.xml ohlcv-smoke-junit.xml

@@ -38,11 +38,33 @@ STRATEGIES_DIR = ROOT / "strategies"
 
 def _data_root() -> Path:
     if not str(os.environ.get(TEST_OHLCV_DIR_ENV, "")).strip():
-        pytest.skip(
+        # Route through the strategies data gate so FAIL_ON_MISSING_DATA=1
+        # (set on this module's CI step) fails instead of skipping: a skip
+        # here would silently zero out the only enforcement of the goldens.
+        import conftest as strategies_gate
+
+        strategies_gate._data_gate_result(
             f"no local OHLCV dataset: set {TEST_OHLCV_DIR_ENV} to verify "
             "the native strategy goldens"
         )
     return resolve_store_data_root(resolve_ohlcv_root(DATA_DIR))
+
+
+def test_data_root_skips_without_dataset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(TEST_OHLCV_DIR_ENV, raising=False)
+    with pytest.raises(pytest.skip.Exception, match="no local OHLCV dataset"):
+        _data_root()
+
+
+def test_data_root_fails_under_fail_on_missing_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import conftest as strategies_gate
+
+    monkeypatch.delenv(TEST_OHLCV_DIR_ENV, raising=False)
+    monkeypatch.setattr(strategies_gate, "FAIL_ON_MISSING_DATA", True)
+    with pytest.raises(pytest.fail.Exception, match="FAIL_ON_MISSING_DATA"):
+        _data_root()
 
 
 @pytest.mark.parametrize(
