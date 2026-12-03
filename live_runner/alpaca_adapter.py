@@ -5229,6 +5229,32 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         # and only for US equities (crypto stays on the #241 refusal).
         return frozenset({"limit"})
 
+    def round_pending_entry_level(
+        self,
+        *,
+        symbol: str,
+        order_type: str,
+        action: str,
+        level: float,
+    ) -> float:
+        """Round a pending level onto Alpaca's tick, non-aggressively (#527).
+
+        Same tick grid the bracket legs use: $0.01 at or above $1, $0.0001
+        below. A buy limit rounds DOWN and a sell limit UP (the only pending
+        type this adapter accepts); the stop directions are included for
+        completeness — buy stop UP, sell stop DOWN.
+        """
+        value = Decimal(repr(float(level)))
+        tick = _ALPACA_TICK_AT_OR_ABOVE_ONE if value >= 1 else _ALPACA_TICK_BELOW_ONE
+        buy = str(action).strip().lower() == "buy"
+        is_stop = str(order_type).strip().lower() == "stop"
+        # Non-aggressive: limits never pay/receive better than asked, stops
+        # never trigger earlier than asked.
+        rounding = (
+            ROUND_CEILING if buy == is_stop else ROUND_FLOOR
+        )
+        return float(value.quantize(tick, rounding=rounding))
+
     async def _require_trading_client(self) -> Any:
         if not self._connected or self._trading_client is None:
             await self.connect()

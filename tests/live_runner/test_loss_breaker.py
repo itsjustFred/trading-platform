@@ -2979,3 +2979,132 @@ def test_daemon_accounts_env_loader_delegates_to_accounts_env(
 
     assert daemon._load_accounts_env_values(Path("x")) is sentinel  # noqa: SLF001
     assert seen == [Path("x")]
+
+
+# ── #527 review (decision b): tripped breakers retire resting pendings ────────
+
+
+def test_tripped_loss_breaker_cancels_resting_pending_entries(
+    isolated_db_sandbox,
+) -> None:
+    """Entries are refused while a scope is breached, but a pending entry
+    resting from BEFORE the breach would keep live exposure — the balance
+    poll cancels it by name."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-pending"
+    deployment = _deployment(account_id=account_id)
+    seed_live_deployments(database, [str(deployment.id)], account_id=account_id)
+    signal = make_live_signal(
+        id=uuid4(),
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="buy",  # type: ignore[arg-type]
+        theoretical_price=99.0,
+        timestamp=DAY1 - timedelta(minutes=5),
+        metadata={
+            "idempotency_key": uuid4().hex,
+            "broker_order_id": "bo-pending",
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 99.0,
+        },
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.set_live_signal_broker_order_id(signal_id, "bo-pending")
+
+    # A breached ACCOUNT scope covers every deployment on the account.
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 90_000.0, DAY1
+    )
+    from shared.database import latch_live_loss_breaker_breach
+
+    latch_live_loss_breaker_breach(
+        account_loss_breaker_scope(account_id),
+        "daily",
+        {"reason": "test"},
+        DAY1,
+    )
+
+    class _PendingAdapter(FakeLiveAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.working = {signal_id, "bo-pending", "other-working"}
+            self.cancelled: list[set[str]] = []
+
+        async def working_order_ids(self):
+            return set(self.working)
+
+        async def cancel_orders(self, order_refs, *, symbol):
+            self.cancelled.append(set(order_refs))
+            self.working -= set(order_refs)
+            return ControlOutcome(completed=len(order_refs))
+
+    adapter = _PendingAdapter()
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment]
+        )
+    )
+
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert "other-working" in adapter.working
+
+
+def test_untripped_loss_breaker_leaves_pending_entries(
+    isolated_db_sandbox,
+) -> None:
+    """No breached scope, no cancel: a healthy account's resting pendings
+    are untouched."""
+    from live_runner.base_adapter import ControlOutcome
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    account_id = "acc-breaker-healthy"
+    deployment = _deployment(account_id=account_id)
+    seed_live_deployments(database, [str(deployment.id)], account_id=account_id)
+    signal = make_live_signal(
+        id=uuid4(),
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="buy",  # type: ignore[arg-type]
+        theoretical_price=99.0,
+        timestamp=DAY1 - timedelta(minutes=5),
+        metadata={
+            "idempotency_key": uuid4().hex,
+            "broker_order_id": "bo-pending",
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 99.0,
+        },
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.set_live_signal_broker_order_id(signal_id, "bo-pending")
+    observe_live_loss_breaker(
+        account_loss_breaker_scope(account_id), account_id, 100_000.0, DAY1
+    )
+
+    class _PendingAdapter(FakeLiveAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancelled: list[set[str]] = []
+
+        async def working_order_ids(self):
+            return {signal_id, "bo-pending"}
+
+        async def cancel_orders(self, order_refs, *, symbol):
+            self.cancelled.append(set(order_refs))
+            return ControlOutcome(completed=len(order_refs))
+
+    adapter = _PendingAdapter()
+    asyncio.run(
+        daemon._cancel_pending_entries_for_tripped_loss_breakers(
+            account_id, adapter, [deployment]
+        )
+    )
+
+    assert adapter.cancelled == []

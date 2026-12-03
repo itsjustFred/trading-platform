@@ -21,7 +21,7 @@ import asyncio
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -525,6 +525,86 @@ def test_entries_mode_touches_the_broker_not_at_all(
     assert adapter.calls == []
     assert report.swept == ()
     assert report.unmet == ()
+
+
+def test_entries_mode_cancels_resting_pending_entries(
+    isolated_db_sandbox, account
+) -> None:
+    """#527 review (decision b): an ``entries`` halt refuses new entries at
+    the gate, but a pending entry resting from before the halt IS new
+    exposure — the sweep cancels it by name while leaving every other
+    working order alone."""
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _deployment(account)
+    seed_live_deployments(database, [str(deployment.id)], account_id=account)
+    signal = make_live_signal(
+        id=uuid.uuid4(),
+        deployment_id=str(deployment.id),
+        symbol="AAPL",
+        action="buy",  # type: ignore[arg-type]
+        theoretical_price=99.0,
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        metadata={
+            "idempotency_key": uuid.uuid4().hex,
+            "broker_order_id": "bo-pending",
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 99.0,
+        },
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.set_live_signal_broker_order_id(signal_id, "bo-pending")
+
+    class _PendingSweepAdapter(_SweepAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.working = {signal_id, "bo-pending", "other-working"}
+            self.cancelled: list[set[str]] = []
+
+        async def working_order_ids(self):
+            return set(self.working)
+
+        async def cancel_orders(self, order_refs, *, symbol):
+            self.cancelled.append(set(order_refs))
+            self.working -= set(order_refs)
+            return ControlOutcome(completed=len(order_refs))
+
+    set_live_kill_switch(account, "entries", actor="operator")
+    adapter = _PendingSweepAdapter()
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {account: adapter},
+            [account],
+            state=read_kill_switch_state(),
+            deployments=[deployment],
+        )
+    )
+
+    assert adapter.cancelled == [{signal_id, "bo-pending"}]
+    assert "other-working" in adapter.working, "unrelated orders were touched"
+    assert report.swept == (account,)
+
+
+def test_entries_mode_without_deployments_sweeps_nothing(
+    isolated_db_sandbox, account
+) -> None:
+    """Backward compatibility: callers that do not supply ``deployments``
+    get exactly the old entries-mode behaviour — no broker call at all."""
+    set_live_kill_switch(account, "entries", actor="operator")
+    adapter = _SweepAdapter()
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {account: adapter}, [account], state=read_kill_switch_state()
+        )
+    )
+
+    assert adapter.calls == []
+    assert report.swept == ()
 
 
 def test_no_halt_touches_nothing(isolated_db_sandbox, account) -> None:

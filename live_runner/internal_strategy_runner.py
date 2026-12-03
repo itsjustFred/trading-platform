@@ -228,8 +228,18 @@ _SUBMIT_MAY_HAVE_REACHED_BROKER = frozenset(
     {SUBMIT_OUTCOME_SUBMITTED, SUBMIT_OUTCOME_UNKNOWN}
 )
 
+#: A pre-submit hook the runner attaches to entry submissions (#527 review,
+#: decision c — validate first, then cancel/replace). The daemon invokes it
+#: inside the submission critical section, after every validation and halt
+#: re-check and immediately before ``adapter.submit_order``: returning
+#: ``False`` refuses the order (nothing is cancelled, the broker never sees
+#: it) so a refused signal leaves the resting pending it would have
+#: superseded untouched — the same order the backtest engine applies.
+PreSubmitHook = Callable[[], Awaitable[bool]]
+
 SubmitSignal = Callable[
-    [BaseLiveAdapter, LiveDeploymentConfig, TradeSignal], Awaitable[str]
+    [BaseLiveAdapter, LiveDeploymentConfig, TradeSignal, PreSubmitHook | None],
+    Awaitable[str],
 ]
 
 
@@ -899,15 +909,26 @@ class InternalStrategyRunner:
         refs: set[str],
         *,
         what: str,
+        order_lock_held: bool = False,
     ) -> Any:
-        """Cancel ``refs`` under the account order lock; return the outcome.
+        """Cancel ``refs``; return the outcome.
 
-        ``what`` names the caller in the failure log ("expiry" / "supersede").
+        ``what`` names the caller in the failure log ("expiry" /
+        "supersede"). ``order_lock_held`` is set when the caller already
+        holds the account's order-placement lock — the pre-submit supersede
+        hook runs inside the daemon's submission section, where re-acquiring
+        the non-reentrant lock would deadlock.
         """
         deployment_id = str(deployment.id)
+
+        async def _cancel() -> Any:
+            return await adapter.cancel_orders(refs, symbol=symbol)
+
         try:
+            if order_lock_held:
+                return await _cancel()
             async with account_order_placement(str(deployment.account_id)):
-                return await adapter.cancel_orders(refs, symbol=symbol)
+                return await _cancel()
         except Exception as exc:  # except-kind: money-decision
             logger.exception(
                 f"Internal strategy {what} could not cancel pending entry "
@@ -930,20 +951,18 @@ class InternalStrategyRunner:
         symbol: str,
         *,
         moment: datetime,
-        eval_frame: pd.DataFrame | None = None,
+        bar_seconds: int,
     ) -> None:
         """Cancel this deployment's resting pending entries past expiry (#527).
 
-        ``entry_expiry_time`` is wall-clock: the order dies at that instant,
-        checked on every evaluation pass — including passes with no new bar,
-        which is why the caller runs this before the no-new-bar early
-        returns. ``entry_expiry_bars`` is bar-counted like the engine: the
-        order may fill through the bar ``expiry_bars`` places after the
-        signal bar, and is cancelled once that bar has closed — i.e. once
-        ``eval_frame`` (closed bars only) holds ``expiry_bars`` bars opened
-        after ``pending_entry_bar_open``. The bars check only runs when a
-        frame was fetched; a malformed persisted spec is reported once and
-        left alone (it could never have passed the submit gate).
+        Expiry is wall-clock only: ``pending_entry_expiry_time`` is persisted
+        as an absolute instant at placement — the earlier of the strategy's
+        explicit expiry and the bar-count expiry converted to
+        ``bar_open + (expiry_bars + 1) * bar_seconds`` — so it is checked on
+        every evaluation pass, including passes with no new bar, and never
+        depends on the feed's history length (#527 review). Rows persisted
+        before the absolute stamp existed still carry only the bar-count
+        bounds; their expiry is computed the same way from ``bar_open``.
         """
         orders = await self._pending_entry_orders(adapter, deployment, symbol)
         if not orders:
@@ -966,7 +985,7 @@ class InternalStrategyRunner:
                 )
                 continue
             if spec is not None and self._pending_entry_expired(
-                spec, now=now, eval_frame=eval_frame
+                spec, now=now, bar_seconds=bar_seconds
             ):
                 expired_refs |= self._pending_order_refs(order)
         if not expired_refs:
@@ -994,23 +1013,26 @@ class InternalStrategyRunner:
         spec: PendingEntrySpec,
         *,
         now: pd.Timestamp,
-        eval_frame: pd.DataFrame | None,
+        bar_seconds: int,
     ) -> bool:
-        """Whether a parsed pending spec is past either expiry rule."""
-        if spec.expiry_time is not None and now >= pd.Timestamp(spec.expiry_time):
-            return True
+        """Whether a parsed pending spec is past its absolute expiry instant.
+
+        ``expiry_time`` is authoritative. A row carrying only the bar-count
+        bounds (persisted before the absolute stamp, or hand-written) gets
+        the same conversion the runner applies at placement: the order may
+        fill through the bar ``expiry_bars`` places after the signal bar and
+        dies when that bar closes — ``bar_open + (expiry_bars + 1)`` bars.
+        """
+        expiry = spec.expiry_time
         if (
-            spec.expiry_bars is None
-            or spec.bar_open is None
-            or eval_frame is None
-            or eval_frame.empty
+            expiry is None
+            and spec.expiry_bars is not None
+            and spec.bar_open is not None
         ):
-            return False
-        bar_open = pd.Timestamp(spec.bar_open)
-        bars_after = int(
-            (pd.to_datetime(eval_frame["timestamp"], utc=True) > bar_open).sum()
-        )
-        return bars_after >= spec.expiry_bars
+            expiry = spec.bar_open + pd.Timedelta(
+                seconds=(spec.expiry_bars + 1) * int(bar_seconds)
+            )
+        return expiry is not None and now >= pd.Timestamp(expiry)
 
     async def _retire_superseded_pending_entries(
         self,
@@ -1019,6 +1041,8 @@ class InternalStrategyRunner:
         symbol: str,
         signal: TradeSignal,
         resting: list[LivePendingEntryOrder],
+        *,
+        order_lock_held: bool = False,
     ) -> bool:
         """Cancel the resting pending entries ``signal`` supersedes (#525 parity).
 
@@ -1045,12 +1069,63 @@ class InternalStrategyRunner:
         for order in targets:
             refs |= self._pending_order_refs(order)
         outcome = await self._cancel_pending_refs(
-            adapter, deployment, symbol, refs, what="supersede"
+            adapter,
+            deployment,
+            symbol,
+            refs,
+            what="supersede",
+            order_lock_held=order_lock_held,
         )
         if outcome is None or outcome.outstanding:
             return False
         resting[:] = [order for order in resting if order not in targets]
         return True
+
+    def _pending_supersede_hook(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+        symbol: str,
+        signal: TradeSignal,
+    ) -> PreSubmitHook:
+        """Build the pre-submit supersede hook for one entry intent (#527).
+
+        The daemon invokes the returned hook inside the account's
+        order-placement lock, after every validation and halt re-check and
+        immediately before ``adapter.submit_order`` — the last point where
+        cancelling the superseded pendings cannot strand the deployment
+        with neither the old order nor the new one. ``False`` refuses the
+        submission (the daemon releases the lease and records a refusal);
+        the resting pendings stay exactly as they were.
+        """
+
+        async def _supersede() -> bool:
+            resting = await self._pending_entry_orders(
+                adapter, deployment, symbol
+            )
+            proceed = await self._retire_superseded_pending_entries(
+                adapter,
+                deployment,
+                symbol,
+                signal,
+                resting,
+                order_lock_held=True,
+            )
+            if not proceed:
+                logger.error(
+                    "Internal strategy entry refused at submit: the pending "
+                    "entries it supersedes could not be cancelled",
+                    extra={
+                        "data": {
+                            "deployment_id": str(deployment.id),
+                            "symbol": symbol,
+                            "action": signal.action,
+                        }
+                    },
+                )
+            return proceed
+
+        return _supersede
 
     async def _broker_held_symbols(
         self, adapter: BaseLiveAdapter, deployment: LiveDeploymentConfig
@@ -1342,8 +1417,11 @@ class InternalStrategyRunner:
         # #527: wall-clock pending-entry expiry runs before every early
         # return below — a resting order dies at its expiry instant even on
         # a pass with no new bar, a closed venue or an unresolvable calendar.
+        # This is also the startup/resume reconcile: the first pass after a
+        # restart cancels every pending already past its absolute expiry
+        # before any new signal is evaluated.
         await self._expire_pending_entries(
-            adapter, deployment, symbol, moment=moment
+            adapter, deployment, symbol, moment=moment, bar_seconds=bar_seconds
         )
         calendar = self._symbol_calendar(adapter, symbol)
         if calendar is None:
@@ -1482,13 +1560,6 @@ class InternalStrategyRunner:
                 closed_mask[closed_mask].index
             ].reset_index(drop=True)
         latest_open = pd.Timestamp(eval_frame.iloc[-1]["timestamp"])
-
-        # #527: bar-counted pending-entry expiry needs the closed-bar frame;
-        # run it before the no-new-bar early return so a pass that only
-        # advances the expiry still cancels.
-        await self._expire_pending_entries(
-            adapter, deployment, symbol, moment=moment, eval_frame=eval_frame
-        )
 
         if last_processed is not None and latest_open <= last_processed:
             return
@@ -1739,17 +1810,41 @@ class InternalStrategyRunner:
                         "pending_entry_level": level,
                     }
                     expires_index = pending_spec[2]
+                    bar_count_expiry: pd.Timestamp | None = None
                     if expires_index is not None:
-                        pending_metadata["pending_entry_expiry_bars"] = int(
-                            expires_index - position
-                        )
+                        expiry_bars = int(expires_index - position)
+                        pending_metadata["pending_entry_expiry_bars"] = expiry_bars
                         pending_metadata["pending_entry_bar_open"] = _iso(
                             open_time
                         )
+                        # #527 review: bar-count expiry is converted to an
+                        # absolute instant AT PLACEMENT so the sweep never
+                        # depends on the feed's history length. The engine
+                        # lets the order fill through the bar ``expiry_bars``
+                        # places after the signal bar and retires it once
+                        # that bar closes — ``bar_open + (expiry_bars + 1)``
+                        # bars on the nominal bar grid (session-bound
+                        # symbols approximate session gaps; documented).
+                        bar_count_expiry = open_time + pd.Timedelta(
+                            seconds=(expiry_bars + 1) * bar_seconds
+                        )
                     expires_time = pending_spec[3]
-                    if expires_time is not None:
+                    explicit_expiry = (
+                        pd.Timestamp(expires_time)
+                        if expires_time is not None
+                        else None
+                    )
+                    effective_expiries = [
+                        expiry
+                        for expiry in (bar_count_expiry, explicit_expiry)
+                        if expiry is not None
+                    ]
+                    if effective_expiries:
+                        # The engine expires at the EARLIEST bound: the
+                        # persisted absolute instant is the minimum of the
+                        # bar-count conversion and the explicit expiry.
                         pending_metadata["pending_entry_expiry_time"] = _iso(
-                            pd.Timestamp(expires_time)
+                            min(effective_expiries)
                         )
                 try:
                     direction = bundle.engine._resolve_direction(merged_row)
@@ -1905,7 +2000,6 @@ class InternalStrategyRunner:
             await self._cancel_working_entry_orders(adapter, deployment, symbol)
 
         exit_cancel_bars: set[str] = set()
-        resting_pending: list[LivePendingEntryOrder] | None = None
         # Set once a pending entry is submitted (or may have reached the
         # broker) earlier in THIS pass: only then can an exit bar still find
         # a resting pending the pre-loop ledger sweep could not see. Without
@@ -1914,6 +2008,7 @@ class InternalStrategyRunner:
         pending_submitted_this_pass = False
         for _position, signal in intents:
             signal_metadata = signal.metadata or {}
+            pre_submit: PreSubmitHook | None = None
             if is_exit_order(signal.action, signal_metadata):
                 # #527 engine parity: an exits signal retires every resting
                 # pending entry created on an EARLIER bar — including one
@@ -1937,33 +2032,24 @@ class InternalStrategyRunner:
                         adapter, deployment, symbol
                     )
             else:
-                # #527: engine parity — a new entry retires the resting
-                # pending entries it supersedes BEFORE it is submitted: a
-                # pending entry replaces every resting pending for the
-                # symbol; a market entry cancels opposite-side pendings
-                # only. When the cancel cannot be proven complete the entry
-                # is skipped rather than risking a coexistence the engine
-                # never allows.
-                if resting_pending is None:
-                    resting_pending = await self._pending_entry_orders(
-                        adapter, deployment, symbol
-                    )
-                proceed = await self._retire_superseded_pending_entries(
-                    adapter, deployment, symbol, signal, resting_pending
+                # #527 + review decision (c): validate first, then
+                # cancel/replace. The supersede runs inside the daemon's
+                # submission section via ``pre_submit`` — after sizing, the
+                # entry gate, every halt re-check and the pre-submit caps —
+                # so a signal refused anywhere upstream leaves the resting
+                # pending it would have superseded untouched, exactly like
+                # the backtest engine. A pending entry replaces every
+                # resting pending for the symbol; a market entry cancels
+                # opposite-side pendings only. When the cancel cannot be
+                # proven complete the hook refuses the entry rather than
+                # risking a coexistence the engine never allows.
+                pre_submit = self._pending_supersede_hook(
+                    adapter, deployment, symbol, signal
                 )
-                if not proceed:
-                    self._note_submit_failure(
-                        state_key,
-                        symbol,
-                        signal,
-                        message="Internal strategy entry skipped: the "
-                        "pending entries it supersedes could not be "
-                        "cancelled",
-                        level="error",
-                    )
-                    continue
             try:
-                outcome = await self._submit_signal(adapter, deployment, signal)
+                outcome = await self._submit_signal(
+                    adapter, deployment, signal, pre_submit
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # except-kind: money-decision
@@ -1977,11 +2063,6 @@ class InternalStrategyRunner:
                 continue
             if outcome in _SUBMIT_OK_OUTCOMES:
                 self._submit_failures.pop(state_key, None)
-                if is_pending_entry_signal(signal_metadata):
-                    # A fresh pending now rests at the broker: the next
-                    # entry intent's supersede set must see it, so the
-                    # cached ledger view is dropped and refetched.
-                    resting_pending = None
             else:
                 # A refusal is not an exception, but it is still a signal that
                 # never reached the broker — it counts toward the same

@@ -865,6 +865,25 @@ class BaseLiveAdapter(ABC):
         """
         return frozenset()
 
+    def round_pending_entry_level(
+        self,
+        *,
+        symbol: str,
+        order_type: str,
+        action: str,
+        level: float,
+    ) -> float:
+        """Round a pending-entry trigger price onto the instrument's tick (#527).
+
+        Non-aggressive, so rounding can never make the order fill earlier or
+        on better terms than the strategy asked: a buy stop rounds UP (it
+        triggers later, never sooner), a buy limit rounds DOWN (it never
+        pays more than the level), a sell stop rounds DOWN and a sell limit
+        rounds UP. The identity default leaves the level untouched — an
+        adapter that cannot prove the instrument's tick must not guess one.
+        """
+        return float(level)
+
     async def cancel_open_orders(self) -> ControlOutcome:
         """Cancel every working order for this account.
 

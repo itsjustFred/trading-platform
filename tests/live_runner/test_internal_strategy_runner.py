@@ -154,7 +154,17 @@ def _runner(
 def _collect() -> tuple[list[TradeSignal], Any]:
     sent: list[TradeSignal] = []
 
-    async def submit(adapter: Any, deployment: LiveDeploymentConfig, signal: TradeSignal) -> str:
+    async def submit(
+        adapter: Any,
+        deployment: LiveDeploymentConfig,
+        signal: TradeSignal,
+        pre_submit: Any = None,
+    ) -> str:
+        # The daemon runs the pre-submit hook after every validation and
+        # immediately before the broker sees the order; a refusal means the
+        # signal never submitted.
+        if pre_submit is not None and not await pre_submit():
+            return "refused"
         sent.append(signal)
         return "submitted"
 
@@ -597,6 +607,7 @@ def _patched_prepare(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         live_signal: Any,
         *,
         is_exit: bool,
+        pre_submit: Any = None,
     ) -> None:
         calls.append(
             {
@@ -604,6 +615,7 @@ def _patched_prepare(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
                 "action": live_signal.action,
                 "idempotency_key": live_signal.metadata.get("idempotency_key"),
                 "source": live_signal.metadata.get("source"),
+                "pre_submit": pre_submit,
             }
         )
 
@@ -623,7 +635,13 @@ def test_daemon_submit_routes_entry_through_claim_and_submit(
     asyncio.run(daemon._submit_internal_strategy_signal(FakeAdapter(), deployment, signal))
 
     assert calls == [
-        {"is_exit": False, "action": "buy", "idempotency_key": "a" * 32, "source": "internal"}
+        {
+            "is_exit": False,
+            "action": "buy",
+            "idempotency_key": "a" * 32,
+            "source": "internal",
+            "pre_submit": None,
+        }
     ]
 
 
@@ -1941,7 +1959,7 @@ def test_unreadable_unfilled_refs_still_evaluates_exits_and_later_deployments(
     path = _strategy_file(tmp_path, META)
     sent: list[tuple[str, TradeSignal]] = []
 
-    async def submit(adapter, deployment, signal):
+    async def submit(adapter, deployment, signal, pre_submit=None):
         sent.append((str(deployment.id), signal))
         return "submitted"
 
@@ -3313,7 +3331,8 @@ def test_pending_limit_entry_uses_entry_price_level(tmp_path: Path) -> None:
 
 def test_pending_entry_expiry_metadata_roundtrip(tmp_path: Path) -> None:
     """Both expiry bounds land in metadata: bar-count expiry names the
-    signal bar it counts from; wall-clock expiry is an ISO timestamp."""
+    signal bar it counts from; the persisted absolute expiry instant is the
+    EARLIER of the bar-count conversion and the explicit wall-clock bound."""
 
     def strategy(df: pd.DataFrame, params: dict[str, Any]):
         entries = pd.Series(False, index=df.index)
@@ -3345,7 +3364,11 @@ def test_pending_entry_expiry_metadata_roundtrip(tmp_path: Path) -> None:
     assert metadata["pending_entry_expiry_bars"] == 2
     # The signal bar is the last bar of the 30-bar frame: it opens at BASE.
     assert metadata["pending_entry_bar_open"] == BASE.isoformat()
-    assert metadata["pending_entry_expiry_time"] == "2026-01-05T18:00:00+00:00"
+    # expiry_bars=2 on 1m bars converts to BASE + 3min, earlier than the
+    # explicit 18:00 bound — the engine expires at the earliest bound.
+    assert metadata["pending_entry_expiry_time"] == (
+        BASE + timedelta(minutes=3)
+    ).isoformat()
 
 
 def _pending_order(
@@ -3677,3 +3700,312 @@ def test_lot_position_map_is_a_noop_without_the_resolver(tmp_path: Path) -> None
         )
         is False
     )
+
+
+# ── #562 review fixes: cap/supersede, partial fills, tick rounding, expiry ──
+#
+# Opus review findings on the pending-entry PR: a resting pending must not
+# count against the per-symbol open-entry cap for its own cancel/replace; a
+# partially filled pending's remainder must stay visible to expiry,
+# supersede and the exit cancel; pending levels are rounded onto the
+# instrument's tick without becoming more aggressive; and bar-count expiry is
+# converted to an absolute instant at placement.
+
+
+def _persist_resting_pending(
+    database, deployment_id: str, *, action: str, **metadata_extra: Any
+) -> str:
+    """A persisted, broker-acknowledged pending entry row (real ledger)."""
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, [deployment_id], account_id="acct-1")
+    metadata: dict[str, Any] = {
+        "idempotency_key": uuid.uuid4().hex,
+        "broker_order_id": "old-bo",
+        "pending_entry_order_type": "stop",
+        "pending_entry_level": 99.0,
+        **metadata_extra,
+    }
+    signal = make_live_signal(
+        id=uuid.uuid4(),
+        deployment_id=deployment_id,
+        symbol="AAPL",
+        action=action,  # type: ignore[arg-type]
+        theoretical_price=99.0,
+        timestamp=BASE - timedelta(minutes=5),
+        metadata=metadata,
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.set_live_signal_broker_order_id(signal_id, "old-bo")
+    return signal_id
+
+
+class _RealLedgerResting(FakeAdapter):
+    """FakeAdapter tracking broker working ids AND recording cancels."""
+
+    def __init__(self, working: set[str]) -> None:
+        super().__init__(pending_entry_order_types=frozenset({"stop", "limit"}))
+        self.working_ids = set(working)
+        self.cancelled: list[set[str]] = []
+
+    async def cancel_orders(self, order_refs, *, symbol):
+        from live_runner.base_adapter import ControlOutcome
+
+        self.cancelled.append(set(order_refs))
+        self.working_ids -= set(order_refs)
+        return ControlOutcome(completed=len(order_refs))
+
+
+def _run_with_db(
+    tmp_path, adapter, deployment, strategy, isolated_db
+) -> list[Any]:
+    database, _engine, _dir = isolated_db
+    del database  # rows were persisted by the test through the fixture
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+    return sent
+
+
+def test_same_side_resignal_replaces_resting_pending_with_default_cap(
+    isolated_db, tmp_path
+) -> None:
+    """A resting pending must not count against ``internal_max_open_per_symbol``
+    for its own cancel/replace: with the default cap of 1 the re-signal is
+    evaluated, the stale pending cancelled, and the new one submitted."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _RealLedgerResting({old_id, "old-bo"})
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db)
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], "old pending not cancelled"
+    assert len(sent) == 1, "new pending not submitted"
+    assert sent[0].metadata["pending_entry_order_type"] == "stop"
+
+
+def _short_pending_strategy(df: pd.DataFrame, params: dict[str, Any]):
+    entries = pd.Series(False, index=df.index)
+    exits = pd.Series(False, index=df.index)
+    entries.iloc[-1] = True
+    indicators = _indicators(
+        sl_price=[115.0] * 30,
+        tp_price=[90.0] * 30,
+        direction=["SHORT"] * 30,
+        entry_stop=[100.0] * 30,
+    )
+    return entries, exits, indicators, []
+
+
+def test_opposite_side_signal_cancels_resting_pending_with_default_cap(
+    isolated_db, tmp_path
+) -> None:
+    """An opposite-direction signal cancels the resting pending and is then
+    evaluated normally — the stale opposite-side order cannot fill."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _RealLedgerResting({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _short_pending_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], "stale opposite pending kept"
+    assert len(sent) == 1
+    assert sent[0].action == "sell"
+
+
+def test_refused_resignal_leaves_the_resting_pending(
+    isolated_db, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate first, then cancel/replace: when the new signal is refused by
+    the submission chokepoint the old resting pending stays."""
+    import live_runner.internal_strategy_runner as runner_mod
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _RealLedgerResting({old_id, "old-bo"})
+
+    async def refusing_submit(adapter, deployment, signal, pre_submit=None):
+        return "refused"
+
+    path = _strategy_file(tmp_path, META)
+    runner = _runner(refusing_submit, path=path, module=_module_with(_pending_entry_strategy))
+    asyncio.run(
+        runner.run_once(
+            [deployment], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert adapter.cancelled == [], "pending cancelled for a refused signal"
+    assert old_id in adapter.working_ids
+    del runner_mod
+
+
+def test_pending_entry_expiry_time_is_absolute_at_placement(tmp_path: Path) -> None:
+    """Bar-count expiry is converted to an absolute instant at placement:
+    ``pending_entry_expiry_time`` = signal bar open + (expiry_bars + 1) bars,
+    so expiry no longer depends on the feed's history length."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+            entry_expiry_bars=[2] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    metadata = sent[0].metadata
+    assert metadata["pending_entry_expiry_bars"] == 2
+    # 1m bars: signal bar opens at BASE; expiry = BASE + 3 minutes.
+    assert metadata["pending_entry_expiry_time"] == (
+        BASE + timedelta(minutes=3)
+    ).isoformat()
+
+
+def test_explicit_expiry_time_wins_over_bar_count_when_earlier(tmp_path: Path) -> None:
+    """With both bounds the engine expires at the earliest: the persisted
+    ``pending_entry_expiry_time`` is the earlier of the explicit instant and
+    the bar-count conversion."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+            entry_expiry_bars=[500] * 30,
+            entry_expiry_time=["2026-01-05T16:00:00+00:00"] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    asyncio.run(
+        runner.run_once(
+            [_deployment()], {"acct-1": adapter}, now=BASE + timedelta(seconds=70)
+        )
+    )
+
+    assert len(sent) == 1
+    assert sent[0].metadata["pending_entry_expiry_time"] == "2026-01-05T16:00:00+00:00"
+
+
+def test_partially_filled_pending_remainder_is_still_expired(isolated_db) -> None:
+    """A resting LIMIT can partially fill; the unfilled remainder still rests
+    at the broker (GTC) and must stay visible to expiry, supersede and the
+    #382 exit cancel."""
+    from shared.models import LiveExecution
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    seed_live_deployments(database, [deployment_id], account_id="acct-1")
+    signal = make_live_signal(
+        id=uuid.uuid4(),
+        deployment_id=deployment_id,
+        symbol="AAPL",
+        action="buy",  # type: ignore[arg-type]
+        theoretical_price=99.0,
+        timestamp=BASE - timedelta(minutes=5),
+        metadata={
+            "idempotency_key": uuid.uuid4().hex,
+            "qty": 10.0,
+            "explicit_qty": 10.0,
+            "pending_entry_order_type": "limit",
+            "pending_entry_level": 99.0,
+            "pending_entry_expiry_time": (BASE - timedelta(minutes=1)).isoformat(),
+        },
+    )
+    signal_id, _ = database.save_live_signal(signal)
+    database.set_live_signal_broker_order_id(signal_id, "bo-partial")
+    database.save_live_execution(
+        LiveExecution(
+            signal_id=uuid.UUID(signal_id),
+            actual_price=99.0,
+            filled_qty=3.0,  # 3 of 10 filled, 7 still resting
+            commission=0.0,
+            timestamp=BASE - timedelta(minutes=4),
+            broker_order_id="bo-partial",
+        )
+    )
+    pending = database.list_live_deployment_pending_entry_orders(deployment_id, "AAPL")
+    refs = database.list_live_deployment_unfilled_entry_order_refs(deployment_id, "AAPL")
+    assert [p.signal_id for p in pending] == [signal_id], (
+        f"remainder invisible to expiry/supersede (pending={pending}, exit refs={refs})"
+    )
+    assert signal_id in refs and "bo-partial" in refs
+
+
+def test_fully_filled_pending_is_not_listed(isolated_db) -> None:
+    """Once the persisted fill covers the requested quantity the remainder is
+    provably gone: the row drops out of the pending view again."""
+    from shared.models import LiveExecution
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+
+    database, _engine, _dir = isolated_db
+    deployment_id = str(uuid.uuid4())
+    seed_live_deployments(database, [deployment_id], account_id="acct-1")
+    signal = make_live_signal(
+        id=uuid.uuid4(),
+        deployment_id=deployment_id,
+        symbol="AAPL",
+        action="buy",  # type: ignore[arg-type]
+        theoretical_price=99.0,
+        timestamp=BASE - timedelta(minutes=5),
+        metadata={
+            "idempotency_key": uuid.uuid4().hex,
+            "qty": 10.0,
+            "explicit_qty": 10.0,
+            "pending_entry_order_type": "limit",
+            "pending_entry_level": 99.0,
+        },
+    )
+    signal_id, _ = database.save_live_signal(signal)
+    database.set_live_signal_broker_order_id(signal_id, "bo-full")
+    database.save_live_execution(
+        LiveExecution(
+            signal_id=uuid.UUID(signal_id),
+            actual_price=99.0,
+            filled_qty=10.0,
+            commission=0.0,
+            timestamp=BASE - timedelta(minutes=4),
+            broker_order_id="bo-full",
+        )
+    )
+    assert database.list_live_deployment_pending_entry_orders(deployment_id, "AAPL") == []

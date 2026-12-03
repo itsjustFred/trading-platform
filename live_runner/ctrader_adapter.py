@@ -4521,9 +4521,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if pending is None:
             request.timeInForce = self._ProtoOATimeInForce.IMMEDIATE_OR_CANCEL
         elif pending.expiry_time is not None:
-            # Wall-clock expiry rides the broker's own GOOD_TILL_DATE; a
-            # bar-count expiry has no broker spelling and stays a
-            # runner-side sweep cancel on a GTC order.
+            # Every expiry bound is persisted as an absolute instant at
+            # placement (#527 review): the bar-count bound is converted to
+            # ``bar_open + (expiry_bars + 1)`` bars, so it rides the broker's
+            # own GOOD_TILL_DATE too. Only a pending with NO expiry bound at
+            # all stays a GTC order retired by the runner's sweeps.
             request.timeInForce = self._ProtoOATimeInForce.GOOD_TILL_DATE
             request.expirationTimestamp = int(
                 pending.expiry_time.timestamp() * 1000
@@ -5626,6 +5628,37 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # cTrader attaches the same relative SL/TP to STOP/LIMIT parents that
         # a MARKET order gets, and GOOD_TILL_DATE carries a wall-clock expiry.
         return frozenset({"stop", "limit"})
+
+    def round_pending_entry_level(
+        self,
+        *,
+        symbol: str,
+        order_type: str,
+        action: str,
+        level: float,
+    ) -> float:
+        """Round a pending trigger price onto the symbol's price grid (#527).
+
+        The grid is ``10 ** -price_digits`` — the same precision the symbol
+        scale already enforces on quotes (``_format_price``). Non-aggressive:
+        a buy stop rounds UP, a buy limit DOWN, a sell stop DOWN, a sell
+        limit UP, so rounding never makes the resting order fill earlier or
+        on better terms than the strategy asked.
+        """
+        digits = int(self._scale_for(symbol).price_digits)
+        tick = 10.0 ** -max(0, digits)
+        value = float(level)
+        buy = str(action).strip().lower() == "buy"
+        is_stop = str(order_type).strip().lower() == "stop"
+        quotient = value / tick
+        if buy == is_stop:
+            # buy stop / sell limit: round up (away from the market side the
+            # order must not improve on)
+            rounded = math.ceil(quotient - 1e-9) * tick
+        else:
+            # buy limit / sell stop: round down
+            rounded = math.floor(quotient + 1e-9) * tick
+        return float(round(rounded, max(0, digits) + 4))
 
     async def _reconcile_state(self) -> Any:
         """The account's current orders and positions, from one call.

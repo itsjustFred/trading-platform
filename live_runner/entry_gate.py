@@ -48,6 +48,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from live_runner import daemon
+from live_runner.pending_entries import (
+    PENDING_ENTRY_LEVEL_KEY,
+    PENDING_ENTRY_METADATA_KEYS,
+)
 
 if TYPE_CHECKING:
     from live_runner.base_adapter import BaseLiveAdapter
@@ -136,6 +140,8 @@ class EntryGate:
         self.account_balance = account_balance
         self.pip_value = pip_value
         self._metadata: dict[str, Any] = dict(signal.metadata or {})
+        self._pending_market_substitution: dict[str, Any] | None = None
+        self._quote_metadata: dict[str, Any] = {}
 
     # ── check(): the pre_broker phase ────────────────────────────────────────
     #
@@ -507,6 +513,20 @@ class EntryGate:
                 f"(deployment_id={self.deployment.id}, "
                 f"symbol={self.signal.symbol}); refusing to submit."
             )
+        # #527 review: the resting trigger is rounded onto the instrument's
+        # tick, non-aggressively (buy stop up, buy limit down, sell stop
+        # down, sell limit up — see BaseLiveAdapter.round_pending_entry_level).
+        # The rounded level is what persists and what the adapter submits;
+        # ``entry_price``/``theoretical_price`` keep the strategy's resolved
+        # level as the sizing reference.
+        rounded_level = self.adapter.round_pending_entry_level(
+            symbol=self.signal.symbol,
+            order_type=spec.order_type,
+            action=self.signal.action,
+            level=spec.level,
+        )
+        if rounded_level != spec.level:
+            self._metadata[PENDING_ENTRY_LEVEL_KEY] = rounded_level
 
     def _step_stop_loss_take_profit_guard(self) -> None:
         # Fail closed: sizing divides the risk budget by the stop distance,
@@ -545,7 +565,13 @@ class EntryGate:
                 self.signal,
                 pending_level=pending.level,
             )
-            return
+            self._maybe_mark_pending_market_substitution(pending)
+            if self._pending_market_substitution is None:
+                return
+            # A crossed stop becomes a MARKET entry (decision d): it must
+            # face the same deviation gate every market entry does — the
+            # freshness check above already proved the quote is live, and
+            # ``_check_entry_deviation`` reuses it.
         self._quote_metadata = await daemon._check_entry_deviation(
             self.adapter,
             self.deployment,
@@ -553,6 +579,53 @@ class EntryGate:
             entry_price=self._entry_price,
             stop_loss=stop_loss,
             take_profit=self._take_profit,
+        )
+
+    def _maybe_mark_pending_market_substitution(self, pending: Any) -> None:
+        """#527 review (decision d): a stop already crossed at placement.
+
+        A buy stop at or below the current ask — or a sell stop at or above
+        the current bid — would trigger immediately: the resting order is
+        really a market entry. The signal is submitted as the market order
+        it became (pending keys stripped at assembly) and the substitution
+        is recorded, matching how the engine treats an already-crossed
+        level. A marketable LIMIT is left alone — it simply fills.
+        """
+        if pending.order_type != "stop":
+            return
+        bid = self._quote_metadata.get("entry_quote_bid")
+        ask = self._quote_metadata.get("entry_quote_ask")
+        if bid is None or ask is None:
+            return
+        try:
+            bid_f = float(bid)
+            ask_f = float(ask)
+        except (TypeError, ValueError):
+            return
+        buy = str(self.signal.action or "").strip().lower() == "buy"
+        crossed = (
+            pending.level <= ask_f if buy else pending.level >= bid_f
+        )
+        if not crossed:
+            return
+        self._pending_market_substitution = {
+            "pending_entry_substitution": "stop_level_already_crossed",
+            "pending_entry_substituted_order_type": pending.order_type,
+            "pending_entry_substituted_level": pending.level,
+        }
+        daemon.logger.warning(
+            "Pending stop entry level already crossed at placement; "
+            "submitting as a market entry",
+            extra={
+                "data": {
+                    "deployment_id": str(self.deployment.id),
+                    "symbol": self.signal.symbol,
+                    "action": self.signal.action,
+                    "pending_level": pending.level,
+                    "entry_quote_bid": bid_f,
+                    "entry_quote_ask": ask_f,
+                }
+            },
         )
 
     def _step_assemble_order(self) -> None:
@@ -630,6 +703,15 @@ class EntryGate:
         # only on exits (#145): a payload value on an entry must never reach
         # persistence (#350 review).
         final_metadata.pop(daemon.EXIT_REPROTECTION_METADATA_KEY, None)
+        substitution = self._pending_market_substitution
+        if substitution is not None:
+            # The order goes out as the market entry it already is: strip
+            # every pending-contract key (including the quote record's
+            # ``pending_entry_level``) so the persisted row and the adapter
+            # both see a plain entry, and record why it was substituted.
+            for key in PENDING_ENTRY_METADATA_KEYS:
+                final_metadata.pop(key, None)
+            final_metadata.update(substitution)
         # theoretical_price carries the resolved entry so an adapter that
         # places SL/TP as distances from it (cTrader) uses the distance that
         # was sized.

@@ -6830,3 +6830,37 @@ def test_restored_stop_is_gtc() -> None:
     ]
     assert len(restored) == 1
     assert _tif_text(restored[0]) == "gtc"
+
+
+# ── #527 review: pending-entry trigger rounding ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("order_type", "action", "level", "expected"),
+    [
+        # Buy limit rounds DOWN: never pays more than the strategy asked.
+        ("limit", "buy", 100.005, 100.00),
+        ("limit", "buy", 100.999, 100.99),
+        # Sell limit rounds UP.
+        ("limit", "sell", 100.001, 100.01),
+        # Buy stop rounds UP: never triggers earlier than asked.
+        ("stop", "buy", 100.001, 100.01),
+        # Sell stop rounds DOWN.
+        ("stop", "sell", 100.009, 100.00),
+        # Sub-dollar grid is $0.0001 (the same tick the bracket legs use).
+        ("limit", "buy", 0.123456, 0.1234),
+        ("stop", "buy", 0.123456, 0.1235),
+        # Already on the tick: unchanged.
+        ("limit", "buy", 100.50, 100.50),
+    ],
+)
+def test_round_pending_entry_level_is_non_aggressive(
+    order_type: str, action: str, level: float, expected: float
+) -> None:
+    adapter = AlpacaLiveAdapter(api_key="key", secret_key="secret", paper=True)
+
+    rounded = adapter.round_pending_entry_level(
+        symbol="AAPL", order_type=order_type, action=action, level=level
+    )
+
+    assert rounded == pytest.approx(expected)

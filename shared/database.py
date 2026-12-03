@@ -4675,8 +4675,8 @@ def _unfilled_entry_signal_rows(
 
     Shared by :func:`list_live_deployment_unfilled_entry_order_refs` and
     :func:`list_live_deployment_pending_entry_orders` (#360/#527): the same
-    "unfilled entry" query — entry signals whose persisted fill quantity is
-    at most ``_EXIT_FILL_TOLERANCE`` — feeding each caller's own row filter.
+    "unfilled entry" query — entry signals for one deployment/symbol with
+    their persisted fill quantities — feeding each caller's own row filter.
     """
     init_db()
     with get_session() as session:
@@ -4708,6 +4708,20 @@ def _unfilled_entry_signal_rows(
     return signal_rows, filled_by_signal
 
 
+def _requested_signal_qty(metadata: Mapping[str, Any]) -> float | None:
+    """The quantity an entry signal asked for, or ``None`` when unreadable.
+
+    Same source as the unfilled-exit listing: ``explicit_qty`` wins over the
+    sizing stamp's ``qty``. Non-finite and unparseable values are ``None`` —
+    callers decide whether that fails open or closed.
+    """
+    try:
+        requested = abs(float(metadata.get("explicit_qty", metadata.get("qty"))))
+    except (TypeError, ValueError):
+        return None
+    return requested if math.isfinite(requested) else None
+
+
 def _unfilled_entry_row_metadata(
     signal_id: Any,
     symbol: Any,
@@ -4721,7 +4735,16 @@ def _unfilled_entry_row_metadata(
     :func:`list_live_deployment_unfilled_entry_order_refs` and
     :func:`list_live_deployment_pending_entry_orders`: the symbol must be
     present, the row must not be exit-only or a broker-side close, and its
-    persisted fill quantity must be at most ``_EXIT_FILL_TOLERANCE``.
+    outstanding quantity must remain.
+
+    A plain entry counts while its persisted fill quantity is at most
+    ``_EXIT_FILL_TOLERANCE`` — a partially filled market/IOC order's
+    remainder is dead at the broker and must not look working. A *pending*
+    entry (``pending_entry_order_type`` set, #527) is different: a LIMIT can
+    partially fill and the unfilled remainder keeps resting at the broker
+    (GTC), so it stays listed until the persisted fills reach the requested
+    quantity. An unreadable requested quantity fails closed — the row is
+    still listed, because it cannot be shown to be done.
     """
     if not str(symbol or "").strip():
         return None
@@ -4732,7 +4755,13 @@ def _unfilled_entry_row_metadata(
     )
     if is_close:
         return None
-    if filled_by_signal.get(str(signal_id), 0.0) > _EXIT_FILL_TOLERANCE:
+    filled_qty = filled_by_signal.get(str(signal_id), 0.0)
+    if metadata_dict.get("pending_entry_order_type") is not None:
+        requested_qty = _requested_signal_qty(metadata_dict)
+        if requested_qty is None or filled_qty < requested_qty - _EXIT_FILL_TOLERANCE:
+            return metadata_dict
+        return None
+    if filled_qty > _EXIT_FILL_TOLERANCE:
         return None
     return metadata_dict
 
@@ -4740,11 +4769,14 @@ def _unfilled_entry_row_metadata(
 def list_live_deployment_unfilled_entry_order_refs(
     deployment_id: str, symbol: str | None = None
 ) -> set[str]:
-    """Order references of this deployment's entries that have no fills yet (#360).
+    """Order references of this deployment's entries that still have quantity outstanding (#360).
 
     Returns every broker order id *and* signal id (the broker's client order
     id is the canonical signal id) carried by entry signals whose persisted
-    fill quantity is at most ``_EXIT_FILL_TOLERANCE``. Only the broker can say
+    fill quantity leaves quantity outstanding: at most
+    ``_EXIT_FILL_TOLERANCE`` for a plain entry, below the requested quantity
+    for a pending entry whose unfilled remainder still rests at the broker
+    (#527). Only the broker can say
     whether such an order is still working or dead, so the caller asks for the
     working-order list only when this set is non-empty. ``symbol`` narrows
     the refs to one symbol's entries (#382: a strategy exit retires only that
@@ -4872,6 +4904,12 @@ def list_live_deployment_open_entry_counts_by_symbol(
     counts — again fail-closed. Entries with neither fills nor any order
     reference never reached the broker and do not count.
 
+    A *resting pending entry* (``pending_entry_order_type`` metadata, #527)
+    with no fills yet never counts, working or not: it holds no quantity, and
+    counting it would refuse the very entry signal that supersedes it. Its
+    partially filled remainder counts through the normal residual path once
+    fills exist.
+
     Returns ``{SYMBOL: open entry count}`` for symbols with at least one
     open entry; flat symbols are absent.
     """
@@ -4929,6 +4967,11 @@ def list_live_deployment_open_entry_counts_by_symbol(
         for entry in _position_lot_entries(rows, filled_by_signal):
             entry_qty = max(0.0, entry["filled_qty"])
             if entry_qty <= _EXIT_FILL_TOLERANCE:
+                if entry["is_pending_entry"]:
+                    # #527: a resting pending holds no quantity. Counting it
+                    # would make the cap refuse the very signal that is about
+                    # to supersede it; expiry and supersede own its lifecycle.
+                    continue
                 if working is None:
                     still_open = bool(entry["broker_order_id"])
                 else:
@@ -5013,6 +5056,12 @@ def _position_lot_entries(
                     "action": str(action or "").strip().lower(),
                     "broker_order_id": str(broker_order_id or ""),
                     "filled_qty": max(0.0, filled_by_signal.get(str(signal_id), 0.0)),
+                    # #527: a resting pending entry is not an open position —
+                    # it is retired by supersede/expiry, and counting it would
+                    # block its own cancel/replace at the per-symbol cap.
+                    "is_pending_entry": (
+                        metadata_dict.get("pending_entry_order_type") is not None
+                    ),
                 }
             )
     entries.sort(

@@ -122,6 +122,7 @@ from live_runner.loss_breaker import (
     account_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
     account_loss_breaker_scope,  # noqa: F401 - entry gate delegates via daemon attrs
     deployment_loss_breaker_limits,  # noqa: F401 - entry gate delegates via daemon attrs
+    deployment_loss_breaker_scope,
     observe_account_loss_breaker_equity,
     refuse_entry_if_loss_breaker_tripped,  # noqa: F401 - entry gate delegates via daemon attrs
     set_accounts_env_file,
@@ -202,8 +203,10 @@ from shared.database import (
     list_account_unfilled_exit_orders,
     list_live_accounts,
     list_live_deployment_open_position_lots,
+    list_live_deployment_pending_entry_orders,
     list_live_deployment_unfilled_exit_orders,
     list_live_deployments,
+    list_live_loss_breaker_states,
     list_services,
     list_stopped_enforced_deployment_ids,
     live_db_path,
@@ -2413,6 +2416,7 @@ async def _submit_internal_strategy_signal(
     adapter: BaseLiveAdapter,
     deployment: LiveDeploymentConfig,
     trade_signal: TradeSignal,
+    pre_submit: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """Route one internally generated strategy signal through the shared chokepoint.
 
@@ -2479,10 +2483,12 @@ async def _submit_internal_strategy_signal(
     if is_exit:
         async with _exit_lock(account_id, live_signal.symbol):
             return await _prepare_claim_and_submit_signal(
-                account_id, adapter, deployment, trade_signal, live_signal, is_exit=True
+                account_id, adapter, deployment, trade_signal, live_signal,
+                is_exit=True, pre_submit=pre_submit,
             )
     return await _prepare_claim_and_submit_signal(
-        account_id, adapter, deployment, trade_signal, live_signal, is_exit=False
+        account_id, adapter, deployment, trade_signal, live_signal,
+        is_exit=False, pre_submit=pre_submit,
     )
 
 
@@ -2590,6 +2596,7 @@ async def _prepare_claim_and_submit_signal(
     *,
     is_exit: bool,
     decision: SignalDecisionRecorder | None = None,
+    pre_submit: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """Prepare, claim and submit one signal; report the outcome.
 
@@ -2659,6 +2666,7 @@ async def _prepare_claim_and_submit_signal(
                 is_exit=is_exit,
                 decision=decision,
                 source_label=source_label,
+                pre_submit=pre_submit,
             )
     except AccountOrderLockTimeoutError as exc:
         return await _refuse_account_order_lock_timeout(
@@ -2795,6 +2803,7 @@ async def _prepare_claim_and_submit_signal_locked(
     is_exit: bool,
     decision: SignalDecisionRecorder | None,
     source_label: str,
+    pre_submit: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """The claim-and-submit body, run under the account order-placement lock.
 
@@ -3049,6 +3058,7 @@ async def _prepare_claim_and_submit_signal_locked(
             is_exit=is_exit,
             decision=decision,
             source_label=source_label,
+            pre_submit=pre_submit,
         )
     finally:
         _end_submission()
@@ -3109,6 +3119,7 @@ async def _claim_and_submit_prepared_signal(
     is_exit: bool,
     decision: SignalDecisionRecorder | None,
     source_label: str,
+    pre_submit: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """Claim the submission lease and submit the prepared order.
 
@@ -3230,6 +3241,19 @@ async def _claim_and_submit_prepared_signal(
                         # anything else is a bug - the generic submit-failure
                         # path below records it like any other refusal.
                         raise halt_exc
+                # #527 review (decision c): the caller's last-chance hook —
+                # the internal runner's pending-entry supersede — runs here,
+                # inside the order-placement lock and inside
+                # ``order_not_submitted``, after every validation and halt
+                # re-check and immediately before the broker sees the order.
+                # ``False`` refuses: the lease is released below and nothing
+                # was sent, so a refused signal leaves the resting pending
+                # it would have superseded untouched.
+                if pre_submit is not None and not await pre_submit():
+                    raise ValueError(
+                        "Pre-submit hook refused the order; nothing was sent "
+                        "to the broker."
+                    )
             broker_order_id = await adapter.submit_order(
                 prepared_signal, qty=prepared_qty
             )
@@ -3636,6 +3660,9 @@ async def _poll_adapter_balance(
                 deployments=deployments,
                 deployment_pnls=deployment_pnls,
             )
+            await _cancel_pending_entries_for_tripped_loss_breakers(
+                account_id, adapter, deployments
+            )
         logger.debug(
             "Saved live balance snapshot",
             extra={
@@ -3674,6 +3701,138 @@ async def _poll_adapter_balance(
                     "account_id": account_id,
                     "adapter": type(adapter).__name__,
                     "error": str(exc),
+                }
+            },
+        )
+
+
+async def _cancel_pending_entries_for_tripped_loss_breakers(
+    account_id: str,
+    adapter: BaseLiveAdapter,
+    deployments: Iterable[LiveDeploymentConfig],
+) -> None:
+    """Cancel resting pending entries of deployments whose breaker tripped (#527).
+
+    Review decision (b): entries are already refused while a loss-breaker
+    scope is breached, but a pending entry resting from *before* the breach
+    would keep live exposure the breaker exists to stop. The account scope
+    covers every deployment on the account; a deployment scope covers only
+    its own. Best-effort like the runner's expiry sweep: an unreadable
+    ledger or a failed cancel is logged and retried on the next poll.
+    """
+    try:
+        states = await asyncio.to_thread(list_live_loss_breaker_states, account_id)
+    except Exception as exc:  # except-kind: money-decision
+        logger.warning(
+            "Loss breaker states are unreadable; pending entries of a "
+            "possibly tripped scope cannot be retired this poll",
+            extra={"data": {"account_id": account_id, "error": str(exc)}},
+        )
+        return
+    breached = {
+        str(record.scope)
+        for record in states
+        if record.daily_breached or record.drawdown_breached
+    }
+    if not breached:
+        return
+    account_scope = account_loss_breaker_scope(account_id)
+    affected = [
+        deployment
+        for deployment in deployments
+        if str(getattr(deployment, "account_id", "") or "") == account_id
+        and (
+            account_scope in breached
+            or deployment_loss_breaker_scope(str(deployment.id)) in breached
+        )
+    ]
+    if not affected:
+        return
+    try:
+        working = {
+            str(order_id) for order_id in await adapter.working_order_ids()
+        }
+    except Exception:  # except-kind: money-decision
+        working = None
+    cancelled_any = False
+    for deployment in affected:
+        deployment_id = str(deployment.id)
+        try:
+            orders = await asyncio.to_thread(
+                list_live_deployment_pending_entry_orders, deployment_id
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Pending entries of a loss-breaker-tripped deployment cannot "
+                "be listed; they may still rest at the broker",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "deployment_id": deployment_id,
+                        "error": str(exc),
+                    }
+                },
+            )
+            continue
+        if not orders:
+            continue
+        if working is not None:
+            targets = [
+                order
+                for order in orders
+                if {order.signal_id, order.broker_order_id} & working
+            ]
+        else:
+            targets = [order for order in orders if order.broker_order_id]
+        by_symbol: dict[str, set[str]] = {}
+        for order in targets:
+            refs = {order.signal_id}
+            if order.broker_order_id:
+                refs.add(order.broker_order_id)
+            by_symbol.setdefault(str(order.symbol).upper(), set()).update(refs)
+        for symbol, refs in sorted(by_symbol.items()):
+            try:
+                async with account_order_placement(account_id):
+                    outcome = await adapter.cancel_orders(refs, symbol=symbol)
+            except Exception as exc:  # except-kind: money-decision
+                logger.error(
+                    "Loss breaker could not cancel a resting pending entry; "
+                    "it may still fill",
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "deployment_id": deployment_id,
+                            "symbol": symbol,
+                            "error": str(exc),
+                        }
+                    },
+                )
+                continue
+            cancelled_any = True
+            if outcome.outstanding:
+                logger.error(
+                    "Loss breaker left pending entry refs unsettled; they "
+                    "may still fill",
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "deployment_id": deployment_id,
+                            "symbol": symbol,
+                            "unidentified": list(outcome.unidentified),
+                            "failed": list(outcome.failed),
+                            "pending_cancel": list(outcome.pending_cancel),
+                            "unknown": list(outcome.unknown),
+                        }
+                    },
+                )
+    if cancelled_any:
+        logger.warning(
+            "Loss breaker tripped: resting pending entries cancelled",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "breached_scopes": sorted(breached),
+                    "deployments": [str(d.id) for d in affected],
                 }
             },
         )
@@ -5069,6 +5228,9 @@ async def sync_deployments_loop(
                 # once the stop flag is set.
                 mutation_gate=_broker_mutation,
                 unavailable_account_reasons=unavailable_account_reasons,
+                # #527 review (decision b): an entries-only halt still
+                # retires resting pending entries — they are new exposure.
+                deployments=deployments,
             )
             if kill_switch_report.modes:
                 logger.warning(

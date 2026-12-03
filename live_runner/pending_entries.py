@@ -49,6 +49,18 @@ PENDING_ENTRY_BAR_OPEN_KEY = "pending_entry_bar_open"
 
 PENDING_ENTRY_ORDER_TYPES = frozenset({"stop", "limit"})
 
+#: Every metadata key the pending-entry contract owns. The entry gate pops
+#: all of them when a crossed stop is substituted by a market entry (#527
+#: decision d): the persisted row must read as the market order it became,
+#: not as a resting order that never was.
+PENDING_ENTRY_METADATA_KEYS = (
+    PENDING_ENTRY_ORDER_TYPE_KEY,
+    PENDING_ENTRY_LEVEL_KEY,
+    PENDING_ENTRY_EXPIRY_BARS_KEY,
+    PENDING_ENTRY_EXPIRY_TIME_KEY,
+    PENDING_ENTRY_BAR_OPEN_KEY,
+)
+
 
 @dataclass(frozen=True)
 class PendingEntrySpec:

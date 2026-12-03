@@ -6596,3 +6596,33 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
     with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
         asyncio.run(submission)
     assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+# ── #527 review: pending-entry trigger rounding ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("order_type", "action", "level", "expected"),
+    [
+        # EURUSD resolves to the fx fallback scale: price_digits=5.
+        # Buy limit rounds DOWN, sell limit UP, buy stop UP, sell stop DOWN.
+        ("limit", "buy", 1.123456, 1.12345),
+        ("limit", "sell", 1.123451, 1.12346),
+        ("stop", "buy", 1.123451, 1.12346),
+        ("stop", "sell", 1.123456, 1.12345),
+        # Already on the grid: unchanged.
+        ("limit", "buy", 1.12345, 1.12345),
+    ],
+)
+def test_round_pending_entry_level_uses_symbol_price_digits(
+    order_type: str, action: str, level: float, expected: float
+) -> None:
+    adapter = CTraderLiveAdapter(
+        app_id="app", app_secret="secret", access_token="token", account_id="1"
+    )
+
+    rounded = adapter.round_pending_entry_level(
+        symbol="EURUSD", order_type=order_type, action=action, level=level
+    )
+
+    assert rounded == pytest.approx(expected)

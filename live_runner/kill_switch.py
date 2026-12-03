@@ -46,9 +46,11 @@ from live_runner.base_adapter import BaseLiveAdapter
 from live_runner.shutdown import BrokerMutationGate
 from shared.database import (
     KILL_SWITCH_GLOBAL_SCOPE,
+    list_live_deployment_pending_entry_orders,
     read_live_kill_switch_scopes,
 )
 from shared.logging import get_logger
+from shared.models import LiveDeploymentConfig
 
 logger = get_logger("live-runner")
 
@@ -669,6 +671,114 @@ async def _sweep_halted_account_with_order_lock(
         return False
 
 
+async def _cancel_pending_entry_orders(
+    account_id: str,
+    adapter: BaseLiveAdapter,
+    deployments: Iterable[LiveDeploymentConfig],
+) -> bool:
+    """Cancel every persisted pending entry of the account's deployments (#527).
+
+    An ``entries``-mode halt refuses new entries at the gate but leaves
+    working orders alone — except pending entries, which ARE new exposure:
+    a resting stop/limit placed before the halt would otherwise keep live
+    risk the operator just switched off (review decision b). Each pending is
+    cancelled by name, narrowed by the broker's working-order list when it
+    is provable; ``True`` only when nothing outstanding remains.
+    """
+    deployment_ids = [
+        str(deployment.id)
+        for deployment in deployments
+        if str(getattr(deployment, "account_id", "") or "") == account_id
+    ]
+    orders: list[Any] = []
+    for deployment_id in deployment_ids:
+        try:
+            orders.extend(
+                await asyncio.to_thread(
+                    list_live_deployment_pending_entry_orders, deployment_id
+                )
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.error(
+                "Kill switch cannot list pending entries for a halted "
+                "account's deployment; the halt stays due",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "deployment_id": deployment_id,
+                        "error": str(exc),
+                    }
+                },
+            )
+            return False
+    if not orders:
+        return True
+    try:
+        working = {str(order_id) for order_id in await adapter.working_order_ids()}
+    except Exception:  # except-kind: money-decision
+        working = None
+    if working is not None:
+        targets = [
+            order
+            for order in orders
+            if {order.signal_id, order.broker_order_id} & working
+        ]
+    else:
+        # Unprovable working list: only rows that provably reached the
+        # broker are cancelled — a dead ref would fail every sweep.
+        targets = [order for order in orders if order.broker_order_id]
+    by_symbol: dict[str, set[str]] = {}
+    for order in targets:
+        refs = {order.signal_id}
+        if order.broker_order_id:
+            refs.add(order.broker_order_id)
+        by_symbol.setdefault(str(order.symbol).upper(), set()).update(refs)
+    try:
+        async with account_order_placement(account_id):
+            for symbol, refs in sorted(by_symbol.items()):
+                outcome = await adapter.cancel_orders(refs, symbol=symbol)
+                if outcome.outstanding:
+                    logger.error(
+                        "Pending-entry cancel left refs unsettled for a "
+                        "halted account; retrying next tick",
+                        extra={
+                            "data": {
+                                "account_id": account_id,
+                                "symbol": symbol,
+                                "unidentified": list(outcome.unidentified),
+                                "failed": list(outcome.failed),
+                                "pending_cancel": list(outcome.pending_cancel),
+                                "unknown": list(outcome.unknown),
+                            }
+                        },
+                    )
+                    return False
+    except AccountOrderLockTimeoutError as exc:
+        logger.error(
+            "Kill-switch pending-entry cancel refused: the account's "
+            "order-placement lock could not be acquired in time",
+            extra={"data": {"account_id": account_id, "reason": str(exc)}},
+        )
+        return False
+    except NotImplementedError as exc:
+        logger.error(
+            "Adapter cannot cancel named orders (%r); resting pending "
+            "entries of the halted account may still fill",
+            exc,
+            extra={"data": {"account_id": account_id}},
+        )
+        return False
+    except Exception as exc:  # except-kind: money-decision
+        logger.error(
+            "Failed to cancel pending entries of a halted account; "
+            "retrying next tick (%r)",
+            exc,
+            extra={"data": {"account_id": account_id}},
+        )
+        return False
+    return True
+
+
 async def enforce_live_kill_switch(
     adapters: Mapping[str, BaseLiveAdapter],
     account_ids: Iterable[str] | None = None,
@@ -676,14 +786,20 @@ async def enforce_live_kill_switch(
     state: KillSwitchState | None = None,
     mutation_gate: BrokerMutationGate | None = None,
     unavailable_account_reasons: Mapping[str, str] | None = None,
+    deployments: Iterable[LiveDeploymentConfig] | None = None,
 ) -> KillSwitchEnforcementReport:
     """Enforce every halt that needs the broker, once per tick.
 
     ``account_ids`` is the set of accounts this caller is responsible for; with
     ``None`` it is every account the state names plus every connected adapter.
-    An account in that set whose halt needs no broker action (``entries``) is
-    left alone entirely - that mode is enforced at the entry gate, and an
-    adapter call for it would only put load on a broker for nothing.
+    An account in that set whose halt needs no broker action is left alone
+    entirely - that mode is enforced at the entry gate, and an adapter call
+    for it would only put load on a broker for nothing. The exception is
+    ``entries`` when ``deployments`` is supplied (#527 review, decision b):
+    resting pending entries are new exposure, so the sweep cancels them by
+    name while leaving every other working order and all positions alone.
+    With ``deployments=None`` an entries halt sweeps nothing, exactly as
+    before.
 
     An unreadable state sweeps nothing: it refuses entries (fail closed) and
     leaves the broker untouched, because liquidating on a read failure is a money
@@ -729,7 +845,9 @@ async def enforce_live_kill_switch(
     modes: dict[str, KillSwitchMode] = {}
     for account_id in sorted(candidates):
         mode = resolved.mode_for_account(account_id)
-        if mode is None or mode is KillSwitchMode.ENTRIES:
+        if mode is None:
+            continue
+        if mode is KillSwitchMode.ENTRIES and deployments is None:
             continue
         modes[account_id] = mode
         adapter = adapters.get(account_id)
@@ -770,10 +888,23 @@ async def enforce_live_kill_switch(
             continue
         if not resolved.sweep_is_due(account_id, mode):
             continue
-        if mutation_gate is None:
-            swept_clean = await _sweep_halted_account_with_order_lock(
+
+        async def _run_mode_sweep(
+            *,
+            mode: KillSwitchMode = mode,
+            account_id: str = account_id,
+            adapter: BaseLiveAdapter = adapter,
+        ) -> bool:
+            if mode is KillSwitchMode.ENTRIES:
+                return await _cancel_pending_entry_orders(
+                    account_id, adapter, deployments or ()
+                )
+            return await _sweep_halted_account_with_order_lock(
                 account_id, adapter, mode, resolved
             )
+
+        if mutation_gate is None:
+            swept_clean = await _run_mode_sweep()
         else:
             async with mutation_gate() as may_sweep:
                 if not may_sweep:
@@ -790,9 +921,7 @@ async def enforce_live_kill_switch(
                     )
                     unmet.append(account_id)
                     continue
-                swept_clean = await _sweep_halted_account_with_order_lock(
-                    account_id, adapter, mode, resolved
-                )
+                swept_clean = await _run_mode_sweep()
         if swept_clean:
             resolved.record_sweep(account_id, mode)
             swept.append(account_id)

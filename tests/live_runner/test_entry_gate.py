@@ -1050,6 +1050,115 @@ def test_gate_rejects_unknown_pending_order_type(account) -> None:
     assert isinstance(decision.exc, ValueError)
 
 
+def test_gate_rounds_pending_level_onto_adapter_tick(account) -> None:
+    """#527 review: the resting trigger is rounded onto the instrument's
+    tick, non-aggressively, by the adapter's hook; the persisted
+    ``pending_entry_level`` is the rounded value while ``entry_price``
+    keeps the strategy's resolved level as the sizing reference."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+
+    def _round(**kwargs: Any) -> float:
+        # Buy stop rounds UP to the next whole dollar: 105.4 -> 106.0.
+        assert kwargs["level"] == pytest.approx(105.4)
+        assert kwargs["order_type"] == "stop"
+        assert kwargs["action"] == "buy"
+        return 106.0
+
+    adapter.round_pending_entry_level = _round  # type: ignore[method-assign]
+    signal = _pending_entry_signal(
+        deployment, level=105.4, theoretical_price=105.4
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    assert prepared.metadata["pending_entry_level"] == pytest.approx(106.0)
+    assert prepared.metadata["entry_price"] == pytest.approx(105.4)
+
+
+def test_gate_substitutes_already_crossed_stop_with_market_entry(account) -> None:
+    """#527 review (decision d): a buy stop at or below the current ask would
+    trigger immediately — the order is submitted as the market entry it
+    became, with the pending contract stripped and the substitution
+    recorded."""
+    deployment = _deployment()
+    adapter = _Adapter(
+        quote=LiveQuote(
+            bid=99.5,
+            ask=100.5,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    # Buy stop at 100.0 <= ask 100.5: already crossed at placement.
+    signal = _pending_entry_signal(
+        deployment, level=100.0, theoretical_price=100.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    metadata = prepared.metadata
+    assert "pending_entry_order_type" not in metadata
+    assert "pending_entry_level" not in metadata
+    assert "pending_entry_expiry_time" not in metadata
+    assert metadata["pending_entry_substitution"] == "stop_level_already_crossed"
+    assert metadata["pending_entry_substituted_level"] == pytest.approx(100.0)
+
+
+def test_gate_keeps_uncrossed_stop_pending(account) -> None:
+    """The mirror of the substitution: a buy stop ABOVE the ask still rests
+    as a pending order — the default quote (100/100) vs level 105."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    assert prepared.metadata["pending_entry_order_type"] == "stop"
+    assert "pending_entry_substitution" not in prepared.metadata
+
+
+def test_gate_leaves_marketable_limit_pending(account) -> None:
+    """Decision (d): a LIMIT already marketable is submitted as the limit —
+    the broker fills at the better price; no substitution."""
+    deployment = _deployment()
+    adapter = _Adapter(
+        quote=LiveQuote(
+            bid=99.5,
+            ask=100.5,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    # Buy limit at 101.0 >= ask 100.5: marketable, but stays a limit.
+    signal = _pending_entry_signal(
+        deployment, order_type="limit", level=101.0, theoretical_price=101.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    assert prepared.metadata["pending_entry_order_type"] == "limit"
+    assert "pending_entry_substitution" not in prepared.metadata
+
+
 # ── Table 4: the gate's call ORDER is pinned, not just its refusals ───────────
 #
 # Every row above triggers exactly one refusal, so a step moved to the wrong
