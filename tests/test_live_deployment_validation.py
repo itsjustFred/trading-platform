@@ -703,6 +703,13 @@ def test_resolve_signal_source_columns() -> None:
         "discord",
         "discord",
     )
+    # ``live_smoke`` persists ``signal_source='smoke'`` rows with an internal
+    # type (the smoke backfill in shared/database.py): the out-of-vocabulary
+    # name must collapse to the declared type - never raise, never retire.
+    assert resolve_signal_source_columns("smoke", "internal") == (
+        "internal",
+        "internal",
+    )
     # Empty and non-string input collapse the same way.
     assert resolve_signal_source_columns(None, None) == ("internal", "internal")
     assert resolve_signal_source_columns("DISCORD", "Internal") == (
