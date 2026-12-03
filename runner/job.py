@@ -68,6 +68,7 @@ from runner.engines.base import (
     BacktestConfig,
     resolve_strategy_parameters,
 )
+from runner.engines.rules import BacktestRuleSet
 from runner.fees import resolve_fee_model
 from runner.run_request import EngineRunRequest, build_engine_run
 from runner.slippage import SLIPPAGE_CAPABLE_ENGINES, assert_slippage_supported
@@ -305,6 +306,11 @@ class JobSpec(BaseModel):
     slippage: Literal["none", "zero", "spread", "bps", "auto"] | None = None
     slippage_bps: float | None = Field(None, ge=0.0)
     slippage_default_bps: float | None = Field(None, ge=0.0)
+    #: #431 configurable rule set applied by the engine — ``broker_volume``
+    #: today (live-parity minimum volume / lot step, or legacy round-up).
+    #: ``None`` reproduces legacy behaviour exactly. Shape is validated by
+    #: ``BacktestRuleSet``; unknown rule names are rejected.
+    rules: BacktestRuleSet | None = None
 
     @field_validator("strategy")
     @classmethod
@@ -880,6 +886,7 @@ def run_job(
             data_dir=str(data_root),
             data_source=job.data.source,
             parameters=parameters,
+            rules=job.rules,
         )
     )
     assert_slippage_supported(engine.name, parameters)

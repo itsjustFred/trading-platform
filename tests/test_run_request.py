@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 from runner.engines.base import BacktestConfig
+from runner.engines.rules import BacktestRuleSet, BrokerVolumeRule
 from runner.run_request import (
     EngineRunRequest,
     build_backtest_config,
@@ -147,6 +148,38 @@ def test_request_parameters_are_copied_not_aliased():
     _, config = build_engine_run(_minimal_request(parameters=params))
     params["fast"] = 99
     assert config.parameters["fast"] == 5
+
+
+def test_rules_mapping_is_validated_into_the_config():
+    """#431: a plain ``rules`` mapping reaches ``BacktestConfig.rules`` as a
+    validated ``BacktestRuleSet`` — same coercion the spec path relies on."""
+    _, config = build_engine_run(
+        _minimal_request(
+            rules={
+                "broker_volume": {
+                    "mode": "refuse",
+                    "min_volume": 0.02,
+                    "volume_step": 0.01,
+                }
+            }
+        )
+    )
+    assert config.rules == BacktestRuleSet(
+        broker_volume=BrokerVolumeRule(
+            mode="refuse", min_volume=0.02, volume_step=0.01
+        )
+    )
+
+
+def test_rules_model_instance_passes_through_unchanged():
+    rules = BacktestRuleSet(broker_volume=BrokerVolumeRule(mode="round_up"))
+    _, config = build_engine_run(_minimal_request(rules=rules))
+    assert config.rules == rules
+
+
+def test_no_rules_is_the_legacy_default():
+    _, config = build_engine_run(_minimal_request())
+    assert config.rules is None
 
 
 # ─── scripts/ call sites migrated onto the builder (#556 part 2) ─────────────

@@ -25,6 +25,7 @@ from typing import Any, Mapping
 from runner.engines.base import BacktestConfig, EngineAdapter
 from runner.engines.contract import default_signal_exit_fill_for_engine
 from runner.engines.registry import get_engine
+from runner.engines.rules import BacktestRuleSet
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,10 @@ class EngineRunRequest:
     data_dir: str = ""
     data_source: str = ""
     parameters: Mapping[str, Any] = field(default_factory=dict)
+    #: #431 rule set (``rules.broker_volume`` today). ``None`` is the
+    #: default and reproduces legacy behaviour exactly; a plain mapping is
+    #: validated into :class:`BacktestRuleSet` like ``BacktestConfig`` does.
+    rules: BacktestRuleSet | Mapping[str, Any] | None = None
 
 
 def build_backtest_config(
@@ -108,6 +113,11 @@ def build_backtest_config(
         data_dir=request.data_dir,
         data_source=request.data_source,
         parameters=dict(request.parameters),
+        rules=(
+            BacktestRuleSet.model_validate(request.rules)
+            if isinstance(request.rules, Mapping)
+            else request.rules
+        ),
     )
 
 

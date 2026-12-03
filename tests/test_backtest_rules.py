@@ -1,0 +1,370 @@
+"""``rules.broker_volume`` — the configurable broker volume grid (#431).
+
+Live parity is one rule set a backtest/optimization run can switch on:
+``mode: "refuse"`` mirrors the live path, which floors the risk-sized
+volume onto the broker step grid and REFUSES an entry below the broker
+minimum instead of upsizing it; ``mode: "round_up"`` keeps the legacy
+``max(shares, min_lot)`` behaviour. No ``rules`` section at all reproduces
+today's results exactly.
+"""
+
+import pytest
+
+from runner.engine import TradeEngine
+from runner.engine_pkg.trading_engine import _floor_to_lot_grid
+from runner.engines.base import BacktestConfig
+from runner.engines.contract import BROKER_VOLUME_REFUSALS_KEY
+from runner.engines.rules import instrument_volume_spec
+from shared.lot_grid import floor_qty_to_step
+
+
+def _engine(params=None, rules=None, **config_overrides):
+    # #84: explicit no-cost declaration for engine fixtures.
+    merged_params = {"fees": "zero", "slippage": "none"}
+    merged_params.update(params or {})
+    config = {
+        "strategy_name": "test",
+        "symbols": ["EURUSD"],
+        "timeframe": "1m",
+        "start_date": "2024-01-01",
+        "end_date": "2024-01-02",
+        "initial_capital": 100_000.0,
+        "risk_per_trade_pct": 0.01,
+        "parameters": merged_params,
+        "rules": rules,
+    }
+    config.update(config_overrides)
+    return TradeEngine(BacktestConfig(**config), symbol="EURUSD")
+
+
+def _refusals(engine: TradeEngine) -> int:
+    return engine._build_result().stats[BROKER_VOLUME_REFUSALS_KEY]
+
+
+# ─── Instrument spec table ───────────────────────────────────────────────────
+
+
+def test_instrument_volume_spec_exact_symbol_wins():
+    # EURUSD is both an exact entry and forex-class; the MT5-verified
+    # 0.01/0.01 grid is what live-parity runs should see.
+    spec = instrument_volume_spec("EURUSD", "forex")
+    assert spec is not None
+    assert spec.min_volume == 0.01
+    assert spec.volume_step == 0.01
+
+
+def test_instrument_volume_spec_asset_class_fallback():
+    spec = instrument_volume_spec("GBPUSD", "forex")
+    assert spec is not None
+    assert (spec.min_volume, spec.volume_step) == (0.01, 0.01)
+    # Indices carry the MT5-verified 1.0/1.0 typical.
+    spec = instrument_volume_spec("US30", "indices")
+    assert spec is not None
+    assert (spec.min_volume, spec.volume_step) == (1.0, 1.0)
+
+
+def test_instrument_volume_spec_unknown_fails_closed():
+    # Crypto/equity grids vary per broker — no typical is guessed.
+    assert instrument_volume_spec("BTCUSD", "crypto") is None
+    assert instrument_volume_spec("PARITY", "equities") is None
+    assert instrument_volume_spec("", "") is None
+
+
+# ─── Rule resolution ─────────────────────────────────────────────────────────
+
+
+def test_broker_volume_rule_resolves_from_symbol_spec():
+    engine = _engine(
+        {"fixed_risk_amount": 500.0},
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+    rule = engine._broker_volume
+    assert rule is not None
+    assert rule.mode == "refuse"
+    assert (rule.min_volume, rule.volume_step) == (0.01, 0.01)
+
+
+def test_broker_volume_rule_overrides_beat_spec():
+    engine = _engine(
+        {"fixed_risk_amount": 500.0},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.05,
+                "volume_step": 0.02,
+            }
+        },
+    )
+    rule = engine._broker_volume
+    assert rule is not None
+    assert (rule.min_volume, rule.volume_step) == (0.05, 0.02)
+
+
+def test_broker_volume_rule_falls_back_to_strategy_lot_params():
+    # A symbol with no spec and no overrides still resolves through the
+    # strategy's own min_lot/lot_step sizing parameters.
+    engine = TradeEngine(
+        BacktestConfig(
+            strategy_name="test",
+            symbols=["BTCUSD"],
+            timeframe="1m",
+            start_date="2024-01-01",
+            end_date="2024-01-02",
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            parameters={
+                "fees": "zero",
+                "slippage": "none",
+                "min_lot": 0.001,
+                "lot_step": 0.0005,
+            },
+            rules={"broker_volume": {"mode": "refuse"}},
+        ),
+        symbol="BTCUSD",
+    )
+    rule = engine._broker_volume
+    assert rule is not None
+    assert (rule.min_volume, rule.volume_step) == (0.001, 0.0005)
+
+
+def test_broker_volume_rule_with_no_grid_is_a_config_error():
+    with pytest.raises(ValueError, match="resolves no minimum volume"):
+        TradeEngine(
+            BacktestConfig(
+                strategy_name="test",
+                symbols=["BTCUSD"],
+                timeframe="1m",
+                start_date="2024-01-01",
+                end_date="2024-01-02",
+                initial_capital=100_000.0,
+                risk_per_trade_pct=0.01,
+                parameters={"fees": "zero", "slippage": "none"},
+                rules={"broker_volume": {"mode": "refuse"}},
+            ),
+            symbol="BTCUSD",
+        )
+
+
+def test_no_rules_means_no_rule_resolution():
+    engine = _engine({"fixed_risk_amount": 500.0})
+    assert engine._broker_volume is None
+    assert engine._broker_volume_refusals == 0
+    assert _refusals(engine) == 0
+
+
+# ─── Refuse mode (live parity) ───────────────────────────────────────────────
+
+
+def test_refuse_mode_skips_sub_minimum_size_and_counts():
+    # fixed_risk 1.0 over a 5.0 distance at tick 0.01/1.0 sizes 0.002 —
+    # below the EURUSD spec minimum 0.01. Live refuses; the backtest must
+    # skip the entry and count the refusal, never trade 0.002 or round up.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 1.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 1
+    assert _refusals(engine) == 1
+
+
+def test_refuse_mode_counts_every_refusal():
+    engine = _engine(
+        {
+            "fixed_risk_amount": 1.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+    for _ in range(3):
+        engine._calculate_position_size(
+            entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+        )
+    assert engine._broker_volume_refusals == 3
+
+
+def test_no_rule_trades_the_same_sub_minimum_size_as_today():
+    # The default (no rules) is today's behaviour EXACTLY: with no
+    # min_lot parameter the tiny risk-sized volume trades as-is.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 1.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        }
+    )
+
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+
+    assert quantity == pytest.approx(0.002)
+    assert engine._broker_volume_refusals == 0
+
+
+def test_refuse_mode_still_takes_sizes_at_or_above_the_minimum():
+    engine = _engine(
+        {
+            "fixed_risk_amount": 50.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={"broker_volume": {"mode": "refuse"}},
+    )
+
+    # (50 / 5) * 0.01 = 0.1 — on the 0.01 grid and above the 0.01 minimum.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+
+    assert quantity == pytest.approx(0.1)
+    assert engine._broker_volume_refusals == 0
+
+
+def test_refuse_mode_floors_to_the_rule_volume_step():
+    # volume_step 0.05: a raw 0.13 floors to 0.10 through the same shared
+    # floor live uses (floor_qty_to_step), then clears the 0.05 minimum.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 65.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.05,
+                "volume_step": 0.05,
+            }
+        },
+    )
+
+    # (65 / 5) * 0.01 = 0.13 raw.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+
+    assert quantity == floor_qty_to_step(0.13, 0.05) == 0.10
+    assert engine._broker_volume_refusals == 0
+
+
+def test_refuse_mode_override_minimum_binds():
+    engine = _engine(
+        {
+            "fixed_risk_amount": 50.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={
+            "broker_volume": {"mode": "refuse", "min_volume": 0.5}
+        },
+    )
+
+    # 0.1 clears the EURUSD spec minimum but not the 0.5 override.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 1
+
+
+def test_refuse_mode_applies_to_pct_sized_runs_too():
+    # risk_per_trade_pct sizing has no lot metadata of its own; the rule
+    # still guards the final volume (live refuses regardless of how the
+    # size was computed).
+    engine = _engine(
+        {},
+        rules={"broker_volume": {"mode": "refuse"}},
+        risk_per_trade_pct=1e-6,
+    )
+
+    # risk = 100_000 * 1e-6 = 0.1; distance 99 -> size ~0.001 < 0.01.
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=1.0, direction="LONG"
+    )
+
+    assert quantity == 0.0
+    assert engine._broker_volume_refusals == 1
+
+
+# ─── Round-up mode (legacy behaviour) ────────────────────────────────────────
+
+
+def test_round_up_mode_reproduces_the_legacy_min_lot_raise():
+    params = {
+        "fixed_risk_amount": 1.0,
+        "tick_size": 0.01,
+        "tick_value": 1.0,
+        "cap_fixed_risk_by_leverage": False,
+    }
+    ruled = _engine(
+        params, rules={"broker_volume": {"mode": "round_up"}}
+    )
+    legacy = _engine({**params, "min_lot": 0.01, "lot_step": 0.01})
+
+    kwargs = dict(entry_price=100.0, stop_loss_price=95.0, direction="LONG")
+    assert ruled._calculate_position_size(**kwargs) == pytest.approx(0.01)
+    assert (
+        ruled._calculate_position_size(**kwargs)
+        == legacy._calculate_position_size(**kwargs)
+        == pytest.approx(0.01)
+    )
+    assert ruled._broker_volume_refusals == 0
+
+
+def test_round_up_mode_and_no_rule_agree_above_the_minimum():
+    params = {
+        "fixed_risk_amount": 50.0,
+        "tick_size": 0.01,
+        "tick_value": 1.0,
+        "cap_fixed_risk_by_leverage": False,
+    }
+    ruled = _engine(params, rules={"broker_volume": {"mode": "round_up"}})
+    plain = _engine(params)
+
+    kwargs = dict(entry_price=100.0, stop_loss_price=95.0, direction="LONG")
+    assert ruled._calculate_position_size(**kwargs) == pytest.approx(0.1)
+    assert plain._calculate_position_size(**kwargs) == pytest.approx(0.1)
+
+
+def test_rule_grid_floor_matches_shared_lot_grid():
+    # The engine's floor IS shared.lot_grid.floor_qty_to_step (live's
+    # floor): spot-check a non-dyadic step through the engine path.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 65.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.05,
+                "volume_step": 0.03,
+            }
+        },
+    )
+    quantity = engine._calculate_position_size(
+        entry_price=100.0, stop_loss_price=95.0, direction="LONG"
+    )
+    assert quantity == _floor_to_lot_grid(0.13, 0.03) == floor_qty_to_step(
+        0.13, 0.03
+    )

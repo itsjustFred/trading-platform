@@ -122,6 +122,12 @@ documented here.
   shared-equity replay, an unclamped fixed-risk
   quantity stays absolute-$ while a clamp-bound one is marked
   equity-proportional and re-scaled.
+  The `rules.broker_volume` run rule (#431, `docs/backtest_job_spec.md`
+  "Rule sets") can replace that raise with live parity: `mode: refuse`
+  floors the sized volume onto the broker step grid and skips — counting
+  in `stats["broker_volume_refusals"]` — any entry below the broker
+  minimum, exactly as the live `_resolve_submit_volume` refusal does;
+  `mode: round_up` is the same raise as `min_lot`.
 - **signal replay / live**: `risk_per_trade_pct` maps to
   `RiskConfig.max_risk_per_trade`; the exposure request maps to
   `RiskConfig.max_total_exposure`. `RiskConfig.max_notional_per_trade`

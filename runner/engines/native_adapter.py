@@ -199,6 +199,9 @@ class NativeAdapter(EngineAdapter):
             contract.PENDING_ENTRY_STAT_KEYS, 0
         )
         pending_entry_fill_bar_fallback = 0
+        # #431: broker_volume refusals, summed across symbols like the
+        # pending-entry counters so multi-symbol runs report the total.
+        broker_volume_refusals = 0
 
         for symbol_index, symbol in enumerate(config.symbols):
             # warmup_start extends the
@@ -318,6 +321,18 @@ class NativeAdapter(EngineAdapter):
                     raw_fallback,
                     symbol,
                 )
+            raw_refusals = symbol_stats.get(
+                contract.BROKER_VOLUME_REFUSALS_KEY, 0
+            )
+            try:
+                broker_volume_refusals += int(raw_refusals or 0)
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(
+                    "broker_volume_refusals: dropping non-numeric stat "
+                    "%r for %s",
+                    raw_refusals,
+                    symbol,
+                )
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
@@ -431,5 +446,8 @@ class NativeAdapter(EngineAdapter):
         result.stats[contract.PENDING_ENTRY_ORDERS_KEY] = pending_entry_orders
         result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             pending_entry_fill_bar_fallback
+        )
+        result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
+            broker_volume_refusals
         )
         return result

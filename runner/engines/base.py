@@ -17,6 +17,7 @@ from typing import Any, Callable
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from runner.engines import contract
+from runner.engines.rules import BacktestRuleSet
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, BacktestResult
 from shared.strategy_registry import load_strategy_meta_strict, read_strategy_source
@@ -271,6 +272,11 @@ class BacktestConfig(BaseModel):
     data_dir: str = ""
     data_source: str = ""
     parameters: dict[str, Any] = Field(default_factory=dict)
+    # #431: configurable per-run rule set (``rules.broker_volume`` today —
+    # live-parity minimum volume / lot step, or the legacy round-up). None
+    # is the default and reproduces legacy behaviour exactly; only the
+    # native engine applies rules so far.
+    rules: BacktestRuleSet | None = None
 
     def __init__(self, **data: Any) -> None:
         # Fold the deprecated max_position_pct spelling through the same shared

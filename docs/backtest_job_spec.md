@@ -42,6 +42,7 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `signal_exit_fill` | `next_open` (default on native) or `close` — the #153/#208 signal-exit fill convention; unset resolves to the engine's declared default via the shared builder |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
+| `rules` | optional rule-set section — see "Rule sets" below (#431) |
 
 Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
 
@@ -89,6 +90,50 @@ Rules that are enforced at load (`JobSpec` validation, `extra="forbid"`):
   cost model is laid over strategy `STRATEGY_META.parameters` defaults, so
   a strategy parameter can never silently override the spec's cost
   declaration (spec wins).
+
+## Rule sets (`rules`)
+
+`rules` is an optional mapping on the spec (and on `EngineRunRequest` /
+`BacktestConfig`, so every entry point can set it) that switches on
+maintainer-decided run rules without changing the engine's defaults —
+the shape #431 chose for live-parity and later prop-firm rules. The model
+is `runner/engines/rules.py::BacktestRuleSet`; unknown rule names and
+unknown keys are rejected at load, same as every other spec field.
+
+```yaml
+rules:
+  broker_volume:
+    mode: refuse            # refuse | round_up
+    min_volume: 0.01        # optional override (default: instrument spec)
+    volume_step: 0.01       # optional override (default: instrument spec)
+```
+
+`broker_volume` is the only rule today. It governs how the engine treats
+a risk-sized volume against the broker's volume grid:
+
+- `refuse` is **live parity**: the sized volume is floored onto the
+  volume step (the same `shared.lot_grid::floor_qty_to_step` live uses)
+  and an entry whose volume is below the minimum is **skipped, not
+  traded** — never rounded up. Each refusal is counted and reported as
+  `broker_volume_refusals` in `stats.json` / `result.stats`
+  (`runner/engines/contract.py::BROKER_VOLUME_REFUSALS_KEY`, summed
+  across symbols by `runner/engines/native_adapter.py`).
+- `round_up` reproduces the legacy `max(shares, min_lot)` raise — the
+  behaviour every run has today when no `rules` section is given.
+
+The minimum and step resolve per symbol, in order: the rule's explicit
+`min_volume`/`volume_step` overrides → the symbol-typical instrument
+spec table in `runner/engines/rules.py::instrument_volume_spec` (exact
+symbol first, then asset class; MT5-verified forex/index typicals, no
+spec for crypto/equities where grids vary per broker) → the strategy's
+own `min_lot`/`lot_step` sizing parameters. A rule that resolves neither
+a minimum nor a step is a configuration error raised at engine
+construction, so a live-parity run can never silently degrade to
+unbounded sizing.
+
+**Default is unchanged**: with no `rules` section the engine behaves
+exactly as before this field existed — no grid floor, no minimum raise
+beyond the strategy's `min_lot`, no refusals.
 
 ## Expansion: spec → single jobs
 
