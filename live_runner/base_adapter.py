@@ -498,7 +498,10 @@ class OwnedPositionsResolution:
 
         Field-driven so a future resolution bucket cannot be silently ignored
         by the stamp gate: anything this build could not classify blocks
-        enforcement until it is resolved.
+        enforcement until it is resolved. ``owned_position_ids`` is the only
+        bucket excluded today; a future bucket that is provably *not* ours
+        (e.g. ``foreign_position_ids``) must be excluded here explicitly,
+        and one that is merely unresolved must be left in.
         """
         return any(
             bool(getattr(self, field_info.name))

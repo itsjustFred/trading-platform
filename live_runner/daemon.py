@@ -4772,6 +4772,7 @@ async def _enforce_one_stopped_deployment_scoped(
                 "data": {
                     "deployment_id": deployment_id,
                     "account_id": deployment.account_id,
+                    "alert": "stopped_scoped_unresolved",
                     "unresolved": list(resolution.unresolved),
                 }
             },

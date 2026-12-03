@@ -5672,7 +5672,9 @@ def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol() -> None:
 
 def test_cancel_orders_never_touches_position_protections() -> None:
     """A ref colliding with an attached SL/TP protection must not cancel it:
-    protections are not in the cancellable order-type set at all."""
+    protections are not in the cancellable order-type set at all. The match
+    is still reported ``unknown`` - a working order a ref names cannot be
+    silently skipped while it may still fill."""
     adapter, cancelled = _cancel_test_adapter(
         [
             _book_order(7, order_type=5, client_order_id="entry-sig"),
@@ -5684,6 +5686,26 @@ def test_cancel_orders_never_touches_position_protections() -> None:
 
     assert cancelled == []
     assert outcome.completed == 0
+    assert outcome.unknown == ("order:7",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_reports_a_matched_working_market_order() -> None:
+    """A MARKET entry can rest with a partial fill; a ref naming it must not
+    read complete just because MARKET orders are not cancellable."""
+    adapter, cancelled = _cancel_test_adapter(
+        [
+            _book_order(4, order_type=4, client_order_id="mkt-sig"),
+            _book_order(5, order_type=4, status=2, client_order_id="dead-sig"),
+        ]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"mkt-sig", "dead-sig"}, symbol="EURUSD"))
+
+    assert cancelled == []
+    # The filled MARKET order is dead and skipped; the working one is reported.
+    assert outcome.unknown == ("order:4",)
+    assert outcome.complete is False
 
 
 def test_cancel_orders_leaves_other_symbols_working_and_dead_orders() -> None:

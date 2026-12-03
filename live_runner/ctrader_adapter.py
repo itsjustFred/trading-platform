@@ -6277,7 +6277,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         As with :meth:`cancel_open_orders`, cTrader has no
         accepted-but-may-fill cancel state - a cancel is confirmed by its
         execution event and an unclassifiable answer is ``unknown`` - so
-        ``pending_cancel`` is always empty here.
+        ``pending_cancel`` is always empty here. A ref that resolves to a
+        *working* order outside the cancellable set (a MARKET entry whose
+        partial fill still rests, or a protection leg on an id collision) is
+        reported ``unknown`` rather than skipped: it can still fill, so the
+        outcome must not read complete.
         """
         wanted_symbol = str(symbol or "").strip().upper()
         refs = {str(ref).strip() for ref in order_refs if str(ref or "").strip()}
@@ -6294,14 +6298,6 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         failed: list[str] = []
         unknown: list[str] = []
         for order in getattr(reconcile_res, "order", []) or []:
-            try:
-                order_type = int(getattr(order, "orderType", 0) or 0)
-            except (TypeError, ValueError):
-                order_type = 0
-            if order_type not in cancellable:
-                continue
-            if not self._is_working_order(order):
-                continue
             order_id = self._positive_int(getattr(order, "orderId", 0))
             client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
             matched = (
@@ -6309,6 +6305,21 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 or (client_order_id and client_order_id in refs)
             )
             if not matched:
+                continue
+            if not self._is_working_order(order):
+                continue
+            try:
+                order_type = int(getattr(order, "orderType", 0) or 0)
+            except (TypeError, ValueError):
+                order_type = 0
+            if order_type not in cancellable:
+                # A named ref resolved to a working order this sweep may not
+                # cancel - a MARKET entry whose partial fill still rests, or
+                # a protection leg on a freak id collision. It can still
+                # fill, so the outcome must not read complete (#422).
+                unknown.append(
+                    f"order:{order_id if order_id is not None else client_order_id}"
+                )
                 continue
             trade_data = getattr(order, "tradeData", None)
             symbol_id = (
