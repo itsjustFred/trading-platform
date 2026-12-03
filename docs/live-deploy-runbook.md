@@ -123,6 +123,12 @@ and the quarantine lifts on the next load. A malformed loss-breaker value in `.a
 including a *global* `LOSS_BREAKER_*` key — quarantines every deployment for entries the same
 way: nothing is disconnected or unloaded, and entries stay refused until the file parses again.
 
+Retired `discord` rows are the one exemption: they are recognised as retired, not invalid, so they
+skip `validate_deployment` entirely and keep only the legacy trailing-mode check plus their single
+retirement WARNING. That is safe because nothing can dispatch their entries — Discord signal
+ingestion was removed — so the settings validators that quarantine entries have nothing to protect.
+Their STOP/PAUSE enforcement, exits and reconciliation work like any other row's.
+
 ## Live Trailing Stops
 
 Per-broker facts (supported modes and timeframes): `shared/broker_facts.py::BROKER_FACTS`,
