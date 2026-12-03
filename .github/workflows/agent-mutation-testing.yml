@@ -1,7 +1,10 @@
 name: Agent Mutation Testing
 
 # Automated mutation testing of the production Python a PR changes, on every
-# push to a PR, using the `.agents/skills/actions-mutation-testing` skill as the
+# push to a PR (and on `labeled`/`unlabeled` for the `strategy-integration`
+# label - a PR carrying that label is skipped and the post job writes a
+# "skipped: strategy-integration" comment, because a skip is not a pass),
+# using the `.agents/skills/actions-mutation-testing` skill as the
 # system prompt of an opencode agent. Advisory only: it posts (and on later
 # pushes updates) one PR comment and never fails the PR because of its verdict.
 #
@@ -83,7 +86,11 @@ name: Agent Mutation Testing
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # `labeled`/`unlabeled` are subscribed for the `strategy-integration`
+    # label only: adding it skips this stage with a comment, removing it runs
+    # the stage again. Any other label change is filtered out in resolve, so
+    # it neither spends quota nor posts.
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 concurrency:
   group: agent-mutation-testing-${{ github.event.pull_request.number }}
@@ -105,8 +112,9 @@ jobs:
     # Drafts are not mutation-tested: the run resumes when the PR is marked
     # ready for review, one of the pull_request types above. A skipped resolve
     # skips every job that needs its outputs, so no install time or quota is
-    # spent on a draft.
-    if: ${{ github.event.pull_request.draft == false }}
+    # spent on a draft. A `labeled`/`unlabeled` event for any label other than
+    # `strategy-integration` is skipped the same way.
+    if: ${{ github.event.pull_request.draft == false && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'strategy-integration') }}
     # Reads only the event payload; needs no token scope.
     permissions: {}
     outputs:
@@ -114,6 +122,7 @@ jobs:
       base: ${{ steps.pr.outputs.base }}
       head: ${{ steps.pr.outputs.head }}
       same_repo: ${{ steps.pr.outputs.same_repo }}
+      si_label: ${{ steps.pr.outputs.si_label }}
     steps:
       - name: Resolve PR
         id: pr
@@ -126,6 +135,7 @@ jobs:
             echo "base=$(jq -r .base.sha pr.json)"
             echo "head=$(jq -r .head.sha pr.json)"
             echo "same_repo=$(jq -r --arg r "$GITHUB_REPOSITORY" '.head.repo.full_name == $r' pr.json)"
+            echo "si_label=$(jq -r '[.labels[].name] | contains(["strategy-integration"])' pr.json)"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -145,8 +155,9 @@ jobs:
   # reports available=true so a real failure still fails.
   quota-probe:
     needs: resolve
-    # Fork PRs are not mutation-tested, so they are not probed either.
-    if: ${{ needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' }}
+    # Fork PRs are not mutation-tested, so they are not probed either - and a
+    # `strategy-integration` PR is skipped before any model call.
+    if: ${{ needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' && needs.resolve.outputs.si_label != 'true' }}
     uses: ./.github/workflows/agent-quota-probe.yml
     with:
       model: ${{ vars.MUTATION_MODEL || 'opencode/inkling-2-small-free' }}
@@ -164,8 +175,9 @@ jobs:
     # which is not 'false', so the agent job still runs and a genuine failure
     # still fails. `!cancelled()` keeps the expression from implying
     # `success()`, which would skip the agent on a failed probe - the
-    # fail-open case above.
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available != 'false' }}
+    # fail-open case above. A `strategy-integration` PR skips the agent too:
+    # the post job then writes the "skipped" comment instead of a verdict.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' && needs.resolve.outputs.si_label != 'true' && needs.quota-probe.outputs.available != 'false' }}
     runs-on: ubuntu-latest
     # The skill stops starting mutations at about 45 minutes of work.
     timeout-minutes: 75
@@ -325,7 +337,9 @@ jobs:
   # scripts/agents/post_comment.py.
   post:
     needs: [resolve, mutate, quota-probe]
-    if: ${{ !cancelled() && (needs.mutate.result == 'success' || (needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available == 'false')) }}
+    # Also runs for the strategy-integration skip: the agent job is `skipped`
+    # and this job is what still tells the PR why - a skip is not a pass.
+    if: ${{ !cancelled() && (needs.mutate.result == 'success' || (needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available == 'false') || (needs.resolve.outputs.same_repo == 'true' && needs.resolve.outputs.si_label == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -368,6 +382,18 @@ jobs:
           python3 "$AGENT_SCRIPTS/scripts/agents/quota_comment.py" --stage mutation --when probe > comment.md
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
 
+      # The label-skip path has no agent artifact either: the agent job never
+      # ran, so the "skipped: strategy-integration" comment is written here.
+      - name: Write label-skip comment
+        if: needs.resolve.outputs.si_label == 'true'
+        env:
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          SKILL_PATH: ${{ env.SKILL_PATH }}
+        run: |
+          python3 "$AGENT_SCRIPTS/scripts/agents/label_skip_comment.py" --stage mutation > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: needs.mutate.result == 'success'
         with:
@@ -379,7 +405,7 @@ jobs:
       # comment, and a "not run: quota" body never overwrites a real verdict
       # for the same head.
       - name: Post or update mutation-testing comment
-        if: needs.mutate.result == 'success' || needs.quota-probe.outputs.available == 'false'
+        if: needs.mutate.result == 'success' || needs.quota-probe.outputs.available == 'false' || needs.resolve.outputs.si_label == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ needs.resolve.outputs.number }}
