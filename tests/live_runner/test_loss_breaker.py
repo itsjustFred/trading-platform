@@ -210,6 +210,26 @@ def test_fraction_bounds_are_inclusive_of_one():
     assert limits.max_drawdown_fraction == pytest.approx(0.5)
 
 
+def test_empty_account_id_override_does_not_fall_back_to_the_deployments_account():
+    """``account_id=""`` is an explicit override, not "missing": it must not
+    silently resolve the deployment's own account env keys - a partially
+    built caller passing "" would otherwise validate against limits that
+    belong to a different account than the one asked for."""
+    deployment = _deployment(account_id="acc-1")
+    env = {"LOSS_BREAKER_ACC_1_DAILY_LOSS_FRACTION": "steep"}
+    # The deployment's own account key is malformed, but "" forms no
+    # per-account key, so only the (absent) global key is read.
+    limits = deployment_loss_breaker_limits(
+        deployment, env_values=env, account_id=""
+    )
+    assert limits.daily_loss_fraction == pytest.approx(
+        DEFAULT_DAILY_LOSS_FRACTION
+    )
+    # Sanity: the same env DOES refuse when the deployment's account is used.
+    with pytest.raises(ValueError, match="LOSS_BREAKER_ACC_1"):
+        deployment_loss_breaker_limits(deployment, env_values=env)
+
+
 # ─── Daily breaker ────────────────────────────────────────────────────────────
 
 
