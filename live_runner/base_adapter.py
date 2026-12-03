@@ -389,13 +389,19 @@ class ControlOutcome:
 
         Deliberately tolerates ``pending_cancel``; callers that must know
         whether anything can still fill or rest should use ``outstanding``.
+        Field-driven so a future outcome bucket cannot report complete while
+        carrying outstanding items the stamp gate never sees.
         """
-        return not self.unidentified and not self.failed and not self.unknown
+        return all(
+            not getattr(self, field_info.name)
+            for field_info in fields(self)
+            if field_info.name not in {"completed", "pending_cancel"}
+        )
 
     @property
     def outstanding(self) -> bool:
         """``not complete`` plus ``pending_cancel``: anything that may still fill."""
-        return bool(self.unidentified or self.failed or self.pending_cancel or self.unknown)
+        return not self.complete or bool(self.pending_cancel)
 
     def describe(self) -> str:
         """A one-line summary for logs and operator messages."""

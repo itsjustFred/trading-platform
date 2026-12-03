@@ -515,6 +515,27 @@ def test_owned_positions_resolution_blocks_stamp_on_any_non_owned_bucket() -> No
     ).blocks_stamp
 
 
+def test_control_outcome_complete_is_field_driven() -> None:
+    """A future outcome bucket must gate ``complete`` like the known ones.
+
+    ``complete`` is the stamp contract: a sweep reporting outstanding items
+    in a bucket this build does not know must not read as enforced.
+    """
+
+    @dataclass(frozen=True)
+    class _FutureOutcome(ControlOutcome):
+        quarantined: tuple[str, ...] = ()
+
+    assert ControlOutcome().complete
+    assert not ControlOutcome(failed=("x",)).complete
+    # pending_cancel is deliberately tolerated by complete but not outstanding-free.
+    assert ControlOutcome(pending_cancel=("x",)).complete
+    assert ControlOutcome(pending_cancel=("x",)).outstanding
+    assert not _FutureOutcome(quarantined=("x",)).complete
+    assert _FutureOutcome(quarantined=("x",)).outstanding
+    assert _FutureOutcome().complete
+
+
 def _for_deployment(database):
     deployment = get_live_deployment(DEPLOYMENT_ID)
     assert deployment is not None
