@@ -40,6 +40,7 @@ from live_runner.base_adapter import (
     BaseLiveAdapter,
     BrokerOrderView,
     ControlOutcome,
+    InstrumentSpec,
     LivePipValue,
     LiveQuote,
     ProtectiveStop,
@@ -5357,6 +5358,14 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if status in _ALPACA_WORKING_ORDER_STATUSES:
             return ORDER_STATE_WORKING
         return None
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """Alpaca's grid: 9-decimal fractional shares; no known price tick
+        or minimum quantity, so those fields stay ``None``."""
+        return InstrumentSpec(
+            qty_step=self.exit_qty_step(symbol),
+            qty_tolerance=self.position_qty_tolerance(symbol),
+        )
 
     def exit_qty_step(self, symbol: str) -> float:
         """Alpaca's smallest quantity step (9 decimals): what an exit is floored to."""

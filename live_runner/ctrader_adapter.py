@@ -38,6 +38,7 @@ from live_runner.base_adapter import (
     BrokerOrderRejectedError,
     BrokerOrderView,
     ControlOutcome,
+    InstrumentSpec,
     LivePipValue,
     LiveQuote,
     coerce_positive_live_qty,
@@ -3047,6 +3048,19 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if hasattr(payload, "orderId") and int(getattr(payload, "orderId", 0)) > 0:
             return int(payload.orderId)
         return None
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """cTrader's grid from the symbol scale (#80): the volume step and
+        half-step tolerance in qty units, the price tick from the symbol's
+        ``price_digits`` and the minimum order volume in qty units. Raises
+        like :meth:`_scale_for` for an unknown symbol."""
+        scale = self._scale_for(symbol)
+        return InstrumentSpec(
+            qty_step=self.exit_qty_step(symbol),
+            qty_tolerance=self.position_qty_tolerance(symbol),
+            price_tick=10.0 ** -int(scale.price_digits),
+            min_qty=float(scale.min_volume) / float(scale.volume_per_qty),
+        )
 
     def exit_qty_step(self, symbol: str) -> float:
         """The symbol's volume step in qty units: what an exit is floored to."""
