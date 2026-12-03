@@ -1114,6 +1114,36 @@ def test_gate_substitutes_already_crossed_stop_with_market_entry(account) -> Non
     assert metadata["pending_entry_substituted_level"] == pytest.approx(100.0)
 
 
+def test_gate_substitutes_stop_exactly_at_the_quote(account) -> None:
+    """#562 review: the crossed check is ``<=``/``>=``, not strict — a buy
+    stop AT the ask already triggers on any uptick, so it is a market entry.
+    (A strict ``<`` mutant survived mutation testing on this boundary.)"""
+    deployment = _deployment()
+    adapter = _Adapter(
+        quote=LiveQuote(
+            bid=100.0,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            source="test",
+            timestamp_source="broker",
+        )
+    )
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    # Buy stop at 100.0 == ask 100.0: exactly at the boundary, still crossed.
+    signal = _pending_entry_signal(
+        deployment, level=100.0, theoretical_price=100.0
+    )
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Allow)
+    prepared = decision.prepared_signal
+    assert prepared is not None
+    metadata = prepared.metadata
+    assert "pending_entry_order_type" not in metadata
+    assert metadata["pending_entry_substitution"] == "stop_level_already_crossed"
+
+
 def test_gate_keeps_uncrossed_stop_pending(account) -> None:
     """The mirror of the substitution: a buy stop ABOVE the ask still rests
     as a pending order — the default quote (100/100) vs level 105."""

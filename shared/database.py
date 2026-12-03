@@ -4811,7 +4811,9 @@ class LivePendingEntryOrder:
 
     ``metadata`` is the stored signal metadata verbatim — the caller parses
     the ``pending_entry_*`` contract keys itself so a malformed row surfaces
-    as data, not a hidden default.
+    as data, not a hidden default. ``filled_qty`` is the persisted fill
+    quantity: a partially filled pending's filled part is a real position,
+    so cap accounting must not treat it as a bare resting order.
     """
 
     signal_id: str
@@ -4819,17 +4821,29 @@ class LivePendingEntryOrder:
     action: str
     symbol: str
     metadata: dict[str, Any]
+    filled_qty: float
+
+    @property
+    def has_booked_fills(self) -> bool:
+        """Whether persisted fills exceed ``_EXIT_FILL_TOLERANCE``.
+
+        A partially filled pending's filled part is a real open position;
+        only a fill-less row is a bare resting order the cap can exclude
+        when a signal supersedes it.
+        """
+        return self.filled_qty > _EXIT_FILL_TOLERANCE
 
 
 def list_live_deployment_pending_entry_orders(
     deployment_id: str, symbol: str | None = None
 ) -> list[LivePendingEntryOrder]:
-    """This deployment's persisted pending entries that have no fills yet (#527).
+    """This deployment's persisted pending entries with quantity outstanding (#527).
 
     Same "unfilled entry" definition as
     :func:`list_live_deployment_unfilled_entry_order_refs` — entry signals
-    (not exit-only, not broker-side closes) whose persisted fill quantity is
-    at most ``_EXIT_FILL_TOLERANCE`` — narrowed to rows whose metadata carries
+    (not exit-only, not broker-side closes) whose persisted fills leave the
+    requested quantity outstanding (a partially filled LIMIT's remainder
+    still rests at the broker) — narrowed to rows whose metadata carries
     ``pending_entry_order_type``. The broker's working-order list, not this
     query, decides whether such an order still rests.
     """
@@ -4857,6 +4871,7 @@ def list_live_deployment_pending_entry_orders(
                 action=str(action or ""),
                 symbol=str(row_symbol),
                 metadata=metadata_dict,
+                filled_qty=filled_by_signal.get(str(signal_id), 0.0),
             )
         )
     return orders
@@ -4905,10 +4920,11 @@ def list_live_deployment_open_entry_counts_by_symbol(
     reference never reached the broker and do not count.
 
     A *resting pending entry* (``pending_entry_order_type`` metadata, #527)
-    with no fills yet never counts, working or not: it holds no quantity, and
-    counting it would refuse the very entry signal that supersedes it. Its
-    partially filled remainder counts through the normal residual path once
-    fills exist.
+    counts like any other unfilled entry: while it works it is committed
+    intent, and the runner subtracts only the working pendings the incoming
+    signal's supersede will retire. A filled-but-unbooked pending keeps the
+    #360 held-symbol protection — it is no longer working, so no supersede
+    can reach it and it must keep counting.
 
     Returns ``{SYMBOL: open entry count}`` for symbols with at least one
     open entry; flat symbols are absent.
@@ -4967,11 +4983,6 @@ def list_live_deployment_open_entry_counts_by_symbol(
         for entry in _position_lot_entries(rows, filled_by_signal):
             entry_qty = max(0.0, entry["filled_qty"])
             if entry_qty <= _EXIT_FILL_TOLERANCE:
-                if entry["is_pending_entry"]:
-                    # #527: a resting pending holds no quantity. Counting it
-                    # would make the cap refuse the very signal that is about
-                    # to supersede it; expiry and supersede own its lifecycle.
-                    continue
                 if working is None:
                     still_open = bool(entry["broker_order_id"])
                 else:
@@ -5056,12 +5067,6 @@ def _position_lot_entries(
                     "action": str(action or "").strip().lower(),
                     "broker_order_id": str(broker_order_id or ""),
                     "filled_qty": max(0.0, filled_by_signal.get(str(signal_id), 0.0)),
-                    # #527: a resting pending entry is not an open position —
-                    # it is retired by supersede/expiry, and counting it would
-                    # block its own cancel/replace at the per-symbol cap.
-                    "is_pending_entry": (
-                        metadata_dict.get("pending_entry_order_type") is not None
-                    ),
                 }
             )
     entries.sort(

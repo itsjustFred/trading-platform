@@ -3726,6 +3726,7 @@ def _pending_order(
     broker_order_id: str = "old-bo",
     action: str = "buy",
     metadata: dict[str, Any] | None = None,
+    filled_qty: float = 0.0,
 ):
     from shared.database import LivePendingEntryOrder
 
@@ -3739,6 +3740,7 @@ def _pending_order(
             "pending_entry_order_type": "stop",
             "pending_entry_level": 105.0,
         },
+        filled_qty=filled_qty,
     )
 
 
@@ -4361,3 +4363,104 @@ def test_fully_filled_pending_is_not_listed(isolated_db) -> None:
     deployment_id = str(uuid.uuid4())
     _persist_pending_with_fill(database, deployment_id, filled_qty=10.0)
     assert database.list_live_deployment_pending_entry_orders(deployment_id, "AAPL") == []
+
+
+# ── #562 re-check: pendings count toward the cap except what this signal
+#    supersedes (Opus blocker on head 1fc4c342) ────────────────────────────
+
+
+def test_REVIEW_market_entry_with_same_side_resting_pending_respects_default_cap(
+    isolated_db, tmp_path
+) -> None:
+    """Review repro (opus 562b): with the default cap of 1, a market entry
+    must not be submitted while a same-side pending rests un-cancelled —
+    otherwise the pending can fill later and the deployment holds 2 lots."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
+
+    still_resting = old_id in adapter.working and not adapter.cancelled
+    assert not (len(sent) == 1 and still_resting), (
+        f"market entry submitted (sent={len(sent)}) while same-side pending "
+        f"rests (cancelled={adapter.cancelled}) under cap 1"
+    )
+
+
+def test_REVIEW_filled_but_unbooked_pending_still_counts_against_cap(isolated_db) -> None:
+    """Review repro (opus 562b): a pending that filled at the broker but whose
+    fill is not yet booked (no longer working, broker holds the symbol) must
+    still count as open — the #360 filled-but-unbooked fail-closed rule."""
+    from shared.database import list_live_deployment_open_entry_counts_by_symbol
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    _persist_resting_pending(database, str(deployment.id), action="buy")
+
+    counts = list_live_deployment_open_entry_counts_by_symbol(
+        str(deployment.id), working_order_ids=set(), broker_held_symbols={"AAPL"}
+    )
+
+    assert counts.get("AAPL") == 1, counts
+
+
+@pytest.mark.parametrize("strategy_name", ["_entry_strategy", "_pending_entry_strategy"])
+def test_REVIEW_filled_unbooked_pending_blocks_second_entry_end_to_end(
+    isolated_db, tmp_path, strategy_name
+) -> None:
+    """Review repro (opus 562b): the pending filled at the broker (gone from
+    the working list, broker holds AAPL) but the fill is not booked yet. With
+    cap 1 no further entry may be submitted."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _Held(PendingCancelRecordingAdapter):
+        async def get_positions(self):
+            return [{"symbol": "AAPL", "qty": 10.0}]
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _Held(
+        set(), pending_entry_order_types=frozenset({"stop", "limit"}), frame=_bars()
+    )
+    strategy = globals()[strategy_name]
+
+    sent = _run_with_db(tmp_path, adapter, deployment, strategy, isolated_db)
+
+    assert sent == [], f"second entry submitted on a cap-1 symbol already held: {sent}"
+
+
+def test_REVIEW_CONTROL_filled_unbooked_market_entry_blocks_second_entry(
+    isolated_db, tmp_path
+) -> None:
+    """Control: the same filled-but-unbooked shape for a plain MARKET entry row
+    is blocked by the #360 held-symbol rule — so the pending path lost it."""
+    from uuid import uuid4
+
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+
+    class _Held(PendingCancelRecordingAdapter):
+        async def get_positions(self):
+            return [{"symbol": "AAPL", "qty": 10.0}]
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    seed_live_deployments(database, [str(deployment.id)], account_id="acct-1")
+    sig = make_live_signal(
+        id=uuid4(), deployment_id=str(deployment.id), symbol="AAPL", action="buy",
+        theoretical_price=99.0, timestamp=BASE - timedelta(minutes=5),
+        metadata={"idempotency_key": uuid4().hex, "broker_order_id": "old-bo"},
+    )
+    sid, _ = database.save_live_signal(sig)
+    assert database.set_live_signal_broker_order_id(sid, "old-bo")
+    adapter = _Held(
+        set(), pending_entry_order_types=frozenset({"stop", "limit"}), frame=_bars()
+    )
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
+
+    assert sent == []

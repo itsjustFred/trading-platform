@@ -988,6 +988,36 @@ class InternalStrategyRunner:
             refs.add(order.broker_order_id)
         return refs
 
+    @staticmethod
+    def _superseded_pending_count(
+        resting: list[LivePendingEntryOrder],
+        *,
+        is_pending_entry: bool,
+        action: str,
+    ) -> int:
+        """How many counted resting pendings this signal's supersede retires.
+
+        Mirrors ``_retire_superseded_pending_entries``: a new pending entry
+        replaces every resting pending for the symbol; a market entry retires
+        only opposite-side ones. Only *unfilled* pendings are excluded — a
+        partially filled one's filled part is a real open position that
+        still counts, and its resting remainder was never the cap's concern.
+        ``action`` is the signal's ``buy``/``sell`` spelling, the same
+        domain ``LivePendingEntryOrder.action`` carries.
+        """
+        side = str(action or "").strip().lower()
+        count = 0
+        for order in resting:
+            if order.has_booked_fills:
+                continue
+            if (
+                not is_pending_entry
+                and str(order.action or "").strip().lower() == side
+            ):
+                continue
+            count += 1
+        return count
+
     async def _cancel_pending_refs(
         self,
         adapter: BaseLiveAdapter,
@@ -1039,6 +1069,7 @@ class InternalStrategyRunner:
         *,
         moment: datetime,
         bar_seconds: int,
+        orders: list[LivePendingEntryOrder],
     ) -> None:
         """Cancel this deployment's resting pending entries past expiry (#527).
 
@@ -1050,10 +1081,9 @@ class InternalStrategyRunner:
         depends on the feed's history length (#527 review). Rows persisted
         before the absolute stamp existed still carry only the bar-count
         bounds; their expiry is computed the same way from ``bar_open``.
+        ``orders`` is the caller's ``_pending_entry_orders`` snapshot — the
+        same list the open-entry cap subtracts superseded pendings from.
         """
-        orders = await self._pending_entry_orders(adapter, deployment, symbol)
-        if not orders:
-            return
         now = pd.Timestamp(moment)
         expired_refs: set[str] = set()
         for order in orders:
@@ -1545,8 +1575,19 @@ class InternalStrategyRunner:
         # This is also the startup/resume reconcile: the first pass after a
         # restart cancels every pending already past its absolute expiry
         # before any new signal is evaluated.
+        # One snapshot serves expiry, the open-entry cap's supersede
+        # exclusion and (via the pre-submit hook's own fresh read) the
+        # cancel itself — no extra broker round-trip per pass.
+        resting_pendings = await self._pending_entry_orders(
+            adapter, deployment, symbol
+        )
         await self._expire_pending_entries(
-            adapter, deployment, symbol, moment=moment, bar_seconds=bar_seconds
+            adapter,
+            deployment,
+            symbol,
+            moment=moment,
+            bar_seconds=bar_seconds,
+            orders=resting_pendings,
         )
         calendar = self._symbol_calendar(adapter, symbol)
         if calendar is None:
@@ -2085,6 +2126,22 @@ class InternalStrategyRunner:
                     fallback_stop = True
                 symbol_key = symbol.upper()
                 open_count = int(open_entries.get(symbol_key, 0))
+                # #562 review: pendings count toward the cap like any
+                # unfilled entry (#360 rules included), EXCEPT the working
+                # ones this signal's pre-submit supersede retires — counting
+                # those would refuse the cancel/replace the engine allows.
+                # Filled-but-unbooked pendings are not in ``resting_pendings``
+                # (not working) and keep counting.
+                superseded_pendings = (
+                    self._superseded_pending_count(
+                        resting_pendings,
+                        is_pending_entry=is_pending_entry,
+                        action="buy" if direction == "LONG" else "sell",
+                    )
+                    if open_count > 0
+                    else 0
+                )
+                open_count = max(0, open_count - superseded_pendings)
                 if open_count >= max_open_per_symbol:
                     # The deployment already holds the configured number of
                     # open entries on this symbol; the runner does not
@@ -2103,7 +2160,7 @@ class InternalStrategyRunner:
                         level="warning",
                     )
                     continue
-                total_open = sum(open_entries.values())
+                total_open = sum(open_entries.values()) - superseded_pendings
                 if total_open >= TRADE_ENGINE_MAX_POSITIONS:
                     self._report_once(
                         state_key[0],
