@@ -540,6 +540,7 @@ def _leased_run(
     patch_exit_ledger: bool = False,
     adapter_positions: list[dict[str, Any]] | None = None,
     decision=None,
+    pre_submit=None,
 ):
     adapter = _Adapter(
         positions=(
@@ -583,6 +584,7 @@ def _leased_run(
             live_signal,
             is_exit=is_exit,
             decision=decision,
+            pre_submit=pre_submit,
         )
     )
     return outcome, events, adapter
@@ -1624,3 +1626,67 @@ def test_gate_step_registry_covers_every_step_method() -> None:
     }
     assert methods == set(EntryGate._STEP_NAMES)
     assert len(EntryGate._STEP_NAMES) == len(set(EntryGate._STEP_NAMES))
+
+
+# ── #562 re-check 3: mutation survivors on the pending-entry path ────────────
+
+
+def test_gate_rejects_pending_entry_stale_quote(account) -> None:
+    """A resting level still needs a LIVE feed: a stale broker quote refuses
+    the pending entry exactly like it refuses a market entry — otherwise the
+    order rests against a dead feed."""
+    deployment = _deployment()
+    adapter = _Adapter(quote=_stale_quote())
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment)
+
+    decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
+
+    assert isinstance(decision, Reject)
+    assert decision.reason == "entry_deviation"
+    assert isinstance(decision.exc, ValueError)
+    assert "stale" in str(decision.exc)
+
+
+def test_leased_pre_submit_hook_refusal_submits_nothing(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """#527/#562: the runner's supersede hook returning ``False`` inside the
+    order-placement lock refuses the order — the lease is released, nothing
+    reaches the broker, and the resting pending it would have superseded
+    stays untouched."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    database.init_db()
+    deployment = _seed_deployment(database, status="ACTIVE")
+    live_signal = _entry_signal(deployment)
+
+    async def _refuse() -> bool:
+        return False
+
+    outcome, events, adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=live_signal,
+        is_exit=False,
+        pre_submit=_refuse,
+    )
+
+    assert outcome == "refused"
+    assert adapter.submitted == []
+    assert events == ["claimed", "released"]
+
+
+def test_direct_submit_refuses_pending_entry_metadata(account) -> None:
+    """``submit_order_with_risk`` has no pre-submit hook, so a pending-entry
+    signal routed there would submit while the pending it supersedes keeps
+    resting. The direct chokepoint refuses pending metadata outright — the
+    internal runner always takes the leased path that carries the hook."""
+    deployment = _deployment()
+    adapter = _Adapter()
+    adapter._pending_entry_order_types = frozenset({"stop", "limit"})
+    signal = _pending_entry_signal(deployment)
+
+    with pytest.raises(ValueError, match="pending"):
+        asyncio.run(daemon.submit_order_with_risk(adapter, deployment, signal))
+
+    assert adapter.submitted == []

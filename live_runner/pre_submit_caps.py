@@ -816,8 +816,17 @@ async def enforce_pre_submit_caps(
         figures["qty_before_clamp"] = clamp_data["qty_before_clamp"]
         figures["leverage_clamped"] = True
 
-    # Risk at the stop vs the deployment's configured per-trade risk.
-    risk_at_stop = qty_value * abs(entry_price - stop_loss) * pip
+    # Risk at the stop vs the deployment's configured per-trade risk. For a
+    # pending entry the fill price is the resting (tick-rounded) level, so
+    # the stop distance is measured from it — the same price basis the
+    # notional cap uses — not the unrounded ``entry_price`` sizing
+    # reference. Sub-tick either way; one basis keeps the claim honest.
+    risk_entry_price = (
+        pending_level
+        if pending_entry and pending_level is not None
+        else entry_price
+    )
+    risk_at_stop = qty_value * abs(risk_entry_price - stop_loss) * pip
     configured_risk = float(risk_config.max_risk_per_trade) * equity_value
     max_risk = caps.max_risk_multiple * configured_risk
     if risk_at_stop > max_risk:

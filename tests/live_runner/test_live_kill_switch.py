@@ -1813,3 +1813,51 @@ def test_an_admitted_mutation_gate_lets_the_whole_sweep_run() -> None:
         "cancel_orphaned_protections",
     ]
     assert report.swept == (ACCOUNT,)
+
+
+def test_entries_mode_sweeps_every_halted_account_from_a_generator(
+    isolated_db_sandbox, account
+) -> None:
+    """#562 review: ``deployments`` may arrive as a lazy iterable. The
+    per-account pending sweep must see EVERY halted account's deployments —
+    a generator consumed by the first account's sweep would leave the
+    second account's resting pendings live while its halt reports clean."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    other = "acc-halt-two"
+    _add_account(database, other)
+    deployment_a = _deployment(account)
+    deployment_b = _deployment(other)
+    signal_a = persist_pending_entry(
+        database, str(deployment_a.id), account_id=account, action="buy",
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        broker_order_id="bo-a",
+    )
+    signal_b = persist_pending_entry(
+        database, str(deployment_b.id), account_id=other, action="buy",
+        timestamp=datetime.now(timezone.utc) - timedelta(minutes=5),
+        broker_order_id="bo-b",
+    )
+    adapter_a = PendingCancelRecordingAdapter({signal_a, "bo-a"})
+    adapter_b = PendingCancelRecordingAdapter({signal_b, "bo-b"})
+
+    set_live_kill_switch(account, "entries", actor="operator")
+    set_live_kill_switch(other, "entries", actor="operator")
+
+    report = asyncio.run(
+        enforce_live_kill_switch(
+            {account: adapter_a, other: adapter_b},
+            [account, other],
+            state=read_kill_switch_state(),
+            deployments=(d for d in (deployment_a, deployment_b)),
+        )
+    )
+
+    assert adapter_a.cancelled == [{signal_a, "bo-a"}]
+    assert adapter_b.cancelled == [{signal_b, "bo-b"}], (
+        "second halted account's pendings were never swept — the "
+        "deployments iterable was consumed by the first account"
+    )
+    assert set(report.swept) == {account, other}

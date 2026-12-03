@@ -892,6 +892,10 @@ async def enforce_live_kill_switch(
         for account_id, reason in (unavailable_account_reasons or {}).items()
         if (reason_text := "" if reason is None else str(reason).strip())
     }
+    # ``deployments`` is iterated once per halted ENTRIES account below; a
+    # one-shot iterable (generator) would be exhausted by the first sweep
+    # and leave every later account's pendings resting. Materialize it once.
+    deployment_list = list(deployments) if deployments is not None else None
     if account_ids is None:
         candidates = set(resolved.halted_accounts()) | {str(key) for key in adapters}
     else:
@@ -955,7 +959,7 @@ async def enforce_live_kill_switch(
         ) -> bool:
             if mode is KillSwitchMode.ENTRIES:
                 return await _cancel_pending_entry_orders(
-                    account_id, adapter, deployments or ()
+                    account_id, adapter, deployment_list or ()
                 )
             return await _sweep_halted_account_with_order_lock(
                 account_id, adapter, mode, resolved

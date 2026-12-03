@@ -146,10 +146,12 @@ from live_runner.exit_signals import (
     exit_intent_metadata,
     is_exit_order,
 )
+from live_runner.kill_switch import sweep_pending_entry_cancels
 from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.pending_entries import (
     PendingEntrySpec,
     is_pending_entry_signal,
+    pending_cancel_targets_by_symbol,
     pending_entry_spec,
 )
 from live_runner.promotion import (
@@ -249,12 +251,16 @@ SubmitSignal = Callable[
 ]
 
 
-def _deployment_is_active_internal(deployment: LiveDeploymentConfig) -> bool:
-    if str(deployment.status or "").strip().upper() != "ACTIVE":
-        return False
+def _deployment_is_internal_source(deployment: LiveDeploymentConfig) -> bool:
     source_type = str(deployment.signal_source_type or "internal").strip().lower()
     source = str(deployment.signal_source or "internal").strip().lower()
     return source_type == "internal" and source == "internal"
+
+
+def _deployment_is_active_internal(deployment: LiveDeploymentConfig) -> bool:
+    if str(deployment.status or "").strip().upper() != "ACTIVE":
+        return False
+    return _deployment_is_internal_source(deployment)
 
 
 def _deployment_symbols(deployment: LiveDeploymentConfig) -> list[str]:
@@ -940,6 +946,8 @@ class InternalStrategyRunner:
         adapter: BaseLiveAdapter,
         deployment: LiveDeploymentConfig,
         symbol: str,
+        *,
+        working_ids: set[str] | None = None,
     ) -> list[LivePendingEntryOrder]:
         """This deployment's pending entries that may still rest at the broker.
 
@@ -952,6 +960,14 @@ class InternalStrategyRunner:
         one is a recorded per-order failure — while a row with no broker id
         is as likely a signal that never left the gate, and cancelling it
         every pass would be pure noise.
+
+        ``working_ids`` is the pass-level snapshot ``run_once`` already
+        fetched for the open-entry count: passing it keeps the cap's
+        supersede subtraction and the count on ONE broker read (a second
+        read could fail and fall back to dead rows the count never saw),
+        and it is what the expiry sweep and cap share per pass. ``None``
+        (entries disabled, or the hook's deliberately fresh read) fetches
+        the working list itself.
         """
         deployment_id = str(deployment.id)
         try:
@@ -971,15 +987,72 @@ class InternalStrategyRunner:
             return []
         if not orders:
             return []
-        fetched = await self._working_order_ids(adapter, deployment)
-        if fetched is None:
-            return [order for order in orders if order.broker_order_id]
-        working = fetched
+        if working_ids is not None:
+            working = working_ids
+        else:
+            fetched = await self._working_order_ids(adapter, deployment)
+            if fetched is None:
+                return [order for order in orders if order.broker_order_id]
+            working = fetched
         return [
             order
             for order in orders
             if {order.signal_id, order.broker_order_id} & working
         ]
+
+    async def _sweep_paused_pending_entries(
+        self,
+        adapter: BaseLiveAdapter,
+        deployment: LiveDeploymentConfig,
+    ) -> None:
+        """Cancel a non-ACTIVE internal deployment's resting pending entries (#562 decision e).
+
+        A PAUSED deployment gets no exits from this runner, so a GTC pending
+        placed before the pause could fill later and open a position nothing
+        manages — pausing must retire the resting intent, not just stop new
+        signals. STOPPED deployments are left to the daemon's
+        cancel-and-flatten enforcement. The sweep reuses the kill-switch
+        cancel path so a partially failed cancel is retried next pass: the
+        working-order narrowing makes an already-cancelled pending a no-op.
+        """
+        deployment_id = str(deployment.id)
+        try:
+            orders = await asyncio.to_thread(
+                list_live_deployment_pending_entry_orders, deployment_id
+            )
+        except Exception as exc:  # except-kind: money-decision
+            self._report_once(
+                deployment_id,
+                "paused_pending_ledger",
+                "Paused deployment pending-entry ledger is unreadable; "
+                "resting pendings cannot be proven cancelled this pass",
+                deployment_id=deployment_id,
+                error=str(exc),
+            )
+            return
+        if not orders:
+            return
+        working = await self._working_order_ids(adapter, deployment)
+        by_symbol = pending_cancel_targets_by_symbol(orders, working)
+        if not by_symbol:
+            return
+        _attempted, clean = await sweep_pending_entry_cancels(
+            str(deployment.account_id),
+            adapter,
+            by_symbol,
+            deployment_id=deployment_id,
+        )
+        if not clean:
+            logger.error(
+                "Paused deployment pending-entry sweep left refs unsettled; "
+                "retrying next pass",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "symbols": sorted(by_symbol),
+                    }
+                },
+            )
 
     @staticmethod
     def _pending_order_refs(order: LivePendingEntryOrder) -> set[str]:
@@ -1565,6 +1638,7 @@ class InternalStrategyRunner:
         moment: datetime,
         open_entries: dict[str, int],
         max_open_per_symbol: int,
+        working_ids: set[str] | None = None,
         open_lots: dict[str, list[dict[str, Any]]] | None = None,
         hedged_book: bool = False,
     ) -> None:
@@ -1577,9 +1651,12 @@ class InternalStrategyRunner:
         # before any new signal is evaluated.
         # One snapshot serves expiry, the open-entry cap's supersede
         # exclusion and (via the pre-submit hook's own fresh read) the
-        # cancel itself — no extra broker round-trip per pass.
+        # cancel itself — no extra broker round-trip per pass. It is
+        # narrowed by the SAME pass-level working-order read the cap count
+        # used, so the supersede subtraction can only remove pendings the
+        # count actually included (#562 re-check).
         resting_pendings = await self._pending_entry_orders(
-            adapter, deployment, symbol
+            adapter, deployment, symbol, working_ids=working_ids
         )
         await self._expire_pending_entries(
             adapter,
@@ -2125,23 +2202,27 @@ class InternalStrategyRunner:
                     )
                     fallback_stop = True
                 symbol_key = symbol.upper()
-                open_count = int(open_entries.get(symbol_key, 0))
+                raw_open_count = int(open_entries.get(symbol_key, 0))
                 # #562 review: pendings count toward the cap like any
                 # unfilled entry (#360 rules included), EXCEPT the working
                 # ones this signal's pre-submit supersede retires — counting
                 # those would refuse the cancel/replace the engine allows.
-                # Filled-but-unbooked pendings are not in ``resting_pendings``
-                # (not working) and keep counting.
-                superseded_pendings = (
+                # ``resting_pendings`` is narrowed by the same pass-level
+                # working read the count used, so every row subtracted here
+                # was counted; a filled-but-unbooked pending is not working
+                # and keeps counting. The subtraction is clamped to this
+                # symbol's own count so it can never go negative — and the
+                # engine-wide total below subtracts exactly what the
+                # per-symbol clamp removed, never more.
+                superseded_pendings = min(
                     self._superseded_pending_count(
                         resting_pendings,
                         is_pending_entry=is_pending_entry,
                         action="buy" if direction == "LONG" else "sell",
-                    )
-                    if open_count > 0
-                    else 0
+                    ),
+                    raw_open_count,
                 )
-                open_count = max(0, open_count - superseded_pendings)
+                open_count = raw_open_count - superseded_pendings
                 if open_count >= max_open_per_symbol:
                     # The deployment already holds the configured number of
                     # open entries on this symbol; the runner does not
@@ -2160,7 +2241,9 @@ class InternalStrategyRunner:
                         level="warning",
                     )
                     continue
-                total_open = sum(open_entries.values()) - superseded_pendings
+                total_open = (
+                    sum(open_entries.values()) - (raw_open_count - open_count)
+                )
                 if total_open >= TRADE_ENGINE_MAX_POSITIONS:
                     self._report_once(
                         state_key[0],
@@ -2329,6 +2412,22 @@ class InternalStrategyRunner:
         symbol_coverage = _account_symbol_coverage(deployments)
         for deployment in deployments:
             if not _deployment_is_active_internal(deployment):
+                # #562 decision (e): a non-ACTIVE internal deployment's
+                # resting pendings are still live exposure — a PAUSED
+                # deployment gets no exits from this runner, so a GTC
+                # pending placed before the pause could fill later and
+                # open a position nothing manages. STOPPED deployments are
+                # covered by the daemon's cancel-and-flatten enforcement;
+                # every other non-ACTIVE internal status is swept here.
+                if (
+                    _deployment_is_internal_source(deployment)
+                    and str(deployment.status or "").strip().upper() != "STOPPED"
+                ):
+                    paused_adapter = adapters.get(str(deployment.account_id))
+                    if paused_adapter is not None:
+                        await self._sweep_paused_pending_entries(
+                            paused_adapter, deployment
+                        )
                 continue
             if not _internal_runner_opted_in(deployment):
                 # Maintainer decision (e): existing ACTIVE internal
@@ -2429,6 +2528,12 @@ class InternalStrategyRunner:
                     max_open_per_symbol = 0
             open_entries: dict[str, int] = {}
             open_lots: dict[str, list[dict[str, Any]]] | None = None
+            # The pass-level broker working-order snapshot the open-entry
+            # count is built from. ``None`` means it was never fetched (no
+            # unfilled refs, entries disabled, or the read failed), so the
+            # per-symbol pending read falls back to its own probe — the cap
+            # can only subtract pendings this same snapshot counted.
+            broker_working_ids: set[str] | None = None
             if max_open_per_symbol > 0:
                 try:
                     unfilled_refs = await asyncio.to_thread(
@@ -2462,6 +2567,7 @@ class InternalStrategyRunner:
                         max_open_per_symbol = 0
                     else:
                         working_ids = fetched
+                        broker_working_ids = fetched
                         if unfilled_refs - working_ids:
                             # Some unfilled entry is no longer working: it is
                             # either dead or filled-but-unbooked, and only
@@ -2572,6 +2678,7 @@ class InternalStrategyRunner:
                         moment=symbol_moment,
                         open_entries=open_entries,
                         max_open_per_symbol=max_open_per_symbol,
+                        working_ids=broker_working_ids,
                         open_lots=open_lots,
                         hedged_book=hedged_book,
                     )

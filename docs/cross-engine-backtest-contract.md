@@ -181,7 +181,10 @@ submits STOP/LIMIT parents with the same relative SL/TP distances (a
 wall-clock expiry rides `GOOD_TILL_DATE`/`expirationTimestamp`, a bar-count
 expiry stays a runner-side sweep), Alpaca submits LIMIT parents only — its
 bracket/OTO classes reject stop parents, so a stop entry would open
-unprotected and is refused loudly, and crypto stays refused under the #241
+unprotected and is refused loudly at the gate's capability check, before
+the crossed-stop market substitution can apply (an Alpaca stop pending is
+refused whether or not its level is already crossed), and crypto stays
+refused under the #241
 split. Lifecycle mirrors the engine: a new pending entry supersedes every
 resting pending for the symbol and a MARKET entry cancels only opposite-side
 pendings — the runner cancels the superseded refs BEFORE submitting the new

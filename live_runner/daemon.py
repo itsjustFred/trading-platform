@@ -131,6 +131,7 @@ from live_runner.loss_breaker import (
     set_accounts_env_file,
 )
 from live_runner.pending_entries import (
+    is_pending_entry_signal,
     pending_cancel_targets_by_symbol,
     pending_entry_spec,  # noqa: F401 - entry gate delegates via daemon attrs
 )
@@ -2315,6 +2316,16 @@ async def submit_order_with_risk(
     alternative is sending an order through connections that are being torn down,
     outside the drain that would have waited for it.
     """
+    # #562 review: a pending (resting stop/limit) entry is only safe on the
+    # leased path, whose ``pre_submit`` hook runs the supersede cancel after
+    # every upstream check. This direct chokepoint has no hook, so a pending
+    # signal routed here would submit while the pending it supersedes keeps
+    # resting — refuse loudly instead of silently sending it.
+    if is_pending_entry_signal(signal.metadata):
+        raise ValueError(
+            "pending-entry signals require the leased submission path "
+            "(pre-submit supersede); submit_order_with_risk refuses them"
+        )
     # Runtime init stays OFF this path (see ``prepare_order_with_risk``).
     async with _broker_mutation() as admitted:
         if not admitted:

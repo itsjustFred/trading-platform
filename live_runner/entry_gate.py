@@ -44,7 +44,7 @@ import asyncio
 import inspect
 import math
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from live_runner import daemon
@@ -144,10 +144,10 @@ class EntryGate:
         self._pending_market_substitution: dict[str, Any] | None = None
         self._quote_metadata: dict[str, Any] = {}
         # #527: ``_step_pending_entry`` parses the spec once and remembers
-        # both it and the tick-rounded resting level; ``_step_entry_deviation``
-        # reuses them so the quote record persists the level actually sent.
+        # it with the tick-rounded resting level settled in; the deviation
+        # step reuses it so the quote record persists the level actually
+        # sent — one source of truth, no stale unrounded copy.
         self._pending_spec: PendingEntrySpec | None = None
-        self._pending_level: float | None = None
 
     # ── check(): the pre_broker phase ────────────────────────────────────────
     #
@@ -503,7 +503,6 @@ class EntryGate:
         spec = daemon.pending_entry_spec(self._metadata)
         if spec is None:
             return
-        self._pending_spec = spec
         if not math.isclose(
             spec.level, float(self._entry_price), rel_tol=0.0, abs_tol=1e-9
         ):
@@ -532,9 +531,11 @@ class EntryGate:
             action=self.signal.action,
             level=spec.level,
         )
-        self._pending_level = rounded_level
         if rounded_level != spec.level:
             self._metadata[PENDING_ENTRY_LEVEL_KEY] = rounded_level
+        # The stored spec carries the rounded level: it is the single
+        # source of truth for the resting trigger downstream.
+        self._pending_spec = replace(spec, level=rounded_level)
 
     def _step_stop_loss_take_profit_guard(self) -> None:
         # Fail closed: sizing divides the risk budget by the stop distance,
@@ -569,8 +570,7 @@ class EntryGate:
             # the order will fill against is live. The quote record carries
             # the TICK-ROUNDED level ``_step_pending_entry`` settled on —
             # the one the adapter submits — not the strategy's raw level.
-            level = self._pending_level
-            assert level is not None  # set together with the spec
+            level = pending.level
             self._quote_metadata = await daemon._check_pending_entry_quote(
                 self.adapter,
                 self.deployment,

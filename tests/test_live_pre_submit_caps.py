@@ -1151,3 +1151,31 @@ def test_create_live_deployment_accepts_valid_cap_settings(isolated_db_sandbox):
 
     assert created.settings["pre_submit_max_qty"] == 10
     assert created.settings["pre_submit_symbol_caps"]["AAPL"]["pre_submit_max_qty"] == 4
+
+
+def test_pending_entry_risk_at_stop_uses_the_resting_level():
+    """#562 review: for a pending entry the fill price is the resting
+    ``pending_entry_level`` (tick-rounded), not the unrounded
+    ``entry_price`` the sizing reference keeps. The stop-risk distance must
+    be measured from the level the order actually fills at."""
+    deployment = _deployment()
+    broker = _Broker()
+    # entry_price 100 vs stop 95 -> distance 5; pending level 105 vs stop 95
+    # -> distance 10. qty 300 * 10 * pip 1.0 = 3000 > 2.0x * (0.01 *
+    # 100_000) = 2000 refuses only when the resting level is the basis.
+    signal = _signal(
+        deployment,
+        metadata={
+            "entry_price": 100.0,
+            "stop_loss": 95.0,
+            "take_profit": 110.0,
+            "pending_entry_order_type": "stop",
+            "pending_entry_level": 105.0,
+        },
+    )
+    with pytest.raises(PreSubmitCapViolation, match="stop_risk"):
+        _run(
+            enforce_pre_submit_caps(
+                broker, deployment, signal, qty=300.0, risk_config=_risk_config()
+            )
+        )

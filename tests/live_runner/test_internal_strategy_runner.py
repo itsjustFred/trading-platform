@@ -4464,3 +4464,178 @@ def test_REVIEW_CONTROL_filled_unbooked_market_entry_blocks_second_entry(
     sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
 
     assert sent == []
+
+
+# ── #562 re-check 3: the supersede subtraction may only remove pendings the
+#    pass-level count actually counted; PAUSED sweep; global-cap clamp ────
+
+
+@pytest.mark.parametrize("fail_call", [2, 3])
+def test_unprovable_second_working_read_does_not_over_subtract(
+    isolated_db, tmp_path, fail_call
+) -> None:
+    """Cap 1: a same-side BUY pending works (counted), and a dead SELL pending
+    row with a broker id lingers (not working, symbol flat -> not counted).
+    If the per-symbol working read fails after the pass-level read succeeded,
+    the fallback lists every broker-id row — the dead SELL must NOT be
+    subtracted from a count that never included it, or a market BUY passes
+    cap 1 while the same-side BUY pending keeps resting -> 2 lots."""
+    from tests.helpers.adapter import PendingCancelRecordingAdapter
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    live_id = persist_pending_entry(
+        database, str(deployment.id), account_id="acct-1", action="buy",
+        timestamp=BASE - timedelta(minutes=5), broker_order_id="live-bo",
+    )
+    persist_pending_entry(
+        database, str(deployment.id), account_id="acct-1", action="sell",
+        timestamp=BASE - timedelta(minutes=6), broker_order_id="dead-bo",
+    )
+
+    class _Flaky(PendingCancelRecordingAdapter):
+        calls = 0
+
+        async def working_order_ids(self):
+            type(self).calls += 1
+            if type(self).calls == fail_call:
+                raise RuntimeError("transient broker read failure")
+            return set(self.working)
+
+    adapter = _Flaky(
+        {live_id, "live-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+
+    sent = _run_with_db(tmp_path, adapter, deployment, _entry_strategy, isolated_db)
+
+    still_resting = "live-bo" in adapter.working
+    assert not (sent and still_resting), (
+        f"market BUY submitted (sent={len(sent)}, calls={_Flaky.calls}) on cap 1 "
+        f"while the same-side BUY pending still rests (cancelled={adapter.cancelled})"
+    )
+
+
+@pytest.mark.parametrize("strategy_name", ["_pending_entry_strategy", "_short_pending_strategy"])
+def test_partially_filled_superseded_pending_still_counts(
+    isolated_db, tmp_path, strategy_name
+) -> None:
+    """Cap 1: a BUY pending has 4 of 10 filled and its remainder still works.
+    A new pending (same or opposite side) supersedes the remainder, but the
+    filled 4 is a real open lot, so cap 1 must refuse the new entry."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    sid = persist_pending_entry(
+        database, str(deployment.id), account_id="acct-1", action="buy",
+        timestamp=BASE - timedelta(minutes=5), broker_order_id="part-bo",
+        requested_qty=10.0, filled_qty=4.0,
+    )
+
+    class _Held(type(_broker_resting_adapter(set()))):
+        async def get_positions(self):
+            return [{"symbol": "AAPL", "qty": 4.0}]
+
+    adapter = _Held(
+        {sid, "part-bo"},
+        pending_entry_order_types=frozenset({"stop", "limit"}),
+        frame=_bars(),
+    )
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, globals()[strategy_name], isolated_db
+    )
+
+    assert sent == [], f"new entry submitted over a partially filled lot: {sent}"
+
+
+def _persist_filled_entry(
+    database,
+    deployment_id: str,
+    *,
+    symbol: str,
+    action: str = "buy",
+    qty: float = 1.0,
+) -> str:
+    """A persisted, fully filled plain entry row (a real open lot)."""
+    from uuid import UUID
+
+    from shared.models import LiveExecution
+    from tests.builders import make_live_signal
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, [deployment_id], account_id="acct-1")
+    timestamp = BASE - timedelta(minutes=10)
+    sig = make_live_signal(
+        id=uuid.uuid4(),
+        deployment_id=deployment_id,
+        symbol=symbol,
+        action=action,  # type: ignore[arg-type]
+        theoretical_price=99.0,
+        timestamp=timestamp,
+        metadata={
+            "idempotency_key": uuid.uuid4().hex,
+            "broker_order_id": f"bo-{symbol}",
+        },
+    )
+    signal_id, created = database.save_live_signal(sig)
+    assert created
+    database.save_live_execution(
+        LiveExecution(
+            signal_id=UUID(signal_id),
+            actual_price=99.0,
+            filled_qty=qty,
+            commission=0.0,
+            timestamp=timestamp + timedelta(minutes=1),
+            broker_order_id=f"bo-{symbol}",
+        )
+    )
+    return signal_id
+
+
+def test_superseded_pending_frees_engine_position_cap(isolated_db, tmp_path) -> None:
+    """The supersede subtraction applies to ``TRADE_ENGINE_MAX_POSITIONS``
+    too: four filled lots on other symbols plus this symbol's one working
+    pending make 5 — the engine cap. The pending this signal supersedes
+    frees its slot, so the replacement may submit."""
+    database, _engine, _dir = isolated_db
+    symbols = ["AAPL", "MSFT", "GOOG", "AMZN", "META"]
+    deployment = _deployment(symbols=symbols)
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    for symbol in symbols[1:]:
+        _persist_filled_entry(database, str(deployment.id), symbol=symbol)
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert len(sent) == 1, (
+        f"supersede refused at the engine cap: sent={sent} "
+        f"(cancelled={adapter.cancelled})"
+    )
+    assert sent[0].symbol == "AAPL"
+
+
+def test_PAUSED_deployment_resting_pendings_are_cancelled(
+    isolated_db, tmp_path
+) -> None:
+    """#562 decision (e): a PAUSED deployment's resting GTC pending is still
+    live exposure the runner will never exit — every pass sweeps and cancels
+    it, so a pause cannot leave an unmanaged order to fill later."""
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled == [{old_id, "old-bo"}], (
+        f"PAUSED deployment's resting pending not swept: cancelled={adapter.cancelled}"
+    )
+    assert sent == []
