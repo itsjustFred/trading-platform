@@ -1,0 +1,110 @@
+name: ohlcv-data-tests
+
+# Dataset-backed tests that `TP_TEST_OHLCV_DIR` gates (#289, #474): the job
+# syncs only the OHLCV files those tests need from the `tp-ohlcv` R2 mirror
+# and runs them against the synced copy. The repository is public, so the
+# data is never uploaded as an artifact — every job that needs it syncs it
+# itself (#470).
+#
+# Secrets live in the `cloudflare_r2` GitHub environment, which only
+# trusted same-repository runs can use: fork pull requests and Dependabot
+# runs get no secrets, so the data job is skipped there (a skip is not a
+# pass) and the notice job says so.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ohlcv-data-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  notice:
+    name: OHLCV sync skip notice
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.pull_request.head.repo.full_name != github.repository ||
+       github.actor == 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report the skip
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "$IS_FORK" = "true" ]; then
+            reason="fork pull request"
+          else
+            reason="Dependabot run"
+          fi
+          echo "::notice::${reason}: the R2-backed OHLCV tests are skipped because ${reason} cannot read the cloudflare_r2 environment secrets. A skip is not a pass — the dataset-gated tests remain uncovered for this PR."
+          {
+            echo "### OHLCV data tests: skipped"
+            echo ""
+            echo "Reason: ${reason} cannot read the \`cloudflare_r2\` environment secrets, so the R2 sync did not run. **A skip is not a pass** — the dataset-gated tests remain uncovered for this PR."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  data-tests:
+    name: OHLCV data tests
+    if: >-
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Composite actions cannot select an environment; the calling job must,
+    # so the R2_* secrets resolve for ./.github/actions/fetch-ohlcv.
+    environment: cloudflare_r2
+    env:
+      OHLCV_DATA_DIR: ${{ github.workspace }}/.cache/ohlcv-data
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.10.4"
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
+      - name: Sync pinned OHLCV windows from R2
+        id: ohlcv
+        uses: ./.github/actions/fetch-ohlcv
+        with:
+          symbols: XAUUSD
+          timeframes: 1h
+          dest: ${{ env.OHLCV_DATA_DIR }}
+          r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          r2-endpoint: ${{ secrets.R2_ENDPOINT }}
+      - name: Strategy tests on the synced dataset
+        env:
+          # TP_TEST_OHLCV_DIR names the OHLCV *store root* (the directory
+          # holding <source>/), i.e. <data-root>/ohlcv — the dataset gate
+          # and the engine-smoke test both resolve it that way.
+          TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
+        run: >-
+          uv run --no-sync --no-build pytest -q -p no:cacheprovider
+          tests/strategies --junitxml=ohlcv-strategy-junit.xml
+      - name: Real-data engine smoke test
+        env:
+          TP_TEST_OHLCV_DIR: ${{ steps.ohlcv.outputs.data-root }}/ohlcv
+        run: >-
+          uv run --no-sync --no-build pytest -q -p no:cacheprovider
+          --junitxml=ohlcv-smoke-junit.xml
+          tests/test_trade_engine.py::test_example_sma_native_smoke_on_local_data
+      - name: Skip report
+        # Same visibility contract as ci.yml: dataset-gate skips are
+        # reported, and a money-path skip outside the allowed gates fails.
+        # The smoke test's JUnit feeds the same gate — tests.test_trade_engine
+        # is money-path, so a silent skip there must fail loudly.
+        run: >-
+          uv run --no-sync --no-build python scripts/ci/skip_report.py
+          ohlcv-strategy-junit.xml ohlcv-smoke-junit.xml
