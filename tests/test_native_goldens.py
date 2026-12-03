@@ -156,11 +156,23 @@ def test_regenerate_write_requires_a_reason(
     assert golden_path.read_text(encoding="utf-8") == before
 
 
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch, day: str) -> None:
+    frozen = datetime.fromisoformat(day).replace(tzinfo=timezone.utc)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return frozen if tz is None else frozen.astimezone(tz)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gen, "datetime", _Clock)
+
+
 def test_regenerate_write_records_reason_in_golden(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     golden_path = _stage_fake_golden(tmp_path)
     _stub_regenerate_io(monkeypatch, tmp_path)
+    _freeze_clock(monkeypatch, "2026-01-02")
     assert (
         gen.regenerate(
             data_root=tmp_path,
@@ -170,12 +182,14 @@ def test_regenerate_write_records_reason_in_golden(
         == 0
     )
     payload = json.loads(golden_path.read_text(encoding="utf-8"))
-    today = datetime.now(timezone.utc).date().isoformat()
     assert payload["regenerated"] == {
         "reason": "re-baseline after engine fix",
-        "date": today,
+        "date": "2026-01-02",
     }
-    # Re-running with the same reason is a no-op: the stamp is stable.
+    stamped = golden_path.read_text(encoding="utf-8")
+    # Re-running with the same reason on a later day is still a byte-level
+    # no-op: the stamp keeps the original date.
+    _freeze_clock(monkeypatch, "2026-01-09")
     assert (
         gen.regenerate(
             data_root=tmp_path,
@@ -184,6 +198,21 @@ def test_regenerate_write_records_reason_in_golden(
         )
         == 0
     )
+    assert golden_path.read_text(encoding="utf-8") == stamped
+    # A different reason re-stamps with the current date.
+    assert (
+        gen.regenerate(
+            data_root=tmp_path,
+            check=False,
+            reason="re-baseline after data fix",
+        )
+        == 0
+    )
+    payload = json.loads(golden_path.read_text(encoding="utf-8"))
+    assert payload["regenerated"] == {
+        "reason": "re-baseline after data fix",
+        "date": "2026-01-09",
+    }
 
 
 def test_regenerate_check_needs_no_reason(

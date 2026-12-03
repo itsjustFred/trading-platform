@@ -317,13 +317,23 @@ def regenerate(
         new_payload = build_golden_payload(
             path, data_root, strategies_dir=strategies_dir
         )
+        old_text = path.read_text(encoding="utf-8")
         if not check:
+            previous = json.loads(old_text).get("regenerated")
+            previous = previous if isinstance(previous, dict) else {}
+            keep_date = (
+                previous.get("reason") == reason
+                and isinstance(previous.get("date"), str)
+            )
             new_payload["regenerated"] = {
                 "reason": reason,
-                "date": datetime.now(timezone.utc).date().isoformat(),
+                "date": (
+                    str(previous["date"])
+                    if keep_date
+                    else datetime.now(timezone.utc).date().isoformat()
+                ),
             }
         new_text = canonical_golden_text(new_payload)
-        old_text = path.read_text(encoding="utf-8")
         if old_text == new_text:
             continue
         if check:
