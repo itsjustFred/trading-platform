@@ -282,10 +282,12 @@ def _write_sizing_strategy(tmp_path: Path, parameters: dict) -> Path:
         ({}, 0.01),
         ({"fixed_risk_amount": 500.0}, None),
         ({"Fixed_Risk_Amount": 500.0}, None),
-        ({"risk_per_trade_pct": 0.02}, None),
+        ({"fixed_risk_amount": 0.0}, 0.01),
+        ({"fixed_risk_amount": "0"}, 0.01),
+        ({"risk_per_trade_pct": 0.02}, 0.01),
     ],
 )
-def test_regenerate_sizing_fallback_only_when_strategy_declares_none(
+def test_regenerate_sizing_fallback_only_when_engine_declares_none(
     monkeypatch, tmp_path, parameters, expected_risk_pct
 ):
     from scripts import regenerate_backtests as script
@@ -317,6 +319,74 @@ def test_regenerate_sizing_fallback_only_when_strategy_declares_none(
         )
 
     assert captured["request"].risk_per_trade_pct == expected_risk_pct
+
+
+def test_regenerate_sizing_fallback_ignores_pynecore_fixed_risk(
+    monkeypatch, tmp_path
+):
+    """pynecore reads only config.risk_per_trade_pct; parameter sizing is native-only."""
+    from scripts import regenerate_backtests as script
+
+    strategy_path = _write_sizing_strategy(tmp_path, {"fixed_risk_amount": 500.0})
+    captured = {}
+
+    def fake_build_backtest_config(request, *, engine=None):
+        captured["request"] = request
+        raise script.BacktestRunError("captured request")
+
+    monkeypatch.setattr(script, "get_engine", lambda _name: object())
+    monkeypatch.setattr(script, "build_backtest_config", fake_build_backtest_config)
+
+    entry = {
+        "engine": "pynecore",
+        "strategy": "sized_demo",
+        "symbol": "EURUSD",
+        "timeframe": "1h",
+        "start": "2024-01-01",
+        "end": "2024-01-31",
+    }
+    with pytest.raises(script.BacktestRunError, match="captured request"):
+        script._run_strategy(
+            entry,
+            strategy_path,
+            data_dir=tmp_path,
+            backtests_dir=tmp_path / "backtests",
+        )
+
+    assert captured["request"].risk_per_trade_pct == 0.01
+
+
+def test_restore_backups_resolves_db_from_requested_data_dir(
+    isolated_db, monkeypatch, tmp_path
+):
+    """Restore must target the requested data dir's DB, not the cached engine's."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    script._dump_sqlite_backup(script._existing_db_path(), backup_dir)
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    sqlite_restored, json_restored = script.restore_backups(
+        backup_dir, data_dir=other_dir
+    )
+
+    assert (sqlite_restored, json_restored) == (1, 1)
+    restored_db = other_dir / "backtests.db"
+    assert restored_db.exists()
+    with sqlite3.connect(restored_db) as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
+    assert (other_dir / "backtests" / "bt-seed.trades.json").exists()
+    # The live engine DB is untouched by a restore aimed at another data dir.
+    with sqlite3.connect(script._existing_db_path()) as connection:
+        assert connection.execute("SELECT id FROM backtests").fetchall() == [
+            ("bt-seed",)
+        ]
 
 
 def test_regenerate_dry_run_reports_plan_without_destroying(isolated_db, monkeypatch, tmp_path):
