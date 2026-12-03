@@ -447,7 +447,12 @@ class NativeAdapter(EngineAdapter):
         result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             pending_entry_fill_bar_fallback
         )
-        result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
-            broker_volume_refusals
-        )
+        # Published only when the rule is configured — same condition the
+        # per-symbol engines use — so rule-free runs keep byte-identical
+        # stats (golden fixtures pin that).
+        adapter_rules = getattr(config, "rules", None)
+        if getattr(adapter_rules, "broker_volume", None) is not None:
+            result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
+                broker_volume_refusals
+            )
         return result

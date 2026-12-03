@@ -597,8 +597,11 @@ def test_run_job_without_rules_leaves_engine_rules_unset(
     ``None`` and nothing about sizing changes."""
     data_root, sha = store
     captured = _spy_on_native_run(monkeypatch)
-    run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
+    result = run_job(_spec(sha), tmp_path / "out", data_dir=data_root)
     assert captured["config"].rules is None
+    # Rule-free stats stay byte-identical: no refusals key is published.
+    stats = json.loads(result.stats_path.read_text(encoding="utf-8"))
+    assert "broker_volume_refusals" not in stats
 
 
 def test_run_job_signal_exit_fill_spec_field(store, tmp_path, monkeypatch):

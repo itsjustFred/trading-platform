@@ -3748,10 +3748,13 @@ class TradeEngine:
             self._pending_entry_fill_bar_fallbacks
         )
         # #431: entries the ``broker_volume`` rule refused (mode
-        # ``"refuse"``) — 0 when the rule is off or nothing was refused.
-        result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
-            self._broker_volume_refusals
-        )
+        # ``"refuse"``). Published only when the rule is configured so a
+        # rule-free run's stats stay byte-identical to before the field
+        # existed (golden fixtures pin that).
+        if self._broker_volume is not None:
+            result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
+                self._broker_volume_refusals
+            )
         return result
 
     def _resolve_two_sided_slippage(self, frame: pd.DataFrame) -> None:

@@ -41,6 +41,21 @@ def _refusals(engine: TradeEngine) -> int:
     return engine._build_result().stats[BROKER_VOLUME_REFUSALS_KEY]
 
 
+def test_refusals_key_present_when_rule_configured():
+    # Even with zero refusals, a configured rule publishes the counter so
+    # results always report it under a ruled run.
+    engine = _engine(
+        {
+            "fixed_risk_amount": 50.0,
+            "tick_size": 0.01,
+            "tick_value": 1.0,
+            "cap_fixed_risk_by_leverage": False,
+        },
+        rules={"broker_volume": {"mode": "round_up"}},
+    )
+    assert _refusals(engine) == 0
+
+
 # ─── Instrument spec table ───────────────────────────────────────────────────
 
 
@@ -149,7 +164,9 @@ def test_no_rules_means_no_rule_resolution():
     engine = _engine({"fixed_risk_amount": 500.0})
     assert engine._broker_volume is None
     assert engine._broker_volume_refusals == 0
-    assert _refusals(engine) == 0
+    # The stat key is only published when the rule is configured, keeping
+    # rule-free stats byte-identical (golden fixtures pin that).
+    assert BROKER_VOLUME_REFUSALS_KEY not in engine._build_result().stats
 
 
 # ─── Refuse mode (live parity) ───────────────────────────────────────────────

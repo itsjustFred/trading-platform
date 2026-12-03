@@ -536,7 +536,8 @@ PENDING_ENTRY_STAT_KEYS = ("filled", "expired", "cancelled", "skipped")
 #: ``TradeEngine`` publishes the number of entries the ``broker_volume``
 #: rule refused (#431, ``rules.broker_volume.mode == "refuse"``) on
 #: ``result.stats``; ``NativeAdapter`` sums it across symbols like the
-#: pending-entry counters. Always present, 0 when the rule is off.
+#: pending-entry counters. Present only when a ``broker_volume`` rule is
+#: configured, so rule-free runs keep byte-identical stats.
 BROKER_VOLUME_REFUSALS_KEY = "broker_volume_refusals"
 
 
