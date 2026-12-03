@@ -459,7 +459,9 @@ def test_daemon_quarantines_deployment_when_validator_raises_unexpectedly(
 ) -> None:
     """``validate_deployment`` failing with a non-ValueError must quarantine
     the row - not crash the whole deployment sync, and not drop it either:
-    the row stays managed and only its entries are refused."""
+    the row stays managed and only its entries are refused. The reason and
+    the ERROR log mark it as an internal error, not a refused rule, so the
+    operator does not go edit deployment data that was never the fault."""
     from live_runner import daemon
 
     database, _engine, _data_dir = isolated_db_sandbox
@@ -472,10 +474,11 @@ def test_daemon_quarantines_deployment_when_validator_raises_unexpectedly(
     monkeypatch.setattr(daemon, "validate_deployment", _boom)
     loaded_ids, errors, quarantine = _daemon_load(monkeypatch, deployment)
     assert str(deployment.id) in loaded_ids
-    assert "processor factory exploded" in quarantine.get(
-        str(deployment.id), ""
-    )
-    assert any("processor factory exploded" in text for text in errors)
+    reason = quarantine.get(str(deployment.id), "")
+    assert "internal validation error" in reason
+    assert "RuntimeError" in reason
+    assert "processor factory exploded" in reason
+    assert any("unexpected error" in text for text in errors)
 
 
 def test_daemon_loads_retired_discord_row_past_the_full_validator(

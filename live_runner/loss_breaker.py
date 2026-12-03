@@ -307,7 +307,8 @@ def deployment_loss_breaker_limits(
     afterwards are the target's.
     """
     account_limits = account_loss_breaker_limits(
-        account_id or deployment.account_id, env_values=env_values
+        account_id if account_id is not None else deployment.account_id,
+        env_values=env_values,
     )
     settings = deployment.settings or {}
     enabled = account_limits.enabled

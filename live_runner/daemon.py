@@ -4699,7 +4699,33 @@ async def _load_db_accounts_and_deployments(
             # enforcement, exits, breaker scopes and reconciliation - the
             # pre-G05 daemon managed every stored row. Entries are refused by
             # ``deployment_entry_quarantine_reason`` in the entry gate.
-            quarantined[str(deployment.id)] = str(exc) or type(exc).__name__
+            if isinstance(exc, ValueError):
+                # A refused rule: the reason IS the validation message.
+                reason = str(exc) or type(exc).__name__
+            else:
+                # A defect in the validator or its inputs is not a config
+                # refusal. Quarantine fail-closed all the same, but attribute
+                # it separately so the operator does not read a code bug as
+                # "invalid deployment data" and go edit the wrong thing.
+                logger.error(
+                    "validate_deployment raised an unexpected error for "
+                    "stored live deployment %s; quarantining its entries "
+                    "anyway",
+                    deployment.id,
+                    exc_info=True,
+                    extra={
+                        "data": {
+                            "alert": "deployment_validation_internal_error",
+                            "deployment_id": str(deployment.id),
+                            "account_id": deployment.account_id,
+                            "strategy_name": deployment.strategy_name,
+                        }
+                    },
+                )
+                reason = (
+                    f"internal validation error ({type(exc).__name__}): {exc}"
+                )
+            quarantined[str(deployment.id)] = reason
             continue
     # Rebuild the quarantine registry atomically on the runtime: no await
     # between the clear and the update, so the entry gate never reads a
