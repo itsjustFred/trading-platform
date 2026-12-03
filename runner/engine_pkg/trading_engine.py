@@ -57,7 +57,12 @@ from runner.engines.contract import (
     resolve_same_bar_exit,
     usable_exit_price,
 )
-from runner.engines.rules import BrokerVolumeGrid, instrument_volume_spec
+from runner.engines.rules import (
+    BrokerVolumeGrid,
+    BrokerVolumeRule,
+    InstrumentVolumeSpec,
+    instrument_volume_spec,
+)
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
 from shared.lot_grid import floor_qty_to_step
@@ -152,7 +157,7 @@ def _declared_pip_value(parameters: dict[str, Any]) -> float | None:
         return None
     try:
         denominator = float(tick_size)
-        if denominator == 0.0:
+        if not denominator:
             return None
         return float(tick_value) / denominator
     except (TypeError, ValueError, OverflowError):
@@ -948,48 +953,150 @@ class TradeEngine:
             spec_lots_only = True
         sources: list[str] = []
         field_sources: dict[str, str] = {}
-
-        def _resolve(
-            override: float | None,
-            spec_value: float | None,
-            param_name: str,
-            field_name: str,
-        ) -> float:
-            if override is not None:
-                sources.append(f"{field_name}=override")
-                field_sources[field_name] = "override"
-                return float(override)
-            if spec_value is not None:
-                if params.get(param_name) is not None:
-                    # The spec outranks the strategy's own declared grid —
-                    # surface it: a silent shadow would size the run on a
-                    # grid the strategy's broker does not use.
-                    logger.warning(
-                        "rules.broker_volume: the MT5 spec table overrides "
-                        "the strategy's declared %s=%.6g for %s",
-                        param_name,
-                        _sizing_value(param_name, params.get(param_name), 0.0),
-                        self.symbol,
-                    )
-                sources.append(f"{field_name}=spec")
-                field_sources[field_name] = "spec"
-                return float(spec_value)
-            sources.append(f"{field_name}=param:{param_name}")
-            field_sources[field_name] = f"param:{param_name}"
-            return _sizing_value(param_name, params.get(param_name), 0.0)
-
-        min_volume = _resolve(
-            rule.min_volume,
-            spec.min_volume if spec is not None else None,
-            "min_lot",
-            "min_volume",
+        min_volume, volume_step = self._broker_volume_fields(
+            rule, params, spec, sources, field_sources
         )
-        volume_step = _resolve(
-            rule.volume_step,
-            spec.volume_step if spec is not None else None,
-            "lot_step",
-            "volume_step",
+        self._validate_broker_volume_grid(
+            rule,
+            min_volume,
+            volume_step,
+            spec_lots_only=spec_lots_only,
+            params=params,
         )
+        # Provenance is part of the contract: two ruled runs must be
+        # comparable, so the resolved grid and where each field came from
+        # is logged for every ruled engine.
+        logger.info(
+            "rules.broker_volume resolved for %s: mode=%s min_volume=%.6g "
+            "volume_step=%.6g (%s)",
+            self.symbol,
+            rule.mode,
+            min_volume,
+            volume_step,
+            ", ".join(sources),
+        )
+        grid = BrokerVolumeGrid(
+            mode=rule.mode,
+            min_volume=min_volume,
+            volume_step=volume_step,
+            sources=field_sources,
+        )
+        # The pct-sizing path works in base units (``pip_value = 1.0``)
+        # while the fixed-risk branch works in the declared tick
+        # convention — ``pip_value`` base units per grid unit. The rule
+        # grid is denominated in the fixed-risk unit, so the pct path
+        # applies the ``pip_value``-converted copy; with no declared pair
+        # (or the 1.0/1.0 units bridge) the factor is 1 and both grids
+        # coincide.
+        conv = (
+            pip_value
+            if pip_value is not None
+            and math.isfinite(pip_value)
+            and pip_value > 0
+            else 1.0
+        )
+        self._broker_volume_units = (
+            BrokerVolumeGrid(
+                mode=grid.mode,
+                min_volume=grid.min_volume * conv,
+                volume_step=grid.volume_step * conv,
+                sources=dict(grid.sources),
+            )
+            if not math.isclose(conv, 1.0, rel_tol=1e-12, abs_tol=1e-12)
+            else grid
+        )
+        return grid
+
+    def _broker_volume_fields(
+        self,
+        rule: BrokerVolumeRule,
+        params: dict[str, Any],
+        spec: InstrumentVolumeSpec | None,
+        sources: list[str],
+        field_sources: dict[str, str],
+    ) -> tuple[float, float]:
+        """Resolve ``(min_volume, volume_step)`` for ``rule`` (#431).
+
+        Per field the precedence is rule override -> symbol-typical
+        instrument spec -> the strategy's ``min_lot``/``lot_step`` sizing
+        parameter (the last only reached for symbols no spec covers);
+        ``spec`` arrives already suppressed when the run is not
+        lot-denominated. Provenance is appended to ``sources`` and
+        recorded per field in ``field_sources``.
+        """
+        values: list[float] = []
+        for field_name, override, spec_value, param_name in (
+            (
+                "min_volume",
+                rule.min_volume,
+                spec.min_volume if spec is not None else None,
+                "min_lot",
+            ),
+            (
+                "volume_step",
+                rule.volume_step,
+                spec.volume_step if spec is not None else None,
+                "lot_step",
+            ),
+        ):
+            values.append(
+                self._broker_volume_field(
+                    override=override,
+                    spec_value=spec_value,
+                    param_name=param_name,
+                    field_name=field_name,
+                    params=params,
+                    sources=sources,
+                    field_sources=field_sources,
+                )
+            )
+        return values[0], values[1]
+
+    def _broker_volume_field(
+        self,
+        *,
+        override: float | None,
+        spec_value: float | None,
+        param_name: str,
+        field_name: str,
+        params: dict[str, Any],
+        sources: list[str],
+        field_sources: dict[str, str],
+    ) -> float:
+        """One ``broker_volume`` grid field under the precedence chain."""
+        if override is not None:
+            sources.append(f"{field_name}=override")
+            field_sources[field_name] = "override"
+            return float(override)
+        if spec_value is not None:
+            if params.get(param_name) is not None:
+                # The spec outranks the strategy's own declared grid —
+                # surface it: a silent shadow would size the run on a
+                # grid the strategy's broker does not use.
+                logger.warning(
+                    "rules.broker_volume: the MT5 spec table overrides "
+                    "the strategy's declared %s=%.6g for %s",
+                    param_name,
+                    _sizing_value(param_name, params.get(param_name), 0.0),
+                    self.symbol,
+                )
+            sources.append(f"{field_name}=spec")
+            field_sources[field_name] = "spec"
+            return float(spec_value)
+        sources.append(f"{field_name}=param:{param_name}")
+        field_sources[field_name] = f"param:{param_name}"
+        return _sizing_value(param_name, params.get(param_name), 0.0)
+
+    def _validate_broker_volume_grid(
+        self,
+        rule: BrokerVolumeRule,
+        min_volume: float,
+        volume_step: float,
+        *,
+        spec_lots_only: bool,
+        params: dict[str, Any],
+    ) -> None:
+        """Fail-closed checks on a resolved ``broker_volume`` grid (#431)."""
         if min_volume <= 0 or volume_step <= 0:
             hint = (
                 "set min_volume/volume_step on the rule or the strategy's "
@@ -1028,18 +1135,6 @@ class TradeEngine:
                     f"for {self.symbol!r}: got min_volume={min_volume}, "
                     f"volume_step={volume_step}"
                 )
-        # Provenance is part of the contract: two ruled runs must be
-        # comparable, so the resolved grid and where each field came from
-        # is logged for every ruled engine.
-        logger.info(
-            "rules.broker_volume resolved for %s: mode=%s min_volume=%.6g "
-            "volume_step=%.6g (%s)",
-            self.symbol,
-            rule.mode,
-            min_volume,
-            volume_step,
-            ", ".join(sources),
-        )
         # A strategy ``max_lot`` below the broker step floors to 0 on the
         # rule's grid on the fixed-risk path, which zeroes every sized
         # entry there — warn at resolution rather than let the
@@ -1055,37 +1150,6 @@ class TradeEngine:
                 volume_step,
                 self.symbol,
             )
-        grid = BrokerVolumeGrid(
-            mode=rule.mode,
-            min_volume=min_volume,
-            volume_step=volume_step,
-            sources=field_sources,
-        )
-        # The pct-sizing path works in base units (``pip_value = 1.0``)
-        # while the fixed-risk branch works in the declared tick
-        # convention — ``pip_value`` base units per grid unit. The rule
-        # grid is denominated in the fixed-risk unit, so the pct path
-        # applies the ``pip_value``-converted copy; with no declared pair
-        # (or the 1.0/1.0 units bridge) the factor is 1 and both grids
-        # coincide.
-        conv = (
-            pip_value
-            if pip_value is not None
-            and math.isfinite(pip_value)
-            and pip_value > 0
-            else 1.0
-        )
-        self._broker_volume_units = (
-            grid
-            if conv == 1.0
-            else BrokerVolumeGrid(
-                mode=grid.mode,
-                min_volume=grid.min_volume * conv,
-                volume_step=grid.volume_step * conv,
-                sources=dict(grid.sources),
-            )
-        )
-        return grid
 
     def _broker_volume_refuse(
         self, shares: float, direction: str, *, min_volume: float | None = None

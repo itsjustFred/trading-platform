@@ -193,8 +193,9 @@ def test_invalid_rules_mapping_is_rejected():
         {"unknown_rule": {}},
         {"broker_volume": {"min_volume": -1}},
     ):
+        request = _minimal_request(rules=bad)
         with pytest.raises(ValidationError):
-            build_engine_run(_minimal_request(rules=bad))
+            build_engine_run(request)
 
 
 def test_ruled_request_is_refused_on_an_engine_without_rule_support():
@@ -204,13 +205,9 @@ def test_ruled_request_is_refused_on_an_engine_without_rule_support():
     class _FrozenEngine:
         name = "pynecore"
 
+    request = _minimal_request(rules={"broker_volume": {"mode": "refuse"}})
     with pytest.raises(ValueError, match="does not apply backtest rules"):
-        build_backtest_config(
-            _minimal_request(
-                rules={"broker_volume": {"mode": "refuse"}}
-            ),
-            engine=_FrozenEngine(),  # type: ignore[arg-type]
-        )
+        build_backtest_config(request, engine=_FrozenEngine())  # type: ignore[arg-type]
 
 
 def test_configured_rule_the_engine_does_not_implement_is_refused():
@@ -224,13 +221,9 @@ def test_configured_rule_the_engine_does_not_implement_is_refused():
         supports_rules = True
         supported_rule_names: frozenset[str] = frozenset()
 
+    request = _minimal_request(rules={"broker_volume": {"mode": "refuse"}})
     with pytest.raises(ValueError, match="does not implement backtest rule"):
-        build_backtest_config(
-            _minimal_request(
-                rules={"broker_volume": {"mode": "refuse"}}
-            ),
-            engine=_PartialEngine(),  # type: ignore[arg-type]
-        )
+        build_backtest_config(request, engine=_PartialEngine())  # type: ignore[arg-type]
 
     # An empty rule set configures nothing and stays accepted.
     config = build_backtest_config(
