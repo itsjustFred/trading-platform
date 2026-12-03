@@ -940,6 +940,34 @@ def _floor_to_volume_step(volume: int, step_volume: int) -> int:
     return (int(volume) // step) * step
 
 
+def _entry_sl_tp_levels(
+    metadata: Mapping[str, Any] | None, signal: LiveSignal
+) -> tuple[float, float | None]:
+    """Resolve an entry's required SL/TP prices, refusing an unbounded entry.
+
+    One allowlist and one resolver for both levels (G19). Money parsing is
+    the only mode (maintainer decision 2026-11-29): a boolean level refuses
+    here instead of reaching the broker as the price 1.0, and a non-finite
+    or non-positive level is still refused in the caller's relative-distance
+    resolution, after this missing-level guard.
+    """
+    stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
+    take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
+    unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
+    if stop_loss is None or (take_profit is None and not unbounded_tp):
+        missing = [
+            name
+            for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit))
+            if value is None
+        ]
+        raise ValueError(
+            "Refusing to submit cTrader order without "
+            f"{' and '.join(missing)} (signal_id={signal.id}, "
+            f"symbol={signal.symbol}); opening an unbounded position is not allowed."
+        )
+    return stop_loss, take_profit
+
+
 def _broker_volume_to_qty(volume: float, volume_per_qty: float = QTY_VOLUME_SCALE) -> float:
     """Convert broker volume units into qty units (risk-engine units)."""
     return parse_money(volume) / float(volume_per_qty)
@@ -4503,25 +4531,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         else:
             request.timeInForce = self._ProtoOATimeInForce.GOOD_TILL_CANCEL
         request.clientOrderId = str(signal.id)
-        # One allowlist and one resolver for both levels (G19). Money parsing
-        # is the only mode (maintainer decision 2026-11-29): a boolean level
-        # refuses here instead of reaching the broker as the price 1.0, and a
-        # non-finite or non-positive level is still refused in
-        # _resolve_relative_sl_tp, after the missing-level guard below.
-        stop_loss = resolve_signal_level(metadata, SL_METADATA_KEYS).price
-        take_profit = resolve_signal_level(metadata, TP_METADATA_KEYS).price
-        unbounded_tp = take_profit is None and is_unbounded_tp(metadata)
-        if stop_loss is None or (take_profit is None and not unbounded_tp):
-            missing = [
-                name
-                for name, value in (("stop_loss", stop_loss), ("take_profit", take_profit))
-                if value is None
-            ]
-            raise ValueError(
-                "Refusing to submit cTrader order without "
-                f"{' and '.join(missing)} (signal_id={signal.id}, "
-                f"symbol={signal.symbol}); opening an unbounded position is not allowed."
-            )
+        stop_loss, take_profit = _entry_sl_tp_levels(metadata, signal)
         relative_stop, relative_take = self._resolve_relative_sl_tp(
             signal, stop_loss, take_profit
         )

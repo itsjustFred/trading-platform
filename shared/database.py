@@ -4708,6 +4708,35 @@ def _unfilled_entry_signal_rows(
     return signal_rows, filled_by_signal
 
 
+def _unfilled_entry_row_metadata(
+    signal_id: Any,
+    symbol: Any,
+    source: Any,
+    metadata: Any,
+    filled_by_signal: Mapping[str, float],
+) -> dict[str, Any] | None:
+    """Normalized metadata for an unfilled, non-close entry row, else ``None``.
+
+    The shared row filter behind
+    :func:`list_live_deployment_unfilled_entry_order_refs` and
+    :func:`list_live_deployment_pending_entry_orders`: the symbol must be
+    present, the row must not be exit-only or a broker-side close, and its
+    persisted fill quantity must be at most ``_EXIT_FILL_TOLERANCE``.
+    """
+    if not str(symbol or "").strip():
+        return None
+    metadata_dict = metadata if isinstance(metadata, dict) else {}
+    is_close = (
+        is_exit_only_signal_metadata(metadata_dict)
+        or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
+    )
+    if is_close:
+        return None
+    if filled_by_signal.get(str(signal_id), 0.0) > _EXIT_FILL_TOLERANCE:
+        return None
+    return metadata_dict
+
+
 def list_live_deployment_unfilled_entry_order_refs(
     deployment_id: str, symbol: str | None = None
 ) -> set[str]:
@@ -4730,17 +4759,13 @@ def list_live_deployment_unfilled_entry_order_refs(
     )
 
     refs: set[str] = set()
-    for signal_id, symbol, broker_order_id, _action, source, metadata in signal_rows:
-        if not str(symbol or "").strip():
-            continue
-        metadata_dict = metadata if isinstance(metadata, dict) else {}
-        is_close = (
-            is_exit_only_signal_metadata(metadata_dict)
-            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
-        )
-        if is_close:
-            continue
-        if filled_by_signal.get(str(signal_id), 0.0) > _EXIT_FILL_TOLERANCE:
+    for signal_id, _symbol, broker_order_id, _action, source, metadata in signal_rows:
+        if (
+            _unfilled_entry_row_metadata(
+                signal_id, _symbol, source, metadata, filled_by_signal
+            )
+            is None
+        ):
             continue
         refs.add(str(signal_id))
         if broker_order_id:
@@ -4786,16 +4811,10 @@ def list_live_deployment_pending_entry_orders(
 
     orders: list[LivePendingEntryOrder] = []
     for signal_id, row_symbol, broker_order_id, action, source, metadata in signal_rows:
-        if not str(row_symbol or "").strip():
-            continue
-        metadata_dict = metadata if isinstance(metadata, dict) else {}
-        is_close = (
-            is_exit_only_signal_metadata(metadata_dict)
-            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
+        metadata_dict = _unfilled_entry_row_metadata(
+            signal_id, row_symbol, source, metadata, filled_by_signal
         )
-        if is_close:
-            continue
-        if filled_by_signal.get(str(signal_id), 0.0) > _EXIT_FILL_TOLERANCE:
+        if metadata_dict is None:
             continue
         if metadata_dict.get("pending_entry_order_type") is None:
             continue
