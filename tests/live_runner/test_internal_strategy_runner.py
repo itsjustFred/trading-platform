@@ -3968,7 +3968,8 @@ def test_partially_filled_pending_remainder_is_still_expired(isolated_db) -> Non
     assert [p.signal_id for p in pending] == [signal_id], (
         f"remainder invisible to expiry/supersede (pending={pending}, exit refs={refs})"
     )
-    assert signal_id in refs and "bo-partial" in refs
+    assert signal_id in refs
+    assert "bo-partial" in refs
 
 
 def test_fully_filled_pending_is_not_listed(isolated_db) -> None:

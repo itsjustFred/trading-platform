@@ -43,6 +43,7 @@ from live_runner.account_order_lock import (
     account_order_placement,
 )
 from live_runner.base_adapter import BaseLiveAdapter
+from live_runner.pending_entries import pending_cancel_targets_by_symbol
 from live_runner.shutdown import BrokerMutationGate
 from shared.database import (
     KILL_SWITCH_GLOBAL_SCOPE,
@@ -671,19 +672,14 @@ async def _sweep_halted_account_with_order_lock(
         return False
 
 
-async def _cancel_pending_entry_orders(
+async def _list_halted_pending_entry_orders(
     account_id: str,
-    adapter: BaseLiveAdapter,
     deployments: Iterable[LiveDeploymentConfig],
-) -> bool:
-    """Cancel every persisted pending entry of the account's deployments (#527).
+) -> list[Any] | None:
+    """Every persisted pending entry of the account's deployments.
 
-    An ``entries``-mode halt refuses new entries at the gate but leaves
-    working orders alone — except pending entries, which ARE new exposure:
-    a resting stop/limit placed before the halt would otherwise keep live
-    risk the operator just switched off (review decision b). Each pending is
-    cancelled by name, narrowed by the broker's working-order list when it
-    is provable; ``True`` only when nothing outstanding remains.
+    ``None`` when the ledger cannot be read — the caller must keep the halt
+    due rather than pretend the sweep covered orders it never saw.
     """
     deployment_ids = [
         str(deployment.id)
@@ -699,7 +695,7 @@ async def _cancel_pending_entry_orders(
                 )
             )
         except Exception as exc:  # except-kind: money-decision
-            logger.error(
+            logger.exception(
                 "Kill switch cannot list pending entries for a halted "
                 "account's deployment; the halt stays due",
                 extra={
@@ -710,29 +706,16 @@ async def _cancel_pending_entry_orders(
                     }
                 },
             )
-            return False
-    if not orders:
-        return True
-    try:
-        working = {str(order_id) for order_id in await adapter.working_order_ids()}
-    except Exception:  # except-kind: money-decision
-        working = None
-    if working is not None:
-        targets = [
-            order
-            for order in orders
-            if {order.signal_id, order.broker_order_id} & working
-        ]
-    else:
-        # Unprovable working list: only rows that provably reached the
-        # broker are cancelled — a dead ref would fail every sweep.
-        targets = [order for order in orders if order.broker_order_id]
-    by_symbol: dict[str, set[str]] = {}
-    for order in targets:
-        refs = {order.signal_id}
-        if order.broker_order_id:
-            refs.add(order.broker_order_id)
-        by_symbol.setdefault(str(order.symbol).upper(), set()).update(refs)
+            return None
+    return orders
+
+
+async def _cancel_pending_entry_orders_by_symbol(
+    account_id: str,
+    adapter: BaseLiveAdapter,
+    by_symbol: dict[str, set[str]],
+) -> bool:
+    """Cancel the grouped pending refs under the account order lock."""
     try:
         async with account_order_placement(account_id):
             for symbol, refs in sorted(by_symbol.items()):
@@ -754,14 +737,14 @@ async def _cancel_pending_entry_orders(
                     )
                     return False
     except AccountOrderLockTimeoutError as exc:
-        logger.error(
+        logger.exception(
             "Kill-switch pending-entry cancel refused: the account's "
             "order-placement lock could not be acquired in time",
             extra={"data": {"account_id": account_id, "reason": str(exc)}},
         )
         return False
     except NotImplementedError as exc:
-        logger.error(
+        logger.exception(
             "Adapter cannot cancel named orders (%r); resting pending "
             "entries of the halted account may still fill",
             exc,
@@ -769,7 +752,7 @@ async def _cancel_pending_entry_orders(
         )
         return False
     except Exception as exc:  # except-kind: money-decision
-        logger.error(
+        logger.exception(
             "Failed to cancel pending entries of a halted account; "
             "retrying next tick (%r)",
             exc,
@@ -777,6 +760,35 @@ async def _cancel_pending_entry_orders(
         )
         return False
     return True
+
+
+async def _cancel_pending_entry_orders(
+    account_id: str,
+    adapter: BaseLiveAdapter,
+    deployments: Iterable[LiveDeploymentConfig],
+) -> bool:
+    """Cancel every persisted pending entry of the account's deployments (#527).
+
+    An ``entries``-mode halt refuses new entries at the gate but leaves
+    working orders alone — except pending entries, which ARE new exposure:
+    a resting stop/limit placed before the halt would otherwise keep live
+    risk the operator just switched off (review decision b). Each pending is
+    cancelled by name, narrowed by the broker's working-order list when it
+    is provable; ``True`` only when nothing outstanding remains.
+    """
+    orders = await _list_halted_pending_entry_orders(account_id, deployments)
+    if orders is None:
+        return False
+    if not orders:
+        return True
+    try:
+        working = {str(order_id) for order_id in await adapter.working_order_ids()}
+    except Exception:  # except-kind: money-decision
+        working = None
+    by_symbol = pending_cancel_targets_by_symbol(orders, working)
+    return await _cancel_pending_entry_orders_by_symbol(
+        account_id, adapter, by_symbol
+    )
 
 
 async def enforce_live_kill_switch(

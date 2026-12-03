@@ -37,6 +37,7 @@ together):
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping
@@ -181,3 +182,34 @@ def is_pending_entry_signal(metadata: Mapping[str, Any] | None) -> bool:
     still "pending" for routing purposes — the gate refuses it loudly.
     """
     return (metadata or {}).get(PENDING_ENTRY_ORDER_TYPE_KEY) is not None
+
+
+def pending_cancel_targets_by_symbol(
+    orders: Iterable[Any], working: set[str] | None
+) -> dict[str, set[str]]:
+    """Group a pending-entry listing into per-symbol cancel ref sets.
+
+    Shared by every sweep that retires resting pendings by name — the
+    kill-switch ``entries`` halt, the tripped-loss-breaker poll and the
+    runner's supersede/expiry paths (#527 review). ``working`` is the
+    broker's working-order id set when provable: an order is targeted only
+    when one of its refs (signal id — the broker's client order id — or
+    broker order id) is still working. ``working=None`` means the working
+    list is unprovable, so only rows that provably reached the broker are
+    targeted — a dead ref would fail every sweep.
+    """
+    if working is not None:
+        targets = [
+            order
+            for order in orders
+            if {str(order.signal_id), str(order.broker_order_id or "")} & working
+        ]
+    else:
+        targets = [order for order in orders if order.broker_order_id]
+    by_symbol: dict[str, set[str]] = {}
+    for order in targets:
+        refs = {str(order.signal_id)}
+        if order.broker_order_id:
+            refs.add(str(order.broker_order_id))
+        by_symbol.setdefault(str(order.symbol).upper(), set()).update(refs)
+    return by_symbol

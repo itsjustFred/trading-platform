@@ -128,6 +128,7 @@ from live_runner.loss_breaker import (
     set_accounts_env_file,
 )
 from live_runner.pending_entries import (
+    pending_cancel_targets_by_symbol,
     pending_entry_spec,  # noqa: F401 - entry gate delegates via daemon attrs
 )
 from live_runner.pre_submit_caps import (
@@ -1654,7 +1655,7 @@ async def prepare_exit_intent_order(
     reserved = 0.0
     sized_positions = sizing_positions
     effective_cap = abs(broker_qty)
-    if other_working and broker_qty != 0.0:
+    if other_working and broker_qty:
         reserved = _reserved_by_other_exits(
             other_working,
             close_action="sell" if broker_qty > 0 else "buy",
@@ -3706,6 +3707,109 @@ async def _poll_adapter_balance(
         )
 
 
+async def _breached_loss_breaker_scopes(account_id: str) -> set[str] | None:
+    """Scopes of ``account_id`` with a latched daily or drawdown breach.
+
+    ``None`` when the state cannot be read — callers must not guess.
+    """
+    try:
+        states = await asyncio.to_thread(list_live_loss_breaker_states, account_id)
+    except Exception as exc:  # except-kind: money-decision
+        logger.warning(
+            "Loss breaker states are unreadable; pending entries of a "
+            "possibly tripped scope cannot be retired this poll",
+            extra={"data": {"account_id": account_id, "error": str(exc)}},
+        )
+        return None
+    return {
+        str(record.scope)
+        for record in states
+        if record.daily_breached or record.drawdown_breached
+    }
+
+
+def _loss_breaker_tripped_deployments(
+    deployments: Iterable[LiveDeploymentConfig],
+    account_id: str,
+    breached: set[str],
+) -> list[LiveDeploymentConfig]:
+    """Deployments on ``account_id`` whose account or deployment scope breached."""
+    account_scope = account_loss_breaker_scope(account_id)
+    return [
+        deployment
+        for deployment in deployments
+        if str(getattr(deployment, "account_id", "") or "") == account_id
+        and (
+            account_scope in breached
+            or deployment_loss_breaker_scope(str(deployment.id)) in breached
+        )
+    ]
+
+
+async def _cancel_pending_entries_for_one_deployment(
+    account_id: str,
+    adapter: BaseLiveAdapter,
+    deployment_id: str,
+    working: set[str] | None,
+) -> bool:
+    """Cancel one tripped deployment's resting pendings; True when attempted."""
+    try:
+        orders = await asyncio.to_thread(
+            list_live_deployment_pending_entry_orders, deployment_id
+        )
+    except Exception as exc:  # except-kind: money-decision
+        logger.warning(
+            "Pending entries of a loss-breaker-tripped deployment cannot "
+            "be listed; they may still rest at the broker",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "deployment_id": deployment_id,
+                    "error": str(exc),
+                }
+            },
+        )
+        return False
+    by_symbol = pending_cancel_targets_by_symbol(orders, working)
+    attempted = False
+    for symbol, refs in sorted(by_symbol.items()):
+        try:
+            async with account_order_placement(account_id):
+                outcome = await adapter.cancel_orders(refs, symbol=symbol)
+        except Exception as exc:  # except-kind: money-decision
+            logger.exception(
+                "Loss breaker could not cancel a resting pending entry; "
+                "it may still fill",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "error": str(exc),
+                    }
+                },
+            )
+            continue
+        attempted = True
+        if outcome.outstanding:
+            logger.error(
+                "Loss breaker left pending entry refs unsettled; they "
+                "may still fill",
+                extra={
+                    "data": {
+                        "account_id": account_id,
+                        "deployment_id": deployment_id,
+                        "symbol": symbol,
+                        "unidentified": list(outcome.unidentified),
+                        "failed": list(outcome.failed),
+                        "pending_cancel": list(outcome.pending_cancel),
+                        "unknown": list(outcome.unknown),
+                    }
+                },
+            )
+    return attempted
+
+
 async def _cancel_pending_entries_for_tripped_loss_breakers(
     account_id: str,
     adapter: BaseLiveAdapter,
@@ -3720,32 +3824,10 @@ async def _cancel_pending_entries_for_tripped_loss_breakers(
     its own. Best-effort like the runner's expiry sweep: an unreadable
     ledger or a failed cancel is logged and retried on the next poll.
     """
-    try:
-        states = await asyncio.to_thread(list_live_loss_breaker_states, account_id)
-    except Exception as exc:  # except-kind: money-decision
-        logger.warning(
-            "Loss breaker states are unreadable; pending entries of a "
-            "possibly tripped scope cannot be retired this poll",
-            extra={"data": {"account_id": account_id, "error": str(exc)}},
-        )
-        return
-    breached = {
-        str(record.scope)
-        for record in states
-        if record.daily_breached or record.drawdown_breached
-    }
+    breached = await _breached_loss_breaker_scopes(account_id)
     if not breached:
         return
-    account_scope = account_loss_breaker_scope(account_id)
-    affected = [
-        deployment
-        for deployment in deployments
-        if str(getattr(deployment, "account_id", "") or "") == account_id
-        and (
-            account_scope in breached
-            or deployment_loss_breaker_scope(str(deployment.id)) in breached
-        )
-    ]
+    affected = _loss_breaker_tripped_deployments(deployments, account_id, breached)
     if not affected:
         return
     try:
@@ -3756,75 +3838,9 @@ async def _cancel_pending_entries_for_tripped_loss_breakers(
         working = None
     cancelled_any = False
     for deployment in affected:
-        deployment_id = str(deployment.id)
-        try:
-            orders = await asyncio.to_thread(
-                list_live_deployment_pending_entry_orders, deployment_id
-            )
-        except Exception as exc:  # except-kind: money-decision
-            logger.warning(
-                "Pending entries of a loss-breaker-tripped deployment cannot "
-                "be listed; they may still rest at the broker",
-                extra={
-                    "data": {
-                        "account_id": account_id,
-                        "deployment_id": deployment_id,
-                        "error": str(exc),
-                    }
-                },
-            )
-            continue
-        if not orders:
-            continue
-        if working is not None:
-            targets = [
-                order
-                for order in orders
-                if {order.signal_id, order.broker_order_id} & working
-            ]
-        else:
-            targets = [order for order in orders if order.broker_order_id]
-        by_symbol: dict[str, set[str]] = {}
-        for order in targets:
-            refs = {order.signal_id}
-            if order.broker_order_id:
-                refs.add(order.broker_order_id)
-            by_symbol.setdefault(str(order.symbol).upper(), set()).update(refs)
-        for symbol, refs in sorted(by_symbol.items()):
-            try:
-                async with account_order_placement(account_id):
-                    outcome = await adapter.cancel_orders(refs, symbol=symbol)
-            except Exception as exc:  # except-kind: money-decision
-                logger.error(
-                    "Loss breaker could not cancel a resting pending entry; "
-                    "it may still fill",
-                    extra={
-                        "data": {
-                            "account_id": account_id,
-                            "deployment_id": deployment_id,
-                            "symbol": symbol,
-                            "error": str(exc),
-                        }
-                    },
-                )
-                continue
-            cancelled_any = True
-            if outcome.outstanding:
-                logger.error(
-                    "Loss breaker left pending entry refs unsettled; they "
-                    "may still fill",
-                    extra={
-                        "data": {
-                            "account_id": account_id,
-                            "deployment_id": deployment_id,
-                            "symbol": symbol,
-                            "unidentified": list(outcome.unidentified),
-                            "failed": list(outcome.failed),
-                            "pending_cancel": list(outcome.pending_cancel),
-                            "unknown": list(outcome.unknown),
-                        }
-                    },
-                )
+        cancelled_any |= await _cancel_pending_entries_for_one_deployment(
+            account_id, adapter, str(deployment.id), working
+        )
     if cancelled_any:
         logger.warning(
             "Loss breaker tripped: resting pending entries cancelled",
@@ -4674,7 +4690,7 @@ async def _load_db_accounts_and_deployments(
             # must not cost the whole deployment list its sync tick: the
             # signal-time gates still refuse every signal this deployment makes,
             # so a stored row is surfaced here and traded nowhere.
-            logger.error(
+            logger.exception(
                 "Stored live deployment's trailing mode could not be checked; its entry "
                 "signals will be refused: %s",
                 exc,
