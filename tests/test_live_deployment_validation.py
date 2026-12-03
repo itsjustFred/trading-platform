@@ -406,6 +406,38 @@ def test_valid_deployment_accepted_at_every_entry_point(
     assert quarantine == {}
 
 
+def test_quarantine_clears_and_alert_dedups_across_daemon_loads(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """Quarantine state is per-runtime and must behave across loads: the same
+    row keeps its quarantine without a repeat alert, and a fixed row lifts it
+    on the next load (mutate GAPS on the loader's clear/update and the alert
+    dedup)."""
+    from live_runner.runtime import current_runtime
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    invalid = _stored_deployment(
+        _deployment_spec(settings={"max_entry_deviation_sl_fraction": 25})
+    )
+
+    loaded_ids, errors, quarantine = _daemon_load(monkeypatch, invalid)
+    assert str(invalid.id) in loaded_ids
+    assert str(invalid.id) in quarantine
+    assert sum("quarantined" in text for text in errors) == 1
+
+    # Same row, same reason on the next load: still quarantined, no re-alert.
+    _loaded_ids, errors_again, quarantine_again = _daemon_load(monkeypatch, invalid)
+    assert str(invalid.id) in quarantine_again
+    assert not any("quarantined" in text for text in errors_again)
+
+    # Fixed row: the next load lifts the quarantine entirely.
+    valid = _stored_deployment(_deployment_spec())
+    _loaded_ids, _errors, quarantine_fixed = _daemon_load(monkeypatch, valid)
+    assert quarantine_fixed == {}
+    assert current_runtime().deployment_entry_quarantine == {}
+
+
 # ── mutation coverage: env threading, daemon resilience, DB write path ────────
 
 
