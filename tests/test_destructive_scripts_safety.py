@@ -437,6 +437,48 @@ def test_restore_backups_refuses_ambiguous_legacy_snapshots(
     assert not (other_dir / "backtests" / "bt-seed.trades.json").exists()
 
 
+def test_restore_backups_refuses_bogus_single_db_snapshot(
+    isolated_db, monkeypatch, tmp_path
+):
+    """An unrelated ``*.db`` in the backup dir must refuse, not wipe the corpus."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    with sqlite3.connect(backup_dir / "engine.db") as connection:
+        connection.execute("CREATE TABLE unrelated (id INTEGER)")
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    with pytest.raises(SystemExit, match="snapshot"):
+        script.restore_backups(backup_dir, data_dir=other_dir)
+
+    assert not (other_dir / "backtests" / "bt-seed.trades.json").exists()
+
+
+def test_restore_backups_refuses_bogus_canonical_db_snapshot(
+    isolated_db, monkeypatch, tmp_path
+):
+    """A bogus file named ``backtests.db`` must refuse like any other ``*.db``."""
+    from scripts import regenerate_backtests as script
+
+    backtests_dir = _seed_corpus(isolated_db, tmp_path)
+    other_dir = tmp_path / "other"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+
+    with sqlite3.connect(backup_dir / "backtests.db") as connection:
+        connection.execute("CREATE TABLE unrelated (id INTEGER)")
+    script._backup_json_files(backtests_dir, backup_dir)
+
+    with pytest.raises(SystemExit, match="snapshot"):
+        script.restore_backups(backup_dir, data_dir=other_dir)
+
+    assert not (other_dir / "backtests" / "bt-seed.trades.json").exists()
+
+
 def test_restore_backups_leaves_corpus_untouched_on_schema_mismatch(
     isolated_db, monkeypatch, tmp_path
 ):

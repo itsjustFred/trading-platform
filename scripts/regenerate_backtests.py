@@ -434,24 +434,53 @@ def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
     return restored
 
 
+def _is_backtest_snapshot(db_path: Path) -> bool:
+    """Whether ``db_path`` looks like a regeneration snapshot.
+
+    A snapshot is a full copy of the live database, so it must carry the
+    ``backtests`` table. Anything else — an unrelated SQLite file dropped
+    into the backup dir — must refuse: ``_restore_sqlite_backup`` deletes
+    every backtest table in the target before reading the source, so a bogus
+    source would empty the corpus while reporting a successful restore.
+    """
+    try:
+        with sqlite3.connect(db_path) as connection:
+            row = connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'backtests'"
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
 def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
     """Locate the SQLite snapshot inside ``resolved_backup_dir``.
 
-    Current snapshots are named ``DB_FILENAME``; pre-#570 snapshots were named
-    after the live engine's file (e.g. ``engine.db``), so a single other
-    ``*.db`` is accepted as the legacy name. More than one candidate without
-    the canonical name is ambiguous and refuses rather than guessing.
+    Snapshots are named ``DB_FILENAME``; pre-#570 snapshots were named after
+    the live engine's file (e.g. ``engine.db``), so any ``*.db`` carrying the
+    backtest schema is accepted. Multiple valid candidates prefer the
+    canonical name; a directory whose ``*.db`` files are all bogus refuses
+    rather than restoring the JSON half against an empty database.
     """
-    backup_db = resolved_backup_dir / DB_FILENAME
-    if backup_db.exists():
-        return backup_db
     candidates = sorted(resolved_backup_dir.glob("*.db"))
-    if len(candidates) > 1:
+    if not candidates:
+        return None
+    valid = [path for path in candidates if _is_backtest_snapshot(path)]
+    canonical = resolved_backup_dir / DB_FILENAME
+    if canonical in valid:
+        return canonical
+    if len(valid) > 1:
         raise SystemExit(
             f"Refusing ambiguous backup: {resolved_backup_dir} holds "
-            f"{len(candidates)} database snapshots and none named {DB_FILENAME}"
+            f"{len(valid)} backtest snapshots and none named {DB_FILENAME}"
         )
-    return candidates[0] if candidates else None
+    if len(valid) == 1:
+        return valid[0]
+    raise SystemExit(
+        f"Refusing backup: {resolved_backup_dir} holds {len(candidates)} "
+        "database file(s) but none is a backtest snapshot"
+    )
 
 
 def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[int, int]:
