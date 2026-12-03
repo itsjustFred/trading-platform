@@ -139,7 +139,9 @@ def _reassign_api(monkeypatch, database, spec) -> str | None:
     return detail if isinstance(detail, str) else str(detail)
 
 
-def _yaml_load(tmp_path, spec) -> None:
+def _yaml_load(
+    tmp_path, spec, *, env_values: dict[str, str] | None = None
+) -> None:
     """parse_live_deployments_config; raises ValueError on refusal."""
     from live_runner.config_parser import parse_live_deployments_config
 
@@ -149,10 +151,15 @@ def _yaml_load(tmp_path, spec) -> None:
     }
     path = tmp_path / "live-deployments.yaml"
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    parse_live_deployments_config(path)
+    parse_live_deployments_config(path, env_values=env_values)
 
 
-def _daemon_load(monkeypatch, deployment: LiveDeploymentConfig) -> tuple[list[str], list[str]]:
+def _daemon_load(
+    monkeypatch,
+    deployment: LiveDeploymentConfig,
+    *,
+    accounts_env_values: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
     """The daemon's DB load. Returns ``(loaded_ids, error_texts)``."""
     from live_runner import daemon
     monkeypatch.setattr(
@@ -176,7 +183,11 @@ def _daemon_load(monkeypatch, deployment: LiveDeploymentConfig) -> tuple[list[st
             debug=lambda *a, **k: None,
         ),
     )
-    _accounts, loaded = asyncio.run(daemon._load_db_accounts_and_deployments())
+    _accounts, loaded = asyncio.run(
+        daemon._load_db_accounts_and_deployments(
+            accounts_env_values=accounts_env_values
+        )
+    )
     return [str(item.id) for item in loaded], errors
 
 
@@ -317,3 +328,151 @@ def test_valid_deployment_accepted_at_every_entry_point(
     loaded_ids, errors = _daemon_load(monkeypatch, deployment)
     assert str(deployment.id) in loaded_ids
     assert errors == []
+
+
+# ── mutation coverage: env threading, daemon resilience, DB write path ────────
+
+
+def test_accounts_env_values_reach_the_validator_at_every_entry_point(
+    monkeypatch, tmp_path, isolated_db_sandbox
+) -> None:
+    """A malformed breaker value that only exists in the accounts env must be
+    refused at every entry point - proving each call site threads its env
+    mapping into ``validate_deployment`` instead of silently validating
+    against defaults."""
+    import live_runner.loss_breaker as loss_breaker_module
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    env = {"LOSS_BREAKER_DAILY_LOSS_FRACTION": "steep"}
+    # Deterministic fallback: if a call site drops the env argument the
+    # validator re-reads the accounts env itself - pin that read to empty so
+    # the mutant accepts the deployment instead of leaking the real file.
+    monkeypatch.setattr(loss_breaker_module, "_accounts_env_values", lambda: {})
+    spec = _deployment_spec()
+
+    import viewer.main as viewer_main_module
+
+    monkeypatch.setattr(
+        viewer_main_module, "_accounts_env_values_for_validation", lambda: dict(env)
+    )
+    detail = _create_api(monkeypatch, spec)
+    assert detail is not None and "LOSS_BREAKER_DAILY_LOSS_FRACTION" in detail
+
+    detail = _reassign_api(monkeypatch, database, spec)
+    assert detail is not None and "LOSS_BREAKER_DAILY_LOSS_FRACTION" in detail
+
+    with pytest.raises(ValueError, match="LOSS_BREAKER_DAILY_LOSS_FRACTION"):
+        _yaml_load(tmp_path, spec, env_values=env)
+
+    deployment = _stored_deployment(spec)
+    loaded_ids, errors = _daemon_load(
+        monkeypatch, deployment, accounts_env_values=env
+    )
+    assert str(deployment.id) not in loaded_ids
+    assert any("LOSS_BREAKER_DAILY_LOSS_FRACTION" in text for text in errors)
+
+
+def test_daemon_skips_deployment_when_validator_raises_unexpectedly(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """``validate_deployment`` failing with a non-ValueError must skip the row,
+    not crash the whole deployment sync."""
+    from live_runner import daemon
+
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    deployment = _stored_deployment(_deployment_spec())
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("processor factory exploded")
+
+    monkeypatch.setattr(daemon, "validate_deployment", _boom)
+    loaded_ids, errors = _daemon_load(monkeypatch, deployment)
+    assert str(deployment.id) not in loaded_ids
+    assert any("processor factory exploded" in text for text in errors)
+
+
+def test_daemon_loads_retired_discord_row_past_the_full_validator(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """Retired ``discord`` rows keep the legacy trailing check only: settings
+    that postdate them (here an invalid entry-gate fraction) must not keep a
+    recognised retired row out of the load."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+    deployment = _stored_deployment(
+        _deployment_spec(
+            signal_source="discord",
+            settings={"max_entry_deviation_sl_fraction": 25},
+        )
+    )
+    loaded_ids, errors = _daemon_load(monkeypatch, deployment)
+    assert str(deployment.id) in loaded_ids
+    assert not any("max_entry_deviation_sl_fraction" in text for text in errors)
+
+
+def test_db_write_path_repeats_the_deployment_rules(isolated_db_sandbox) -> None:
+    """``create_live_deployment`` runs the same rule functions
+    ``validate_deployment`` composes - ``shared`` cannot import
+    ``live_runner``, so the DB layer keeps its own copy of the calls. These
+    pin that copy: a malformed loss-breaker setting and a StockKit-marked
+    non-Discord route are refused at the write, before the row exists."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    _seed_accounts(database)
+
+    bad_breaker = _stored_deployment(
+        _deployment_spec(settings={"loss_breaker_daily_loss_fraction": "steep"})
+    )
+    with pytest.raises(ValueError, match="loss_breaker_daily_loss_fraction"):
+        database.create_live_deployment(bad_breaker)
+
+    marked_route = _stored_deployment(
+        _deployment_spec(signal_config={"stockkit_route": "nitro"})
+    )
+    with pytest.raises(ValueError, match="stockkit_route"):
+        database.create_live_deployment(marked_route)
+
+
+def test_resolve_signal_source_columns() -> None:
+    """The single normaliser behind both signal-source columns: unrecognised
+    values collapse to ``internal`` on reads, never raise on stored rows."""
+    from shared.deployment_source import resolve_signal_source_columns
+
+    # Recognised pairs pass through.
+    assert resolve_signal_source_columns("internal", "internal") == (
+        "internal",
+        "internal",
+    )
+    assert resolve_signal_source_columns("discord", "discord") == (
+        "discord",
+        "discord",
+    )
+    # An internal type with an explicit discord name is promoted: the name is
+    # the operator's choice and keeps the row recognised as retired.
+    assert resolve_signal_source_columns("discord", "internal") == (
+        "discord",
+        "discord",
+    )
+    # An unrecognised type falls back to a recognised name...
+    assert resolve_signal_source_columns("discord", "carrier pigeon") == (
+        "discord",
+        "discord",
+    )
+    # ...and to internal when the name is unrecognised too - never to discord,
+    # which would retire a live deployment.
+    assert resolve_signal_source_columns("webhook", "carrier pigeon") == (
+        "internal",
+        "internal",
+    )
+    # An unrecognised name falls back to the reconciled type.
+    assert resolve_signal_source_columns("webhook", "discord") == (
+        "discord",
+        "discord",
+    )
+    # Empty and non-string input collapse the same way.
+    assert resolve_signal_source_columns(None, None) == ("internal", "internal")
+    assert resolve_signal_source_columns("DISCORD", "Internal") == (
+        "discord",
+        "discord",
+    )
