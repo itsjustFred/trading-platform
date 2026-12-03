@@ -8,6 +8,14 @@ Actions (#470, #477).
 Implementation: `runner/job.py` (`JobSpec`, `expand_jobs`, `run_job`,
 `run_jobs`, `load_spec`, `manifest_sha256`, `verify_manifest_pin`).
 
+Every engine `BacktestConfig` — this entry point's and the legacy callers'
+(`runner.cli run`, the grid/matrix/walk-forward/optimizer cell runners) — is
+built through the one shared request→config builder,
+`runner/run_request.py` (`EngineRunRequest`, `build_backtest_config`,
+`build_engine_run`), so "spec/request → engine config" has a single
+definition (#556). Routing the remaining entry points onto actual job sets
+(`expand_jobs`) is follow-up work.
+
 ## Spec schema (version 1)
 
 ```yaml
@@ -31,6 +39,7 @@ Optional execution fields (all default to the `runner.cli run` defaults):
 | `max_position_exposure_pct` | per-position notional cap, fraction of equity — one position's notional may reach equity × value (values > 1 are leverage, bounded by `max_leverage`); it is NOT a cap on total open risk — the aggregate open-risk ceiling is the separate `RiskConfig.max_total_exposure` (`docs/sizing-semantics.md`) |
 | `max_leverage` | max notional/equity |
 | `modeling_resolution` | intrabar modeling (`open_close` default; see `runner.engines.base::VALID_RESOLUTIONS`) |
+| `signal_exit_fill` | `next_open` (default on native) or `close` — the #153/#208 signal-exit fill convention; unset resolves to the engine's declared default via the shared builder |
 | `fees` | `"zero"` or `{rate, flat_per_trade}` — the #84 mandatory cost declaration |
 | `slippage`, `slippage_bps`, `slippage_default_bps` | the #130 fill-price model params |
 

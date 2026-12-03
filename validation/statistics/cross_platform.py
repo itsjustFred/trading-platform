@@ -16,11 +16,9 @@ import json
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-import pandas as pd
 
 from shared.models import BacktestResult
 from validation.importers.mt5_html import MT5HTMLImporter
@@ -29,9 +27,6 @@ logger = logging.getLogger(__name__)
 
 AUDIT_METRICS = ("trade_count", "win_rate", "net_profit", "cagr", "sharpe_ratio")
 REFERENCE_RISK_FREE_RATE = 0.0
-# ~100 years of daily equity points is already degenerate for a parity
-# curve; anything longer means a corrupt timestamp, not a real strategy.
-_MAX_PARITY_CURVE_DAYS = 366 * 100
 
 
 @dataclass(frozen=True)
@@ -280,77 +275,25 @@ def _realized_exit_sharpe_ratio(
     is mark-to-market), so the curve is rebuilt
     from the trade list: initial capital plus cumulative net PnL booked at
     each position's last exit — the same realized-equity evidence the trade
-    list is the primary carrier of. ``compute_stats`` then applies the
+    list is the primary carrier of. The curve builder is shared with
+    ``runner.trade_stats`` (#476) so the MT5-deals-CSV path and this HTML
+    path produce the identical curve from the identical trade list.
+    ``compute_stats`` then applies the
     identical trading-day filtering and asset-class annualisation (252 for
     equities/FX/CFDs, 365 for 24/7 crypto — the platform artifact's own
     venue context is passed through ``**context``) used for the platform
     artifact, which is what makes the two Sharpes comparable (#229).
-
-    The rebuilt curve is calendar-filled — one point per calendar day, flat
-    between exits — because that is the curve shape production publishes:
-    ``attach_daily_equity`` emits a point for every calendar day. An
-    exits-only curve would space its observations by exit frequency and
-    annualise on a different basis than the platform side, which is exactly
-    the mismatch this comparison exists to remove; the venue calendar drops
-    the weekend/holiday filler rows on both sides identically.
 
     Fails closed (``None``) when the trade list cannot support the curve:
     fewer than two exits, an unparseable exit timestamp, or a non-finite
     PnL — a silently thinned curve would compare a different strategy.
     """
     from runner.stats import compute_stats
-    from shared.models import EquityPoint
+    from runner.trade_stats import realized_exit_equity_curve
 
-    exits: list[tuple[pd.Timestamp, float]] = []
-    for trade in trades:
-        if not trade.exits:
-            continue
-        exit_ts = pd.to_datetime(str(trade.exits[-1].time), utc=True, errors="coerce")
-        if pd.isna(exit_ts):
-            return None
-        if trade.net_pnl is not None:
-            pnl = float(trade.net_pnl)
-        else:
-            pnl = float(trade.pnl or 0.0) - float(trade.fees or 0.0)
-        if not math.isfinite(pnl):
-            return None
-        exits.append((pd.Timestamp(exit_ts), pnl))
-    if len(exits) < 2:
+    points = realized_exit_equity_curve(trades, float(initial_capital))
+    if points is None:
         return None
-    exits.sort(key=lambda item: item[0])
-
-    start_candidates = []
-    for trade in trades:
-        entry_ts = pd.to_datetime(str(trade.entry_time), utc=True, errors="coerce")
-        if not pd.isna(entry_ts):
-            start_candidates.append(pd.Timestamp(entry_ts))
-    start = min(start_candidates) if start_candidates else exits[0][0]
-
-    pnl_by_day: dict[Any, float] = {}
-    for exit_ts, pnl in exits:
-        day = exit_ts.date()
-        pnl_by_day[day] = pnl_by_day.get(day, 0.0) + pnl
-
-    points = [EquityPoint(time=start.isoformat(), equity=float(initial_capital))]
-    equity = float(initial_capital)
-    day = start.date()
-    last_day = exits[-1][0].date()
-    if (last_day - day).days > _MAX_PARITY_CURVE_DAYS:
-        # A corrupt far-future exit timestamp would otherwise make the
-        # per-day loop below unbounded; the curve is degenerate data, so
-        # fail closed like the other unusable-trade-list cases.
-        return None
-    while day <= last_day:
-        equity += pnl_by_day.get(day, 0.0)
-        # End-of-day stamp: always after the day's own timestamps, so the
-        # daily resample in compute_stats books that day's exits on that day.
-        points.append(
-            EquityPoint(
-                time=datetime.combine(day, datetime.max.time(), tzinfo=timezone.utc).isoformat(),
-                equity=equity,
-            )
-        )
-        day += timedelta(days=1)
 
     symbols = context.get("symbols") or list(fallback_symbols or [])
     stats = compute_stats(

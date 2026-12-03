@@ -33,6 +33,7 @@ from runner.portfolio_optimizer import (
     daily_observation_count,
 )
 from runner.risk_parity_optimizer import select_best_risk_parity_universe
+from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.stats import compute_stats_for_result, daily_returns_moments_for_result
 from runner.universe_provenance import (
     UNIVERSE_PROVENANCE_KEY,
@@ -44,7 +45,7 @@ from runner.universe_provenance import (
 from shared import ohlcv_store
 from shared.atomic_io import write_text_atomically
 from shared.constants import DATA_DIR, OPTIMIZATIONS_DIR, normalize_timeframe
-from shared.models import BacktestResult, LEGACY_SIGNAL_EXIT_FILL, resolve_defined_stat
+from shared.models import LEGACY_SIGNAL_EXIT_FILL, BacktestResult, resolve_defined_stat
 from shared.strategy_registry import find_strategy_entry
 
 logger = logging.getLogger(__name__)
@@ -686,15 +687,18 @@ def run_optimization(
 
         try:
             train_result = _run_native_backtest(
-                BacktestConfig(
-                    strategy_name=strategy_slug,
-                    symbols=trial_symbols,
-                    timeframe=timeframe,
-                    start_date=train_period["start"],
-                    end_date=train_period["end"],
-                    initial_capital=initial_capital,
-                    parameters=combined_params,
-                    **base_runtime,
+                build_backtest_config(
+                    EngineRunRequest(
+                        engine_name="native",
+                        strategy_name=strategy_slug,
+                        symbols=tuple(trial_symbols),
+                        timeframe=timeframe,
+                        start_date=train_period["start"],
+                        end_date=train_period["end"],
+                        initial_capital=initial_capital,
+                        parameters=dict(combined_params),
+                        **dict(base_runtime),
+                    )
                 ),
                 strategy_path,
             )
@@ -1248,15 +1252,18 @@ def _run_period_backtest(
 ) -> BacktestResult:
     """Run one trial's parameter set over one segment."""
     return _run_native_backtest(
-        BacktestConfig(
-            strategy_name=strategy_slug,
-            symbols=list(symbols),
-            timeframe=timeframe,
-            start_date=period["start"],
-            end_date=period["end"],
-            initial_capital=initial_capital,
-            parameters=dict(parameters),
-            **dict(base_runtime),
+        build_backtest_config(
+            EngineRunRequest(
+                engine_name="native",
+                strategy_name=strategy_slug,
+                symbols=tuple(symbols),
+                timeframe=timeframe,
+                start_date=period["start"],
+                end_date=period["end"],
+                initial_capital=initial_capital,
+                parameters=dict(parameters),
+                **dict(base_runtime),
+            )
         ),
         strategy_path,
     )
@@ -2171,15 +2178,26 @@ def _runtime_config_from_base_result(result: BacktestResult) -> dict[str, Any]:
             f"0 and 1, got {risk_per_trade_pct!r}."
         )
 
+    # A base result that records no exit model is a legacy artifact made
+    # under the old same-bar close fill; re-optimising it under next_open
+    # would compare trials against base stats from a different model. A
+    # recorded-but-BLANK value is corrupt for the same reason: the shared
+    # builder would silently resolve it to the engine default, so refuse
+    # here exactly like the pre-builder ``BacktestConfig`` validator did.
+    signal_exit_fill = value("signal_exit_fill", LEGACY_SIGNAL_EXIT_FILL)
+    if not isinstance(signal_exit_fill, str) or not signal_exit_fill.strip():
+        raise ValueError(
+            "Base backtest records an empty signal_exit_fill runtime value; "
+            "its exit-fill model cannot be determined, so optimization "
+            "cannot safely reuse it. Rerun the base backtest."
+        )
+
     return {
         "risk_per_trade_pct": numeric_risk,
         "max_position_exposure_pct": value("max_position_exposure_pct"),
         "max_leverage": value("max_leverage"),
         "modeling_resolution": value("modeling_resolution", "open_close"),
-        # A base result that records no exit model is a legacy artifact made
-        # under the old same-bar close fill; re-optimising it under next_open
-        # would compare trials against base stats from a different model.
-        "signal_exit_fill": value("signal_exit_fill", LEGACY_SIGNAL_EXIT_FILL),
+        "signal_exit_fill": signal_exit_fill,
         "allow_fallback_stop": value("allow_fallback_stop", True),
         "reject_missing_stop": value("reject_missing_stop", False),
         "require_explicit_column_roles": value("require_explicit_column_roles", False),
@@ -2305,15 +2323,18 @@ def _run_risk_parity_covariance_optimization(
         progress_callback, 70.0, "Running OOS backtest for selected risk parity universe."
     )
     test_result = _run_native_backtest(
-        BacktestConfig(
-            strategy_name=strategy_slug,
-            symbols=best_symbols,
-            timeframe=timeframe,
-            start_date=test_period["start"],
-            end_date=test_period["end"],
-            initial_capital=initial_capital,
-            parameters=effective_best_params,
-            **base_runtime,
+        build_backtest_config(
+            EngineRunRequest(
+                engine_name="native",
+                strategy_name=strategy_slug,
+                symbols=tuple(best_symbols),
+                timeframe=timeframe,
+                start_date=test_period["start"],
+                end_date=test_period["end"],
+                initial_capital=initial_capital,
+                parameters=dict(effective_best_params),
+                **dict(base_runtime),
+            )
         ),
         strategy_path,
     )

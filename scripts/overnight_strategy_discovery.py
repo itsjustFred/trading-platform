@@ -43,7 +43,7 @@ _guard.ensure_own_checkout("overnight_strategy_discovery")
 # scripts that must carry the guard. Kept deliberately, and silenced rather than removed:
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
-from runner.engines.base import BacktestConfig
+from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.logging import ensure_log_dir, get_logger
 
 try:
@@ -123,14 +123,16 @@ def run_discovery_batch(n_trials: int = 10, publish: bool = False) -> list[dict]
             params = random_keltner_params()
 
         try:
-            BacktestConfig(
-                strategy_name=f"{strat_type}_cross",  # Simplified
-                symbols=[symbol],
-                timeframe=tf,
-                start_date="2023-01-01",
-                end_date="2024-12-31",
-                initial_capital=100000.0,
-                risk_per_trade_pct=0.01,
+            build_backtest_config(
+                EngineRunRequest(
+                    strategy_name=f"{strat_type}_cross",  # Simplified
+                    symbols=(symbol,),
+                    timeframe=tf,
+                    start_date="2023-01-01",
+                    end_date="2024-12-31",
+                    initial_capital=100000.0,
+                    risk_per_trade_pct=0.01,
+                )
             )
             # Note: Real implementation would need actual strategy files.
             # This is an experimental skeleton; rows stay marked as mock.
