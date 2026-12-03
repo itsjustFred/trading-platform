@@ -74,7 +74,6 @@ env:
   PARITY_FILE: ${{ inputs.parity_file }}
   SOURCE: ${{ inputs.source }}
   DATA_DEST: ${{ inputs.data_dest }}
-  TESTER_LOGIN: "1000001"
 
 jobs:
   mt5:
@@ -291,11 +290,10 @@ jobs:
             $to = $run.to -replace '-', '.'
             $reportName = "mt5_ci_${env:STRATEGY}_${idx}_$($custom.ToLower())"
             $expert = "$env:STRATEGY\$env:EA_NAME.ex5"
+            # No [Common]/account section: the proven spike ini is [Tester]-only.
+            # A Login+Server block makes the terminal attempt account auth and
+            # exit before the tester ever runs.
             $iniLines = @(
-              '[Common]',
-              "Login=$env:TESTER_LOGIN",
-              'Password=placeholder',
-              'Server=MetaQuotes-Demo',
               '[Tester]',
               "Expert=$expert",
               "Symbol=$custom",
@@ -332,6 +330,19 @@ jobs:
           }
           $manifest = [ordered]@{ strategy=$env:STRATEGY; runs=$artifactRuns }
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path 'parity/mt5/artifact/manifest.json' -Encoding utf8
+
+      - name: Collect MT5 diagnostics on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $diag = 'parity/mt5/artifact/diag'
+          New-Item -ItemType Directory -Force -Path $diag | Out-Null
+          Get-ChildItem -Path $env:MT5_HOME -Recurse -Include '*.log' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 10 |
+            ForEach-Object {
+              $name = ($_.FullName -replace '[\\/:*?"<>|]', '_')
+              Copy-Item -Path $_.FullName -Destination (Join-Path $diag $name) -Force -ErrorAction SilentlyContinue
+            }
 
       - name: Upload MT5 trades/reports
         if: always()
