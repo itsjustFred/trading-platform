@@ -1093,7 +1093,20 @@ class InternalStrategyRunner:
         ]
         if not orphans:
             return
+        working = await self._working_order_ids(adapter, deployment)
+        by_symbol = pending_cancel_targets_by_symbol(orphans, working)
+        if not by_symbol:
+            return
+        # Warn only for rows the working-list narrowing actually targets:
+        # dead ledger rows stay "unfilled" forever, so warning per orphan row
+        # would log a misleading "Cancelling" every pass for orders already
+        # gone from the broker.
         for order in orphans:
+            if not (
+                self._pending_order_refs(order)
+                & by_symbol.get(str(order.symbol).upper(), set())
+            ):
+                continue
             logger.warning(
                 "Cancelling resting pending entry on a symbol the deployment "
                 "no longer configures",
@@ -1106,10 +1119,6 @@ class InternalStrategyRunner:
                     }
                 },
             )
-        working = await self._working_order_ids(adapter, deployment)
-        by_symbol = pending_cancel_targets_by_symbol(orphans, working)
-        if not by_symbol:
-            return
         _attempted, clean = await sweep_pending_entry_cancels(
             str(deployment.account_id),
             adapter,
@@ -1217,8 +1226,12 @@ class InternalStrategyRunner:
         moment: datetime,
         bar_seconds: int,
         orders: list[LivePendingEntryOrder],
-    ) -> None:
+    ) -> set[str]:
         """Cancel this deployment's resting pending entries past expiry (#527).
+
+        Returns the refs whose cancel provably completed (nothing
+        outstanding), so the pre-submit hook does not mistake a pending this
+        pass retired for one that may have filled.
 
         Expiry is wall-clock only: ``pending_entry_expiry_time`` is persisted
         as an absolute instant at placement — the earlier of the strategy's
@@ -1255,10 +1268,12 @@ class InternalStrategyRunner:
             ):
                 expired_refs |= self._pending_order_refs(order)
         if not expired_refs:
-            return
+            return set()
         outcome = await self._cancel_pending_refs(
             adapter, deployment, symbol, expired_refs, what="expiry"
         )
+        if outcome is not None and not outcome.outstanding:
+            return expired_refs
         if outcome is not None and outcome.outstanding:
             logger.error(
                 "Internal strategy expiry left pending entry orders uncancelled",
@@ -1273,6 +1288,7 @@ class InternalStrategyRunner:
                     }
                 },
             )
+        return set()
 
     @staticmethod
     def _pending_entry_expired(
@@ -1798,7 +1814,7 @@ class InternalStrategyRunner:
         resting_pendings = await self._pending_entry_orders(
             adapter, deployment, symbol, working_ids=working_ids
         )
-        await self._expire_pending_entries(
+        expired_cancelled = await self._expire_pending_entries(
             adapter,
             deployment,
             symbol,
@@ -2493,7 +2509,13 @@ class InternalStrategyRunner:
                     deployment,
                     symbol,
                     signal,
-                    counted=resting_pendings,
+                    counted=[
+                        order
+                        for order in resting_pendings
+                        if not (
+                            self._pending_order_refs(order) & expired_cancelled
+                        )
+                    ],
                 )
             try:
                 outcome = await self._submit_signal(

@@ -1325,7 +1325,7 @@ daemon reads it again on its first tick after starting.
 
 | Mode | New entries | Working orders | Open positions |
 |------|-------------|----------------|----------------|
-| `entries` | refused | left alone | left alone |
+| `entries` | refused | resting pending entries cancelled; other working orders left alone | left alone |
 | `orders` | refused | cancelled, except orders that protect or reduce a live position | left alone |
 | `flatten` | refused | cancelled | closed, then the protections the flatten orphaned are swept |
 
@@ -1418,7 +1418,9 @@ Every attempt, refused ones included, is attributed in `live_control_audit`
   *deployment execution* listeners are gated on the runnable set, so retention never grants
   trading permission; what stops an entry is the entry gate itself.
 - It does not stop the live trailing-stop loop (#167). A `flatten` sweep cancels what the flatten
-  orphaned; an `entries` halt leaves every working order exactly where it is.
+  orphaned; an `entries` halt leaves every working order exactly where it is except the
+  account's resting pending entries, which the sweep cancels — a pending is new exposure,
+  not a working order protecting a position.
 - It does not replace STOPPED. A STOPPED deployment is a deployment-level stop enforced once per
   transition; the kill switch is an account- or platform-level halt that stays in force until it
   is lifted.

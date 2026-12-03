@@ -1770,3 +1770,35 @@ def test_gate_allows_pending_entry_with_levels_on_correct_side(account) -> None:
     decision = asyncio.run(EntryGate(adapter, deployment, signal).check())
 
     assert isinstance(decision, Allow)
+
+
+@pytest.mark.parametrize(
+    "action,stop_loss,take_profit",
+    [
+        ("buy", 105.0, 110.0),    # SL == resting level
+        ("buy", 95.0, 105.0),     # TP == resting level
+        ("sell", 105.0, 95.0),    # SL == resting level
+        ("sell", 115.0, 105.0),   # TP == resting level
+    ],
+)
+def test_pending_guard_refuses_levels_equal_to_resting_level(
+    account, action, stop_loss, take_profit
+) -> None:
+    """#562 re-check #5: SL/TP exactly AT the rounded resting level is
+    refused — a fill at the level would stop out or target instantly. The
+    black-box path refuses a zero stop distance at sizing first, so the
+    guard is exercised directly to pin the equality boundary."""
+    from live_runner.pending_entries import PendingEntrySpec
+
+    deployment = _deployment()
+    signal = _pending_entry_signal(deployment).model_copy(
+        update={"action": action}
+    )
+    gate = EntryGate(_Adapter(), deployment, signal)
+    gate._pending_spec = PendingEntrySpec(order_type="stop", level=105.0)
+    gate._stop_loss = stop_loss
+    gate._take_profit = take_profit
+    gate._unbounded_tp = False
+
+    with pytest.raises(ValueError, match="wrong side"):
+        gate._step_stop_loss_take_profit_guard()

@@ -4769,3 +4769,114 @@ def test_pending_on_symbol_removed_from_config_is_cancelled(
     )
     # The AAPL signal still evaluates normally.
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("old_action", ["buy", "sell"])
+def test_expired_pending_does_not_block_new_pending_same_pass(
+    isolated_db, tmp_path, old_action
+) -> None:
+    """#562 re-check #5: cap 1 — a resting pending whose expiry passed is
+    cancelled by this pass's expiry sweep; on the same pass the strategy
+    re-arms with a new pending. The engine would place it (the old one
+    expired), so the hook must not refuse it merely because the expired
+    pending left the working list — the sweep cancelled it cleanly."""
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()
+    old_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action=old_action,
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="old-bo",
+        expiry_time="2020-01-01T00:00:00+00:00",
+    )
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    sent = _run_with_db(
+        tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+    )
+
+    assert adapter.cancelled and {old_id, "old-bo"} <= adapter.cancelled[0], (
+        adapter.cancelled
+    )
+    assert len(sent) == 1, (
+        f"re-armed pending refused after same-pass expiry: sent={sent}"
+    )
+
+
+def test_orphan_sweep_cancels_only_working_rows_once(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 re-check #5: the orphan sweep must not re-cancel or re-warn for
+    rows already gone from the broker — a dead ledger row (or one cancelled
+    on an earlier pass) produces no cancel call and no 'Cancelling' warning
+    while the working list is readable."""
+    import logging
+
+    from tests.helpers.live_ledger import persist_pending_entry
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment()  # lists only AAPL
+    live_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        symbol="MSFT",
+        timestamp=BASE - timedelta(minutes=5),
+        broker_order_id="live-bo",
+    )
+    dead_id = persist_pending_entry(
+        database,
+        str(deployment.id),
+        account_id="acct-1",
+        action="buy",
+        symbol="MSFT",
+        timestamp=BASE - timedelta(minutes=4),
+        broker_order_id="dead-bo",
+    )
+    # Only the live row is working at the broker; dead_id is a dead ledger row.
+    adapter = _broker_resting_adapter({live_id, "live-bo"})
+
+    path = _strategy_file(tmp_path, META)
+    _sent, submit = _collect()
+    runner = _runner(
+        submit, path=path, module=_module_with(_pending_entry_strategy)
+    )
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+        asyncio.run(
+            runner.run_once(
+                [deployment],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=140),
+            )
+        )
+
+    assert adapter.cancelled == [{live_id, "live-bo"}], (
+        f"expected exactly one cancel of the working orphan: {adapter.cancelled}"
+    )
+    orphan_warnings = [
+        r
+        for r in caplog.records
+        if "no longer configures" in r.getMessage()
+    ]
+    assert len(orphan_warnings) == 1, (
+        f"expected one orphan warning across two passes: {orphan_warnings}"
+    )
+    warned_signal_ids = {
+        (r.data or {}).get("signal_id") for r in orphan_warnings
+    }
+    assert warned_signal_ids == {live_id}, (
+        f"dead row {dead_id} warned or live row missed: {warned_signal_ids}"
+    )
