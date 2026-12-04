@@ -5867,6 +5867,9 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
     this same test or the two sides can disagree about which side of the
     ledger a fill lands on.
     """
+    # Lazy: keeps shared/ free of an import-time dependency on live_runner.
+    from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
+
     exit_only = metadata.get("exit_only")
     if isinstance(exit_only, str):
         # JSON metadata can carry "false" as a string, which bool() would
@@ -5874,7 +5877,8 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
         # rest of the codebase accepts for boolean config.
         exit_only = exit_only.strip().lower() in {"1", "true", "yes", "y", "on"}
     return bool(exit_only) or (
-        str(metadata.get("risk_sizing_mode") or "").strip().lower() == "exit_only"
+        str(metadata.get("risk_sizing_mode") or "").strip().lower()
+        == EXIT_ONLY_RISK_SIZING_MODE
     )
 
 
