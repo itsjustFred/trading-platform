@@ -176,7 +176,9 @@ class CTraderBrokerCloseScan:
     _broker_close_coverage_alert_sent: bool
     _broker_close_deal_list_min_interval_seconds: float
     _position_volumes: dict[int, int]
-    _position_orders_cache: dict[int, tuple[float, Any, int | None]]
+    _position_orders_cache: dict[
+        int, tuple[float, Any, int | None, int | None]
+    ]
     _order_id_to_signal_id: dict[int, str]
     _order_id_to_symbol: dict[int, str]
     # Dynamically loaded proto classes; the adapter annotates them ``Any``.
@@ -292,7 +294,12 @@ class CTraderBrokerCloseScan:
     _POSITION_ORDERS_CACHE_TTL_SECONDS = 300.0
     _POSITION_ORDERS_CACHE_MAX = 512
 
-    async def _position_orders_for_exit_target(self, position_id: int) -> Any | None:
+    async def _position_orders_for_exit_target(
+        self,
+        position_id: int,
+        *,
+        order_window: tuple[int, int] | None = None,
+    ) -> Any | None:
         """``_fetch_position_orders`` with a bounded, volume-checked cache (#382).
 
         Only successful reads are cached; an unreadable list stays a fresh
@@ -301,19 +308,36 @@ class CTraderBrokerCloseScan:
         reused for a different position, and an entry is only reused while
         both the TTL holds and the position's volume - as last reported by
         ``get_positions`` - still matches the volume seen at fetch time.
+
+        ``order_window`` is the explicit ``(from, to)`` ms bound the caller
+        resolved for this position (the scoped STOPPED sweep builds it from
+        the position's own ``tradeData.openTimestamp``): a cached read taken
+        under a different ``from`` bound is never reused, because a narrower
+        window can miss the opening order - the oldest row, exactly what a
+        truncated read drops. Only ``from`` is part of the cache key: ``to``
+        is always "now" per call today, and must stay that way - giving it an
+        explicit bound would require keying the cache on the full tuple.
         """
         key = int(position_id)
+        window_from = order_window[0] if order_window is not None else None
         cached = self._position_orders_cache.get(key)
         if cached is not None:
-            fetched_at, orders, volume_at_fetch = cached
+            fetched_at, orders, volume_at_fetch, cached_from = cached
             if (
                 time.monotonic() - fetched_at
                 < self._POSITION_ORDERS_CACHE_TTL_SECONDS
                 and self._position_volumes.get(key) == volume_at_fetch
+                and cached_from == window_from
             ):
                 return orders
             del self._position_orders_cache[key]
-        orders = await self._fetch_position_orders(position_id)
+        orders = await self._fetch_position_orders(
+            position_id,
+            from_timestamp_ms=window_from,
+            to_timestamp_ms=(
+                order_window[1] if order_window is not None else None
+            ),
+        )
         if orders is not None:
             if len(self._position_orders_cache) >= self._POSITION_ORDERS_CACHE_MAX:
                 self._position_orders_cache.clear()
@@ -321,6 +345,7 @@ class CTraderBrokerCloseScan:
                 time.monotonic(),
                 orders,
                 self._position_volumes.get(key),
+                window_from,
             )
         return orders
 
@@ -394,7 +419,13 @@ class CTraderBrokerCloseScan:
         a restart where the in-memory maps are empty, an order id the database
         can resolve. A ``clientOrderId`` only counts when it names a signal on
         THIS account: it is a bare UUID, and booking a close against another
-        account's deployment would corrupt that ledger.
+        account's deployment would corrupt that ledger. A NON-empty
+        ``clientOrderId`` that fails to resolve - unparseable, or naming a
+        signal on another account - never falls back to the broker-order-id
+        lookup: the order-side cancel rule treats a foreign ``clientOrderId``
+        as proof the order is not ours, and the position side must agree -
+        otherwise a repointed account could re-attribute a sibling's opener
+        through its broker order id.
         """
         client_order_id = str(getattr(order, "clientOrderId", "") or "").strip()
         candidate = ""
@@ -411,7 +442,7 @@ class CTraderBrokerCloseScan:
                     self.account_config_id
                 ):
                     candidate = ""
-        if not candidate:
+        if not client_order_id:
             order_id = self._positive_int(getattr(order, "orderId", 0))
             if order_id is not None:
                 resolved = self._order_id_to_signal_id.get(order_id)

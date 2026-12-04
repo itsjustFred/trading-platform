@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -30,7 +29,7 @@ import pytest
 from runner.engines.contract import parse_date_bound
 from shared import ohlcv_store
 from shared.constants import DATA_DIR
-from tests.helpers import resolve_ohlcv_root
+from tests.helpers import resolve_ohlcv_root, resolve_store_data_root
 
 # Opt-in strict mode: missing local market data fails instead of skipping.
 FAIL_ON_MISSING_DATA = str(os.environ.get("FAIL_ON_MISSING_DATA", "")).strip().lower() in {
@@ -118,32 +117,15 @@ def _ohlcv_root() -> Path:
     return resolve_ohlcv_root(DATA_DIR)
 
 
-#: Cached ``<tmp>/ohlcv`` symlink dirs exposing a bare OHLCV root (one that is
-#: not literally named ``ohlcv``) to the manifest store, which resolves
-#: ``<data_root>/ohlcv``.
-_STORE_ROOT_LINKS: dict[Path, Path] = {}
-
-
 def _store_data_root(ohlcv_root: Path) -> Path:
     """The data root whose ``ohlcv`` child is ``ohlcv_root``.
 
-    ``resolve_ohlcv_root`` yields the OHLCV root itself: ``DATA_DIR/ohlcv``
-    by default (so the data root is its parent), or whatever
-    ``TP_TEST_OHLCV_DIR`` names — which may be a data root containing
-    ``ohlcv/`` or a bare store root under any directory name. The last case
-    is exposed through a cached ``ohlcv`` symlink.
+    Delegates to :func:`tests.helpers.resolve_store_data_root`, shared with
+    the dataset-backed tests that hand the engine a ``data_dir`` and with
+    the slice-pin check, so the gate and the engine never disagree about
+    which directory the opt-in names.
     """
-    if (ohlcv_root / "ohlcv").is_dir():
-        return ohlcv_root
-    if ohlcv_root.name == "ohlcv":
-        return ohlcv_root.parent
-    linked = _STORE_ROOT_LINKS.get(ohlcv_root)
-    if linked is None:
-        holder = Path(tempfile.mkdtemp(prefix="tp-ohlcv-root-"))
-        (holder / "ohlcv").symlink_to(ohlcv_root, target_is_directory=True)
-        linked = holder
-        _STORE_ROOT_LINKS[ohlcv_root] = linked
-    return linked
+    return resolve_store_data_root(ohlcv_root)
 
 
 def _candidate_ohlcv_paths(symbol: str, timeframe: str) -> list[Path]:

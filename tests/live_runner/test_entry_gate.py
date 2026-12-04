@@ -24,6 +24,7 @@ from sqlmodel import select
 
 import live_runner.daemon as daemon
 from live_runner.base_adapter import LivePipValue, LiveQuote
+from live_runner.deployment_validation import DeploymentValidationError
 from live_runner.entry_gate import Allow, EntryGate, Reject
 from live_runner.kill_switch import KILL_SWITCH_GLOBAL_SCOPE, KillSwitchMode, LiveHaltError
 from live_runner.loss_breaker import LossBreakerBreachError, LossBreakerLimits
@@ -304,6 +305,17 @@ def _arrange_unknown_level_key(_monkeypatch, _deployment, signal, _adapter):
 
 def _arrange_real_money(_monkeypatch, _deployment, _signal, adapter):
     adapter.demo = False
+
+
+def _arrange_quarantined(_monkeypatch, deployment, _signal, _adapter):
+    # G05 quarantine: the daemon's sync loop records the validation reason a
+    # stored row failed with on ``DaemonRuntime.deployment_entry_quarantine``;
+    # the gate refuses its entries with that reason.
+    from live_runner.runtime import current_runtime
+
+    current_runtime().deployment_entry_quarantine[str(deployment.id)] = (
+        "max_entry_deviation_sl_fraction must be within [0, 1]"
+    )
 
 
 def _arrange_halt_during_broker_awaits(
@@ -816,6 +828,41 @@ def test_leased_entry_gate_rows(
         assert "broker_position_qty_unreadable" in alerts
 
 
+def test_quarantined_active_deployment_exit_still_submits(
+    isolated_db_sandbox, monkeypatch
+) -> None:
+    """G05 review N6: quarantine refuses ENTRIES only. A stored row that
+    failed validation stays managed, so the dispatch path still submits its
+    strategy exit - exits return before the gate's quarantine step - while
+    the same row's entry is refused with the validation reason."""
+    database, _engine, _data_dir = isolated_db_sandbox
+    deployment = _seed_deployment(database, status="ACTIVE")
+    from live_runner.runtime import current_runtime
+
+    current_runtime().deployment_entry_quarantine[str(deployment.id)] = (
+        "max_entry_deviation_sl_fraction must be within [0, 1]"
+    )
+
+    exit_outcome, _exit_events, exit_adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=_exit_signal(deployment),
+        is_exit=True,
+        patch_exit_ledger=True,
+    )
+    assert exit_outcome == "submitted"
+    assert len(exit_adapter.submitted) == 1
+
+    entry_outcome, _entry_events, entry_adapter = _leased_run(
+        monkeypatch,
+        deployment=deployment,
+        live_signal=_entry_signal(deployment),
+        is_exit=False,
+    )
+    assert entry_outcome == "refused"
+    assert entry_adapter.submitted == []
+
+
 # ── Table 3: EntryGate.check() names the step that refused ────────────────────
 #
 # The daemon-level tables above pin the observable outcome; this table pins
@@ -844,6 +891,13 @@ GATE_REASON_ROWS = [
         "entry_halt",
         LiveHaltError,
         id="flatten-halt",
+    ),
+    pytest.param(
+        "deployment_quarantine",
+        _arrange_quarantined,
+        "deployment_quarantine",
+        DeploymentValidationError,
+        id="deployment-quarantine",
     ),
     pytest.param(
         "loss_breaker",
@@ -1348,6 +1402,7 @@ def test_gate_step_registry_covers_every_step_method() -> None:
     method missing from it is dead code; one listed twice would run twice."""
     assert EntryGate._STEP_NAMES == (
         "_step_entry_halt",
+        "_step_deployment_quarantine",
         "_step_unknown_level_keys",
         "_step_trailing_config",
         "_step_trailing_timeframe",

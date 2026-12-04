@@ -14,7 +14,11 @@ run-name: "Agent Pre-Mortem PR #${{ github.event.pull_request.number || github.e
 # abandoned.)
 #
 # It runs on `pull_request` itself (opened, a synchronize, a reopen, the moment a
-# draft becomes ready for review, and a base retarget), with a `workflow_dispatch`
+# draft becomes ready for review, a base retarget, and a `labeled`/`unlabeled`
+# event for the `strategy-integration` label - on a PR carrying that label the
+# stage is skipped and the post job writes a "skipped: strategy-integration"
+# comment plus a pending status, because a skip is not a pass), with a
+# `workflow_dispatch`
 # for a manual rerun of a PR (`pr_number`, and `head_sha` when an older commit has
 # to be re-analysed, e.g. after an infra failure). Its run-name carries the PR
 # number and the analysed SHA, so a run of an older commit is recognisable in the
@@ -153,7 +157,12 @@ run-name: "Agent Pre-Mortem PR #${{ github.event.pull_request.number || github.e
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    # `labeled`/`unlabeled` are subscribed for the `strategy-integration`
+    # label only: adding it skips this stage with a comment, removing it runs
+    # the stage again. Any other label change is filtered out in resolve, and
+    # gets a concurrency bucket of its own below so it cannot cancel a running
+    # analysis either.
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -191,7 +200,13 @@ concurrency:
   # `pending` until the next push. Handing the run its own bucket cannot cancel the
   # running analysis, and a retarget - which *does* re-analyse - still joins
   # `current-head` and supersedes it, because that is exactly what it invalidates.
-  group: agent-pre-mortem-${{ github.event.pull_request.number || github.event.inputs.pr_number }}-${{ inputs.head_sha || (github.event.action == 'edited' && !github.event.changes.base && format('edited-{0}', github.run_id)) || 'current-head' }}
+  # `strategy-integration` label event joins `current-head` like a push: the
+  # stage is skipped on it, so an analysis still in flight has nothing left to
+  # produce and is superseded. A label event for any other label is a bucket of
+  # its own, named after this run, for the same reason a text edit is: the
+  # resolve guard skips it, and sharing the bucket would let it cancel the
+  # running analysis with no replacement.
+  group: agent-pre-mortem-${{ github.event.pull_request.number || github.event.inputs.pr_number }}-${{ inputs.head_sha || (github.event.action == 'edited' && !github.event.changes.base && format('edited-{0}', github.run_id)) || ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'strategy-integration' && format('label-{0}', github.run_id)) || 'current-head' }}
   cancel-in-progress: true
 
 env:
@@ -246,13 +261,18 @@ jobs:
     # event changed the base - so a title, body or label edit, which fires the same
     # action, is skipped. The shape inside `changes.base` is deliberately not read:
     # GitHub fills `ref`/`sha` differently between retargets, and presence alone is
-    # what the skip needs. A skipped resolve skips every job that needs its outputs.
-    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && (github.event.action != 'edited' || github.event.changes.base)) }}
+    # what the skip needs. A `labeled`/`unlabeled` event re-runs the stage only
+    # when the changed label is `strategy-integration`: adding it produces the
+    # skip comment, removing it produces a real run, and any other label change
+    # is skipped like a text edit. A skipped resolve skips every job that needs
+    # its outputs.
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && (github.event.action != 'edited' || github.event.changes.base) && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'strategy-integration')) }}
     outputs:
       number: ${{ steps.pr.outputs.number }}
       base: ${{ steps.pr.outputs.base }}
       head: ${{ steps.pr.outputs.head }}
       same_repo: ${{ steps.pr.outputs.same_repo }}
+      si_label: ${{ steps.pr.outputs.si_label }}
     steps:
       - name: Resolve PR
         id: pr
@@ -345,6 +365,7 @@ jobs:
             echo "base=$(jq -r .base.sha pr.json)"
             echo "head=${head}"
             echo "same_repo=$(jq -r --arg r "$GITHUB_REPOSITORY" '.head.repo.full_name == $r' pr.json)"
+            echo "si_label=$(jq -r '[.labels[].name] | contains(["strategy-integration"])' pr.json)"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -370,8 +391,9 @@ jobs:
   quota-probe:
     needs: resolve
     # Same gates as the agent job's resolve half: a fork PR or a skipped resolve
-    # (a draft, a text-only edit) never reaches the model at all.
-    if: ${{ needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' }}
+    # (a draft, a text-only edit, a non-strategy label change) never reaches the
+    # model at all - and neither does a `strategy-integration` PR.
+    if: ${{ needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' && needs.resolve.outputs.si_label != 'true' }}
     uses: ./.github/workflows/agent-quota-probe.yml
     with:
       model: ${{ vars.PREMORTEM_MODEL || 'opencode/inkling-2-small-free' }}
@@ -389,8 +411,10 @@ jobs:
     # skipped or never ran leaves `available` empty, which is not 'false', so the
     # agent job still runs and a genuine failure still fails. `!cancelled()`
     # keeps the expression from implying `success()`, which would skip the agent
-    # on a failed probe - the fail-open case above.
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available != 'false' }}
+    # on a failed probe - the fail-open case above. A `strategy-integration` PR
+    # skips the agent too: the post job then writes the "skipped" comment and a
+    # pending status instead of a verdict - a skip is not a pass.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.same_repo == 'true' && needs.resolve.outputs.si_label != 'true' && needs.quota-probe.outputs.available != 'false' }}
     runs-on: ubuntu-latest
     # The skill stops starting new scenarios at about 20 minutes of work.
     timeout-minutes: 30
@@ -503,9 +527,11 @@ jobs:
     # Runs for a finished agent job (success or failure), and for the quota skip
     # the probe produced: the agent job is then `skipped`, which is exactly the
     # grey check the decision asks for, and this job is what still tells the PR
-    # why. `!cancelled()` keeps the expression from implying `success()`, so a
+    # why. Also runs for the strategy-integration skip: the agent job is
+    # `skipped` and this job is what still tells the PR why. `!cancelled()`
+    # keeps the expression from implying `success()`, so a
     # failed agent job still reaches the reporters below.
-    if: ${{ !cancelled() && (needs.premortem.result == 'success' || needs.premortem.result == 'failure' || (needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available == 'false')) }}
+    if: ${{ !cancelled() && (needs.premortem.result == 'success' || needs.premortem.result == 'failure' || (needs.resolve.outputs.same_repo == 'true' && needs.quota-probe.outputs.available == 'false') || (needs.resolve.outputs.same_repo == 'true' && needs.resolve.outputs.si_label == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Verified on PR #178 for the review workflow's identical steps:
@@ -590,6 +616,18 @@ jobs:
         if: needs.quota-probe.outputs.available == 'false'
         run: python3 "$AGENT_SCRIPTS/scripts/agents/quota_comment.py" --stage premortem --when probe > comment.md
 
+      # The label-skip path has no agent artifact either: the agent job never
+      # ran, so the "skipped: strategy-integration" comment is written here.
+      - name: Write label-skip comment
+        if: needs.resolve.outputs.si_label == 'true'
+        env:
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          SKILL_PATH: ${{ env.SKILL_PATH }}
+        run: |
+          python3 "$AGENT_SCRIPTS/scripts/agents/label_skip_comment.py" --stage premortem > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: needs.premortem.result == 'success'
         with:
@@ -601,7 +639,7 @@ jobs:
       # comment, and a "not run: quota" body never overwrites a real verdict
       # for the same head.
       - name: Post or update pre-mortem comment
-        if: needs.premortem.result == 'success' || needs.quota-probe.outputs.available == 'false'
+        if: needs.premortem.result == 'success' || needs.quota-probe.outputs.available == 'false' || needs.resolve.outputs.si_label == 'true'
         env:
           # True when the body being posted is the "not run: quota" report -
           # the probe path's or the mid-run path's - so the guard in
@@ -629,6 +667,22 @@ jobs:
           gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
             -f state="$state" -f context="$PREMORTEM_CONTEXT" \
             -f description="Verdict: ${VERDICT} (advisory, see the comment) - head ${HEAD_SHA:0:8} on base ${BASE_SHA:0:8} - PR #${PR_NUMBER}" -f target_url="$RUN_URL" > /dev/null
+
+      # The label skip writes no verdict and no failure: the commit status API
+      # has no neutral state, so `pending` carries it - the same non-green,
+      # non-red answer the quota path gives. "Mark running" never ran on this
+      # path, so there is no mark of this run's to convert; the write is a new
+      # status, append-only like every other, and its description says a skip
+      # is not a pass. An earlier verdict on this head stays in the status
+      # history but is no longer the newest word.
+      - name: Report label skip
+        if: needs.resolve.outputs.si_label == 'true'
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state=pending -f context="$PREMORTEM_CONTEXT" \
+            -f description="Skipped: strategy-integration label - a skip is not a pass - head ${HEAD_SHA:0:8} on base ${BASE_SHA:0:8} - PR #${PR_NUMBER}" \
+            -f target_url="$RUN_URL" > /dev/null
 
       # A quota skip is not a verdict and not a failure: the commit status API
       # has no neutral state, so this run's own pending mark - when the agent

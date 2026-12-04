@@ -23,7 +23,7 @@ When creating an issue, give the appropriate labels. If things are unclear, give
 ## Pull Requests
 
 Before starting work, check open PRs for an existing PR on this issue, and do not submit a competing one unless explicitly told by the user, instead add useful context or an alternative approach.
-Before creating a PR, make sure to have a complete, review-ready change. This includes running all relevant tests making sure none fails. You don't need to run the full test suite locally, but at least the tests for the code you've changed and code that uses it. If a required check cannot run, report the limitation and do not claim the change is ready. Strategy tests that need real market data skip unless `TP_TEST_OHLCV_DIR` points at an OHLCV directory; a skip is not a pass.
+Before creating a PR, make sure to have a complete, review-ready change. This includes running all relevant tests making sure none fails. You don't need to run the full test suite locally, but at least the tests for the code you've changed and code that uses it. If a required check cannot run, report the limitation and do not claim the change is ready. Strategy tests that need real market data skip unless `TP_TEST_OHLCV_DIR` points at an OHLCV directory; a skip is not a pass. In CI the `ohlcv-data-tests` workflow syncs the pinned Dukascopy windows from R2 and runs them — see `docs/DATA_SOURCES.md` "R2 sync in CI".
 Include test coverage for the change.
 Treat the project CI as a confirmation of the locally validated change, do not rely on an open PR as the primary development loop.
 After you're done with the work and have added it to the PR, run the skill in `.agents/skills/platform-pr-verify` as a verification pipeline, unless instructed otherwise.

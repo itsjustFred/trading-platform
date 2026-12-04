@@ -1,0 +1,185 @@
+"""Tests for tools/mt5_ci/inspect_report.py (#477/#564).
+
+The report gate is the silent-failure tripwire for the whole parity flow:
+it must recognise the right expert/symbol, the inputs the tester actually
+applied, and — via ``--trades-csv`` — a TradeExport file whose row count
+disagrees with the report's Total Trades. Fixtures are real MT5 reports
+already in the repo; no OHLCV data is involved.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from tools.mt5_ci import inspect_report
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = REPO_ROOT / "tests" / "fixtures" / "validation" / "mt5_html"
+#: A real CI parity report (MT5 build 6361, UTF-16LE): IntradayVolatilityBreakout
+#: on EURUSD_CI, H1, 5 trades, 16 applied inputs.
+CI_REPORT = FIXTURES / "ci_report_build6361_utf16.htm"
+
+
+def _summary() -> dict:
+    return inspect_report.summarise(CI_REPORT)
+
+
+def test_summarise_real_ci_report() -> None:
+    summary = _summary()
+    assert summary["expert"] == "IntradayVolatilityBreakout"
+    assert summary["symbol"] == "EURUSD_CI"
+    assert summary["total_trades_value"] == 5.0
+    assert summary["deal_rows"] == 10
+    assert summary["inputs"]["ATR_Period"] == "5"
+    assert summary["inputs"]["Confirmation_Timeframe"] == "15"
+    assert summary["inputs"]["Use_Candle_Close"] == "true"
+
+
+def test_check_passes_for_matching_expectations() -> None:
+    summary = _summary()
+    assert (
+        inspect_report.check(
+            summary,
+            "IntradayVolatilityBreakout",
+            "EURUSD_CI",
+            min_trades=0,
+            expect_inputs=["ATR_Period=5", "Confirmation_Timeframe=15"],
+        )
+        == []
+    )
+
+
+def test_check_flags_wrong_expert_symbol_and_inputs() -> None:
+    summary = _summary()
+    failures = inspect_report.check(
+        summary,
+        "Moving Average",  # the stock fallback the tester silently uses
+        "EURUSD",
+        min_trades=1,
+        expect_inputs=["ATR_Period=9", "No_Such_Input=1"],
+    )
+    text = "\n".join(failures)
+    assert "does not contain" in text
+    assert "EURUSD_CI" in text
+    assert "ATR_Period" in text
+    assert "No_Such_Input" in text
+
+
+def test_check_min_trades() -> None:
+    summary = _summary()
+    assert inspect_report.check(summary, None, None, min_trades=6) != []
+    assert inspect_report.check(summary, None, None, min_trades=5) == []
+
+
+def test_values_match_numeric_tolerance() -> None:
+    assert inspect_report._values_match("500.0", "500")
+    assert inspect_report._values_match("16:30", "16:30")
+    assert not inspect_report._values_match("0.25", "0.3")
+
+
+def test_values_match_bool_spellings() -> None:
+    # .set may store 1/0 while the report renders true/false.
+    assert inspect_report._values_match("true", "1")
+    assert inspect_report._values_match("false", "0")
+    assert inspect_report._values_match("1", "true")
+    assert not inspect_report._values_match("true", "false")
+    # Numeric enums are NOT bools: 0 vs 1 must stay a real mismatch.
+    assert not inspect_report._values_match("0", "1")
+
+
+def test_check_export_matching_rows_passes(tmp_path: Path) -> None:
+    csv = tmp_path / "te_trades.csv"
+    csv.write_text("h1,h2\n" + "a,b\n" * 5, encoding="utf-8")
+    assert inspect_report.check(_summary(), None, None, 0, trades_csv=csv) == []
+
+
+def test_check_export_row_mismatch_is_breakage(tmp_path: Path) -> None:
+    csv = tmp_path / "te_trades.csv"
+    csv.write_text("h1,h2\na,b\n", encoding="utf-8")  # 1 row vs 5 trades
+    failures = inspect_report.check(_summary(), None, None, 0, trades_csv=csv)
+    assert any("rows but the report totals" in f for f in failures)
+
+
+def test_check_export_empty_file_is_breakage(tmp_path: Path) -> None:
+    csv = tmp_path / "te_trades.csv"
+    csv.write_bytes(b"")
+    failures = inspect_report.check(_summary(), None, None, 0, trades_csv=csv)
+    assert any("empty or unreadable" in f for f in failures)
+
+
+def test_check_export_missing_file_is_breakage(tmp_path: Path) -> None:
+    failures = inspect_report.check(
+        _summary(), None, None, 0, trades_csv=tmp_path / "nope.csv"
+    )
+    assert any("empty or unreadable" in f for f in failures)
+
+
+def test_parse_number_locale_forms() -> None:
+    assert inspect_report.parse_number("1 173.41") == pytest.approx(1173.41)
+    assert inspect_report.parse_number("1.173,41") == pytest.approx(1173.41)
+    assert inspect_report.parse_number("1,173.41") == pytest.approx(1173.41)
+    assert inspect_report.parse_number("100 000.00") == pytest.approx(100000.0)
+    assert inspect_report.parse_number("n/a") is None
+    assert inspect_report.parse_number("") is None
+
+
+def test_extract_deals_skips_balance_rows() -> None:
+    summary = _summary()
+    assert all("balance" not in str(d.get("type", "")).lower() for d in summary["deals"])
+
+
+def test_main_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "summary.json"
+    rc = inspect_report.main(
+        [
+            "--report", str(CI_REPORT),
+            "--expect-expert", "IntradayVolatilityBreakout",
+            "--expect-symbol", "EURUSD_CI",
+            "--min-trades", "0",
+            "--json-out", str(out),
+            "--root", str(REPO_ROOT),
+            "--root", str(tmp_path),
+        ]
+    )
+    assert rc == 0
+    assert out.is_file()
+
+    rc = inspect_report.main(
+        [
+            "--report", str(CI_REPORT),
+            "--expect-expert", "WrongExpert",
+            "--min-trades", "0",
+            "--root", str(REPO_ROOT),
+        ]
+    )
+    assert rc == 1
+
+
+def test_main_trades_csv_flag(tmp_path: Path) -> None:
+    good = tmp_path / "te_trades.csv"
+    good.write_text("h\n" + "r\n" * 5, encoding="utf-8")
+    rc = inspect_report.main(
+        [
+            "--report", str(CI_REPORT),
+            "--min-trades", "0",
+            "--trades-csv", str(good),
+            "--root", str(REPO_ROOT),
+            "--root", str(tmp_path),
+        ]
+    )
+    assert rc == 0
+
+    bad = tmp_path / "bad.csv"
+    bad.write_text("h\nr\n", encoding="utf-8")
+    rc = inspect_report.main(
+        [
+            "--report", str(CI_REPORT),
+            "--min-trades", "0",
+            "--trades-csv", str(bad),
+            "--root", str(REPO_ROOT),
+            "--root", str(tmp_path),
+        ]
+    )
+    assert rc == 1

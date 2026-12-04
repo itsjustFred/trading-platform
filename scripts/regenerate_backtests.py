@@ -38,7 +38,6 @@ import pyarrow.parquet as pq
 from dotenv import load_dotenv
 from pydantic import ValidationError
 from sqlalchemy import delete
-from sqlalchemy.engine import make_url
 
 # isort: split
 
@@ -65,11 +64,12 @@ _guard.ensure_own_checkout("regenerate_backtests")
 # dropping it would take this script off the roster and out of the gate that keeps it alive.
 import shared  # noqa: F401
 from runner.cli import get_engine
-from runner.engines.base import BacktestConfig, resolve_strategy_parameters
-from runner.engines.contract import default_signal_exit_fill_for_engine
+from runner.engines.base import resolve_strategy_parameters
+from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.stats import compute_stats_for_result
 from shared import ohlcv_store
 from shared.database import (
+    DB_FILENAME,
     BacktestRecord,
     DrawingRecord,
     EquityPoint,
@@ -259,31 +259,93 @@ class RegenerationOutcome:
 TRADES_JSON_GLOB = "*.trades.json"
 
 
+def _sqlite_db_path(*, require_exists: bool) -> Path:
+    """Resolve the SQLite file backing the active engine, refusing unsafe URLs."""
+    from shared.database import get_engine, sqlite_url_file
+
+    engine = get_engine()
+    url = str(engine.url)
+    dialect_name = getattr(getattr(engine, "dialect", None), "name", "")
+    if dialect_name != "sqlite":
+        raise SystemExit(f"Refusing unsafe database engine: URL {url!r} is not SQLite")
+    raw_file = sqlite_url_file(url)
+    if not raw_file or raw_file == ":memory:":
+        raise SystemExit(
+            f"Refusing unsafe database engine: SQLite URL {url!r} names no database file"
+        )
+    path = Path(raw_file)
+    if not path.is_absolute():
+        raise SystemExit(
+            "Refusing unsafe database engine: SQLite URL "
+            f"{url!r} resolves to a path that is not absolute: {path}"
+        )
+    if require_exists and not path.exists():
+        raise SystemExit(
+            "Refusing unsafe database engine: SQLite database file "
+            f"{path} does not exist (URL {url!r})"
+        )
+    return path
+
+
 def _existing_db_path() -> Path:
-    """Resolve the SQLite database file backing the active engine.
+    """Resolve the existing SQLite database file backing the active engine.
 
-    The engine is created at import time from the resolved DATA_DIR, so tests that
-    swap ``shared.database.ENGINE`` need the path derived from the engine URL
-    rather than the module-level ``DB_PATH`` constant. The URL is parsed with
-    SQLAlchemy's own parser instead of string surgery — URL renderings differ
-    between versions (relative ``sqlite:///x.db`` vs absolute
-    ``sqlite:////abs/x.db``), and mis-deriving the path would silently back up
-    and restore the wrong database file.
+    Unsafe engine URLs — non-SQLite, in-memory, relative, or a missing file —
+    refuse instead of falling back to ``DB_PATH``: backing up or purging the
+    wrong database is worse than stopping.
     """
-    from shared.database import DB_PATH, ENGINE
+    return _sqlite_db_path(require_exists=True)
 
-    database = make_url(str(ENGINE.url)).database
-    if database:
-        engine_path = Path(database)
-        if engine_path.is_absolute():
-            return engine_path
-    return DB_PATH
+
+def _db_path_for_data_dir(data_dir: Path, *, require_exists: bool) -> Path:
+    """Resolve the SQLite file a corpus rooted at ``data_dir`` backs up to.
+
+    For the live ``shared.database.DATA_DIR`` this is the engine's own URL —
+    backup, purge and restore must all hit that one file. For any other
+    requested data dir the corpus is treated as standalone: its database is
+    ``<data_dir>/backtests.db`` (the ``DATABASE_URL``/engine override belongs
+    to the live corpus only), so a restore aimed at another root never splits
+    JSON artifacts under ``other/backtests`` from a database written to the
+    live engine.
+    """
+    from shared import database as database_module
+
+    resolved = Path(data_dir).expanduser().resolve()
+    live = Path(database_module.DATA_DIR).expanduser().resolve()
+    if resolved == live:
+        return _sqlite_db_path(require_exists=require_exists)
+    path = resolved / database_module.DB_FILENAME
+    if require_exists and not path.exists():
+        raise SystemExit(
+            "Refusing unsafe database path: SQLite database file "
+            f"{path} does not exist"
+        )
+    return path
+
+
+def _ensure_sqlite_schema(db_path: Path) -> None:
+    """Create the current SQLModel schema in ``db_path`` if it is absent."""
+    from sqlalchemy import create_engine
+    from sqlmodel import SQLModel
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(
+        f"sqlite:///{db_path.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    try:
+        SQLModel.metadata.create_all(engine)
+    finally:
+        engine.dispose()
 
 
 def _dump_sqlite_backup(db_path: Path, backup_dir: Path) -> Path | None:
     if not db_path.exists():
         return None
-    destination = backup_dir / db_path.name
+    # The snapshot name is canonical so restore can find it regardless of the
+    # live engine's filename (DATABASE_URL may point at e.g. engine.db while a
+    # standalone data dir restores into backtests.db).
+    destination = backup_dir / DB_FILENAME
     # Snapshot the live database with SQLite's online backup API instead of
     # copying the file: the engine runs in WAL mode, so a raw copy can miss
     # commits that still live in ``<db>-wal`` and can tear mid-checkpoint.
@@ -309,7 +371,10 @@ def _restore_sqlite_backup(db_path: Path, backup_file: Path) -> None:
     """
     if not backup_file.exists():
         return
-    init_db()
+    # ``init_db`` only prepares the live engine's database; a restore aimed at
+    # another data dir writes a different file, so ensure the target schema
+    # directly instead of relying on the cached engine.
+    _ensure_sqlite_schema(db_path)
     target = sqlite3.connect(db_path)
     source = sqlite3.connect(backup_file)
     try:
@@ -369,17 +434,69 @@ def _restore_json_backups(backtests_dir: Path, backup_dir: Path) -> int:
     return restored
 
 
+def _is_backtest_snapshot(db_path: Path) -> bool:
+    """Whether ``db_path`` looks like a regeneration snapshot.
+
+    A snapshot is a full copy of the live database, so it must carry the
+    ``backtests`` table. Anything else — an unrelated SQLite file dropped
+    into the backup dir — must refuse: ``_restore_sqlite_backup`` deletes
+    every backtest table in the target before reading the source, so a bogus
+    source would empty the corpus while reporting a successful restore.
+    """
+    try:
+        with sqlite3.connect(db_path) as connection:
+            row = connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'backtests'"
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
+    """Locate the SQLite snapshot inside ``resolved_backup_dir``.
+
+    Snapshots are named ``DB_FILENAME``; pre-#570 snapshots were named after
+    the live engine's file (e.g. ``engine.db``), so any ``*.db`` carrying the
+    backtest schema is accepted. Multiple valid candidates prefer the
+    canonical name; a directory whose ``*.db`` files are all bogus refuses
+    rather than restoring the JSON half against an empty database.
+    """
+    candidates = sorted(resolved_backup_dir.glob("*.db"))
+    if not candidates:
+        return None
+    valid = [path for path in candidates if _is_backtest_snapshot(path)]
+    canonical = resolved_backup_dir / DB_FILENAME
+    if canonical in valid:
+        return canonical
+    if len(valid) > 1:
+        raise SystemExit(
+            f"Refusing ambiguous backup: {resolved_backup_dir} holds "
+            f"{len(valid)} backtest snapshots and none named {DB_FILENAME}"
+        )
+    if len(valid) == 1:
+        return valid[0]
+    raise SystemExit(
+        f"Refusing backup: {resolved_backup_dir} holds {len(candidates)} "
+        "database file(s) but none is a backtest snapshot"
+    )
+
+
 def restore_backups(backup_dir: Path, *, data_dir: Path | None = None) -> tuple[int, int]:
     """Restore a regeneration backup into ``data_dir``. Returns (sqlite, json) counts."""
     resolved_backup_dir = _validate_backup_dir(backup_dir)
     resolved_data_dir = data_dir if data_dir is not None else DATA_DIR
-    db_path = _existing_db_path()
+    db_path = _db_path_for_data_dir(resolved_data_dir, require_exists=False)
+    backup_db = _find_backup_db(resolved_backup_dir)
     sqlite_restored = 0
-    json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
-    backup_db = resolved_backup_dir / db_path.name
-    if backup_db.exists():
+    # The SQLite half restores first: it is one transaction, so a schema
+    # mismatch rolls back leaving the corpus untouched — restoring the JSON
+    # half first would split it from a database that then fails to restore.
+    if backup_db is not None:
         _restore_sqlite_backup(db_path, backup_db)
         sqlite_restored = 1
+    json_restored = _restore_json_backups(resolved_data_dir / "backtests", resolved_backup_dir)
     return sqlite_restored, json_restored
 
 
@@ -474,6 +591,30 @@ def _count_sqlite_backtests() -> int:
     return len(list_backtest_ids())
 
 
+def _engine_declares_sizing(engine_name: str, parameters: dict[str, Any]) -> bool:
+    """Whether the engine would size without ``config.risk_per_trade_pct``.
+
+    Mirrors the native engine's rule via ``_configured_risk_amount``: only a
+    positive ``fixed_risk_amount`` counts — ``0.0``/absent is the documented
+    "off" idiom. ``risk_per_trade_pct`` inside ``parameters`` is intentionally
+    ignored by the engine (strategy parameters must not rewrite engine risk
+    policy), and the frozen engines size solely from
+    ``config.risk_per_trade_pct``, so neither declares sizing here.
+    """
+    if engine_name != "native":
+        return False
+    # Share the engine's own fixed-risk resolution (#170) so accepted
+    # spellings and validation can never drift apart; an unusable declared
+    # value is a config error the engine names itself at run time, so it
+    # counts as "no usable sizing" here and the 1% fallback still applies.
+    from runner.engine_pkg.trading_engine import _configured_risk_amount  # noqa: PLC2701
+
+    try:
+        return _configured_risk_amount(parameters) > 0
+    except ValueError:
+        return False
+
+
 def _run_strategy(
     entry: dict[str, str],
     strategy_path: Path,
@@ -488,22 +629,37 @@ def _run_strategy(
     parameters = resolve_strategy_parameters(strategy_path, {})
     # #84: explicit no-cost declaration — regeneration preserves the
     # canonical gross-parity artifacts until a realistic fee model lands.
-    parameters = {**parameters, "fees": "zero"}
+    # ``slippage: "none"`` is the matching explicit opt-out (#130): the
+    # auto per-class model refuses datasets whose manifest carries no
+    # asset_class, and a gross-parity corpus must not silently pick up
+    # per-class costs either.
+    parameters = {**parameters, "fees": "zero", "slippage": "none"}
+    declares_sizing = _engine_declares_sizing(engine_name, parameters)
 
     try:
-        config = BacktestConfig(
-            strategy_name=strategy_name,
-            symbols=[entry["symbol"]],
-            timeframe=entry["timeframe"],
-            start_date=entry["start"],
-            end_date=entry["end"],
-            initial_capital=100_000.0,
-            modeling_resolution="open_close",
-            data_dir=str(data_dir),
-            parameters=parameters,
-            # Frozen engines (pynecore here) refuse next_open; declare
-            # the legacy close fill they simulate so meta stays truthful.
-            signal_exit_fill=default_signal_exit_fill_for_engine(engine_name),
+        # Shared request->config builder (#556): ``signal_exit_fill`` stays
+        # unset so the builder declares the engine's fill — next_open on
+        # native, the legacy close fill the frozen engines (pynecore here)
+        # simulate and refuse to deviate from, so meta stays truthful.
+        config = build_backtest_config(
+            EngineRunRequest(
+                engine_name=engine_name,
+                strategy_name=strategy_name,
+                symbols=(entry["symbol"],),
+                timeframe=entry["timeframe"],
+                start_date=entry["start"],
+                end_date=entry["end"],
+                initial_capital=100_000.0,
+                modeling_resolution="open_close",
+                # The engine refuses a run with no sizing declaration
+                # (C1): fall back to 1% only when the engine would otherwise
+                # refuse — a declared sizing rule, or the C1/config error the
+                # engine names itself, must stand rather than be re-sized.
+                risk_per_trade_pct=None if declares_sizing else 0.01,
+                data_dir=str(data_dir),
+                parameters=parameters,
+            ),
+            engine=engine,
         )
     except ValidationError as exc:
         raise BacktestRunError(f"{strategy_name}: invalid config ({exc})") from exc
@@ -576,7 +732,7 @@ def _validate_backup_dir(backup_dir: Path) -> Path:
 def _snapshot_corpus(resolved_backup_dir: Path) -> None:
     """Copy the SQLite backtest tables and JSON artifacts into ``resolved_backup_dir``."""
     resolved_backup_dir.mkdir(parents=True, exist_ok=True)
-    db_path = _existing_db_path()
+    db_path = _db_path_for_data_dir(DATA_DIR, require_exists=True)
     _dump_sqlite_backup(db_path, resolved_backup_dir)
     json_backed_up = _backup_json_files(BACKTESTS_DIR, resolved_backup_dir)
     print(f"Backup snapshot: {resolved_backup_dir} ({json_backed_up} JSON file(s))")
@@ -609,7 +765,19 @@ def _restore_empty_run(
     resolved_backup_dir: Path, outcome: RegenerationOutcome
 ) -> RegenerationOutcome:
     """Put the previous corpus back when not a single strategy regenerated."""
-    restored_sqlite, restored_json = restore_backups(resolved_backup_dir, data_dir=DATA_DIR)
+    try:
+        restored_sqlite, restored_json = restore_backups(
+            resolved_backup_dir, data_dir=DATA_DIR
+        )
+    except Exception as exc:
+        # The purge already ran: never let a failed restore fail silently —
+        # name the kept backup so the corpus can be recovered by hand.
+        print(
+            "⛔ Corpus restore FAILED "
+            f"({exc}). The purge already ran — restore manually from the kept "
+            f"backup: {resolved_backup_dir}"
+        )
+        raise
     outcome.restored = True
     print(
         "⚠️  No strategy regenerated successfully — previous corpus restored from backup "
@@ -643,6 +811,22 @@ def regenerate(
     resolved_backup_dir = _validate_backup_dir(
         backup_dir if backup_dir is not None else _default_backup_dir()
     )
+    # Refuse an unsafe engine URL before ``init_db``/backup/purge: a non-SQLite
+    # or file-less URL must never reach the destructive path. The corpus root
+    # must also resolve to that same file — a DATA_DIR that disagrees with the
+    # live engine would split the backup/purge target from the JSON corpus.
+    engine_db = _sqlite_db_path(require_exists=False)
+    corpus_db = _db_path_for_data_dir(DATA_DIR, require_exists=False)
+    if corpus_db != engine_db:
+        raise SystemExit(
+            "Refusing unsafe regeneration target: DATA_DIR "
+            f"{DATA_DIR} resolves to {corpus_db} but the engine database is "
+            f"{engine_db}; backup, purge and restore must target one file"
+        )
+    # The purge deletes from every backtest table, so the schema must exist
+    # even on a fresh DATA_DIR — ``init_db`` is otherwise only reached later
+    # through ``plan_regeneration``/``list_backtest_ids``.
+    init_db()
     _snapshot_corpus(resolved_backup_dir)
     outcome.backup_dir = resolved_backup_dir
 

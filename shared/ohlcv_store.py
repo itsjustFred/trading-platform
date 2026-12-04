@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import fcntl
 import json
 import logging
 import os
@@ -32,6 +31,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    # Reads (find_dataset/read_frame) work fine without it; only
+    # manifest_update_lock needs it, and it refuses loudly below. The MT5
+    # CI jobs on windows-latest only ever read the store.
+    fcntl = None  # type: ignore[assignment]
 
 import pandas as pd
 
@@ -60,6 +67,7 @@ __all__ = [
     "segment_for_path",
     "selection_rank",
     "source_dir",
+    "source_name",
     "store_root",
     "store_signature",
     "tf_token",
@@ -188,6 +196,15 @@ def _safe_component(value: str, *, what: str) -> str:
     if not text or not _SAFE_COMPONENT_RE.fullmatch(text) or ".." in text:
         raise ValueError(f"Invalid OHLCV {what}: {value!r}")
     return text
+
+
+def source_name(source: str) -> str:
+    """The normalized source directory name (``Dukascopy`` → ``dukascopy``).
+
+    Public twin of the private validation every store path applies, for
+    callers that need the on-disk/R2 source spelling without a ``data_root``.
+    """
+    return _source_name(source)
 
 
 def _source_name(source: str) -> str:
@@ -419,6 +436,11 @@ def manifest_update_lock(data_root: str | Path, source: str):
     file sits next to the manifest and is never deleted. Linux-only, like
     the rest of the platform.
     """
+    if fcntl is None:  # pragma: no cover - exercised only on Windows
+        raise RuntimeError(
+            "OHLCV manifest updates require a POSIX platform (fcntl); "
+            "the Windows MT5 CI path is read-only"
+        )
     src = _source_name(source)
     lock_path = source_dir(data_root, src) / ".manifest.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)

@@ -181,6 +181,8 @@ def test_single_job_spec_flag(store):
         {"fees": {"rate": True}},
         {"slippage": "none", "slippage_bps": 5.0},
         {"slippage": "auto", "slippage_bps": 5.0},
+        {"signal_exit_fill": "market"},
+        {"signal_exit_fill": "open"},  # removed lookahead mode (#153)
         {"unexpected_key": True},
     ],
 )
@@ -212,6 +214,18 @@ def test_range_order_validated(store):
     )
     with pytest.raises(ValidationError, match="must not be after"):
         JobSpec.model_validate(payload)
+
+
+def test_warmup_start_validated(store):
+    _data_root, sha = store
+    spec = _spec(sha, warmup_start="2023-12-01")
+    assert spec.warmup_start == "2023-12-01"
+    # Empty stays empty (feature off).
+    assert _spec(sha).warmup_start == ""
+    with pytest.raises(ValidationError, match="warmup_start"):
+        _spec(sha, warmup_start="not-a-date")
+    with pytest.raises(ValidationError, match="must not be after"):
+        _spec(sha, warmup_start="2025-01-01")
 
 
 def test_range_order_allows_single_day(store):
@@ -506,6 +520,7 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
         max_position_exposure_pct=0.2,
         max_leverage=3.0,
         modeling_resolution="15m",
+        warmup_start="2023-12-01",
         fees={"rate": 0.001, "flat_per_trade": 0.25},
         slippage="bps",
         slippage_bps=5.0,
@@ -523,6 +538,7 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert config.max_position_exposure_pct == 0.2
     assert config.max_leverage == 3.0
     assert config.modeling_resolution == "15m"
+    assert config.warmup_start == "2023-12-01"
     # The pinned source is what the engine reads — not "every source wins".
     assert config.data_source == "testsrc"
     parameters = config.parameters
@@ -548,6 +564,24 @@ def test_run_job_engine_config_carries_spec_fields(store, tmp_path, monkeypatch)
     assert model["bps"] == 5.0
     assert model["price_basis"] == "bid_ask"
     assert full["meta"]["data"]["execution_context"]["data_source"] == "testsrc"
+
+
+def test_run_job_signal_exit_fill_spec_field(store, tmp_path, monkeypatch):
+    """``signal_exit_fill`` is an optional spec field (#541 deferred item):
+    unset resolves to the engine default (``next_open`` on native); an
+    explicit value reaches the ``BacktestConfig`` the engine runs with."""
+    data_root, sha = store
+    captured = _spy_on_native_run(monkeypatch)
+
+    run_job(_spec(sha), tmp_path / "default", data_dir=data_root)
+    assert captured["config"].signal_exit_fill == "next_open"
+
+    run_job(
+        _spec(sha, signal_exit_fill="close"),
+        tmp_path / "explicit",
+        data_dir=data_root,
+    )
+    assert captured["config"].signal_exit_fill == "close"
 
 
 def test_run_job_spec_cost_model_beats_strategy_parameter_defaults(
@@ -809,6 +843,29 @@ def test_job_dir_name_digest_is_16_hex(store):
     assert re.fullmatch(r"[0-9a-f]{16}", digest), name
 
 
+def test_job_payload_excludes_unset_optional_fields(store):
+    """Unset optional spec fields must not enter the canonical payload:
+    ``None``-valued keys would change every job's output-dir digest whenever
+    a new optional field is added to ``JobSpec`` (#566)."""
+    _data_root, sha = store
+    job = expand_jobs(_spec(sha))[0]
+    payload = json.loads(rjob._canonical_job_payload(job))
+    assert payload, "canonical payload must not be empty"
+    assert all(value is not None for value in payload.values())
+
+
+def test_job_payload_keeps_explicit_falsy_values(store):
+    """Only ``None`` is "unset": an explicit ``0.0`` must stay in the digest
+    payload, or adding/removing it would silently move the job dir."""
+    _data_root, sha = store
+    job = expand_jobs(
+        _spec(sha, risk_per_trade_pct=0.0, slippage="bps", slippage_bps=0.0)
+    )[0]
+    payload = json.loads(rjob._canonical_job_payload(job))
+    assert payload["risk_per_trade_pct"] == 0.0
+    assert payload["slippage_bps"] == 0.0
+
+
 def test_run_jobs_dedupes_identical_jobs_across_specs(store, tmp_path):
     """Two specs that expand to the same single job must run once — the
     second would otherwise overwrite the first's output directory while
@@ -847,3 +904,122 @@ def test_run_jobs_writes_summary_on_partial_failure(store, tmp_path):
     assert "manifest" in failed["error"].lower() or "mismatch" in failed["error"].lower()
     assert failed["symbol"] == "PARITY"
     assert failed["timeframe"] == "1h"
+
+
+# ─── Differential: job path vs legacy hand-built engine run (#556) ────────────
+
+
+def _legacy_cli_style_run(data_root: Path, strategy_path: Path):
+    """The pre-#556 ``runner.cli cmd_run`` engine path, replicated literally.
+
+    Strategy defaults + param overrides resolved, fee/slippage params merged
+    on top, then a hand-built ``BacktestConfig`` and ``engine.run`` — no job
+    spec anywhere in sight. This is the "old path" half of the differential:
+    whatever the shared builder refactor changes, this replica of today's
+    inline construction is the reference the new path must match.
+    """
+    from runner.daily_equity import attach_daily_equity
+    from runner.engines.base import (
+        BacktestConfig,
+        resolve_strategy_parameters,
+    )
+    from runner.engines.contract import default_signal_exit_fill_for_engine
+    from runner.engines.registry import get_engine
+    from runner.stats import merge_canonical_stats
+
+    parameters = resolve_strategy_parameters(
+        strategy_path, {"fast_length": 5, "slow_length": 20}
+    )
+    parameters = {**parameters, "fees": "zero", "slippage": "none"}
+    engine = get_engine("native")
+    config = BacktestConfig(
+        strategy_name="example_sma",
+        symbols=["PARITY"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        modeling_resolution="open_close",
+        signal_exit_fill=default_signal_exit_fill_for_engine(engine.name),
+        data_dir=str(data_root),
+        parameters=parameters,
+    )
+    result = engine.run(config, str(strategy_path))
+    attach_daily_equity(result, start="2024-01-01", end="2024-12-31")
+    merge_canonical_stats(result)
+    return result
+
+
+def _trade_signature(trades) -> list[tuple]:
+    """Every economically meaningful trade field, exit legs included."""
+    return [
+        (
+            trade.id,
+            trade.symbol,
+            trade.direction,
+            trade.entry_time,
+            trade.entry_price,
+            trade.quantity,
+            tuple(
+                (exit_.time, exit_.price, exit_.quantity, exit_.pnl, exit_.reason)
+                for exit_ in trade.exits
+            ),
+            trade.pnl,
+            trade.net_pnl,
+            trade.fees,
+            trade.exit_reason,
+            trade.holding_bars,
+        )
+        for trade in trades
+    ]
+
+
+_DIFFERENTIAL_STAT_KEYS = (
+    "total_trades",
+    "winners",
+    "losers",
+    "win_rate",
+    "profit_factor",
+    "total_pnl",
+    "avg_winner",
+    "avg_loser",
+    "max_drawdown_pct",
+    "sharpe_ratio",
+    "sortino_ratio",
+    "calmar_ratio",
+    "cagr",
+    "total_return",
+    "psr",
+    "p_value",
+    "daily_return_count",
+)
+
+
+def test_run_job_matches_legacy_cli_style_engine_run(store, tmp_path):
+    """Differential for #556: the spec/run_job path and the legacy
+    hand-built ``BacktestConfig`` path must produce identical trades and
+    canonical stats on the same data. Passes on the unfixed code — it pins
+    the equivalence the shared-builder refactor must preserve."""
+    from shared.models import BacktestResult
+
+    data_root, sha = store
+    job_result = run_job(_spec(sha), tmp_path / "job_out", data_dir=data_root)
+    job_full = BacktestResult.load(job_result.result_path)
+
+    legacy = _legacy_cli_style_run(
+        data_root, rjob.resolve_strategy_path("example_sma")
+    )
+
+    assert len(job_full.trades) == len(legacy.trades)
+    assert _trade_signature(job_full.trades) == _trade_signature(legacy.trades)
+    for key in _DIFFERENTIAL_STAT_KEYS:
+        job_value = job_full.stats.get(key)
+        legacy_value = legacy.stats.get(key)
+        if job_value is None or legacy_value is None:
+            assert job_value == legacy_value, key
+        else:
+            assert job_value == pytest.approx(
+                legacy_value, rel=1e-12, abs=1e-12
+            ), key
+    assert len(job_full.equity_curve) == len(legacy.equity_curve)

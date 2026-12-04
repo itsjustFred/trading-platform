@@ -289,9 +289,10 @@ def test_live_preflight_reports_unknown_deployment_account(tmp_path: Path) -> No
     )
 
     assert result.ok is False
-    assert result.deployment_errors == [
-        "orphan_strategy (missing-account): references unknown account_id."
-    ]
+    # G05: the YAML load refuses an unknown account_id outright (it could
+    # never trade), so preflight reports the config error instead of the
+    # downstream per-deployment diff.
+    assert result.deployment_errors == ["Unknown live account 'missing-account'"]
 
 
 

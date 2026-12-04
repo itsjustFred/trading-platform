@@ -1,0 +1,76 @@
+name: fetch-ohlcv
+description: >-
+  Sync the requested OHLCV files from the tp-ohlcv R2 mirror into a local
+  data root, and expose that root as the `data-root` output. Only the
+  requested symbols/timeframes are downloaded — never the whole bucket, and
+  never re-uploaded as an artifact (the repository is public).
+
+  IMPORTANT: composite actions cannot select a GitHub environment, so the
+  CALLING JOB must declare `environment: cloudflare_r2` for the R2_*
+  secrets to resolve. Pass them through the credential inputs below; do not
+  reference `secrets.*` inside this action.
+
+inputs:
+  symbols:
+    description: Space/comma separated symbols (e.g. "XAUUSD EURUSD").
+    required: true
+  timeframes:
+    description: >-
+      Space/comma separated platform timeframe spellings (1m, 30m, 1h, 4h,
+      1d, 1w, tick, s1, mn1).
+    required: true
+  dest:
+    description: >-
+      Data root to populate. Files land under `<dest>/ohlcv/<source>/`, so
+      `TP_TEST_OHLCV_DIR` or an engine `data_dir` points at `<dest>`.
+    required: true
+  source:
+    description: OHLCV store source to sync (the R2 mirror carries `dukascopy`).
+    required: false
+    default: dukascopy
+  bucket:
+    description: R2 bucket name.
+    required: false
+    default: tp-ohlcv
+  r2-access-key-id:
+    description: Value of the R2_ACCESS_KEY_ID secret from `cloudflare_r2`.
+    required: true
+  r2-secret-access-key:
+    description: Value of the R2_SECRET_ACCESS_KEY secret from `cloudflare_r2`.
+    required: true
+  r2-endpoint:
+    description: Value of the R2_ENDPOINT secret from `cloudflare_r2`.
+    required: true
+
+outputs:
+  data-root:
+    description: The resolved `<dest>` data root containing `ohlcv/`.
+    value: ${{ steps.fetch.outputs.data-root }}
+
+runs:
+  using: composite
+  steps:
+    - name: Sync OHLCV files from R2
+      id: fetch
+      shell: bash
+      env:
+        R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
+        R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
+        R2_ENDPOINT: ${{ inputs.r2-endpoint }}
+      run: |
+        set -euo pipefail
+        # fetch_ohlcv imports shared.ohlcv_store, which needs the project's
+        # dependencies (pandas, dotenv). `uv sync` does not put .venv on
+        # PATH, so prefer the workspace venv interpreter when the caller
+        # created one and fall back to `python` otherwise.
+        python_bin="python"
+        if [ -x "${{ github.workspace }}/.venv/bin/python" ]; then
+          python_bin="${{ github.workspace }}/.venv/bin/python"
+        fi
+        data_root="$("$python_bin" -m scripts.ci.fetch_ohlcv \
+          --dest "${{ inputs.dest }}" \
+          --source "${{ inputs.source }}" \
+          --symbols "${{ inputs.symbols }}" \
+          --timeframes "${{ inputs.timeframes }}" \
+          --bucket "${{ inputs.bucket }}")"
+        echo "data-root=${data_root}" >> "$GITHUB_OUTPUT"
