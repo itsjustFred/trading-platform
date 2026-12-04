@@ -1135,10 +1135,12 @@ class BrokerReconciliationManager:
         if account_type is None and adapter_implements(
             adapter, BaseLiveAdapter.account_type
         ):
-            # "Not proven hedged" skips the pass by design, but a broker whose
-            # adapter CAN report the type and reports nothing has an unreadable
-            # read, and a silently skipped check is the failure this log makes
-            # impossible: cross-attribution and volume drift would go
+            # "Not proven hedged" skips the pass by design (the same shape as
+            # the per-order phase's silent `adapter_implements` return in
+            # `_resolve_terminal_missing_orders`, which has nothing to log
+            # because it only ever declines an optional capability), but here
+            # the adapter CAN say the type and said nothing: a silently
+            # skipped check would let cross-attribution and volume drift go
             # unreported for the adapter's whole negative-cache window with no
             # trace. Alpaca and every adapter without the concept of an account
             # type stay silent - they are not in a degraded mode.
