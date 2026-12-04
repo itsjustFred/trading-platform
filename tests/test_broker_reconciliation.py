@@ -2024,6 +2024,110 @@ def test_position_mismatches_never_feed_the_streak_or_the_halt(
     assert halted == []
 
 
+def test_net_clean_pass_releases_a_halt_despite_position_drift(
+    isolated_db, tmp_path
+) -> None:
+    """The halt and its release read ONE expression (``net_drift``). A pass
+    whose net book is clean releases a halt the reconciler itself set, even
+    with per-position drift still reported: widening only half of that
+    expression could refuse entries forever on a net-clean account."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+    set_live_deployment_entries_halt(
+        DEPLOYMENT_ID, {"by": "broker_reconciliation", "at": "now"}
+    )
+    assert live_deployment_entries_halted(DEPLOYMENT_ID)
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings
+    assert report.findings == ()
+    assert live_deployment_entries_halted(DEPLOYMENT_ID) is False
+    actions = {
+        row["action"] for row in list_live_control_audit(target_id=DEPLOYMENT_ID)
+    }
+    assert "broker_reconciliation_entries_resume" in actions
+
+
+def test_resolver_budget_noise_clears_once_the_legacy_lots_close(
+    isolated_db, tmp_path
+) -> None:
+    """The cap's budget-exhausted findings are tied to the legacy lots that
+    outgrow it: once those lots close, the same account reconciles clean
+    instead of serving the noise forever."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    legacy_lots = MAX_POSITION_RESOLVER_LOOKUPS + 2
+    signal_ids = [
+        _entry_signal(
+            DEPLOYMENT_ID,
+            qty=10.0,
+            broker_order_id=f"ord-{index}",
+            position_id=None,
+        )
+        for index in range(legacy_lots)
+    ]
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[
+            _position_row(100 + index, 10.0) for index in range(legacy_lots)
+        ],
+        orders=[],
+        stops_supported=False,
+        # The surviving lots resolve through the opener resolver, so the
+        # second pass spends exactly the budget it has and no more.
+        position_targets={
+            signal_id: 100 + index
+            for index, signal_id in enumerate(signal_ids[:MAX_POSITION_RESOLVER_LOOKUPS])
+        },
+    )
+    manager = _manager(tmp_path, [])
+
+    first = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+    assert "position_attribution_unreadable" in {
+        f.kind for f in first.position_findings
+    }
+
+    # Two of the legacy lots close (their entries are fully reduced) and their
+    # broker positions close with them: the book is inside the budget again.
+    for signal_id in signal_ids[-2:]:
+        exit_signal_id, _ = save_live_signal(
+            make_live_signal(
+                id=uuid4(),
+                deployment_id=DEPLOYMENT_ID,
+                symbol="AAPL",
+                action="sell",
+                theoretical_price=100.0,
+                timestamp=datetime.now(timezone.utc),
+                metadata={
+                    "broker_order_id": f"ord-x-{signal_id}",
+                    "qty": 10.0,
+                    "exit_only": True,
+                    "exit_target_signal_id": signal_id,
+                },
+            )
+        )
+        _fill(exit_signal_id, broker_order_id=f"ord-x-{signal_id}", qty=10.0)
+    adapter.positions = [_position_row(100 + index, 10.0) for index in range(10)]
+
+    second = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert second.position_findings == ()
+    assert second.ok is True
+
+
 def test_unreadable_account_type_logs_and_keeps_the_per_symbol_check(
     isolated_db, tmp_path, caplog
 ) -> None:

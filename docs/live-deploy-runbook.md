@@ -818,14 +818,21 @@ mark the report `ok: false` / `mismatches: true`, but they deliberately do
 net-per-symbol floor keeps that blast radius. Netted accounts, Alpaca and
 accounts whose type cannot be proven reconcile per-symbol only.
 
+A skipped per-position pass is never silent: a proven-hedging account whose
+account type cannot be read logs
+`alert=broker_reconciliation_account_type_unreadable`, and one whose adapter
+cannot resolve exit position targets logs
+`alert=broker_reconciliation_position_check_unsupported` (only cTrader runs
+the pass today, and it implements the resolver). The halt-bearing report
+fields stay `consecutive_mismatches` and `entries_halted_deployment_ids`;
+`mismatches: true` on its own means this pass found drift and nothing more.
+
 The opener resolver may read a position's order list at the broker, so one
 pass makes at most 10 such reads (plus a 60s deadline for the whole phase);
 lots the budget cannot reach are reported as
-`position_attribution_unreadable` rather than silently passing, and the next
-pass retries them. A cTrader account whose account type cannot be read keeps
-the per-symbol check and logs
-`alert=broker_reconciliation_account_type_unreadable`, so a skipped
-per-position pass is never silent.
+`position_attribution_unreadable` - named by symbol and signal id - rather
+than silently passing, and the report returns to clean once the legacy lots
+close.
 
 Settings live in deployment `settings` (see `live_deployments.example.yaml`).
 Broker state is account-level, so the strictest values across an account's

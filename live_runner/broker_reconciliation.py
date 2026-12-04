@@ -122,10 +122,12 @@ ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS = 60.0
 #: silently. Persisted ids cost no lookup, so a #577-onward book is never
 #: capped at all.
 MAX_POSITION_RESOLVER_LOOKUPS = 10
-#: One deadline for the whole resolver phase, mirroring the per-order phase:
-#: ten slow-but-answering brokers must not serialize into a pass that takes
-#: minutes to fail closed.
-POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS = ORDER_STATE_LOOKUP_PHASE_TIMEOUT_SECONDS
+#: One deadline for the whole resolver phase. Its own literal, not an alias of
+#: the per-order phase bound: a future edit tuned for slower brokers there
+#: must not silently rebind this one, because accounts reconcile sequentially
+#: and other accounts' pass, streak and report would stall behind the larger
+#: window.
+POSITION_RESOLVER_PHASE_TIMEOUT_SECONDS = 60.0
 
 
 def _track_read_task(
@@ -229,7 +231,7 @@ class AccountReconciliationReport:
         """Whether this pass found ANY drift - served as the report's
         ``mismatches`` flag.
 
-        Deliberately wider than the streak input (``mismatched`` in
+        Deliberately wider than the streak input (``net_drift`` in
         ``reconcile_account``): this flag means "this pass found drift", the
         streak means "the net-per-symbol floor found drift" and is what halts
         entries. Only per-symbol findings move ``consecutive_mismatches`` and
@@ -1173,6 +1175,25 @@ class BrokerReconciliationManager:
         if not adapter_implements(
             adapter, BaseLiveAdapter.resolve_exit_position_target
         ):
+            # A proven-hedging account whose adapter cannot name a lot's
+            # position gets the per-symbol check only. Same rule as the
+            # account-type skip above: the skip is the fail-closed choice for
+            # an adapter that cannot answer, but the report must not stay
+            # silently green - cross-attribution and volume drift would go
+            # unreported on that account with no trace at all. Only cTrader
+            # reaches this today; it implements the resolver.
+            logger.warning(
+                "Broker reconciliation adapter cannot resolve exit position "
+                "targets; per-position check skipped",
+                extra={
+                    "data": {
+                        "alert": (
+                            "broker_reconciliation_position_check_unsupported"
+                        ),
+                        "account_id": account_id,
+                    }
+                },
+            )
             return []
         try:
             lots = await asyncio.to_thread(
@@ -1552,13 +1573,20 @@ class BrokerReconciliationManager:
                         )
                     ]
 
-        mismatched = bool(findings)
-        streak = self._streaks.get(account_id, 0) + 1 if mismatched else 0
+        # ONE expression drives the entire halt state machine: the streak, the
+        # halt condition and its release. The advertised "feed per-position
+        # findings into the streak" policy change would be an edit of exactly
+        # this line - and an edit that widened only half of it (halt without
+        # release, or release without halt) could refuse entries indefinitely
+        # on an account whose net book is clean. Position findings are
+        # report-only on purpose (#422 step 5), so they are NOT part of it.
+        net_drift = bool(findings)
+        streak = self._streaks.get(account_id, 0) + 1 if net_drift else 0
         self._streaks[account_id] = streak
 
         halted: list[str] = []
         active = self._active_deployments(deployments)
-        should_halt = mismatched and streak >= config.consecutive_mismatches and bool(active)
+        should_halt = net_drift and streak >= config.consecutive_mismatches and bool(active)
         if should_halt:
             for deployment in active:
                 deployment_id = str(deployment.id)
@@ -1568,7 +1596,7 @@ class BrokerReconciliationManager:
                     )
                     if isinstance(marker, Mapping) and marker.get("by") == ENTRIES_HALT_ACTOR:
                         # The halt is already in force. Rewriting the marker
-                        # and auditing on every mismatched pass would spam the
+                        # and auditing on every drifted pass would spam the
                         # control trail and keep bumping ``at``; the report
                         # and the mismatch log still carry the live streak.
                         halted.append(deployment_id)
@@ -1609,7 +1637,7 @@ class BrokerReconciliationManager:
                             error=str(exc),
                         )
                     )
-        elif not mismatched:
+        elif not net_drift:
             # A clean pass releases a halt the reconciler itself set. The
             # helper only clears a marker it owns, so an operator's own flag
             # (or a halt on a deployment that left ACTIVE/PAUSED) is untouched.
@@ -1639,7 +1667,7 @@ class BrokerReconciliationManager:
                         },
                     )
 
-        if mismatched:
+        if net_drift:
             log = logger.error if streak >= config.consecutive_mismatches else logger.warning
             log(
                 "Broker reconciliation found a mismatch"
@@ -1683,7 +1711,7 @@ class BrokerReconciliationManager:
             account_id=account_id,
             generated_at=generated_at,
             ok=(
-                not mismatched
+                not net_drift
                 and not position_findings
                 and not resume_failures
             ),
