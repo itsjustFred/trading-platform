@@ -5885,6 +5885,9 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
         # rest of the codebase accepts for boolean config.
         exit_only = exit_only.strip().lower() in {"1", "true", "yes", "y", "on"}
     return bool(exit_only) or (
+        # EXIT_ONLY_RISK_SIZING_MODE is the single source of this literal:
+        # every caller shares this predicate, so the constant's value is the
+        # contract - renaming it is a deliberate, repo-wide change.
         str(metadata.get("risk_sizing_mode") or "").strip().lower()
         == EXIT_ONLY_RISK_SIZING_MODE
     )

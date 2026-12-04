@@ -314,7 +314,9 @@ class CTraderBrokerCloseScan:
         the position's own ``tradeData.openTimestamp``): a cached read taken
         under a different ``from`` bound is never reused, because a narrower
         window can miss the opening order - the oldest row, exactly what a
-        truncated read drops.
+        truncated read drops. Only ``from`` is part of the cache key: ``to``
+        is always "now" per call today, and must stay that way - giving it an
+        explicit bound would require keying the cache on the full tuple.
         """
         key = int(position_id)
         window_from = order_window[0] if order_window is not None else None

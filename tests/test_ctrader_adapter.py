@@ -5604,7 +5604,7 @@ def test_account_type_unknown_value_is_none() -> None:
 # would let a strategy exit cancel a live position's stop.
 
 
-def _cancel_test_adapter(orders: list[SimpleNamespace]):
+def _cancel_test_adapter(monkeypatch, orders: list[SimpleNamespace]):
     adapter = CTraderLiveAdapter(
         app_id="app",
         app_secret="secret",
@@ -5633,6 +5633,13 @@ def _cancel_test_adapter(orders: list[SimpleNamespace]):
         cancelled.append(int(order_id))
 
     adapter._cancel_order_id = _cancel
+    # The grouped cancel verifies an id-only match by resolving the order id
+    # back to a signal on this account; echoing the id itself keeps it inside
+    # the deployment's ref set, which is what a persisted own-order looks like.
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, broker_order_id: str(broker_order_id),
+    )
     return adapter, cancelled
 
 
@@ -5655,8 +5662,9 @@ def _book_order(
     )
 
 
-def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol() -> None:
+def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(1, order_type=1),
             _book_order(2, order_type=2, client_order_id="sig-2"),
@@ -5671,11 +5679,12 @@ def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol() -> None:
     assert outcome.failed == ()
 
 
-def test_cancel_orders_never_touches_position_protections() -> None:
+def test_cancel_orders_never_touches_position_protections(monkeypatch) -> None:
     """A ref colliding with an attached SL/TP protection must not cancel it
     and must not report it either: protections are position risk controls,
     never a ref target - the orphaned-protection sweep owns them."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(7, order_type=5, client_order_id="entry-sig"),
             _book_order(8, order_type=1),
@@ -5690,10 +5699,11 @@ def test_cancel_orders_never_touches_position_protections() -> None:
     assert outcome.complete is True
 
 
-def test_cancel_orders_reports_a_matched_working_market_order() -> None:
+def test_cancel_orders_reports_a_matched_working_market_order(monkeypatch) -> None:
     """A MARKET entry can rest with a partial fill; a ref naming it must not
     read complete just because MARKET orders are not cancellable."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(4, order_type=4, client_order_id="mkt-sig"),
             _book_order(5, order_type=4, status=2, client_order_id="dead-sig"),
@@ -5708,8 +5718,9 @@ def test_cancel_orders_reports_a_matched_working_market_order() -> None:
     assert outcome.complete is False
 
 
-def test_cancel_orders_leaves_other_symbols_working_and_dead_orders() -> None:
+def test_cancel_orders_leaves_other_symbols_working_and_dead_orders(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(1, symbol_id=200),  # GBPUSD: ref names it, wrong symbol
             _book_order(2, status=2),  # filled: not working
@@ -5726,8 +5737,8 @@ def test_cancel_orders_leaves_other_symbols_working_and_dead_orders() -> None:
     assert outcome.unidentified == ("order:1",)
 
 
-def test_cancel_orders_unresolvable_symbol_is_unidentified() -> None:
-    adapter, cancelled = _cancel_test_adapter([_book_order(9, symbol_id=999)])
+def test_cancel_orders_unresolvable_symbol_is_unidentified(monkeypatch) -> None:
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(9, symbol_id=999)])
 
     outcome = asyncio.run(adapter.cancel_orders({"9"}, symbol="EURUSD"))
 
@@ -5735,8 +5746,9 @@ def test_cancel_orders_unresolvable_symbol_is_unidentified() -> None:
     assert outcome.unidentified == ("order:9",)
 
 
-def test_cancel_orders_refused_cancel_is_failed_not_dropped() -> None:
+def test_cancel_orders_refused_cancel_is_failed_not_dropped(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [_book_order(1), _book_order(2)]
     )
 
@@ -5754,10 +5766,11 @@ def test_cancel_orders_refused_cancel_is_failed_not_dropped() -> None:
     assert outcome.failed == ("1",)
 
 
-def test_cancel_orders_unknown_outcome_is_recorded_and_the_rest_continue() -> None:
+def test_cancel_orders_unknown_outcome_is_recorded_and_the_rest_continue(monkeypatch) -> None:
     """An unclassifiable answer is ``unknown`` per item - not done, not
     refused - and the remaining named orders are still cancelled."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [_book_order(1), _book_order(2), _book_order(3)]
     )
 
@@ -6906,10 +6919,10 @@ def test_close_position_proto_reports_an_unreadable_position_id() -> None:
 # ── #422 round 2: mutation-survivor pins ─────────────────────────────────────
 
 
-def test_cancel_orders_by_symbol_reports_a_cross_symbol_ref_collision() -> None:
+def test_cancel_orders_by_symbol_reports_a_cross_symbol_ref_collision(monkeypatch) -> None:
     """A ref under EURUSD naming an order that lives on GBPUSD cannot be
     proven this sweep's to cancel: unidentified, never silently skipped."""
-    adapter, cancelled = _cancel_test_adapter([_book_order(7, symbol_id=200)])
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(7, symbol_id=200)])
 
     outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
 
@@ -6917,11 +6930,12 @@ def test_cancel_orders_by_symbol_reports_a_cross_symbol_ref_collision() -> None:
     assert outcome.unidentified == ("order:7",)
 
 
-def test_cancel_orders_by_symbol_never_cancels_a_foreign_client_order_id() -> None:
+def test_cancel_orders_by_symbol_never_cancels_a_foreign_client_order_id(monkeypatch) -> None:
     """A broker-order-id ref must not cancel an order whose clientOrderId
     names a signal the stopped deployment does not own - the account may
     have been repointed to a sibling deployment since the ref was stored."""
     foreign, cancelled_foreign = _cancel_test_adapter(
+        monkeypatch,
         [_book_order(7, client_order_id="sibling-signal")]
     )
     outcome = asyncio.run(
@@ -6931,13 +6945,14 @@ def test_cancel_orders_by_symbol_never_cancels_a_foreign_client_order_id() -> No
     assert outcome.complete is True
 
     # An empty clientOrderId (broker-assigned id) stays matchable.
-    anon, cancelled_anon = _cancel_test_adapter([_book_order(7)])
+    anon, cancelled_anon = _cancel_test_adapter(monkeypatch, [_book_order(7)])
     outcome = asyncio.run(anon.cancel_orders_by_symbol({"EURUSD": {"7"}}))
     assert cancelled_anon == [7]
     assert outcome.completed == 1
 
     # A clientOrderId equal to the ref itself still matches.
     own, cancelled_own = _cancel_test_adapter(
+        monkeypatch,
         [_book_order(7, client_order_id="7")]
     )
     outcome = asyncio.run(own.cancel_orders_by_symbol({"EURUSD": {"7"}}))
@@ -6945,10 +6960,38 @@ def test_cancel_orders_by_symbol_never_cancels_a_foreign_client_order_id() -> No
     assert outcome.completed == 1
 
 
-def test_cancel_orders_by_symbol_skips_position_protections() -> None:
+def test_cancel_orders_by_symbol_verifies_id_only_matches_on_this_account(
+    monkeypatch,
+) -> None:
+    """A broker-order-id ref with a blank clientOrderId is only cancelled
+    when the order id resolves, on THIS account, to this deployment's own
+    signal - after a repoint a stale persisted id can collide with a foreign
+    working order the clientOrderId guard cannot catch (#422 review)."""
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(7)])
+    # The id resolves to a signal that is NOT in this deployment's refs
+    # (a sibling's, or nothing at all): unidentified, never cancelled.
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, _broker_order_id: "sibling-signal-id",
+    )
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled == []
+    assert outcome.unidentified == ("order:7",)
+
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, _broker_order_id: None,
+    )
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled == []
+    assert outcome.unidentified == ("order:7",)
+
+
+def test_cancel_orders_by_symbol_skips_position_protections(monkeypatch) -> None:
     """An SL/TP protection named by a ref is never cancelled and never
     reported: protections belong to the orphaned-protection sweep."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(7, order_type=5, client_order_id="prot"),
             _book_order(8),
@@ -6965,9 +7008,10 @@ def test_cancel_orders_by_symbol_skips_position_protections() -> None:
     assert outcome.failed == ()
 
 
-def test_cancel_orders_still_cancels_through_the_grouped_sweep() -> None:
+def test_cancel_orders_still_cancels_through_the_grouped_sweep(monkeypatch) -> None:
     """The per-symbol entry point delegates to the grouped pass."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [_book_order(1, client_order_id="sig-1")]
     )
 

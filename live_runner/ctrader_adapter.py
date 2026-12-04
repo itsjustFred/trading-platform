@@ -6514,6 +6514,25 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                     f"order:{order_id if order_id is not None else client_order_id}"
                 )
                 continue
+            if matched_by_id and not matched_by_client:
+                # Reaching here with an id-only match means the order's
+                # clientOrderId is empty, so nothing on the order itself
+                # vouches for it: after a repoint a stale persisted
+                # broker_order_id can equal a foreign working order's numeric
+                # id. The id must resolve, on THIS account, to one of this
+                # deployment's own signals - anything else is unidentified,
+                # never cancelled (#422 review).
+                resolved_signal_id = await asyncio.to_thread(
+                    find_live_signal_id_by_broker_order_id,
+                    self.account_config_id,
+                    str(order_id),
+                )
+                if (
+                    resolved_signal_id is None
+                    or str(resolved_signal_id) not in all_refs
+                ):
+                    unidentified.append(order_label)
+                    continue
             if order_id is None:
                 unidentified.append(
                     f"order:{client_order_id or getattr(order, 'orderId', None)!r}"
