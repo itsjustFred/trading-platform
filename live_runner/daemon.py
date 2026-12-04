@@ -79,6 +79,7 @@ from live_runner.daemon_supervisor import (
     shutdown_cleanup,
     supervise_loop_tasks,
     sync_services_loop,
+    validate_shutdown_budgets,
 )
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
@@ -5318,6 +5319,9 @@ async def _run_daemon_locked(
     failed, so a broker outcome may be unknown and needs reconciliation. A
     crash re-raises after the bounded cleanup ran.
     """
+    validate_shutdown_budgets(
+        drain_timeout=drain_timeout_seconds, cleanup_timeout=cleanup_timeout_seconds
+    )
     accounts_env = _accounts_env_file(accounts_env)
     runtime = current_runtime()
     shutdown = shutdown if shutdown is not None else runtime.shutdown
@@ -5523,6 +5527,12 @@ async def run_daemon(
     coordinator inside ``_run_daemon_locked`` (unless ``install_signal_handlers``
     is false, e.g. in tests that drive the coordinator directly).
     """
+    # Before anything runs: a budget override that cannot honour the
+    # documented worst case fails here, never inside the shutdown ``finally``
+    # where it would mask an in-flight crash's verdict.
+    validate_shutdown_budgets(
+        drain_timeout=drain_timeout_seconds, cleanup_timeout=cleanup_timeout_seconds
+    )
     initialize_runtime()
     # Ops alert channel (#304): ERROR records and explicit `alert=` records are
     # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the

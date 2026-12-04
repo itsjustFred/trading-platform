@@ -20,7 +20,11 @@ from typing import Any
 import pytest
 
 import live_runner.daemon_supervisor as supervisor
-from live_runner.shutdown import DEFAULT_CLEANUP_TIMEOUT_SECONDS, ShutdownCoordinator
+from live_runner.shutdown import (
+    DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+    DEFAULT_DRAIN_TIMEOUT_SECONDS,
+    ShutdownCoordinator,
+)
 
 ACCOUNT_ID = "acct-1"
 PHASE_BUDGET = 0.05
@@ -379,7 +383,9 @@ class TestShutdownGuards:
     """The ``shutdown_cleanup`` contract guards: the override may only shrink
     the documented budget, and the phase-name spellings must stay in sync."""
 
-    @pytest.mark.parametrize("bad_timeout", [0.0, -1.0, DEFAULT_CLEANUP_TIMEOUT_SECONDS + 1])
+    @pytest.mark.parametrize(
+        "bad_timeout", [0.0, -1.0, DEFAULT_CLEANUP_TIMEOUT_SECONDS + 1]
+    )
     def test_an_out_of_range_cleanup_timeout_is_refused(
         self, bad_timeout: float
     ) -> None:
@@ -399,6 +405,28 @@ class TestShutdownGuards:
 
         asyncio.run(_probe())
 
+    @pytest.mark.parametrize(
+        "bad_timeout", [0.0, -1.0, DEFAULT_DRAIN_TIMEOUT_SECONDS + 1]
+    )
+    def test_an_out_of_range_drain_timeout_is_refused(
+        self, bad_timeout: float
+    ) -> None:
+        async def _probe() -> None:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            with pytest.raises(ValueError, match="drain_timeout"):
+                await supervisor.shutdown_cleanup(
+                    loop_tasks=(),
+                    active_listener_tasks={},
+                    active_adapters={},
+                    scheduler=_RecordingScheduler(),
+                    shutdown=coordinator,
+                    drain_timeout=bad_timeout,
+                    cleanup_timeout=PHASE_BUDGET,
+                )
+
+        asyncio.run(_probe())
+
     def test_a_renamed_phase_budget_fails_before_the_drain(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -411,7 +439,7 @@ class TestShutdownGuards:
         )
 
         async def _probe() -> None:
-            with pytest.raises(AssertionError, match="out of sync"):
+            with pytest.raises(ValueError, match="out of sync"):
                 await _cleanup()
 
         asyncio.run(_probe())
@@ -488,6 +516,36 @@ class TestSuperviseLoopTasks:
                 await idle
             with pytest.raises(asyncio.CancelledError):
                 await stop_waiter
+
+        asyncio.run(_probe())
+
+    def test_a_loop_that_crashed_as_the_stop_landed_still_raises(self) -> None:
+        """A crash finishing in the same instant ``shutdown.requested`` flips
+        must not be dropped: the watch drains the already-done tasks once
+        after the loop exits, so the run reports the crash, not ``EXIT_OK``."""
+
+        async def _crash() -> None:
+            raise RuntimeError("loop exploded at stop")
+
+        async def _idle() -> None:
+            await asyncio.sleep(3600)
+
+        async def _probe() -> None:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            crashed = asyncio.ensure_future(_crash())
+            idle = asyncio.ensure_future(_idle())
+            stop_waiter = asyncio.ensure_future(coordinator.wait())
+            await asyncio.sleep(0)  # let the crash land before the stop
+            coordinator.request("test_stop")
+            with pytest.raises(RuntimeError, match="loop exploded at stop"):
+                await supervisor.supervise_loop_tasks(
+                    (crashed, idle), stop_waiter, coordinator
+                )
+            idle.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await idle
+            await stop_waiter  # it completed when the stop was requested
 
         asyncio.run(_probe())
 

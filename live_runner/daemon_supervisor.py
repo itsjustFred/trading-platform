@@ -18,7 +18,10 @@ every wait is bounded:
   still running after ``WORKER_JOIN_TIMEOUT_SECONDS`` raise
   :class:`WorkerJoinTimeout` and the single-instance lock stays held - a
   worker that may still write must never share the database with the next
-  daemon.
+  daemon. It reads CPython's private ``_default_executor`` to find the
+  ``to_thread`` pool: production runs CPython, and a foreign loop simply
+  skips the join (``to_thread`` work would not sit on a default executor
+  there anyway).
 * :func:`daemon_lock_path` derives the lock file from the database file
   ``shared.database.live_db_path`` resolves - the file SQLAlchemy really
   opens - and refuses URLs that name no file unambiguously.
@@ -43,6 +46,7 @@ from typing import TYPE_CHECKING
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+    DEFAULT_DRAIN_TIMEOUT_SECONDS,
     ShutdownCoordinator,
     release_twisted_reactor_threads_bounded,
 )
@@ -111,6 +115,36 @@ SHUTDOWN_PHASE_BUDGETS: tuple[tuple[str, float], ...] = (
     ("close_archive", CLOSE_ARCHIVE_BUDGET_SECONDS),
     ("release_reactor", RELEASE_REACTOR_BUDGET_SECONDS),
 )
+
+
+def validate_shutdown_budgets(
+    *, drain_timeout: float, cleanup_timeout: float | None
+) -> None:
+    """Refuse shutdown budgets that cannot honour the documented worst case.
+
+    Both budgets may only *shrink* the runbook's figures: a larger drain or
+    per-phase budget would push a real shutdown past ``TimeoutStopSec``, so
+    systemd SIGKILLs the daemon before the exit code - the record that a
+    broker outcome was left unknown - reaches the journal, and ``0`` would
+    fail every wait instantly. ``run_daemon`` calls this at entry so a bad
+    override fails before the run (never masking an in-flight crash from the
+    shutdown ``finally``); :func:`shutdown_cleanup` calls it again for
+    direct callers.
+    """
+    if not 0 < drain_timeout <= DEFAULT_DRAIN_TIMEOUT_SECONDS:
+        raise ValueError(
+            "drain_timeout may only shrink the documented drain budget "
+            f"(0 < drain_timeout <= {DEFAULT_DRAIN_TIMEOUT_SECONDS}); "
+            f"got {drain_timeout!r}"
+        )
+    if cleanup_timeout is not None and not (
+        0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
+    ):
+        raise ValueError(
+            "cleanup_timeout may only shrink the documented per-phase budget "
+            f"(0 < cleanup_timeout <= {DEFAULT_CLEANUP_TIMEOUT_SECONDS}); "
+            f"got {cleanup_timeout!r}"
+        )
 
 
 async def bounded_phase(
@@ -253,18 +287,9 @@ async def shutdown_cleanup(
     broker mutations a shutdown lets run are ones the daemon had already started
     before the stop flag - and it lets them finish.
     """
-    # The override exists to scale the sequence *down* in tests and embedders:
-    # a larger value would push a real shutdown past the ``TimeoutStopSec`` the
-    # runbook's worst case is built on, and ``0`` would fail every phase
-    # instantly - both are refused rather than silently honoured.
-    if cleanup_timeout is not None and not (
-        0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
-    ):
-        raise ValueError(
-            "cleanup_timeout may only shrink the documented per-phase budget "
-            f"(0 < cleanup_timeout <= {DEFAULT_CLEANUP_TIMEOUT_SECONDS}); "
-            f"got {cleanup_timeout!r}"
-        )
+    validate_shutdown_budgets(
+        drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout
+    )
     # Built at call time, not import time: a test or embedder that scales the
     # named budgets must see its values here.
     budgets = (
@@ -275,14 +300,20 @@ async def shutdown_cleanup(
     # The literal ``budgets[...]`` lookups below are the second spelling of the
     # phase names in ``SHUTDOWN_PHASE_BUDGETS``: a rename on one side must fail
     # here, before the drain, not as a ``KeyError`` halfway through the sequence.
-    assert set(budgets) == {
+    # A real raise, not ``assert``: an ``-O`` run must not strip the guard.
+    expected_phases = {
         "cancel_loops",
         "cancel_listeners",
         "stop_scheduler",
         "disconnect_adapters",
         "close_archive",
         "release_reactor",
-    }, f"shutdown phase budgets out of sync: {sorted(budgets)}"
+    }
+    if set(budgets) != expected_phases:
+        raise ValueError(
+            f"shutdown phase budgets out of sync with shutdown_cleanup: "
+            f"{sorted(budgets)}"
+        )
     ok = True
     # 1. Let the broker work that is already in flight finish: an order
     #    submission a listener task owns, a trailing-stop amendment, a stopped
@@ -391,7 +422,10 @@ async def shutdown_cleanup(
     #    never fatal to the exit code.
     async def _close_signal_archive() -> None:
         try:
-            await asyncio.to_thread(get_signal_archive().close, timeout=5.0)
+            await asyncio.to_thread(
+                get_signal_archive().close,
+                timeout=min(5.0, budgets["close_archive"]),
+            )
         except Exception:  # except-kind: loop-survival
             logger.warning(
                 "Signal archive close failed during shutdown",
@@ -457,6 +491,20 @@ async def supervise_loop_tasks(
                     failure = exc
         if failure is not None:
             raise failure
+    # The watch can also end with tasks that finished in the same instant the
+    # stop was requested: retrieve them once so a crash is re-raised here
+    # rather than dropped - and never left "never retrieved" for ``os._exit``
+    # to hide entirely.
+    failure = None
+    for task in [task for task in pending if task.done()]:
+        pending.discard(task)
+        try:
+            task.result()
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        raise failure
 
 
 class WorkerJoinTimeout(RuntimeError):
