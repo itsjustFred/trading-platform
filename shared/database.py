@@ -46,6 +46,11 @@ from shared.constants import normalize_symbols
 from shared.deployment_source import resolve_signal_source_columns
 from shared.fill_keys import canonical_utc_timestamp
 from shared.logging import get_logger
+from shared.loss_breaker import (
+    LossBreakerSeries,
+    observe_loss_breaker_series,
+    utc_day_key,
+)
 from shared.models import (
     LEGACY_SIGNAL_EXIT_FILL,
     PRICE_DERIVED,
@@ -7903,11 +7908,7 @@ def _loss_breaker_observe_lock(scope: str) -> threading.Lock:
 
 def _loss_breaker_utc_day(observed_at: datetime) -> str:
     """The UTC calendar day ``observed_at`` falls on, as ``YYYY-MM-DD``."""
-    if observed_at.tzinfo is None:
-        aware = observed_at.replace(tzinfo=timezone.utc)
-    else:
-        aware = observed_at
-    return aware.astimezone(timezone.utc).date().isoformat()
+    return utc_day_key(observed_at)
 
 
 def get_live_loss_breaker_state(scope: str) -> LiveLossBreakerRecord | None:
@@ -7946,23 +7947,35 @@ def _apply_loss_breaker_observation(
 ) -> None:
     """Apply one equity observation to an existing breaker ``row``.
 
-    UTC day boundary: the daily breaker resets automatically. The new day's
-    baseline is the equity last seen before the boundary, not this
-    observation - a gap across midnight is a loss of the new day, not its
-    starting capital. ``equity_anchor`` is write-once: it is filled only
-    while the row's anchor is NULL, so the scope's equity series moves only
-    with the deployment's own P&L afterwards.
+    The series math itself lives in ``shared.loss_breaker``
+    (:func:`observe_loss_breaker_series`) — the same state machine the
+    backtest ``rules.loss_breaker`` rule runs (#431). UTC day boundary:
+    the daily breaker resets automatically. The new day's baseline is the
+    equity last seen before the boundary, not this observation - a gap
+    across midnight is a loss of the new day, not its starting capital.
+    ``equity_anchor`` is write-once: it is filled only while the row's
+    anchor is NULL, so the scope's equity series moves only with the
+    deployment's own P&L afterwards.
     """
-    if row.utc_day != utc_day:
-        row.utc_day = utc_day
-        row.day_start_equity = (
-            float(row.last_equity) if row.last_equity is not None else equity_value
-        )
-        row.daily_breached = False
+    prior = LossBreakerSeries(
+        utc_day=row.utc_day,
+        day_start_equity=float(row.day_start_equity),
+        peak_equity=float(row.peak_equity),
+        daily_breached=bool(row.daily_breached),
+        drawdown_breached=bool(row.drawdown_breached),
+        last_equity=(
+            float(row.last_equity) if row.last_equity is not None else None
+        ),
+    )
+    nxt = observe_loss_breaker_series(prior, equity_value, observed_naive)
+    row.utc_day = nxt.utc_day
+    row.day_start_equity = nxt.day_start_equity
+    row.daily_breached = nxt.daily_breached
+    row.drawdown_breached = nxt.drawdown_breached
+    row.peak_equity = nxt.peak_equity
+    row.last_equity = nxt.last_equity
     if row.equity_anchor is None and anchor_value is not None:
         row.equity_anchor = anchor_value
-    row.peak_equity = max(float(row.peak_equity), equity_value)
-    row.last_equity = equity_value
     row.last_observed_at = observed_naive
     row.updated_at = observed_naive
 
