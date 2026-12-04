@@ -686,6 +686,15 @@ ACCOUNT_COUNT_BASIS = "account_count"
 UNKNOWN_BASIS = "unknown"
 
 
+#: Which setting each cap scope reads. Keyed by the exhaustive scope Literal, so
+#: a new scope (or a misspelled one) fails type-checking instead of silently
+#: falling back to one of the two keys and misnaming which limit bound.
+_CAP_KEYS: dict[str, str] = {
+    "account": "max_positions",
+    "deployment": "max_deployment_positions",
+}
+
+
 class PositionLimitError(ValueError):
     """An open-position cap refused a live entry (#422).
 
@@ -701,7 +710,7 @@ class PositionLimitError(ValueError):
     def __init__(
         self,
         *,
-        scope: str,
+        scope: Literal["account", "deployment"],
         count: int,
         limit: int,
         account_id: str,
@@ -716,9 +725,7 @@ class PositionLimitError(ValueError):
         self.deployment_id = deployment_id
         self.symbol = symbol
         self.basis = basis
-        cap_key = (
-            "max_positions" if scope == "account" else "max_deployment_positions"
-        )
+        cap_key = _CAP_KEYS[scope]
         if scope == "account":
             what = "open broker positions on the account"
         elif basis == ACCOUNT_COUNT_BASIS:
@@ -813,6 +820,15 @@ def size_live_signal_for_submission(
             deployment_id=str(deployment.id),
             symbol=signal.symbol,
         )
+    if current_positions is None and deployment_positions is not None:
+        # The other direction, so the pair cannot be satisfied with half of it:
+        # a caller that measured this deployment's share but not the account's
+        # would leave ``max_positions`` unchecked while looking complete.
+        raise ValueError(
+            "current_positions is required when deployment_positions is "
+            "supplied: the account-wide cap measures every open position, and "
+            "a one-sided count would leave it unchecked"
+        )
     trusted_deployment_positions: int | None = None
     if deployment_positions is not None:
         trusted_deployment_positions = coerce_setting_int(
@@ -821,14 +837,15 @@ def size_live_signal_for_submission(
             minimum=0,
         )
     elif current_positions is not None and limits.deployment < limits.account:
-        # A caller that measured the account but not this deployment's share
-        # cannot have its cake both ways. Substituting the account count would
-        # be right on a netted book and wrong on a shared hedged one, where it
-        # charges siblings' and manual positions to this deployment and refuses
-        # its entries while it holds none of its own; skipping the check would
-        # leave a configured cap silently unenforced. Neither is guessable here
-        # - the book shape is a broker read - so the omission is refused loudly
-        # instead of being resolved into one of the two wrong answers.
+        # The deployment cap is configured to bind below the account cap, so the
+        # account count alone cannot measure it. Substituting the account count
+        # would be right on a netted book and wrong on a shared hedged one,
+        # where it charges siblings' and manual positions to this deployment and
+        # refuses its entries while it holds none of its own; skipping the check
+        # would leave the configured cap silently unenforced. Neither is
+        # guessable here - the book shape is a broker read - so the omission is
+        # refused loudly instead of being resolved into one of the two wrong
+        # answers.
         #
         # Keyed off the CAP rather than off the count, deliberately: a
         # count-keyed branch is "unreachable" on the production path (the gate
@@ -2428,7 +2445,16 @@ async def _deployment_open_positions_count(
     # this deployment's cap by it. That is a choice, not a rounding detail, so
     # the split is logged whenever attribution actually runs and escalated to
     # WARNING when any position could not be classified.
-    attribution_log = logger.warning if resolution.unresolved else logger.info
+    # WARNING, not INFO, whenever the deployment cap is the one that binds or
+    # whenever a position could not be classified: on this path the split IS the
+    # cap's measurement basis, and an operator who configured
+    # ``max_deployment_positions`` has to be able to see it without raising the
+    # log level.
+    attribution_log = (
+        logger.warning
+        if resolution.unresolved or limits.deployment < limits.account
+        else logger.info
+    )
     attribution_log(
         "Per-deployment position attribution for deployment %s: %d owned, "
         "%d unresolved, %d foreign, against the account cap %d and this "
