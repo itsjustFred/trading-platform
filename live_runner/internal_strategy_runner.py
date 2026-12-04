@@ -1030,9 +1030,9 @@ class InternalStrategyRunner:
         cancel path so a partially failed cancel is retried next pass: the
         working-order narrowing makes an already-cancelled pending a no-op.
         ``reason`` names why the deployment is unmanaged and is logged per
-        cancelled pending. Returns True when working pending targets were
-        found and a cancel was attempted, so callers can report the
-        retirement once.
+        cancelled pending. Returns True only when the cancel provably
+        completed, so callers report the retirement once — an unsettled
+        sweep stays silent here and retries next pass.
         """
         deployment_id = str(deployment.id)
         try:
@@ -1094,7 +1094,7 @@ class InternalStrategyRunner:
                     }
                 },
             )
-        return True
+        return clean
 
     async def _sweep_orphaned_pending_entries(
         self,
@@ -2641,7 +2641,7 @@ class InternalStrategyRunner:
                         ):
                             self._report_once(
                                 str(deployment.id),
-                                "unmanaged_pending_sweep",
+                                "unmanaged_pending_sweep:paused",
                                 "Internal deployment is paused; its resting "
                                 "pending entries were cancelled because "
                                 "nothing manages them",
@@ -2688,7 +2688,7 @@ class InternalStrategyRunner:
                 ):
                     self._report_once(
                         str(deployment.id),
-                        "unmanaged_pending_sweep",
+                        "unmanaged_pending_sweep:opted_out",
                         "Internal deployment is not opted into the strategy "
                         "runner; its resting pending entries were cancelled "
                         "because nothing manages them",
@@ -2736,7 +2736,7 @@ class InternalStrategyRunner:
                 ):
                     self._report_once(
                         deployment_id,
-                        "unmanaged_pending_sweep",
+                        "unmanaged_pending_sweep:unusable_config",
                         "Internal deployment configuration is unusable; its "
                         "resting pending entries were cancelled because "
                         "nothing manages them",
@@ -2769,7 +2769,7 @@ class InternalStrategyRunner:
                 ):
                     self._report_once(
                         deployment_id,
-                        "unmanaged_pending_sweep",
+                        "unmanaged_pending_sweep:adapter_cannot_serve_bars",
                         "Adapter cannot serve market data for this "
                         "deployment's timeframe; its resting pending "
                         "entries were cancelled because nothing manages "
@@ -2790,7 +2790,7 @@ class InternalStrategyRunner:
                 ):
                     self._report_once(
                         deployment_id,
-                        "unmanaged_pending_sweep",
+                        "unmanaged_pending_sweep:strategy_load_failure",
                         "Internal deployment strategy cannot be loaded; its "
                         "resting pending entries were cancelled because "
                         "nothing manages them",

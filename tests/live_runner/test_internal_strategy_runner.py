@@ -5233,6 +5233,55 @@ def test_paused_pending_sweep_reports_the_retirement_once(
     )
 
 
+def test_paused_pending_sweep_with_unclean_cancel_reports_no_retirement(
+    isolated_db, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#562 pre-mortem (moderate): the sweep returned True whenever a cancel
+    was *attempted*, so an unsettled cancel still produced the "were
+    cancelled" retirement report. The report must wait for a provably clean
+    sweep; the unsettled pass reports only the retry ERROR."""
+    import logging
+
+    from live_runner.base_adapter import ControlOutcome
+
+    database, _engine, _dir = isolated_db
+    deployment = _deployment(status="PAUSED")
+    old_id = _persist_resting_pending(database, str(deployment.id), action="buy")
+    adapter = _broker_resting_adapter({old_id, "old-bo"})
+
+    async def unclean_cancel(order_refs, *, symbol):
+        refs = {str(ref) for ref in order_refs}
+        adapter.cancelled.append(refs)
+        return ControlOutcome(completed=0, pending_cancel=sorted(refs))
+
+    adapter.cancel_orders = unclean_cancel  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.ERROR):
+        _run_with_db(
+            tmp_path, adapter, deployment, _pending_entry_strategy, isolated_db
+        )
+
+    assert adapter.cancelled, "sweep never attempted the cancel"
+    reports = [
+        r
+        for r in caplog.records
+        if "were cancelled" in r.getMessage()
+        and (getattr(r, "data", None) or {}).get("deployment_id")
+        == str(deployment.id)
+    ]
+    assert reports == [], (
+        f"unclean sweep still reported a retirement: "
+        f"{[(r.levelname, r.getMessage()) for r in caplog.records]}"
+    )
+    unsettled = [
+        r
+        for r in caplog.records
+        if "Unmanaged deployment pending-entry sweep left refs unsettled"
+        in r.getMessage()
+    ]
+    assert len(unsettled) == 1
+
+
 @pytest.mark.parametrize("old_action", ["buy", "sell"])
 def test_outstanding_expiry_cancel_stays_counted_and_refuses(
     isolated_db, tmp_path, old_action
