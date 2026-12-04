@@ -9,6 +9,7 @@ tests/test_agent_quota_comment.py pins the quota bodies.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -102,9 +103,26 @@ def test_the_skip_comment_and_the_verify_skill_state_the_same_rule() -> None:
     skill = (
         REPO_ROOT / ".agents" / "skills" / "platform-pr-verify" / "SKILL.md"
     ).read_text(encoding="utf-8")
-    rule = label_skip_comment.VERIFY_RULE
-    assert " ".join(rule.split()) in " ".join(skill.split())
+    rule = " ".join(label_skip_comment.VERIFY_RULE.split())
+    # The rule must END where the comment ends it: a qualifier appended in
+    # either place ("... findings rated blocking") would otherwise still
+    # contain the shared prefix while the two disagree.
+    ends_there = re.compile(re.escape(rule) + r"[;.]")
+    assert ends_there.search(" ".join(skill.split())), (
+        "SKILL.md no longer states the label-skip rule exactly as the skip "
+        "comment does"
+    )
     for stage in ("mutation", "premortem"):
         body = label_skip_comment.build_body(stage, _env())
-        assert rule in body
+        assert ends_there.search(" ".join(body.split()))
         assert "not a pass" not in body.lower()
+
+
+def test_the_same_rule_check_catches_a_qualifier_appended_in_the_skill(
+    tmp_path: Path,
+) -> None:
+    """The coupling above must fail when SKILL.md narrows the rule: pin the
+    check itself against the drift Opus reproduced on #598."""
+    rule = " ".join(label_skip_comment.VERIFY_RULE.split())
+    drifted = rule + " rated blocking, plus nothing else unless a human asks;"
+    assert not re.search(re.escape(rule) + r"[;.]", drifted)
