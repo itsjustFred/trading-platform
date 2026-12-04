@@ -477,7 +477,9 @@ def test_regenerate_check_prints_diff_on_drift(
     monkeypatch.setattr(gen, "build_golden_payload", _drifted)
     assert gen.regenerate(data_root=tmp_path, check=True) == 1
     out = capsys.readouterr().out
-    assert "--- " in out and "+++ " in out and "@@" in out
+    assert "--- " in out
+    assert "+++ " in out
+    assert "@@" in out
     assert "native_golden.json" in out
 
 
@@ -512,7 +514,9 @@ def test_regenerate_check_prints_diff_when_trade_count_drifts(
     monkeypatch.setattr(gen, "build_golden_payload", _three)
     assert gen.regenerate(data_root=tmp_path, check=True) == 1
     out = capsys.readouterr().out
-    assert "--- " in out and "+++ " in out and "@@" in out
+    assert "--- " in out
+    assert "+++ " in out
+    assert "@@" in out
 
 
 def test_golden_rejects_wrong_engine(tmp_path: Path) -> None:
