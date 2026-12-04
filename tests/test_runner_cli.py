@@ -266,6 +266,70 @@ def test_cmd_run_forwards_slippage_flags_into_params(monkeypatch, tmp_path: Path
     assert params["slippage_default_bps"] == 2.5
 
 
+@pytest.mark.parametrize("slippage", ["none", "zero", "auto"])
+def test_slippage_params_reject_conflicts_with_bps(slippage):
+    """``--slippage none/zero/auto`` combined with ``--slippage-bps`` is a
+    contradiction and must fail closed. Kills the mutant that deleted the
+    conflict checks in ``_slippage_params_from_args``."""
+    args = SimpleNamespace(
+        slippage=slippage,
+        slippage_bps=5.0,
+        slippage_default_bps=None,
+    )
+    with pytest.raises(ValueError, match="conflicts"):
+        runner_cli._slippage_params_from_args(args)
+
+
+def test_slippage_params_accept_complementary_flags():
+    """``--slippage bps`` with ``--slippage-bps`` is the intended pairing,
+    and ``--slippage-default-bps`` alone is not a conflict."""
+    args = SimpleNamespace(
+        slippage="bps",
+        slippage_bps=5.0,
+        slippage_default_bps=2.0,
+    )
+    assert runner_cli._slippage_params_from_args(args) == {
+        "slippage": "bps",
+        "slippage_bps": 5.0,
+        "slippage_default_bps": 2.0,
+    }
+    args = SimpleNamespace(
+        slippage=None,
+        slippage_bps=None,
+        slippage_default_bps=2.0,
+    )
+    assert runner_cli._slippage_params_from_args(args) == {
+        "slippage_default_bps": 2.0,
+    }
+
+
+def test_cmd_run_records_universe_provenance(monkeypatch, tmp_path: Path):
+    """The persisted artifact must carry the real universe-provenance
+    record — an operator who declared nothing gets ``undeclared`` plus the
+    honest disclosure, not a stub. Kills the mutant that replaced the
+    ``universe_provenance`` call with static content."""
+    output_path = tmp_path / "cli-demo.trades.json"
+    monkeypatch.setattr(runner_cli, "get_engine", lambda _: _DummyEngine())
+    monkeypatch.setattr(runner_cli, "ensure_backtest_data", lambda **_kwargs: [])
+
+    args = _slippage_args(output=str(output_path))
+    runner_cli.cmd_run(args)
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    provenance = payload["meta"]["data"]["universe_provenance"]
+    assert provenance["membership_basis"] == "undeclared"
+    assert provenance["provider"] == "cli:--symbols"
+    assert provenance["symbol_count"] == 1
+    assert provenance["symbols"] == ["AAPL"]
+    assert provenance["window"] == {
+        "start": "2024-01-01T00:00:00+00:00",
+        "end": "2024-02-01T00:00:00+00:00",
+    }
+    assert "no statement about when its membership was determined" in (
+        provenance["disclosure"]
+    )
+
+
 def test_cmd_walkforward_forwards_slippage_flags(monkeypatch, capsys):
     captured: dict[str, object] = {}
 
@@ -587,6 +651,46 @@ def test_detect_date_range_rejects_disjoint_symbol_ranges(tmp_path):
 
     with pytest.raises(ValueError, match="disjoint"):
         runner_cli._detect_date_range(["AAA", "BBB"], "1d", str(tmp_path))
+
+
+def test_detect_date_range_allows_single_day_overlap(tmp_path):
+    """``start == end`` is a valid one-day intersection, not disjoint.
+
+    Kills the mutant that flipped ``detected_start > detected_end`` to
+    ``>=`` and refused every range whose coverage touches at exactly one
+    day.
+    """
+    import pandas as pd
+
+    from shared import ohlcv_store
+
+    # AAA covers Jan 1-5, BBB covers Jan 5-9: the intersection is Jan 5 only.
+    for symbol, start in (("AAA", "2020-01-01"), ("BBB", "2020-01-05")):
+        stamps = pd.date_range(start, periods=5, freq="D", tz="UTC")
+        ohlcv_store.write_frame(
+            tmp_path,
+            "test",
+            symbol,
+            "1d",
+            pd.DataFrame(
+                {
+                    "timestamp": stamps,
+                    "open": [1.0] * 5,
+                    "high": [1.0] * 5,
+                    "low": [1.0] * 5,
+                    "close": [1.0] * 5,
+                    "volume": [1.0] * 5,
+                }
+            ),
+            asset_class="equities",
+        )
+
+    assert runner_cli._detect_date_range(["AAA", "BBB"], "1d", str(tmp_path)) == (
+        "2020-01-05",
+        "2020-01-05",
+    )
+
+
 class TestMaxPositionPctHelpSemantics:
     """Mutation hardening (F7/D12): the CLI help must pin the flag semantics."""
 

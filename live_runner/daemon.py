@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import logging
@@ -10,7 +11,15 @@ import os
 import sys
 import threading
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -34,10 +43,7 @@ from live_runner.account_order_lock import (
     account_order_lock,
     account_order_placement,
 )
-from live_runner.account_routing import (
-    ctrader_account_identifier,
-    validate_live_account_routes,
-)
+from live_runner.account_routing import validate_live_account_routes
 from live_runner.accounts_env import (
     DEFAULT_ACCOUNTS_ENV,
     parse_bool_env,
@@ -51,7 +57,6 @@ from live_runner.accounts_env import (
 from live_runner.accounts_env import (
     resolve_path as resolve_accounts_env_path,
 )
-from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
 from live_runner.base_adapter import (
     EXIT_ONLY_RISK_SIZING_MODE,
     EXIT_REPROTECTION_METADATA_KEY,
@@ -62,18 +67,23 @@ from live_runner.base_adapter import (
     QUOTE_TIME_RULE_STALE,
     BaseLiveAdapter,
     BrokerOrderRejectedError,
+    ControlOutcome,
     LivePipValue,
     LiveQuote,
+    adapter_implements,
     coerce_positive_live_qty,  # noqa: F401 - entry gate delegates via daemon attrs
     is_order_not_submitted,
     is_unbounded_tp,  # noqa: F401 - entry gate delegates via daemon attrs
     live_quote_time_rule,
     order_not_submitted,
+    read_adapter_qty_tolerance,
     validate_live_quote_prices,
 )
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
-from live_runner.ctrader_adapter import CTraderAuthTerminalError, CTraderLiveAdapter
+from live_runner.brokers import find_broker_spec
+from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
+from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
     RETIRED_DISCORD_SIGNAL_SOURCE,
@@ -81,6 +91,7 @@ from live_runner.deployment_policy import (
     normalize_signal_source,
     untradeable_signal_source_reason,
 )
+from live_runner.deployment_validation import validate_deployment
 from live_runner.exit_signals import (
     DEFAULT_QTY_TOLERANCE,
     EXIT_POSITION_SIDE_KEY,
@@ -89,6 +100,7 @@ from live_runner.exit_signals import (
     ExitInFlightError,
     ExitInstruction,
     LedgerMismatchError,
+    LotPositionUnresolvedError,
     NothingToExitError,
     broker_position_qty,
     ensure_ledgers_match_broker,
@@ -109,6 +121,7 @@ from live_runner.internal_strategy_runner import (
 )
 from live_runner.kill_switch import (
     PENDING_CANCEL_ESCALATION_PASSES,
+    SCOPED_STOP_BLOCKED_ESCALATION_PASSES,
     KillSwitchMode,
     KillSwitchState,
     LiveHaltError,
@@ -116,6 +129,7 @@ from live_runner.kill_switch import (
     read_kill_switch_state,
     refuse_entry_while_halted,  # noqa: F401 - entry gate delegates via daemon attrs
 )
+from live_runner.ledger.writer import LedgerReconciliationCause, flag_reconciliation
 from live_runner.loss_breaker import (
     LossBreakerBreachError,
     account_deployment_trading_pnls,
@@ -182,6 +196,10 @@ from risk.live import (
     resolve_live_levels,
 )
 from risk.models import realized_risk_amount, realized_risk_percent
+from risk.signal_levels import (
+    UnknownSignalLevelKeysError,
+    unknown_level_keys,  # noqa: F401 - entry gate delegates via daemon attrs
+)
 from scheduler.scheduler import ServiceScheduler
 from shared.alerts import SHUTDOWN_FLUSH_SECONDS, close_alert_sink, install_alert_sink
 from shared.constants import normalize_timeframe
@@ -197,7 +215,9 @@ from shared.database import (
     get_live_signal_metadata,
     list_account_unfilled_exit_orders,
     list_live_accounts,
+    list_live_deployment_entry_signal_ids,
     list_live_deployment_open_position_lots,
+    list_live_deployment_order_refs_by_symbol,
     list_live_deployment_unfilled_exit_orders,
     list_live_deployments,
     list_services,
@@ -336,11 +356,9 @@ def _is_ctrader_pending_deferred_error(exc: BaseException) -> bool:
 
 
 def _adapter_is_ready(adapter: BaseLiveAdapter) -> bool:
-    connected = getattr(adapter, "_connected", None)
-    authenticated = getattr(adapter, "_authenticated", None)
-    if connected is False:
+    if adapter._connected is False:
         return False
-    if authenticated is False:
+    if adapter._authenticated is False:
         return False
     return True
 
@@ -349,25 +367,16 @@ def _adapter_is_demo(adapter: BaseLiveAdapter) -> bool:
     """Whether this adapter provably routes to a demo/paper account.
 
     Fail closed on every uncertainty: an unknown adapter type, a missing flag,
-    or a flag that is not literally ``True`` is not demo. cTrader calls it
-    ``demo`` and Alpaca ``paper``.
+    or a flag that is not literally ``True`` is not demo. The adapter's own
+    ``is_demo`` property resolves the flag through the broker registry
+    (Alpaca ``paper``, cTrader ``demo``).
 
     Deliberately reads the adapter and not ``LiveAccountConfig.is_demo``: the
     account row's flag is not populated by ``ensure_live_account``, so gating on
     it would reject every account. The adapter is also the object that actually
     sends orders, so its own flag is the closer one to the risk.
     """
-    if isinstance(adapter, AlpacaLiveAdapter):
-        return getattr(adapter, "paper", None) is True
-    if isinstance(adapter, CTraderLiveAdapter):
-        return getattr(adapter, "demo", None) is True
-    # Unknown adapter types still have to prove it, so a double or a future
-    # adapter cannot slip through by being unrecognised. Only a literal True on
-    # either documented flag counts.
-    return (
-        getattr(adapter, "demo", None) is True
-        or getattr(adapter, "paper", None) is True
-    )
+    return adapter.is_demo is True
 
 
 def _trailing_eligible_adapters(
@@ -475,16 +484,7 @@ def _recover_failed_services() -> list[Service]:
 def _resolve_ctrader_credentials(
     env_values: Mapping[str, str],
 ) -> tuple[str, str, str, str, bool] | None:
-    app_id = str(env_values.get("CTRADER_APP_ID", "")).strip()
-    app_secret = str(env_values.get("CTRADER_APP_SECRET", "")).strip()
-    access_token = str(env_values.get("CTRADER_ACCESS_TOKEN", "")).strip()
-    refresh_token = str(env_values.get("CTRADER_REFRESH_TOKEN", "")).strip()
-    if not app_id or not app_secret or not access_token:
-        return None
-    raw_demo_value = env_values.get("CTRADER_DEMO")
-    demo_value = raw_demo_value.strip() if isinstance(raw_demo_value, str) else None
-    demo = parse_bool_env("CTRADER_DEMO", demo_value, default=True)
-    return app_id, app_secret, access_token, refresh_token, demo
+    return _resolve_ctrader_credentials_impl(env_values)
 
 
 def _ctrader_credentials_signature(env_values: Mapping[str, str]) -> str:
@@ -964,14 +964,11 @@ async def _check_entry_deviation(
         "max_entry_deviation_sl_fraction": max_fraction,
         "max_entry_quote_age_seconds": max_age,
     }
-    get_quote = getattr(adapter, "get_quote", None)
     try:
-        if not callable(get_quote):
-            raise NotImplementedError(f"{type(adapter).__name__} has no get_quote")
         # Bounded here as well as in the adapters: a stalled broker call must
         # not stall dispatch. A late quote would fail the freshness rule anyway.
         quote = await asyncio.wait_for(
-            get_quote(signal.symbol), timeout=ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS
+            adapter.get_quote(signal.symbol), timeout=ENTRY_QUOTE_FETCH_TIMEOUT_SECONDS
         )
     except Exception as exc:  # except-kind: money-decision
         logger.warning(
@@ -1117,12 +1114,9 @@ async def _resolve_live_pip_value(
             f"currency ({reason})."
         )
 
-    get_pip_value = getattr(adapter, "get_pip_value", None)
     try:
-        if not callable(get_pip_value):
-            raise NotImplementedError(f"{type(adapter).__name__} has no get_pip_value")
         resolved = await asyncio.wait_for(
-            get_pip_value(signal.symbol), timeout=PIP_VALUE_FETCH_TIMEOUT_SECONDS
+            adapter.get_pip_value(signal.symbol), timeout=PIP_VALUE_FETCH_TIMEOUT_SECONDS
         )
     except Exception as exc:  # except-kind: money-decision
         raise _refuse(f"{type(exc).__name__}: {exc}") from exc
@@ -1192,17 +1186,16 @@ def _position_qty_tolerance(adapter: BaseLiveAdapter, symbol: str) -> float:
     An adapter that cannot say (no method, an error, a nonsensical value) gets
     the strict default: an unknown precision must never widen the match.
     """
-    method = getattr(adapter, "position_qty_tolerance", None)
-    if not callable(method):
+    read = read_adapter_qty_tolerance(adapter, symbol)
+    if read.status == "unsupported":
         return DEFAULT_QTY_TOLERANCE
-    try:
-        raw = method(symbol)
-    except Exception as exc:  # except-kind: money-decision
+    if read.status == "error":
         logger.warning(
             "Could not read the instrument quantity precision; using the strict default",
-            extra={"data": {"symbol": symbol, "error": str(exc)}},
+            extra={"data": {"symbol": symbol, "error": str(read.error)}},
         )
         return DEFAULT_QTY_TOLERANCE
+    raw = read.raw
     tolerance = usable_qty_tolerance(raw)
     if tolerance == DEFAULT_QTY_TOLERANCE and raw != DEFAULT_QTY_TOLERANCE:
         logger.warning(
@@ -1219,13 +1212,15 @@ def _round_exit_qty_to_adapter_step(
     """``qty`` floored to the adapter's exit quantity step for ``symbol``.
 
     An adapter that names no step is left to its own conversion (both real
-    adapters name one and floor exits again themselves). Raises
+    adapters name one and floor exits again themselves). An adapter that
+    claims the step but cannot report it — a contract violation, not
+    "unsupported" — propagates its ``NotImplementedError`` so the exit is
+    refused rather than submitted unrounded. Raises
     :class:`ExitBelowStepError` when less than one step remains.
     """
-    method = getattr(adapter, "exit_qty_step", None)
-    if not callable(method):
+    if not adapter_implements(adapter, BaseLiveAdapter.exit_qty_step):
         return float(qty)
-    step = float(method(symbol))
+    step = float(adapter.exit_qty_step(symbol))
     rounded = floor_qty_to_step(qty, step)
     if rounded <= 0.0:
         raise ExitBelowStepError(
@@ -1325,15 +1320,16 @@ async def _ensure_no_exit_in_flight(
     pending = [*own, *others]
     if not pending:
         return []
-    working_order_ids = getattr(adapter, "working_order_ids", None)
-    if not callable(working_order_ids):
+    try:
+        working = {
+            str(order_id) for order_id in await adapter.working_order_ids()
+        }
+    except NotImplementedError:
         raise ExitInFlightError(
             f"Refusing exit for {symbol}: a previous exit on this account is not "
             "known to be finished and this broker adapter cannot list its working "
             "orders to prove it."
-        )
-    try:
-        working = {str(order_id) for order_id in await working_order_ids()}
+        ) from None
     except Exception as exc:  # except-kind: money-decision
         raise ExitInFlightError(
             f"Refusing exit for {symbol}: a previous exit on this account is not "
@@ -1366,6 +1362,68 @@ async def _ensure_no_exit_in_flight(
         for row in blocking
         if str(row.get("deployment_id") or deployment.id) != str(deployment.id)
     ]
+
+
+async def _adapter_account_type(adapter: BaseLiveAdapter) -> str | None:
+    """The adapter's reported account type, or ``None`` when unreadable.
+
+    ``None`` covers every non-answer: the adapter has no ``account_type``,
+    the read raised, or it returned nothing usable. Any caching of an
+    unreadable read is the adapter's own responsibility
+    (``CTraderLiveAdapter`` negatively caches for ``_ACCOUNT_TYPE_RETRY_SECONDS``);
+    this probe calls ``account_type()`` on every pass and does not cache
+    itself.
+    """
+    if not adapter_implements(adapter, BaseLiveAdapter.account_type):
+        return None
+    try:
+        account_type = await adapter.account_type()
+    except NotImplementedError:
+        return None
+    except Exception as exc:  # except-kind: money-decision
+        # WARNING, not ERROR: this probe runs on every caller (exit sizing
+        # included), so during a broker outage the ERROR channel would fill
+        # with retries of one transient read. The scoped-STOPPED path still
+        # emits its own once-per-episode ERROR via the refusal alert.
+        logger.warning(
+            "account_type() raised during the hedged-account check; treating "
+            "the account as unproven",
+            extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},
+        )
+        return None
+    normalized = str(account_type or "").strip()
+    return normalized or None
+
+
+async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
+    """Whether ``account_type()`` proves the account hedges positions (#422).
+
+    "Proven" means the broker explicitly reported ``"hedged"``; only that
+    answer counts. Every other adapter, an unreadable read, a raised read and
+    a non-hedging account all answer ``False`` - the netted sizing behaviour
+    then applies unchanged.
+    """
+    return await _adapter_account_type(adapter) == "hedged"
+
+
+def _pending_exit_position_id(row: Mapping[str, Any]) -> int | None:
+    """The broker position id a pending exit row is pinned to, or ``None``."""
+    metadata = row.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    return _position_row_id(metadata)
+
+
+def _lot_unresolved_grace_key(
+    deployment: LiveDeploymentConfig, symbol: str, target_signal_id: str
+) -> tuple[str, str, str, str]:
+    """The in-memory grace key for one lot's unresolved exit episode (#422)."""
+    return (
+        str(deployment.account_id),
+        symbol.strip().upper(),
+        str(deployment.id),
+        target_signal_id,
+    )
 
 
 def _reserved_by_other_exits(
@@ -1514,9 +1572,9 @@ async def prepare_exit_intent_order(
     # is what this order may take, and on a hedging broker the order is pinned
     # to the position that entry opened.
     target_signal_id = str(metadata.get("exit_target_signal_id") or "").strip()
-    get_positions = getattr(adapter, "get_positions", None)
-    if not callable(get_positions):
+    if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
         raise ValueError("Exit signal requires a broker adapter with get_positions support")
+    hedged_book = await _adapter_proven_hedged(adapter)
     # One exit at a time per deployment, symbol and lot: a second exit sized
     # while the first is still working would size off a ledger without its
     # fills. Exits of *different* lots do not block each other.
@@ -1526,7 +1584,7 @@ async def prepare_exit_intent_order(
         signal.symbol,
         target_signal_id=target_signal_id or None,
     )
-    positions = list(await get_positions())
+    positions = list(await adapter.get_positions())
     ledgers = await asyncio.to_thread(
         get_account_net_filled_qty_by_deployment, deployment.account_id, signal.symbol
     )
@@ -1534,12 +1592,49 @@ async def prepare_exit_intent_order(
     sizing_positions = positions
     exit_position_id: int | None = None
     ledger_match_qty: float | None = None
+    lots: list[dict[str, Any]] | None = None
+    if (
+        not target_signal_id
+        and hedged_book
+        and abs(ledger_qty) > 1e-9
+    ):
+        # #422: an untargeted exit on a hedging book cannot prove which
+        # position is its own - but when the deployment has exactly one open
+        # lot the daemon targets it itself, the same pin the runner would
+        # have stamped. Zero or several lots (or an unreadable lot ledger)
+        # stays untargeted and is refused below.
+        try:
+            probe = await asyncio.to_thread(
+                list_live_deployment_open_position_lots,
+                str(deployment.id),
+                signal.symbol,
+            )
+        except Exception as exc:  # except-kind: money-decision
+            logger.warning(
+                "Open-lot ledger read failed while self-targeting an "
+                "untargeted exit on a hedging book; the exit stays "
+                "untargeted and is refused below",
+                extra={
+                    "data": {
+                        "deployment_id": str(deployment.id),
+                        "symbol": signal.symbol,
+                        "error": str(exc),
+                    }
+                },
+            )
+            probe = None
+        if probe is not None and len(probe) == 1:
+            candidate = str(probe[0].get("signal_id") or "").strip()
+            if candidate:
+                target_signal_id = candidate
+                lots = probe
     if target_signal_id:
-        lots = await asyncio.to_thread(
-            list_live_deployment_open_position_lots,
-            str(deployment.id),
-            signal.symbol,
-        )
+        if lots is None:
+            lots = await asyncio.to_thread(
+                list_live_deployment_open_position_lots,
+                str(deployment.id),
+                signal.symbol,
+            )
         lot = next(
             (
                 row
@@ -1570,11 +1665,11 @@ async def prepare_exit_intent_order(
         # On a hedging broker each lot is its own position: resolve which one
         # this entry opened so the close cannot take a sibling's quantity.
         # Netting adapters return None and the single broker row sizes it.
-        resolver = getattr(adapter, "resolve_exit_position_target", None)
-        if callable(resolver):
-            resolved = await resolver(signal.symbol, target_signal_id)
-            if resolved is not None:
-                exit_position_id = int(resolved)
+        resolved = await adapter.resolve_exit_position_target(
+            signal.symbol, target_signal_id
+        )
+        if resolved is not None:
+            exit_position_id = int(resolved)
         if exit_position_id is not None:
             sizing_positions = [
                 position
@@ -1592,6 +1687,97 @@ async def prepare_exit_intent_order(
         # against the symbol's whole broker exposure, so on a hedging book it
         # sums all of the symbol's position rows rather than the one target.
         ledger_match_qty = _broker_symbol_qty_total(positions, signal.symbol)
+    if hedged_book and exit_position_id is None:
+        # #422 (NEW-1): on a proven-hedging book every position is its own
+        # row, so an exit that cannot name the position its entry opened -
+        # targeted but unresolved, or untargeted altogether - must never
+        # size off "whatever row the symbol has": that row can be a sibling
+        # deployment's and the close would take it. While the ledger still
+        # claims something to close (a targeted lot, or a non-zero own
+        # quantity) the refusal is an operator-visible ERROR alert; a
+        # genuinely flat deployment's stray exit signal is the ordinary
+        # nothing-to-close ignore.
+        # An unreadable (NaN) ledger quantity is not "flat": fail closed the
+        # same way a claimed lot does rather than ignore a maybe-open exit.
+        claims_lot = (
+            bool(target_signal_id)
+            or not math.isfinite(ledger_qty)
+            or abs(ledger_qty) > 1e-9
+        )
+        if claims_lot:
+            logger.error(
+                "ALERT: exit on a hedging account could not be pinned to the "
+                "deployment's own broker position; the exit is refused and "
+                "the position stays open. Reconcile the lot/position mapping "
+                "before the exposure grows",
+                extra={
+                    "data": {
+                        "alert": "lot_position_unresolved",
+                        "account_id": str(deployment.account_id),
+                        "deployment_id": str(deployment.id),
+                        "symbol": signal.symbol,
+                        "target_signal_id": target_signal_id or None,
+                        "ledger_qty": float(ledger_qty),
+                        "broker_qty": _broker_symbol_qty_total(
+                            positions, signal.symbol
+                        ),
+                        "broker_positions": [
+                            position
+                            for position in positions
+                            if str(position.get("symbol") or "").strip().upper()
+                            == signal.symbol.strip().upper()
+                        ],
+                    }
+                },
+            )
+            if target_signal_id:
+                # The durable flag is written only for the targeted case -
+                # an untargeted refusal is "unproven", not "proven
+                # mismatched" - and only after the lot has stayed unresolved
+                # through UnresolvedFlagGrace's passes-and-seconds window,
+                # so a broker close still in flight to the ledger cannot
+                # halt the account's entries on a race-window blip (#422).
+                if ensure_runtime().unresolved_flag_grace.observe(
+                    _lot_unresolved_grace_key(
+                        deployment, signal.symbol, target_signal_id
+                    )
+                ):
+                    await asyncio.to_thread(
+                        flag_reconciliation,
+                        account_id=str(deployment.account_id),
+                        symbol=signal.symbol,
+                        cause=LedgerReconciliationCause.LOT_POSITION_UNRESOLVED,
+                        detail={
+                            "deployment_id": str(deployment.id),
+                            "target_signal_id": target_signal_id,
+                            "ledger_qty": float(ledger_qty),
+                        },
+                        flag_live_ledger_reconciliation=flag_live_ledger_reconciliation,
+                    )
+        if claims_lot:
+            raise LotPositionUnresolvedError(
+                f"Exit signal for {signal.symbol} refused: on a hedging "
+                "account the exit's own broker position could not be "
+                "resolved"
+                + (f" for entry {target_signal_id}" if target_signal_id else "")
+                + "; refusing to close a position that may belong to "
+                "another deployment.",
+                broker_qty=_broker_symbol_qty_total(positions, signal.symbol),
+            )
+        raise NothingToExitError(
+            f"Exit signal for {signal.symbol} ignored: on a hedging account "
+            "the exit's own broker position could not be resolved"
+            + (f" for entry {target_signal_id}" if target_signal_id else "")
+            + "; refusing to close a position that may belong to another "
+            "deployment.",
+            broker_qty=_broker_symbol_qty_total(positions, signal.symbol),
+        )
+    if target_signal_id:
+        # The lot resolved (or the book is not hedging): whatever unresolved
+        # episode the grace tracked for this target is over.
+        ensure_runtime().unresolved_flag_grace.discard(
+            _lot_unresolved_grace_key(deployment, signal.symbol, target_signal_id)
+        )
     broker_qty = broker_position_qty(sizing_positions, signal.symbol)
     if ledger_match_qty is None:
         ledger_match_qty = broker_qty
@@ -1613,9 +1799,20 @@ async def prepare_exit_intent_order(
     reserved = 0.0
     sized_positions = sizing_positions
     effective_cap = abs(broker_qty)
-    if other_working and broker_qty != 0.0:
+    # On a proven-hedging book a resolved pin means this exit touches exactly
+    # one position: only working exits pinned to that SAME position id can
+    # already have its quantity spoken for. A sibling's working exit on its
+    # own position is irrelevant to this close (#422).
+    reservation_rows = other_working
+    if hedged_book and exit_position_id is not None:
+        reservation_rows = [
+            row
+            for row in other_working
+            if _pending_exit_position_id(row) == exit_position_id
+        ]
+    if reservation_rows and broker_qty:
         reserved = _reserved_by_other_exits(
-            other_working,
+            reservation_rows,
             close_action="sell" if broker_qty > 0 else "buy",
             symbol=signal.symbol,
             deployment_id=str(deployment.id),
@@ -1642,7 +1839,7 @@ async def prepare_exit_intent_order(
             f"Refusing exit for {signal.symbol}: the whole broker position "
             f"({broker_qty:g}) is already spoken for by exits of other deployments "
             f"on account {deployment.account_id} that are still working "
-            f"({_describe_exit_rows(other_working, deployment)}); nothing is left "
+            f"({_describe_exit_rows(reservation_rows, deployment)}); nothing is left "
             "for this deployment to close, so its position stays open."
         )
     if sized_positions is not sizing_positions:
@@ -1763,6 +1960,11 @@ async def prepare_exit_intent_order(
     metadata["exit_only"] = True
     metadata["risk_sizing_mode"] = EXIT_ONLY_RISK_SIZING_MODE
     metadata["exit_ledger_qty"] = float(ledger_qty)
+    if target_signal_id:
+        # #422: the lot this close targets - for a runner-emitted targeted
+        # exit it restates the payload; for a self-targeted lone lot it is
+        # the only place later exits can see the pin.
+        metadata["exit_target_signal_id"] = target_signal_id
     metadata["position_count"] = len(matching_positions)
     position_ids: list[int] = []
     for position in matching_positions:
@@ -1775,7 +1977,11 @@ async def prepare_exit_intent_order(
             continue
         if position_id > 0:
             position_ids.append(position_id)
-    if len(matching_positions) == 1 and len(position_ids) == 1:
+    if (
+        not hedged_book
+        and len(matching_positions) == 1
+        and len(position_ids) == 1
+    ):
         metadata["position_id"] = position_ids[0]
     if exit_position_id is not None:
         # #382: the per-lot exit is pinned to the position its entry opened;
@@ -1935,18 +2141,16 @@ async def _broker_exposure_estimate(
     states no readable quantity (#263): an unknown row must not be read as
     flat, so the caller cannot size an entry against it.
     """
-    open_positions_count: int | None = None
-    broker_exposure = 0.0
-    get_positions = getattr(adapter, "get_positions", None)
-    if callable(get_positions):
-        positions = await get_positions()
-        open_positions_count = _count_open_broker_positions(positions)
-        # Conservative estimate: each open position was sized at max_risk_per_trade.
-        risk_config = _risk_config_for_deployment(deployment)
-        broker_exposure = min(
-            open_positions_count * risk_config.max_risk_per_trade,
-            risk_config.max_total_exposure,
-        )
+    if not adapter_implements(adapter, BaseLiveAdapter.get_positions):
+        return None, 0.0
+    positions = await adapter.get_positions()
+    open_positions_count = _count_open_broker_positions(positions)
+    # Conservative estimate: each open position was sized at max_risk_per_trade.
+    risk_config = _risk_config_for_deployment(deployment)
+    broker_exposure = min(
+        open_positions_count * risk_config.max_risk_per_trade,
+        risk_config.max_total_exposure,
+    )
     return open_positions_count, broker_exposure
 
 
@@ -2775,6 +2979,18 @@ async def _prepare_claim_and_submit_signal_locked(
             adapter, deployment, live_signal
         )
     except NothingToExitError as exc:
+        if isinstance(exc, LotPositionUnresolvedError):
+            # #422: a hedging-book exit whose own position cannot be proven
+            # is a refused exit, not a nothing-to-close ignore - prepare
+            # already emitted the ERROR alert (and possibly the durable
+            # flag), so this records the refusal the same way every other
+            # pre-submission exit refusal is recorded.
+            await _persist_submission_rejection(
+                deployment, live_signal, stage="prepare_exit", exc=exc
+            )
+            if decision is not None:
+                decision.refused("lot_position_unresolved", detail=str(exc))
+            return SUBMIT_OUTCOME_REFUSED
         # #121 decision 1: no position -> ignore and log. Not an error. A broker
         # position that is all somebody else's is worth a warning: either this
         # deployment never held it, or its ledger missed a fill.
@@ -2872,6 +3088,19 @@ async def _prepare_claim_and_submit_signal_locked(
             deployment, live_signal, stage="prepare", exc=exc
         )
         _record_loss_breaker_refusal(decision, exc)
+        return SUBMIT_OUTCOME_REFUSED
+    except UnknownSignalLevelKeysError as exc:
+        # N08: the entry gate refused a signal whose metadata carries
+        # SL/TP-shaped keys outside the alias allowlist. The gate already
+        # logged the ERROR alert (account, signal id, keys); here the refusal
+        # is recorded like every other pre-submission one - persisted
+        # rejection at stage "prepare" and the refused outcome. Nothing was
+        # sent to the broker.
+        await _persist_submission_rejection(
+            deployment, live_signal, stage="prepare", exc=exc
+        )
+        if decision is not None:
+            decision.refused("unknown_level_keys", detail=str(exc))
         return SUBMIT_OUTCOME_REFUSED
     except Exception as exc:  # except-kind: money-decision
         if is_exit:
@@ -3338,66 +3567,18 @@ def _create_adapter_for_account(
     # C1: an explicitly passed (even empty) mapping wins over os.environ —
     # a falsy-but-present mapping must not fall through to process env.
     env_values = accounts_env_values if accounts_env_values is not None else os.environ
-    if account.broker == "alpaca":
-        credentials = resolve_alpaca_credentials(
-            account_id=account.id,
-            broker_login=account.broker_login,
-            env=env_values,
+    adapter_factory = find_broker_spec(account.broker)
+    if adapter_factory is None:
+        logger.warning(
+            "Broker not implemented in daemon",
+            extra={"data": {"account_id": account.id, "broker": account.broker}},
         )
-        if credentials is None:
-            logger.warning(
-                "Missing Alpaca credentials for account",
-                extra={"data": {"account_id": account.id}},
-            )
-            return None
-        api_key, secret_key, paper = credentials
-        try:
-            return AlpacaLiveAdapter(
-                api_key=api_key,
-                secret_key=secret_key,
-                paper=paper,
-                account_id=account.id,
-            )
-        except Exception as exc:  # except-kind: money-decision
-            logger.warning(
-                "Could not initialize alpaca adapter",
-                extra={"data": {"account_id": account.id, "error": str(exc)}},
-            )
-            return None
-    if account.broker == "ctrader":
-        ctrader_credentials = _resolve_ctrader_credentials(env_values)
-        if ctrader_credentials is None:
-            logger.warning(
-                "Missing cTrader credentials for account",
-                extra={"data": {"account_id": account.id}},
-            )
-            return None
-        app_id, app_secret, access_token, refresh_token, demo = ctrader_credentials
-        account_identifier = ctrader_account_identifier(account)
-        try:
-            return CTraderLiveAdapter(
-                app_id=app_id,
-                app_secret=app_secret,
-                access_token=access_token,
-                refresh_token=refresh_token,
-                account_id=account_identifier,
-                demo=demo,
-                account_config_id=account.id,
-                accounts_env_path=_accounts_env_file(accounts_env_path or None),
-                connect_max_attempts=1,
-            )
-        except Exception as exc:  # except-kind: money-decision
-            logger.warning(
-                "Could not initialize ctrader adapter",
-                extra={"data": {"account_id": account.id, "error": str(exc)}},
-            )
-            return None
-
-    logger.warning(
-        "Broker not implemented in daemon",
-        extra={"data": {"account_id": account.id, "broker": account.broker}},
+        return None
+    return adapter_factory(
+        account,
+        env_values=env_values,
+        accounts_env_path=accounts_env_path,
     )
-    return None
 
 
 async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:
@@ -3425,11 +3606,10 @@ async def _disconnect_adapter(
     path only wants the log, while the shutdown counts it as a failed phase (a
     session that did not close is not a clean stop).
     """
-    disconnect_method = getattr(adapter, "disconnect", None)
-    if not callable(disconnect_method):
+    if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
         return True
     try:
-        result = disconnect_method()
+        result = adapter.disconnect()
         if inspect.isawaitable(result):
             await result
     except Exception as exc:  # except-kind: loop-survival
@@ -3594,17 +3774,13 @@ async def _poll_adapter_balance(
         # The breaker observes equity-with-unrealized-P&L through the adapter's
         # separate equity path (``get_equity``), NOT the balance snapshot's
         # equity slot: on cTrader that slot is realized balance by design
-        # (#267 - sizing stays on balance). An adapter without ``get_equity``
-        # (a test double) falls back to the tuple's equity slot. A failed
-        # equity read is logged distinctly here and skips only the breaker
-        # observation - the entry gate re-checks and fails closed.
-        get_equity = getattr(adapter, "get_equity", None)
+        # (#267 - sizing stays on balance). The base ``get_equity`` falls back
+        # to the tuple's equity slot, so an adapter that cannot split the two
+        # still reports the same figure the snapshot did. A failed equity read
+        # is logged distinctly here and skips only the breaker observation -
+        # the entry gate re-checks and fails closed.
         try:
-            breaker_equity = (
-                float(await get_equity())
-                if get_equity is not None
-                else float(equity)
-            )
+            breaker_equity = float(await adapter.get_equity())
         except Exception as exc:  # except-kind: loop-survival
             logger.warning(
                 "Loss breaker equity read failed; skipping breaker observation "
@@ -4086,6 +4262,8 @@ async def _enforce_stopped_deployments(
     # never got stamped, which the ledger above does not track - so the count cannot
     # grow without bound or carry over into a later STOPPED episode.
     current_runtime().drop_pending_cancel_passes_except(stopped_ids)
+    current_runtime().drop_shared_account_stop_refusals_except(stopped_ids)
+    current_runtime().drop_scoped_stop_blocked_except(stopped_ids)
     # The persisted stamp is authoritative, not this process's ledger: a deployment
     # that was resumed and stopped again between two ticks was never observed
     # leaving STOPPED, so the ledger still lists it while its stamp (cleared by the
@@ -4123,19 +4301,6 @@ async def _enforce_stopped_deployments(
             already_enforced.add(deployment_id)
             continue
 
-        if deployment.account_id in position_owning_accounts:
-            logger.error(
-                "Refusing to flatten a shared account: another deployment on it is "
-                "still ACTIVE or PAUSED and its positions would be closed too",
-                extra={
-                    "data": {
-                        "deployment_id": deployment_id,
-                        "account_id": deployment.account_id,
-                    }
-                },
-            )
-            continue
-
         adapter = active_adapters.get(deployment.account_id)
         if adapter is None:
             block_reason = _stopped_enforcement_refusal(
@@ -4166,6 +4331,64 @@ async def _enforce_stopped_deployments(
                 )
             continue
 
+        # cancel/flatten on the whole broker account must not close a sibling
+        # deployment's positions. On a proven-hedged cTrader account the
+        # scoped sweep names this deployment's own orders and positions
+        # instead (#422); on anything else the account-wide refusal stands.
+        scoped = False
+        if deployment.account_id in position_owning_accounts:
+            scoped, refusal_reason = await _stopped_scoped_enforcement_block(
+                adapter
+            )
+            if not scoped:
+                runtime = current_runtime()
+                refusal_key = (deployment_id, str(deployment.account_id))
+                if refusal_key not in runtime.shared_account_stop_refusals:
+                    runtime.shared_account_stop_refusals.add(refusal_key)
+                    logger.error(
+                        "STOPPED deployment %s shares account %s with a "
+                        "deployment that is still ACTIVE or PAUSED, and the "
+                        "account cannot prove per-position ownership (%s); "
+                        "refusing the account-wide cancel/flatten so the "
+                        "sibling's orders and positions stay untouched. The "
+                        "deployment stays unenforced and is retried each tick",
+                        deployment_id,
+                        deployment.account_id,
+                        refusal_reason,
+                        extra={
+                            "data": {
+                                "alert": "stopped_shared_account_refused",
+                                "deployment_id": deployment_id,
+                                "account_id": deployment.account_id,
+                                "reason": refusal_reason,
+                            }
+                        },
+                    )
+                else:
+                    # The episode's first refusal already logged ERROR (the
+                    # ``shared_account_stop_refusals`` gate above); every
+                    # later pass keeps a WARNING because a refused stop
+                    # leaves this deployment's own orders and positions
+                    # live - loud every tick, ERROR once per episode, the
+                    # same cadence the scoped blockers use.
+                    logger.warning(
+                        "STOPPED deployment %s still unenforced: shared "
+                        "account %s cannot prove per-position ownership "
+                        "(%s); refusing the account-wide cancel/flatten",
+                        deployment_id,
+                        deployment.account_id,
+                        refusal_reason,
+                        extra={
+                            "data": {
+                                "alert": "stopped_shared_account_refused",
+                                "deployment_id": deployment_id,
+                                "account_id": deployment.account_id,
+                                "reason": refusal_reason,
+                            }
+                        },
+                    )
+                continue
+
         # A STOPPED enforcement is broker work: the shutdown drain waits for one
         # that is running (``_broker_mutation``) and none may start once the stop
         # flag is set. The registration covers the WHOLE enforcement - the order
@@ -4192,8 +4415,14 @@ async def _enforce_stopped_deployments(
                 continue
             try:
                 async with _account_order_placement(deployment.account_id):
-                    enforced = await _enforce_one_stopped_deployment(
-                        deployment, adapter
+                    enforced = (
+                        await _enforce_one_stopped_deployment_scoped(
+                            deployment, adapter
+                        )
+                        if scoped
+                        else await _enforce_one_stopped_deployment(
+                            deployment, adapter
+                        )
                     )
             except AccountOrderLockTimeoutError as exc:
                 logger.error(
@@ -4334,31 +4563,487 @@ async def _enforce_one_stopped_deployment(
         )
         return False
 
-    # The account is flat. Sweep the protections the flatten detached.
-    # This is not merely cosmetic: a stop that outlived its position can
-    # still trigger, and a triggered sell-stop with nothing to sell opens a
-    # short. So a sweep that *failed* keeps the deployment unenforced and
-    # retries; only an adapter that has no such concept may stamp without
-    # one.
-    orphan_sweep_unsupported = False
+    return await _sweep_orphans_and_stamp(
+        deployment,
+        adapter,
+        cancelled=cancelled,
+        flattened=flattened,
+        cancel_error=cancel_error,
+    )
+
+
+def _merge_control_outcomes(outcomes: Iterable[ControlOutcome]) -> ControlOutcome:
+    """Fold per-symbol sweep outcomes into the one outcome the stamp reads.
+
+    Every non-``completed`` field is folded by name so a future
+    ``ControlOutcome`` bucket cannot be silently dropped from the merged
+    outcome the stamp gate reads.
+    """
+    outcomes = list(outcomes)
+    for outcome in outcomes:
+        if type(outcome) is not ControlOutcome:
+            # A subclass bucket would be silently dropped by the fold below;
+            # the stamp gate must never read a partial merge.
+            raise TypeError(
+                f"_merge_control_outcomes expects ControlOutcome, got {type(outcome).__name__}"
+            )
+    buckets: dict[str, list[str]] = {}
+    for outcome in outcomes:
+        for field in dataclasses.fields(ControlOutcome):
+            if field.name == "completed":
+                continue
+            buckets.setdefault(field.name, []).extend(getattr(outcome, field.name))
+    return ControlOutcome(
+        completed=sum(outcome.completed for outcome in outcomes),
+        **{
+            name: tuple(dict.fromkeys(items))
+            for name, items in buckets.items()
+        },
+    )
+
+
+async def _stopped_scoped_enforcement_block(
+    adapter: BaseLiveAdapter,
+) -> tuple[bool, str]:
+    """Whether a shared-account STOPPED sweep can run scoped to one deployment.
+
+    Scoped enforcement is only safe on a proven-hedged account whose adapter
+    can name this deployment's own orders and positions: ``account_type``
+    must read ``hedged`` (unreadable fails closed), and the adapter must
+    implement ``cancel_orders``, ``resolve_owned_positions`` and
+    ``close_positions``. Returns ``(supported, reason)``; the reason names why
+    not, for the once-per-episode refusal log.
+    """
+    account_type = await _adapter_account_type(adapter)
+    if account_type != "hedged":
+        reason = (
+            "account type is unreadable"
+            if account_type is None
+            else f"account type is {account_type!r}, not hedged"
+        )
+        return False, reason
+    missing = [
+        member.__name__
+        for member in (
+            BaseLiveAdapter.cancel_orders,
+            BaseLiveAdapter.resolve_owned_positions,
+            BaseLiveAdapter.close_positions,
+        )
+        if not adapter_implements(adapter, member)
+    ]
+    if missing:
+        return False, f"adapter cannot {'/'.join(missing)}"
+    return True, ""
+
+
+async def _cancel_stopped_deployment_orders(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+) -> ControlOutcome:
+    """Cancel only this deployment's own unfilled orders, per symbol (#422).
+
+    The scoped counterpart of ``cancel_open_orders``: on a shared account an
+    account-wide cancel would also pull the sibling's working orders. The refs
+    are this deployment's persisted signals - every entry, filled or not,
+    since a partially filled entry's resting remainder must still be named
+    and dead refs cannot match a working order - plus every exit signal's
+    refs for the same reason, fetched in ONE grouped query for every symbol
+    the deployment ever signalled, not only its current config list.
+
+    Adapters implementing ``cancel_orders_by_symbol`` get the whole
+    ``{symbol: refs}`` map in a single account snapshot; the per-symbol
+    ``cancel_orders`` loop remains the fallback for adapters without it.
+    """
+    deployment_id = str(deployment.id)
+    refs_by_symbol, unattributed_refs = await asyncio.to_thread(
+        list_live_deployment_order_refs_by_symbol, deployment_id
+    )
+    # A persisted row with a blank symbol cannot be grouped, so its refs come
+    # back unattributed: they are reported ``unknown`` - never dropped - so a
+    # still-working order they name blocks the stamp instead of vanishing.
+    unattributed = (
+        ControlOutcome(unknown=tuple(sorted(unattributed_refs)))
+        if unattributed_refs
+        else ControlOutcome()
+    )
+    refs_by_symbol = {
+        symbol: refs for symbol, refs in refs_by_symbol.items() if refs
+    }
+    if not refs_by_symbol:
+        return unattributed
+
+    def _record_unknown(refs: Collection[str], symbol: str, exc: Exception) -> ControlOutcome:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_scoped_cancel_error",
+            "Order cancel for symbol %s raised during the scoped STOPPED "
+            "sweep; recording its refs unknown and continuing",
+            symbol,
+            extra_data={
+                "symbol": symbol,
+                "error": repr(exc),
+            },
+        )
+        return ControlOutcome(unknown=tuple(sorted(refs)))
+
+    if adapter_implements(adapter, BaseLiveAdapter.cancel_orders_by_symbol):
+        try:
+            return _merge_control_outcomes(
+                [
+                    await adapter.cancel_orders_by_symbol(refs_by_symbol),
+                    unattributed,
+                ]
+            )
+        except NotImplementedError:
+            pass
+        except Exception as exc:  # except-kind: money-decision
+            # One pass's failure must not strand the rest of the sweep: every
+            # ref is recorded unknown (the request may or may not have
+            # landed) and the position close still runs.
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_scoped_cancel_error",
+                "Grouped order cancel raised during the scoped STOPPED "
+                "sweep; recording every ref unknown and continuing",
+                extra_data={"error": repr(exc)},
+            )
+            return ControlOutcome(
+                unknown=tuple(
+                    sorted(
+                        unattributed_refs
+                        | {
+                            ref
+                            for refs in refs_by_symbol.values()
+                            for ref in refs
+                        }
+                    )
+                )
+            )
+
+    outcomes: list[ControlOutcome] = []
+    for symbol in sorted(refs_by_symbol):
+        refs = refs_by_symbol[symbol]
+        try:
+            outcomes.append(await adapter.cancel_orders(refs, symbol=symbol))
+        except NotImplementedError:
+            raise
+        except Exception as exc:  # except-kind: money-decision
+            outcomes.append(_record_unknown(refs, symbol, exc))
+    if not outcomes:
+        return unattributed
+    return _merge_control_outcomes([*outcomes, unattributed])
+
+
+def _log_scoped_stop_blocked(
+    deployment: LiveDeploymentConfig,
+    kind: str,
+    message: str,
+    *args: Any,
+    extra_data: dict[str, Any] | None = None,
+) -> None:
+    """Log a scoped-STOPPED blocker: WARNING each pass, one ERROR per episode.
+
+    A single manual position on a shared hedged account blocks every scoped
+    stop on that account until an operator closes it - at the deployment
+    poll interval that is thousands of identical ERRORs a day. The pass count
+    lives on the runtime (G28) and resets when the deployment leaves STOPPED,
+    so a blocker that persists still reaches ERROR exactly once per episode
+    after ``SCOPED_STOP_BLOCKED_ESCALATION_PASSES`` passes.
+    """
+    runtime = current_runtime()
+    deployment_id = str(deployment.id)
+    passes = runtime.record_scoped_stop_blocked_pass(deployment_id, kind)
+    data: dict[str, Any] = {
+        "deployment_id": deployment_id,
+        "account_id": deployment.account_id,
+        "alert": kind,
+        "passes": passes,
+    }
+    data.update(extra_data or {})
+    log = (
+        logger.error
+        if runtime.scoped_stop_blocked_escalation_due(
+            deployment_id, kind, SCOPED_STOP_BLOCKED_ESCALATION_PASSES
+        )
+        else logger.warning
+    )
+    log(message, *args, extra={"data": data})
+
+
+async def _enforce_one_stopped_deployment_scoped(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+) -> bool:
+    """STOPPED enforcement scoped to one deployment on a shared hedged account.
+
+    Same contract as :func:`_enforce_one_stopped_deployment` - ``True`` only
+    when stamped - but every broker mutation names this deployment's own
+    orders and positions: its unfilled order refs per symbol, then the
+    positions whose opening orders resolve exclusively to its entry signals
+    (the same exclusive-opener rule hedged exits use, never "by symbol"),
+    then the account-wide orphaned-protection sweep, which is already safe -
+    it only touches protections whose position is gone. A position that
+    cannot be proven foreign-or-owned counts as outstanding: the deployment
+    stays unstamped and is retried, and nothing of a sibling's is closed.
+    """
+    deployment_id = str(deployment.id)
+    cancel_error: Exception | None = None
+    try:
+        cancelled = await _cancel_stopped_deployment_orders(deployment, adapter)
+    except NotImplementedError:
+        cancelled = None
+    except Exception as exc:  # except-kind: money-decision
+        # Still close this deployment's own positions: the cancel failing
+        # says nothing about whether they can be closed.
+        cancelled = None
+        cancel_error = exc
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_scoped_cancel_error",
+            "Failed to cancel this deployment's orders for the scoped STOPPED "
+            "sweep; closing its positions anyway",
+            extra_data={"error": repr(exc)},
+        )
+
+    # A partial cancel must not stop the close: closing the positions is the
+    # money-safety action, and the remaining order is retried next tick. It
+    # does gate the stamp - the deployment may still have something resting.
+    cancel_ok = cancelled is not None and cancelled.complete
+    if cancel_error is None:
+        if cancelled is None:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_scoped_cancel_error",
+                "Adapter cannot cancel named orders; closing this deployment's "
+                "positions anyway and keeping it unenforced",
+                extra_data={"adapter": type(adapter).__name__},
+            )
+        elif not cancel_ok:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_scoped_cancel_incomplete",
+                "Order cancel was incomplete for the scoped STOPPED sweep; "
+                "closing this deployment's positions anyway and retrying the "
+                "cancel: %s",
+                cancelled.describe(),
+                extra_data={"cancel": cancelled.describe()},
+            )
+
+    # Resolve before closing: only positions whose opening orders all resolve
+    # into this deployment's own entry signals may be closed. A book-level
+    # read failure raises and nothing is closed; a per-position failure lands
+    # in ``resolution.unresolved`` and blocks the stamp below - guessing which
+    # positions are ours is exactly what this sweep exists to prevent.
+    try:
+        owned_signal_ids = await asyncio.to_thread(
+            list_live_deployment_entry_signal_ids, deployment_id
+        )
+        resolution = await adapter.resolve_owned_positions(owned_signal_ids)
+    except NotImplementedError:
+        resolution = None
+    except Exception as exc:  # except-kind: money-decision
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_scoped_attribution_error",
+            "Failed to attribute positions for the scoped STOPPED sweep; "
+            "closing nothing rather than risk a sibling's position",
+            extra_data={"error": repr(exc)},
+        )
+        return False
+    if resolution is None:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_scoped_attribution_error",
+            "Adapter cannot attribute positions to signals; the scoped STOPPED "
+            "sweep cannot prove which positions are this deployment's",
+            extra_data={"adapter": type(adapter).__name__},
+        )
+        return False
+
+    # Account for the whole open book every pass: owned positions are closed
+    # below, unresolved ones block the stamp, and provably-foreign ones are
+    # named here so a skip is never silent.
+    logger.info(
+        "Scoped STOPPED sweep attributed positions for deployment %s: "
+        "%d owned, %d unresolved, %d foreign",
+        deployment_id,
+        len(resolution.owned_position_ids),
+        len(resolution.unresolved),
+        len(getattr(resolution, "foreign_position_ids", ())),
+        extra={
+            "data": {
+                "deployment_id": deployment_id,
+                "account_id": deployment.account_id,
+                "owned": len(resolution.owned_position_ids),
+                "unresolved": len(resolution.unresolved),
+                "foreign": len(getattr(resolution, "foreign_position_ids", ())),
+            }
+        },
+    )
+
+    try:
+        flattened = (
+            await adapter.close_positions(resolution.owned_position_ids)
+            if resolution.owned_position_ids
+            else ControlOutcome()
+        )
+    except NotImplementedError:
+        flattened = None
+    except Exception as exc:  # except-kind: money-decision
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_scoped_close_error",
+            "Failed to close this deployment's positions for the scoped "
+            "STOPPED sweep",
+            extra_data={"error": repr(exc)},
+        )
+        # The close may have flattened some positions before raising; sweep
+        # the protections they orphaned even though this pass cannot stamp.
+        await _sweep_orphaned_protections(deployment, adapter, scoped=True)
+        return False
+    if flattened is None:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_scoped_close_error",
+            "Adapter cannot close named positions; the scoped STOPPED sweep "
+            "closed nothing",
+            extra_data={"adapter": type(adapter).__name__},
+        )
+        return False
+    # The closes above may have flattened this deployment's positions while
+    # unresolved positions still block the stamp; sweep the protections they
+    # orphaned now - a resting stop on a closed position can still trigger -
+    # and carry the result into the stamp path so it is not swept twice.
+    orphan_sweep = (
+        await _sweep_orphaned_protections(deployment, adapter, scoped=True)
+        if resolution.owned_position_ids
+        else None
+    )
+    # blocks_stamp is field-driven on OwnedPositionsResolution so a future
+    # non-owned bucket cannot be silently ignored.
+    if resolution.blocks_stamp:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_scoped_unresolved",
+            "Scoped STOPPED sweep could not attribute every open position; "
+            "this deployment's own positions were still closed but it stays "
+            "unstamped: %s",
+            ", ".join(str(item) for item in resolution.unresolved),
+            extra_data={"unresolved": list(resolution.unresolved)},
+        )
+        return False
+    if not flattened.complete:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_scoped_close_incomplete",
+            "Scoped position close was incomplete for stopped deployment; "
+            "keeping it unenforced and retrying: %s",
+            flattened.describe(),
+            extra_data={"close": flattened.describe()},
+        )
+        return False
+
+    return await _sweep_orphans_and_stamp(
+        deployment,
+        adapter,
+        cancelled=cancelled,
+        flattened=flattened,
+        cancel_error=cancel_error,
+        orphan_sweep=orphan_sweep,
+        scoped=True,
+    )
+
+
+async def _sweep_orphaned_protections(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    *,
+    scoped: bool = False,
+) -> tuple[ControlOutcome | None, bool]:
+    """Cancel protections whose position is gone; ``(outcome, unsupported)``.
+
+    Not merely cosmetic: a stop that outlived its position can still trigger,
+    and a triggered sell-stop with nothing to sell opens a short. Callers run
+    this on every path that may have flattened positions - including paths
+    that will not stamp - so no closed position leaves a live protection.
+    ``scoped`` marks the shared-account sweep, whose per-tick blockers
+    escalate through the scoped-stop ledger instead of logging ERROR every
+    pass.
+    """
+    deployment_id = str(deployment.id)
     try:
         orphaned = await adapter.cancel_orphaned_protections()
     except NotImplementedError:
-        orphaned = None
-        orphan_sweep_unsupported = True
+        return None, True
     except Exception as exc:  # except-kind: money-decision
-        logger.error(
-            "Failed to sweep protections orphaned by the flatten; the account "
-            "is flat but a resting protection could still trigger",
-            extra={
-                "data": {
-                    "deployment_id": deployment_id,
-                    "account_id": deployment.account_id,
-                    "error": repr(exc),
-                }
-            },
+        if scoped:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_scoped_orphan_error",
+                "Failed to sweep protections orphaned by the flatten; the "
+                "account is flat but a resting protection could still "
+                "trigger",
+                extra_data={"error": repr(exc)},
+            )
+        else:
+            logger.error(
+                "Failed to sweep protections orphaned by the flatten; the account "
+                "is flat but a resting protection could still trigger",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "account_id": deployment.account_id,
+                        "error": repr(exc),
+                    }
+                },
+            )
+        return None, False
+    if orphaned is not None and not orphaned.complete:
+        if scoped:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_scoped_orphan_incomplete",
+                "Orphaned-protection sweep was incomplete; the account is "
+                "flat but protections may still be resting: %s",
+                orphaned.describe(),
+                extra_data={"orphaned": orphaned.describe()},
+            )
+        else:
+            logger.error(
+                "Orphaned-protection sweep was incomplete; the account is flat but "
+                "protections may still be resting: %s",
+                orphaned.describe(),
+                extra={"data": {"deployment_id": deployment_id}},
+            )
+    return orphaned, False
+
+
+async def _sweep_orphans_and_stamp(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    *,
+    cancelled: ControlOutcome | None,
+    flattened: ControlOutcome,
+    cancel_error: Exception | None,
+    orphan_sweep: tuple[ControlOutcome | None, bool] | None = None,
+    scoped: bool = False,
+) -> bool:
+    """Orphaned-protection sweep and stamp gates shared by both STOPPED paths.
+
+    ``cancelled``/``flattened`` are the caller's sweep outcomes - account-wide
+    for a lone deployment, this deployment's own for the scoped shared-account
+    sweep. ``orphan_sweep`` is a ``(outcome, unsupported)`` pair the scoped
+    path already ran on an earlier exit path; ``None`` sweeps here. ``scoped``
+    marks the shared-account sweep so the stamp log does not read as "the
+    account is flat". Returns ``True`` only when the deployment was stamped
+    as enforced.
+    """
+    deployment_id = str(deployment.id)
+    if orphan_sweep is None:
+        orphan_sweep = await _sweep_orphaned_protections(
+            deployment, adapter, scoped=scoped
         )
-        orphaned = None
+    orphaned, orphan_sweep_unsupported = orphan_sweep
     if orphan_sweep_unsupported:
         logger.warning(
             "Adapter cannot identify orphaned protections; the account is flat "
@@ -4370,37 +5055,43 @@ async def _enforce_one_stopped_deployment(
                 }
             },
         )
-    elif orphaned is not None and not orphaned.complete:
-        logger.error(
-            "Orphaned-protection sweep was incomplete; the account is flat but "
-            "protections may still be resting: %s",
-            orphaned.describe(),
-            extra={"data": {"deployment_id": deployment_id}},
-        )
 
     # Every sweep must be complete before the deployment counts as
     # enforced. The account is flat either way - the money-safety part is
     # done - but a surviving order means the next tick must try again.
+    cancel_ok = cancelled is not None and cancelled.complete
     if not cancel_ok:
-        logger.error(
-            "Not recording STOPPED enforcement: the order cancel did not "
-            "complete, so orders may still be resting. Retrying next tick: %s",
-            (
-                cancelled.describe()
-                if cancelled is not None
-                else (
-                    f"cancel failed: {cancel_error!r}"
-                    if cancel_error is not None
-                    else "adapter cannot cancel open orders"
-                )
-            ),
-            extra={
-                "data": {
-                    "deployment_id": deployment_id,
-                    "account_id": deployment.account_id,
-                }
-            },
+        cancel_detail = (
+            cancelled.describe()
+            if cancelled is not None
+            else (
+                f"cancel failed: {cancel_error!r}"
+                if cancel_error is not None
+                else "adapter cannot cancel open orders"
+            )
         )
+        if scoped:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_scoped_cancel_incomplete",
+                "Not recording STOPPED enforcement: the order cancel did not "
+                "complete, so orders may still be resting. Retrying next "
+                "tick: %s",
+                cancel_detail,
+                extra_data={"cancel": cancel_detail},
+            )
+        else:
+            logger.error(
+                "Not recording STOPPED enforcement: the order cancel did not "
+                "complete, so orders may still be resting. Retrying next tick: %s",
+                cancel_detail,
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "account_id": deployment.account_id,
+                    }
+                },
+            )
         return False
     # Narrow the outcome before it is read below. ``cancel_ok`` is a bool, so the
     # checker cannot see that the branch above returned for every case where
@@ -4436,16 +5127,24 @@ async def _enforce_one_stopped_deployment(
     if not orphan_sweep_unsupported and (
         orphaned is None or not orphaned.complete
     ):
-        logger.error(
-            "Not recording STOPPED enforcement: the orphaned-protection sweep "
-            "did not complete. Retrying next tick",
-            extra={
-                "data": {
-                    "deployment_id": deployment_id,
-                    "account_id": deployment.account_id,
-                }
-            },
-        )
+        if scoped:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_scoped_orphan_incomplete",
+                "Not recording STOPPED enforcement: the orphaned-protection "
+                "sweep did not complete. Retrying next tick",
+            )
+        else:
+            logger.error(
+                "Not recording STOPPED enforcement: the orphaned-protection sweep "
+                "did not complete. Retrying next tick",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "account_id": deployment.account_id,
+                    }
+                },
+            )
         return False
 
     try:
@@ -4475,11 +5174,17 @@ async def _enforce_one_stopped_deployment(
         )
         return False
     logger.warning(
-        "Enforced STOPPED deployment: orders cancelled and positions flattened",
+        (
+            "Enforced STOPPED deployment on a shared account: its own orders "
+            "cancelled and positions flattened (siblings untouched)"
+            if scoped
+            else "Enforced STOPPED deployment: orders cancelled and positions flattened"
+        ),
         extra={
             "data": {
                 "deployment_id": deployment_id,
                 "account_id": deployment.account_id,
+                "scoped": scoped,
                 "cancelled": cancelled.describe(),
                 "flattened": flattened.describe(),
             }
@@ -4487,45 +5192,182 @@ async def _enforce_one_stopped_deployment(
     )
     return True
 
+
+def deployment_entry_quarantine_reason(deployment_id: object) -> str | None:
+    """The validation reason a stored deployment is quarantined for, or None.
+
+    Read by the entry gate's ``deployment_quarantine`` step through the
+    ``daemon`` module attribute, like every other gate seam. The registry
+    itself lives on ``DaemonRuntime`` (G28): ``deployment_entry_quarantine``
+    is rebuilt every sync tick by ``_load_db_accounts_and_deployments`` and
+    holds ``deployment_id`` -> reason for rows that failed
+    :func:`validate_deployment`.
+
+    G05 quarantine: a row that fails validation is NEVER dropped - it stays
+    in ``deployment_snapshot``, the enforcement sets and the
+    adapter-retention sets exactly as on main, so STOP/PAUSE enforcement,
+    strategy exits, trailing amendments, breaker scopes and reconciliation
+    keep working for it. Only its ENTRIES are refused, by the entry gate's
+    ``deployment_quarantine`` step, with this reason.
+    """
+    return current_runtime().deployment_entry_quarantine.get(str(deployment_id))
+
+
+def _alert_quarantined_deployments(
+    quarantined: Mapping[str, str],
+    deployments: Sequence[LiveDeploymentConfig],
+) -> None:
+    """ERROR + ``data.alert`` once per quarantined row per reason.
+
+    Mirrors ``_warn_untradeable_active_deployments``: the same reason for the
+    same row is not repeated on every sync tick, but a row whose reason
+    changes - or that leaves quarantine and relapses - is reported again.
+    The dedup map is ``DaemonRuntime.quarantine_alerted``.
+    """
+    alerted = current_runtime().quarantine_alerted
+    by_id = {str(deployment.id): deployment for deployment in deployments}
+    for deployment_id, reason in quarantined.items():
+        if alerted.get(deployment_id) == reason:
+            continue
+        deployment = by_id.get(deployment_id)
+        logger.error(
+            "ALERT: stored live deployment failed validation and is quarantined "
+            "for entries: %s. The row stays managed - STOP/PAUSE enforcement, "
+            "exits and reconciliation keep working - but no entry signal it "
+            "makes will be submitted until the row is fixed or retired.",
+            reason,
+            extra={
+                "data": {
+                    "alert": "deployment_entry_quarantine",
+                    "deployment_id": deployment_id,
+                    "account_id": (
+                        deployment.account_id if deployment is not None else None
+                    ),
+                    "strategy_name": (
+                        deployment.strategy_name if deployment is not None else None
+                    ),
+                    "status": (
+                        deployment.status if deployment is not None else None
+                    ),
+                    "reason": reason,
+                }
+            },
+        )
+        alerted[deployment_id] = reason
+    # A row that left quarantine (fixed, retired or deleted) alerts again if
+    # it ever comes back, instead of staying quiet on a stale reason. The
+    # comprehension snapshots the keys first: entries are deleted while
+    # iterating.
+    for deployment_id in [k for k in alerted if k not in quarantined]:
+        del alerted[deployment_id]
+
+
 async def _load_db_accounts_and_deployments(
+    *,
+    accounts_env_values: Mapping[str, str] | None = None,
 ) -> tuple[list[LiveAccountConfig], list[LiveDeploymentConfig]]:
     accounts_task = asyncio.to_thread(list_live_accounts)
     deployments_task = asyncio.to_thread(list_live_deployments)
     accounts, deployments = await asyncio.gather(accounts_task, deployments_task)
-    # #150: a stored deployment whose trailing override live cannot run is still
-    # loaded (so it stays listed, stoppable and enforceable), but every signal
-    # it produces is refused by the live gates. Say so loudly at load time. The
-    # same holds for a mode that only comes from the bot's own config default:
-    # it is not visible in the deployment's config, so the processor that would
-    # emit it is built here and asked (its config file is a few KB).
-    account_brokers = {account.id: account.broker for account in accounts}
+    # G05: every stored deployment goes through the one validator. A row that
+    # fails is QUARANTINED, never dropped (review B1): it stays in the
+    # returned list - snapshot, enforcement sets and adapter retention treat
+    # it exactly as on main - and only its entries are refused, by the entry
+    # gate, with the validation reason logged once per row per reason.
+    # Retired ``discord`` rows are the exception: they are recognised, not
+    # invalid, so they keep the legacy trailing-mode check and their single
+    # retirement WARNING exactly as before.
+    account_lookup = {account.id: account for account in accounts}
+    quarantined: dict[str, str] = {}
+    managed_deployments: list[LiveDeploymentConfig] = []
     for deployment in deployments:
+        managed_deployments.append(deployment)
+        if normalize_signal_source(deployment.signal_source) == RETIRED_DISCORD_SIGNAL_SOURCE:
+            _check_stored_trailing_mode(deployment, account_lookup)
+            continue
         try:
-            validate_live_deployment_trailing_mode(
+            validate_deployment(
                 deployment,
-                context=f"live deployment '{deployment.strategy_name}' ({deployment.id})",
-                broker=account_brokers.get(deployment.account_id, ANY_BROKER),
-                timeframe=_deployment_signal_timeframe(deployment),
-            )
-        except ValueError as exc:
-            logger.error(
-                "Stored live deployment has an unsupported trailing mode; its entry "
-                "signals will be refused: %s",
-                exc,
-                extra={"data": {"deployment_id": str(deployment.id)}},
+                account_lookup.get(deployment.account_id),
+                accounts_env_values=accounts_env_values,
             )
         except Exception as exc:  # except-kind: loop-survival
-            # Anything else reading the deployment's trailing mode can raise. It
-            # must not cost the whole deployment list its sync tick: the
-            # signal-time gates still refuse every signal this deployment makes,
-            # so a stored row is surfaced here and traded nowhere.
-            logger.error(
-                "Stored live deployment's trailing mode could not be checked; its entry "
-                "signals will be refused: %s",
-                exc,
-                extra={"data": {"deployment_id": str(deployment.id)}},
-            )
-    return accounts, deployments
+            # Quarantine, not skip: dropping the row would also drop its STOP
+            # enforcement, exits, breaker scopes and reconciliation - the
+            # pre-G05 daemon managed every stored row. Entries are refused by
+            # ``deployment_entry_quarantine_reason`` in the entry gate.
+            if isinstance(exc, ValueError):
+                # A refused rule: the reason IS the validation message.
+                reason = str(exc) or type(exc).__name__
+            else:
+                # A defect in the validator or its inputs is not a config
+                # refusal. Quarantine fail-closed all the same, but attribute
+                # it separately so the operator does not read a code bug as
+                # "invalid deployment data" and go edit the wrong thing.
+                logger.error(
+                    "validate_deployment raised an unexpected error for "
+                    "stored live deployment %s; quarantining its entries "
+                    "anyway",
+                    deployment.id,
+                    exc_info=True,
+                    extra={
+                        "data": {
+                            "alert": "deployment_validation_internal_error",
+                            "deployment_id": str(deployment.id),
+                            "account_id": deployment.account_id,
+                            "strategy_name": deployment.strategy_name,
+                        }
+                    },
+                )
+                reason = (
+                    f"internal validation error ({type(exc).__name__}): {exc}"
+                )
+            quarantined[str(deployment.id)] = reason
+            continue
+    # Rebuild the quarantine registry atomically on the runtime: no await
+    # between the clear and the update, so the entry gate never reads a
+    # half-built map.
+    quarantine = current_runtime().deployment_entry_quarantine
+    quarantine.clear()
+    quarantine.update(quarantined)
+    _alert_quarantined_deployments(quarantined, deployments)
+    return accounts, managed_deployments
+
+
+def _check_stored_trailing_mode(
+    deployment: LiveDeploymentConfig,
+    account_lookup: Mapping[str, LiveAccountConfig],
+) -> None:
+    """The pre-G05 load-path check kept for retired ``discord`` rows only."""
+    try:
+        validate_live_deployment_trailing_mode(
+            deployment,
+            context=f"live deployment '{deployment.strategy_name}' ({deployment.id})",
+            broker=(
+                account_lookup[deployment.account_id].broker
+                if deployment.account_id in account_lookup
+                else ANY_BROKER
+            ),
+            timeframe=_deployment_signal_timeframe(deployment),
+        )
+    except ValueError as exc:
+        logger.error(
+            "Stored live deployment has an unsupported trailing mode; its entry "
+            "signals will be refused: %s",
+            exc,
+            extra={"data": {"deployment_id": str(deployment.id)}},
+        )
+    except Exception as exc:  # except-kind: loop-survival
+        # Anything else reading the deployment's trailing mode can raise. It
+        # must not cost the whole deployment list its sync tick: the
+        # signal-time gates still refuse every signal this deployment makes,
+        # so a stored row is surfaced here and traded nowhere.
+        logger.exception(
+            "Stored live deployment's trailing mode could not be checked; its entry "
+            "signals will be refused: %s",
+            exc,
+            extra={"data": {"deployment_id": str(deployment.id)}},
+        )
 
 
 def _warn_retired_discord_deployments(
@@ -4950,7 +5792,9 @@ async def sync_deployments_loop(
             # entry gate asks for it on every order. Never raises - an
             # unreadable state answers 'halted in entries mode'.
             await asyncio.to_thread(halt_state.refresh)
-            accounts, deployments = await _load_db_accounts_and_deployments()
+            accounts, deployments = await _load_db_accounts_and_deployments(
+                accounts_env_values=accounts_env_values
+            )
             # #242: an ACTIVE row nothing can trade gets a broker adapter and an
             # execution listener, so it looks live in the log and the dashboard.
             _warn_untradeable_active_deployments(

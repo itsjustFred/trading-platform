@@ -46,6 +46,22 @@ The catalog builder reads the manifest store and writes `catalog.json`:
 python -m data_tools.catalog_builder -o "$TRADING_DATA_DIR/catalog.json"
 ```
 
+### Operations notes
+
+- **Rebuild the catalog after store changes.** The viewer's Data page peeks
+  `catalog.json` first and only falls back to a live manifest scan when the
+  catalog is absent or its fingerprint check fails. After bulk downloads or
+  layout migrations, rerun the builder above or the listing shows stale
+  ranges/rows. A stray `catalog.json` once landed in the host DATA_DIR from
+  a test run (#514); the pytest sandbox now refuses writes into the real
+  DATA_DIR, but if the Data page ever disagrees with `ohlcv/*/manifest.json`,
+  check the catalog's mtime first.
+- **The frontend is a built bundle.** `trading-frontend.service`
+  (`scripts/setup_services.sh`) serves `frontend/dist` statically via
+  `npx serve`. Pulling frontend changes is not enough — rebuild on deploy
+  (`cd frontend && npm ci && npm run build`) or the UI keeps serving the
+  stale bundle until the service restarts on new files.
+
 ## Universe provenance (point-in-time / survivorship bias)
 
 A symbol list resolved at run time says nothing about *when* its membership was
@@ -448,6 +464,59 @@ for a deliberate full download; it is not part of the cron line.
 `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`
 (`tp-ohlcv`), optional `R2_REGION` (default `auto`). Upload is only attempted
 with `--upload`.
+
+### R2 sync in CI (#474)
+
+CI never reads R2 directly from the platform code — the engines only see
+local parquet. The composite action `.github/actions/fetch-ohlcv` syncs
+*only the requested* `(symbol, timeframe)` files plus `manifest.json` from
+`s3://tp-ohlcv/dukascopy/` into `<dest>/ohlcv/dukascopy/` via
+`scripts/ci/fetch_ohlcv.py` (AWS CLI, `AWS_REQUEST_CHECKSUM_CALCULATION=
+when_required` / `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` for R2).
+Because composite actions cannot select a GitHub environment, the **calling
+job** must declare `environment: cloudflare_r2`, which holds the
+`R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_ENDPOINT` secrets; the
+secrets are passed in as action inputs. The bucket is public-repo
+adjacent data, so OHLCV is never uploaded as a workflow artifact — every
+job that needs it syncs it itself.
+
+`.github/workflows/ohlcv-data-tests.yml` uses it to run the
+`TP_TEST_OHLCV_DIR`-gated strategy tests plus the real-data engine smoke
+test. The fetch list is derived from the native goldens by
+`scripts/ci/native_golden_requirements.py`, so CI syncs only the
+`(symbol, timeframe)` slices those goldens consume (currently XAUUSD/1h and
+EURUSD/1h; the US500/SPY/AAPL-gated modules still skip because those symbols
+are not in the Dukascopy mirror). `TP_TEST_OHLCV_DIR` there names the *store
+root* (`<dest>/ohlcv`).
+
+Integrated strategies also carry a native golden at
+`strategies/<name>/reference/native_golden.json` (#479): the `runner.job`
+spec (with `data.manifest_sha` injected at run time, never pinned in the
+file), the `shared/ohlcv_slice.py` hash of the consumed window, and the
+expected `trades`/`stats` produced by `run_job`. Regenerate with
+`python -m scripts.generate_native_goldens --data-dir <ohlcv-data-root>
+--reason "<why>"` (`--check` verifies without writing and needs no reason);
+a regeneration is a deliberate re-baseline, the `--reason` text is recorded
+in the golden under `regenerated`, and the PR must state why the trades
+moved.
+
+Dataset correctness is pinned by *window*, not by file: the weekly pipeline
+appends to the parquet files, so
+`tests/strategies/ohlcv_slice_pins.json` stores a SHA-256 per exact
+`(source, symbol, timeframe, start, end)` slice, computed by
+`shared/ohlcv_slice.py::window_slice_hash`. The canonical form is the
+`shared/ohlcv_store.py::read_frame` output (lowercase columns, UTC
+timestamps, bid-side canonical OHLCV filled, inclusive date bounds) sorted
+by timestamp with columns in lexicographic order, serialized to a canonical
+byte string (`shared/ohlcv_slice.py` — fixed column order, temporal columns
+as UTC int64 ns, numerics as canonical-NaN float64, strings length-prefixed;
+no parquet/Arrow writer involved, so pandas/pyarrow version bumps cannot
+move the hash) and hashed. Rows appended outside
+the window cannot move the hash; any in-window change fails
+`tests/strategies/test_ohlcv_slice_pins.py` with the pinned vs actual
+hashes. Re-pin deliberately with `shared/ohlcv_slice.py::window_slice_hash`
+and re-baseline the
+affected test expectations in the same commit.
 
 ## Viewer integration
 

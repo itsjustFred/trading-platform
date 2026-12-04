@@ -180,7 +180,7 @@ def ema_first_seed(series: pd.Series, span: int) -> pd.Series:
 
     Reproduces the ``EMA_*`` series in ``strategies/trend_following`` and
     the ``close.ewm(span=..., adjust=False)`` line emitted by
-    ``runner/strategy_ir/codegen_vectorbt.py`` for EMA indicators.
+    ``tests/helpers/codegen_vectorbt.py`` for EMA indicators.
     ``min_periods=0`` preserves the legacy emit-from-bar-0 behaviour
     explicitly; new code should not copy it.
     """
@@ -237,7 +237,7 @@ def rsi_wilder_fill50(close: pd.Series, period: int) -> pd.Series:
     """Wilder RSI, NaN warm-up filled with 50.
 
     Reproduces ``_calc_rsi`` emitted by
-    ``runner/strategy_ir/codegen_vectorbt.py``.
+    ``tests/helpers/codegen_vectorbt.py``.
     """
     return rsi(close, period, min_periods=period, flat="fill50")
 

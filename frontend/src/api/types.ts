@@ -1721,6 +1721,19 @@ export interface DataCategorySummary {
   end?: string | null;
 }
 
+/** Per-source breakdown of a (possibly merged) symbol+timeframe entry (#514). */
+export interface DataSourceDetail {
+  source: string;
+  path: string;
+  files?: string[];
+  file_count?: number;
+  rows?: number | null;
+  start?: string | null;
+  end?: string | null;
+  size_mb?: number;
+  asset_class?: string;
+}
+
 export interface DataSymbolEntry {
   symbol: string;
   timeframe: string;
@@ -1731,6 +1744,8 @@ export interface DataSymbolEntry {
   source: string;
   /** Every manifest source backing this (symbol, timeframe) group. */
   sources?: string[];
+  /** Per-source range/rows/path breakdown for multi-source entries. */
+  source_details?: DataSourceDetail[];
   /** Parquet column names, e.g. bid_open/ask_open for two-sided Dukascopy files. */
   columns?: string[];
   asset_class?: string;

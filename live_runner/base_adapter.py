@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
-from typing import Any, Iterator
+from operator import attrgetter
+from typing import TYPE_CHECKING, Any, Iterator, Literal
 
 from live_runner.account_order_lock import account_order_placement
+from shared.broker_facts import find_broker_facts
 from shared.logging import get_logger
 from shared.models import LiveSignal
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 #: Marker in signal metadata (`risk_sizing_mode`) for exit-only flatten
 #: orders. Shared constant (pre-mortem PM1): producer (daemon) and consumers
@@ -334,6 +339,24 @@ class LivePipValue:
     conversion_quotes: tuple[LiveQuote, ...] = ()
 
 
+#: Operator-facing noun for each :class:`ControlOutcome` bucket in
+#: :meth:`ControlOutcome.describe`. A bucket without an entry is humanized
+#: from its field name, so a future bucket still appears in the sweep summary
+#: instead of vanishing.
+_CONTROL_OUTCOME_DESCRIBE_LABELS = {
+    "unidentified": "unidentifiable",
+    "failed": "refused",
+    "pending_cancel": "pending cancel",
+    "unknown": "unknown",
+}
+
+#: ``ControlOutcome`` fields that never count against ``complete``: the
+#: success count itself and the tolerated ``pending_cancel`` bucket. Named
+#: once so a future outcome bucket is classified deliberately - a new field
+#: defaults to blocking ``complete``, never to tolerated.
+_COMPLETE_NEUTRAL_FIELDS = frozenset({"completed", "pending_cancel"})
+
+
 @dataclass(frozen=True)
 class ControlOutcome:
     """What a cancel or flatten sweep actually achieved, including what it did not.
@@ -366,6 +389,13 @@ class ControlOutcome:
     sweep was complete. A partial sweep must be retried or escalated, never recorded as enforced.
     An empty sweep is complete (there was nothing to do), which is why the flag is not
     ``completed > 0``.
+
+    Every field except ``completed`` is a ``tuple[str, ...]`` outcome bucket;
+    ``_merge_control_outcomes`` folds them by field name, so a new bucket must
+    keep that shape to merge correctly. Outcomes must be exactly
+    ``ControlOutcome``, not a subclass: the scoped merge rejects subclasses
+    because a subclass bucket would be silently dropped from the fold the
+    stamp gate reads.
     """
 
     completed: int = 0
@@ -380,24 +410,41 @@ class ControlOutcome:
 
         Deliberately tolerates ``pending_cancel``; callers that must know
         whether anything can still fill or rest should use ``outstanding``.
+        Field-driven so a future outcome bucket cannot report complete while
+        carrying outstanding items the stamp gate never sees.
         """
-        return not self.unidentified and not self.failed and not self.unknown
+        return all(
+            not getattr(self, field_info.name)
+            for field_info in fields(self)
+            if field_info.name not in _COMPLETE_NEUTRAL_FIELDS
+        )
 
     @property
     def outstanding(self) -> bool:
         """``not complete`` plus ``pending_cancel``: anything that may still fill."""
-        return bool(self.unidentified or self.failed or self.pending_cancel or self.unknown)
+        return not self.complete or bool(self.pending_cancel)
 
     def describe(self) -> str:
-        """A one-line summary for logs and operator messages."""
+        """A one-line summary for logs and operator messages.
+
+        Field-driven like :attr:`complete`: every non-``completed`` bucket is
+        named from ``dataclasses.fields`` so a future bucket cannot be
+        invisible in the stamp log while ``complete`` still sees it.
+        """
         if not self.outstanding:
             return f"{self.completed} completed, nothing outstanding"
-        return (
-            f"{self.completed} completed, {len(self.unidentified)} unidentifiable "
-            f"{sorted(self.unidentified)}, {len(self.failed)} refused {sorted(self.failed)}, "
-            f"{len(self.pending_cancel)} pending cancel {sorted(self.pending_cancel)}, "
-            f"{len(self.unknown)} unknown {sorted(self.unknown)}"
-        )
+        parts = []
+        for field_info in fields(self):
+            if field_info.name == "completed":
+                continue
+            items = getattr(self, field_info.name)
+            if not items:
+                continue
+            label = _CONTROL_OUTCOME_DESCRIBE_LABELS.get(
+                field_info.name, field_info.name.replace("_", " ")
+            )
+            parts.append(f"{len(items)} {label} {sorted(items)}")
+        return f"{self.completed} completed, " + ", ".join(parts)
 
 
 def coerce_positive_live_qty(value: Any, *, field_name: str = "qty") -> float:
@@ -441,6 +488,87 @@ class BrokerOrderView:
 
 
 @dataclass(frozen=True)
+class InstrumentSpec:
+    """The broker's trading grid for one symbol, to the extent known.
+
+    Every field is optional: ``None`` means "the adapter cannot say", never
+    a guessed value — a value read from the adapter's declared fallback
+    table still counts as known. ``qty_step`` is the smallest workable
+    quantity increment an exit is floored to, ``qty_tolerance`` the
+    precision ledger sums and broker positions agree to, ``price_tick``
+    the smallest absolute price increment (not the relative-distance
+    grid) and ``min_qty`` the smallest submittable quantity — all in the
+    adapter's own qty and price units.
+    """
+
+    qty_step: float | None = None
+    qty_tolerance: float | None = None
+    price_tick: float | None = None
+    min_qty: float | None = None
+
+
+#: ``OwnedPositionsResolution`` buckets that never block the stamp - both are
+#: fully accounted for. Every other field must be a known blocking bucket;
+#: ``__post_init__`` rejects a field that is in neither set so a future bucket
+#: cannot be silently ignored OR silently tolerated.
+_OWNED_RESOLUTION_NEUTRAL_FIELDS = frozenset(
+    {"owned_position_ids", "foreign_position_ids"}
+)
+_OWNED_RESOLUTION_BLOCKING_FIELDS = frozenset({"unresolved"})
+
+
+@dataclass(frozen=True)
+class OwnedPositionsResolution:
+    """Attribution of the account's open positions to a set of entry signals (#422).
+
+    ``owned_position_ids`` are the positions whose opening orders all resolve
+    into the caller's entry-signal set - exclusively the caller's, so closing
+    them cannot touch a sibling deployment's exposure. ``unresolved`` names
+    positions that could not be proven foreign-or-owned: an unreadable order
+    list, an opener no persisted signal claims (alone or alongside resolved
+    ones), an owned opener mixed with anything else, or no opening order at
+    all. Only positions whose openers ALL resolve to signals outside the
+    owned set are provably not ours - they land in ``foreign_position_ids``
+    so the sweep can account for every open position, not silently skip them.
+    """
+
+    owned_position_ids: tuple[int, ...]
+    unresolved: tuple[str, ...]
+    foreign_position_ids: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        unclassified = {
+            field_info.name
+            for field_info in fields(self)
+        } - _OWNED_RESOLUTION_NEUTRAL_FIELDS - _OWNED_RESOLUTION_BLOCKING_FIELDS
+        if unclassified:
+            raise ValueError(
+                "OwnedPositionsResolution field(s) not classified for the "
+                f"stamp gate: {sorted(unclassified)}; add new buckets to "
+                "_OWNED_RESOLUTION_NEUTRAL_FIELDS (provably not ours) or "
+                "_OWNED_RESOLUTION_BLOCKING_FIELDS (outstanding)"
+            )
+
+    @property
+    def blocks_stamp(self) -> bool:
+        """Whether any non-owned, non-foreign bucket is non-empty.
+
+        Field-driven so a future resolution bucket cannot be silently ignored
+        by the stamp gate: anything this build could not classify blocks
+        enforcement until it is resolved. ``owned_position_ids`` and
+        ``foreign_position_ids`` are the only buckets excluded today - both
+        are fully accounted for - and a future bucket must be classified the
+        same way: provably-not-ours buckets excluded explicitly, anything
+        unresolved left in.
+        """
+        return any(
+            bool(getattr(self, field_info.name))
+            for field_info in fields(self)
+            if field_info.name not in _OWNED_RESOLUTION_NEUTRAL_FIELDS
+        )
+
+
+@dataclass(frozen=True)
 class ProtectiveStop:
     """One working broker-side stop order that protects an open position.
 
@@ -455,7 +583,8 @@ class ProtectiveStop:
     stop_price: float
     #: Quantity the stop order covers, when the broker reports it. Informational
     #: (excluded from equality): an amendment moves the price only, so the caller
-    #: can warn when it differs from the position, never correct it.
+    #: can only compare it with the position — and, when the stop covers more
+    #: than is held, leave it untrailed rather than correct it (#258).
     qty: float | None = field(default=None, compare=False)
     #: The order's client order id as the broker knows it, so an amendment can
     #: carry it through a replace instead of losing its attribution marker.
@@ -464,12 +593,28 @@ class ProtectiveStop:
 
 
 class BaseLiveAdapter(ABC):
-    """Abstract broker adapter for live order routing and fill streaming."""
+    """Abstract broker adapter for live order routing and fill streaming.
+
+    Capability contract: every optional member is declared on this class so
+    callers never probe with ``getattr``/``hasattr`` and mypy sees the whole
+    surface. The not-supported rule is uniform — a method that cannot be
+    provided raises ``NotImplementedError``, a query returns its documented
+    "cannot say" value, and ``supports_*`` properties return ``False``.
+    Implementations must never let ``NotImplementedError`` escape for any
+    other reason: a genuine failure raises a different exception, which
+    callers treat as unreadable rather than unsupported.
+    """
 
     #: Broker key as used by ``LiveAccountConfig.broker`` and by the per-broker
     #: trailing-mode table in ``shared.trailing``. Blank means "unknown", which
     #: every per-broker lookup treats as the fail-closed baseline.
     broker_name: str = ""
+
+    #: Connection/readiness state the daemon's readiness probe reads. ``None``
+    #: means "the adapter never reported it" and counts as ready - only a
+    #: literal ``False`` blocks (Alpaca has no ``_authenticated`` at all).
+    _connected: bool | None = None
+    _authenticated: bool | None = None
 
     @property
     def order_placement_account_id(self) -> str:
@@ -592,6 +737,150 @@ class BaseLiveAdapter(ABC):
             f"{type(self).__name__} cannot report used margin"
         )
 
+    # ── Capability surface probed by callers ────────────────────────────────────────────────
+    #
+    # The daemon, trailing stops, the internal strategy runner, pre-submit caps and
+    # reconciliation used to discover these members with ``getattr``/``callable``
+    # probes, each treating a missing one differently. They are declared here so
+    # mypy sees the whole contract. The not-supported rule is uniform: a method
+    # that cannot be provided raises ``NotImplementedError`` (the convention
+    # ``get_quote``/``list_protective_stops`` already use), a query returns its
+    # documented "cannot say" value, and ``supports_market_data_timeframe``
+    # returns ``True``.
+    #
+    # ``NotImplementedError`` therefore means exactly one thing: "this adapter
+    # does not provide the capability". An implementation must never let
+    # ``NotImplementedError`` escape for any other reason — a genuine failure
+    # raises a different exception, which callers treat as unreadable rather
+    # than unsupported.
+
+    async def disconnect(self) -> None:
+        """Release broker clients and streams.
+
+        The daemon treats an adapter that does not override this method as
+        already disconnected (``adapter_implements`` reads the inherited
+        default as "unsupported"). An override that raises
+        ``NotImplementedError`` is a contract violation and counts as a
+        failed disconnect, not a clean one.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot disconnect")
+
+    async def get_positions(self) -> list[dict[str, Any]]:
+        """Open positions as broker rows (``symbol``/``qty``/side fields).
+
+        Raises NotImplementedError when the broker cannot report positions;
+        every caller fails closed on that rather than reading the account as
+        flat.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot report positions")
+
+    async def working_order_ids(self) -> set[str]:
+        """Ids of every working order: broker order ids and client order ids.
+
+        Used to prove a previous exit finished before sizing the next one.
+        Raises NotImplementedError when the broker cannot list them; callers
+        fail closed rather than guess which orders are still working.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot list working orders"
+        )
+
+    @property
+    def is_demo(self) -> bool:
+        """Whether this adapter provably routes to a demo/paper account.
+
+        The flag's attribute name comes from the broker registry
+        (``shared.broker_facts.BrokerFacts.preflight_demo_field``): Alpaca
+        fills ``paper``, cTrader fills ``demo`` — the same field preflight
+        resolves, not a second copy of that knowledge. Fails closed on every
+        uncertainty: an unknown broker, a missing flag or a flag that is not
+        literally ``True`` all read as "not demo". An adapter whose broker is
+        not in the registry keeps the old probe's fallback: a literal ``True``
+        on either documented flag is the only proof accepted.
+        """
+        facts = find_broker_facts(self.broker_name)
+        if facts is not None:
+            return getattr(self, facts.preflight_demo_field, None) is True
+        return (
+            getattr(self, "demo", None) is True
+            or getattr(self, "paper", None) is True
+        )
+
+    def instrument_spec(self, symbol: str) -> InstrumentSpec:
+        """The instrument's quantity/price grid for ``symbol``.
+
+        Raises NotImplementedError when the adapter cannot describe the
+        instrument; callers fail closed rather than guess a grid. Fields the
+        adapter does not know stay ``None`` — never an invented tick.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot describe instrument {symbol!r}"
+        )
+
+    def exit_qty_step(self, symbol: str) -> float:
+        """The instrument's smallest workable quantity step in qty units.
+
+        A property of the instrument, not of the order side: exit quantities
+        are floored to it before submission. Raises NotImplementedError when
+        the adapter cannot say; callers then leave the conversion to the
+        adapter's own submit path.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot report a quantity step"
+        )
+
+    def position_qty_tolerance(self, symbol: str) -> float:
+        """The quantity precision ledger sums and broker positions agree to.
+
+        Half of the instrument's smallest quantity step. Raises
+        NotImplementedError when the adapter cannot say; callers then use the
+        strict default, which never widens a match.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot report quantity precision"
+        )
+
+    async def get_market_data(
+        self,
+        symbol: str,
+        *,
+        timeframe: str,
+        limit: int = 200,
+    ) -> pd.DataFrame:
+        """Recent closed bars for ``symbol`` on ``timeframe`` as an OHLCV frame.
+
+        Raises NotImplementedError when the broker cannot serve market data;
+        callers fail closed rather than evaluate a strategy on guessed bars.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot serve market data"
+        )
+
+    def supports_market_data_timeframe(self, timeframe: str) -> bool:
+        """Whether :meth:`get_market_data` can serve ``timeframe``.
+
+        The default ``True`` preserves the pre-interface probe semantics: a
+        missing ``supports_market_data_timeframe`` used to mean "serves
+        everything". It is only meaningful on an adapter that overrides
+        ``get_market_data`` — every caller checks that override first, and an
+        adapter serving real bars should narrow this to the timeframes its
+        feed can actually provide. ``False`` means no retry can make the
+        broker serve it, so callers refuse the timeframe instead of polling
+        a feed that cannot answer.
+        """
+        return True
+
+    async def account_type(self) -> str | None:
+        """The account's proven type (``hedged``/``netted``/...) or ``None``.
+
+        ``None`` means "not proven" and is the fail-closed answer: only
+        adapters whose broker exposes the account type override this.
+        Implementations may negatively cache an unreadable read for a short
+        bounded window so an outage does not cost a broker request on every
+        call; a proven read may be cached permanently.
+        """
+        return None
+
     # ── Stop amendment (live trailing stops, issue #167) ──────────────────────────────────────
     #
     # A trailing stop is executed live by moving the broker-side protective stop. An adapter
@@ -701,12 +990,72 @@ class BaseLiveAdapter(ABC):
             f"{type(self).__name__} cannot cancel named orders"
         )
 
+    async def cancel_orders_by_symbol(
+        self, order_refs_by_symbol: Mapping[str, Collection[str]]
+    ) -> ControlOutcome:
+        """Cancel named working orders across several symbols in one sweep (#422).
+
+        The scoped-STOPPED counterpart of :meth:`cancel_orders`: the caller
+        hands over ``{symbol: refs}`` for every symbol the stopped deployment
+        ever signalled, and the adapter matches them against ONE account
+        snapshot - a per-symbol sweep would pay one broker reconcile per
+        symbol inside the account order lock. Matching rules are identical:
+        a working order is cancelled only when a ref names its broker
+        ``orderId`` or its ``clientOrderId`` on its own symbol, and position
+        protections are never touched. Raises NotImplementedError when the
+        broker cannot cancel a named subset in one pass.
+
+        An adapter whose per-symbol :meth:`cancel_orders` delegates here may
+        do so safely: this method's NotImplementedError propagates through
+        the delegate unchanged, so the caller's per-symbol fallback re-raises
+        it instead of recursing. An implementation serving the grouped form
+        must still raise - never return a partial outcome - when it cannot
+        match every symbol in one snapshot.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot cancel named orders by symbol"
+        )
+
     async def close_all_positions(self) -> ControlOutcome:
         """Flatten every open position for this account.
 
         Raises NotImplementedError when the broker cannot do this.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot close positions")
+
+    async def resolve_owned_positions(
+        self, owned_entry_signal_ids: Collection[str]
+    ) -> OwnedPositionsResolution:
+        """Attribute every open position to ``owned_entry_signal_ids`` or not (#422).
+
+        The scoped-STOPPED counterpart of :meth:`resolve_exit_position_target`:
+        instead of pinning one lot it classifies the whole book, so a stopped
+        deployment on a shared hedging account can close exactly its own
+        positions. A position is owned only when every opening order resolves
+        into the given signal set - the same exclusive-opener rule the exit
+        resolver applies, never "by symbol". Raises NotImplementedError when
+        the broker cannot attribute positions to entry signals.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot attribute positions to signals"
+        )
+
+    async def close_positions(self, position_ids: Collection[int]) -> ControlOutcome:
+        """Close exactly the named open positions at market.
+
+        The scoped counterpart of :meth:`close_all_positions`: every other
+        position on the account is untouched. A requested id that is not an
+        open position in the fresh read is reported ``unknown`` - it may have
+        been this deployment's position that closed in the sub-second window
+        since resolution, and "not seen" must never read as "already flat"
+        while a stamp could still land. An id that is not a usable positive
+        integer is reported ``unidentified`` instead (``bool`` included - it
+        is an ``int`` subclass, not a position id). Raises
+        NotImplementedError when the broker cannot close a named subset.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot close named positions"
+        )
 
     async def cancel_orphaned_protections(self) -> ControlOutcome:
         """Cancel position-protection orders whose position no longer exists.
@@ -728,3 +1077,70 @@ class BaseLiveAdapter(ABC):
         fill, and overrides this (#124).
         """
         return 0
+
+
+def adapter_implements(
+    adapter: BaseLiveAdapter, member: Callable[..., Any]
+) -> bool:
+    """Whether ``adapter`` provides its own callable ``member``.
+
+    ``member`` must be the ``BaseLiveAdapter`` attribute being probed (e.g.
+    ``BaseLiveAdapter.get_market_data``): passing the base function means
+    mypy checks the name, so a typo is a type error instead of a silently
+    ``False`` probe.
+
+    ``False`` covers every case the old ``getattr`` + ``callable`` probes
+    treated as "not supported": the attribute is missing, is not callable,
+    or is still the ``BaseLiveAdapter`` default — detected by comparing the
+    bound method's ``__func__`` against the base function, so plain
+    overrides, mixin overrides, decorated overrides and ``unittest.mock``
+    doubles all classify correctly. A ``super()``-delegating override counts
+    as implemented; the call then raises ``NotImplementedError`` and the
+    caller's fail-closed branch applies anyway. ``member`` must be a
+    function — passing a data attribute or property raises ``TypeError``.
+    """
+    if not callable(member):
+        raise TypeError(
+            f"adapter_implements expects a BaseLiveAdapter method, got {member!r}"
+        )
+    name = member.__name__
+    try:
+        bound = attrgetter(name)(adapter)
+    except AttributeError:
+        return False
+    if not callable(bound):
+        return False
+    return getattr(bound, "__func__", bound) is not member
+
+
+@dataclass(frozen=True)
+class QtyToleranceRead:
+    """The outcome of one ``position_qty_tolerance`` adapter read.
+
+    ``status`` is ``"reported"`` (``raw`` holds what the adapter returned),
+    ``"unsupported"`` (the documented ``NotImplementedError`` default) or
+    ``"error"`` (``error`` holds any other exception). The three stay
+    distinct so each caller keeps its own fail-closed policy and logging.
+    """
+
+    status: Literal["reported", "unsupported", "error"]
+    raw: object = None
+    error: Exception | None = None
+
+
+def read_adapter_qty_tolerance(
+    adapter: BaseLiveAdapter, symbol: str
+) -> QtyToleranceRead:
+    """Ask ``adapter`` for its quantity precision, classified once.
+
+    The daemon's exit sizing and the broker reconciler each carried a copy
+    of this read with a different fail-closed policy; the read itself —
+    including which exceptions mean "cannot say" — lives here so the two
+    cannot drift.
+    """
+    try:
+        return QtyToleranceRead("reported", adapter.position_qty_tolerance(symbol))
+    except NotImplementedError:
+        return QtyToleranceRead("unsupported")
+    except Exception as exc:  # except-kind: money-decision
+        return QtyToleranceRead("error", error=exc)

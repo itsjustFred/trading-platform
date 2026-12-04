@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from live_runner import daemon
-from shared.models import LiveDeploymentConfig, LiveSignal
+from shared.models import LiveAccountConfig, LiveDeploymentConfig, LiveSignal
 from shared.trailing import (
     KNOWN_TRAILING_MODES,
     LIVE_ANY_BROKER_TRAILING_MODES,
@@ -32,6 +32,7 @@ from shared.trailing import (
     validate_trailing_mode,
     validate_trailing_sl_config,
 )
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _prepare_order(signal: LiveSignal):
@@ -326,11 +327,17 @@ def test_repointing_a_percent_deployment_to_a_broker_without_support_is_refused(
 
 
 @pytest.mark.parametrize(
-    ("account_id", "accepted"),
-    [("alp", True), ("ct", False), ("missing", False)],
+    ("account_id", "accepted", "refusal"),
+    [
+        ("alp", True, ""),
+        ("ct", False, "'percent' is not supported"),
+        # G05: an account the config does not define is refused outright -
+        # there is no broker to validate the mode against.
+        ("missing", False, "Unknown live account 'missing'"),
+    ],
 )
 def test_yaml_deployments_validate_percent_against_the_account_broker(
-    tmp_path, account_id: str, accepted: bool
+    tmp_path, account_id: str, accepted: bool, refusal: str
 ) -> None:
     from live_runner.config_parser import parse_live_deployments_config
 
@@ -359,7 +366,7 @@ deployments:
         _accounts, deployments = parse_live_deployments_config(config)
         assert len(deployments) == 1
     else:
-        with pytest.raises(ValueError, match="'percent' is not supported"):
+        with pytest.raises(ValueError, match=refusal):
             parse_live_deployments_config(config)
 
 
@@ -388,9 +395,45 @@ def test_deployment_override_check_ignores_unrelated_shapes() -> None:
 # ── signal time, live path ───────────────────────────────────────────────────
 
 
-_ALPACA_LIKE = SimpleNamespace(broker_name="alpaca", supports_stop_amendment=True)
-_CTRADER_LIKE = SimpleNamespace(broker_name="ctrader", supports_stop_amendment=False)
-_ALPACA_WITHOUT_AMEND = SimpleNamespace(broker_name="alpaca", supports_stop_amendment=False)
+class _BrokerAdapter(FakeLiveAdapter):
+    """A FakeLiveAdapter carrying the broker identity a trailing test needs."""
+
+    broker_name = ""
+    _amends_stops = False
+    _served_timeframes: frozenset[str] | None = None
+
+    @property
+    def supports_stop_amendment(self) -> bool:
+        return self._amends_stops
+
+    def supports_market_data_timeframe(self, timeframe: str) -> bool:
+        if self._served_timeframes is None:
+            return True
+        return timeframe in self._served_timeframes
+
+
+class _AlpacaAdapter(_BrokerAdapter):
+    broker_name = "alpaca"
+    _amends_stops = True
+
+
+class _AlpacaWithoutAmendAdapter(_BrokerAdapter):
+    broker_name = "alpaca"
+
+
+class _CTraderAdapter(_BrokerAdapter):
+    broker_name = "ctrader"
+
+
+class _AlpacaDemoAdapter(_AlpacaAdapter):
+    """Provably demo through the same ``is_demo`` the promotion gate reads."""
+
+    paper = True
+
+
+_ALPACA_LIKE = _AlpacaAdapter()
+_CTRADER_LIKE = _CTraderAdapter()
+_ALPACA_WITHOUT_AMEND = _AlpacaWithoutAmendAdapter()
 
 
 class _UntouchableAdapter:
@@ -404,7 +447,9 @@ class _UntouchableDemoAdapter(_UntouchableAdapter):
     """Provably demo, so the promotion gate may read the flag (#165); every other
     broker access still fails, which is what the mode-none test relies on."""
 
-    demo = True
+    @property
+    def is_demo(self) -> bool:
+        return True
 
 
 def _live_signal(metadata: dict) -> LiveSignal:
@@ -485,7 +530,7 @@ def test_order_preparation_lets_percent_through_on_a_trailing_adapter(monkeypatc
     )
     deployment = _deployment()
     # Provably demo, so the promotion gate (#165) lets the order reach sizing.
-    adapter = SimpleNamespace(broker_name="alpaca", supports_stop_amendment=True, demo=True)
+    adapter = _AlpacaDemoAdapter()
     preparation = daemon.prepare_order_with_risk(adapter, deployment, signal)
     with pytest.raises(RuntimeError, match="stop after the gate"):
         asyncio.run(preparation)
@@ -514,8 +559,9 @@ def _stored_row(signal_config: dict):
 def test_stored_row_with_unsupported_trailing_mode_still_loads() -> None:
     """Review finding: a poisoned stored row must not make the whole list raise.
 
-    The write-path validator still rejects the same config (see above); only the
-    read path skips it, and the daemon refuses such signals at signal time.
+    The write-path validator still rejects the same config (see above); the
+    read path quarantines the row - managed, but its entries refused - and
+    the daemon refuses such signals at signal time.
     """
     loaded = _stored_row(
         {"signal_processor_config": {"trailing_mode": "supertrend_flip"}}
@@ -536,17 +582,29 @@ def test_stored_row_load_logs_an_error_for_unsupported_trailing_mode(monkeypatch
         "logger",
         SimpleNamespace(error=lambda msg, *args, **kwargs: errors.append((msg, args, kwargs))),
     )
-    monkeypatch.setattr(daemon_module, "list_live_accounts", lambda: [])
+    monkeypatch.setattr(
+        daemon_module,
+        "list_live_accounts",
+        lambda: [LiveAccountConfig(id="acct-1", broker="alpaca")],
+    )
     monkeypatch.setattr(daemon_module, "list_live_deployments", lambda: [deployment])
 
     _accounts, loaded = asyncio.run(daemon_module._load_db_accounts_and_deployments())
 
+    # G05 quarantine: the invalid row stays loaded and managed - only its
+    # entries are refused - and the ERROR alert names the reason once.
+    from live_runner.runtime import current_runtime
+
+    quarantine = current_runtime().deployment_entry_quarantine
     assert [str(d.id) for d in loaded] == [STORED_ID]
+    assert quarantine[STORED_ID]
+    assert "supertrend_flip" in quarantine[STORED_ID]
     assert len(errors) == 1
     msg, args, kwargs = errors[0]
-    assert "unsupported trailing mode" in msg
+    assert "quarantined" in msg
     assert "supertrend_flip" in str(args)
     assert kwargs["extra"]["data"]["deployment_id"] == STORED_ID
+    assert kwargs["extra"]["data"]["alert"] == "deployment_entry_quarantine"
 
 
 # ── trailing needs a trailable timeframe (#150: never trade untrailed) ───────
@@ -618,12 +676,11 @@ deployments:
         parse_live_deployments_config(config)
 
 
-_ALPACA_SERVING = SimpleNamespace(
-    broker_name="alpaca",
-    supports_stop_amendment=True,
-    supports_market_data_timeframe=lambda timeframe: timeframe
-    in {"1m", "5m", "15m", "30m", "1h", "1d"},
-)
+class _AlpacaServingAdapter(_AlpacaAdapter):
+    _served_timeframes = frozenset({"1m", "5m", "15m", "30m", "1h", "1d"})
+
+
+_ALPACA_SERVING = _AlpacaServingAdapter()
 
 
 @pytest.mark.parametrize("timeframe", _UNTRAILABLE)

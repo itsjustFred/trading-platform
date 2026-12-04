@@ -134,6 +134,14 @@ class TestPaths:
         with pytest.raises(ValueError):
             ohlcv_store.data_path(tmp_path, **args)  # type: ignore[arg-type]
 
+    def test_source_name_normalizes_and_validates(self) -> None:
+        """The public twin applies the same _safe_component rules as every
+        store path (#546 mutation survivor)."""
+        assert ohlcv_store.source_name("Dukascopy") == "dukascopy"
+        for bad in ("a/b", "..", "", "  "):
+            with pytest.raises(ValueError):
+                ohlcv_store.source_name(bad)
+
 
 class TestManifest:
     def test_write_then_read_roundtrip(self, tmp_path: Path) -> None:
@@ -475,6 +483,19 @@ class TestListAndFind:
         assert entry.asset_class == "forex"
         assert entry.source == "aaa"
 
+    def test_find_dataset_metal_symbol_prefers_metals_asset_class(
+        self, tmp_path: Path
+    ) -> None:
+        """XAUUSD is metal-shaped: a ``metals``-classed copy must beat a
+        ``forex``-classed one — wrong class means FX margin/sizing on a
+        metal contract (#546 mutation survivor)."""
+        _write(tmp_path, source="zzz", symbol="XAUUSD", asset_class="forex")
+        _write(tmp_path, source="aaa", symbol="XAUUSD", asset_class="metals")
+        entry = ohlcv_store.find_dataset(tmp_path, "XAUUSD", "1h")
+        assert entry is not None
+        assert entry.asset_class == "metals"
+        assert entry.source == "aaa"
+
     def test_find_dataset_ranking_treats_index_spellings_as_plausible(
         self, tmp_path: Path
     ) -> None:
@@ -586,6 +607,22 @@ class TestDateBounds:
             "2024-01-15T10:00:00+00:00", is_end=True
         )
         assert bound == pd.Timestamp("2024-01-15T10:00:00Z")
+
+    def test_apply_date_filter_end_bound_is_inclusive(self) -> None:
+        """A bar exactly at the end bound is kept: ``<=``, not ``<``
+        (#546 mutation survivor — midnight-only fixtures masked it)."""
+        frame = pd.DataFrame(
+            {
+                "timestamp": pd.to_datetime(
+                    ["2024-01-15T10:00:00Z", "2024-01-15T10:00:01Z"]
+                )
+            }
+        )
+        out = ohlcv_store.apply_date_filter(
+            frame, start=None, end="2024-01-15T10:00:00+00:00"
+        )
+        assert len(out) == 1
+        assert out["timestamp"].iloc[0] == pd.Timestamp("2024-01-15T10:00:00Z")
 
 
 class TestReadFrame:
@@ -924,3 +961,43 @@ class TestSharedManifestPayload:
         assert ohlcv_store.find_dataset(tmp_path, "TEST", "1d") is None
         manifest = ohlcv_store.read_manifest(tmp_path, "testsrc")
         assert set(manifest["TEST"]["files"]) == {"TEST_H1.parquet"}
+
+    def test_register_file_warns_when_schema_read_fails(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#514: the swallowed schema-read failure must be visible — a WARNING
+        naming the file, not a silent empty column list."""
+        _write(tmp_path)
+        target = ohlcv_store.data_path(tmp_path, "testsrc", "TEST", "1d")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _frame(freq="D").to_parquet(target, index=False)
+
+        import pyarrow.parquet as pq
+
+        real_parquet_file = pq.ParquetFile
+
+        class _SchemalessParquet:
+            def __init__(self, path: object) -> None:
+                self._inner = real_parquet_file(path)
+
+            @property
+            def schema_arrow(self) -> object:
+                raise ValueError("simulated schema read failure")
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(pq, "ParquetFile", _SchemalessParquet)
+
+        with caplog.at_level("WARNING", logger="shared.ohlcv_store"):
+            ohlcv_store.register_file(
+                tmp_path, "testsrc", "TEST", "1d", target, asset_class="equity"
+            )
+
+        assert any(
+            "could not read parquet schema" in record.getMessage()
+            and str(target) in record.getMessage()
+            for record in caplog.records
+        )
+        # The registration itself still succeeds — schema is advisory.
+        assert ohlcv_store.find_dataset(tmp_path, "TEST", "1d") is not None

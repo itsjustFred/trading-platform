@@ -327,7 +327,7 @@
         "risk_config": {
           "max_leverage": 1.0,
           "max_position_exposure_pct": 1.0,
-          "max_position_exposure_semantics": "aggregate_open_risk",
+          "max_position_exposure_semantics": "per_position_notional",
           "modeling_resolution": "main_timeframe",
           "risk_per_trade_pct": 0.01,
           "signal_exit_fill": "next_open",
@@ -346,7 +346,7 @@
       "risk_config": {
         "max_leverage": 1.0,
         "max_position_exposure_pct": 1.0,
-        "max_position_exposure_semantics": "aggregate_open_risk",
+        "max_position_exposure_semantics": "per_position_notional",
         "modeling_resolution": "main_timeframe",
         "risk_per_trade_pct": 0.01,
         "signal_exit_fill": "next_open",

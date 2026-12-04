@@ -143,6 +143,10 @@ def test_trailing_eligible_adapters_hard_block_real_money() -> None:
         def __init__(self, **flags) -> None:
             self._connected = True
             self._authenticated = True
+            # ``_adapter_is_demo`` reads the adapter's ``is_demo`` property;
+            # only a literal ``True`` proves demo, so an absent flag fails
+            # closed exactly like the real property.
+            self.is_demo = flags.get("paper") is True
             for key, value in flags.items():
                 setattr(self, key, value)
 

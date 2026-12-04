@@ -27,6 +27,13 @@ from live_runner.accounts_env import (
     redaction_values as _redaction_values,
 )
 from live_runner.alpaca_adapter import AlpacaLiveAdapter, resolve_alpaca_credentials
+from live_runner.brokers.ctrader import (
+    ACCESS_TOKEN_ENV,
+    APP_ID_ENV,
+    APP_SECRET_ENV,
+    DEMO_ENV,
+    REFRESH_TOKEN_ENV,
+)
 from live_runner.config_parser import parse_live_deployments_config
 from live_runner.ctrader_adapter import CTraderLiveAdapter
 from live_runner.deployment_policy import (
@@ -36,6 +43,7 @@ from live_runner.deployment_policy import (
 from live_runner.promotion import enforce_promotion_gate, is_real_money
 from live_runner.shutdown import release_twisted_reactor_threads
 from runner.promotion_gate import StrategyNotPromotedError
+from shared.broker_facts import find_broker_facts
 from shared.logging import ensure_log_dir, get_logger, route_console_logs_to_stderr
 from shared.models import LiveAccountConfig, LiveDeploymentConfig
 
@@ -88,13 +96,13 @@ def _accounts_env_views(path: Path) -> tuple[dict[str, str], dict[str, str]]:
 def _resolve_ctrader_credentials(
     env_values: Mapping[str, str],
 ) -> tuple[str, str, str, str, bool] | None:
-    app_id = str(env_values.get("CTRADER_APP_ID", "")).strip()
-    app_secret = str(env_values.get("CTRADER_APP_SECRET", "")).strip()
-    access_token = str(env_values.get("CTRADER_ACCESS_TOKEN", "")).strip()
-    refresh_token = str(env_values.get("CTRADER_REFRESH_TOKEN", "")).strip()
+    app_id = str(env_values.get(APP_ID_ENV, "")).strip()
+    app_secret = str(env_values.get(APP_SECRET_ENV, "")).strip()
+    access_token = str(env_values.get(ACCESS_TOKEN_ENV, "")).strip()
+    refresh_token = str(env_values.get(REFRESH_TOKEN_ENV, "")).strip()
     if not app_id or not app_secret or not access_token:
         return None
-    demo = parse_bool_env("CTRADER_DEMO", env_values.get("CTRADER_DEMO"), default=True)
+    demo = parse_bool_env(DEMO_ENV, env_values.get(DEMO_ENV), default=True)
     return app_id, app_secret, access_token, refresh_token, demo
 
 
@@ -229,7 +237,7 @@ def _ctrader_preflight_credentials(
     try:
         return _resolve_ctrader_credentials(env_values)
     except ValueError as exc:
-        # The boolean error quotes the CTRADER_DEMO value it rejected, which may be a
+        # The boolean error quotes the demo-flag value it rejected, which may be a
         # mistyped secret. ``env_values`` is the credentials view, so it is the
         # redaction set for every file/explicit-env value.
         errors.append(accounts_env.redact(str(exc), env_values))
@@ -267,15 +275,15 @@ def _preflight_ctrader_account(
     if credentials is None:
         if not errors:
             errors.append(
-                "Missing cTrader credentials. Configure CTRADER_APP_ID, "
-                "CTRADER_APP_SECRET, and CTRADER_ACCESS_TOKEN."
+                f"Missing cTrader credentials. Configure {APP_ID_ENV}, "
+                f"{APP_SECRET_ENV}, and {ACCESS_TOKEN_ENV}."
             )
     else:
         _, _, _, refresh_token, demo = credentials
         if not demo:
             warnings.append("cTrader account resolves to live mode, not demo mode.")
         if not refresh_token:
-            warnings.append("CTRADER_REFRESH_TOKEN is missing; token refresh cannot be verified.")
+            warnings.append(f"{REFRESH_TOKEN_ENV} is missing; token refresh cannot be verified.")
     account_identifier = _validate_ctrader_account_identifier(account, errors)
     if check_connectivity and credentials is not None and not errors:
         app_id, app_secret, access_token, refresh_token, demo = credentials
@@ -378,11 +386,13 @@ def _account_result_is_real_money(result: LivePreflightAccountResult) -> bool:
     """Real money unless preflight resolved the account to paper/demo mode.
 
     Uses the mode preflight itself resolved from the credentials (Alpaca
-    ``paper``, cTrader ``demo``). An account whose mode could not be resolved
+    ``paper``, cTrader ``demo`` - the broker registry names which result
+    field each broker fills). An account whose mode could not be resolved
     (missing credentials) is real money.
     """
-    resolved_demo = result.paper if result.broker == "alpaca" else result.demo
-    return is_real_money(resolved_demo)
+    facts = find_broker_facts(result.broker)
+    demo_field = facts.preflight_demo_field if facts is not None else "demo"
+    return is_real_money(getattr(result, demo_field))
 
 
 def _validate_deployments(

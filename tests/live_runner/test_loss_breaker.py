@@ -45,6 +45,7 @@ from shared.database import (
     update_live_deployment_account,
 )
 from shared.models import LiveBalanceRecord, LiveDeploymentConfig, LiveSignal
+from tests.helpers.adapter import FakeLiveAdapter
 
 NO_ENV = {}
 DAY1 = datetime(2026, 11, 20, 12, 0, 0, tzinfo=timezone.utc)
@@ -122,10 +123,11 @@ def _entry_signal(deployment: LiveDeploymentConfig) -> LiveSignal:
     )
 
 
-class _Adapter:
+class _Adapter(FakeLiveAdapter):
     demo = True
 
     def __init__(self, equity: float) -> None:
+        super().__init__()
         self._equity = equity
 
     async def get_balance(self):
@@ -206,6 +208,26 @@ def test_fraction_bounds_are_inclusive_of_one():
     limits = deployment_loss_breaker_limits(deployment, env_values=NO_ENV)
     assert limits.daily_loss_fraction == pytest.approx(1.0)
     assert limits.max_drawdown_fraction == pytest.approx(0.5)
+
+
+def test_empty_account_id_override_does_not_fall_back_to_the_deployments_account():
+    """``account_id=""`` is an explicit override, not "missing": it must not
+    silently resolve the deployment's own account env keys - a partially
+    built caller passing "" would otherwise validate against limits that
+    belong to a different account than the one asked for."""
+    deployment = _deployment(account_id="acc-1")
+    env = {"LOSS_BREAKER_ACC_1_DAILY_LOSS_FRACTION": "steep"}
+    # The deployment's own account key is malformed, but "" forms no
+    # per-account key, so only the (absent) global key is read.
+    limits = deployment_loss_breaker_limits(
+        deployment, env_values=env, account_id=""
+    )
+    assert limits.daily_loss_fraction == pytest.approx(
+        DEFAULT_DAILY_LOSS_FRACTION
+    )
+    # Sanity: the same env DOES refuse when the deployment's account is used.
+    with pytest.raises(ValueError, match="LOSS_BREAKER_ACC_1"):
+        deployment_loss_breaker_limits(deployment, env_values=env)
 
 
 # ─── Daily breaker ────────────────────────────────────────────────────────────
@@ -947,15 +969,24 @@ def test_deployment_pnl_empty_ledger_returns_empty_map():
 # ─── Daemon wiring: poll, claim path, run_daemon (#301 review mutants) ─────────
 
 
-class _PollAdapter:
+class _PollAdapter(FakeLiveAdapter):
     """Balance-poll adapter: scripted equity, no positions, unit pip value."""
 
     def __init__(self, equities: list[float]) -> None:
+        super().__init__()
         self._equities = list(equities)
+        self._last_equity = float(equities[0]) if equities else 0.0
 
     async def get_balance(self):
         equity = self._equities.pop(0) if len(self._equities) > 1 else self._equities[0]
+        self._last_equity = equity
         return equity, equity
+
+    async def get_equity(self):
+        # ``get_balance`` pops the script, so the inherited ``get_equity``
+        # (which re-reads it) would consume the NEXT poll's equity. Report the
+        # equity this poll actually read instead.
+        return self._last_equity
 
     async def get_quote(self, symbol):
         return LiveQuote(bid=100.0, ask=100.0, timestamp=datetime.now(timezone.utc))
@@ -1511,6 +1542,10 @@ def test_poll_observes_equity_not_balance():
     class _SplitPollAdapter(_PollAdapter):
         async def get_balance(self):
             return 100_000.0, 94_000.0
+
+        async def get_equity(self):
+            _, equity = await self.get_balance()
+            return equity
 
     adapter = _SplitPollAdapter([1.0])
     asyncio.run(

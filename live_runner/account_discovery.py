@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 import socket
 import ssl
 import struct
@@ -28,13 +27,16 @@ from live_runner.alpaca_adapter import (
     default_alpaca_credentials,
 )
 from live_runner.base_adapter import money_digits_from_trader, money_scale
+from live_runner.brokers.ctrader import (
+    ACCESS_TOKEN_ENV,
+    APP_ID_ENV,
+    APP_SECRET_ENV,
+)
 from shared.logging import get_logger
 from shared.models import LiveAccount
 from shared.money import parse_money, parse_optional
 
 logger = get_logger("live-account-discovery")
-
-_ALPACA_ACC_RE = re.compile(r"^ALPACA_API_KEY_ACC(?P<index>\d+)$")
 
 
 class CTraderUnavailableError(RuntimeError):
@@ -956,9 +958,9 @@ async def discover_configured_accounts(
 
     discovered_accounts: dict[tuple[str, str], LiveAccount] = {}
 
-    ctrader_app_id = str(env.get("CTRADER_APP_ID", "")).strip()
-    ctrader_app_secret = str(env.get("CTRADER_APP_SECRET", "")).strip()
-    ctrader_access_token = str(env.get("CTRADER_ACCESS_TOKEN", "")).strip()
+    ctrader_app_id = str(env.get(APP_ID_ENV, "")).strip()
+    ctrader_app_secret = str(env.get(APP_SECRET_ENV, "")).strip()
+    ctrader_access_token = str(env.get(ACCESS_TOKEN_ENV, "")).strip()
     if ctrader_app_id and ctrader_app_secret and ctrader_access_token:
         try:
             ctrader_accounts = await discover_ctrader_accounts(

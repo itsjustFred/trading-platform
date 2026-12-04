@@ -421,6 +421,19 @@ def test_execution_timeframes_are_store_set_minus_mn1() -> None:
     )
 
 
+def test_valid_timeframes_has_a_single_definition() -> None:
+    """#514: the execution vocabulary is defined once in
+    ``shared.constants``; ``shared.models`` re-exports it so the two modules
+    cannot drift into separate sources of truth."""
+    from shared import constants, models
+
+    assert models.VALID_TIMEFRAMES is constants.VALID_TIMEFRAMES
+    assert (
+        models.VARIABLE_DURATION_TIMEFRAMES
+        is constants.VARIABLE_DURATION_TIMEFRAMES
+    )
+
+
 def test_store_timeframes_have_explicit_execution_classification() -> None:
     """Every store timeframe must be classified EXPLICITLY as fixed- or
     variable-duration — inferring fixed duration from ``<n><unit>`` grammar

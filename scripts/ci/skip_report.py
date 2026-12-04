@@ -47,7 +47,12 @@ _SESSION_DIR_PATTERN = re.compile(r"tp-pytest-session-[A-Za-z0-9_-]+")
 #: the glob, carries no ``fakes`` path segment, and would lose money-path
 #: protection silently — so a missing directory fails the import loudly.
 _FAKES_TEST_DIR = Path(__file__).resolve().parents[2] / "tests" / "fakes"
-_FAKES_FLOOR = {"test_alpaca", "test_ctrader"}
+_FAKES_FLOOR = {
+    "test_adapter_contract",
+    "test_alpaca",
+    "test_ctrader",
+    "test_ctrader_reconcile_scan",
+}
 if not _FAKES_TEST_DIR.is_dir():
     raise RuntimeError(
         "tests/fakes is missing: broker-fake contract tests lost their "
@@ -177,6 +182,13 @@ MUST_NOT_SKIP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # engines, signal replay and the optimizer.
         r"^tests\.test_notional_cap_default",
         # Backtest runners/reporting and portfolio-level money metrics.
+        # test_job_spec drives run_job end-to-end through the native engine,
+        # so a silent skip would hide engine breakage behind spec plumbing.
+        r"^tests\.test_job_spec",
+        # test_run_request pins the shared EngineRunRequest -> BacktestConfig
+        # builder against each legacy call site's kwargs; a silent skip would
+        # hide config drift on the money path.
+        r"^tests\.test_run_request",
         r"^tests\.test_backtest",
         r"^tests\.test_walkforward",
         r"^tests\.test_portfolio",
@@ -289,10 +301,16 @@ def _is_protected_module(module: str) -> bool:
     )
 
 
-def is_money_path(module: str) -> bool:
+ExtraPatterns = tuple[re.Pattern[str], ...]
+
+
+def is_money_path(module: str, extra_patterns: ExtraPatterns = ()) -> bool:
     if _is_protected_module(module):
         return True
-    return any(pattern.search(module) for pattern in MUST_NOT_SKIP_PATTERNS)
+    return any(
+        pattern.search(module)
+        for pattern in (*MUST_NOT_SKIP_PATTERNS, *extra_patterns)
+    )
 
 
 def is_allowed_skip(module: str, reason: str) -> bool:
@@ -416,7 +434,9 @@ def _is_xfail(test: SkippedTest) -> bool:
     return test.kind.strip().lower() in _XFAIL_TYPES
 
 
-def _is_violation(test: SkippedTest) -> bool:
+def _is_violation(
+    test: SkippedTest, extra_patterns: ExtraPatterns = ()
+) -> bool:
     """Whether one skipped testcase fails the money-path gate.
 
     XFail outcomes are excluded everywhere except the protected modules
@@ -426,16 +446,27 @@ def _is_violation(test: SkippedTest) -> bool:
     # Protected modules — the fakes, the gate's own tests, unclassifiable
     # names — are money-path by identity inside ``is_money_path``, and an
     # xfail on any of them hides exactly what they exist to catch.
-    if not is_money_path(test.module):
+    if not is_money_path(test.module, extra_patterns):
         return False
     if is_allowed_skip(test.module, test.reason):
         return False
-    return not _is_xfail(test) or _is_protected_module(test.module)
+    # A module gated by --also-money-path is strict for this run: an xfail
+    # there hides the same breakage a skip would, so it counts as a
+    # violation just like on a protected module.
+    return (
+        not _is_xfail(test)
+        or _is_protected_module(test.module)
+        or any(pattern.search(test.module) for pattern in extra_patterns)
+    )
 
 
-def violations(skipped: list[SkippedTest]) -> list[SkippedTest]:
+def violations(
+    skipped: list[SkippedTest], extra_patterns: ExtraPatterns = ()
+) -> list[SkippedTest]:
     """Money-path skips whose (module, reason) pair is not on the allowed list."""
-    return [test for test in skipped if _is_violation(test)]
+    return [
+        test for test in skipped if _is_violation(test, extra_patterns)
+    ]
 
 
 def _truncate(text: str, limit: int = 160) -> str:
@@ -451,13 +482,18 @@ def _skip_groups(tests: list[SkippedTest]) -> dict[str, list[SkippedTest]]:
 
 
 def _reason_table(
-    groups: dict[str, list[SkippedTest]], *, money_markers: bool = True
+    groups: dict[str, list[SkippedTest]],
+    *,
+    money_markers: bool = True,
+    extra_patterns: ExtraPatterns = (),
 ) -> list[str]:
     lines = ["| Reason | Count | Examples |", "|---|---:|---|"]
     for reason in sorted(groups, key=lambda r: (-len(groups[r]), r)):
         members = groups[reason]
-        money = [t for t in members if is_money_path(t.module)]
-        bad = [t for t in money if _is_violation(t)]
+        money = [t for t in members if is_money_path(t.module, extra_patterns)]
+        bad = [
+            t for t in money if _is_violation(t, extra_patterns)
+        ]
         if not money_markers:
             marker = ""
         elif bad:
@@ -477,7 +513,11 @@ def _reason_table(
     return lines
 
 
-def build_report(skipped: list[SkippedTest], sources: list[str]) -> str:
+def build_report(
+    skipped: list[SkippedTest],
+    sources: list[str],
+    extra_patterns: ExtraPatterns = (),
+) -> str:
     """The markdown report appended to the step summary and stdout."""
     skips = [t for t in skipped if not _is_xfail(t)]
     xfails = [t for t in skipped if _is_xfail(t)]
@@ -496,7 +536,7 @@ def build_report(skipped: list[SkippedTest], sources: list[str]) -> str:
         lines.append("No skips.")
         return "\n".join(lines) + "\n"
 
-    bad = violations(skipped)
+    bad = violations(skipped, extra_patterns)
     lines.append("")
     if bad:
         lines.append(
@@ -510,7 +550,11 @@ def build_report(skipped: list[SkippedTest], sources: list[str]) -> str:
     lines.append("### Skips by reason")
     lines.append("")
     if skips:
-        lines.extend(_reason_table(_skip_groups(skips)))
+        lines.extend(
+            _reason_table(
+                _skip_groups(skips), extra_patterns=extra_patterns
+            )
+        )
     else:
         lines.append("None.")
 
@@ -518,7 +562,13 @@ def build_report(skipped: list[SkippedTest], sources: list[str]) -> str:
         lines.append("")
         lines.append("### XFail by reason")
         lines.append("")
-        lines.extend(_reason_table(_skip_groups(xfails), money_markers=False))
+        lines.extend(
+            _reason_table(
+                _skip_groups(xfails),
+                money_markers=False,
+                extra_patterns=extra_patterns,
+            )
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -530,7 +580,19 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="pytest --junitxml output file(s) to read",
     )
+    parser.add_argument(
+        "--also-money-path",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="extra JUnit classname regex treated as money-path for this "
+        "invocation only — e.g. a dataset-gated module that must never "
+        "skip in the job that syncs its data",
+    )
     args = parser.parse_args(argv)
+    extra_patterns: ExtraPatterns = tuple(
+        re.compile(pattern) for pattern in args.also_money_path
+    )
 
     skipped, missing = collect_skips(args.junit_xml)
     for path in missing:
@@ -539,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: JUnit XML not found: {path}", file=sys.stderr)
 
     existing = [str(p) for p in args.junit_xml if p.is_file()]
-    report = build_report(skipped, existing)
+    report = build_report(skipped, existing, extra_patterns)
     print(report)
 
     summary = os.environ.get(GITHUB_STEP_SUMMARY_ENV, "").strip()
@@ -549,7 +611,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if missing:
         return 2
-    bad = violations(skipped)
+    bad = violations(skipped, extra_patterns)
     if bad:
         print(
             f"error: {len(bad)} money-path test(s) skipped for a disallowed reason",

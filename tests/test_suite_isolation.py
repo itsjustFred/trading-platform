@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import types
+import uuid
 from pathlib import Path
 
 import dotenv
@@ -571,6 +572,169 @@ def test_no_repo_secret_file_has_been_touched_so_far() -> None:
     so a leak introduced earlier in this very module fails here with the offending paths.
     """
     assert suite_conftest.repo_secret_opens() == ()
+
+
+# --- the suite must not write the real DATA_DIR --------------------------------------------- #
+
+
+def _protected_data_dir() -> Path:
+    """A real DATA_DIR root the guard protects (env-configured, else repo data)."""
+    configured = suite_conftest._REAL_DATA_DIRS - {suite_conftest.REPO_DATA_DIR}  # noqa: SLF001
+    return next(iter(configured)) if configured else suite_conftest.REPO_DATA_DIR
+
+
+def _guard_probe_target() -> Path:
+    """A unique path inside the protected DATA_DIR that must never exist.
+
+    The guard tests aim at a fresh name rather than a real file: a regressed
+    hook would then create a stray probe — caught by the directory snapshot —
+    instead of overwriting live data like ``catalog.json`` or bumping the
+    mtime of a real market-data file (#514 review).
+    """
+    return _protected_data_dir() / f"pytest-guard-probe-{uuid.uuid4().hex}.json"
+
+
+def test_the_audit_hook_refuses_a_write_into_the_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#514: no test may write — or anything — into the real DATA_DIR; the
+    host once collected a pytest artefact there."""
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
+    target = _guard_probe_target()
+    try:
+        with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+            target.write_text("{}")
+    finally:
+        # Only reachable when the hook itself is broken; keep the real
+        # DATA_DIR clean even then. A refused unlink raises the same
+        # violation, which is fine to swallow here.
+        try:
+            target.unlink(missing_ok=True)
+        except suite_conftest.SuiteHermeticityViolation:
+            pass
+    # The attempt is recorded too, so a swallowed refusal still fails the session.
+    assert suite_conftest.real_data_dir_violations() != ()
+
+
+def test_the_audit_hook_refuses_removing_from_the_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
+    target = _guard_probe_target()
+    with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+        os.remove(str(target))
+
+
+def test_the_audit_hook_refuses_fd_based_mutations_of_the_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#514 pre-mortem: ``os.chown``/``os.utime`` accept a descriptor, so the
+    guard resolves fds through /proc. A *writable* fd cannot be opened here —
+    the ``open`` audit refuses it first — but chown/utime fire their audit
+    event on a read-only fd too. The fd targets the protected root itself,
+    never a real file: a regressed hook could at most bump a directory's
+    metadata, not a catalog or market-data file."""
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
+    root = _protected_data_dir()
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        pytest.skip("protected DATA_DIR does not exist or cannot be opened")
+    try:
+        with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+            os.utime(fd, None)
+        with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+            os.chown(fd, os.getuid(), os.getgid())
+    finally:
+        os.close(fd)
+    assert suite_conftest.real_data_dir_violations() != ()
+
+
+def test_the_audit_hook_refuses_chown_and_utime_on_the_real_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(suite_conftest, "_REAL_DATA_DIR_VIOLATIONS", [])
+    target = str(_guard_probe_target())
+    with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+        os.utime(target, None)
+    with pytest.raises(suite_conftest.SuiteHermeticityViolation, match=r"real DATA_DIR"):
+        os.chown(target, os.getuid(), os.getgid())
+
+
+def test_a_read_from_the_real_data_dir_is_not_refused() -> None:
+    """Only writes are guarded: read-only verification against host data stays
+    possible (the issue asks for exactly that)."""
+    target = _protected_data_dir() / "catalog.json"
+    try:
+        with open(target, "rb") as handle:
+            handle.read(1)
+    except OSError:
+        pass  # absent on hosts without a catalog — the point is no violation
+
+
+def test_writes_under_tmp_path_are_not_refused(tmp_path: Path) -> None:
+    probe = tmp_path / "catalog.json"
+    probe.write_text("{}")
+    assert probe.read_text() == "{}"
+
+
+def test_a_sandboxed_child_guards_the_real_data_dir_not_its_own_sandbox(
+    tmp_path: Path,
+) -> None:
+    """#559: the child's HOME is the sandbox, so the host's ``DATA_DIR=~/data``
+    must not re-resolve inside it.
+
+    Before the fix the child recomputed the real roots with its sandboxed
+    ``HOME``: ``~/data`` expanded to the child's own ``tmp_path/data``, the
+    guard refused the child's sandboxed DATA_DIR writes (the golden CLI
+    failure), and the host's real store was left unguarded in the child.
+    The roots are resolved once in the parent and handed over, so the child
+    guards exactly the same set - and may still write under its own DATA_DIR.
+    """
+    data_dir = tmp_path / "data"
+    probe = (
+        "import os\n"
+        "import uuid\n"
+        "from pathlib import Path\n"
+        "import tp_test_conftest as conftest\n"
+        # The regression itself: a write under the child's own DATA_DIR must
+        # not be refused as 'inside the real DATA_DIR'.
+        "target = Path(os.environ['DATA_DIR']) / 'child-writes-here'\n"
+        "target.mkdir(parents=True)\n"
+        "(target / 'f').write_text('ok')\n"
+        # The handoff: the child guards the parent's roots verbatim, so the
+        # real store stays protected without the child ever resolving '~'. A
+        # write into any of them must still be refused; if one ever is not,
+        # the probe file is removed again before the child fails the test.
+        "roots = sorted(str(p) for p in conftest._REAL_DATA_DIRS)\n"
+        "for root in roots:\n"
+        "    attempt = Path(root) / f'pytest-child-probe-{uuid.uuid4().hex}'\n"
+        "    try:\n"
+        "        attempt.write_text('{}')\n"
+        "    except conftest.SuiteHermeticityViolation:\n"
+        "        pass\n"
+        "    else:\n"
+        "        try:\n"
+        "            attempt.unlink()\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "        raise SystemExit(f'child wrote into real DATA_DIR root {root}')\n"
+        "print(os.pathsep.join(roots))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(_PROJECT_ROOT),
+        env=sandboxed_env(DATA_DIR=str(data_dir), HOME=str(tmp_path)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    child_roots = frozenset(
+        Path(entry) for entry in completed.stdout.strip().splitlines()[-1].split(os.pathsep)
+    )
+    assert child_roots == suite_conftest._REAL_DATA_DIRS
 
 
 # --- the integration suite must not discover over HTTP while importing ------------------------ #
@@ -1217,6 +1381,9 @@ def test_the_documented_test_opt_ins_are_on_the_allowlist() -> None:
         "DIFFERENTIAL_REAL_SLICE_CSV",  # CI's differential slice cache
         "REQUIRE_REAL_DATA_SLICE",  # CI turns a missing slice into a failure
         "PLAYWRIGHT_BROWSERS_PATH",  # a browser install outside the sandbox HOME
+        # ohlcv-data-tests.yml: turns the strategies dataset gate's skips
+        # into failures for the native-golden step.
+        "FAIL_ON_MISSING_DATA",
     )
     for name in opt_ins:
         assert suite_conftest._is_allowlisted_env(name), (
@@ -1831,8 +1998,11 @@ def test_real_pytest_process_exits_nonzero_when_a_test_writes_the_repo_data_dir(
     result = _run_throwaway_suite(tmp_path, leak, extra_args)
 
     assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
-    assert "ERROR: the repo directories" in result.stderr and "changed during" in result.stderr
-    assert "created: backtests.db" in result.stderr
+    # #514: the write is refused by the audit hook before it lands, so the
+    # directory snapshot never sees a change — the real-DATA_DIR guard is
+    # the mechanism that fails this run now.
+    assert "tried to write into a real DATA_DIR" in result.stderr
+    assert "backtests.db" in result.stderr
 
 
 @pytest.mark.parametrize("extra_args", [(), ("-n", "2")], ids=["serial", "xdist"])
