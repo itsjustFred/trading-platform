@@ -1988,8 +1988,14 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
             f"{name}: resolve does not publish the label state"
         )
         body = _run(_find_step(resolve, r"^Resolve PR$"))
-        assert "si_label=$(jq" in body and ".labels" in body, (
-            f"{name}: si_label is not read from the PR's labels"
+        assert "si_label=$(jq" in body, (
+            f"{name}: si_label is not assigned from jq"
+        )
+        assert ".labels" in body, (
+            f"{name}: si_label does not read the PR's labels"
+        )
+        assert '. == "strategy-integration"' in body, (
+            f"{name}: si_label filter does not compare label names exactly"
         )
         # The probe and the agent job are gated on the label; the post job runs
         # for the skip so it can say why nothing ran.

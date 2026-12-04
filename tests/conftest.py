@@ -737,6 +737,7 @@ def sandboxed_env(
     # The real DATA_DIRs as *this* process resolved them - in a child, the set it
     # adopted from its own parent, so the roots propagate unchanged down the tree.
     # JSON, not os.pathsep: a root path may itself contain the separator (#563).
+    # The order is arbitrary (frozenset-derived); consumers must treat it as a set.
     env[REAL_DATA_DIRS_ENV_VAR] = json.dumps([str(root) for root in _REAL_DATA_DIRS])
     if shares_sandbox:
         # The sharing flag is what makes the child inherit this session's directories instead
