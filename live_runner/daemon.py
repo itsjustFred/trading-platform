@@ -215,6 +215,7 @@ from shared.database import (
     list_live_deployment_entry_signal_ids,
     list_live_deployment_open_position_lots,
     list_live_deployment_order_refs_by_symbol,
+    list_live_deployment_signal_symbols,
     list_live_deployment_unfilled_exit_orders,
     list_live_deployments,
     list_services,
@@ -4308,13 +4309,43 @@ async def _enforce_stopped_deployments(
         # cancel/flatten on the whole broker account must not close a sibling
         # deployment's positions. On a proven-hedged cTrader account the
         # scoped sweep names this deployment's own orders and positions
-        # instead (#422); on anything else the account-wide refusal stands.
+        # instead (#422); on a netted or unproven account the per-symbol
+        # sweep flattens only the symbols no other trading deployment on the
+        # account also trades, and refuses the shared ones by name.
         scoped = False
+        netted_plan: _NettedStopPlan | None = None
+        shared_refusal_reason: str | None = None
         if deployment.account_id in position_owning_accounts:
-            scoped, refusal_reason = await _stopped_scoped_enforcement_block(
-                adapter
-            )
-            if not scoped:
+            account_type = await _adapter_account_type(adapter)
+            if account_type == "hedged":
+                supported, reason = _stopped_scoped_capability_block(adapter)
+                if supported:
+                    scoped = True
+                else:
+                    shared_refusal_reason = reason
+            else:
+                try:
+                    plan = await _stopped_netted_symbol_plan(
+                        deployment, deployments
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    # Fail closed: without the symbol sets we cannot prove
+                    # any symbol is this deployment's alone, so nothing is
+                    # touched and the pass retries next tick.
+                    _log_scoped_stop_blocked(
+                        deployment,
+                        "stopped_netted_plan_error",
+                        "Failed to read deployment symbols for the netted "
+                        "STOPPED sweep; refusing to touch anything rather "
+                        "than risk a sibling's symbols",
+                        extra_data={"error": repr(exc)},
+                    )
+                    continue
+                if adapter_implements(adapter, BaseLiveAdapter.flatten_symbols):
+                    netted_plan = plan
+                else:
+                    shared_refusal_reason = "adapter cannot flatten_symbols"
+            if not scoped and netted_plan is None:
                 runtime = current_runtime()
                 refusal_key = (deployment_id, str(deployment.account_id))
                 if refusal_key not in runtime.shared_account_stop_refusals:
@@ -4328,13 +4359,13 @@ async def _enforce_stopped_deployments(
                         "deployment stays unenforced and is retried each tick",
                         deployment_id,
                         deployment.account_id,
-                        refusal_reason,
+                        shared_refusal_reason,
                         extra={
                             "data": {
                                 "alert": "stopped_shared_account_refused",
                                 "deployment_id": deployment_id,
                                 "account_id": deployment.account_id,
-                                "reason": refusal_reason,
+                                "reason": shared_refusal_reason,
                             }
                         },
                     )
@@ -4351,13 +4382,13 @@ async def _enforce_stopped_deployments(
                         "(%s); refusing the account-wide cancel/flatten",
                         deployment_id,
                         deployment.account_id,
-                        refusal_reason,
+                        shared_refusal_reason,
                         extra={
                             "data": {
                                 "alert": "stopped_shared_account_refused",
                                 "deployment_id": deployment_id,
                                 "account_id": deployment.account_id,
-                                "reason": refusal_reason,
+                                "reason": shared_refusal_reason,
                             }
                         },
                     )
@@ -4394,8 +4425,14 @@ async def _enforce_stopped_deployments(
                             deployment, adapter
                         )
                         if scoped
-                        else await _enforce_one_stopped_deployment(
-                            deployment, adapter
+                        else (
+                            await _enforce_one_stopped_deployment_netted(
+                                deployment, adapter, netted_plan
+                            )
+                            if netted_plan is not None
+                            else await _enforce_one_stopped_deployment(
+                                deployment, adapter
+                            )
                         )
                     )
             except AccountOrderLockTimeoutError as exc:
@@ -4576,26 +4613,17 @@ def _merge_control_outcomes(outcomes: Iterable[ControlOutcome]) -> ControlOutcom
     )
 
 
-async def _stopped_scoped_enforcement_block(
+def _stopped_scoped_capability_block(
     adapter: BaseLiveAdapter,
 ) -> tuple[bool, str]:
-    """Whether a shared-account STOPPED sweep can run scoped to one deployment.
+    """Whether a hedged shared-account STOPPED sweep can name this deployment.
 
-    Scoped enforcement is only safe on a proven-hedged account whose adapter
-    can name this deployment's own orders and positions: ``account_type``
-    must read ``hedged`` (unreadable fails closed), and the adapter must
-    implement ``cancel_orders``, ``resolve_owned_positions`` and
-    ``close_positions``. Returns ``(supported, reason)``; the reason names why
-    not, for the once-per-episode refusal log.
+    The caller has already proven ``account_type() == "hedged"``; this checks
+    the adapter can name this deployment's own orders and positions:
+    ``cancel_orders``, ``resolve_owned_positions`` and ``close_positions``.
+    Returns ``(supported, reason)``; the reason names why not, for the
+    once-per-episode refusal log.
     """
-    account_type = await _adapter_account_type(adapter)
-    if account_type != "hedged":
-        reason = (
-            "account type is unreadable"
-            if account_type is None
-            else f"account type is {account_type!r}, not hedged"
-        )
-        return False, reason
     missing = [
         member.__name__
         for member in (
@@ -4608,6 +4636,84 @@ async def _stopped_scoped_enforcement_block(
     if missing:
         return False, f"adapter cannot {'/'.join(missing)}"
     return True, ""
+
+
+@dataclasses.dataclass(frozen=True)
+class _NettedStopPlan:
+    """The symbol split for a netted/unproven shared-account STOPPED sweep.
+
+    ``exclusive_symbols`` - every symbol the stopped deployment signalled
+    that no other trading deployment on the account also trades: these are
+    flattened. ``shared_symbols`` - own symbols a trading sibling also
+    trades: refused, named in the alert, never touched. Siblings counted as
+    trading are every other deployment row on the account whose normalized
+    status is not ``STOPPED``: ``ACTIVE``/``PAUSED`` hold or can open
+    positions, and an ``UNKNOWN`` status cannot be proven terminal, so it
+    counts too (fail closed). A ``STOPPED`` sibling does not count - its
+    own sweep is flattening the same book. ``has_unattributed_signals``
+    marks own signal rows whose blank symbol cannot be mapped, so their
+    refs can never be cancelled by symbol: they block the stamp.
+    """
+
+    exclusive_symbols: frozenset[str]
+    shared_symbols: frozenset[str]
+    has_unattributed_signals: bool
+
+
+async def _stopped_netted_symbol_plan(
+    deployment: LiveDeploymentConfig,
+    deployments: list[LiveDeploymentConfig],
+) -> _NettedStopPlan:
+    """Split the stopped deployment's signalled symbols into exclusive/shared.
+
+    Own symbols are "every symbol it ever signalled" - persisted signal
+    rows, not the configured ``symbols`` list, so a symbol the deployment
+    never traded keeps its manual orders and positions untouched. A trading
+    sibling's symbols are the union of its configured ``symbols`` and every
+    symbol it ever signalled: a configured-but-not-yet-signalled symbol can
+    still attract orders, so it counts (fail closed). One grouped query
+    covers the deployment and all its trading siblings.
+    """
+    deployment_id = str(deployment.id)
+    siblings = [
+        other
+        for other in deployments
+        if other.account_id == deployment.account_id
+        and str(other.id) != deployment_id
+        and _normalize_deployment_status(other.status) != "STOPPED"
+    ]
+    queried_ids = [deployment_id] + [str(other.id) for other in siblings]
+    symbols_by_deployment, unattributed_ids = await asyncio.to_thread(
+        list_live_deployment_signal_symbols, queried_ids
+    )
+    own_symbols = symbols_by_deployment.get(deployment_id, set())
+
+    sibling_symbols: set[str] = set()
+    sibling_unattributed = False
+    for sibling in siblings:
+        sibling_id = str(sibling.id)
+        sibling_symbols.update(
+            str(symbol).strip().upper()
+            for symbol in (sibling.symbols or [])
+            if str(symbol or "").strip()
+        )
+        sibling_symbols.update(symbols_by_deployment.get(sibling_id, set()))
+        sibling_unattributed = (
+            sibling_unattributed or sibling_id in unattributed_ids
+        )
+
+    if sibling_unattributed:
+        # A sibling signal whose symbol is blank could be on ANY symbol:
+        # no own symbol can be proven exclusive, so all are refused.
+        shared_symbols = set(own_symbols)
+    else:
+        shared_symbols = own_symbols & sibling_symbols
+    exclusive_symbols = own_symbols - shared_symbols
+    return _NettedStopPlan(
+        exclusive_symbols=frozenset(exclusive_symbols),
+        shared_symbols=frozenset(shared_symbols),
+        has_unattributed_signals=deployment_id in unattributed_ids,
+    )
 
 
 async def _cancel_stopped_deployment_orders(
@@ -4924,6 +5030,171 @@ async def _enforce_one_stopped_deployment_scoped(
         flattened=flattened,
         cancel_error=cancel_error,
         orphan_sweep=orphan_sweep,
+        scoped=True,
+    )
+
+
+def _log_netted_shared_refusal(
+    deployment: LiveDeploymentConfig,
+    shared_symbols: Collection[str],
+) -> None:
+    """Refuse the netted sweep's shared symbols: ERROR once, WARNING per pass.
+
+    Same episode cadence as the account-wide shared-account refusal - the
+    ``shared_account_stop_refusals`` ledger gates the ERROR to one per
+    STOPPED episode and every later pass stays a WARNING, because a refused
+    symbol leaves this deployment's exposure on it live. The alert names
+    the symbols so an operator knows exactly what is still shared.
+    """
+    runtime = current_runtime()
+    deployment_id = str(deployment.id)
+    refusal_key = (deployment_id, str(deployment.account_id))
+    symbols = sorted(str(symbol) for symbol in shared_symbols)
+    reason = (
+        "symbols "
+        + ", ".join(symbols)
+        + " are also traded by other deployments on the account"
+    )
+    data = {
+        "alert": "stopped_shared_account_refused",
+        "deployment_id": deployment_id,
+        "account_id": deployment.account_id,
+        "reason": reason,
+        "symbols": symbols,
+    }
+    if refusal_key not in runtime.shared_account_stop_refusals:
+        runtime.shared_account_stop_refusals.add(refusal_key)
+        logger.error(
+            "STOPPED deployment %s shares symbols %s on account %s with "
+            "deployments that are still trading; refusing to touch those "
+            "symbols so the siblings' orders and positions stay untouched. "
+            "Its exclusive symbols are still flattened each pass; the "
+            "deployment stays unstamped and is retried each tick",
+            deployment_id,
+            ", ".join(symbols),
+            deployment.account_id,
+            extra={"data": data},
+        )
+    else:
+        logger.warning(
+            "STOPPED deployment %s still unenforced: symbols %s on account "
+            "%s are shared with deployments that are still trading; "
+            "refusing to touch them",
+            deployment_id,
+            ", ".join(symbols),
+            deployment.account_id,
+            extra={"data": data},
+        )
+
+
+async def _enforce_one_stopped_deployment_netted(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    plan: _NettedStopPlan,
+) -> bool:
+    """STOPPED enforcement scoped to this deployment's exclusive symbols.
+
+    The netted/unproven counterpart of the hedged scoped sweep (#422): on an
+    account that cannot prove per-position ownership, "own" means "by
+    symbol" - every symbol the deployment signalled that no other trading
+    deployment on the account also trades. ``adapter.flatten_symbols``
+    cancels every working order on those symbols and closes their net
+    positions; symbols a sibling also trades are refused by name and never
+    touched, and manual positions on symbols no deployment trades are never
+    in scope at all.
+
+    The stamp lands only when every exclusive symbol is flat and clear AND
+    no shared or unattributed symbol remains: shared symbols are a permanent
+    refusal while a sibling trades them, so the deployment keeps escalating
+    exactly like the old account-wide refusal did.
+    """
+    deployment_id = str(deployment.id)
+    if plan.shared_symbols:
+        _log_netted_shared_refusal(deployment, plan.shared_symbols)
+
+    flattened: ControlOutcome | None = None
+    flatten_error: Exception | None = None
+    attempted = bool(plan.exclusive_symbols)
+    if attempted:
+        try:
+            flattened = await adapter.flatten_symbols(plan.exclusive_symbols)
+        except NotImplementedError:
+            flattened = None
+        except Exception as exc:  # except-kind: money-decision
+            # Still sweep below: closes may already have landed before the
+            # raise, and a resting protection on a closed position can
+            # still trigger.
+            flatten_error = exc
+            logger.error(
+                "Failed to flatten this deployment's exclusive symbols for "
+                "the netted STOPPED sweep",
+                extra={
+                    "data": {
+                        "deployment_id": deployment_id,
+                        "account_id": deployment.account_id,
+                        "symbols": sorted(plan.exclusive_symbols),
+                        "error": repr(exc),
+                    }
+                },
+            )
+    else:
+        flattened = ControlOutcome()
+
+    flatten_incomplete = (
+        flatten_error is not None
+        or flattened is None
+        or not flattened.complete
+    )
+    if (
+        plan.shared_symbols
+        or plan.has_unattributed_signals
+        or flatten_incomplete
+    ):
+        # Whatever was closed above may have orphaned protections; sweep
+        # them even though this pass cannot stamp. The sweep is
+        # account-wide but only touches protections whose position is
+        # gone, so a sibling's live protections are never hit.
+        if attempted:
+            await _sweep_orphaned_protections(deployment, adapter, scoped=True)
+        if plan.has_unattributed_signals and not plan.shared_symbols:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_netted_unattributed",
+                "Netting STOPPED sweep cannot map every persisted signal to "
+                "a symbol; the deployment stays unstamped until the "
+                "unattributed rows resolve",
+            )
+        if flatten_error is None and flattened is None and attempted:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_netted_flatten_unsupported",
+                "Adapter cannot flatten named symbols; the netted STOPPED "
+                "sweep closed nothing",
+                extra_data={"adapter": type(adapter).__name__},
+            )
+        elif flatten_error is None and flattened is not None and not flattened.complete:
+            _log_scoped_stop_blocked(
+                deployment,
+                "stopped_netted_flatten_incomplete",
+                "Netting STOPPED symbol flatten was incomplete; keeping the "
+                "deployment unenforced and retrying: %s",
+                flattened.describe(),
+                extra_data={"flatten": flattened.describe()},
+            )
+        return False
+
+    # ``flattened`` doubles as the cancel outcome: ``flatten_symbols``
+    # merges the per-symbol order cancels and position closes into one
+    # outcome, so ``complete`` gates the stamp on both halves at once. The
+    # blocked branch above returned for every case where it is ``None``.
+    if flattened is None:  # pragma: no cover - defensive
+        return False
+    return await _sweep_orphans_and_stamp(
+        deployment,
+        adapter,
+        cancelled=flattened,
+        flattened=flattened,
+        cancel_error=flatten_error,
         scoped=True,
     )
 

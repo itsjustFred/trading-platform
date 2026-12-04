@@ -675,15 +675,31 @@ deployment, the daemon first asks the adapter to prove the account hedges
   `SCOPED_STOP_BLOCKED_ESCALATION_PASSES` passes, so a persistent blocker does
   not spam the log but is never silent. The orphaned-protection sweep is
   unchanged — it only touches protections whose position is already gone.
-- On a netted or unproven account the account-wide refusal stands: nothing
-  is cancelled or closed, the deployment stays unstamped, and one ERROR with
-  `alert=stopped_shared_account_refused` (naming the deployment, account and
-  reason) is logged per STOPPED episode instead of every tick. Flatten the
-  deployment's own exposure at the broker, or wait for the netted own-symbol
-  follow-up. Note the cTrader adapter negatively caches an *unreadable*
-  `account_type` for 60 s (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker
-  outage the refusal can lag a recovered read by up to a minute; a proven
-  read is cached permanently.
+- On a netted or unproven account the sweep is scoped *by symbol*: the
+  deployment's own symbols are every symbol it ever signalled (persisted
+  signal rows, not the configured `symbols` list, so a symbol it never
+  traded keeps its manual orders and positions untouched), and a symbol is
+  shared when any other deployment on the account that is not itself
+  `STOPPED` also trades it - `ACTIVE`/`PAUSED` hold or can open positions
+  and an `UNKNOWN` status cannot be proven terminal, so both count
+  (fail closed); a trading sibling's symbols are the union of its
+  configured `symbols` and every symbol it ever signalled. For each own
+  symbol no sibling trades, the adapter's `flatten_symbols` cancels every
+  working order on that symbol and closes its net position - the same
+  cancel-then-close treatment `close_all_positions` gives each symbol on a
+  lone deployment. Shared symbols are refused: nothing on them is touched,
+  the deployment stays unstamped, and one ERROR with
+  `alert=stopped_shared_account_refused` (naming the deployment, account
+  and the shared `symbols`) is logged per STOPPED episode instead of every
+  tick. The stamp lands only when every exclusive symbol is flat and clear
+  AND no shared symbol remains; a deployment whose own signal rows include
+  a blank (unattributable) symbol also stays unstamped, since its refs can
+  never be cancelled by symbol. An unreadable sibling symbol list fails
+  closed the same way - nothing is touched. Note the cTrader adapter
+  negatively caches an *unreadable* `account_type` for 60 s
+  (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker outage the netted
+  path can lag a recovered read by up to a minute; a proven read is cached
+  permanently.
 
 A lone deployment on its account — or any non-shared account — keeps the
 account-wide cancel/flatten exactly as before, and the kill switch's FLATTEN

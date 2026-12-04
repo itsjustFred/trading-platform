@@ -5,8 +5,10 @@ Step 4 of the shared-account plan: a STOPPED deployment on an account whose
 Its sweep cancels only its own unfilled order refs and closes only the
 positions whose opening orders resolve exclusively to its own entry signals -
 the sibling deployment's orders and positions are never named. Netted and
-unproven accounts keep the refusal, now logged once per STOPPED episode with
-a deployment-specific message instead of every tick.
+unproven accounts take the per-symbol sweep covered in
+``test_stopped_netted_shared.py``: exclusive symbols are flattened, shared
+ones keep the refusal, now logged once per STOPPED episode with a
+deployment-specific message instead of every tick.
 
 Every test uses the throwaway SQLite sandbox and fake adapters: no broker,
 network, service or production database is touched.
@@ -52,6 +54,7 @@ class _ScopedAdapter(_ControlAdapter):
     cancel_refs: list[tuple[frozenset[str], str]] = field(default_factory=list)
     closed_ids: list[tuple[int, ...]] = field(default_factory=list)
     resolved_with: list[set[str]] = field(default_factory=list)
+    flattened_symbols: list[frozenset[str]] = field(default_factory=list)
 
     async def account_type(self) -> str | None:
         return self.account_kind
@@ -80,6 +83,13 @@ class _ScopedAdapter(_ControlAdapter):
         self.closed_ids.append(ids)
         return ControlOutcome(completed=len(ids))
 
+    async def flatten_symbols(self, symbols) -> ControlOutcome:
+        self.calls.append("flatten_symbols")
+        self.flattened_symbols.append(
+            frozenset(str(symbol).strip().upper() for symbol in symbols)
+        )
+        return ControlOutcome()
+
 
 @pytest.fixture(autouse=True)
 def _clear_episode_state():
@@ -106,7 +116,9 @@ def _clear_episode_state():
         scoped_alerted.clear()
 
 
-def _add_sibling(database, *, status: str = "ACTIVE") -> None:
+def _add_sibling(
+    database, *, symbols: list[str] | None = None, status: str = "ACTIVE"
+) -> None:
     """A second deployment on the same account - the sibling the sweep must spare."""
     with database.get_session() as session:
         session.add(
@@ -114,7 +126,7 @@ def _add_sibling(database, *, status: str = "ACTIVE") -> None:
                 id=SIBLING_ID,
                 strategy_name="sibling",
                 account_id=ACCOUNT_ID,
-                symbols_json=["MSFT"],
+                symbols_json=symbols if symbols is not None else ["MSFT"],
                 timeframe="1h",
                 status=status,
             )
@@ -421,10 +433,16 @@ def test_scoped_stop_cancel_failure_on_one_symbol_still_cancels_the_rest(
 def test_netted_shared_account_refuses_once_per_episode(
     isolated_db_sandbox, caplog
 ) -> None:
-    """Netted keeps the account-wide refusal - but logged once, not every tick."""
+    """Netted refuses only the symbols a sibling also trades - logged once.
+
+    The deployment's exclusive symbols are still flattened per symbol; the
+    shared one is refused, named in the alert, and never touched.
+    """
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    _add_sibling(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="AAPL", broker_order_id="BRK-B-1")
     adapter = _ScopedAdapter(account_kind="netted")
 
     with caplog.at_level("WARNING"):
@@ -433,8 +451,11 @@ def test_netted_shared_account_refuses_once_per_episode(
 
     assert first == set()
     assert second == set()
+    assert adapter.flattened_symbols == [], (
+        "the only own symbol is shared; nothing may be flattened"
+    )
+    assert "flatten" not in adapter.calls
     assert not _stamped(database)
-    assert adapter.calls == [], "the refusal must touch nothing at the broker"
     errors = [
         record
         for record in caplog.records
@@ -445,7 +466,8 @@ def test_netted_shared_account_refuses_once_per_episode(
     message = errors[0].getMessage()
     assert DEPLOYMENT_ID in message
     assert ACCOUNT_ID in message
-    assert "not hedged" in errors[0].data["reason"]
+    assert "AAPL" in message
+    assert errors[0].data["symbols"] == ["AAPL"]
 
 
 def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
@@ -454,7 +476,9 @@ def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
     """Leaving STOPPED ends the episode: a later stop alerts again."""
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    _add_sibling(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="AAPL", broker_order_id="BRK-B-1")
     adapter = _ScopedAdapter(account_kind="netted")
 
     def _set_status(status: str) -> None:
@@ -481,13 +505,15 @@ def test_shared_account_refusal_alerts_again_on_a_new_stopped_episode(
     assert len(errors) == 2
 
 
-def test_unproven_account_type_refuses_the_same_way(
+def test_unproven_account_type_takes_the_netted_symbol_path(
     isolated_db_sandbox, caplog
 ) -> None:
-    """An unreadable account type fails closed into the same refusal."""
+    """An unreadable account type fails closed into the same per-symbol sweep."""
     database, _, _ = isolated_db_sandbox
     _seed(database)
-    _add_sibling(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="AAPL", broker_order_id="BRK-B-1")
     adapter = _ScopedAdapter(account_kind=None)
 
     with caplog.at_level("WARNING"):
@@ -495,7 +521,7 @@ def test_unproven_account_type_refuses_the_same_way(
         _enforce_shared(database, adapter)
 
     assert not _stamped(database)
-    assert adapter.calls == []
+    assert adapter.flattened_symbols == []
     errors = [
         record
         for record in caplog.records
@@ -503,8 +529,9 @@ def test_unproven_account_type_refuses_the_same_way(
         and record.data.get("alert") == "stopped_shared_account_refused"
     ]
     assert len(errors) == 1
-    # The refusal names the cause: unreadable is transient, 'netted' is not.
-    assert errors[0].data["reason"] == "account type is unreadable"
+    # The refusal names the shared symbol, not the account type: unreadable
+    # and 'netted' take the same per-symbol path now.
+    assert errors[0].data["symbols"] == ["AAPL"]
 
 
 def test_a_shared_account_without_scoped_capability_refuses(
