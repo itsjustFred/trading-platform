@@ -11868,6 +11868,9 @@ def test_cancel_that_loses_to_a_full_fill_places_no_second_protection(
         f"placed a second reducing OCO for {client.submitted[0].qty} shares "
         "on top of the live bracket legs"
     )
+    # The legs protect the position, so a CRITICAL "may be unprotected" page
+    # would push the operator into flattening a protected trade.
+    assert not [r for r in caplog.records if r.levelname == "CRITICAL"]
 
 
 class _ReplacedDuringCancelClient(_FakeTradingClient):
@@ -11905,3 +11908,32 @@ def test_settled_parent_with_an_unexpected_status_alerts_and_places_nothing(
         record.levelname == "CRITICAL" and "settled replaced" in record.getMessage()
         for record in caplog.records
     )
+
+
+class _ExpiresDuringCancelClient(_FakeTradingClient):
+    """After our cancel the parent settles ``expired``, which cascades the
+    bracket legs like ``canceled``."""
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self.cancelled.append(order_id)
+        for order in self.orders:
+            if order.id == order_id:
+                order.status = "expired"
+                for leg in order.legs:
+                    leg.status = "canceled"
+                return
+        raise RuntimeError(f"order {order_id} not found")
+
+
+def test_cancel_that_settles_expired_still_reprotects_the_fill() -> None:
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _ExpiresDuringCancelClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert [float(o.qty) for o in client.submitted] == [40.0]
