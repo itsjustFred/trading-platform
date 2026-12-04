@@ -1988,8 +1988,14 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
             f"{name}: resolve does not publish the label state"
         )
         body = _run(_find_step(resolve, r"^Resolve PR$"))
-        assert 'contains(["strategy-integration"])' in body, (
-            f"{name}: si_label is not read from the PR's labels"
+        assert "si_label=$(jq" in body, (
+            f"{name}: si_label is not assigned from jq"
+        )
+        assert ".labels" in body, (
+            f"{name}: si_label does not read the PR's labels"
+        )
+        assert '. == "strategy-integration"' in body, (
+            f"{name}: si_label filter does not compare label names exactly"
         )
         # The probe and the agent job are gated on the label; the post job runs
         # for the skip so it can say why nothing ran.
@@ -2096,6 +2102,43 @@ def test_the_strategy_integration_label_skips_mutation_and_premortem_only() -> N
             f"{workflow_name}: a non-si label event must get its own bucket so it does not "
             "cancel the analysis"
         )
+
+
+needs_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+
+
+@needs_jq
+def test_the_strategy_integration_label_is_matched_by_name_not_substring() -> None:
+    """#563: jq's ``contains`` substring-matches strings inside arrays, so a
+    label like ``no-strategy-integration`` would skip the stages too. The jq
+    filter each resolve step runs against ``pr.json`` is executed here against
+    synthetic label sets, so the match must be an exact name comparison."""
+    for name in (MUTATION, PREMORTEM):
+        body = _run(_find_step(_load(name)["jobs"]["resolve"], r"^Resolve PR$"))
+        match = re.search(r"si_label=\$\(jq -r '([^']+)'", body)
+        assert match, f"{name}: si_label is not read from the PR's labels with jq"
+        for labels, expected in (
+            (["strategy-integration"], "true"),
+            (["bug", "strategy-integration"], "true"),
+            (["no-strategy-integration"], "false"),
+            (["strategy-integration-v2"], "false"),
+            (["unrelated"], "false"),
+            ([], "false"),
+        ):
+            payload = json.dumps({"labels": [{"name": label} for label in labels]})
+            result = subprocess.run(
+                ["jq", "-r", match.group(1)],
+                input=payload,
+                capture_output=True,
+                text=True,
+                env=sandboxed_env(),
+                check=False,
+            )
+            assert result.returncode == 0, f"{name}: jq failed: {result.stderr}"
+            assert result.stdout.strip() == expected, (
+                f"{name}: labels {labels} decided {result.stdout.strip()!r}, "
+                f"want {expected}"
+            )
 
 
 _STUB_OPENCODE = """#!/usr/bin/env bash
