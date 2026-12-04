@@ -341,7 +341,7 @@ def test_adapter_qty_step_refuses_a_step_reader_that_raises_not_implemented() ->
 def test_disconnect_adapter_without_disconnect_is_a_noop_success() -> None:
     assert (
         asyncio.run(
-            daemon._disconnect_adapter(
+            daemon.disconnect_adapter(
                 FakeLiveAdapter(), account_id="acct-1", reason="test"
             )
         )
@@ -358,7 +358,7 @@ def test_disconnect_adapter_counts_a_raising_implementation_as_failed() -> None:
     # clean one. It must report the failed phase instead.
     assert (
         asyncio.run(
-            daemon._disconnect_adapter(
+            daemon.disconnect_adapter(
                 _BrokenDisconnectAdapter(), account_id="acct-1", reason="test"
             )
         )

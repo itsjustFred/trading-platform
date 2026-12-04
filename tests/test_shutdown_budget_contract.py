@@ -23,8 +23,9 @@ from typing import Any
 
 import pytest
 
-import live_runner.daemon as daemon
+import live_runner.daemon_supervisor as supervisor
 import live_runner.shutdown as shutdown_module
+from live_runner.daemon_cli import EXIT_START_REFUSED
 from live_runner.shutdown import (
     CLEANUP_PHASE_COUNT,
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
@@ -102,7 +103,7 @@ def test_the_cleanup_runs_as_many_bounded_phases_as_the_budget_counts(
     """
     coordinator = ShutdownCoordinator(force_exit_fn=lambda code: None)
     phases: list[str] = []
-    real_bounded = daemon._bounded
+    real_bounded = supervisor.bounded_phase
 
     async def _record(
         awaitable: Any, *, timeout: float, phase: str
@@ -116,8 +117,8 @@ def test_the_cleanup_runs_as_many_bounded_phases_as_the_budget_counts(
 
     async def _probe() -> None:
         coordinator.bind(asyncio.get_running_loop())
-        monkeypatch.setattr(daemon, "_bounded", _record)
-        await daemon._shutdown_cleanup(
+        monkeypatch.setattr(supervisor, "bounded_phase", _record)
+        await supervisor.shutdown_cleanup(
             loop_tasks=(),
             active_listener_tasks={},
             active_adapters={},
@@ -138,6 +139,35 @@ def test_the_cleanup_runs_as_many_bounded_phases_as_the_budget_counts(
         "release_reactor",
     ]
     assert len(phases) == CLEANUP_PHASE_COUNT
+
+
+def test_the_named_phase_budgets_are_the_budget_the_code_counts() -> None:
+    """The named budgets ``run_daemon`` selects must sum to the documented worst case.
+
+    ``cleanup_timeout_seconds=None`` makes ``shutdown_cleanup`` take each
+    phase's budget from ``SHUTDOWN_PHASE_BUDGETS`` - the values the daemon
+    actually runs on. ``WORST_CASE_SHUTDOWN_SECONDS`` is computed from
+    ``CLEANUP_PHASE_COUNT * DEFAULT_CLEANUP_TIMEOUT_SECONDS``, so a phase
+    given its own budget (the documented next step) must move both numbers
+    together or systemd's ``TimeoutStopSec`` stops covering the shutdown.
+    """
+    budgets = dict(supervisor.SHUTDOWN_PHASE_BUDGETS)
+    assert [name for name, _ in supervisor.SHUTDOWN_PHASE_BUDGETS] == [
+        "cancel_loops",
+        "cancel_listeners",
+        "stop_scheduler",
+        "disconnect_adapters",
+        "close_archive",
+        "release_reactor",
+    ]
+    assert len(budgets) == CLEANUP_PHASE_COUNT
+    for name, budget in supervisor.SHUTDOWN_PHASE_BUDGETS:
+        assert budget == DEFAULT_CLEANUP_TIMEOUT_SECONDS, (
+            f"phase {name!r} has budget {budget} but the worst case counts "
+            f"{DEFAULT_CLEANUP_TIMEOUT_SECONDS} per phase; giving a phase its "
+            "own budget means updating WORST_CASE_SHUTDOWN_SECONDS too"
+        )
+    assert sum(budgets.values()) == CLEANUP_PHASE_COUNT * DEFAULT_CLEANUP_TIMEOUT_SECONDS
 
 
 def test_the_runbook_states_the_budget_the_code_actually_has() -> None:
@@ -185,6 +215,10 @@ def test_the_runbook_states_the_budget_the_code_actually_has() -> None:
     )
     assert float(alert_flush.group(1)) == SHUTDOWN_FLUSH_SECONDS, (
         "the documented alert flush must be the computed one"
+    )
+    assert "RestartPreventExitStatus=5" in section, (
+        "the runbook must tell hand-written units to refuse restarting an "
+        "exit-5 configuration refusal, like the generated unit does"
     )
 
 
@@ -253,4 +287,25 @@ def test_the_generated_daemon_unit_outlives_the_worst_case_shutdown() -> None:
     assert float(documented.group(1)) == seconds, (
         f"the runbook documents TimeoutStopSec={documented.group(1)} but the "
         f"installer writes {seconds:g}"
+    )
+
+
+def test_the_daemon_unit_does_not_restart_a_refused_start() -> None:
+    """``Restart=always`` retries a fixed config, not a broken one.
+
+    ``EXIT_START_REFUSED`` means the ``DATABASE_URL`` itself is unusable: a
+    typo or a newly non-SQLite backend fails identically on every retry, so
+    the unit would restart-loop every ``RestartSec`` and turn one
+    misconfiguration into an alert storm. The other exits keep restarting -
+    a second-instance refusal (exit 3) self-heals the moment the holder
+    dies, which is exactly what the retry is for.
+    """
+    unit = _unit_block(SETUP_SCRIPT.read_text(encoding="utf-8"), "trading-daemon.service")
+    prevented = re.search(r"^RestartPreventExitStatus=(\S+)$", unit, re.MULTILINE)
+    assert prevented is not None, (
+        "trading-daemon.service must not restart-loop on a refused start"
+    )
+    assert str(EXIT_START_REFUSED) in prevented.group(1).split(), (
+        f"RestartPreventExitStatus={prevented.group(1)} does not cover "
+        f"EXIT_START_REFUSED={EXIT_START_REFUSED}"
     )

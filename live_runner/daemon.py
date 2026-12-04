@@ -4,12 +4,10 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
-import inspect
 import logging
 import math
 import os
 import sys
-import threading
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -79,11 +77,23 @@ from live_runner.base_adapter import (
     read_adapter_qty_tolerance,
     validate_live_quote_prices,
 )
-from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.broker_reconciliation import run_broker_reconciliation_loop
 from live_runner.brokers import find_broker_spec
 from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_credentials_impl
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
+from live_runner.daemon_supervisor import (
+    ShutdownBudgetError,
+    WorkerJoinTimeout,
+    WorkerJoinUnsupportedError,
+    daemon_lock_path,
+    disconnect_adapter,
+    join_default_executor,
+    require_verifiable_worker_join,
+    shutdown_cleanup,
+    supervise_loop_tasks,
+    sync_services_loop,
+    validate_shutdown_budgets,
+)
 from live_runner.deployment_policy import (
     DEFAULT_SIGNAL_SOURCE,
     RETIRED_DISCORD_SIGNAL_SOURCE,
@@ -165,7 +175,6 @@ from live_runner.runtime import (
     ensure_runtime,
 )
 from live_runner.shutdown import (
-    DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
     EXIT_CLEANUP_TIMEOUT,
     EXIT_CRASH,
@@ -177,12 +186,8 @@ from live_runner.shutdown import (
     ShutdownCoordinator,
     SubmissionRefusedError,
     close_the_loop_bounded,
-    release_twisted_reactor_threads_bounded,
 )
-from live_runner.signal_archive import (
-    SignalDecisionRecorder,
-    get_signal_archive,
-)
+from live_runner.signal_archive import SignalDecisionRecorder
 from live_runner.signal_sources.execution_timing import (
     _require_recognised_timeframe,
     timeframe_age_budget_seconds,
@@ -219,6 +224,7 @@ from shared.database import (
     LIVE_DISPATCH_ENTRY_STATUSES,
     LIVE_DISPATCH_EXIT_STATUSES,
     LIVE_SUBMISSION_CLAIM_TTL_SECONDS,
+    DatabaseFileUnresolvableError,
     claim_live_deployment_submission,
     clear_live_deployment_stopped_enforced,
     flag_live_ledger_reconciliation,
@@ -236,7 +242,6 @@ from shared.database import (
     list_live_loss_breaker_states,
     list_services,
     list_stopped_enforced_deployment_ids,
-    live_db_path,
     mark_live_deployment_stopped_enforced,
     release_live_deployment_submission,
     renew_live_deployment_submission,
@@ -278,19 +283,6 @@ logger = get_logger("live-runner")
 
 _ACCOUNT_NOT_AUTHORIZED_LOG = "Account %s not authorized for token, skipping"
 
-def daemon_lock_path() -> Path:
-    """The single-instance lock file: a sibling of the SQLite file this daemon trades (#310).
-
-    Resolved through ``live_db_path`` so the lock sits next to the file the engine really opens
-    (``DATABASE_URL`` when it names a SQLite file, ``DATA_DIR/backtests.db`` otherwise) - a lock
-    beside some other file would exclude nobody.
-    """
-    resolved = live_db_path().resolve()
-    # Both the directory and the file name come from the resolved path: a symlink can rename as
-    # well as redirect, and two spellings of one database must not be two locks.
-    return resolved.with_name(f"{resolved.name}.lock")
-
-
 BALANCE_POLL_INTERVAL_SECONDS = 60
 DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
 # A broker-side ``pending_cancel`` order normally settles within seconds. A STOPPED
@@ -300,7 +292,6 @@ DEPLOYMENT_POLL_INTERVAL_SECONDS = 10
 # The kill switch's sweep applies the same rule to its own per-account counter.
 # The per-deployment pass counts live on the DaemonRuntime
 # (``runtime.pending_cancel_passes``), not in a module global (G28).
-SERVICE_SYNC_INTERVAL_SECONDS = 60
 
 
 def initialize_runtime() -> None:
@@ -3785,40 +3776,6 @@ async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:
     await adapter.listen_executions()
 
 
-async def _disconnect_adapter(
-    adapter: BaseLiveAdapter,
-    *,
-    account_id: str,
-    reason: str,
-) -> bool:
-    """Disconnect one adapter. Returns ``False`` if the disconnect failed.
-
-    A failure is logged here and reported to the caller: the deployment sync
-    path only wants the log, while the shutdown counts it as a failed phase (a
-    session that did not close is not a clean stop).
-    """
-    if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
-        return True
-    try:
-        result = adapter.disconnect()
-        if inspect.isawaitable(result):
-            await result
-    except Exception as exc:  # except-kind: loop-survival
-        logger.warning(
-            "Adapter disconnect failed",
-            extra={
-                "data": {
-                    "account_id": account_id,
-                    "adapter": type(adapter).__name__,
-                    "reason": reason,
-                    "error": str(exc),
-                }
-            },
-        )
-        return False
-    return True
-
-
 async def _disconnect_inactive_adapters(
     active_adapters: dict[str, BaseLiveAdapter],
     active_account_ids: set[str],
@@ -3828,7 +3785,7 @@ async def _disconnect_inactive_adapters(
         adapter = active_adapters.pop(account_id, None)
         if adapter is None:
             continue
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="inactive_deployment",
@@ -3843,63 +3800,6 @@ async def _disconnect_inactive_adapters(
                 }
             },
         )
-
-
-async def sync_services_loop(
-    scheduler: ServiceScheduler,
-    *,
-    interval_seconds: int = SERVICE_SYNC_INTERVAL_SECONDS,
-) -> None:
-    while True:
-        # Fail closed (#126): a deployment with an unresolved broker order id conflict
-        # stays halted. This is the tick that re-pauses it if a status write, a restore
-        # or an older build left it trading, so the halt is never only the one write
-        # that happened when the conflict was recorded.
-        #
-        # First in the iteration and inside its own `try`, because the rest of the tick
-        # can fail on its own: service discovery, a bad service row or a credential
-        # reload raised before this point would skip the re-halt entirely, and a warning
-        # about a failed service sync is not something anyone reads as "a deployment
-        # with an untracked broker order went back to trading".
-        try:
-            halted = await asyncio.to_thread(enforce_broker_order_conflict_halts)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # except-kind: loop-survival
-            # The halt is the safety property. Failing to write it must be loud, and it
-            # must not stop this loop from going on to keep the services in sync.
-            logger.error(
-                "ALERT: could not enforce the broker order id conflict halts; an "
-                "untracked broker order may exist and a deployment may be trading",
-                extra={
-                    "data": {
-                        "alert": "live_broker_order_id_conflict_enforce_failed",
-                        "error": str(exc),
-                    }
-                },
-            )
-        else:
-            if halted:
-                # The alert itself is ERROR, from the enforcement: this tick only records
-                # that the halt was re-asserted.
-                logger.info(
-                    "Re-halted %d deployment(s) for unresolved broker order id "
-                    "conflicts (deployment_ids=%s)",
-                    len(halted),
-                    [row["deployment_id"] for row in halted],
-                    extra={"data": {"halted": halted}},
-                )
-        try:
-            services = await asyncio.to_thread(list_services)
-            await scheduler.sync_services(services)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # except-kind: loop-survival
-            logger.warning(
-                "Service sync iteration failed",
-                extra={"data": {"error": str(exc)}},
-            )
-        await asyncio.sleep(interval_seconds)
 
 
 def _log_terminal_balance_auth_failure(
@@ -3929,7 +3829,7 @@ async def _handle_terminal_balance_error(
     _block_ctrader_account(account_id, exc)
     adapters.pop(account_id, None)
     _log_terminal_balance_auth_failure(account_id, adapter, exc)
-    await _disconnect_adapter(
+    await disconnect_adapter(
         adapter,
         account_id=account_id,
         reason="terminal_auth_failure",
@@ -5827,7 +5727,7 @@ async def _ensure_adapter_for_active_account(
         )
         stale = active_adapters.pop(account_id, None)
         if stale is not None:
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 stale,
                 account_id=account_id,
                 reason="unknown_account",
@@ -5845,7 +5745,7 @@ async def _ensure_adapter_for_active_account(
             },
         )
         active_adapters.pop(account_id, None)
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="non_demo_adapter",
@@ -5891,7 +5791,7 @@ async def _ensure_adapter_for_active_account(
         if _is_terminal_ctrader_runtime_error(exc):
             _block_ctrader_account(account_id, exc)
             active_adapters.pop(account_id, None)
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 adapter,
                 account_id=account_id,
                 reason="terminal_auth_failure",
@@ -5984,7 +5884,7 @@ async def _rotate_changed_ctrader_adapters(
         adapter = active_adapters.pop(account_id, None)
         if adapter is None:
             continue
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="credentials_changed",
@@ -6020,7 +5920,7 @@ async def _disconnect_blocked_adapters(
     for blocked_account_id in sorted(blocked_account_ids):
         adapter = active_adapters.pop(blocked_account_id, None)
         if adapter is not None:
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 adapter,
                 account_id=blocked_account_id,
                 reason="terminal_auth_blocked",
@@ -6249,261 +6149,6 @@ async def sync_deployments_loop(
         await asyncio.sleep(interval_seconds)
 
 
-async def _bounded(awaitable: Awaitable[object], *, timeout: float, phase: str) -> bool:
-    """Run one cleanup phase with a deadline; never raises. False = failed/timed out.
-
-    The phase runs as its own task and the deadline is a bounded ``wait`` on it,
-    not an ``asyncio.timeout`` around the ``await``: a coroutine that swallows the
-    cancellation the timeout delivers would otherwise keep the cleanup - and with
-    it the exit code - waiting past the documented budget. A phase still running
-    at the deadline is cancelled and abandoned, and its eventual outcome is
-    retrieved so it cannot surface as a stray "never retrieved" warning.
-    """
-    task = asyncio.ensure_future(awaitable)
-    done, _ = await asyncio.wait({task}, timeout=timeout)
-    if not done:
-        task.cancel()
-        task.add_done_callback(lambda finished: _retrieve_abandoned_phase(finished, phase))
-        logger.error(
-            "Shutdown phase timed out",
-            extra={"data": {"phase": phase, "timeout_seconds": timeout}},
-        )
-        return False
-    if task.cancelled():
-        logger.error("Shutdown phase was cancelled", extra={"data": {"phase": phase}})
-        return False
-    error = task.exception()
-    if error is None:
-        return True
-    if isinstance(error, TimeoutError):
-        # The phase bounded its own wait and reported the timeout (this is what
-        # ``_cancel_and_wait`` and the bounded reactor release do), so it is
-        # recorded as a timeout rather than as a crash.
-        logger.error(
-            "Shutdown phase timed out",
-            extra={"data": {"phase": phase, "timeout_seconds": timeout}},
-        )
-        return False
-    logger.error(
-        "Shutdown phase failed",
-        extra={"data": {"phase": phase, "error": str(error)}},
-        exc_info=error,
-    )
-    return False
-
-
-def _retrieve_abandoned_phase(task: asyncio.Task[object], phase: str) -> None:
-    """Retrieve an abandoned phase's outcome; never let it escape silently."""
-    if task.cancelled():
-        return
-    error = task.exception()
-    if error is not None:
-        logger.error(
-            "An abandoned shutdown phase ended with an error",
-            extra={"data": {"phase": phase, "error": str(error)}},
-            exc_info=error,
-        )
-
-
-async def _cancel_and_wait(tasks: Iterable[asyncio.Task[None]], *, timeout: float) -> None:
-    """Cancel every task and wait for the cancels, at most ``timeout``.
-
-    The wait must carry its own deadline: ``asyncio.gather`` cannot be timed out
-    from outside. A task that ignores its cancellation keeps the gather - and the
-    coroutine awaiting it - alive, so a deadline put on *this* wait never fires.
-    That is exactly the unbounded cleanup the shutdown budget rules out, so the
-    deadline lives in the wait itself: what is still unfinished at the end gets a
-    second cancel and is reported with ``TimeoutError``, which the caller records
-    as a timed-out phase.
-
-    Nothing here sends broker work: the tasks are cancelled, so whatever they
-    were doing stops (a broker request already in flight is drained before this
-    phase, and none can start after the stop flag).
-    """
-    pending = [task for task in tasks if not task.done()]
-    for task in pending:
-        task.cancel()
-    if not pending:
-        return
-    done, unfinished = await asyncio.wait(pending, timeout=timeout)
-    failures: list[BaseException] = []
-    for task in done:
-        # Retrieve whatever ended the task so a crashed loop is not an unretrieved
-        # exception at interpreter shutdown. A task that was cancelled ends
-        # cancelled, which is not reported.
-        if task.cancelled():
-            continue
-        error = task.exception()
-        if error is not None:
-            logger.error("A task ended with an error during shutdown", exc_info=error)
-            failures.append(error)
-    for task in unfinished:
-        # A second cancel: the first was ignored, and this phase is over.
-        task.cancel()
-    if unfinished:
-        raise TimeoutError(f"{len(unfinished)} task(s) did not finish after being cancelled")
-    if failures:
-        # A loop or listener that ended in an error while it was being cancelled
-        # did not stop cleanly, so the shutdown must not report a clean exit.
-        raise failures[0]
-
-
-async def _shutdown_cleanup(
-    *,
-    loop_tasks: tuple[asyncio.Task[None], ...],
-    active_listener_tasks: dict[str, asyncio.Task[None]],
-    active_adapters: dict[str, BaseLiveAdapter],
-    scheduler: ServiceScheduler,
-    shutdown: ShutdownCoordinator,
-    drain_timeout: float,
-    cleanup_timeout: float,
-) -> bool:
-    """Bounded shutdown sequence. Returns True when every phase completed in time.
-
-    The drain comes first and covers every kind of in-flight broker work (an
-    order submission, a stop amendment, a stopped-deployment sweep, a
-    kill-switch sweep): cancelling any of them mid-request would leave the
-    broker outcome unknown. Only after it is anything cancelled, and by then
-    no broker request can be started.
-
-    The drain and every one of the ``live_runner.shutdown.CLEANUP_PHASE_COUNT``
-    phases below has its own deadline (``drain_timeout`` / ``cleanup_timeout``),
-    so a shutdown always finishes inside the worst case the runbook documents -
-    including here: a phase that neither completes nor is cancelled is reported
-    and abandoned, never waited for. One phase that overran makes the run report
-    ``False`` and the daemon exit ``EXIT_CLEANUP_TIMEOUT``.
-
-    SAFETY: this only stops the daemon and closes its own connections. It must
-    never cancel or close broker orders or positions (no ``close_all_positions``,
-    ``cancel_open_orders`` or equivalent): they belong to the strategy exits and
-    the operator, and a restart must find the account as it was left. The only
-    broker mutations a shutdown lets run are ones the daemon had already started
-    before the stop flag - and it lets them finish.
-    """
-    ok = True
-    # 1. Let the broker work that is already in flight finish: an order
-    #    submission a listener task owns, a trailing-stop amendment, a stopped
-    #    deployment's cancel/flatten sweep, a kill-switch sweep. All of them
-    #    register on the
-    #    coordinator's in-flight ledger, so the drain waits for them here -
-    #    before anything is cancelled. Cancelling one of them would leave the
-    #    broker outcome unknown. Nothing new can start meanwhile: the stop flag
-    #    is set before this runs and the gate refuses new broker work, so the
-    #    ledger can only shrink.
-    if not await shutdown.wait_idle(drain_timeout):
-        ok = False
-        logger.error(
-            "Shutdown timed out waiting for in-flight broker work (order "
-            "submissions, stop amendments, stopped-deployment and kill-switch "
-            "sweeps); their broker outcome is unknown and needs reconciliation",
-            extra={
-                "data": {
-                    "in_flight": shutdown.inflight,
-                    "timeout_seconds": drain_timeout,
-                }
-            },
-        )
-
-    # 2. (cancel_loops) Stop the loops that would start new adapters/listeners or
-    #    poll balances. Every broker mutation they could run is either finished
-    #    or refused by the gate, so cancelling them starts no broker request.
-    #    Bounded like any other phase: a loop task that ignores its first cancel
-    #    must not hold the shutdown - and with it the exit code - open.
-    #    ``_bounded`` keeps the other phases' contract; the wait inside
-    #    ``_cancel_and_wait`` is what actually bounds this one, because a gather
-    #    cannot be timed out from outside.
-    ok &= await _bounded(
-        _cancel_and_wait(loop_tasks, timeout=cleanup_timeout),
-        timeout=cleanup_timeout,
-        phase="cancel_loops",
-    )
-
-    # 3. (cancel_listeners) Stop listening for signals / executions.
-    ok &= await _bounded(
-        _cancel_and_wait(
-            [*active_listener_tasks.values()],
-            timeout=cleanup_timeout,
-        ),
-        timeout=cleanup_timeout,
-        phase="cancel_listeners",
-    )
-
-    # 4. (stop_scheduler, disconnect_adapters) Stop the scheduler and close
-    #    every broker connection.
-    ok &= await _bounded(scheduler.stop(), timeout=cleanup_timeout, phase="stop_scheduler")
-
-    async def _disconnect_all_adapters() -> None:
-        # Disconnect only: closes the daemon's own sessions. Orders and
-        # positions at the broker are left untouched. Concurrently and under the
-        # one phase deadline: disconnecting one account after another meant a
-        # single slow session spent the whole budget and left the rest connected.
-        # The dict is cleared first so a timeout cannot make the caller think the
-        # adapters are still live.
-        adapters = list(active_adapters.items())
-        active_adapters.clear()
-        results = await asyncio.gather(
-            *(
-                _disconnect_adapter(adapter, account_id=account_id, reason="shutdown")
-                for account_id, adapter in adapters
-            ),
-            return_exceptions=True,
-        )
-        # ``strict=True``: the gather returns one result per adapter, so a
-        # mismatch is a bug, not a length to tolerate silently.
-        for (account_id, adapter), result in zip(adapters, results, strict=True):
-            if isinstance(result, BaseException):
-                raise RuntimeError(
-                    f"adapter disconnect failed for account {account_id} "
-                    f"({type(adapter).__name__}): {result}"
-                ) from result
-            if result is False:
-                raise RuntimeError(
-                    f"adapter disconnect failed for account {account_id} "
-                    f"({type(adapter).__name__})"
-                )
-
-    ok &= await _bounded(
-        _disconnect_all_adapters(), timeout=cleanup_timeout, phase="disconnect_adapters"
-    )
-
-    # 6. (close_archive) Flush the raw-signal archive: records still queued by
-    #    the just-cancelled listeners must reach disk before exit. Off the
-    #    event loop: close() joins the writer thread, so it runs under the same
-    #    bounded phase as everything else. Best-effort like the daemon's own
-    #    shutdown: a failed flush is logged, never fatal to the exit code.
-    async def _close_signal_archive() -> None:
-        try:
-            await asyncio.to_thread(get_signal_archive().close, timeout=5.0)
-        except Exception:  # except-kind: loop-survival
-            logger.warning(
-                "Signal archive close failed during shutdown",
-                exc_info=True,
-            )
-
-    ok &= await _bounded(
-        _close_signal_archive(), timeout=cleanup_timeout, phase="close_archive"
-    )
-
-    # 7. (release_reactor) Release the Twisted reactor's thread pool (cTrader) so
-    #    the process can exit. It is a cleanup phase like the others, because it
-    #    is the one that can block for good: the reactor's shutdown never fires
-    #    here, so the release joins workers that may sit in a stuck broker
-    #    request. It runs off the loop under the same deadline, so a release that
-    #    does not come back is reported as a failed phase instead of hanging the
-    #    daemon in front of its exit code. The abandonment is recorded as well:
-    #    the pool's workers are non-daemon threads, which is one of the reasons
-    #    ``main`` leaves the process immediately instead of letting the
-    #    interpreter finish.
-    if not await _bounded(
-        release_twisted_reactor_threads_bounded(cleanup_timeout),
-        timeout=cleanup_timeout,
-        phase="release_reactor",
-    ):
-        shutdown.note_abandoned_reactor_release()
-        ok = False
-    return ok
-
-
 async def _start_daemon_services(
     scheduler: ServiceScheduler,
 ) -> None:
@@ -6515,72 +6160,6 @@ async def _start_daemon_services(
     """
     await asyncio.to_thread(_recover_failed_services)
     await scheduler.start()
-
-
-class WorkerJoinTimeout(RuntimeError):
-    """The daemon's worker threads are still running after the join budget ran out.
-
-    Raised instead of releasing the single-instance lock: a worker thread that is still running
-    may still write to the one database this process was allowed to touch, so the lock stays held
-    and the operating system releases it when this process dies (see ``run_daemon``).
-    """
-
-
-def _join_default_executor(timeout: float) -> None:
-    """Wait for the loop's worker threads, bounded by ``timeout`` seconds.
-
-    ``asyncio.to_thread`` runs its body on the loop's default executor, and cancelling the await
-    never stops that thread: it finishes the call it is inside and only then returns. So the daemon
-    joins its worker threads before it lets the single-instance lock go - but the join has to end,
-    because a thread inside a call that never returns would otherwise wait here forever, holding
-    the lock the next daemon needs.
-
-    The join runs on a dedicated thread so it can be timed out from here: ``shutdown(wait=True)``
-    offers no deadline of its own. That thread is a daemon thread, so a join that expires leaves
-    no non-daemon thread behind to hold the interpreter's exit path open again.
-    """
-    executor = getattr(asyncio.get_running_loop(), "_default_executor", None)
-    if executor is None:
-        # CPython's loop object stores the executor it created for ``to_thread`` under a private
-        # attribute, so this is the one spelling of the check available. A loop object that does
-        # not expose it (a foreign implementation such as uvloop) has no default executor of ours
-        # to join - and ``to_thread`` work would not be on one either.
-        return
-    finished = threading.Event()
-    failure: list[BaseException] = []
-
-    def _join() -> None:
-        try:
-            executor.shutdown(wait=True)
-        except BaseException as exc:  # noqa: BLE001  # except-kind: loop-survival - relayed to the loop thread below
-            failure.append(exc)
-        finally:
-            finished.set()
-
-    joiner = threading.Thread(target=_join, name="live-daemon-worker-join", daemon=True)
-    joiner.start()
-    if not finished.wait(timeout):
-        logger.critical(
-            "Live daemon is giving up on its worker threads after %ss",
-            timeout,
-            extra={
-                "data": {
-                    "join_budget_seconds": timeout,
-                    "single_instance_lock": "kept",
-                }
-            },
-        )
-        raise WorkerJoinTimeout(
-            f"the daemon's worker threads are still running after {timeout}s; their work may "
-            "still be in flight and its outcome is unknown"
-        )
-    if failure:
-        # The only thing that lands here is an exception from ``executor.shutdown`` itself,
-        # raised on the joiner thread and relayed to this one. A signal does not: it is
-        # delivered to the main thread, which is parked in ``finished.wait`` and sees the
-        # interrupt directly - the same "workers may still be writing" outcome as an expired
-        # budget, handled by the caller's ``BaseException`` branch.
-        raise failure[0]
 
 
 def _start_balance_poller(
@@ -6608,7 +6187,7 @@ async def _run_daemon_locked(
     shutdown: ShutdownCoordinator | None = None,
     install_signal_handlers: bool = True,
     drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
-    cleanup_timeout_seconds: float = DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+    cleanup_timeout_seconds: float | None = None,
 ) -> int:
     """The daemon's body; it runs only while this process holds the single-instance lock (#310).
 
@@ -6617,6 +6196,9 @@ async def _run_daemon_locked(
     failed, so a broker outcome may be unknown and needs reconciliation. A
     crash re-raises after the bounded cleanup ran.
     """
+    validate_shutdown_budgets(
+        drain_timeout=drain_timeout_seconds, cleanup_timeout=cleanup_timeout_seconds
+    )
     accounts_env = _accounts_env_file(accounts_env)
     runtime = current_runtime()
     shutdown = shutdown if shutdown is not None else runtime.shutdown
@@ -6749,16 +6331,7 @@ async def _run_daemon_locked(
             )
             startup_phase = False
 
-            pending: set[asyncio.Task[None]] = set(loop_tasks)
-            while pending and not shutdown.requested:
-                done, _ = await asyncio.wait(
-                    {*pending, stop_waiter}, return_when=asyncio.FIRST_COMPLETED
-                )
-                for task in done:
-                    if task is stop_waiter:
-                        continue
-                    pending.discard(task)
-                    task.result()  # re-raise a crashed loop, exactly like gather did
+            await supervise_loop_tasks(loop_tasks, stop_waiter, shutdown)
         if shutdown.requested:
             logger.info(
                 "Live daemon shutting down",
@@ -6798,7 +6371,7 @@ async def _run_daemon_locked(
             runtime.shutdown.request("run_daemon_exit")
         if stop_waiter is not None and not stop_waiter.done():
             stop_waiter.cancel()
-        cleanup_ok = await _shutdown_cleanup(
+        cleanup_ok = await shutdown_cleanup(
             loop_tasks=loop_tasks,
             active_listener_tasks=active_listener_tasks,
             active_adapters=active_adapters,
@@ -6830,7 +6403,7 @@ async def run_daemon(
     shutdown: ShutdownCoordinator | None = None,
     install_signal_handlers: bool = True,
     drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
-    cleanup_timeout_seconds: float = DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+    cleanup_timeout_seconds: float | None = None,
     worker_join_timeout_seconds: float | None = None,
 ) -> int:
     """Run the live daemon under the single-instance lock (#310).
@@ -6852,6 +6425,13 @@ async def run_daemon(
     coordinator inside ``_run_daemon_locked`` (unless ``install_signal_handlers``
     is false, e.g. in tests that drive the coordinator directly).
     """
+    # Runtime init and the alert sink come first: every refusal below -
+    # a bad budget, an unverifiable worker join, an unresolvable DATABASE_URL,
+    # a held single-instance lock - must page through the ops channel, not
+    # just reach the journal. ``initialize_runtime`` is cheap and idempotent;
+    # ``install_alert_sink`` only reads the environment and attaches a log
+    # handler, so running them before validation changes nothing for a start
+    # that succeeds.
     initialize_runtime()
     # Ops alert channel (#304): ERROR records and explicit `alert=` records are
     # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the
@@ -6863,7 +6443,37 @@ async def run_daemon(
     # is flushed like every other daemon failure (#313).
     install_alert_sink()
     try:
-        lock = SingleInstanceLock(daemon_lock_path())
+        # Before anything runs: a budget override that cannot honour the
+        # documented worst case fails here, never inside the shutdown ``finally``
+        # where it would mask an in-flight crash's verdict. Every refusal
+        # below sits inside this try so the alert sink flush in the outer
+        # ``finally`` still delivers the ERROR record - a refusal that
+        # pages nowhere is a refusal nobody sees.
+        try:
+            validate_shutdown_budgets(
+                drain_timeout=drain_timeout_seconds,
+                cleanup_timeout=cleanup_timeout_seconds,
+                worker_join_timeout=worker_join_timeout_seconds,
+            )
+        except Exception as exc:  # except-kind: propagate - startup refusal, logged then re-raised
+            logger.error("Refusing to start: %s", exc)
+            raise
+        # ``join_default_executor`` reads the loop's ``_default_executor`` at
+        # shutdown and fails closed when it is absent - refuse a loop whose
+        # workers cannot be verified once at boot, before the lock.
+        try:
+            require_verifiable_worker_join()
+        except Exception as exc:  # except-kind: propagate - startup refusal, logged then re-raised
+            logger.error("Refusing to start: %s", exc)
+            raise
+        try:
+            lock_path = daemon_lock_path()
+        except DatabaseFileUnresolvableError as exc:
+            # Fail closed (G21): a DATABASE_URL that names no file unambiguously
+            # has no lock to take, and guessing one would exclude nobody.
+            logger.error("Refusing to start: %s", exc)
+            raise
+        lock = SingleInstanceLock(lock_path)
         try:
             lock.acquire()
         except SingleInstanceError:
@@ -6894,7 +6504,7 @@ async def run_daemon(
                 # stop whose in-flight database work cannot finish must not hand the lock on.
                 # Blocking the loop thread here cannot deadlock - none of the daemon's worker
                 # functions calls back into the loop.
-                _join_default_executor(
+                join_default_executor(
                     WORKER_JOIN_TIMEOUT_SECONDS
                     if worker_join_timeout_seconds is None
                     else worker_join_timeout_seconds
@@ -7047,11 +6657,23 @@ def main() -> None:
         asyncio.set_event_loop(None)
         loop.close()
     if crashed is not None:
-        if isinstance(crashed, (SingleInstanceError, WorkerJoinTimeout)):
+        if isinstance(
+            crashed,
+            (
+                SingleInstanceError,
+                WorkerJoinTimeout,
+                WorkerJoinUnsupportedError,
+                DatabaseFileUnresolvableError,
+                ShutdownBudgetError,
+            ),
+        ):
             # Not a crash: the caller maps these to their own exit codes
             # (``daemon_cli``: 3 for a held lock, 4 for an incomplete worker
-            # join). The bounded close above already ran, so re-raising here
-            # cannot strand the loop's leftovers on the interpreter.
+            # join, 5 for a DATABASE_URL that names no unambiguous SQLite
+            # file, a loop whose workers cannot be verified, or a shutdown
+            # budget that cannot honour the documented worst case). The
+            # bounded close above already ran, so re-raising here cannot
+            # strand the loop's leftovers on the interpreter.
             raise crashed
         # Before the flush, because ``logging.shutdown`` closes the handlers and
         # ``os._exit`` runs no ``sys.excepthook``: without this line a crashed
