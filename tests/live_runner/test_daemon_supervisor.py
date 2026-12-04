@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 import live_runner.daemon_supervisor as supervisor
-from live_runner.shutdown import ShutdownCoordinator
+from live_runner.shutdown import DEFAULT_CLEANUP_TIMEOUT_SECONDS, ShutdownCoordinator
 
 ACCOUNT_ID = "acct-1"
 PHASE_BUDGET = 0.05
@@ -375,6 +375,48 @@ class TestPhaseBudgets:
         assert adapter.disconnect_calls == 1, "later phases must still run"
 
 
+class TestShutdownGuards:
+    """The ``shutdown_cleanup`` contract guards: the override may only shrink
+    the documented budget, and the phase-name spellings must stay in sync."""
+
+    @pytest.mark.parametrize("bad_timeout", [0.0, -1.0, DEFAULT_CLEANUP_TIMEOUT_SECONDS + 1])
+    def test_an_out_of_range_cleanup_timeout_is_refused(
+        self, bad_timeout: float
+    ) -> None:
+        async def _probe() -> None:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            with pytest.raises(ValueError, match="cleanup_timeout"):
+                await supervisor.shutdown_cleanup(
+                    loop_tasks=(),
+                    active_listener_tasks={},
+                    active_adapters={},
+                    scheduler=_RecordingScheduler(),
+                    shutdown=coordinator,
+                    drain_timeout=DRAIN_BUDGET,
+                    cleanup_timeout=bad_timeout,
+                )
+
+        asyncio.run(_probe())
+
+    def test_a_renamed_phase_budget_fails_before_the_drain(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``SHUTDOWN_PHASE_BUDGETS`` rename the body does not mirror must
+        fail loudly at the top of the sequence, not as a ``KeyError`` midway."""
+        monkeypatch.setattr(
+            supervisor,
+            "SHUTDOWN_PHASE_BUDGETS",
+            (("cancel_loops_renamed", PHASE_BUDGET),),
+        )
+
+        async def _probe() -> None:
+            with pytest.raises(AssertionError, match="out of sync"):
+                await _cleanup()
+
+        asyncio.run(_probe())
+
+
 class TestSuperviseLoopTasks:
     def test_a_crashed_loop_propagates_and_stops_the_watch(self) -> None:
         async def _crash() -> None:
@@ -397,6 +439,32 @@ class TestSuperviseLoopTasks:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
+
+        asyncio.run(_probe())
+
+    def test_a_second_crashed_loop_in_the_same_batch_is_retrieved(self) -> None:
+        """Two loops crashing in one ``wait`` batch: the first propagates, and
+        the other's exception must be retrieved too - an unretrieved task
+        exception surfaces as a "never retrieved" warning at shutdown."""
+
+        async def _crash(message: str) -> None:
+            raise RuntimeError(message)
+
+        async def _probe() -> None:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            first = asyncio.ensure_future(_crash("first exploded"))
+            second = asyncio.ensure_future(_crash("second exploded"))
+            stop_waiter = asyncio.ensure_future(coordinator.wait())
+            with pytest.raises(RuntimeError):
+                await supervisor.supervise_loop_tasks(
+                    (first, second), stop_waiter, coordinator
+                )
+            assert first._log_traceback is False
+            assert second._log_traceback is False
+            stop_waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stop_waiter
 
         asyncio.run(_probe())
 

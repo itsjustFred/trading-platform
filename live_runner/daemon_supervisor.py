@@ -80,8 +80,9 @@ def daemon_lock_path() -> Path:
 # all ``DEFAULT_CLEANUP_TIMEOUT_SECONDS`` today - what changed is that each
 # phase's deadline is now a named constant in one place, so a phase can be
 # given its own budget without touching the arithmetic in
-# ``live_runner.shutdown.WORST_CASE_SHUTDOWN_SECONDS`` (which counts one
-# ``DEFAULT_CLEANUP_TIMEOUT_SECONDS`` per phase).
+# ``live_runner.shutdown.WORST_CASE_SHUTDOWN_SECONDS`` - but only in the same
+# change that updates the runbook and ``tests/test_shutdown_budget_contract.py``,
+# which count one ``DEFAULT_CLEANUP_TIMEOUT_SECONDS`` per phase.
 # ---------------------------------------------------------------------------
 
 #: Budget for cancelling the daemon's worker loops (deployment sync, service
@@ -252,6 +253,18 @@ async def shutdown_cleanup(
     broker mutations a shutdown lets run are ones the daemon had already started
     before the stop flag - and it lets them finish.
     """
+    # The override exists to scale the sequence *down* in tests and embedders:
+    # a larger value would push a real shutdown past the ``TimeoutStopSec`` the
+    # runbook's worst case is built on, and ``0`` would fail every phase
+    # instantly - both are refused rather than silently honoured.
+    if cleanup_timeout is not None and not (
+        0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
+    ):
+        raise ValueError(
+            "cleanup_timeout may only shrink the documented per-phase budget "
+            f"(0 < cleanup_timeout <= {DEFAULT_CLEANUP_TIMEOUT_SECONDS}); "
+            f"got {cleanup_timeout!r}"
+        )
     # Built at call time, not import time: a test or embedder that scales the
     # named budgets must see its values here.
     budgets = (
@@ -259,6 +272,17 @@ async def shutdown_cleanup(
         if cleanup_timeout is None
         else {name: cleanup_timeout for name, _ in SHUTDOWN_PHASE_BUDGETS}
     )
+    # The literal ``budgets[...]`` lookups below are the second spelling of the
+    # phase names in ``SHUTDOWN_PHASE_BUDGETS``: a rename on one side must fail
+    # here, before the drain, not as a ``KeyError`` halfway through the sequence.
+    assert set(budgets) == {
+        "cancel_loops",
+        "cancel_listeners",
+        "stop_scheduler",
+        "disconnect_adapters",
+        "close_archive",
+        "release_reactor",
+    }, f"shutdown phase budgets out of sync: {sorted(budgets)}"
     ok = True
     # 1. Let the broker work that is already in flight finish: an order
     #    submission a listener task owns, a trailing-stop amendment, a stopped
@@ -291,7 +315,10 @@ async def shutdown_cleanup(
     #    must not hold the shutdown - and with it the exit code - open.
     #    ``bounded_phase`` keeps the other phases' contract; the wait inside
     #    ``cancel_and_wait`` is what actually bounds this one, because a gather
-    #    cannot be timed out from outside.
+    #    cannot be timed out from outside. The inner wait and the outer phase
+    #    deadline deliberately carry the same budget: whichever fires first the
+    #    phase is over either way, and the inner wait's second cancel is the
+    #    last thing that runs before the phase is abandoned.
     ok &= await bounded_phase(
         cancel_and_wait(loop_tasks, timeout=budgets["cancel_loops"]),
         timeout=budgets["cancel_loops"],
@@ -415,11 +442,21 @@ async def supervise_loop_tasks(
         done, _ = await asyncio.wait(
             {*pending, stop_waiter}, return_when=asyncio.FIRST_COMPLETED
         )
+        failure: BaseException | None = None
         for task in done:
             if task is stop_waiter:
                 continue
             pending.discard(task)
-            task.result()  # re-raise a crashed loop, exactly like gather did
+            try:
+                task.result()  # re-raise a crashed loop, exactly like gather did
+            except BaseException as exc:
+                # Keep retrieving the rest of the batch before re-raising: a
+                # second crashed loop must not be left "never retrieved" for
+                # the interpreter to warn about at shutdown.
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
 
 
 class WorkerJoinTimeout(RuntimeError):
