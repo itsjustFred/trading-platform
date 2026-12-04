@@ -149,7 +149,11 @@ from live_runner.promotion import (
     enforce_promotion_gate,  # noqa: F401 - entry gate delegates via daemon attrs
     is_real_money,  # noqa: F401 - entry gate delegates via daemon attrs
 )
-from live_runner.runtime import current_runtime, ensure_runtime
+from live_runner.runtime import (
+    LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS,
+    current_runtime,
+    ensure_runtime,
+)
 from live_runner.shutdown import (
     DEFAULT_CLEANUP_TIMEOUT_SECONDS,
     DEFAULT_DRAIN_TIMEOUT_SECONDS,
@@ -172,6 +176,7 @@ from live_runner.signal_archive import (
 from live_runner.signal_sources.execution_timing import (
     _require_recognised_timeframe,
     timeframe_age_budget_seconds,
+    timeframe_seconds,
 )
 from live_runner.trailing_stops import (
     LiveTrailingStopManager,
@@ -1400,6 +1405,45 @@ def _lot_unresolved_grace_key(
     )
 
 
+def _lot_unresolved_gap_bound_seconds(
+    deployment: LiveDeploymentConfig,
+) -> float:
+    """Observation-gap bound for one deployment's unresolved-flag grace.
+
+    The daemon observes a refused exit once per bar of the deployment's
+    signal timeframe, so the bound is one bar plus a market-closure
+    margin: per-bar spacing (including weekends and holidays) never
+    resets the episode, but a refusal stale by far more than a bar does.
+    An unrecognised timeframe label widens rather than narrows: the
+    deployment's real cadence is unknown and could exceed the margin
+    alone (e.g. a monthly bar), so the gap check is disabled for it -
+    the pre-#551 behaviour for that deployment only - and the fallback
+    is logged. ``None`` from ``timeframe_seconds`` means "no bar"
+    (``tick``/empty): observations are event-driven and frequent, so the
+    margin alone is already a generous bound.
+    """
+    timeframe = _deployment_signal_timeframe(deployment)
+    try:
+        bar_seconds = timeframe_seconds(timeframe)
+    except ValueError:
+        logger.warning(
+            "Signal timeframe outside the execution vocabulary for the "
+            "unresolved-flag gap bound; disabling the gap reset for this "
+            "deployment",
+            extra={
+                "data": {
+                    "deployment_id": str(deployment.id),
+                    "timeframe": timeframe,
+                }
+            },
+        )
+        # ``inf``, not ``None``: ``None`` falls back to the instance bound,
+        # which is finite and would still starve a deployment whose bars
+        # are spaced wider than the market-closure margin.
+        return float("inf")
+    return LOT_UNRESOLVED_GAP_MARKET_MARGIN_SECONDS + (bar_seconds or 0)
+
+
 def _reserved_by_other_exits(
     rows: Iterable[Mapping[str, Any]], *, close_action: str, symbol: str, deployment_id: str
 ) -> float:
@@ -1714,7 +1758,10 @@ async def prepare_exit_intent_order(
                 if ensure_runtime().unresolved_flag_grace.observe(
                     _lot_unresolved_grace_key(
                         deployment, signal.symbol, target_signal_id
-                    )
+                    ),
+                    max_gap_seconds=_lot_unresolved_gap_bound_seconds(
+                        deployment
+                    ),
                 ):
                     await asyncio.to_thread(
                         flag_reconciliation,

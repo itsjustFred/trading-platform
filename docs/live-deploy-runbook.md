@@ -457,8 +457,16 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   a *targeted* exit whose position cannot be resolved, and only after the
   lot has stayed unresolved through an in-memory grace (at least 2
   consecutive refused bars spanning 60 s of wall time — the daemon
-  observes once per bar, so on any timeframe above M1 the observations
-  are minutes apart and that gap does not restart the count): a broker
+  observes once per bar of the deployment's signal timeframe, so on any
+  timeframe above M1 the observations are minutes apart and that gap does
+  not restart the count; only a gap far beyond the deployment's own bar
+  spacing does — one bar plus a week of market-closure margin
+  (`live_runner/daemon.py::_lot_unresolved_gap_bound_seconds`), so a
+  refusal gone stale across a long broker read outage starts a fresh
+  episode instead of flagging together with a new one; a signal
+  timeframe label outside the execution vocabulary has no known bar
+  spacing, so the gap reset is disabled for that deployment rather than
+  narrowed below it — logged as a warning): a broker
   SL/TP close already
   booked nowhere yet resolves inside that window, and because neither this
   flag nor `lot_position_map_mismatch` carries a `deal_id` the booked-close
@@ -504,10 +512,14 @@ pre-existing ACTIVE row from a new one, so the flag gates all of them.
   in-memory per process): the guard runs every 15 s tick, and a broker
   SL/TP close that left `get_positions` but is not booked yet would
   otherwise flag a mismatch that the booking itself resolves seconds
-  later. Because the guard observes every tick, a gap beyond a few ticks
-  (no open lots, a stalled pass) restarts the episode, while a pass whose
-  broker read fails neither advances nor resets it — entries stay blocked
-  either way.
+  later. The gap bound is deliberately generous
+  (`live_runner/internal_strategy_runner.py::_LOT_MAP_GRACE_MAX_GAP_SECONDS`,
+  300 s) so slow runner passes cannot starve the flag; only an
+  unobserved stretch beyond it (no open lots, a stalled pass, or a
+  broker read outage longer than the bound) restarts
+  the episode - logged as a warning - while a pass whose broker read
+  fails neither advances nor resets it — entries stay blocked either
+  way.
   **Account-shape refusals (cap > 1):** the cap above 1 is refused —
   entries disabled, exits still evaluated — on Alpaca accounts until
   #350 lands (a netted book cannot prove a per-lot exit against
