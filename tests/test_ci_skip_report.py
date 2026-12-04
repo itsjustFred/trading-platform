@@ -398,12 +398,22 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     # tests/fakes) must fail here rather than slip past a vacuous subset
     # check. Adding
     # a broker fake is a deliberate act — update this set with it.
-    assert test_modules == {"test_alpaca", "test_ctrader"}
+    assert test_modules == {
+        "test_adapter_contract",
+        "test_alpaca",
+        "test_ctrader",
+        "test_ctrader_reconcile_scan",
+    }
     # The gated leaf set is exactly the contract modules: helper stems
     # (conftest, the fake modules themselves) must not join it — they are
     # covered by the ``fakes`` path segment instead, and a common helper
     # name would over-gate unrelated modules.
-    assert set(FAKES_TEST_MODULES) == {"test_alpaca", "test_ctrader"}
+    assert set(FAKES_TEST_MODULES) == {
+        "test_adapter_contract",
+        "test_alpaca",
+        "test_ctrader",
+        "test_ctrader_reconcile_scan",
+    }
     # Pin the pattern itself: dropping the fakes entry while keeping
     # is_money_path green for other modules would silently un-gate them.
     assert any("fakes" in p.pattern for p in MUST_NOT_SKIP_PATTERNS)
@@ -412,7 +422,12 @@ def test_is_money_path_covers_live_runner_and_engine_tests() -> None:
     assert not any(
         module_pattern.search(module)
         for module_pattern, _reason in ALLOWED_SKIPS
-        for module in ("tests.fakes.test_alpaca", "tests.fakes.test_ctrader")
+        for module in (
+            "tests.fakes.test_adapter_contract",
+            "tests.fakes.test_alpaca",
+            "tests.fakes.test_ctrader",
+            "tests.fakes.test_ctrader_reconcile_scan",
+        )
     )
     # The fakes carve-out in is_allowed_skip is an invariant, not a side
     # effect of the current pairs: no reason may exempt them. One verbatim
@@ -837,6 +852,42 @@ def test_a_removed_fakes_contract_module_fails_the_import(
         importlib.reload(skip_report)
 
 
+def test_an_added_fakes_contract_module_also_fails_the_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pure-addition drift: every floor module still present plus a new one.
+
+    ``_discovered_tests != _FAKES_FLOOR`` must fire on a strict superset too.
+    A check weakened to "the floor is covered" (``floor - discovered``)
+    would let a new contract module appear under ``tests/fakes`` without the
+    gate-visible ``_FAKES_FLOOR`` update the comment above it demands — the
+    new module would join ``FAKES_TEST_MODULES`` via ``_discovered_tests``
+    but the drift itself would raise nothing.
+    """
+    import scripts.ci.skip_report as skip_report
+
+    drifted = [
+        Path("/nonexistent/test_alpaca.py"),
+        Path("/nonexistent/test_ctrader.py"),
+        Path("/nonexistent/test_ctrader_reconcile_scan.py"),
+        Path("/nonexistent/test_new_fake.py"),
+    ]
+    real_rglob = Path.rglob
+
+    def rglob(self: Path, pattern: str):
+        if self == skip_report._FAKES_TEST_DIR:
+            return iter(drifted)
+        return real_rglob(self, pattern)
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+    try:
+        with pytest.raises(RuntimeError, match="contract-module set changed"):
+            importlib.reload(skip_report)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(skip_report)
+
+
 def test_no_allowed_skip_reason_covers_a_protected_module() -> None:
     """Every protected module fails closed in ``is_allowed_skip``.
 
@@ -983,6 +1034,49 @@ def test_main_exits_zero_when_only_dataset_gated_money_path_skips(
         [("tests.test_trade_engine", "test_x", "set TP_TEST_OHLCV_DIR=/data")],
     )
     assert main([str(path)]) == 0
+
+
+def test_main_also_money_path_flags_scoped_module(tmp_path: Path) -> None:
+    """``--also-money-path`` extends the gate for one invocation only."""
+    path = _write(
+        tmp_path,
+        "junit.xml",
+        [("tests.strategies.test_native_goldens", "test_x", "no dataset")],
+    )
+    # Not money-path by default: the same skip passes without the flag —
+    # ci.yml runs this module without a dataset and must stay green.
+    assert main([str(path)]) == 0
+    assert (
+        main(
+            [
+                "--also-money-path",
+                r"(?:^|\.)test_native_goldens(?:\.|$)",
+                str(path),
+            ]
+        )
+        == 1
+    )
+
+
+def test_main_xfail_on_also_money_path_module_is_a_violation(
+    tmp_path: Path,
+) -> None:
+    """An xfail on a strictly-gated module hides the same breakage a skip
+    would, so --also-money-path makes xfails count as violations too."""
+    path = _write(
+        tmp_path,
+        "junit.xml",
+        [("tests.strategies.test_native_goldens", "test_x", "known gap")],
+    )
+    junit = path.read_text(encoding="utf-8").replace(
+        'type="pytest.skip"', 'type="pytest.xfail"'
+    )
+    path.write_text(junit, encoding="utf-8")
+    pattern = r"(?:^|\.)test_native_goldens"
+    # Without the strict gate the module is not money-path: xfail passes.
+    assert main([str(path)]) == 0
+    # With it, the xfail is a violation.
+    assert main(["--also-money-path", pattern, str(path)]) == 1
 
 
 def test_main_fails_loudly_when_a_junit_input_is_missing(tmp_path: Path) -> None:

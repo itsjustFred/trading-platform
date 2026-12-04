@@ -138,3 +138,71 @@ test("/logs redirects to the canonical /logging route", async () => {
   // obvious guess must redirect instead of rendering an empty shell (#489).
   assert.match(app, /path="\/logs"[^>]*element=\{<Navigate to="\/logging"/);
 });
+
+test("data page orders timeframes by the store vocabulary (#514)", async () => {
+  const page = stripComments(await read("../src/pages/DataManagementPage.tsx"));
+
+  const order = page.match(/TIMEFRAME_ORDER = \[([^\]]*)\]/);
+  assert.ok(order, "TIMEFRAME_ORDER must exist");
+  const tokens = [...order[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(tokens, [
+    "tick",
+    "s1",
+    "1m",
+    "5m",
+    "15m",
+    "30m",
+    "1h",
+    "4h",
+    "1d",
+    "1w",
+    "mn1",
+    "repo",
+  ]);
+  // Legacy spellings must not drive the ordering: the store writes 1m/1h/4h/
+  // 1d/1w file tokens, and "4h" is the store token (not "h4").
+  for (const legacy of ['"m1"', '"m5"', '"h1"', '"h4"', '"d1"', '"w1"']) {
+    assert.ok(
+      !order[1].includes(legacy),
+      `TIMEFRAME_ORDER must not contain legacy spelling ${legacy}`,
+    );
+  }
+  // The Resample modal preselects store-vocabulary targets.
+  assert.match(page, /targetTimeframes: "5m,15m,30m,1h,4h"/);
+});
+
+test("multi-source symbols list every source with its own range, rows and path (#514)", async () => {
+  const page = stripComments(await read("../src/pages/DataManagementPage.tsx"));
+  const types = stripComments(await read("../src/api/types.ts"));
+
+  assert.ok(
+    types.includes("source_details"),
+    "DataSymbolEntry must type source_details for per-source listing",
+  );
+  assert.match(page, /source_details/);
+  // Entries backed by several sources expand into one table row per source
+  // carrying that source's own start/end/rows/path.
+  assert.match(page, /details\.length > 1/);
+  assert.match(page, /detail\.start/);
+  assert.match(page, /detail\.rows/);
+  assert.match(page, /detail\.path/);
+});
+
+test("symbol tree render count is bounded per category (#514)", async () => {
+  const page = stripComments(await read("../src/pages/DataManagementPage.tsx"));
+
+  assert.match(page, /TREE_SYMBOL_PAGE_SIZE/);
+  // Rendered symbols are sliced to the per-category limit and the remainder
+  // is reachable through an explicit paging control.
+  assert.match(page, /matched\.slice\(0, limit\)/);
+  assert.match(page, /hiddenSymbolCount/);
+  assert.match(page, /setSymbolLimits/);
+});
+
+test("categories without dates do not show a pending placeholder (#514)", async () => {
+  const page = stripComments(await read("../src/pages/DataManagementPage.tsx"));
+
+  // Dolthub Repos and any range-less entry render an em dash, not a
+  // permanent "Date range pending" label.
+  assert.doesNotMatch(page, /Date range pending/);
+});

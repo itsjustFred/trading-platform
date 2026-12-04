@@ -31,6 +31,7 @@ value: True"``), the shape ``risk.live`` already raised.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
@@ -114,3 +115,154 @@ def resolve_signal_level(
             continue
         return SignalLevel(_parse_present_level(key, value), key)
     return SignalLevel(None, None)
+
+
+# ── unknown SL/TP-shaped keys (N08) ──────────────────────────────────────────
+#
+# The allowlist above is closed: a publisher that spells a level ``sl``,
+# ``stopLoss`` or ``take_profit_price`` gets NO level resolved. The entry
+# does not go out "with no bracket": a missing stop is replaced by the
+# engine's fallback stop (``fallback_stop_pct`` of the entry, 2% by default),
+# so sizing and risk run on a distance the publisher never asked for, a
+# missing TP is refused by the SL/TP guard unless the unbounded policy is
+# set, and a second spelling beside an allowlisted key is ignored entirely.
+# The maintainer decided on 2026-12-02 that such an entry is refused and the
+# operator alerted. :func:`unknown_level_keys` is the single matcher that
+# decides which metadata keys count as "SL/TP-shaped but not allowlisted".
+
+#: Level phrases of the normalised key space: a match requires the phrase to
+#: be delimited by ``_`` or the string boundary, so ``slippage`` never
+#: matches ``sl``. ``stop`` alone covers ``stop_loss``, ``stop_price`` and
+#: ``stop_loss_price``; the compound spellings are listed for the fused
+#: forms (``stoploss``, ``takeprofit``) a camelCase or underscore split
+#: cannot produce. A phrase may carry a digit suffix — ``tp1``, ``tp2``,
+#: ``sl1``, ``tp2_price``, ``take_profit1`` — because numbered levels are the
+#: most common publisher format and the resolver reads none of them. Plain
+#: ``target`` is deliberately NOT a phrase (too generic: ``exit_target_*``,
+#: ``target`` itself stay silent), but ``target`` followed by digits is —
+#: ``target1``, ``target2`` — via the second alternative, which also takes
+#: the ``target_1`` underscore spelling.
+_LEVEL_PHRASE_RE: Final = re.compile(
+    r"(?:^|_)(?:sl|tp|stop|stoploss|stop_loss|take_profit|takeprofit|"
+    r"profit_target|price_target|target_price)\d*(?:_|$)"
+    r"|(?:^|_)target_?\d+(?:_|$)"
+)
+
+#: camelCase / PascalCase word boundaries, split BEFORE lowercasing so
+#: ``stopLoss`` normalises to ``stop_loss`` and ``SLPrice`` to ``sl_price``.
+_CAMEL_BOUNDARY_RE: Final = re.compile(
+    r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
+)
+
+#: Exact raw spellings of level-shaped metadata keys that are NOT bracket
+#: levels: the keys the repo itself stamps or reads — the internal strategy
+#: runner's sizing/provenance/policy fields (``sizing_*``,
+#: ``internal_stop_source``, ``fallback_stop_allowed``, ``stop_source``,
+#: ``stop_distance``, ``take_profit_policy``, ``trailing_sl_config``,
+#: ``sl_multiplier``, ``enforce_stop_direction``,
+#: ``entry_deviation_sl_fraction`` and its ``max_`` form) — plus the ramjet
+#: archive keys ``tp1_price``/``tp1_exit_percent``, which feed replay only
+#: and never reach the live gate. Matching is on the RAW spelling, exactly
+#: like the allowlist: ``Stop_Source`` is not this key and is still refused.
+#: The ``REPO_SIGNAL_METADATA_KEYS`` pin in the tests keeps this set honest.
+_NON_LEVEL_METADATA_KEYS: Final[frozenset[str]] = frozenset({
+    "enforce_stop_direction",
+    "entry_deviation_sl_fraction",
+    "fallback_stop_allowed",
+    "internal_stop_source",
+    "max_entry_deviation_sl_fraction",
+    "sizing_sl",
+    "sizing_sl_price",
+    "sizing_stop",
+    "sl_multiplier",
+    "stop_distance",
+    "stop_source",
+    "take_profit_policy",
+    "trailing_sl_config",
+    "tp1_exit_percent",
+    "tp1_price",
+})
+
+
+def _normalise_level_key(key: str) -> str:
+    """Normalise a metadata key for level-shape matching.
+
+    camelCase boundaries become ``_`` first (``stopLoss`` -> ``stop_Loss``),
+    then every run of non-alphanumerics becomes a single ``_`` (``stop-loss``
+    and ``stop loss`` -> ``stop_loss``), then lowercase. The result is the
+    token space :data:`_LEVEL_PHRASE_RE` speaks.
+    """
+    spaced = _CAMEL_BOUNDARY_RE.sub("_", key.strip())
+    return re.sub(r"_+", "_", re.sub(r"[^0-9A-Za-z]+", "_", spaced)).strip("_").lower()
+
+
+def _is_level_shaped_key(key: str) -> bool:
+    """Whether a RAW metadata key is SL/TP-shaped but not allowlisted.
+
+    Both exemptions are exact raw spellings: ``stop_loss`` is the canonical
+    key the resolver reads, while ``Stop_Loss``, ``stop-loss`` and
+    ``stopLoss`` normalise to the same shape but are spellings the resolver
+    never reads — they are exactly what this check exists to refuse. The
+    ``_NON_LEVEL_METADATA_KEYS`` entries are the repo's own non-level keys;
+    a differently-cased or re-punctuated spelling of one is NOT exempt.
+    """
+    if key in SL_METADATA_KEYS or key in TP_METADATA_KEYS:
+        return False
+    if key in _NON_LEVEL_METADATA_KEYS:
+        return False
+    normalised = _normalise_level_key(key)
+    return bool(normalised) and bool(_LEVEL_PHRASE_RE.search(normalised))
+
+
+def unknown_level_keys(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The SL/TP-shaped metadata keys that are NOT in the alias allowlist.
+
+    Signal metadata is an untrusted publisher payload, and the resolver only
+    ever reads :data:`SL_METADATA_KEYS` / :data:`TP_METADATA_KEYS` verbatim.
+    Any other SL/TP-shaped spelling is silently ignored — the publisher's
+    level never reaches sizing or the broker order (a missing stop falls
+    back to ``fallback_stop_pct`` of the entry, a missing TP is refused by
+    the SL/TP guard, and a second spelling beside an allowlisted key is
+    dropped) — so the live entry gate refuses such entries (maintainer
+    decision 2026-12-02, improvement run N08).
+
+    A key counts as SL/TP-shaped when, after normalising ``-`` and camelCase
+    to ``_`` and lowercasing, it contains a level phrase
+    (:data:`_LEVEL_PHRASE_RE`, optional digit suffix included) — unless it
+    is one of the exact raw spellings in :data:`_NON_LEVEL_METADATA_KEYS`.
+    Only TOP-LEVEL keys are examined — a nested mapping is a value, not a
+    key.
+
+    Returns the offending raw keys, sorted, so the refusal reason and the
+    operator alert name exactly what the publisher sent. ``None``/empty
+    metadata returns ``()``.
+    """
+    if not metadata:
+        return ()
+    return tuple(
+        sorted(
+            key
+            for key in metadata
+            if isinstance(key, str) and _is_level_shaped_key(key)
+        )
+    )
+
+
+class UnknownSignalLevelKeysError(ValueError):
+    """An entry carried SL/TP-shaped metadata keys outside the allowlist.
+
+    Raised by the live entry gate (``live_runner.entry_gate``) before any
+    broker read; the daemon records it like every other pre-submission
+    refusal (stage ``prepare``) and the operator sees the ERROR log line the
+    gate wrote. ``keys`` carries the raw offending spellings so callers can
+    report them without re-parsing the message.
+    """
+
+    def __init__(self, keys: Sequence[str]) -> None:
+        self.keys: tuple[str, ...] = tuple(keys)
+        super().__init__(
+            "signal metadata carries SL/TP-shaped keys outside the alias "
+            f"allowlist: {', '.join(repr(key) for key in self.keys)}; only "
+            f"{', '.join(SL_METADATA_KEYS)} / {', '.join(TP_METADATA_KEYS)} "
+            "are read"
+        )

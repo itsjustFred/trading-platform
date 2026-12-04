@@ -168,6 +168,22 @@ drift apart:
   error; a malformed TP (non-numeric, boolean, non-finite, `<= 0`) is refused. Submission
   rule C1 stands: without a TP only with an explicit
   `take_profit_policy="unbounded_exit_on_opposite_signal"`.
+- **Unknown spellings are refused, not ignored** (N08, maintainer decision
+  2026-12-02): any other SL/TP-shaped metadata key — `sl`, `stopLoss`,
+  `take_profit_price`, `tp2`, `target1`, ... — is silently ignored by the
+  resolver: the publisher's level never reaches sizing or the broker order,
+  a missing stop would be replaced by the `fallback_stop_pct` (2%) fallback
+  so sizing and risk run on the wrong distance, a missing TP would be
+  refused by the SL/TP guard anyway, and a second spelling beside an
+  allowlisted key is dropped. The entry gate therefore refuses the entry
+  before any broker read
+  (`risk/signal_levels.py::unknown_level_keys`, invoked by
+  `live_runner/entry_gate.py::_step_unknown_level_keys`), logs an ERROR
+  alert naming the account, signal id and offending keys, and records the
+  refusal at stage `prepare`. Only TOP-LEVEL metadata keys are checked — a
+  level-shaped key nested inside a mapping value (e.g.
+  `{"bracket": {"sl": ...}}`) is not seen. Exits are never refused by this
+  check.
 
 ## Entry Deviation Gate (#125)
 
@@ -464,7 +480,12 @@ marker under the account order lock and then `_order_book_lock`; a terminal
 trade update of the exit order on the stream raises an ERROR alert only and
 never places orders (maintainer decision 2026-11-22 - the stream replay raced
 the exit path's own cancel/submit/re-place), and the marker is also cleared
-right after the re-place when the exit order is already fully filled.
+right after the re-place when the exit order is already fully filled. Marker
+clears are never blind (#362): a flat read clears only while none of the
+marker-owned orders still work, and the immediate clear after a full fill
+re-checks position and open orders first - the position must still match the
+planned remainder AND the working protection must cover it, so a fill landing
+between the read and the clear still finds the marker and replay resolves it.
 
 Refused before persistence in addition (ValueError, no signal row, no order): SL/TP on the
 wrong side of the entry, SL/TP within one tick of the entry, a missing/invalid SL/TP level,

@@ -38,6 +38,7 @@ from live_runner.kill_switch import KillSwitchMode, KillSwitchState
 from live_runner.signal_archive import SignalDecisionRecorder
 from risk import TradeSignal
 from shared.models import LiveDeploymentConfig, LiveSignal
+from tests.helpers.adapter import FakeLiveAdapter
 
 
 def _deployment(
@@ -116,7 +117,7 @@ class _FakeDecision:
         self.records.append(("unknown", reason))
 
 
-class _BlockingAdapter:
+class _BlockingAdapter(FakeLiveAdapter):
     """Adapter double that records broker reads and submits and can park.
 
     ``submit_order`` waits on ``release`` so a test can prove what the second

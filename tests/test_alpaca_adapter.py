@@ -1244,13 +1244,17 @@ def test_a_held_stop_leg_the_broker_will_not_cancel_keeps_the_position_protected
     assert client.submitted == []
 
 
-def test_a_held_leg_left_working_is_reported_as_still_working() -> None:
+def test_a_held_leg_left_working_is_reported_as_still_working(
+    monkeypatch,
+) -> None:
     """The re-read must see the leg: a pending_cancel bracket leg still rests.
 
     ``cancel_settles=False`` reproduces the window where the broker accepted the
-    cancels and keeps listing the legs. The flatten reports them - fail closed and
-    retried - instead of closing a position it did not disarm.
+    cancels and keeps listing the legs past the bounded verify window. The
+    flatten reports them - fail closed and retried - instead of closing a
+    position it did not disarm.
     """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _BracketPositionClient(
         positions=[_FakePosition("AAPL", 10.0)], cancel_settles=False
     )
@@ -1269,7 +1273,9 @@ def test_a_held_leg_left_working_is_reported_as_still_working() -> None:
     assert client.submitted == []
 
 
-def test_a_symbol_less_leg_left_working_is_reported_as_still_working() -> None:
+def test_a_symbol_less_leg_left_working_is_reported_as_still_working(
+    monkeypatch,
+) -> None:
     """The re-read places the leg the same way the cancel list did.
 
     A pending_cancel leg that carries no symbol of its own is still on this
@@ -1278,6 +1284,7 @@ def test_a_symbol_less_leg_left_working_is_reported_as_still_working() -> None:
     refused by the broker for the quantity the leg reserves, after the position's
     own stop had already been cancelled.
     """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _BracketPositionClient(
         positions=[_FakePosition("AAPL", 10.0)], cancel_settles=False
     )
@@ -1290,6 +1297,111 @@ def test_a_symbol_less_leg_left_working_is_reported_as_still_working() -> None:
     assert problem.startswith("AAPL:orders-still-working:")
     assert "sl-leg" in problem
     assert client.close_calls == []
+
+
+class _LateSettlingBracketClient(_BracketPositionClient):
+    """An accepted bracket cancel stays listed for N working-book reads (#569).
+
+    Paper 2026-12-03 (#322): an accepted cancel stays listed as ``new`` for
+    ~0.5-1.0 s, so the verify re-read that ran once, immediately after the
+    cancels, still saw the legs and refused every bracket flatten.
+    ``settle_after_reads`` counts the ``get_orders`` calls made after the
+    first cancel - each verify re-read lists the book more than once (the
+    open listing and the held-leg lookup), so the count is broker reads, not
+    polls. The orders read ``pending_cancel`` until the count passes it,
+    then ``canceled``; ``None`` never settles.
+    """
+
+    def __init__(
+        self, *args: Any, settle_after_reads: int | None = 4, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, cancel_settles=False, **kwargs)
+        self._settle_after_reads = settle_after_reads
+        self._post_cancel_reads = 0
+        self._cancel_seen = False
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        self._cancel_seen = True
+        super().cancel_order_by_id(order_id)
+
+    def get_orders(self, filter=None):  # noqa: A002 - mirrors alpaca-py
+        if (
+            self._cancel_seen
+            and self._settle_after_reads is not None
+            and self._post_cancel_reads >= self._settle_after_reads
+        ):
+            for resting_order in (*self.orders, *self.parent.legs):
+                if _status_text(resting_order) == "pending_cancel":
+                    resting_order.status = "canceled"
+        if self._cancel_seen:
+            self._post_cancel_reads += 1
+        return super().get_orders(filter)
+
+
+def test_flatten_succeeds_when_the_cancel_settles_inside_the_verify_window(
+    monkeypatch,
+) -> None:
+    """The verify re-read waits out Alpaca's async cancel before giving up.
+
+    Paper 2026-12-03 (#322): an accepted cancel stays listed for ~0.5-1.0 s,
+    so the single immediate re-read refused every bracket flatten with
+    ``orders-still-working`` and restored a stop instead of closing. A cancel
+    that settles inside the bounded window must let the flatten close.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LateSettlingBracketClient(
+        positions=[_FakePosition("AAPL", 10.0)], settle_after_reads=4
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
+    assert client.cancelled == ["tp-leg", "sl-leg"]
+    assert client.close_calls == ["AAPL"]
+    assert client.positions == []
+    assert client.submitted == []
+
+
+def test_flatten_abandons_when_the_cancel_stays_listed_past_the_verify_window(
+    monkeypatch,
+) -> None:
+    """The window is bounded: a cancel that never settles still refuses.
+
+    Same fail-closed outcome as before the fix - ``orders-still-working``,
+    no close attempted, and the still-working leg keeps protecting the
+    position so no second stop is placed.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LateSettlingBracketClient(
+        positions=[_FakePosition("AAPL", 10.0)], settle_after_reads=None
+    )
+
+    outcome = asyncio.run(_adapter(client).close_all_positions())
+
+    assert outcome.complete is False
+    (problem,) = outcome.failed
+    assert problem.startswith("AAPL:orders-still-working:")
+    assert client.close_calls == []
+    assert client.submitted == []
+
+
+def test_the_orphan_sweep_waits_out_a_slow_cancel_before_reporting_it(
+    monkeypatch,
+) -> None:
+    """The orphan sweep's verify has the same ~0.5-1.0 s paper window (#569).
+
+    Its cancels are verified by the same kind of re-read, so a cancel that
+    settles inside the bounded window is not reported ``still-working`` and
+    the sweep completes.
+    """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
+    client = _LateSettlingBracketClient(positions=[], settle_after_reads=4)
+
+    outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
+
+    assert outcome.complete is True
+    assert outcome.failed == ()
 
 
 def test_a_refused_cancel_is_not_excused_for_an_order_that_filled() -> None:
@@ -1599,14 +1711,16 @@ def test_flatten_refuses_a_full_held_leg_page() -> None:
         asyncio.run(_adapter(client).close_all_positions())
 
 
-def test_the_orphan_sweep_verifies_the_cancels_it_sent() -> None:
+def test_the_orphan_sweep_verifies_the_cancels_it_sent(monkeypatch) -> None:
     """An accepted cancel is not a removed leg, and the sweep has to check.
 
     Alpaca keeps a cancel it accepted listed as ``pending_cancel`` until it settles,
     and a leg that is still listed can still fill. The daemon gates the STOPPED stamp
     on this sweep being complete, so a sweep that counted the acknowledgement as done
     would let a deployment be stamped stopped over a leg that can open a short.
+    ``cancel_settles=False`` keeps the legs listed past the bounded verify window.
     """
+    monkeypatch.setattr(alpaca_module, "_CANCEL_VERIFY_INTERVAL_SECONDS", 0.001)
     client = _BracketPositionClient(positions=[], cancel_settles=False)
 
     outcome = asyncio.run(_adapter(client).cancel_orphaned_protections())
@@ -1619,13 +1733,15 @@ def test_the_orphan_sweep_verifies_the_cancels_it_sent() -> None:
     assert outcome.completed == 2, "the broker did accept both cancels"
     # The held leg is only visible under its filled parent, so the verification
     # cannot be an open-orders re-read: it has to be the whole working book.
+    # The bounded verify re-reads it, so there is one ``status=all`` listing
+    # before the cancels plus one per verify poll.
     verified_with = [
         request
         for request in client.order_filters
         if str(getattr(getattr(request, "status", None), "value", "open")).lower()
         == "all"
     ]
-    assert len(verified_with) == 2
+    assert len(verified_with) > 2
     assert verified_with[-1].nested is True
 
 
@@ -6059,7 +6175,7 @@ def test_marker_survives_when_re_read_shows_a_short_fill(monkeypatch) -> None:
     adapter = _adapter(client)
     cleared = _patch_marker_clears(monkeypatch)
     order = client.orders[0]
-    plan = {"symbol": "AAPL", "exit_qty": 4.0}
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0}
 
     asyncio.run(
         adapter._maybe_clear_exit_marker_on_full_fill(
@@ -6096,7 +6212,7 @@ def test_marker_survives_when_re_read_shows_a_working_order(monkeypatch) -> None
     adapter = _adapter(client)
     cleared = _patch_marker_clears(monkeypatch)
     order = client.orders[0]
-    plan = {"symbol": "AAPL", "exit_qty": 4.0}
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0}
 
     async def _no_sleep(_seconds: float) -> None:
         return None
@@ -6129,7 +6245,7 @@ def test_marker_clears_when_re_read_shows_terminal_full_fill(monkeypatch) -> Non
     adapter = _adapter(client)
     cleared = _patch_marker_clears(monkeypatch)
     order = client.orders[0]
-    plan = {"symbol": "AAPL", "exit_qty": 4.0}
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0}
 
     asyncio.run(
         adapter._maybe_clear_exit_marker_on_full_fill(
@@ -6138,6 +6254,56 @@ def test_marker_clears_when_re_read_shows_terminal_full_fill(monkeypatch) -> Non
     )
 
     assert cleared == ["sig-1"]
+
+
+def test_marker_survives_when_flat_book_still_has_a_working_order(
+    monkeypatch,
+) -> None:
+    """A full exit does not spend the marker over a working book (#367 review).
+
+    The plan is the real full-exit shape (``reprotect_qty`` 0.0) and the
+    re-read proves a terminal full fill on a flat book - but a reducing-side
+    order still works on the symbol. A full-exit plan accounts for no
+    protection, so that order is not the plan's to ignore: if it fires it
+    opens the opposite position with the marker already spent. The replay
+    path keeps the marker in exactly this state, so the immediate clear
+    must too.
+    """
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="exit-full",
+                symbol="AAPL",
+                side="sell",
+                order_type="market",
+                qty=4.0,
+                status="filled",
+                filled_qty=4.0,
+            ),
+            _FakeOrder(
+                id="stray-sell",
+                symbol="AAPL",
+                side="sell",
+                order_type="limit",
+                qty=4.0,
+                limit_price=195.0,
+                status="new",
+            ),
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    cleared = _patch_marker_clears(monkeypatch)
+    order = client.orders[0]
+    plan = {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0}
+
+    asyncio.run(
+        adapter._maybe_clear_exit_marker_on_full_fill(
+            client, order, plan, signal_id="sig-1"
+        )
+    )
+
+    assert cleared == []
 
 
 # ─── #350 bundle-82 finish: in-flight guards, crypto key, scan bound ────
@@ -6708,7 +6874,7 @@ def test_marker_clear_retries_the_exit_read_until_terminal(monkeypatch) -> None:
         adapter._maybe_clear_exit_marker_on_full_fill(
             client,
             _reread_order("new"),
-            {"symbol": "AAPL", "exit_qty": 4.0},
+            {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0},
             signal_id="sig-1",
             sleep=_sleep,
         )
@@ -6745,7 +6911,7 @@ def test_marker_stays_when_the_exit_never_reads_terminal(monkeypatch) -> None:
         adapter._maybe_clear_exit_marker_on_full_fill(
             client,
             _reread_order("new"),
-            {"symbol": "AAPL", "exit_qty": 4.0},
+            {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0},
             signal_id="sig-1",
             sleep=_sleep,
         )
@@ -6781,7 +6947,7 @@ def test_marker_stays_and_stops_reading_when_the_re_read_fails(
         adapter._maybe_clear_exit_marker_on_full_fill(
             client,
             _reread_order("new"),
-            {"symbol": "AAPL", "exit_qty": 4.0},
+            {"symbol": "AAPL", "side": "sell", "exit_qty": 4.0, "reprotect_qty": 0.0},
             signal_id="sig-1",
             sleep=_sleep,
         )
@@ -6790,6 +6956,58 @@ def test_marker_stays_and_stops_reading_when_the_re_read_fails(
     assert cleared == []
     assert reads == ["exit-1"]
     assert sleeps == []
+
+
+def test_a_failed_clear_check_keeps_the_marker_and_still_returns_the_order(
+    monkeypatch, caplog
+) -> None:
+    """The clear-check listing raising must not fail a filled exit's submit.
+
+    ``_exit_marker_clear_is_safe`` runs inside ``_submit_exit_releasing_protection``
+    AFTER the exit order was submitted and the remainder re-protected: an
+    exception escaping there would surface a filled exit as a failed submit to
+    the daemon. The ``except`` keeps the marker (the connect replay re-verifies)
+    and logs a WARNING; ``submit_order`` still returns the order (#367 review).
+    """
+    client = _FakeTradingClient(
+        orders=_filled_bracket(),
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+    captured: list[LiveSignal] = []
+    _patched_signal_store(monkeypatch, captured)
+    cleared = _patch_marker_clears(monkeypatch)
+    # The listings before the exit submit must keep working; only the
+    # clear-check listing - the first get_orders after the market exit was
+    # accepted - fails.
+    exploding = {"on": False}
+    real_get_orders = client.get_orders
+    real_submit = client.submit_order
+
+    def _get_orders(filter=None):  # noqa: A002 - mirrors alpaca-py
+        if exploding["on"]:
+            raise RuntimeError("503 listing orders")
+        return real_get_orders(filter)
+
+    def _submit(order_data):
+        result = real_submit(order_data)
+        if _type_text(order_data) == "market":
+            exploding["on"] = True
+        return result
+
+    client.get_orders = _get_orders  # type: ignore[method-assign]
+    client.submit_order = _submit  # type: ignore[method-assign]
+
+    with caplog.at_level("WARNING"):
+        broker_order_id = asyncio.run(adapter.submit_order(_exit_signal_full(), qty=10.0))
+
+    assert broker_order_id
+    assert cleared == []
+    assert any(
+        record.levelname == "WARNING"
+        and "exit marker clear check failed" in record.message
+        for record in caplog.records
+    )
 
 
 # ─── #350 bundle-84 review: crypto flatten attribution through the real path ──
@@ -6937,3 +7155,560 @@ def test_restored_stop_is_gtc() -> None:
     ]
     assert len(restored) == 1
     assert _tif_text(restored[0]) == "gtc"
+
+
+# ─── #362: position reads are reconciled against the working book ──────────
+
+
+def _flat_marker_row(**overrides) -> dict:
+    return _reprotect_row(
+        {"side": "sell", "stop_price": 190.0, "take_profit_price": 210.0},
+        broker_order_id="exit-1",
+        **overrides,
+    )
+
+
+def test_flat_marker_is_cleared_despite_an_unrelated_working_entry(
+    monkeypatch,
+) -> None:
+    """An unrelated order on the symbol does not keep a flat marker alive.
+
+    The position reads flat and the marker's own exit order is done, but a
+    *different* signal's entry still works. The old "any order on the
+    symbol" rule kept the stale marker pending; when that entry later
+    filled, recovery could re-place the OLD marker's stop/TP on the NEW
+    position. Only orders belonging to the marker itself keep it now
+    (#367 review).
+    """
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="entry-new",
+                symbol="AAPL",
+                side="buy",
+                order_type="limit",
+                qty=5.0,
+                limit_price=195.0,
+                status="new",
+                client_order_id=str(uuid4()),
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    _patch_pending_reprotections(monkeypatch, [_flat_marker_row()])
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert client.submitted == []
+    assert cleared == ["sig-1"]
+
+
+def test_flat_marker_is_cleared_once_the_book_is_quiet(monkeypatch) -> None:
+    """Flat position AND no working order on the symbol: the marker is spent."""
+    client = _FakeTradingClient(orders=[], positions=[])
+    adapter = _adapter(client)
+    _patch_pending_reprotections(monkeypatch, [_flat_marker_row()])
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert cleared == ["sig-1"]
+
+
+def test_full_fill_marker_is_kept_while_an_entry_can_still_fill(
+    monkeypatch,
+) -> None:
+    """The exit filled terminal+full, but a working entry can still grow
+    the position: the marker is the only record of the remainder's
+    protection, so it stays pending (#362)."""
+    client = _FakeTradingClient(
+        orders=[
+            *_filled_bracket(),
+            _FakeOrder(
+                id="entry-1",
+                symbol="AAPL",
+                side="buy",
+                order_type="limit",
+                qty=5.0,
+                limit_price=195.0,
+                status="new",
+            ),
+        ],
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+    _patched_signal_store(monkeypatch, [])
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter.submit_order(_partial_signal(4.0), qty=4.0))
+
+    # The exit and the re-place went through; only the marker spend is held.
+    assert client.positions[0].qty == pytest.approx(6.0)
+    assert cleared == []
+
+
+def test_full_fill_marker_is_kept_when_the_position_outgrew_the_plan(
+    monkeypatch,
+) -> None:
+    """A fill already landed: the position no longer matches the planned
+    remainder, so terminal+full on the exit order is not enough to spend
+    the marker (#362)."""
+    client = _FakeTradingClient(
+        orders=_filled_bracket(),
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+    _patched_signal_store(monkeypatch, [])
+    cleared = _patch_marker_clears(monkeypatch)
+    calls = {"n": 0}
+
+    async def _qty(symbol: str) -> float | None:
+        calls["n"] += 1
+        # Plan and the in-lock release check see 10; the marker-clear
+        # re-read sees the position an entry fill already grew to 16.
+        return 10.0 if calls["n"] <= 2 else 16.0
+
+    monkeypatch.setattr(adapter, "_symbol_position_qty", _qty)
+
+    asyncio.run(adapter.submit_order(_partial_signal(4.0), qty=4.0))
+
+    assert cleared == []
+
+
+def test_full_fill_marker_is_cleared_when_position_and_book_settle(
+    monkeypatch,
+) -> None:
+    """Terminal+full exit, remainder matches the plan, book quiet: spent."""
+    client = _FakeTradingClient(
+        orders=_filled_bracket(),
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+    _patched_signal_store(monkeypatch, [])
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter.submit_order(_partial_signal(4.0), qty=4.0))
+
+    assert len(cleared) == 1
+
+
+# ─── bundle-40 review: tighten the #362 marker-clear checks ────────────────
+
+
+def test_clear_check_reads_the_book_before_the_position(monkeypatch) -> None:
+    """A fill landing during the book listing must be seen by the position read.
+
+    The old order - position first, listings after - let an entry fill and
+    vanish from the book between the two reads: the stale position still
+    matched the plan and the marker was spent over a grown position. The
+    listings now run first and the position is re-read last, so the fill is
+    reflected in ``current`` and the marker stays (#367 review).
+    """
+    entry = _FakeOrder(
+        id="entry-1",
+        symbol="AAPL",
+        side="buy",
+        order_type="limit",
+        qty=5.0,
+        limit_price=195.0,
+        status="new",
+    )
+    position = _FakePosition("AAPL", 6.0)
+    client = _FakeTradingClient(orders=[entry], positions=[position])
+    calls: list[str] = []
+    original_get_orders = client.get_orders
+
+    def _get_orders(filter=None):  # noqa: A002 - mirrors alpaca-py
+        calls.append("orders")
+        # The working entry fills and leaves the book during the listing.
+        client.orders = [order for order in client.orders if order is not entry]
+        position.qty = 11.0
+        return original_get_orders(filter)
+
+    def _get_positions():
+        calls.append("positions")
+        return list(client.positions)
+
+    client.get_orders = _get_orders  # type: ignore[method-assign]
+    client.get_all_positions = _get_positions  # type: ignore[method-assign]
+    adapter = _adapter(client)
+    plan = {"symbol": "AAPL", "side": "sell", "reprotect_qty": 6.0}
+
+    safe = asyncio.run(adapter._exit_marker_clear_is_safe(client, plan))
+
+    assert safe is False
+    assert calls.index("orders") < calls.index("positions")
+
+
+def test_flat_marker_is_kept_while_its_own_exit_order_works(monkeypatch) -> None:
+    """The marker's own exit order still working keeps the marker pending."""
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="exit-1",
+                symbol="AAPL",
+                side="sell",
+                order_type="limit",
+                qty=10.0,
+                limit_price=200.0,
+                status="new",
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    _patch_pending_reprotections(monkeypatch, [_flat_marker_row()])
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert cleared == []
+
+
+def test_flat_marker_is_kept_while_its_recorded_protection_works(
+    monkeypatch,
+) -> None:
+    """Protection the marker itself recorded still working keeps it pending.
+
+    A reduce-side order firing on a flat book opens the opposite position,
+    so marker-owned protection is exactly the case the flat check exists for.
+    """
+    marker = {
+        "side": "sell",
+        "stop_price": 190.0,
+        "take_profit_price": 210.0,
+        "entry_signal_id": "entry-1",
+        "protection": [
+            {"order_id": "prot-1", "cancel_ids": ["prot-1"], "qty": 6.0}
+        ],
+    }
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="prot-1",
+                symbol="AAPL",
+                side="sell",
+                order_type="stop",
+                qty=6.0,
+                stop_price=190.0,
+                status="new",
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    _patch_pending_reprotections(
+        monkeypatch, [_reprotect_row(marker, broker_order_id="exit-1")]
+    )
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert cleared == []
+
+
+def test_flat_branch_reads_the_book_before_the_position(monkeypatch) -> None:
+    """The flat branch lists the book BEFORE reading the position (#367 review).
+
+    A marker-owned order that fills during the listing reopens the position:
+    read position-first, the stale flat answer spends the marker over a live
+    position; listed first, the position read sees the reopen and the marker
+    stays for the re-protection path.
+    """
+    exit_order = _FakeOrder(
+        id="exit-1",
+        symbol="AAPL",
+        side="sell",
+        order_type="limit",
+        qty=10.0,
+        limit_price=200.0,
+        status="new",
+    )
+    client = _FakeTradingClient(orders=[exit_order], positions=[])
+    calls: list[str] = []
+    original_get_orders = client.get_orders
+    fired = {"done": False}
+
+    def _get_orders(filter=None):  # noqa: A002 - mirrors alpaca-py
+        calls.append("orders")
+        if not fired["done"]:
+            fired["done"] = True
+            # The marker-owned exit fills mid-listing and reopens the position.
+            client.orders = [
+                order for order in client.orders if order is not exit_order
+            ]
+            client.positions.append(_FakePosition("AAPL", 6.0))
+        return original_get_orders(filter)
+
+    def _get_positions():
+        calls.append("positions")
+        return list(client.positions)
+
+    client.get_orders = _get_orders  # type: ignore[method-assign]
+    client.get_all_positions = _get_positions  # type: ignore[method-assign]
+    adapter = _adapter(client)
+    _patch_pending_reprotections(monkeypatch, [_flat_marker_row()])
+    clears: list[tuple[str, str, str]] = []
+
+    async def _record_clear(signal_id: str, symbol: str, reason: str) -> None:
+        clears.append((signal_id, symbol, reason))
+
+    monkeypatch.setattr(
+        alpaca_module, "_clear_exit_reprotection_marker", _record_clear
+    )
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    # The marker is spent only AFTER protection is re-placed on the reopened
+    # position - never as "position flat" over a live position.
+    assert clears == [("sig-1", "AAPL", "recovery re-placed protection")]
+    assert client.submitted, "the reopened remainder must be re-protected"
+    assert calls.index("orders") < calls.index("positions")
+
+
+def _entry_marker(entry_id: str) -> dict:
+    return {
+        "side": "sell",
+        "stop_price": 190.0,
+        "take_profit_price": 210.0,
+        "entry_signal_id": entry_id,
+    }
+
+
+def test_flat_marker_is_kept_while_an_entry_signal_order_works(
+    monkeypatch,
+) -> None:
+    """``client_order_id == entry_signal_id`` is marker-owned (#367 review)."""
+    entry_id = str(uuid4())
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="entry-order-1",
+                symbol="AAPL",
+                side="buy",
+                order_type="limit",
+                qty=5.0,
+                limit_price=195.0,
+                status="new",
+                client_order_id=entry_id,
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    _patch_pending_reprotections(
+        monkeypatch,
+        [_reprotect_row(_entry_marker(entry_id), broker_order_id="exit-1")],
+    )
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert cleared == []
+
+
+def test_flat_marker_is_kept_while_a_verified_reprotect_order_works(
+    monkeypatch,
+) -> None:
+    """A ``{entry}-reprotect-{exit}`` client order id verified to the marker's
+    entry keeps the flat marker pending (#367 review)."""
+    entry_id = str(uuid4())
+    exit_id = str(uuid4())
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="reprotect-1",
+                symbol="AAPL",
+                side="sell",
+                order_type="stop",
+                qty=6.0,
+                stop_price=190.0,
+                status="new",
+                client_order_id=f"{entry_id}-reprotect-{exit_id}",
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    monkeypatch.setattr(alpaca_module, "get_live_signal_metadata", lambda _sid: {})
+    _patch_pending_reprotections(
+        monkeypatch,
+        [_reprotect_row(_entry_marker(entry_id), broker_order_id="exit-1")],
+    )
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert cleared == []
+
+
+def test_flat_marker_is_cleared_when_reprotect_verifies_to_another_entry(
+    monkeypatch,
+) -> None:
+    """A ``-reprotect`` id that verifies to a DIFFERENT entry is not this
+    marker's order: on a flat book with nothing else working the marker is
+    spent (#367 review)."""
+    entry_id = str(uuid4())
+    other_id = str(uuid4())
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="reprotect-1",
+                symbol="AAPL",
+                side="sell",
+                order_type="stop",
+                qty=6.0,
+                stop_price=190.0,
+                status="new",
+                client_order_id=f"{other_id}-reprotect-{uuid4()}",
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    monkeypatch.setattr(alpaca_module, "get_live_signal_metadata", lambda _sid: {})
+    _patch_pending_reprotections(
+        monkeypatch,
+        [_reprotect_row(_entry_marker(entry_id), broker_order_id="exit-1")],
+    )
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert cleared == ["sig-1"]
+
+
+def test_flat_marker_is_kept_while_a_bracket_leg_map_order_works(
+    monkeypatch,
+) -> None:
+    """An order id the learned bracket-leg map attributes to the marker's
+    entry keeps the flat marker pending (#367 review)."""
+    entry_id = str(uuid4())
+    client = _FakeTradingClient(
+        orders=[
+            _FakeOrder(
+                id="leg-mapped-1",
+                symbol="AAPL",
+                side="sell",
+                order_type="stop",
+                qty=6.0,
+                stop_price=190.0,
+                status="new",
+            )
+        ],
+        positions=[],
+    )
+    adapter = _adapter(client)
+    adapter._bracket_leg_order_id_to_signal_id["leg-mapped-1"] = entry_id
+    _patch_pending_reprotections(
+        monkeypatch,
+        [_reprotect_row(_entry_marker(entry_id), broker_order_id="exit-1")],
+    )
+    cleared = _patch_marker_clears(monkeypatch)
+
+    asyncio.run(adapter._recover_exit_reprotections())
+
+    assert cleared == []
+
+
+def test_full_fill_marker_requires_the_replacement_protection_to_exist(
+    monkeypatch,
+) -> None:
+    """An accepted-then-dropped OCO must not spend the marker.
+
+    ``_place_exit_protection`` returns True on submit without re-reading the
+    book; if the broker takes the request and the OCO never works, the
+    remainder is naked. The clear check now requires protection candidates
+    covering the remainder before spending the marker (#367 review).
+    """
+    client = _FakeTradingClient(
+        orders=_filled_bracket(),
+        positions=[_FakePosition("AAPL", 10.0)],
+    )
+    adapter = _adapter(client)
+    _patched_signal_store(monkeypatch, [])
+    cleared = _patch_marker_clears(monkeypatch)
+    original_submit = client.submit_order
+
+    def _submit_then_drop_oco(order_data):
+        result = original_submit(order_data)
+        if _class_text(order_data) == "oco":
+            # The broker accepted the OCO but it never reaches the book.
+            client.orders = [
+                order for order in client.orders if _class_text(order) != "oco"
+            ]
+        return result
+
+    client.submit_order = _submit_then_drop_oco  # type: ignore[method-assign]
+
+    asyncio.run(adapter.submit_order(_partial_signal(4.0), qty=4.0))
+
+    assert cleared == []
+
+
+def test_full_fill_marker_is_kept_when_coverage_is_below_the_remainder(
+    monkeypatch,
+) -> None:
+    """Protection covering less than the planned remainder keeps the marker."""
+    client = _FakeTradingClient(
+        orders=[_working_oco(qty=3.0)],
+        positions=[_FakePosition("AAPL", 6.0)],
+    )
+    adapter = _adapter(client)
+    plan = {"symbol": "AAPL", "side": "sell", "reprotect_qty": 6.0}
+
+    safe = asyncio.run(adapter._exit_marker_clear_is_safe(client, plan))
+
+    assert safe is False
+
+
+def test_full_fill_marker_is_cleared_when_coverage_matches_the_remainder(
+    monkeypatch,
+) -> None:
+    """Protection covering the planned remainder lets the marker be spent."""
+    client = _FakeTradingClient(
+        orders=[_working_oco(qty=6.0)],
+        positions=[_FakePosition("AAPL", 6.0)],
+    )
+    adapter = _adapter(client)
+    plan = {"symbol": "AAPL", "side": "sell", "reprotect_qty": 6.0}
+
+    safe = asyncio.run(adapter._exit_marker_clear_is_safe(client, plan))
+
+    assert safe is True
+
+
+def test_clear_check_full_exit_branch_requires_a_flat_position() -> None:
+    """A "full" exit plan (reprotect_qty 0) clears only on a flat book."""
+    plan = {"symbol": "AAPL", "side": "sell", "reprotect_qty": 0.0}
+
+    open_client = _FakeTradingClient(
+        orders=[], positions=[_FakePosition("AAPL", 5.0)]
+    )
+    flat_client = _FakeTradingClient(orders=[], positions=[])
+
+    assert asyncio.run(
+        _adapter(open_client)._exit_marker_clear_is_safe(open_client, plan)
+    ) is False
+    assert asyncio.run(
+        _adapter(flat_client)._exit_marker_clear_is_safe(flat_client, plan)
+    ) is True
+
+
+def test_clear_check_rejects_a_side_flip_and_an_unknown_side() -> None:
+    """The position must sit on the plan's side; an unknown side fails closed."""
+    flipped = _FakeTradingClient(
+        orders=[], positions=[_FakePosition("AAPL", -6.0)]
+    )
+    adapter = _adapter(flipped)
+    sell_plan = {"symbol": "AAPL", "side": "sell", "reprotect_qty": 6.0}
+    hold_plan = {"symbol": "AAPL", "side": "hold", "reprotect_qty": 6.0}
+
+    assert asyncio.run(
+        adapter._exit_marker_clear_is_safe(flipped, sell_plan)
+    ) is False
+    assert asyncio.run(
+        adapter._exit_marker_clear_is_safe(flipped, hold_plan)
+    ) is False

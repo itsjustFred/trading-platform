@@ -681,6 +681,20 @@ def test_base_adapter_default_used_margin_refuses_fail_closed():
         )
 
 
+def test_base_adapter_default_qty_step_leaves_conversion_to_the_adapter():
+    # ``exit_qty_step`` on the base default is "cannot say": the leverage
+    # clamp must not floor the quantity to a guessed step - it returns None
+    # and the adapter's own submit path does the conversion. Re-binding the
+    # real base method pins the contract the same way the used-margin test
+    # above does.
+    from live_runner.pre_submit_caps import _adapter_qty_step
+
+    class _BaseStep(_Broker):
+        exit_qty_step = BaseLiveAdapter.exit_qty_step
+
+    assert _adapter_qty_step(_BaseStep(), "EURUSD") is None
+
+
 # ── fail closed ───────────────────────────────────────────────────────────────
 
 

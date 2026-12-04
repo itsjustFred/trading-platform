@@ -36,7 +36,7 @@ for entry in (str(REPO), str(HERE)):
 import score_parity as sp  # noqa: E402
 
 from runner.engine import TradeEngine  # noqa: E402
-from runner.engines.base import BacktestConfig  # noqa: E402
+from runner.run_request import EngineRunRequest, build_backtest_config  # noqa: E402
 from shared.broker_clock import resolve_broker_clock  # noqa: E402
 
 DEFAULT_STRATEGY = (
@@ -110,6 +110,14 @@ def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
     ref_dir = args.references / folder
     csv_path = next(ref_dir.glob(csv_glob))
     frame = _load_feed(csv_path, clock)
+    # The run is only gross-of-slippage because ``spread_price_col`` prices the
+    # spread; a feed whose spread column is all zeros would audit a zero-cost
+    # run, so refuse instead of reporting parity numbers for it.
+    if not bool((frame["spread_price"] > 0).all()):
+        raise RuntimeError(
+            f"{key}: feed prices no spread (spread_price_col is all zero) — "
+            "refusing a zero-cost audit run"
+        )
     mod = _load_strategy(args.strategy_file)
     params = mod.STRATEGY_META["parameters"].copy()
     _inject_atr(mod, _logged_atr(ref_dir / log_name), int(params["atr_period"]))
@@ -118,22 +126,30 @@ def run_case(key: str, args) -> tuple[dict, pd.DataFrame]:
     def strategy_fn(df, _params):
         return mod.generate_signals(df, params)
 
-    config = BacktestConfig(
-        strategy_name="ivb-audit-window",
-        symbols=["T"],
-        timeframe="1m",
-        start_date=str(frame["timestamp"].min().date()),
-        end_date=str(frame["timestamp"].max().date()),
-        initial_capital=100_000.0,
-        risk_per_trade_pct=0.01,
-        max_leverage=100.0,
-        modeling_resolution="main_timeframe",
-        signal_exit_fill=args.signal_exit_fill,
-        parameters={
-            "fees": "zero",
-            "fixed_risk_amount": 500.0,
-            "spread_price_col": "spread_price",
-        },
+    config = build_backtest_config(
+        EngineRunRequest(
+            strategy_name="ivb-audit-window",
+            symbols=("T",),
+            timeframe="1m",
+            start_date=str(frame["timestamp"].min().date()),
+            end_date=str(frame["timestamp"].max().date()),
+            initial_capital=100_000.0,
+            risk_per_trade_pct=0.01,
+            max_leverage=100.0,
+            modeling_resolution="main_timeframe",
+            signal_exit_fill=args.signal_exit_fill,
+            parameters={
+                "fees": "zero",
+                "fixed_risk_amount": 500.0,
+                "spread_price_col": "spread_price",
+                # The audit feed's symbol ("T") has no asset class, so the
+                # auto slippage model refuses it; the spread itself is
+                # already priced through ``spread_price_col``, hence the
+                # zero-bps fallback — declare the model, don't pay twice.
+                "slippage": "spread",
+                "slippage_default_bps": 0.0,
+            },
+        )
     )
     result = TradeEngine(config, symbol="T").run(frame, strategy_fn)
 

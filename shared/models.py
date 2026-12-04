@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import re
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from datetime import datetime, timezone
@@ -32,8 +31,8 @@ from pydantic import (
     model_validator,
 )
 
+from shared import constants as _tf_constants
 from shared.atomic_io import write_text_atomically
-from shared.constants import STORE_TIMEFRAMES
 from shared.paths import PathContainmentError, safe_join
 from shared.trailing import (
     validate_live_deployment_trailing_override,
@@ -617,87 +616,18 @@ class Portfolio(BaseModel):
 
 # ─── Timeframe constants ────────────────────────────────────────────────────
 
-# Store timeframes whose bars have no fixed duration. Every execution-path
-# consumer reasons in fixed seconds — candle-close waits epoch-align bars,
-# staleness budgets, bar durations and embargoes are all constant-based —
-# so these are refused here until calendar-aware handling exists (#488).
-# Declared as a set so a future variable-duration timeframe (e.g. quarterly)
-# joins the exclusion by name, not by another hard-coded comparison.
-_VARIABLE_DURATION_TIMEFRAMES = frozenset({"mn1"})
-
-# Public spelling for execution-path modules that must refuse
-# variable-duration tokens BEFORE asking for a fixed bar length - e.g.
-# ``execution_timing.timeframe_seconds``, whose ``None`` means "no fixed
-# bar" and would otherwise read a monthly label as "no limit" (#488).
-VARIABLE_DURATION_TIMEFRAMES = _VARIABLE_DURATION_TIMEFRAMES
-
-# Fixed-duration store timeframes, enumerated explicitly: a future
-# variable-duration token must be named in ``_VARIABLE_DURATION_TIMEFRAMES``
-# — it cannot slip into the execution vocabulary merely by matching the
-# ``<n><unit>`` grammar (#488 pre-mortem).
-_FIXED_DURATION_TIMEFRAMES = frozenset(
-    {"tick", "s1", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"}
-)
-
-_UNCLASSIFIED_TIMEFRAMES = tuple(
-    tf
-    for tf in STORE_TIMEFRAMES
-    if tf not in _VARIABLE_DURATION_TIMEFRAMES
-    and tf not in _FIXED_DURATION_TIMEFRAMES
-)
-if _UNCLASSIFIED_TIMEFRAMES:
-    raise ValueError(
-        "store timeframes with no execution classification: "
-        f"{_UNCLASSIFIED_TIMEFRAMES}; add each to "
-        "_VARIABLE_DURATION_TIMEFRAMES or _FIXED_DURATION_TIMEFRAMES"
-    )
-
-# A token in BOTH classes is a misclassification, not an unclassified one —
-# e.g. ``mn1`` added to the fixed set would leak into ``VALID_TIMEFRAMES``
-# and give live paths a fabricated bar length (#488 pre-mortem).
-_MISCLASSIFIED_TIMEFRAMES = (
-    _VARIABLE_DURATION_TIMEFRAMES & _FIXED_DURATION_TIMEFRAMES
-)
-if _MISCLASSIFIED_TIMEFRAMES:
-    raise ValueError(
-        "timeframes classified as both fixed and variable duration: "
-        f"{sorted(_MISCLASSIFIED_TIMEFRAMES)}"
-    )
-
-# Every fixed-duration token must actually parse as a ``<n><unit>`` bar (or
-# be the ``tick``/``s1`` specials): a variable-duration label added to the
-# fixed set only — never to ``_VARIABLE_DURATION_TIMEFRAMES`` — fails here
-# instead of leaking a fabricated bar length into the execution vocabulary
-# (#488 pre-mortem).
-_FIXED_BAR_RE = re.compile(r"^\d+[smhdw]$")
-_BAD_FIXED_TOKENS = tuple(
-    tf
-    for tf in _FIXED_DURATION_TIMEFRAMES
-    if tf not in {"tick", "s1"} and _FIXED_BAR_RE.match(tf) is None
-)
-if _BAD_FIXED_TOKENS:
-    raise ValueError(
-        "fixed-duration timeframes that do not parse as bar lengths: "
-        f"{_BAD_FIXED_TOKENS}; classify them in "
-        "_VARIABLE_DURATION_TIMEFRAMES instead"
-    )
-
-# Execution vocabulary, deliberately narrower than the store's
-# ``shared.constants.STORE_TIMEFRAMES``: monthly data is downloadable and
-# analysable but refused on the execution paths. THIS is the import
+# The timeframe vocabulary is defined once in ``shared.constants`` and
+# re-exported here so execution-path modules keep importing
+# ``shared.models.VALID_TIMEFRAMES``: monthly data is downloadable and
+# analysable but refused on the execution paths. This is the import
 # execution-path code must use - ``shared.constants.STORE_TIMEFRAMES``
 # still contains the variable-duration tokens. Derived from the store set
-# so the two cannot silently drift; a test pins the exclusion.
-VALID_TIMEFRAMES = tuple(
-    tf
-    for tf in STORE_TIMEFRAMES
-    if tf not in _VARIABLE_DURATION_TIMEFRAMES
-)
-if set(VALID_TIMEFRAMES) & _VARIABLE_DURATION_TIMEFRAMES:
-    raise ValueError(
-        "variable-duration timeframes leaked into the execution "
-        f"vocabulary: {sorted(set(VALID_TIMEFRAMES) & _VARIABLE_DURATION_TIMEFRAMES)}"
-    )
+# so the two cannot silently drift; a test pins the exclusion (#514).
+STORE_TIMEFRAMES = _tf_constants.STORE_TIMEFRAMES
+VALID_TIMEFRAMES = _tf_constants.VALID_TIMEFRAMES
+VARIABLE_DURATION_TIMEFRAMES = _tf_constants.VARIABLE_DURATION_TIMEFRAMES
+_VARIABLE_DURATION_TIMEFRAMES = _tf_constants.VARIABLE_DURATION_TIMEFRAMES
+_FIXED_DURATION_TIMEFRAMES = _tf_constants.FIXED_DURATION_TIMEFRAMES
 
 VALID_DIRECTIONS = ("LONG", "SHORT")
 

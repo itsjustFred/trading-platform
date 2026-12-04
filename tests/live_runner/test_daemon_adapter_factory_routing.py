@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+import live_runner.alpaca_adapter as alpaca_adapter_module
 from live_runner import daemon
 from live_runner.alpaca_adapter import AlpacaLiveAdapter
 from live_runner.ctrader_adapter import CTraderLiveAdapter
@@ -200,7 +201,9 @@ def test_alpaca_a_failing_constructor_returns_no_adapter(caplog, monkeypatch) ->
     def _explode(**_: object) -> None:
         raise RuntimeError("bad credentials object")
 
-    monkeypatch.setattr(daemon, "AlpacaLiveAdapter", _explode)
+    # The adapter factory moved into ``live_runner.brokers.alpaca`` (G06), so
+    # the constructor it resolves at call time lives on the adapter module.
+    monkeypatch.setattr(alpaca_adapter_module, "AlpacaLiveAdapter", _explode)
 
     with caplog.at_level("WARNING"):
         adapter = daemon._create_adapter_for_account(
@@ -262,6 +265,9 @@ def test_ctrader_demo_mode_comes_from_the_credential_mapping(
         "the account row carries no demo flag of its own for cTrader: the "
         "mapping's CTRADER_DEMO is the only source"
     )
+    # One connect attempt only: the daemon's service recovery owns retries,
+    # a second attempt here would double-log into the broker account.
+    assert adapter.connect_max_attempts == 1
     # The broker account is the ctid; the local account id is kept alongside it
     # so the adapter can persist tokens for this row and no other.
     assert adapter.ctid_trader_account_id == 9_000_001

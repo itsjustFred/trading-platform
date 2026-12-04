@@ -66,6 +66,12 @@ KILL_SWITCH_SWEEP_INTERVAL_SECONDS = 30.0
 #: threshold constant is shared, the counters themselves are separate.
 PENDING_CANCEL_ESCALATION_PASSES = 6
 
+#: Escalation threshold for the scoped shared-account STOPPED sweep's blocked
+#: passes (#422): same ~1-minute cadence as ``PENDING_CANCEL_ESCALATION_PASSES``
+#: but a separate constant so the two escalation paths can diverge without
+#: touching each other.
+SCOPED_STOP_BLOCKED_ESCALATION_PASSES = 6
+
 
 class KillSwitchMode(Enum):
     """What a halt forbids, least restrictive first.
