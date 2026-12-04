@@ -12,8 +12,10 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from runner.engines.base import BacktestConfig
+from runner.engines.rules import BacktestRuleSet, BrokerVolumeRule
 from runner.run_request import (
     EngineRunRequest,
     build_backtest_config,
@@ -149,6 +151,87 @@ def test_request_parameters_are_copied_not_aliased():
     _, config = build_engine_run(_minimal_request(parameters=params))
     params["fast"] = 99
     assert config.parameters["fast"] == 5
+
+
+def test_rules_mapping_is_validated_into_the_config():
+    """#431: a plain ``rules`` mapping reaches ``BacktestConfig.rules`` as a
+    validated ``BacktestRuleSet`` — same coercion the spec path relies on."""
+    _, config = build_engine_run(
+        _minimal_request(
+            rules={
+                "broker_volume": {
+                    "mode": "refuse",
+                    "min_volume": 0.02,
+                    "volume_step": 0.01,
+                }
+            }
+        )
+    )
+    assert config.rules == BacktestRuleSet(
+        broker_volume=BrokerVolumeRule(
+            mode="refuse", min_volume=0.02, volume_step=0.01
+        )
+    )
+
+
+def test_rules_model_instance_passes_through_unchanged():
+    rules = BacktestRuleSet(broker_volume=BrokerVolumeRule(mode="round_up"))
+    _, config = build_engine_run(_minimal_request(rules=rules))
+    assert config.rules == rules
+
+
+def test_no_rules_is_the_legacy_default():
+    _, config = build_engine_run(_minimal_request())
+    assert config.rules is None
+
+
+def test_invalid_rules_mapping_is_rejected():
+    """A raw mapping is validated into ``BacktestRuleSet`` — unknown modes
+    and unknown rule names raise ``ValidationError``, never pass through."""
+    for bad in (
+        {"broker_volume": {"mode": "bogus"}},
+        {"unknown_rule": {}},
+        {"broker_volume": {"min_volume": -1}},
+    ):
+        request = _minimal_request(rules=bad)
+        with pytest.raises(ValidationError):
+            build_engine_run(request)
+
+
+def test_ruled_request_is_refused_on_an_engine_without_rule_support():
+    """#431 fail-closed: an engine that cannot apply ``rules`` (anything
+    but native today) must not silently size without the declared broker
+    grid — the shared builder raises instead."""
+    class _FrozenEngine:
+        name = "pynecore"
+
+    request = _minimal_request(rules={"broker_volume": {"mode": "refuse"}})
+    with pytest.raises(ValueError, match="does not apply backtest rules"):
+        build_backtest_config(request, engine=_FrozenEngine())  # type: ignore[arg-type]
+
+
+def test_configured_rule_the_engine_does_not_implement_is_refused():
+    """#431 fail-closed, per rule: ``supports_rules`` is coarse — an engine
+    that implements only some ``BacktestRuleSet`` fields must still refuse
+    a configured sibling it cannot apply, or the rule would be silently
+    ignored into wrong results."""
+
+    class _PartialEngine:
+        name = "native-ish"
+        supports_rules = True
+        supported_rule_names: frozenset[str] = frozenset()
+
+    request = _minimal_request(rules={"broker_volume": {"mode": "refuse"}})
+    with pytest.raises(ValueError, match="does not implement backtest rule"):
+        build_backtest_config(request, engine=_PartialEngine())  # type: ignore[arg-type]
+
+    # An empty rule set configures nothing and stays accepted.
+    config = build_backtest_config(
+        _minimal_request(rules={}),
+        engine=_PartialEngine(),  # type: ignore[arg-type]
+    )
+    assert config.rules is not None
+    assert config.rules.broker_volume is None
 
 
 # ─── scripts/ call sites migrated onto the builder (#556 part 2) ─────────────
