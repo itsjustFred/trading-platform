@@ -301,13 +301,15 @@ def test_pynecore_dependency_skip_fails_under_strict_mode(gate, monkeypatch):
     monkeypatch.setattr(gate.importlib.util, "find_spec", lambda _name: None)
     monkeypatch.setattr(gate, "FAIL_ON_MISSING_DATA", True)
     fixture = gate.skip_when_required_data_or_dependency_missing.__wrapped__
+    request = _pynecore_request()
     with pytest.raises(pytest.fail.Exception, match="pynecore"):
-        fixture(_pynecore_request())
+        fixture(request)
 
 
 def test_pynecore_dependency_skip_still_skips_when_lenient(gate, monkeypatch):
     monkeypatch.setattr(gate.importlib.util, "find_spec", lambda _name: None)
     monkeypatch.setattr(gate, "FAIL_ON_MISSING_DATA", False)
     fixture = gate.skip_when_required_data_or_dependency_missing.__wrapped__
+    request = _pynecore_request()
     with pytest.raises(pytest.skip.Exception, match="pynecore"):
-        fixture(_pynecore_request())
+        fixture(request)

@@ -73,18 +73,11 @@ SLICE_PINS_PATH = "tests/strategies/ohlcv_slice_pins.json"
 #: ``--timeframes`` runs can
 #: add M30/MN1/TICK/S1 files ad hoc, but the requirements contract is the
 #: weekly set: a pair outside it is reported uncovered rather than fetched
-#: on the chance the file happens to exist.
+#: on the chance the file happens to exist. The literal set is pinned by
+#: ``test_published_tokens_match_the_weekly_mirror_contract`` so a
+#: ``TIMEFRAMES`` edit fails the suite instead of silently reclassifying
+#: modules.
 _PUBLISHED_TOKENS = frozenset(convert.TIMEFRAMES)
-
-# The weekly mirror contract is a literal set, not "whatever TIMEFRAMES
-# happens to contain": a one-token edit there must fail here loudly instead
-# of silently reclassifying every module on that timeframe as fetchable.
-# An explicit raise, not ``assert``: ``python -O`` strips asserts.
-if _PUBLISHED_TOKENS != frozenset({"M1", "M5", "M15", "H1", "H4", "D1", "W1"}):
-    raise AssertionError(
-        "weekly Dukascopy mirror token set changed; "
-        "update this contract deliberately"
-    )
 
 
 _GATE_NAMES = frozenset({"TEST_SYMBOL", "TEST_TIMEFRAME"})

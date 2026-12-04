@@ -36,6 +36,15 @@ EXPECTED_UNCOVERED = {
 }
 
 
+def test_published_tokens_match_the_weekly_mirror_contract() -> None:
+    """``_PUBLISHED_TOKENS`` derives from ``convert.TIMEFRAMES``; pin the
+    literal weekly set so a one-token edit there fails loudly here instead
+    of silently reclassifying every module on that timeframe."""
+    assert reqs._PUBLISHED_TOKENS == frozenset(
+        {"M1", "M5", "M15", "H1", "H4", "D1", "W1"}
+    )
+
+
 def test_published_does_not_resolve_symbol_aliases() -> None:
     """``US500`` aliases the published ``SP500``, but ``fetch_ohlcv`` syncs
     the declared spelling verbatim — resolving the alias here would emit a
