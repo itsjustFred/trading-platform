@@ -310,3 +310,56 @@ python -m runner.job manifest-sha --source dukascopy [--data-dir DIR]
 `--spec` is repeatable: several specs form one job set (the portfolio
 shape). `--data-dir` overrides the OHLCV root (default `DATA_DIR`); data is
 read only through `shared.ohlcv_store` — nothing downloads.
+
+## Running on GitHub Actions
+
+`.github/workflows/backtest-job.yml` runs a spec through the same
+`runner.job run` entry point on a GitHub runner (#556). It is
+`workflow_dispatch`-only: the `spec` input takes **inline YAML/JSON** or a
+**path to a spec file committed on the dispatched ref**
+(`scripts/ci/backtest_job_inputs.py::materialize_spec_input` resolves both —
+the path must stay inside the checkout, and an inline spec is written to
+`job-spec.yaml`). The workflow then:
+
+1. Validates the spec through `runner.job` and derives the fetch plan —
+   the spec's own `symbols`, `timeframes` and `data.source`, nothing more.
+2. Syncs exactly those `(symbol, timeframe)` slices plus `manifest.json`
+   from the `tp-ohlcv` R2 mirror via `.github/actions/fetch-ohlcv`, read-only,
+   with the same `cloudflare_r2` environment secrets as the parity
+   workflows. Because the full source manifest is downloaded, the spec's
+   `data.manifest_sha` pin verifies exactly as it does locally — a partial
+   sync cannot weaken it.
+3. Runs `python -m runner.job run --spec <spec> --out backtest-results
+   --data-dir <synced root>`.
+4. Uploads `backtest-results` (the job directories plus `summary.json`) as
+   the `backtest-job-results` artifact, `if: always()` so a failed job set
+   still yields its `failed_jobs` summary. OHLCV data, secrets and env are
+   never uploaded — the repository is public.
+
+**Runner selection** follows the maintainer decision on #556: hosted
+runners for now, self-hosted later. The job runs on
+`${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}` — to move to a
+self-hosted runner, set the repository variable `BACKTEST_RUNNER`
+(Settings → Secrets and variables → Actions → Variables) to the runner
+label; no workflow edit needed. `ubuntu-latest` stays the default until
+then.
+
+**Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
+validates the spec locally first (a spec that would fail on the runner
+fails here for free), then runs `gh workflow run`, waits for the new run,
+watches it and downloads the artifact into the same layout `run_job`
+writes locally (`<DATA_DIR>/backtest_jobs/<spec-name>` by default, or
+`--out DIR`):
+
+```bash
+python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml
+python -m scripts.dispatch_backtest_job --spec '{"version": 1, ...}' --ref my-branch
+```
+
+A `--spec` file is read and dispatched *inline*, so it does not need to be
+committed; a committed path can also be typed into the workflow_dispatch
+`spec` box directly. `workflow_dispatch` requires the workflow file on the
+default branch, so the workflow is dispatchable only after this lands on
+`main`; `--ref` selects which ref's workflow file and code run.
+
+The R2 sync in CI is described in `docs/DATA_SOURCES.md` "R2 sync in CI".

@@ -124,7 +124,7 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     watch = fake.calls_matching("run", "watch")
     assert watch and watch[0][2] == str(fake.run_id)
     download = fake.calls_matching("run", "download")
-    assert download and f"--name" in download[0]
+    assert download and "--name" in download[0]
     assert download[0][download[0].index("--name") + 1] == dj.ARTIFACT_NAME
 
     # The artifact lands in the same layout run_job writes locally.
@@ -165,7 +165,7 @@ def test_failed_run_returns_1_and_skips_download(tmp_path, fake_gh, capsys) -> N
 
 
 def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None:
-    fake = fake_gh(artifact_files={"unrelated.txt": "x"})
+    fake_gh(artifact_files={"unrelated.txt": "x"})
     out = tmp_path / "out"
     rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
     assert rc == 1
@@ -174,7 +174,7 @@ def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None
 
 
 def test_artifact_with_top_level_dir_still_resolves(tmp_path, fake_gh) -> None:
-    fake = fake_gh(
+    fake_gh(
         artifact_files={
             "backtest-results/summary.json": "{}\n",
             "backtest-results/job/stats.json": "{}",

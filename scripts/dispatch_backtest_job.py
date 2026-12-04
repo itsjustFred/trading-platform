@@ -30,10 +30,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
-import time
-from pathlib import Path
-from pathlib import Path as _path
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
@@ -43,6 +39,10 @@ from pathlib import Path as _path
 # tests/test_script_import_origin.py; run as:
 #     python -m scripts.dispatch_backtest_job
 import sys as _sys
+import tempfile
+import time
+from pathlib import Path
+from pathlib import Path as _path
 
 _scripts_dir = str(_path(__file__).resolve().parent)
 if _scripts_dir not in _sys.path:

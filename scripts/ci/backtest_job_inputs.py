@@ -23,9 +23,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
-from pathlib import Path as _path
-from typing import Any
 
 # --- import-origin guard ---
 # `shared` must resolve to this checkout, not the installed package. The mechanism lives in
@@ -35,7 +32,9 @@ from typing import Any
 # tests/test_script_import_origin.py; run as:
 #     python -m scripts.ci.backtest_job_inputs
 import sys as _sys
+from pathlib import Path
 from pathlib import Path as _path
+from typing import Any
 
 _scripts_dir = str(_path(__file__).resolve().parents[1])
 if _scripts_dir not in _sys.path:
@@ -44,9 +43,10 @@ import import_origin as _guard
 
 _guard.ensure_own_checkout("ci.backtest_job_inputs")
 # --- end import-origin guard ---
-import shared  # noqa: F401,E402
 import yaml  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
+
+import shared  # noqa: F401,E402
 from runner.job import (  # noqa: E402
     JobSpec,
     JobSpecError,

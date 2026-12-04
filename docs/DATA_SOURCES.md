@@ -489,6 +489,12 @@ EURUSD/1h; the US500/SPY/AAPL-gated modules still skip because those symbols
 are not in the Dukascopy mirror). `TP_TEST_OHLCV_DIR` there names the *store
 root* (`<dest>/ohlcv`).
 
+`.github/workflows/backtest-job.yml` uses it to run a dispatched
+`runner.job` spec (#556): the fetch list comes from the spec's own
+`symbols`/`timeframes`/`data.source` via
+`scripts/ci/backtest_job_inputs.py`, and the synced `manifest.json` is what
+lets the spec's `data.manifest_sha` pin verify on a partial sync.
+
 Integrated strategies also carry a native golden at
 `strategies/<name>/reference/native_golden.json` (#479): the `runner.job`
 spec (with `data.manifest_sha` injected at run time, never pinned in the
