@@ -940,6 +940,90 @@ def test_the_real_adapter_submits_and_closes_through_the_fake() -> None:
     assert "ok" in result.stdout
 
 
+def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol() -> None:
+    """``flatten_symbols`` closes only the named symbol's position (#422).
+
+    The netted shared-account STOPPED sweep names this deployment's
+    exclusive symbols: EURUSD's seeded position closes while GBPUSD's stays
+    open. Same subprocess constraint as the close test: the adapter binds
+    its event loop and the Twisted reactor at connect.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+
+        sys.path.insert(0, {repo!r})
+        from tests.fakes.ctrader import (
+            FakeCTraderBroker,
+            FakeCTraderSymbol,
+            fake_ctrader_transport,
+        )
+        from live_runner.ctrader_adapter import CTraderLiveAdapter
+
+        broker = FakeCTraderBroker(
+            account_id=46736452,
+            symbols=[
+                FakeCTraderSymbol.fx("EURUSD", 1),
+                FakeCTraderSymbol.fx("GBPUSD", 2),
+            ],
+            mark_prices={{"EURUSD": 1.1, "GBPUSD": 1.3}},
+            positions=[
+                {{
+                    "symbol": "EURUSD",
+                    "position_id": 500001,
+                    "side": 1,
+                    "volume": 50_000,
+                    "entry_price": 1.1,
+                }},
+                {{
+                    "symbol": "GBPUSD",
+                    "position_id": 500002,
+                    "side": 1,
+                    "volume": 60_000,
+                    "entry_price": 1.3,
+                }},
+            ],
+        )
+        with fake_ctrader_transport(broker) as (b, client):
+            adapter = CTraderLiveAdapter(
+                app_id="app",
+                app_secret="secret",
+                access_token="token",
+                account_id="46736452",
+                demo=True,
+                connect_max_attempts=1,
+                connect_timeout_seconds=10,
+            )
+
+            async def main():
+                await adapter.connect()
+                outcome = await adapter.flatten_symbols(["EURUSD"])
+                assert outcome.failed == ()
+                assert outcome.unknown == ()
+                broker.advance(1.0)
+                positions = await adapter.get_positions()
+                symbols = sorted(str(p["symbol"]) for p in positions)
+                assert symbols == ["GBPUSD"], symbols
+                await adapter.disconnect()
+
+            asyncio.run(main())
+        print("ok")
+        """
+    ).format(repo=str(repo))
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(repo),
+        env=sandboxed_env(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
+
+
 def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:
     """``tests/fakes/conftest.py`` must refuse every parallel-runner spelling.
 

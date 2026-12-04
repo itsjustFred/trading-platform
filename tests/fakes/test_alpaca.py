@@ -1028,3 +1028,44 @@ def test_the_real_adapter_submits_a_bracket_and_flattens_through_the_fake(
     # The flatten cancelled the bracket legs before closing: nothing rests.
     assert client.working_orders() == []
     assert client.position(AAPL) == 0.0
+
+
+def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol(
+    monkeypatch, isolated_db_sandbox
+) -> None:
+    """``flatten_symbols`` flattens only the named symbols (#422).
+
+    The netted shared-account STOPPED sweep names this deployment's
+    exclusive symbols: AAPL's position closes and its resting order is
+    cancelled, while MSFT's position and working order are never touched.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = FakeAlpacaTradingClient(
+        mark_prices={AAPL: 100.0, "MSFT": 100.0}, fill_seconds=0.0
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    async def run() -> None:
+        client.submit_order(_buy())  # AAPL market -> fills
+        client.submit_order(_buy("MSFT"))  # MSFT market -> fills
+        client.submit_order(_buy(limit_price=105.0))  # AAPL resting buy
+        client.submit_order(_buy("MSFT", limit_price=105.0))  # MSFT resting
+        client.advance(30.0)
+        assert client.position(AAPL) == 10.0
+        assert client.position("MSFT") == 10.0
+
+        outcome = await adapter.flatten_symbols([AAPL])
+        assert outcome.failed == ()
+        client.advance(30.0)
+
+        assert client.position(AAPL) == 0.0
+        assert client.position("MSFT") == 10.0
+        assert client.working_orders(AAPL) == []
+        assert len(client.working_orders("MSFT")) == 1
+
+    asyncio.run(run())

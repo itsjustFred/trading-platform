@@ -6179,16 +6179,26 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         return reason
 
     async def _flatten_symbol(
-        self, client: Any, symbol: str, *, position_qty: float | None = None
+        self,
+        client: Any,
+        symbol: str,
+        *,
+        position_qty: float | None = None,
+        skip_close: bool = False,
     ) -> str | None:
         """Flatten one symbol; see :meth:`_flatten_symbol_locked`."""
         async with self._order_book_lock():
             return await self._flatten_symbol_locked(
-                client, symbol, position_qty=position_qty
+                client, symbol, position_qty=position_qty, skip_close=skip_close
             )
 
     async def _flatten_symbol_locked(
-        self, client: Any, symbol: str, *, position_qty: float | None = None
+        self,
+        client: Any,
+        symbol: str,
+        *,
+        position_qty: float | None = None,
+        skip_close: bool = False,
     ) -> str | None:
         """Cancel this symbol's working orders, then close its position.
 
@@ -6273,6 +6283,15 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 + ",".join(str(order_id) for order_id in still_working),
                 removed_protection=cancelled_any,
             )
+
+        # ``skip_close`` is the flat-symbol half of ``flatten_symbols``: the
+        # caller verified no position is open, so the sweep's job was the
+        # order cancel alone - ``close_position`` on a flat symbol would
+        # only report a failure that can never resolve. A position that
+        # opens in the read-to-cancel window is still caught by
+        # ``flatten_symbols``' closing re-read.
+        if skip_close:
+            return None
 
         # Mark the flatten in flight BEFORE the submit: the stream runs on
         # its own loop and can deliver this order's fill before the HTTP
@@ -6370,6 +6389,78 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 failed.append(symbol)
         return ControlOutcome(
             completed=len(positions) - len(remaining),
+            failed=tuple(failed),
+        )
+
+    async def flatten_symbols(self, symbols: Collection[str]) -> ControlOutcome:
+        """Flatten only the named symbols; see :meth:`BaseLiveAdapter.flatten_symbols`.
+
+        Each wanted symbol gets the same cancel-then-close treatment
+        :meth:`close_all_positions` gives every symbol, scoped by name: a
+        symbol with an open position runs :meth:`_flatten_symbol` (whose
+        cancel-then-close-then-restore dance the bracket legs require), and
+        a verified-flat symbol runs it with ``skip_close`` so its resting
+        orders - including orphaned protections - are still cancelled
+        without a ``close_position`` call that could only fail. The broker's
+        acknowledgement is not proof: a wanted symbol still holding a
+        position or a working order after the pass is reported ``failed``.
+        """
+        client = await self._require_trading_client()
+        wanted = {
+            str(symbol).strip().upper()
+            for symbol in symbols
+            if str(symbol or "").strip()
+        }
+        if not wanted:
+            return ControlOutcome()
+
+        qty_by_symbol: dict[str, float] = {}
+        for position in await self.get_positions():
+            symbol = str(position.get("symbol") or "").strip().upper()
+            qty = _position_qty(position)
+            if symbol in wanted and not _is_flat(qty):
+                qty_by_symbol[symbol] = qty
+
+        failed: list[str] = []
+        flattened_symbols = 0
+        for symbol in sorted(wanted):
+            has_position = symbol in qty_by_symbol
+            problem = await self._flatten_symbol(
+                client,
+                symbol,
+                position_qty=qty_by_symbol.get(symbol),
+                skip_close=not has_position,
+            )
+            if problem is not None:
+                failed.append(f"{symbol}:{problem}")
+            else:
+                flattened_symbols += 1
+
+        # The broker's acknowledgement is not proof the symbols are flat or
+        # clear. Re-read positions and each wanted symbol's working book (held
+        # legs included, exactly as the per-symbol flatten resolves them): a
+        # wanted symbol still holding either keeps the deployment unenforced.
+        remaining_positions = {
+            str(position.get("symbol") or "").strip().upper()
+            for position in await self.get_positions()
+            if str(position.get("symbol") or "").strip().upper() in wanted
+            and not _is_flat(_position_qty(position))
+        }
+        for symbol in sorted(wanted):
+            if any(item.startswith(f"{symbol}:") or item == symbol for item in failed):
+                continue
+            if symbol in remaining_positions:
+                failed.append(symbol)
+                continue
+            try:
+                still_working = await self._working_book_on_symbol(client, symbol)
+            except Exception as exc:  # except-kind: money-decision
+                failed.append(f"{symbol}:verify-orders:{exc}")
+                continue
+            if still_working:
+                failed.append(f"{symbol}:orders-still-working")
+        return ControlOutcome(
+            completed=flattened_symbols,
             failed=tuple(failed),
         )
 

@@ -6834,6 +6834,25 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # post-close fetch reflects sibling opens/closes that landed during
         # this sweep's close round-trips, which the pre-close snapshot cannot
         # see.
+        await self._rebuild_position_book_maps(closed_ids)
+        return ControlOutcome(
+            completed=closed,
+            unidentified=tuple(unidentified),
+            failed=tuple(failed),
+            unknown=tuple(unknown),
+        )
+
+    async def _rebuild_position_book_maps(self, closed_ids: Collection[int]) -> None:
+        """Rewrite ``_position_ids_by_symbol``/``_position_volumes`` post-close.
+
+        Shared by :meth:`close_positions` and :meth:`flatten_symbols`: a
+        post-close fetch reflects sibling opens/closes that landed during
+        the sweep's close round-trips, which the pre-close snapshot cannot
+        see. Only this sweep's own ``closed_ids`` are evicted from the
+        orders cache - the orders cache has its own staleness guard, and
+        evicting ids merely absent from this snapshot could drop entries
+        for positions a truncated read omitted while they are still open.
+        """
         try:
             book_positions = await self._fetch_open_positions()
         except Exception as exc:  # except-kind: money-decision
@@ -6883,14 +6902,157 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             symbol: tuple(ids) for symbol, ids in surviving_ids.items()
         }
         self._position_volumes = surviving_volumes
-        # Only this sweep's own closes are evicted: the orders cache has its
-        # own staleness guard, and evicting ids merely absent from this
-        # snapshot could drop entries for positions a truncated read omitted
-        # while they are still open.
         for position_id in closed_ids:
             self._position_orders_cache.pop(position_id, None)
+
+    async def flatten_symbols(self, symbols: Collection[str]) -> ControlOutcome:
+        """Flatten only the named symbols; see :meth:`BaseLiveAdapter.flatten_symbols`.
+
+        The netted shared-account counterpart of :meth:`close_all_positions`:
+        one ``_reconcile_state`` snapshot cancels every working detached order
+        whose symbol is in ``symbols`` (the same type gate and per-item
+        honesty rules as :meth:`cancel_open_orders` - ``STOP_LOSS_TAKE_PROFIT``
+        protections are never touched here; the orphaned-protection sweep owns
+        them once their position is gone), then every open position whose
+        symbol is in ``symbols`` is closed at market through
+        :meth:`_close_position_proto`. Positions and orders on every other
+        symbol are untouched.
+
+        An order or position whose symbol id cannot be resolved is reported
+        ``unknown`` rather than skipped: it cannot be proven foreign, and a
+        skipped item must never read as "already flat" while a stamp could
+        still land. Like :meth:`close_positions` this rewrites the book maps,
+        so callers MUST hold the account order-placement lock.
+        """
+        wanted = {
+            str(symbol).strip().upper()
+            for symbol in symbols
+            if str(symbol or "").strip()
+        }
+        if not wanted:
+            return ControlOutcome()
+
+        cancelled = 0
+        unidentified: list[str] = []
+        failed: list[str] = []
+        unknown: list[str] = []
+
+        # Phase 1: cancel working detached orders on the wanted symbols.
+        reconcile_res = await self._reconcile_state()
+        cancellable = {
+            int(self._ProtoOAOrderType.LIMIT),
+            int(self._ProtoOAOrderType.STOP),
+            int(self._ProtoOAOrderType.STOP_LIMIT),
+        }
+        for order in getattr(reconcile_res, "order", []) or []:
+            try:
+                order_type = int(getattr(order, "orderType", 0) or 0)
+            except (TypeError, ValueError):
+                order_type = 0
+            if order_type not in cancellable:
+                continue
+            if not self._is_working_order(order):
+                continue
+            order_id = self._positive_int(getattr(order, "orderId", 0))
+            order_label = (
+                f"order:{order_id if order_id is not None else getattr(order, 'orderId', None)!r}"
+            )
+            trade_data = getattr(order, "tradeData", None)
+            symbol_id = (
+                self._positive_int(getattr(trade_data, "symbolId", 0))
+                if trade_data is not None
+                else None
+            )
+            try:
+                order_symbol = (
+                    self._symbol_name_for_id(symbol_id).strip().upper()
+                    if symbol_id is not None
+                    else ""
+                )
+            except ValueError:
+                order_symbol = ""
+            if not order_symbol:
+                # Cannot prove this working order is foreign to the wanted
+                # symbols: report it unknown so the stamp is refused.
+                unknown.append(order_label)
+                continue
+            if order_symbol not in wanted:
+                continue
+            if order_id is None:
+                unidentified.append(order_label)
+                continue
+            try:
+                await self._cancel_order_id(order_id)
+            except CTraderApiError as exc:
+                self._raise_terminal_auth_from_api_error(exc)
+                failed.append(str(order_id))
+                logger.warning(
+                    "cTrader refused to cancel order %s during the symbol "
+                    "flatten: %s. Continuing the sweep.",
+                    order_id,
+                    exc,
+                )
+                continue
+            except CTraderUnknownOutcomeError as exc:
+                unknown.append(str(order_id))
+                logger.warning(
+                    "cTrader cancel of order %s during the symbol flatten "
+                    "returned an execution event whose outcome cannot be "
+                    "classified: %s. Recording it unknown and continuing.",
+                    order_id,
+                    exc,
+                )
+                continue
+            cancelled += 1
+
+        # Phase 2: close every open position on the wanted symbols.
+        positions = await self._fetch_open_positions()
+        symbol_id_to_name = {
+            symbol_id: name
+            for name, symbol_id in self._symbol_name_to_id.items()
+        }
+        closed = 0
+        closed_ids: set[int] = set()
+        for position in positions:
+            position_id = self._positive_int(getattr(position, "positionId", 0))
+            trade_data = getattr(position, "tradeData", None)
+            symbol_id = (
+                self._positive_int(getattr(trade_data, "symbolId", 0))
+                if trade_data is not None
+                else None
+            )
+            resolved_name = (
+                symbol_id_to_name.get(symbol_id)
+                if symbol_id is not None
+                else None
+            )
+            position_symbol = (
+                resolved_name.strip().upper() if resolved_name else ""
+            )
+            if not position_symbol:
+                position_ref = (
+                    position_id
+                    if position_id is not None
+                    else getattr(position, "positionId", None)
+                )
+                unknown.append(f"position:{position_ref!r}:symbol-unmapped")
+                continue
+            if position_symbol not in wanted:
+                continue
+            bucket, label = await self._close_position_proto(position)
+            if bucket == "closed":
+                closed += 1
+                if position_id is not None:
+                    closed_ids.add(position_id)
+            elif bucket == "unidentified":
+                unidentified.append(label)
+            elif bucket == "failed":
+                failed.append(label)
+            else:
+                unknown.append(label)
+        await self._rebuild_position_book_maps(closed_ids)
         return ControlOutcome(
-            completed=closed,
+            completed=cancelled + closed,
             unidentified=tuple(unidentified),
             failed=tuple(failed),
             unknown=tuple(unknown),
