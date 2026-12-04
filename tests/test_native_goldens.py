@@ -901,3 +901,58 @@ def test_requirements_names_the_file_on_malformed_json(
     path.write_text('{"job": {"symbols": [', encoding="utf-8")
     with pytest.raises(ValueError, match=r"native_golden\.json"):
         requirements.pairs(tmp_path)
+
+
+def test_requirements_keeps_the_decode_error_as_cause(
+    tmp_path: Path,
+) -> None:
+    """The ``ValueError`` must chain the original ``JSONDecodeError`` so the
+    root cause survives in the traceback."""
+    path = (
+        tmp_path / "strategies" / "broken" / "reference" / "native_golden.json"
+    )
+    path.parent.mkdir(parents=True)
+    path.write_text('{"job": {"symbols": [', encoding="utf-8")
+    with pytest.raises(ValueError) as excinfo:
+        requirements.pairs(tmp_path)
+    assert isinstance(excinfo.value.__cause__, json.JSONDecodeError)
+
+
+def test_regenerate_same_reason_changed_content_redates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keeping the recorded date/counts is only valid while the content is
+    unchanged: a same-reason rerun that moved the golden is a new
+    re-baseline and must stamp today's date with fresh counts."""
+    golden_path = _stage_fake_golden(tmp_path)
+    _stub_regenerate_io(monkeypatch, tmp_path)
+    _freeze_clock(monkeypatch, "2026-01-02")
+
+    def _three(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["expected"]["trades"] = [
+            {**payload["expected"]["trades"][0], "trade_id": i}
+            for i in range(3)
+        ]
+        payload["expected"]["stats"]["total_trades"] = 3
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _three)
+    assert gen.regenerate(data_root=tmp_path, check=False, reason="engine fix") == 0
+    _freeze_clock(monkeypatch, "2026-01-03")
+
+    def _five(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["expected"]["trades"] = [{"trade_id": i} for i in range(5)]
+        payload["expected"]["stats"]["total_trades"] = 5
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _five)
+    assert gen.regenerate(data_root=tmp_path, check=False, reason="engine fix") == 0
+    payload = json.loads(golden_path.read_text(encoding="utf-8"))
+    assert payload["regenerated"] == {
+        "reason": "engine fix",
+        "date": "2026-01-03",
+        "trades_before": 3,
+        "trades_after": 5,
+    }

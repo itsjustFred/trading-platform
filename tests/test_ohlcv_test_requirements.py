@@ -181,3 +181,16 @@ def test_requirements_names_the_file_on_malformed_pins_json(
     pins.write_text('{"slices": [', encoding="utf-8")
     with pytest.raises(ValueError, match=r"ohlcv_slice_pins\.json"):
         reqs.requirements(tmp_path)
+
+
+def test_module_dataset_requirement_warns_on_unscannable_module(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unreadable/syntax-broken module must warn on stderr — a silent
+    drop would remove its pair from the fetch set with no trace."""
+    module = tmp_path / "test_broken.py"
+    module.write_text("def test_x(:\n", encoding="utf-8")
+    assert reqs._module_dataset_requirement(module) is None
+    err = capsys.readouterr().err
+    assert "warning: cannot scan" in err
+    assert "test_broken.py" in err
