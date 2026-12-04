@@ -1854,20 +1854,40 @@ class BrokerReconciliationManager:
             )
             changed = self._position_finding_signatures.get(account_id) != signature
             self._position_finding_signatures[account_id] = signature
-            log = logger.error if changed else logger.info
-            log(
-                "Broker reconciliation found per-position mismatches",
-                extra={
-                    "data": {
-                        "alert": "broker_reconciliation_position_mismatch",
-                        "account_id": account_id,
-                        "findings": [
-                            finding.to_dict() for finding in position_findings
-                        ],
-                        "findings_changed": changed,
-                    }
-                },
-            )
+            if changed:
+                logger.error(
+                    "Broker reconciliation found per-position mismatches",
+                    extra={
+                        "data": {
+                            "alert": "broker_reconciliation_position_mismatch",
+                            "account_id": account_id,
+                            "findings": [
+                                finding.to_dict() for finding in position_findings
+                            ],
+                            "findings_changed": True,
+                        }
+                    },
+                )
+            else:
+                # No ``alert`` marker here, deliberately: a marker bypasses the
+                # alert sink's level floor (``AlertLogHandler.emit`` drops
+                # only marker-less records below the minimum level), so an
+                # unchanged set carrying it would page the ops channel once
+                # per pass forever - exactly the fatigue the change-detection
+                # exists to prevent. The finding set stays in the served
+                # report and in this INFO line.
+                logger.info(
+                    "Broker reconciliation per-position findings unchanged",
+                    extra={
+                        "data": {
+                            "account_id": account_id,
+                            "findings": [
+                                finding.to_dict() for finding in position_findings
+                            ],
+                            "findings_changed": False,
+                        }
+                    },
+                )
         else:
             self._position_finding_signatures.pop(account_id, None)
             if streak == 0 and account_id in self._reports:

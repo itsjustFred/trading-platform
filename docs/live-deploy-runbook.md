@@ -812,10 +812,12 @@ reports, per deployment and position id:
   the ledger recorded several position ids for one entry, or the opener
   resolver could not answer (fail closed).
 
-These findings alert (`alert=broker_reconciliation_position_mismatch`, ERROR
-when the account's finding set changes, INFO while it repeats unchanged - the
-report carries the set itself) and mark the report `ok: false` /
-`mismatches: true`, but they deliberately do **not** feed
+These findings page the ops alert channel with
+`alert=broker_reconciliation_position_mismatch` only when the account's finding
+set CHANGES; while the set repeats the pass logs a plain INFO line (no alert
+marker - a marker would bypass the alert sink's level floor and page every
+pass) and the served report carries the set itself. They mark the report
+`ok: false` / `mismatches: true`, but they deliberately do **not** feed
 `consecutive_mismatches` or the entry halt: only the net-per-symbol floor
 keeps that blast radius. Netted accounts, Alpaca and
 accounts whose type cannot be proven reconcile per-symbol only.

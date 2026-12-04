@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -2178,9 +2179,19 @@ def test_position_findings_alert_on_change_not_every_pass(
 
         caplog.clear()
         second = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
-        assert alerts()
-        assert alerts()[-1].levelname == "INFO"
-        assert alerts()[-1].data["findings_changed"] is False
+        unchanged = [
+            record
+            for record in caplog.records
+            if record.getMessage() == (
+                "Broker reconciliation per-position findings unchanged"
+            )
+        ]
+        assert unchanged
+        assert unchanged[-1].levelname == "INFO"
+        assert unchanged[-1].data["findings_changed"] is False
+        # The unchanged path carries no `alert` marker: a marker bypasses the
+        # alert sink's level floor, so it would page every pass.
+        assert alerts() == []
         # The report still carries the findings; only the alert deduped.
         assert second.position_findings == first.position_findings
         assert second.ok is False
@@ -2244,11 +2255,19 @@ def test_budget_noise_alerts_once_per_account_not_every_pass(
     records = [
         record
         for record in caplog.records
-        if getattr(record, "data", {}).get("alert")
-        == "broker_reconciliation_position_mismatch"
+        if record.getMessage() == (
+            "Broker reconciliation per-position findings unchanged"
+        )
     ]
     assert records
     assert {record.levelname for record in records} == {"INFO"}
+    alerts_fired = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_position_mismatch"
+    ]
+    assert alerts_fired == []
 
 
 
@@ -2607,6 +2626,60 @@ def test_a_hung_account_type_read_cannot_stall_the_loop(
 
     # Let the orphaned read finish so the loop closes cleanly.
     asyncio.run(asyncio.sleep(1.1))
+
+
+def test_unchanged_position_findings_never_page(isolated_db, tmp_path) -> None:
+    """The finding-set change alert pages once; the unchanged path must not
+    reach the ops channel at all. It carries no ``alert`` marker because a
+    marker bypasses the alert sink's level floor, so an unchanged set with the
+    marker would page once per pass forever."""
+    from shared import alerts
+
+    class _CountingBackend:
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+
+        def send(self, alert) -> None:
+            self.sent.append(dict(alert))
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    backend = _CountingBackend()
+    sink = alerts.AlertSink(backend, dedup_seconds=0.0)
+    installed = alerts.install_alert_sink(
+        sink=sink,
+        env={"OPS_ALERT_WEBHOOK_URL": "https://example.invalid/hook"},
+    )
+    try:
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+        deadline = time.monotonic() + 5.0
+        while not backend.sent and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(backend.sent) == 1
+        assert backend.sent[0]["alert"] == "broker_reconciliation_position_mismatch"
+
+        _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+        time.sleep(0.3)
+
+        # The unchanged set logs at INFO with no marker: the sink's level floor
+        # drops it, so nothing new was delivered.
+        assert backend.sent == [backend.sent[0]]
+    finally:
+        alerts._reset_for_tests()
+        sink.close()
+    assert installed is sink
 
 
 def test_hedged_adapter_without_the_resolver_stays_per_symbol_only(
