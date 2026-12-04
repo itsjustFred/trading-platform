@@ -4727,7 +4727,7 @@ def list_live_deployment_unfilled_entry_order_refs(
 
 def list_live_deployment_order_refs_by_symbol(
     deployment_id: str,
-) -> dict[str, set[str]]:
+) -> tuple[dict[str, set[str]], set[str]]:
     """Every cancel ref the deployment ever persisted, grouped by symbol (#422).
 
     One query for the whole scoped STOPPED sweep: each persisted signal
@@ -4741,6 +4741,12 @@ def list_live_deployment_order_refs_by_symbol(
     happened, so their ``broker_order_id`` names an already-filled closing
     order, never a working one - and after an account repoint a stale
     numeric id could otherwise collide with a sibling's live order.
+
+    Returns ``(refs_by_symbol, unattributed_refs)``: a row whose symbol is
+    blank cannot be grouped, so its refs come back separately. The caller
+    MUST surface them (e.g. as ``unknown`` in the cancel outcome) rather
+    than drop them - a ref that vanishes here is a still-working order the
+    stamp gate never sees.
     """
     normalized_deployment_id = str(deployment_id or "").strip()
     if not normalized_deployment_id:
@@ -4757,20 +4763,22 @@ def list_live_deployment_order_refs_by_symbol(
             ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
         ).all()
     refs_by_symbol: dict[str, set[str]] = {}
+    unattributed_refs: set[str] = set()
     for signal_id, symbol, broker_order_id, source, metadata in signal_rows:
         normalized_symbol = str(symbol or "").strip().upper()
-        if not normalized_symbol:
-            continue
         metadata_dict = metadata if isinstance(metadata, dict) else {}
         if not is_exit_only_signal_metadata(
             metadata_dict
         ) and str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE:
             continue
-        refs = refs_by_symbol.setdefault(normalized_symbol, set())
-        refs.add(str(signal_id))
+        refs = {str(signal_id)}
         if broker_order_id:
             refs.add(str(broker_order_id))
-    return refs_by_symbol
+        if not normalized_symbol:
+            unattributed_refs.update(refs)
+            continue
+        refs_by_symbol.setdefault(normalized_symbol, set()).update(refs)
+    return refs_by_symbol, unattributed_refs
 
 
 def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:

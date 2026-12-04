@@ -665,8 +665,11 @@ def test_order_refs_by_symbol_groups_entries_and_exits(isolated_db_sandbox) -> N
     database, _, _ = isolated_db_sandbox
     _seed_scoped_stop_signals(database)
 
-    refs = database.list_live_deployment_order_refs_by_symbol("dep-1")
+    refs, unattributed = database.list_live_deployment_order_refs_by_symbol(
+        "dep-1"
+    )
 
+    assert unattributed == set()
     assert refs == {
         "AAPL": {"sig-entry", "BRK-ENTRY", "sig-exit", "BRK-EXIT"},
         "MSFT": {
@@ -676,6 +679,32 @@ def test_order_refs_by_symbol_groups_entries_and_exits(isolated_db_sandbox) -> N
             "BRK-CLOSE-EXIT",
         },
     }
+
+
+def test_order_refs_by_symbol_surfaces_blank_symbol_rows_as_unattributed(
+    isolated_db_sandbox,
+) -> None:
+    """A persisted row with a blank symbol cannot be grouped; its refs come
+    back unattributed so the caller reports them ``unknown`` - dropping them
+    would let a stamp land over a still-working order (#422)."""
+    database, _, _ = isolated_db_sandbox
+    _seed_scoped_stop_signals(database)
+    with database.get_session() as session:
+        session.add(
+            _scoped_stop_signal_row(
+                "sig-blank",
+                symbol="",
+                broker_order_id="BRK-BLANK",
+            )
+        )
+        session.commit()
+
+    refs, unattributed = database.list_live_deployment_order_refs_by_symbol(
+        "dep-1"
+    )
+
+    assert "sig-blank" not in {ref for symbol_refs in refs.values() for ref in symbol_refs}
+    assert unattributed == {"sig-blank", "BRK-BLANK"}
 
 
 def test_entry_signal_ids_exclude_exits_and_broker_closes(

@@ -872,3 +872,39 @@ def test_scoped_stop_incomplete_close_blocks_the_stamp(
     assert adapter.closed_ids == [(101,)]
     assert DEPLOYMENT_ID not in ledger
     assert not _stamped(database)
+
+
+def test_scoped_stop_blank_symbol_signal_row_blocks_the_stamp(
+    isolated_db_sandbox,
+) -> None:
+    """A persisted row with a blank symbol cannot be grouped into the cancel
+    refs; its refs surface as ``unknown`` so the stamp is blocked rather than
+    landing over a still-working order (#422)."""
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+    with database.get_session() as session:
+        session.add(
+            database.LiveSignalModel(
+                id="sig-blank",
+                deployment_id=DEPLOYMENT_ID,
+                symbol="",
+                action="buy",
+                theoretical_price=100.0,
+                timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+                source="internal",
+                broker_order_id="BRK-BLANK",
+                metadata_json={},
+            )
+        )
+        session.commit()
+
+    adapter = _ScopedAdapter(owned_ids=())
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert DEPLOYMENT_ID not in ledger
+    assert not _stamped(database)

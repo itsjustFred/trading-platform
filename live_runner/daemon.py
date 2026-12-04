@@ -4318,6 +4318,28 @@ async def _enforce_stopped_deployments(
                             }
                         },
                     )
+                else:
+                    # One ERROR per episode is not enough on a money path: a
+                    # refused stop leaves the deployment's own orders and
+                    # positions live, so every pass keeps a WARNING until an
+                    # operator resolves the shared account - the same
+                    # cadence the scoped blockers use.
+                    logger.warning(
+                        "STOPPED deployment %s still unenforced: shared "
+                        "account %s cannot prove per-position ownership "
+                        "(%s); refusing the account-wide cancel/flatten",
+                        deployment_id,
+                        deployment.account_id,
+                        refusal_reason,
+                        extra={
+                            "data": {
+                                "alert": "stopped_shared_account_refused",
+                                "deployment_id": deployment_id,
+                                "account_id": deployment.account_id,
+                                "reason": refusal_reason,
+                            }
+                        },
+                    )
                 continue
 
         # A STOPPED enforcement is broker work: the shutdown drain waits for one
@@ -4580,14 +4602,22 @@ async def _cancel_stopped_deployment_orders(
     ``cancel_orders`` loop remains the fallback for adapters without it.
     """
     deployment_id = str(deployment.id)
-    refs_by_symbol = await asyncio.to_thread(
+    refs_by_symbol, unattributed_refs = await asyncio.to_thread(
         list_live_deployment_order_refs_by_symbol, deployment_id
+    )
+    # A persisted row with a blank symbol cannot be grouped, so its refs come
+    # back unattributed: they are reported ``unknown`` - never dropped - so a
+    # still-working order they name blocks the stamp instead of vanishing.
+    unattributed = (
+        ControlOutcome(unknown=tuple(sorted(unattributed_refs)))
+        if unattributed_refs
+        else ControlOutcome()
     )
     refs_by_symbol = {
         symbol: refs for symbol, refs in refs_by_symbol.items() if refs
     }
     if not refs_by_symbol:
-        return ControlOutcome()
+        return unattributed
 
     def _record_unknown(refs: Collection[str], symbol: str, exc: Exception) -> ControlOutcome:
         _log_scoped_stop_blocked(
@@ -4605,7 +4635,12 @@ async def _cancel_stopped_deployment_orders(
 
     if adapter_implements(adapter, BaseLiveAdapter.cancel_orders_by_symbol):
         try:
-            return await adapter.cancel_orders_by_symbol(refs_by_symbol)
+            return _merge_control_outcomes(
+                [
+                    await adapter.cancel_orders_by_symbol(refs_by_symbol),
+                    unattributed,
+                ]
+            )
         except NotImplementedError:
             pass
         except Exception as exc:  # except-kind: money-decision
@@ -4622,9 +4657,12 @@ async def _cancel_stopped_deployment_orders(
             return ControlOutcome(
                 unknown=tuple(
                     sorted(
-                        ref
-                        for refs in refs_by_symbol.values()
-                        for ref in refs
+                        unattributed_refs
+                        | {
+                            ref
+                            for refs in refs_by_symbol.values()
+                            for ref in refs
+                        }
                     )
                 )
             )
@@ -4639,8 +4677,8 @@ async def _cancel_stopped_deployment_orders(
         except Exception as exc:  # except-kind: money-decision
             outcomes.append(_record_unknown(refs, symbol, exc))
     if not outcomes:
-        return ControlOutcome()
-    return _merge_control_outcomes(outcomes)
+        return unattributed
+    return _merge_control_outcomes([*outcomes, unattributed])
 
 
 def _log_scoped_stop_blocked(
