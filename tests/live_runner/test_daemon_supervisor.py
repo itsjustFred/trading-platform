@@ -653,6 +653,74 @@ class TestPhaseBudgets:
             f"no ERROR record naming close_archive; saw {phase_log.phase_errors}"
         )
 
+    def _spy_archive_close_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> list[float | None]:
+        seen: list[float | None] = []
+
+        class _SpyArchive:
+            def close(self, timeout: float | None = None) -> None:
+                seen.append(timeout)
+
+            def stats(self) -> dict[str, int]:
+                return _empty_archive_stats()
+
+        monkeypatch.setattr(
+            supervisor, "get_signal_archive", lambda: _SpyArchive()
+        )
+        return seen
+
+    def test_close_archive_inner_deadline_defaults_to_five_seconds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With no env override the archive's own flush deadline stays the
+        documented 5 s, still capped by the phase budget."""
+        monkeypatch.delenv(
+            supervisor.CLOSE_ARCHIVE_INNER_DEADLINE_ENV, raising=False
+        )
+        seen = self._spy_archive_close_timeout(monkeypatch)
+        assert asyncio.run(_cleanup(cleanup_timeout=10.0)) is True
+        assert seen == [5.0]
+
+    def test_close_archive_inner_deadline_env_override_scales_the_flush(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An embedder on slow storage widens the archive flush deadline
+        through ``TP_CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS`` without a
+        rebuild; the phase budget remains the outer bound via ``min``."""
+        monkeypatch.setenv(
+            supervisor.CLOSE_ARCHIVE_INNER_DEADLINE_ENV, "2.5"
+        )
+        seen = self._spy_archive_close_timeout(monkeypatch)
+        assert asyncio.run(_cleanup(cleanup_timeout=10.0)) is True
+        assert seen == [2.5]
+
+    def test_close_archive_inner_deadline_never_exceeds_the_phase_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The env override is a request, not a grant: an operator value
+        above the phase budget is clamped by the same ``min`` that keeps
+        the default tighter than the phase."""
+        monkeypatch.setenv(
+            supervisor.CLOSE_ARCHIVE_INNER_DEADLINE_ENV, "50"
+        )
+        seen = self._spy_archive_close_timeout(monkeypatch)
+        assert asyncio.run(_cleanup(cleanup_timeout=10.0)) is True
+        assert seen == [10.0]
+
+    @pytest.mark.parametrize("raw", ["abc", "0", "-1", "61"])
+    def test_close_archive_inner_deadline_rejects_a_bad_env_value(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        """A malformed or out-of-range override is a permanent config
+        refusal (``ShutdownBudgetError``, exit 5 at ``run_daemon`` entry),
+        never a silent substitute and never a phase failure at shutdown."""
+        monkeypatch.setenv(
+            supervisor.CLOSE_ARCHIVE_INNER_DEADLINE_ENV, raw
+        )
+        with pytest.raises(supervisor.ShutdownBudgetError):
+            supervisor.close_archive_inner_deadline_seconds()
+
     def test_signal_archive_write_errors_during_cleanup_fail_the_run(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
     ) -> None:

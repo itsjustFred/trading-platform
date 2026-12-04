@@ -123,6 +123,13 @@ CLOSE_ARCHIVE_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: takes ``min`` of the two, so an override that shrinks the phase budget
 #: shrinks this deadline with it).
 CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS = 5.0
+#: Environment override for the archive flush deadline, so an embedder on
+#: slow storage can widen it without a rebuild. Must be a positive number
+#: of seconds no larger than ``_CLOSE_ARCHIVE_INNER_DEADLINE_MAX_SECONDS``;
+#: anything else refuses startup like any other bad budget (exit 5). The
+#: phase budget still bounds the effective deadline through ``min``.
+CLOSE_ARCHIVE_INNER_DEADLINE_ENV = "TP_CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS"
+_CLOSE_ARCHIVE_INNER_DEADLINE_MAX_SECONDS = 60.0
 #: Budget for releasing the Twisted reactor's thread pool (cTrader).
 RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 
@@ -641,7 +648,7 @@ async def shutdown_cleanup(
         await asyncio.to_thread(
             get_signal_archive().close,
             timeout=min(
-                CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS,
+                close_archive_inner_deadline_seconds(),
                 budgets["close_archive"],
             ),
         )
@@ -849,6 +856,33 @@ class WorkerJoinUnsupportedError(RuntimeError):
     permanent refusal, not a crash, so ``RestartPreventExitStatus=5`` stops
     systemd retrying a condition that cannot succeed.
     """
+
+
+def close_archive_inner_deadline_seconds() -> float:
+    """The deadline handed to ``SignalArchive.close`` inside the phase.
+
+    Read at call time so a unit-file change takes effect on the next
+    start. A malformed or out-of-range override raises
+    ``ShutdownBudgetError`` - validated at ``run_daemon`` entry so a bad
+    value refuses startup (exit 5) instead of failing the phase at every
+    shutdown; the call site still ``min``s it against the phase budget.
+    """
+    raw = os.environ.get(CLOSE_ARCHIVE_INNER_DEADLINE_ENV, "").strip()
+    if not raw:
+        return CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ShutdownBudgetError(
+            f"{CLOSE_ARCHIVE_INNER_DEADLINE_ENV}={raw!r} is not a number of seconds"
+        ) from exc
+    if not 0 < value <= _CLOSE_ARCHIVE_INNER_DEADLINE_MAX_SECONDS:
+        raise ShutdownBudgetError(
+            f"{CLOSE_ARCHIVE_INNER_DEADLINE_ENV} must be in "
+            f"(0, {_CLOSE_ARCHIVE_INNER_DEADLINE_MAX_SECONDS:g}] seconds; "
+            f"got {raw!r}"
+        )
+    return value
 
 
 def _worker_join_probe_timeout() -> float:

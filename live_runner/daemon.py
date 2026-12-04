@@ -84,6 +84,7 @@ from live_runner.daemon_supervisor import (
     ShutdownBudgetError,
     WorkerJoinTimeout,
     WorkerJoinUnsupportedError,
+    close_archive_inner_deadline_seconds,
     daemon_lock_path,
     disconnect_adapter,
     join_default_executor,
@@ -6185,6 +6186,10 @@ async def run_daemon(
         cleanup_timeout=cleanup_timeout_seconds,
         worker_join_timeout=worker_join_timeout_seconds,
     )
+    # Same fail-fast for the archive flush override: a malformed
+    # TP_CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS refuses startup (exit 5)
+    # instead of surfacing as a close_archive phase failure at shutdown.
+    close_archive_inner_deadline_seconds()
     # ``join_default_executor`` reads the loop's ``_default_executor`` at
     # shutdown and fails closed when it is absent - refuse a loop whose
     # workers cannot be verified once at boot, before the lock. The probe is
