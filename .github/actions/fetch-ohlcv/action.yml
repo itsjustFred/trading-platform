@@ -12,13 +12,26 @@ description: >-
 
 inputs:
   symbols:
-    description: Space/comma separated symbols (e.g. "XAUUSD EURUSD").
-    required: true
+    description: >-
+      Space/comma separated symbols (e.g. "XAUUSD EURUSD"). Required
+      unless `pairs` is set; combined with `timeframes` this syncs the
+      symbols x timeframes cross product.
+    required: false
+    default: ""
   timeframes:
     description: >-
       Space/comma separated platform timeframe spellings (1m, 30m, 1h, 4h,
-      1d, 1w, tick, s1, mn1).
-    required: true
+      1d, 1w, tick, s1, mn1). Required unless `pairs` is set.
+    required: false
+    default: ""
+  pairs:
+    description: >-
+      Space/comma separated explicit SYMBOL:TIMEFRAME pairs (e.g.
+      "XAUUSD:1h EURUSD:1d"). Mutually exclusive with `symbols`/
+      `timeframes` — use it when the needed set is not a cartesian
+      product (#563).
+    required: false
+    default: ""
   dest:
     description: >-
       Data root to populate. Files land under `<dest>/ohlcv/<source>/`, so
@@ -67,10 +80,18 @@ runs:
         if [ -x "${{ github.workspace }}/.venv/bin/python" ]; then
           python_bin="${{ github.workspace }}/.venv/bin/python"
         fi
-        data_root="$("$python_bin" -m scripts.ci.fetch_ohlcv \
-          --dest "${{ inputs.dest }}" \
-          --source "${{ inputs.source }}" \
-          --symbols "${{ inputs.symbols }}" \
-          --timeframes "${{ inputs.timeframes }}" \
-          --bucket "${{ inputs.bucket }}")"
+        fetch_args=(
+          --dest "${{ inputs.dest }}"
+          --source "${{ inputs.source }}"
+          --bucket "${{ inputs.bucket }}"
+        )
+        if [ -n "${{ inputs.pairs }}" ]; then
+          fetch_args+=(--pairs "${{ inputs.pairs }}")
+        else
+          fetch_args+=(
+            --symbols "${{ inputs.symbols }}"
+            --timeframes "${{ inputs.timeframes }}"
+          )
+        fi
+        data_root="$("$python_bin" -m scripts.ci.fetch_ohlcv "${fetch_args[@]}")"
         echo "data-root=${data_root}" >> "$GITHUB_OUTPUT"

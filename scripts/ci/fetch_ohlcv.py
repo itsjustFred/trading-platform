@@ -17,6 +17,7 @@ each caller.
 Run from the repository root as a module::
 
     python -m scripts.ci.fetch_ohlcv --dest .cache/ohlcv --symbols XAUUSD --timeframes 1h
+    python -m scripts.ci.fetch_ohlcv --dest .cache/ohlcv --pairs "XAUUSD:1h EURUSD:1d"
 
 ``--dry-run`` prints the sync plan as JSON without touching the network or
 the filesystem, which is what the unit tests exercise.
@@ -140,6 +141,56 @@ def fetch_plan(
     )
 
 
+def fetch_plan_pairs(source: str, pairs: list[tuple[str, str]]) -> FetchPlan:
+    """The sync plan for explicit ``(symbol, timeframe)`` pairs.
+
+    Unlike :func:`fetch_plan` this never takes the symbols x timeframes
+    cross product: callers that know the exact slices they need (the
+    native goldens, the dataset-gated strategy tests) pass pairs so a
+    golden spanning two timeframes cannot demand combinations that do
+    not exist on the mirror (#563). Duplicate pairs collapse to one sync.
+    """
+    src = ohlcv_store.source_name(source)
+    syncs: list[SymbolSync] = []
+    seen: set[tuple[str, str]] = set()
+    for symbol, timeframe in pairs:
+        sym = _check_symbol(symbol)
+        token = ohlcv_store.tf_token(timeframe)
+        if (sym, token) in seen:
+            continue
+        seen.add((sym, token))
+        syncs.append(
+            SymbolSync(
+                symbol=sym,
+                token=token,
+                includes=(
+                    f"{sym}_{token}.parquet",
+                    f"{sym}_{token}_*.parquet",
+                ),
+            )
+        )
+    if not syncs:
+        raise ValueError("fetch_ohlcv requires at least one pair")
+    return FetchPlan(
+        source=src,
+        manifest_key=f"{src}/{MANIFEST_NAME}",
+        syncs=tuple(syncs),
+    )
+
+
+def _parse_pairs(value: str) -> list[tuple[str, str]]:
+    """``SYM:TF`` tokens (comma/space separated) → ``(symbol, timeframe)``."""
+    pairs: list[tuple[str, str]] = []
+    for item in _split_csv(value, what="pairs"):
+        parts = item.split(":")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise ValueError(
+                f"Invalid OHLCV pair: {item!r} (expected SYMBOL:TIMEFRAME)"
+            )
+        pairs.append((parts[0].strip(), parts[1].strip()))
+    return pairs
+
+
 def _aws_env() -> dict[str, str]:
     env = dict(os.environ)
     missing = [
@@ -253,12 +304,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--source", default=DEFAULT_SOURCE)
     parser.add_argument(
-        "--symbols", required=True, help="Comma/space separated symbols."
+        "--symbols",
+        default="",
+        help="Comma/space separated symbols (required unless --pairs).",
     )
     parser.add_argument(
         "--timeframes",
-        required=True,
-        help="Comma/space separated platform timeframes (1h, 1d, tick, ...).",
+        default="",
+        help=(
+            "Comma/space separated platform timeframes (1h, 1d, tick, ...); "
+            "required unless --pairs."
+        ),
+    )
+    parser.add_argument(
+        "--pairs",
+        default="",
+        help=(
+            "Comma/space separated SYMBOL:TIMEFRAME pairs (e.g. "
+            "'XAUUSD:1h EURUSD:1d'); mutually exclusive with "
+            "--symbols/--timeframes."
+        ),
     )
     parser.add_argument("--bucket", default=DEFAULT_BUCKET)
     parser.add_argument(
@@ -268,9 +333,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    symbols = _split_csv(args.symbols, what="symbols")
-    timeframes = _split_csv(args.timeframes, what="timeframes")
-    plan = fetch_plan(args.source, symbols, timeframes)
+    if args.pairs:
+        if args.symbols or args.timeframes:
+            print(
+                "error: --pairs cannot be combined with "
+                "--symbols/--timeframes",
+                file=sys.stderr,
+            )
+            return 2
+        plan = fetch_plan_pairs(args.source, _parse_pairs(args.pairs))
+    else:
+        if not args.symbols or not args.timeframes:
+            print(
+                "error: pass --pairs or both --symbols and --timeframes",
+                file=sys.stderr,
+            )
+            return 2
+        plan = fetch_plan(
+            args.source,
+            _split_csv(args.symbols, what="symbols"),
+            _split_csv(args.timeframes, what="timeframes"),
+        )
 
     if args.dry_run:
         print(

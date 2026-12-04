@@ -83,8 +83,7 @@ jobs:
         id: ohlcv
         uses: ./.github/actions/fetch-ohlcv
         with:
-          symbols: ${{ steps.native-golden-reqs.outputs.symbols }}
-          timeframes: ${{ steps.native-golden-reqs.outputs.timeframes }}
+          pairs: ${{ steps.native-golden-reqs.outputs.pairs }}
           dest: ${{ env.OHLCV_DATA_DIR }}
           r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
           r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}

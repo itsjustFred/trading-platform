@@ -258,7 +258,10 @@ def test_main_requires_reason_when_writing(tmp_path: Path) -> None:
 
 def test_ci_requirements_cover_exactly_the_golden_slices() -> None:
     req = requirements.requirements(ROOT)
-    assert req == {"symbols": ["EURUSD", "XAUUSD"], "timeframes": ["1h"]}
+    # Pairs, not a symbols x timeframes cross product: once goldens span
+    # two timeframes the cross product would demand pairs that do not
+    # exist and abort the fetch (#563).
+    assert req == {"pairs": ["EURUSD:1h", "XAUUSD:1h"]}
 
 
 def test_requirements_handles_missing_symbols_timeframes(
@@ -269,17 +272,13 @@ def test_requirements_handles_missing_symbols_timeframes(
     )
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"job": {}}), encoding="utf-8")
-    assert requirements.requirements(tmp_path) == {
-        "symbols": [],
-        "timeframes": [],
-    }
+    assert requirements.requirements(tmp_path) == {"pairs": []}
 
 
 def test_requirements_github_output_format(capsys: pytest.CaptureFixture[str]) -> None:
     assert requirements.main(["--github-output"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "symbols=EURUSD XAUUSD",
-        "timeframes=1h",
+        "pairs=EURUSD:1h XAUUSD:1h",
     ]
 
 
