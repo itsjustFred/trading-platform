@@ -546,6 +546,9 @@ class TestEngineParity:
             "sqlite+pysqlite:///{name}.db",
             "sqlite:///file:{name}.db?uri=true",
             "sqlite:///{name}.db?timeout=30",
+            # Driver-prefixed spelling keeps ``%XX`` verbatim too: the
+            # dialect prefix changes nothing about filename handling.
+            "sqlite+pysqlite:///{name}%20enc.db",
             # ``#`` stays verbatim in a plain path even when the query carries
             # ``uri=true``: the flag only matters behind a ``file:`` prefix.
             "sqlite:///{name}#frag.db?uri=true",
