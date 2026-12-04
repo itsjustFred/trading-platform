@@ -100,11 +100,25 @@ def _record_file_for(record: Mapping[str, Any]) -> Path:
     return archive_dir() / f"{ARCHIVE_FILE_PREFIX}{day}{ARCHIVE_SUFFIX}"
 
 
+class SignalArchiveCounterDriftError(RuntimeError):
+    """``stats()`` saw ``completed`` exceed ``enqueued``.
+
+    Both counters move under ``_state_lock`` one-for-one with the records
+    they count, so the ordering is impossible unless a counter update was
+    lost - which is itself record loss. The shutdown loss check catches
+    this inside its fail-closed guard and reports the
+    ``signal_archive_records_lost`` alert rather than a clean ``pending``.
+    """
+
+
 class SignalArchive:
     """Bounded queue plus one writer thread appending JSONL records to disk.
 
-    Every public method is total: nothing here raises into the caller, because
-    the caller is the live signal path.
+    Every public method on the signal path is total: nothing here raises
+    into the caller, because the caller is the live signal path. The one
+    exception is :meth:`stats`, a diagnostic read whose
+    :class:`SignalArchiveCounterDriftError` exists precisely to surface a
+    broken archive to the shutdown loss check.
     """
 
     def __init__(self, *, queue_size: int = DEFAULT_QUEUE_SIZE, enabled: bool = True) -> None:
@@ -348,9 +362,12 @@ class SignalArchive:
                 # rather than floor at zero: the shutdown loss check reads
                 # ``stats`` inside its fail-closed guard, so a drifted
                 # archive reports the alert instead of a clean pending=0.
-                raise RuntimeError(
+                raise SignalArchiveCounterDriftError(
                     "signal archive counter drift: completed "
-                    f"({self.completed}) exceeds enqueued ({self.enqueued})"
+                    f"({self.completed}) exceeds enqueued ({self.enqueued}); "
+                    "a lost counter update is record loss, so the shutdown "
+                    "loss check fails closed with the "
+                    "signal_archive_records_lost alert"
                 )
             return {
                 "written": self.written,

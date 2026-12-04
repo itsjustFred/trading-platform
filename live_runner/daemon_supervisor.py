@@ -22,7 +22,13 @@ every wait is bounded:
   ``to_thread`` pool: production runs CPython only (an assumption, not an
   enforced constraint), and a foreign loop fails closed the same way - the
   join cannot verify its workers are done, so the lock stays held rather
-  than releasing unverified.
+  than releasing unverified. The probe/join pair assumes a loop whose
+  ``run_in_executor(None, ...)`` pool *is* the ``_default_executor``
+  attribute - true for CPython. A foreign loop that populated
+  ``_default_executor`` with a pool its ``to_thread`` does not use would
+  pass the probe yet fail the join at shutdown (exit 4 instead of the
+  startup exit 5); settling that needs a foreign-loop test matrix, which
+  is why uvloop stays out of the supported set.
 * :func:`daemon_lock_path` derives the lock file from the database file
   ``shared.database.live_db_path`` resolves - the file SQLAlchemy really
   opens - and refuses URLs that name no file unambiguously.
@@ -122,8 +128,10 @@ RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: Deadline for each ``run_in_executor`` call inside
 #: :func:`require_verifiable_worker_join`. The probe runs before the lock is
 #: taken, so an executor that accepts work but never finishes it must fail
-#: fast with ``WorkerJoinUnsupportedError`` rather than hang startup.
-_WORKER_JOIN_PROBE_TIMEOUT_SECONDS = 5.0
+#: fast with ``WorkerJoinUnsupportedError`` rather than hang startup. Public
+#: so an embedder on a very slow host can widen it without monkeypatching;
+#: like the other budgets it is a ceiling on a wait, not a spend.
+WORKER_JOIN_PROBE_TIMEOUT_SECONDS = 5.0
 
 #: The ordered shutdown phases and their budgets: name -> seconds. The order
 #: is the contract - ``tests/test_shutdown_budget_contract.py`` pins it, and
@@ -861,10 +869,13 @@ async def require_verifiable_worker_join() -> None:
         # Populate and exercise the default executor the way the daemon's
         # own ``to_thread`` calls will. Each call is bounded: an executor
         # that hangs would otherwise stall startup forever, before the
-        # lock is taken, with no refusal an operator can act on.
+        # lock is taken, with no refusal an operator can act on. This
+        # assumes ``run_in_executor(None, ...)`` uses the same pool the
+        # ``_default_executor`` attribute exposes - the CPython contract;
+        # a foreign loop violating it is the documented residual risk.
         await asyncio.wait_for(
             loop.run_in_executor(None, lambda: None),
-            timeout=_WORKER_JOIN_PROBE_TIMEOUT_SECONDS,
+            timeout=WORKER_JOIN_PROBE_TIMEOUT_SECONDS,
         )
         executor = getattr(loop, "_default_executor", None)
         if executor is None or not all(
@@ -878,14 +889,14 @@ async def require_verifiable_worker_join() -> None:
         # this is the object ``join_default_executor`` will shut down.
         await asyncio.wait_for(
             loop.run_in_executor(executor, lambda: None),
-            timeout=_WORKER_JOIN_PROBE_TIMEOUT_SECONDS,
+            timeout=WORKER_JOIN_PROBE_TIMEOUT_SECONDS,
         )
     except WorkerJoinUnsupportedError:
         raise
     except asyncio.TimeoutError as exc:
         raise WorkerJoinUnsupportedError(
             "the event loop's default executor probe did not finish within "
-            f"{_WORKER_JOIN_PROBE_TIMEOUT_SECONDS}s, so the shutdown worker "
+            f"{WORKER_JOIN_PROBE_TIMEOUT_SECONDS}s, so the shutdown worker "
             "join cannot be verified"
         ) from exc
     except Exception as exc:  # except-kind: propagate - becomes a fail-closed startup refusal

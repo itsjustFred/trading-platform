@@ -1320,7 +1320,7 @@ class TestWorkerJoin:
                 asyncio, "get_running_loop", lambda: _HungExecutorLoop()
             )
             monkeypatch.setattr(
-                supervisor, "_WORKER_JOIN_PROBE_TIMEOUT_SECONDS", 0.05
+                supervisor, "WORKER_JOIN_PROBE_TIMEOUT_SECONDS", 0.05
             )
             with pytest.raises(
                 supervisor.WorkerJoinUnsupportedError, match="did not finish"

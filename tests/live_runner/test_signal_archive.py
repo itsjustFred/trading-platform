@@ -215,7 +215,9 @@ def test_stats_fails_loudly_on_counter_drift(archive: SignalArchive) -> None:
     would hide it; ``stats`` must raise so the shutdown loss check fails
     closed instead of reading a clean zero."""
     archive.completed = archive.enqueued + 1
-    with pytest.raises(RuntimeError, match="counter drift"):
+    with pytest.raises(
+        sa.SignalArchiveCounterDriftError, match="counter drift"
+    ):
         archive.stats()
 
 
