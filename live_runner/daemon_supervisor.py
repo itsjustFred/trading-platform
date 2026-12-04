@@ -364,6 +364,10 @@ async def shutdown_cleanup(
     the operator, and a restart must find the account as it was left. The only
     broker mutations a shutdown lets run are ones the daemon had already started
     before the stop flag - and it lets them finish.
+
+    ``active_adapters`` is mutated: the mapping is cleared once the disconnect
+    phase starts so a timed-out phase cannot leave the caller believing its
+    adapters are still live. Callers must not inspect it after this returns.
     """
     validate_shutdown_budgets(
         drain_timeout=drain_timeout, cleanup_timeout=cleanup_timeout

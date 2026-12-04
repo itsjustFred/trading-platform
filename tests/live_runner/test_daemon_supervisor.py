@@ -959,10 +959,11 @@ class TestLockPath:
     def test_a_non_localhost_file_uri_authority_is_refused(self) -> None:
         """``file://evil.example.com/db.db?uri=true`` names no local file:
         SQLite itself refuses non-localhost authorities, so the resolver must
-        not invent ``/db.db`` for the lock to sit beside."""
+        not invent ``/db.db`` for the lock to sit beside - and the refusal
+        names the authority as the cause, not a generic missing path."""
         from shared.database import DatabaseFileUnresolvableError, database_file_for_url
 
-        with pytest.raises(DatabaseFileUnresolvableError):
+        with pytest.raises(DatabaseFileUnresolvableError, match="authority"):
             database_file_for_url(
                 "sqlite:///file://evil.example.com/db.db?uri=true"
             )

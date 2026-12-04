@@ -245,6 +245,32 @@ def _sqlite_url_requests_memory_db(url: str) -> bool:
     )
 
 
+def _sqlite_url_has_non_localhost_authority(url: str) -> bool:
+    """True for a ``file://<authority>/...`` URI in ``uri=true`` mode whose
+    authority is neither empty nor ``localhost``.
+
+    ``_sqlite_uri_file_path`` returns ``""`` for those - SQLite itself refuses
+    them - which ``sqlite_url_file`` cannot distinguish from a bare
+    ``sqlite://``. This check names the cause for the refusal message.
+    """
+    head, _, query = url.partition("?")
+    raw_part = head.split("///", 1)[1] if "///" in head else ""
+    if not raw_part.startswith("file:"):
+        return False
+    params = parse_qsl(query.partition("#")[0], keep_blank_values=True)
+    uri_mode = any(
+        key == "uri" and value.strip().lower() in _SQLITE_URI_TRUE_VALUES
+        for key, value in params
+    )
+    if not uri_mode:
+        return False
+    body = raw_part[len("file:") :]
+    if not body.startswith("//"):
+        return False
+    authority = body[2:].partition("/")[0]
+    return authority not in ("", "localhost")
+
+
 def database_file_for_url(url: str) -> Path:
     """The SQLite file ``url`` makes SQLAlchemy open, resolved to its real path.
 
@@ -288,6 +314,13 @@ def database_file_for_url(url: str) -> Path:
             "single-instance lock has somewhere to sit"
         )
     if not raw_file:
+        if _sqlite_url_has_non_localhost_authority(url):
+            raise DatabaseFileUnresolvableError(
+                f"DATABASE_URL {_redact_url_credentials(url)!r} names a "
+                "non-localhost file: URI authority; SQLite accepts only an "
+                "empty or localhost authority, so there is no file for the "
+                "daemon's single-instance lock to sit beside"
+            )
         raise DatabaseFileUnresolvableError(
             f"DATABASE_URL {_redact_url_credentials(url)!r} has no SQLite file "
             "path; refusing to guess one"
