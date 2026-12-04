@@ -139,6 +139,13 @@ def _load_intrabar_data(
 
 
 class NativeAdapter(EngineAdapter):
+    #: #431: ``TradeEngine`` resolves and enforces ``config.rules``.
+    supports_rules: bool = True
+    #: The only ``BacktestRuleSet`` field implemented today; a configured
+    #: sibling rule fails in ``build_backtest_config`` until an engine
+    #: actually applies it.
+    supported_rule_names: frozenset[str] = frozenset({"broker_volume"})
+
     @property
     def name(self) -> str:
         return "native"
@@ -199,6 +206,27 @@ class NativeAdapter(EngineAdapter):
             contract.PENDING_ENTRY_STAT_KEYS, 0
         )
         pending_entry_fill_bar_fallback = 0
+        # #431: broker_volume refusals, summed across symbols like the
+        # pending-entry counters so multi-symbol runs report the total.
+        broker_volume_refusals = 0
+        # The engine publishes a rule's counter/provenance only under a
+        # configured rule — remember which rules are configured so a
+        # symbol whose result lacks them fails loudly below instead of
+        # silently reporting a ruled run as rule-clean.
+        rules_config = getattr(config, "rules", None)
+        configured_rule_names = (
+            {
+                name
+                for name in type(rules_config).model_fields
+                if getattr(rules_config, name) is not None
+            }
+            if rules_config is not None
+            else set()
+        )
+        # #431/S-6: each engine publishes its resolved rule grids under
+        # ``meta.data["rules"][<rule>][symbol]``; merge them here so the
+        # adapter result carries every symbol's grid and provenance.
+        merged_rules: dict[str, dict[str, Any]] = {}
 
         for symbol_index, symbol in enumerate(config.symbols):
             # warmup_start extends the
@@ -261,6 +289,10 @@ class NativeAdapter(EngineAdapter):
                 asset_class=asset_class,
             )
             symbol_result = engine.run(data, strategy_module.generate_signals)
+            for rule_name, per_symbol in (
+                (symbol_result.meta.data.get("rules") or {}).items()
+            ):
+                merged_rules.setdefault(rule_name, {}).update(per_symbol)
             # #472: the fill basis is a property of the DATA, not the
             # slippage model — on a two-sided frame buys fill at the ask and
             # SHORT stops/TPs trigger on the ask whatever the resolved model
@@ -277,6 +309,27 @@ class NativeAdapter(EngineAdapter):
             }
 
             symbol_stats = symbol_result.stats or {}
+            symbol_meta = getattr(symbol_result, "meta", None)
+            symbol_rules = (
+                (getattr(symbol_meta, "data", None) or {}).get("rules") or {}
+            )
+            missing_rules = configured_rule_names - set(symbol_rules)
+            if missing_rules:
+                raise RuntimeError(
+                    f"rules {sorted(missing_rules)} are configured but "
+                    f"{symbol}'s engine result did not publish them under "
+                    'meta.data["rules"] — refusing to report a ruled run '
+                    "as rule-clean"
+                )
+            if "broker_volume" in configured_rule_names and (
+                contract.BROKER_VOLUME_REFUSALS_KEY not in symbol_stats
+            ):
+                raise RuntimeError(
+                    f"rules.broker_volume is configured but {symbol}'s "
+                    f"engine result lacks "
+                    f"{contract.BROKER_VOLUME_REFUSALS_KEY} — refusing to "
+                    "report an all-skip run as rule-clean"
+                )
             symbol_pending = (
                 symbol_stats.get(contract.PENDING_ENTRY_ORDERS_KEY) or {}
             )
@@ -318,6 +371,16 @@ class NativeAdapter(EngineAdapter):
                     raw_fallback,
                     symbol,
                 )
+            raw_refusals = symbol_stats.get(
+                contract.BROKER_VOLUME_REFUSALS_KEY, 0
+            )
+            if not isinstance(raw_refusals, int):
+                raise RuntimeError(
+                    f"{symbol}'s {contract.BROKER_VOLUME_REFUSALS_KEY} "
+                    f"stat is {raw_refusals!r}, not an int — refusing to "
+                    "sum a corrupted refusal count as zero"
+                )
+            broker_volume_refusals += raw_refusals
 
             all_trades.extend(symbol_result.trades)
             # Normalize exactly as the vectorbt adapter does. The native engine
@@ -417,6 +480,11 @@ class NativeAdapter(EngineAdapter):
             require_explicit_column_roles=config.require_explicit_column_roles,
             parameters=resolved_parameters,
         )
+        # Published only when a rule is configured — same condition the
+        # per-symbol engines use — so rule-free runs keep byte-identical
+        # meta (golden fixtures pin that).
+        if merged_rules:
+            meta.data["rules"] = merged_rules
 
         result = BacktestResult(
             meta=meta,
@@ -432,4 +500,19 @@ class NativeAdapter(EngineAdapter):
         result.stats[contract.PENDING_ENTRY_FILL_BAR_FALLBACK_KEY] = (
             pending_entry_fill_bar_fallback
         )
+        # Published only when the rule is configured — same condition the
+        # per-symbol engines use — so rule-free runs keep byte-identical
+        # stats (golden fixtures pin that).
+        if "broker_volume" in configured_rule_names:
+            result.stats[contract.BROKER_VOLUME_REFUSALS_KEY] = (
+                broker_volume_refusals
+            )
+            # The shared-equity replay can drop a ruled trade whose
+            # re-scaled volume falls below the broker minimum — publish
+            # the count on stats too, or a truncated multi-symbol run
+            # reads as a thin one in stats.json.
+            if len(config.symbols) > 1:
+                result.stats[contract.BROKER_VOLUME_DROPPED_KEY] = int(
+                    shared_summary.get("broker_volume_dropped", 0)
+                )
         return result
