@@ -17,6 +17,7 @@ from typing import Any, Callable
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from runner.engines import contract
+from runner.engines.rules import BacktestRuleSet
 from shared.logging import get_logger
 from shared.models import VALID_TIMEFRAMES, BacktestResult
 from shared.strategy_registry import load_strategy_meta_strict, read_strategy_source
@@ -271,6 +272,11 @@ class BacktestConfig(BaseModel):
     data_dir: str = ""
     data_source: str = ""
     parameters: dict[str, Any] = Field(default_factory=dict)
+    # #431: configurable per-run rule set (``rules.broker_volume`` today —
+    # live-parity minimum volume / lot step, or the legacy round-up). None
+    # is the default and reproduces legacy behaviour exactly; only the
+    # native engine applies rules so far.
+    rules: BacktestRuleSet | None = None
 
     def __init__(self, **data: Any) -> None:
         # Fold the deprecated max_position_pct spelling through the same shared
@@ -422,6 +428,18 @@ def native_strategy_parameter_errors(
 
 class EngineAdapter(ABC):
     """Abstract base class for backtest engine adapters."""
+
+    #: Whether the adapter applies ``BacktestConfig.rules`` (#431).
+    #: Only the native engine does today; ``build_backtest_config`` refuses
+    #: a ruled request on an engine that cannot honour it, so a declared
+    #: broker rule can never be silently ignored into wrong results.
+    supports_rules: bool = False
+    #: The ``BacktestRuleSet`` field names this adapter actually implements
+    #: (#431). ``build_backtest_config`` refuses a rule set carrying a
+    #: configured rule outside this set — a sibling rule (e.g. a future
+    #: ``loss_breaker``) must fail loudly on engines that do not apply it
+    #: rather than pass the coarse ``supports_rules`` gate untouched.
+    supported_rule_names: frozenset[str] = frozenset()
 
     @property
     @abstractmethod

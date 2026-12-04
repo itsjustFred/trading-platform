@@ -68,6 +68,7 @@ def _execution_rows(database) -> list[dict[str, Any]]:
                 "broker_order_id": row.broker_order_id,
                 "dedupe_key": row.dedupe_key,
                 "broker_fill_id": row.broker_fill_id,
+                "broker_position_id": getattr(row, "broker_position_id", None),
                 "order_type": row.order_type,
                 "requested_qty": row.requested_qty,
             }
@@ -332,8 +333,8 @@ def test_alpaca_leg_close_books_the_exact_close_row(alpaca_db) -> None:
 # ─── Alpaca: reconciliation flag causes ──────────────────────────────────────
 
 
-def test_alpaca_unattributed_order_fill_flags_with_its_cause(alpaca_db) -> None:
-    """A UUID client order id naming no persisted signal flags, never books."""
+def test_alpaca_foreign_order_fill_flags_with_its_cause(alpaca_db) -> None:
+    """A UUID client order id naming no signal on this account flags, never books."""
     _alpaca_signal(alpaca_db)
     adapter = _alpaca_adapter()
     unknown_signal = "99999999-9999-4999-8999-999999999999"
@@ -349,9 +350,9 @@ def test_alpaca_unattributed_order_fill_flags_with_its_cause(alpaca_db) -> None:
     flags = _audit_flags(alpaca_db, ALPACA_ACCOUNT)
     assert len(flags) == 1
     detail = flags[0]["detail"]
-    assert detail["cause"] == "alpaca_unattributed_order_fill"
+    assert detail["cause"] == "alpaca_foreign_order_fill"
     assert detail["symbol"] == "AAPL"
-    # Only the seeded entry row exists - the unattributed fill wrote nothing.
+    # Only the seeded entry row exists - the foreign fill wrote nothing.
     assert len(_execution_rows(alpaca_db)) == 1
 
 
@@ -664,6 +665,7 @@ def _fill_event(
     timestamp_ms: int = T0_MS,
     execution_type: int = 1,
     price: float = 1.2345,
+    position_id: int | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         executionType=execution_type,
@@ -671,6 +673,7 @@ def _fill_event(
         deal=SimpleNamespace(
             dealId=deal_id,
             orderId=45678,
+            positionId=position_id or 0,
             symbolId=CTRADER_SYMBOL_ID,
             filledVolume=volume,
             volume=volume,
@@ -783,6 +786,25 @@ def test_ctrader_fill_persists_the_exact_execution_row(ctrader_db) -> None:
     assert row["filled_qty"] == pytest.approx(500.0)
     assert row["actual_price"] == pytest.approx(1.2345)
     assert row["actual_price_observed"] == "observed"
+
+
+def test_ctrader_fill_persists_the_deal_position_id(ctrader_db) -> None:
+    """#422: ``deal.positionId`` lands on ``live_executions.broker_position_id``
+    so a later exit can pin to the position this entry opened without an
+    order-list read."""
+    signal_id = _ctrader_entry(ctrader_db)
+    adapter = _ctrader_adapter(ctrader_db)
+    adapter._order_id_to_signal_id[45678] = signal_id
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _fill_event(signal_id=signal_id, deal_id=1001, position_id=42)
+        )
+    )
+
+    rows = _execution_rows(ctrader_db)
+    row = next(r for r in rows if r["dedupe_key"] == "ctrader:deal:1001")
+    assert row["broker_position_id"] == 42
 
 
 def test_ctrader_partial_fill_persists_the_event_slice(ctrader_db) -> None:
@@ -961,6 +983,21 @@ def _assert_flag(ctrader_db, cause: str) -> None:
     flags = _audit_flags(ctrader_db, CTRADER_ACCOUNT)
     assert len(flags) == 1, flags
     assert flags[0]["detail"]["cause"] == cause
+
+
+def test_ctrader_foreign_order_fill_flags_with_its_cause(ctrader_db) -> None:
+    """A clientOrderId naming no signal on this account flags, never books."""
+    adapter = _ctrader_adapter(ctrader_db)
+    unknown_signal = "99999999-9999-4999-8999-999999999999"
+
+    asyncio.run(
+        adapter._persist_execution_event(
+            _order_fill_event(signal_id=unknown_signal, executed_volume=500_000)
+        )
+    )
+
+    _assert_flag(ctrader_db, "ctrader_foreign_order_fill")
+    assert _execution_rows(ctrader_db) == []
 
 
 def test_ctrader_close_without_position_id_flags_no_position_id(ctrader_db) -> None:

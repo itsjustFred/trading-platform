@@ -844,6 +844,7 @@ class FakeCTraderBroker:
         res = _m.ProtoOATraderRes()
         res.ctidTraderAccountId = self.account_id
         trader = res.trader
+        trader.ctidTraderAccountId = self.account_id
         trader.balance = round(self.balance_ccy * 10 ** self.money_digits)
         trader.moneyDigits = self.money_digits
         trader.leverageInCents = self.leverage_in_cents

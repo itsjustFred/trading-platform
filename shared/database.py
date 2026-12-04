@@ -938,6 +938,10 @@ class LiveExecutionModel(SQLModel, table=True):
     # uniqueness constraint - `dedupe_key` is what enforces uniqueness, and indexing this would
     # invite reading it as one. Adapters with no such id leave it NULL.
     broker_fill_id: int | None = Field(default=None, nullable=True)
+    # The broker's per-position id the fill belongs to (cTrader `deal.positionId`, #422).
+    # Same contract as `broker_fill_id`: evidence, not a constraint - nullable, unindexed,
+    # and NULL both for adapters with no such id and for rows written before the column.
+    broker_position_id: int | None = Field(default=None, nullable=True)
     # Whether `actual_price` is a price the broker stated: `observed`, `sent_bad`,
     # `absent`, or - for a reconcile remainder - `derived` / `derived_unavailable`.
     # Nullable and with no database default: a row written before this column existed has no
@@ -969,6 +973,7 @@ class LiveExecutionModel(SQLModel, table=True):
             if execution.dedupe_key is not None
             else None,
             broker_fill_id=execution.broker_fill_id,
+            broker_position_id=execution.broker_position_id,
             actual_price_observed=execution.actual_price_observed,
             order_type=_lift_optional_text(execution.order_type),
             requested_qty=(
@@ -999,6 +1004,7 @@ class LiveExecutionModel(SQLModel, table=True):
             broker_order_id=self.broker_order_id,
             dedupe_key=self.dedupe_key,
             broker_fill_id=self.broker_fill_id,
+            broker_position_id=self.broker_position_id,
             actual_price_observed=self.actual_price_observed,
             order_type=self.order_type,
             requested_qty=self.requested_qty,
@@ -2394,6 +2400,24 @@ def _add_live_executions_broker_fill_id(connection: Connection) -> None:
         connection.execute(text("ALTER TABLE live_executions ADD COLUMN broker_fill_id INTEGER"))
 
 
+def _add_live_executions_broker_position_id(connection: Connection) -> None:
+    """Add `live_executions.broker_position_id`, the broker's per-position id (#422).
+
+    On a hedging book every entry opens its own position, so the id the broker states on the
+    entry fill (`deal.positionId`) is the cheapest exact record of which position an entry
+    opened - the exit resolver prefers it over re-deriving the mapping with an order-list
+    read. Nullable with no default and no index: recorded evidence, not a constraint, exactly
+    like `broker_fill_id`. No-ops when the column already exists.
+    """
+    column_names = _table_column_names(connection, "live_executions")
+    if not column_names:
+        return
+    if "broker_position_id" not in column_names:
+        connection.execute(
+            text("ALTER TABLE live_executions ADD COLUMN broker_position_id INTEGER")
+        )
+
+
 def _add_live_executions_actual_price_observed(connection: Connection) -> None:
     """Add `live_executions.actual_price_observed`, the verdict on `actual_price`.
 
@@ -3077,7 +3101,9 @@ def _migrate_schema(engine: Engine | None = None) -> None:
         _add_live_executions_broker_fill_id(connection)
         _add_live_executions_actual_price_observed(connection)
         _add_live_executions_order_context_columns(connection)
-        # Last: the rebuild copies every column, so the additive ones must already exist.
+        _add_live_executions_broker_position_id(connection)
+        # Last of the additive columns before the rebuild: the rebuild copies every column,
+        # so the additive ones must already exist.
         _make_live_executions_commission_nullable(connection)
         # Independent of the rebuild (both run in one transaction); the rebuild copies whatever
         # sign the rows hold, so the order is not load-bearing.
@@ -3776,6 +3802,12 @@ def save_live_execution_up_to_cumulative(
                     existing.actual_price = float(record.actual_price)
                     # The verdict describes the stored price, so it travels with it.
                     existing.actual_price_observed = record.actual_price_observed
+                if existing.broker_position_id is None and record.broker_position_id is not None:
+                    # Only a GROWING amendment reaches this line (delta > 0 above): a fill
+                    # first stored before the column existed (or by a build that did not
+                    # record it) gains the id its amendment carries; an unchanged
+                    # redelivery returns early and backfills nothing (#422).
+                    existing.broker_position_id = record.broker_position_id
                 session.add(existing)
                 session.commit()
                 logger.info(
@@ -4078,6 +4110,9 @@ _BROKER_CLOSE_NAMESPACE = uuid5(NAMESPACE_URL, "trading-platform/live/broker-sid
 BROKER_CLOSE_REASON_ALPACA_STOP_LEG = "alpaca_bracket_stop"
 BROKER_CLOSE_REASON_ALPACA_TARGET_LEG = "alpaca_bracket_target"
 BROKER_CLOSE_REASON_ALPACA_LEG = "alpaca_bracket_leg"
+#: The protective-stop heal's market close (#435): a ``-reprotect`` order that
+#: is not a bracket leg at all, so it must not book as ``alpaca_bracket_leg``.
+BROKER_CLOSE_REASON_ALPACA_REPROTECT_CLOSE = "alpaca_reprotect_close"
 #: A cTrader position close the platform did not submit (SL/TP, flatten, manual).
 #: cTrader does not say WHICH of those fired, so one reason covers them all; the
 #: deal -> position -> opening-order -> clientOrderId chain is what makes the
@@ -4140,6 +4175,30 @@ def live_execution_dedupe_key_exists(dedupe_key: str) -> bool:
             .limit(1)
         ).first()
     return row is not None
+
+
+def list_live_execution_broker_position_ids(signal_id: str) -> list[int]:
+    """The distinct broker position ids recorded on one signal's fills (#422).
+
+    The cTrader exit resolver prefers this persisted ``deal.positionId`` over
+    re-deriving the entry->position mapping with an order-list read. Returns
+    only positive ids; an empty list means the signal predates the column (or
+    its broker never stated one) and the caller falls back to the resolver.
+    """
+    normalized_signal_id = str(signal_id or "").strip()
+    if not normalized_signal_id:
+        return []
+    init_db()
+    with get_session() as session:
+        rows = session.exec(
+            select(LiveExecutionModel.broker_position_id)
+            .where(LiveExecutionModel.signal_id == normalized_signal_id)
+            .where(LiveExecutionModel.broker_position_id.is_not(None))
+            .distinct()
+        ).all()
+    return sorted(
+        {int(value) for value in rows if value is not None and int(value) > 0}
+    )
 
 
 def live_execution_dedupe_keys_present(dedupe_keys: Iterable[str]) -> set[str]:
@@ -4729,6 +4788,96 @@ def list_live_deployment_unfilled_entry_order_refs(
         if broker_order_id:
             refs.add(str(broker_order_id))
     return refs
+
+
+def list_live_deployment_order_refs_by_symbol(
+    deployment_id: str,
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Every cancel ref the deployment ever persisted, grouped by symbol (#422).
+
+    One query for the whole scoped STOPPED sweep: each persisted signal
+    contributes its id and its ``broker_order_id`` under its upper-cased
+    symbol, exactly the union the per-symbol entry/exit ref queries produced -
+    partially and fully filled entries are kept (only the broker's
+    working-order list decides what can still be cancelled, so a resting
+    remainder must still be named), and exit signals' refs are kept for the
+    same reason. ``broker_close`` rows that are not exit signals contribute
+    nothing: they are synthetic ledger records of closes that already
+    happened, so their ``broker_order_id`` names an already-filled closing
+    order, never a working one - and after an account repoint a stale
+    numeric id could otherwise collide with a sibling's live order.
+
+    Returns ``(refs_by_symbol, unattributed_refs)``: a row whose symbol is
+    blank cannot be grouped, so its refs come back separately. The caller
+    MUST surface them (e.g. as ``unknown`` in the cancel outcome) rather
+    than drop them - a ref that vanishes here is a still-working order the
+    stamp gate never sees.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the order refs")
+    init_db()
+    with get_session() as session:
+        signal_rows = session.exec(
+            select(
+                LiveSignalModel.id,
+                LiveSignalModel.symbol,
+                LiveSignalModel.broker_order_id,
+                LiveSignalModel.source,
+                LiveSignalModel.metadata_json,
+            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+        ).all()
+    refs_by_symbol: dict[str, set[str]] = {}
+    unattributed_refs: set[str] = set()
+    for signal_id, symbol, broker_order_id, source, metadata in signal_rows:
+        normalized_symbol = str(symbol or "").strip().upper()
+        metadata_dict = metadata if isinstance(metadata, dict) else {}
+        if not is_exit_only_signal_metadata(
+            metadata_dict
+        ) and str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE:
+            continue
+        refs = {str(signal_id)}
+        if broker_order_id:
+            refs.add(str(broker_order_id))
+        if not normalized_symbol:
+            unattributed_refs.update(refs)
+            continue
+        refs_by_symbol.setdefault(normalized_symbol, set()).update(refs)
+    return refs_by_symbol, unattributed_refs
+
+
+def list_live_deployment_entry_signal_ids(deployment_id: str) -> set[str]:
+    """Every entry signal id the deployment ever persisted (#422).
+
+    The set a hedged position's opening orders can resolve into: exits
+    (``exit_only`` metadata) and broker-side closes are excluded with the
+    same predicate :func:`list_live_deployment_unfilled_entry_order_refs`
+    uses. Filled-and-closed entries are included on purpose - a position the
+    ledger thinks is flat can still be open at the broker, and its opener is
+    still this deployment's.
+    """
+    normalized_deployment_id = str(deployment_id or "").strip()
+    if not normalized_deployment_id:
+        raise ValueError("A deployment id is required for the entry signal ids")
+    init_db()
+    with get_session() as session:
+        signal_rows = session.exec(
+            select(
+                LiveSignalModel.id,
+                LiveSignalModel.source,
+                LiveSignalModel.metadata_json,
+            ).where(LiveSignalModel.deployment_id == normalized_deployment_id)
+        ).all()
+    ids: set[str] = set()
+    for signal_id, source, metadata in signal_rows:
+        metadata_dict = metadata if isinstance(metadata, dict) else {}
+        if (
+            is_exit_only_signal_metadata(metadata_dict)
+            or str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE
+        ):
+            continue
+        ids.add(str(signal_id))
+    return ids
 
 
 def list_live_deployment_open_entry_counts_by_symbol(
@@ -5791,6 +5940,9 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
     this same test or the two sides can disagree about which side of the
     ledger a fill lands on.
     """
+    # Lazy: keeps shared/ free of an import-time dependency on live_runner.
+    from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
+
     exit_only = metadata.get("exit_only")
     if isinstance(exit_only, str):
         # JSON metadata can carry "false" as a string, which bool() would
@@ -5798,7 +5950,11 @@ def is_exit_only_signal_metadata(metadata: Mapping[str, Any]) -> bool:
         # rest of the codebase accepts for boolean config.
         exit_only = exit_only.strip().lower() in {"1", "true", "yes", "y", "on"}
     return bool(exit_only) or (
-        str(metadata.get("risk_sizing_mode") or "").strip().lower() == "exit_only"
+        # EXIT_ONLY_RISK_SIZING_MODE is the single source of this literal:
+        # every caller shares this predicate, so the constant's value is the
+        # contract - renaming it is a deliberate, repo-wide change.
+        str(metadata.get("risk_sizing_mode") or "").strip().lower()
+        == EXIT_ONLY_RISK_SIZING_MODE
     )
 
 
@@ -7613,9 +7769,18 @@ def list_live_control_audit(
     *,
     limit: int = 100,
     target_id: str | None = None,
+    action: str | None = None,
+    created_after: datetime | None = None,
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
-    """Most recent first. Read-only; there is no delete path on purpose."""
+    """Most recent first. Read-only; there is no delete path on purpose.
+
+    ``limit`` is capped at 1000 rows per page; callers needing a complete
+    window must bound it with ``created_after`` and page with ``offset`` -
+    the cap silently drops the oldest rows otherwise.
+    """
     bounded = max(1, min(int(limit or 100), 1000))
+    bounded_offset = max(0, int(offset or 0))
     init_db()
     with get_session() as session:
         statement = select(LiveControlAuditModel)
@@ -7623,8 +7788,26 @@ def list_live_control_audit(
             statement = statement.where(
                 LiveControlAuditModel.target_id == str(target_id).strip()
             )
+        if action is not None:
+            statement = statement.where(
+                LiveControlAuditModel.action == str(action).strip()
+            )
+        if created_after is not None:
+            # ``created_at`` is stored naive UTC (``_utcnow_naive``).
+            if created_after.tzinfo is not None:
+                created_after = created_after.astimezone(timezone.utc).replace(
+                    tzinfo=None
+                )
+            statement = statement.where(
+                LiveControlAuditModel.created_at >= created_after
+            )
         rows = session.exec(
-            statement.order_by(LiveControlAuditModel.created_at.desc()).limit(bounded)
+            statement.order_by(
+                LiveControlAuditModel.created_at.desc(),
+                LiveControlAuditModel.id.desc(),
+            )
+            .offset(bounded_offset)
+            .limit(bounded)
         ).all()
     return [
         {

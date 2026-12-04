@@ -5173,6 +5173,11 @@ def _resolver_adapter() -> CTraderLiveAdapter:
         account_id="46736452",
     )
     adapter._position_ids_by_symbol = {"EURUSD": (10, 11)}
+    # These tests exercise the order-list opener check, which is the
+    # not-proven-hedged path: pin the account type so ``account_type`` never
+    # reaches for the broker (an unstubbed ``_fetch_trader`` would try to
+    # connect). Tests that need hedged/unreadable override this.
+    adapter._account_type = "netted"
     return adapter
 
 
@@ -5205,7 +5210,7 @@ def _stub_resolver(
 
     fetched: list[int] = []
 
-    async def _fetch(position_id: int):
+    async def _fetch(position_id: int, **_kwargs):
         fetched.append(int(position_id))
         return orders_by_position.get(int(position_id))
 
@@ -5465,6 +5470,7 @@ def test_position_orders_cache_expired_ttl_refetches(monkeypatch) -> None:
         time.monotonic() - adapter._POSITION_ORDERS_CACHE_TTL_SECONDS - 1.0,
         orders,
         500,
+        None,
     )
 
     assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", wanted)) == 10
@@ -5478,7 +5484,7 @@ def test_position_orders_cache_does_not_pin_unreadable_reads(monkeypatch) -> Non
     adapter._position_ids_by_symbol = {"EURUSD": (10,)}
     calls = {"n": 0}
 
-    async def _fetch(position_id: int):
+    async def _fetch(position_id: int, **_kwargs):
         calls["n"] += 1
         return None
 
@@ -5603,7 +5609,7 @@ def test_account_type_unknown_value_is_none() -> None:
 # would let a strategy exit cancel a live position's stop.
 
 
-def _cancel_test_adapter(orders: list[SimpleNamespace]):
+def _cancel_test_adapter(monkeypatch, orders: list[SimpleNamespace]):
     adapter = CTraderLiveAdapter(
         app_id="app",
         app_secret="secret",
@@ -5632,6 +5638,13 @@ def _cancel_test_adapter(orders: list[SimpleNamespace]):
         cancelled.append(int(order_id))
 
     adapter._cancel_order_id = _cancel
+    # The grouped cancel verifies an id-only match by resolving the order id
+    # back to a signal on this account; echoing the id itself keeps it inside
+    # the deployment's ref set, which is what a persisted own-order looks like.
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, broker_order_id: str(broker_order_id),
+    )
     return adapter, cancelled
 
 
@@ -5654,8 +5667,9 @@ def _book_order(
     )
 
 
-def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol() -> None:
+def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(1, order_type=1),
             _book_order(2, order_type=2, client_order_id="sig-2"),
@@ -5670,10 +5684,12 @@ def test_cancel_orders_cancels_matching_limit_and_stop_on_symbol() -> None:
     assert outcome.failed == ()
 
 
-def test_cancel_orders_never_touches_position_protections() -> None:
-    """A ref colliding with an attached SL/TP protection must not cancel it:
-    protections are not in the cancellable order-type set at all."""
+def test_cancel_orders_never_touches_position_protections(monkeypatch) -> None:
+    """A ref colliding with an attached SL/TP protection must not cancel it
+    and must not report it either: protections are position risk controls,
+    never a ref target - the orphaned-protection sweep owns them."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(7, order_type=5, client_order_id="entry-sig"),
             _book_order(8, order_type=1),
@@ -5684,10 +5700,32 @@ def test_cancel_orders_never_touches_position_protections() -> None:
 
     assert cancelled == []
     assert outcome.completed == 0
+    assert outcome.unknown == ()
+    assert outcome.complete is True
 
 
-def test_cancel_orders_leaves_other_symbols_working_and_dead_orders() -> None:
+def test_cancel_orders_reports_a_matched_working_market_order(monkeypatch) -> None:
+    """A MARKET entry can rest with a partial fill; a ref naming it must not
+    read complete just because MARKET orders are not cancellable."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [
+            _book_order(4, order_type=4, client_order_id="mkt-sig"),
+            _book_order(5, order_type=4, status=2, client_order_id="dead-sig"),
+        ]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"mkt-sig", "dead-sig"}, symbol="EURUSD"))
+
+    assert cancelled == []
+    # The filled MARKET order is dead and skipped; the working one is reported.
+    assert outcome.unknown == ("order:4",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_leaves_other_symbols_working_and_dead_orders(monkeypatch) -> None:
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [
             _book_order(1, symbol_id=200),  # GBPUSD: ref names it, wrong symbol
             _book_order(2, status=2),  # filled: not working
@@ -5699,10 +5737,13 @@ def test_cancel_orders_leaves_other_symbols_working_and_dead_orders() -> None:
 
     assert cancelled == []
     assert outcome.completed == 0
+    # The GBPUSD order is named by a ref but is not provably this symbol's to
+    # cancel: it is reported, never silently skipped (#422).
+    assert outcome.unidentified == ("order:1",)
 
 
-def test_cancel_orders_unresolvable_symbol_is_unidentified() -> None:
-    adapter, cancelled = _cancel_test_adapter([_book_order(9, symbol_id=999)])
+def test_cancel_orders_unresolvable_symbol_is_unidentified(monkeypatch) -> None:
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(9, symbol_id=999)])
 
     outcome = asyncio.run(adapter.cancel_orders({"9"}, symbol="EURUSD"))
 
@@ -5710,8 +5751,9 @@ def test_cancel_orders_unresolvable_symbol_is_unidentified() -> None:
     assert outcome.unidentified == ("order:9",)
 
 
-def test_cancel_orders_refused_cancel_is_failed_not_dropped() -> None:
+def test_cancel_orders_refused_cancel_is_failed_not_dropped(monkeypatch) -> None:
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [_book_order(1), _book_order(2)]
     )
 
@@ -5729,10 +5771,11 @@ def test_cancel_orders_refused_cancel_is_failed_not_dropped() -> None:
     assert outcome.failed == ("1",)
 
 
-def test_cancel_orders_unknown_outcome_is_recorded_and_the_rest_continue() -> None:
+def test_cancel_orders_unknown_outcome_is_recorded_and_the_rest_continue(monkeypatch) -> None:
     """An unclassifiable answer is ``unknown`` per item - not done, not
     refused - and the remaining named orders are still cancelled."""
     adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
         [_book_order(1), _book_order(2), _book_order(3)]
     )
 
@@ -6596,3 +6639,1332 @@ def test_order_cancel_rejected_close_submit_stays_an_unknown_outcome() -> None:
     with pytest.raises(RuntimeError, match="Order rejected") as excinfo:
         asyncio.run(submission)
     assert not isinstance(excinfo.value, BrokerOrderRejectedError)
+
+
+# ── Foreign fills (#429) ──────────────────────────────────────────────────────────────
+#
+# A second process trading the same cTrader account produces fills whose
+# clientOrderId is a UUID this daemon's database does not know - or knows only
+# under another account's deployment. The clientOrderId is only a claim; the
+# fill is booked solely when the signal it names lives on THIS account.
+
+
+def _foreign_fill_errors(caplog) -> list:
+    return [
+        record
+        for record in caplog.records
+        if record.levelname == "ERROR"
+        and "fill for a signal not owned by this account" in record.getMessage()
+    ]
+
+
+def test_a_fill_for_a_uuid_unknown_to_the_db_is_not_booked(
+    isolated_db, caplog, monkeypatch
+) -> None:
+    """#429: a well-formed UUID clientOrderId naming no signal is foreign or
+    unattributed - alerted with an alert key at ERROR severity, never
+    inserted."""
+    import logging
+
+    import live_runner.ctrader_adapter as ctrader_module
+
+    database = isolated_db[0]
+    adapter = _execution_adapter()
+    signal_id = "66666666-6666-4666-8666-666666666666"
+    event = _order_fill_event(signal_id=signal_id, executed_volume=500_000)
+    flagged: list[dict] = []
+    monkeypatch.setattr(
+        ctrader_module,
+        "flag_live_ledger_reconciliation",
+        lambda **kwargs: flagged.append(kwargs) or {},
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert [flag["cause"] for flag in flagged] == ["ctrader_foreign_order_fill"]
+    errors = _foreign_fill_errors(caplog)
+    assert len(errors) == 1
+    data = errors[0].data
+    assert data["client_order_id"] == signal_id
+    assert data["alert"] == "foreign_order_fill_not_booked"
+    assert data["alert_key"]
+
+
+def test_a_fill_for_another_accounts_signal_is_not_booked(
+    isolated_db, caplog
+) -> None:
+    """#429: the signal exists, but its deployment lives on another account -
+    booking it would corrupt that account's ledger."""
+    import logging
+    from datetime import datetime, timezone
+
+    database = isolated_db[0]
+    with database.get_session() as session:
+        session.add(database.LiveAccountModel(id="acc-2", broker="ctrader", name="acc-2"))
+        session.add(
+            database.LiveDeploymentModel(
+                id="dep-2",
+                strategy_name="other",
+                account_id="acc-2",
+                symbols_json=["EURUSD"],
+                timeframe="1m",
+            )
+        )
+        session.add(
+            database.LiveSignalModel(
+                id="77777777-7777-4777-8777-777777777777",
+                deployment_id="dep-2",
+                symbol="EURUSD",
+                action="BUY",
+                theoretical_price=1.2,
+                source="internal",
+                broker_order_id="",
+                timestamp=datetime.now(timezone.utc),
+            )
+        )
+        session.commit()
+    adapter = _execution_adapter()
+    event = _order_fill_event(
+        signal_id="77777777-7777-4777-8777-777777777777",
+        executed_volume=500_000,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    assert len(_foreign_fill_errors(caplog)) == 1
+
+
+def _foreign_deal_fill_event(*, signal_id: str, deal_id: int):
+    """A deal-level foreign fill: the dedupe key is the broker deal id."""
+    return SimpleNamespace(
+        executionType=1,
+        order=SimpleNamespace(
+            orderId=45678,
+            clientOrderId=signal_id,
+            executedVolume=500_000,
+            utcLastUpdateTimestamp=1_700_000_000_000,
+        ),
+        deal=SimpleNamespace(
+            dealId=deal_id,
+            orderId=45678,
+            symbolId=1,
+            filledVolume=500_000,
+            executionPrice=1.2345,
+            executionTimestamp=1_700_000_000_000,
+            commission=0.0,
+        ),
+        HasField=lambda field: field in {"order", "deal"},
+    )
+
+
+def test_a_foreign_deal_fill_redelivery_alerts_once_per_deal(
+    isolated_db, caplog
+) -> None:
+    """#429: cTrader dedupes foreign fills per deal, not per order - a
+    redelivered deal alerts once and the log carries the deal id."""
+    import logging
+
+    database = isolated_db[0]
+    adapter = _execution_adapter()
+    signal_id = "88888888-8888-4888-8888-888888888888"
+    event = _foreign_deal_fill_event(signal_id=signal_id, deal_id=9001)
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(adapter._persist_execution_event(event))
+        asyncio.run(adapter._persist_execution_event(event))
+
+    assert _rows(database) == []
+    errors = _foreign_fill_errors(caplog)
+    assert len(errors) == 1
+    data = errors[0].data
+    assert data["deal_id"] == 9001
+    assert data["alert_key"] == "foreign-fill:acc-1:deal:9001"
+
+
+# ── #422 step 3: persisted positionId + order label ──────────────────────────
+#
+# The entry fill's ``deal.positionId`` is persisted on ``live_executions``; the
+# exit resolver prefers it over the order-list opener read, requires it to
+# still be open, and fails closed when the persisted evidence and the open
+# book disagree. ``request.label`` carries a short deployment tag for broker-
+# side visibility: an 8-char deployment-id prefix that stays unique among the
+# account's deployments (longer on collision) plus the strategy name,
+# sanitised to ``[A-Za-z0-9._-]`` within the broker's 100-byte label limit.
+
+
+def _seed_positioned_entry(
+    database, dep: str, *, position_id: int | None, symbol: str = "EURUSD"
+):
+    """A persisted entry signal with one fill that recorded ``position_id``."""
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    from shared.models import LiveExecution
+    from tests.builders import make_live_signal
+
+    signal = make_live_signal(
+        deployment_id=dep,
+        symbol=symbol,
+        action="buy",
+        theoretical_price=1.1,
+        timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        metadata={"broker_order_id": "45678"},
+    )
+    signal_id, created = database.save_live_signal(signal)
+    assert created
+    assert database.save_live_execution(
+        LiveExecution(
+            signal_id=_uuid.UUID(signal_id),
+            actual_price=1.1,
+            filled_qty=1.0,
+            commission=0.0,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            broker_order_id="45678",
+            dedupe_key=f"ctrader:test:{signal_id}",
+            broker_position_id=position_id,
+        )
+    )
+    return signal_id
+
+
+def test_resolve_exit_position_target_prefers_the_persisted_position_id(
+    isolated_db, monkeypatch
+) -> None:
+    """A fill that recorded ``deal.positionId`` resolves without an
+    order-list read at all - that cheap path is what step 5 reconciliation
+    needs."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-persist"], account_id="acc-persist")
+    signal_id = _seed_positioned_entry(database, "dep-persist", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 43)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(monkeypatch, adapter, {})
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) == 42
+    assert fetched == [], "the persisted id must resolve without a broker order-list read"
+
+
+def test_resolve_exit_position_target_persisted_id_must_still_be_open(
+    isolated_db, monkeypatch
+) -> None:
+    """A persisted id that is no longer an open position pins NOTHING: the
+    step-2 refusal path takes over rather than closing a sibling's position
+    or falling back to a guess."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-stale"], account_id="acc-stale")
+    signal_id = _seed_positioned_entry(database, "dep-stale", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (43,)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(monkeypatch, adapter, {})
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == []
+
+
+def test_resolve_exit_position_target_several_persisted_ids_fail_closed(
+    isolated_db, monkeypatch
+) -> None:
+    """Two distinct position ids on one entry's fills is a ledger/broker
+    disagreement: refuse to pin rather than pick one."""
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    from shared.models import LiveExecution
+    from tests.conftest import seed_live_deployments
+
+    database = isolated_db[0]
+    seed_live_deployments(database, ["dep-ambig"], account_id="acc-ambig")
+    signal_id = _seed_positioned_entry(database, "dep-ambig", position_id=42)
+    assert database.save_live_execution(
+        LiveExecution(
+            signal_id=_uuid.UUID(signal_id),
+            actual_price=1.1,
+            filled_qty=0.5,
+            commission=0.0,
+            timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            broker_order_id="45678",
+            dedupe_key="ctrader:test:second",
+            broker_position_id=43,
+        )
+    )
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 43)}
+    adapter._account_type = "hedged"
+
+    async def _fetch(position_id: int):
+        raise AssertionError("an ambiguous persisted id must not reach the broker")
+
+    monkeypatch.setattr(adapter, "_fetch_position_orders", _fetch)
+
+    with pytest.raises(ValueError, match="several"):
+        asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id))
+
+
+def _shared_book_resolver(monkeypatch, adapter, signal_id: str):
+    """A two-position book where position 42 is SHARED: its opening orders
+    belong to ``signal_id`` and a sibling, so the exclusivity check resolves
+    it for neither. Returns the fetched-position list."""
+    import uuid as _uuid
+
+    other = str(_uuid.uuid4())
+    return _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            42: _position_orders(
+                _position_order(100, signal_id), _position_order(101, other)
+            ),
+            10: _position_orders(_position_order(102, str(_uuid.uuid4()))),
+        },
+    )
+
+
+def test_resolve_exit_position_target_ignores_persisted_id_on_a_netted_book(
+    isolated_db, monkeypatch
+) -> None:
+    """The persisted-id path is hedging-only. On a netted book several entries
+    merge into one ``positionId``, so a recorded id cannot prove which entry a
+    close belongs to - returning it here would pin a lot to a position its
+    siblings share, the #382 hazard the opener check exists to stop."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-netted"], account_id="acc-netted")
+    signal_id = _seed_positioned_entry(database, "dep-netted", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 10)}
+    adapter._account_type = "netted"
+    fetched = _shared_book_resolver(monkeypatch, adapter, signal_id)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == [42, 10], (
+        "a netted account must run the order-list opener check, not the "
+        "persisted-id shortcut"
+    )
+
+
+def test_resolve_exit_position_target_ignores_persisted_id_when_type_unreadable(
+    isolated_db, monkeypatch
+) -> None:
+    """An unreadable account type counts as not-hedged: the persisted path
+    stays off and the opener check decides, exactly like a proven netted
+    book."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-unknown"], account_id="acc-unknown")
+    signal_id = _seed_positioned_entry(database, "dep-unknown", position_id=42)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (42, 10)}
+    adapter._account_type = None
+    adapter._account_type_unreadable_at = time.monotonic()
+    fetched = _shared_book_resolver(monkeypatch, adapter, signal_id)
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) is None
+    assert fetched == [42, 10]
+
+
+def test_resolve_exit_position_target_null_rows_fall_back_to_the_opener_read(
+    isolated_db, monkeypatch
+) -> None:
+    """Hedged account but every fill predates the column (NULL
+    ``broker_position_id``): the persisted lookup finds nothing and the
+    order-list opener check still resolves the exit."""
+    database = isolated_db[0]
+    from tests.conftest import seed_live_deployments
+
+    seed_live_deployments(database, ["dep-null"], account_id="acc-null")
+    signal_id = _seed_positioned_entry(database, "dep-null", position_id=None)
+
+    adapter = _resolver_adapter()
+    adapter._position_ids_by_symbol = {"EURUSD": (10,)}
+    adapter._account_type = "hedged"
+    fetched = _stub_resolver(
+        monkeypatch,
+        adapter,
+        {10: _position_orders(_position_order(100, signal_id))},
+    )
+
+    assert asyncio.run(adapter.resolve_exit_position_target("EURUSD", signal_id)) == 10
+    assert fetched == [10]
+
+
+def _seed_label_deployments(database, rows: list[tuple[str, str]]) -> None:
+    """``(deployment_id, strategy_name)`` rows on account ``acc-label``."""
+    with database.get_session() as session:
+        if session.get(database.LiveAccountModel, "acc-label") is None:
+            session.add(
+                database.LiveAccountModel(id="acc-label", broker="ctrader", name="acc-label")
+            )
+        for dep_id, strategy_name in rows:
+            if session.get(database.LiveDeploymentModel, dep_id) is None:
+                session.add(
+                    database.LiveDeploymentModel(
+                        id=dep_id,
+                        strategy_name=strategy_name,
+                        account_id="acc-label",
+                        symbols_json=["EURUSD"],
+                        timeframe="1h",
+                    )
+                )
+        session.commit()
+
+
+def _label_adapter() -> CTraderLiveAdapter:
+    return CTraderLiveAdapter(
+        app_id="app",
+        app_secret="secret",
+        access_token="token",
+        account_id="12345",
+        account_config_id="acc-label",
+    )
+
+
+def test_order_label_uses_deployment_prefix_and_strategy_name(isolated_db) -> None:
+    """The maintainer's format: an 8-char deployment-id prefix plus the
+    strategy name."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "cccccccc-0000-4000-8000-000000000003"
+    _seed_label_deployments(database, [(dep, "grid-scalper")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "cccccccc-grid-scalper"
+
+
+def test_order_label_lengthens_the_prefix_on_a_collision(isolated_db) -> None:
+    """Two deployments sharing the first 8 characters must not share a label
+    prefix: the colliding one gets a longer prefix."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep_a = "aaaaaaaa-1111-4000-8000-000000000001"
+    dep_b = "aaaaaaaa-2222-4000-8000-000000000002"
+    _seed_label_deployments(
+        database, [(dep_a, "alpha"), (dep_b, "beta")]
+    )
+    adapter = _label_adapter()
+
+    label_a = adapter._build_order_label(make_live_signal(deployment_id=dep_a))
+    label_b = adapter._build_order_label(make_live_signal(deployment_id=dep_b))
+
+    assert label_a.startswith("aaaaaaaa-1"), label_a
+    assert label_b.startswith("aaaaaaaa-2"), label_b
+    assert label_a != label_b
+
+
+def test_order_label_is_truncated_to_the_broker_limit(isolated_db) -> None:
+    """cTrader's ``ProtoOANewOrderReq.label`` MaxLength is 100."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "dddddddd-0000-4000-8000-000000000004"
+    _seed_label_deployments(database, [(dep, "x" * 200)])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert len(label) <= 100
+    assert label.startswith("dddddddd-")
+
+
+def test_unique_order_label_prefix_boundary_needs_one_more_character() -> None:
+    """``common >= length`` is the collision boundary: two ids sharing exactly
+    the 8-char minimum differ at the 9th, so each keeps its full id as prefix.
+    UUID deployment ids always differ earlier (the 9th char is ``-``), but a
+    non-UUID id can land exactly here."""
+    from live_runner.ctrader_adapter import _unique_order_label_prefix
+
+    assert _unique_order_label_prefix("abcdefgh1", ["abcdefgh2"]) == "abcdefgh1"
+    assert _unique_order_label_prefix("abcdefgh2", ["abcdefgh1"]) == "abcdefgh2"
+    # One character of disagreement inside the minimum is already unique.
+    assert _unique_order_label_prefix("abcdefg1x", ["abcdefg2y"]) == "abcdefg1"
+
+
+def test_order_label_lookup_failure_degrades_to_the_bare_prefix(
+    isolated_db, monkeypatch
+) -> None:
+    """The label is advisory: a DB-read failure must degrade to the deployment
+    id prefix - the exact call ``submit_order`` awaits - never raise and block
+    the entry."""
+    import live_runner.ctrader_adapter as ctrader_adapter
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "eeeeeeee-0000-4000-8000-000000000005"
+    _seed_label_deployments(database, [(dep, "grid-scalper")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    def _boom(_deployment_id):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ctrader_adapter, "get_live_deployment", _boom)
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "eeeeeeee"
+
+
+def test_order_label_is_restricted_to_safe_ascii(isolated_db) -> None:
+    """The strategy name is user-chosen free text; anything outside
+    ``[A-Za-z0-9._-]`` is replaced so a broker reject can never block the
+    entry the label decorates."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "ffffffff-0000-4000-8000-000000000006"
+    _seed_label_deployments(database, [(dep, "my strat!")])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert label == "ffffffff-my_strat_"
+
+
+def test_order_label_byte_cap_counts_bytes_not_characters(isolated_db) -> None:
+    """A multibyte strategy name sanitises to ``_`` per character; the cap is
+    the broker's 100 *bytes*, so the result is pure ASCII and <= 100 bytes."""
+    from tests.builders import make_live_signal
+
+    database = isolated_db[0]
+    dep = "99999999-0000-4000-8000-000000000007"
+    _seed_label_deployments(database, [(dep, "é" * 200)])
+    signal = make_live_signal(deployment_id=dep, symbol="EURUSD")
+
+    label = _label_adapter()._build_order_label(signal)
+
+    assert len(label.encode("utf-8")) <= 100
+    safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    assert all(char in safe for char in label)
+
+
+# ── #422: scoped STOPPED enforcement on a shared hedged account ──────────────
+#
+# ``resolve_owned_positions`` classifies the whole open book with the same
+# exclusive-opener rule ``resolve_exit_position_target`` applies (#382/#550):
+# a position is this deployment's only when EVERY opening order resolves into
+# its entry-signal set. ``close_positions`` then closes exactly those ids -
+# never "by symbol", never the sibling's.
+
+
+def test_resolve_owned_positions_marks_only_exclusive_openers_owned(
+    monkeypatch,
+) -> None:
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),
+            _open_position(position_id=11, volume=600),
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a)),
+            11: _position_orders(_position_order(101, b)),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ()
+
+
+def test_resolve_owned_positions_unproven_positions_are_outstanding(
+    monkeypatch,
+) -> None:
+    """Mixed, unreadable, opener-less and unattributed positions block the
+    stamp; only a position whose openers ALL resolve to foreign signals is
+    skipped."""
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),   # openers {a, b}
+            _open_position(position_id=11, volume=500),   # openers {a, manual}
+            _open_position(position_id=12, volume=500),   # opener {b} - foreign
+            _open_position(position_id=13, volume=500),   # opener manual only
+            _open_position(position_id=14, volume=500),   # order list unreadable
+            _open_position(position_id=15, volume=500),   # no orders at all
+            _open_position(position_id=16, volume=500),   # openers {b, manual}
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a), _position_order(101, b)),
+            11: _position_orders(_position_order(100, a), _position_order(101, "manual")),
+            12: _position_orders(_position_order(100, b)),
+            13: _position_orders(_position_order(100, "manual")),
+            14: None,
+            15: _position_orders(),
+            16: _position_orders(_position_order(100, b), _position_order(101, "manual")),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == ()
+    assert set(resolution.unresolved) == {
+        "position-id:10:openers-not-exclusive",
+        "position-id:11:openers-not-exclusive",
+        "position-id:13:unattributed-opener",
+        "position-id:14:order-list-unreadable",
+        # The fixture carries no openTimestamp, so the broker-default window
+        # may have missed the opener: the label names that root cause.
+        "position-id:15:no-opening-order:open-timestamp-unreadable",
+        "position-id:16:unattributed-opener",
+    }
+    # The one provably-foreign position is named, not silently skipped, and
+    # does not itself block the stamp - the unresolved ones do.
+    assert resolution.foreign_position_ids == (12,)
+    assert resolution.blocks_stamp
+
+
+def test_resolve_owned_positions_unbuildable_row_is_unresolved_not_fatal(
+    monkeypatch,
+) -> None:
+    """A position whose row cannot be built (unmapped symbol id) marks only
+    itself unresolved - it must not abort attribution for the whole book."""
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    unmapped = _open_position(position_id=20, volume=500)
+    unmapped.tradeData.symbolId = 999
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),
+            unmapped,
+            _open_position(position_id=12, volume=500),
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a)),
+            12: _position_orders(_position_order(100, b)),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ("position-id:20:row-unreadable:symbol-id:999",)
+    assert resolution.foreign_position_ids == (12,)
+    assert resolution.blocks_stamp
+
+
+def test_resolve_owned_positions_scale_in_same_signal_is_owned(
+    monkeypatch,
+) -> None:
+    """Two opening orders of the SAME entry signal are one lot's scale-in,
+    not a shared position - the exclusivity set stays ``{a}``."""
+    import uuid as _uuid
+
+    a = str(_uuid.uuid4())
+    adapter = _positions_adapter([_open_position(position_id=10, volume=500)])
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(
+                _position_order(100, a), _position_order(101, a)
+            )
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ()
+
+
+def test_resolve_owned_positions_unreadable_book_raises() -> None:
+    """An unreadable position book closes nothing: the error propagates."""
+    adapter = _positions_adapter([])
+
+    async def _explode():
+        raise RuntimeError("reconcile failed")
+
+    adapter._fetch_open_positions = _explode
+
+    with pytest.raises(RuntimeError, match="reconcile failed"):
+        asyncio.run(adapter.resolve_owned_positions({"a-signal"}))
+
+
+def _close_positions_adapter(positions):
+    adapter = _positions_adapter(positions)
+    adapter._ProtoOAClosePositionReq = SimpleNamespace
+    sent: list = []
+
+    async def _send(request, **kwargs):
+        sent.append(request)
+        return SimpleNamespace()
+
+    adapter._send_request_with_refresh_retry = _send
+    return adapter, sent
+
+
+def test_close_positions_closes_only_the_named_positions() -> None:
+    """Only the requested ids get a ClosePositionReq; the rest are untouched."""
+    adapter, sent = _close_positions_adapter(
+        [
+            _open_position(position_id=10, volume=5000),
+            _open_position(position_id=11, volume=6000),
+            _open_position(position_id=12, volume=7000),
+        ]
+    )
+
+    outcome = asyncio.run(adapter.close_positions([10, 12]))
+
+    assert outcome.complete
+    assert outcome.completed == 2
+    assert [(req.positionId, req.volume) for req in sent] == [(10, 5000), (12, 7000)]
+
+
+def test_close_positions_reports_a_missing_id_as_unknown() -> None:
+    """A requested id absent from the post-resolve refetch is ``unknown``.
+
+    The caller resolved it as owned moments ago; "not seen" may be a position
+    that hit its broker SL/TP inside the window, or a truncated read. One
+    extra unstamped tick is cheap; stamping ``stopped_enforced_at`` over live
+    exposure is not.
+    """
+    adapter, sent = _close_positions_adapter([_open_position(position_id=10)])
+
+    outcome = asyncio.run(adapter.close_positions([10, 99]))
+
+    assert outcome.completed == 1
+    assert outcome.unknown == ("position:99:not-open",)
+    assert outcome.complete is False
+    assert [req.positionId for req in sent] == [10]
+
+
+def test_close_positions_rebuilds_the_book_maps_from_the_snapshot() -> None:
+    """After a scoped close the book maps are rebuilt from the fresh position
+    fetch minus the closes: the closed ids drop out, and so does any id a
+    sibling flattened between resolution and this sweep - the pre-close maps
+    are not subtracted from, they are replaced."""
+    adapter, _ = _close_positions_adapter(
+        [
+            _open_position(position_id=10, volume=5000),
+            _open_position(position_id=11, volume=6000),
+        ]
+    )
+    # Id 12 is stale: the maps still advertise it but the fresh fetch does
+    # not - a sibling's exit closed it in between.
+    adapter._position_ids_by_symbol = {"EURUSD": (10, 11, 12)}
+    adapter._position_volumes = {10: 5000, 11: 6000, 12: 7000}
+    adapter._position_orders_cache[10] = (0.0, object(), 5000, None)
+    adapter._position_orders_cache[11] = (0.0, object(), 6000, None)
+    adapter._position_orders_cache[12] = (0.0, object(), 7000, None)
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.complete
+    assert adapter._position_ids_by_symbol == {"EURUSD": (11,)}
+    assert adapter._position_volumes == {11: 6000}
+    # Only this sweep's own close is evicted from the orders cache: id 12 is
+    # absent from the fresh snapshot but may still be open (a truncated read
+    # cannot be told from a sibling's close), and the cache's own staleness
+    # guard handles a genuinely dead entry.
+    assert set(adapter._position_orders_cache) == {11, 12}
+
+
+def test_close_positions_reports_unusable_ids_as_unidentified() -> None:
+    adapter, sent = _close_positions_adapter([_open_position(position_id=10)])
+
+    outcome = asyncio.run(adapter.close_positions([0, -3, "junk", True]))
+
+    assert outcome.complete is False
+    assert outcome.unidentified == (
+        "position-id:0",
+        "position-id:-3",
+        "position-id:'junk'",
+        "position-id:True",
+    )
+    assert sent == []
+
+
+def test_close_position_proto_reports_an_unreadable_position_id() -> None:
+    """A position row whose id cannot be parsed is ``unidentified`` - never
+    a ``ClosePositionReq`` built on ``positionId=0`` (#422 S6/#14)."""
+    adapter = _positions_adapter([])
+    adapter._ProtoOAClosePositionReq = SimpleNamespace
+    sent: list = []
+
+    async def _send(request, **kwargs):
+        sent.append(request)
+        return SimpleNamespace()
+
+    adapter._send_request_with_refresh_retry = _send
+
+    for bad_id in (None, "junk", 0, -4, True):
+        bucket, _label = asyncio.run(
+            adapter._close_position_proto(
+                SimpleNamespace(
+                    positionId=bad_id,
+                    tradeData=SimpleNamespace(volume=5000),
+                )
+            )
+        )
+        assert bucket == "unidentified", bad_id
+
+    assert sent == []
+
+
+# ── #422 round 2: mutation-survivor pins ─────────────────────────────────────
+
+
+def test_cancel_orders_by_symbol_reports_a_cross_symbol_ref_collision(monkeypatch) -> None:
+    """A ref under EURUSD naming an order that lives on GBPUSD cannot be
+    proven this sweep's to cancel: unidentified, never silently skipped."""
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(7, symbol_id=200)])
+
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+
+    assert cancelled == []
+    assert outcome.unidentified == ("order:7",)
+
+
+def test_cancel_orders_by_symbol_ignores_a_terminal_cross_symbol_collision(
+    monkeypatch,
+) -> None:
+    """A filled/cancelled order whose stale id collides with another
+    symbol's ref cannot still fill, so it must not block the stamp."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(7, symbol_id=200, status=2)],
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+
+    assert cancelled == []
+    assert outcome.unidentified == ()
+    assert outcome.complete is True
+
+
+def test_cancel_orders_by_symbol_never_cancels_a_foreign_client_order_id(monkeypatch) -> None:
+    """A broker-order-id ref must not cancel an order whose clientOrderId
+    names a signal the stopped deployment does not own - the account may
+    have been repointed to a sibling deployment since the ref was stored."""
+    foreign, cancelled_foreign = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(7, client_order_id="sibling-signal")]
+    )
+    outcome = asyncio.run(
+        foreign.cancel_orders_by_symbol({"EURUSD": {"7"}})
+    )
+    assert cancelled_foreign == []
+    assert outcome.complete is True
+
+    # An empty clientOrderId (broker-assigned id) stays matchable.
+    anon, cancelled_anon = _cancel_test_adapter(monkeypatch, [_book_order(7)])
+    outcome = asyncio.run(anon.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled_anon == [7]
+    assert outcome.completed == 1
+
+    # A clientOrderId equal to the ref itself still matches.
+    own, cancelled_own = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(7, client_order_id="7")]
+    )
+    outcome = asyncio.run(own.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled_own == [7]
+    assert outcome.completed == 1
+
+
+def test_cancel_orders_by_symbol_verifies_id_only_matches_on_this_account(
+    monkeypatch,
+) -> None:
+    """A broker-order-id ref with a blank clientOrderId is only cancelled
+    when the order id resolves, on THIS account, to this deployment's own
+    signal - after a repoint a stale persisted id can collide with a foreign
+    working order the clientOrderId guard cannot catch (#422 review)."""
+    adapter, cancelled = _cancel_test_adapter(monkeypatch, [_book_order(7)])
+    # The id resolves to a signal that is NOT in this deployment's refs
+    # (a sibling's, or nothing at all): unidentified, never cancelled.
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, _broker_order_id: "sibling-signal-id",
+    )
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled == []
+    assert outcome.unidentified == ("order:7",)
+
+    monkeypatch.setattr(
+        "live_runner.ctrader_adapter.find_live_signal_id_by_broker_order_id",
+        lambda _account_id, _broker_order_id: None,
+    )
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"7"}}))
+    assert cancelled == []
+    assert outcome.unidentified == ("order:7",)
+
+
+def test_cancel_orders_by_symbol_skips_position_protections(monkeypatch) -> None:
+    """An SL/TP protection named by a ref is never cancelled and never
+    reported: protections belong to the orphaned-protection sweep."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [
+            _book_order(7, order_type=5, client_order_id="prot"),
+            _book_order(8),
+        ]
+    )
+
+    outcome = asyncio.run(
+        adapter.cancel_orders_by_symbol({"EURUSD": {"prot", "8"}})
+    )
+
+    assert cancelled == [8]
+    assert outcome.unidentified == ()
+    assert outcome.unknown == ()
+    assert outcome.failed == ()
+
+
+def test_cancel_orders_by_symbol_refused_cancel_is_failed_not_dropped(
+    monkeypatch,
+) -> None:
+    """A broker refusal inside the grouped sweep lands in ``failed`` and the
+    remaining refs are still attempted - same contract as the per-symbol path."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(1), _book_order(2)],
+    )
+
+    async def _cancel(order_id: int) -> None:
+        if order_id == 1:
+            raise CTraderApiError("TRADING_BAD_VOLUME", "refused")
+        cancelled.append(order_id)
+
+    adapter._cancel_order_id = _cancel
+
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"1", "2"}}))
+
+    assert cancelled == [2]
+    assert outcome.completed == 1
+    assert outcome.failed == ("1",)
+    assert outcome.complete is False
+
+
+def test_cancel_orders_still_cancels_through_the_grouped_sweep(monkeypatch) -> None:
+    """The per-symbol entry point delegates to the grouped pass."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(1, client_order_id="sig-1")]
+    )
+
+    outcome = asyncio.run(adapter.cancel_orders({"sig-1"}, symbol="EURUSD"))
+
+    assert cancelled == [1]
+    assert outcome.completed == 1
+
+
+def test_close_positions_reports_a_refused_close_as_failed() -> None:
+    adapter, _ = _close_positions_adapter(
+        [_open_position(position_id=10, volume=5000)]
+    )
+
+    async def _proto(position):
+        return "failed", "position:10"
+
+    adapter._close_position_proto = _proto
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.completed == 0
+    assert outcome.failed == ("position:10",)
+    assert outcome.complete is False
+
+
+def test_close_positions_clears_book_maps_when_the_post_close_refetch_fails() -> None:
+    """A failed post-close refetch must not reuse the known-stale pre-close
+    snapshot: a sibling may have flattened a position during the close
+    round-trips, and a lingering id could pin an exit to a dead - or
+    volume-coincidentally-live - position. The maps fail closed empty."""
+    positions = [
+        _open_position(position_id=10, volume=5000),
+        _open_position(position_id=11, volume=6000),
+    ]
+    adapter, _ = _close_positions_adapter(positions)
+    calls = {"n": 0}
+    real_fetch = adapter._fetch_open_positions
+
+    async def _fetch():
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("reconnect")
+        return await real_fetch()
+
+    adapter._fetch_open_positions = _fetch
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.complete
+    assert adapter._position_ids_by_symbol == {}
+    assert adapter._position_volumes == {}
+
+
+def test_position_order_window_anchors_at_the_open_timestamp() -> None:
+    from live_runner.reconciliation.ctrader_scan import (
+        BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
+    )
+
+    adapter = _positions_adapter([])
+    position = _open_position(position_id=10)
+    position.tradeData.openTimestamp = 1_700_000_000_000
+
+    window = adapter._position_order_window(position)
+
+    assert window is not None
+    assert window[0] == (
+        1_700_000_000_000 - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS
+    )
+    assert window[1] >= window[0]
+
+    unreadable = _open_position(position_id=11)
+    unreadable.tradeData.openTimestamp = "junk"
+    assert adapter._position_order_window(unreadable) is None
+
+
+def test_position_orders_cache_revalidates_when_the_window_changes() -> None:
+    """A cached order list taken under a different ``from`` bound is never
+    reused: a narrower window can miss the oldest opener row."""
+    import time as _time
+
+    adapter = _positions_adapter([])
+    adapter._position_volumes[10] = 500
+    fetched: list[object] = []
+
+    async def _fetch(position_id, **kwargs):
+        fetched.append(kwargs.get("from_timestamp_ms"))
+        return object()
+
+    adapter._fetch_position_orders = _fetch
+    adapter._position_orders_cache[10] = (
+        _time.monotonic(), "cached-orders", 500, 1000
+    )
+
+    first = asyncio.run(
+        adapter._position_orders_for_exit_target(
+            10, order_window=(1000, 2000)
+        )
+    )
+    assert first == "cached-orders"
+    assert fetched == []
+
+    second = asyncio.run(
+        adapter._position_orders_for_exit_target(
+            10, order_window=(2000, 3000)
+        )
+    )
+    assert fetched == [2000]
+    assert second != "cached-orders"
+
+    third = asyncio.run(
+        adapter._position_orders_for_exit_target(
+            10, order_window=(2000, 3000)
+        )
+    )
+    assert fetched == [2000]
+    assert third is second
+
+
+def test_resolve_owned_positions_unreadable_order_list_is_unresolved_only_for_that_position(
+    monkeypatch,
+) -> None:
+    """One position's order-list failure marks that position unresolved;
+    the rest are still attributed."""
+    import uuid as _uuid
+
+    owned = str(_uuid.uuid4())
+    foreign = str(_uuid.uuid4())
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),
+            _open_position(position_id=11, volume=500),
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, owned)),
+            11: _position_orders(_position_order(101, foreign)),
+        },
+    )
+    real_fetch = adapter._fetch_position_orders
+
+    async def _fetch(position_id, **kwargs):
+        if int(position_id) == 11:
+            raise RuntimeError("order list unreadable")
+        return await real_fetch(position_id, **kwargs)
+
+    adapter._fetch_position_orders = _fetch
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({owned}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ("position-id:11:order-list-error",)
+    assert resolution.foreign_position_ids == ()
+
+
+def test_resolve_owned_positions_foreign_only_openers_are_foreign_not_owned(
+    monkeypatch,
+) -> None:
+    import uuid as _uuid
+
+    owned = str(_uuid.uuid4())
+    foreign = str(_uuid.uuid4())
+    adapter = _positions_adapter([_open_position(position_id=12, volume=500)])
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {12: _position_orders(_position_order(100, foreign))},
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({owned}))
+
+    assert resolution.owned_position_ids == ()
+    assert resolution.unresolved == ()
+    assert resolution.foreign_position_ids == (12,)
+    assert not resolution.blocks_stamp
+
+
+def test_resolve_owned_positions_owned_plus_unattributed_opener_is_unresolved(
+    monkeypatch,
+) -> None:
+    """An owned opener mixed with an opener no signal claims is not proof
+    of exclusive ownership: unresolved, never owned."""
+    import uuid as _uuid
+
+    owned = str(_uuid.uuid4())
+    adapter = _positions_adapter([_open_position(position_id=11, volume=500)])
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            11: _position_orders(
+                _position_order(100, owned),
+                _position_order(101, "manual-opener"),
+            )
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({owned}))
+
+    assert resolution.owned_position_ids == ()
+    assert resolution.unresolved == ("position-id:11:openers-not-exclusive",)
+
+
+def test_close_positions_rejects_boolean_ids() -> None:
+    """``bool`` is an ``int`` subclass, not a position id: True/False are
+    unidentified and no ClosePositionReq is sent."""
+    adapter, sent = _close_positions_adapter([_open_position(position_id=1)])
+
+    outcome = asyncio.run(adapter.close_positions([True, False]))
+
+    assert outcome.unidentified == ("position-id:True", "position-id:False")
+    assert outcome.completed == 0
+    assert sent == []
+
+
+def test_resolve_owned_positions_requests_the_window_anchored_at_open(
+    monkeypatch,
+) -> None:
+    """B2: a long-held position's opener is older than the broker's default
+    "recent" order list, so ``resolve_owned_positions`` must fetch the order
+    list with the explicit ``(from, to)`` window built from the position's
+    own ``tradeData.openTimestamp``. The stub honours ``from_timestamp_ms``
+    the way the broker does: the opener is only returned when the bound is
+    at or below ``open_ms - margin`` - so dropping the ``order_window``
+    kwarg reads the position as ``no-opening-order`` and this fails."""
+    import uuid as _uuid
+
+    from live_runner.reconciliation.ctrader_scan import (
+        BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS,
+    )
+
+    owned = str(_uuid.uuid4())
+    open_ms = 1_700_000_000_000
+    threshold = open_ms - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS
+    position = _open_position(position_id=10, volume=500)
+    position.tradeData.openTimestamp = open_ms
+    adapter = _positions_adapter([position])
+
+    seen_from: list[object] = []
+
+    async def _fetch(position_id, **kwargs):
+        from_ms = kwargs.get("from_timestamp_ms")
+        seen_from.append(from_ms)
+        if from_ms is None or int(from_ms) > threshold:
+            # The broker's default "recent" window: the opener is absent.
+            return _position_orders()
+        return _position_orders(_position_order(100, owned))
+
+    async def _signal_id(order):
+        candidate = str(getattr(order, "clientOrderId", "") or "")
+        try:
+            _uuid.UUID(candidate)
+        except (ValueError, AttributeError, TypeError):
+            return None
+        return candidate
+
+    monkeypatch.setattr(adapter, "_fetch_position_orders", _fetch)
+    monkeypatch.setattr(adapter, "_signal_id_for_position_order", _signal_id)
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({owned}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ()
+    assert seen_from == [threshold]
+
+
+def test_close_positions_survives_an_unbuildable_surviving_row() -> None:
+    """S-a: a surviving position whose row cannot be built (unmapped symbol
+    id) drops out of the rebuilt book maps with a warning - the closed
+    outcome still stands, this sweep's own cache entries are still evicted,
+    and only the bad row is lost."""
+    bad = _open_position(position_id=20, volume=7000)
+    bad.tradeData.symbolId = 999
+    adapter, sent = _close_positions_adapter(
+        [
+            _open_position(position_id=10, volume=5000),
+            _open_position(position_id=11, volume=6000),
+            bad,
+        ]
+    )
+    adapter._position_orders_cache[10] = (0.0, object(), 5000, None)
+    adapter._position_orders_cache[11] = (0.0, object(), 6000, None)
+    adapter._position_orders_cache[20] = (0.0, object(), 7000, None)
+
+    outcome = asyncio.run(adapter.close_positions([10]))
+
+    assert outcome.complete
+    assert outcome.completed == 1
+    assert [req.positionId for req in sent] == [10]
+    # The bad row is dropped; the good survivor stays mapped.
+    assert adapter._position_ids_by_symbol == {"EURUSD": (11,)}
+    assert adapter._position_volumes == {11: 6000}
+    # Only this sweep's own close is evicted from the orders cache.
+    assert set(adapter._position_orders_cache) == {11, 20}
+
+
+def test_signal_id_for_position_order_never_repoints_a_named_client_order_id(
+    monkeypatch,
+) -> None:
+    """S-b: a NON-empty ``clientOrderId`` that fails to resolve - unparseable,
+    or naming a signal on another account - must NOT fall back to the
+    broker-order-id lookup: the order-side cancel rule treats a foreign
+    ``clientOrderId`` as proof the order is not ours, and the position side
+    must agree. Only an EMPTY ``clientOrderId`` may resolve via ``orderId``."""
+    import uuid as _uuid
+
+    from live_runner import ctrader_adapter as adapter_module
+    from live_runner.reconciliation import ctrader_scan as scan_module
+
+    adapter = _positions_adapter([])
+    broker_lookups: list[tuple[str, str]] = []
+
+    def _broker_lookup(account_id, broker_order_id):
+        broker_lookups.append((str(account_id), str(broker_order_id)))
+        return "resolved-signal"
+
+    monkeypatch.setattr(
+        adapter_module, "find_live_signal_id_by_broker_order_id", _broker_lookup
+    )
+    monkeypatch.setattr(
+        adapter_module, "get_live_signal_metadata", lambda _sid: {}
+    )
+    # Every clientOrderId that parses as a UUID belongs to ANOTHER account.
+    monkeypatch.setattr(
+        scan_module, "get_live_signal_account_id", lambda _sid: "other-account"
+    )
+
+    # Unparseable clientOrderId + a resolvable orderId: no fallback.
+    assert (
+        asyncio.run(
+            adapter._signal_id_for_position_order(
+                _position_order(555, "not-a-uuid")
+            )
+        )
+        is None
+    )
+    # UUID clientOrderId owned by another account + resolvable orderId: no
+    # fallback either.
+    assert (
+        asyncio.run(
+            adapter._signal_id_for_position_order(
+                _position_order(557, str(_uuid.uuid4()))
+            )
+        )
+        is None
+    )
+    assert broker_lookups == []
+
+    # An EMPTY clientOrderId still resolves through the broker order id.
+    assert (
+        asyncio.run(
+            adapter._signal_id_for_position_order(_position_order(556, ""))
+        )
+        == "resolved-signal"
+    )
+    assert broker_lookups == [("46736452", "556")]
+
+
+def test_resolve_owned_positions_reraises_terminal_auth_and_lost_connection(
+    monkeypatch,
+) -> None:
+    """A terminal auth failure or a lost session on one position's order
+    list must propagate out of ``resolve_owned_positions``: folding it into
+    a per-position ``unresolved`` would mask the outage behind WARNINGs
+    while the whole account is unreadable."""
+    import uuid as _uuid
+
+    from live_runner.ctrader_adapter import (
+        CTraderAuthTerminalError,
+        CTraderConnectionLostError,
+    )
+
+    for exc in (
+        CTraderAuthTerminalError("token revoked", error_code="AUTH"),
+        CTraderConnectionLostError("socket closed"),
+    ):
+        adapter = _positions_adapter(
+            [_open_position(position_id=10, volume=500)]
+        )
+
+        async def _fetch(position_id, _exc=exc, **kwargs):
+            raise _exc
+
+        monkeypatch.setattr(adapter, "_fetch_position_orders", _fetch)
+
+        with pytest.raises(type(exc)):
+            asyncio.run(
+                adapter.resolve_owned_positions({str(_uuid.uuid4())})
+            )
