@@ -1356,7 +1356,11 @@ async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     except NotImplementedError:
         return False
     except Exception as exc:  # except-kind: money-decision
-        logger.error(
+        # WARNING, not ERROR: this probe runs on every caller (exit sizing
+        # included), so during a broker outage the ERROR channel would fill
+        # with retries of one transient read. The scoped-STOPPED path still
+        # emits its own once-per-episode ERROR via the refusal alert.
+        logger.warning(
             "account_type() raised during the hedged-account check; treating "
             "the account as unproven",
             extra={"data": {"adapter": type(adapter).__name__, "error": repr(exc)}},

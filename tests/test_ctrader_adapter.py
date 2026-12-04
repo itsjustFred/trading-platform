@@ -6739,7 +6739,7 @@ def test_resolve_owned_positions_unbuildable_row_is_unresolved_not_fatal(
     resolution = asyncio.run(adapter.resolve_owned_positions({a}))
 
     assert resolution.owned_position_ids == (10,)
-    assert resolution.unresolved == ("position-id:20:row-unreadable",)
+    assert resolution.unresolved == ("position-id:20:row-unreadable:symbol-id:999",)
     assert resolution.foreign_position_ids == (12,)
     assert resolution.blocks_stamp
 

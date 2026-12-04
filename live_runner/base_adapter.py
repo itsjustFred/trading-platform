@@ -350,6 +350,12 @@ _CONTROL_OUTCOME_DESCRIBE_LABELS = {
     "unknown": "unknown",
 }
 
+#: ``ControlOutcome`` fields that never count against ``complete``: the
+#: success count itself and the tolerated ``pending_cancel`` bucket. Named
+#: once so a future outcome bucket is classified deliberately - a new field
+#: defaults to blocking ``complete``, never to tolerated.
+_COMPLETE_NEUTRAL_FIELDS = frozenset({"completed", "pending_cancel"})
+
 
 @dataclass(frozen=True)
 class ControlOutcome:
@@ -410,7 +416,7 @@ class ControlOutcome:
         return all(
             not getattr(self, field_info.name)
             for field_info in fields(self)
-            if field_info.name not in {"completed", "pending_cancel"}
+            if field_info.name not in _COMPLETE_NEUTRAL_FIELDS
         )
 
     @property
@@ -501,6 +507,16 @@ class InstrumentSpec:
     min_qty: float | None = None
 
 
+#: ``OwnedPositionsResolution`` buckets that never block the stamp - both are
+#: fully accounted for. Every other field must be a known blocking bucket;
+#: ``__post_init__`` rejects a field that is in neither set so a future bucket
+#: cannot be silently ignored OR silently tolerated.
+_OWNED_RESOLUTION_NEUTRAL_FIELDS = frozenset(
+    {"owned_position_ids", "foreign_position_ids"}
+)
+_OWNED_RESOLUTION_BLOCKING_FIELDS = frozenset({"unresolved"})
+
+
 @dataclass(frozen=True)
 class OwnedPositionsResolution:
     """Attribution of the account's open positions to a set of entry signals (#422).
@@ -520,6 +536,17 @@ class OwnedPositionsResolution:
     unresolved: tuple[str, ...]
     foreign_position_ids: tuple[int, ...] = ()
 
+    def __post_init__(self) -> None:
+        unclassified = {
+            field_info.name
+            for field_info in fields(self)
+        } - _OWNED_RESOLUTION_NEUTRAL_FIELDS - _OWNED_RESOLUTION_BLOCKING_FIELDS
+        if unclassified:
+            raise ValueError(
+                "OwnedPositionsResolution field(s) not classified for the "
+                f"stamp gate: {sorted(unclassified)}"
+            )
+
     @property
     def blocks_stamp(self) -> bool:
         """Whether any non-owned, non-foreign bucket is non-empty.
@@ -535,8 +562,7 @@ class OwnedPositionsResolution:
         return any(
             bool(getattr(self, field_info.name))
             for field_info in fields(self)
-            if field_info.name
-            not in {"owned_position_ids", "foreign_position_ids"}
+            if field_info.name not in _OWNED_RESOLUTION_NEUTRAL_FIELDS
         )
 
 

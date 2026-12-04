@@ -648,10 +648,12 @@ def test_scoped_stop_cancels_a_fully_filled_exits_refs(
 
 
 def test_owned_positions_resolution_blocks_stamp_on_any_non_owned_bucket() -> None:
-    """``blocks_stamp`` is field-driven: a future bucket cannot slip past.
+    """``blocks_stamp`` is field-driven AND unclassified buckets are refused.
 
     A resolution subclass simulates the next non-owned bucket this build does
-    not know about; the stamp gate must still see it as outstanding.
+    not know about: ``__post_init__`` rejects it until the bucket is named in
+    the neutral/blocking sets, so a future bucket can be neither silently
+    ignored nor silently tolerated by the stamp gate.
     """
     @dataclass(frozen=True)
     class _FutureResolution(OwnedPositionsResolution):
@@ -667,12 +669,10 @@ def test_owned_positions_resolution_blocks_stamp_on_any_non_owned_bucket() -> No
     assert OwnedPositionsResolution(
         owned_position_ids=(1,), unresolved=("position:2:x",)
     ).blocks_stamp
-    assert _FutureResolution(
-        owned_position_ids=(1,), unresolved=(), quarantined=("position:3:y",)
-    ).blocks_stamp
-    assert not _FutureResolution(
-        owned_position_ids=(1,), unresolved=(), quarantined=()
-    ).blocks_stamp
+    with pytest.raises(ValueError, match="not classified"):
+        _FutureResolution(
+            owned_position_ids=(1,), unresolved=(), quarantined=("position:3:y",)
+        )
 
 
 def test_control_outcome_complete_is_field_driven() -> None:

@@ -2901,7 +2901,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         observed_position_ids: dict[str, list[int]] = {}
         observed_volumes: dict[int, int] = {}
-        row_unreadable: set[int] = set()
+        row_unreadable: dict[int, int | None] = {}
         for position in positions:
             try:
                 row = self._position_row(position, symbol_id_to_name)
@@ -2912,7 +2912,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 raw_id = getattr(position, "positionId", None)
                 position_id = self._positive_int(raw_id)
                 if position_id is not None:
-                    row_unreadable.add(position_id)
+                    trade_data = getattr(position, "tradeData", None)
+                    row_unreadable[position_id] = (
+                        self._positive_int(getattr(trade_data, "symbolId", 0))
+                        if trade_data is not None
+                        else None
+                    )
                 continue
             if row is None or row["position_id"] <= 0:
                 continue
@@ -2940,7 +2945,16 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 unresolved.append(f"{label}:unreadable-id")
                 continue
             if position_id in row_unreadable:
-                unresolved.append(f"{label}:row-unreadable")
+                # Name the unreadable symbol id when the row carried one: an
+                # unmapped id is a symbol-cache gap, not necessarily a manual
+                # position, and the operator hint matters (#422 review).
+                unreadable_symbol_id = row_unreadable[position_id]
+                symbol_hint = (
+                    f":symbol-id:{unreadable_symbol_id}"
+                    if unreadable_symbol_id is not None
+                    else ""
+                )
+                unresolved.append(f"{label}:row-unreadable{symbol_hint}")
                 continue
             try:
                 orders = await self._position_orders_for_exit_target(
@@ -2992,11 +3006,16 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # whose order->signal mapping is missing - so it blocks the
                 # stamp like any other unresolvable position.
                 unresolved.append(f"{label}:unattributed-opener")
-            else:
+            elif resolved and resolved == openers:
                 # Every opener resolved to a signal outside the owned set -
                 # provably not this deployment's. Named, not silently
                 # skipped, so the sweep accounts for the whole open book.
+                # Positive condition, not a fall-through ``else``: an opener
+                # shape this build cannot classify must land in ``unresolved``
+                # below, never read as foreign.
                 foreign_ids.append(position_id)
+            else:
+                unresolved.append(f"{label}:unclassified-openers")
         return OwnedPositionsResolution(
             owned_position_ids=tuple(owned_ids),
             unresolved=tuple(unresolved),
