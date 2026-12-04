@@ -1089,6 +1089,29 @@ class TestLockPath:
         ):
             database_file_for_url("sqlite:////tmp/real.db")
 
+    def test_engine_parity_parse_failure_names_the_parse_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When ``make_url`` itself cannot parse the URL the refusal must say
+        the parser failed - not claim it handed the driver a different
+        filename, which would send the operator chasing a divergence that
+        does not exist."""
+        import shared.database as database
+        from shared.database import (
+            DatabaseFileUnresolvableError,
+            database_file_for_url,
+        )
+
+        def _boom(url: str) -> None:
+            raise ValueError("bad url")
+
+        monkeypatch.setattr(database, "make_url", _boom)
+        with pytest.raises(
+            DatabaseFileUnresolvableError, match="could not be parsed"
+        ) as excinfo:
+            database_file_for_url("sqlite:////tmp/real.db")
+        assert excinfo.value.__cause__ is not None
+
     def test_file_uri_spellings_skip_the_make_url_parity_check(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

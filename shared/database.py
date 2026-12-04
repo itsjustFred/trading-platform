@@ -339,8 +339,13 @@ def database_file_for_url(url: str) -> Path:
     if raw_part and not raw_part.startswith("file:"):
         try:
             engine_file = make_url(url).database
-        except Exception:  # except-kind: loop-survival - fail closed below
-            engine_file = None
+        except Exception as exc:  # except-kind: loop-survival - fail closed
+            raise DatabaseFileUnresolvableError(
+                f"DATABASE_URL {_redact_url_credentials(url)!r} could not be "
+                "parsed by SQLAlchemy's own URL parser "
+                f"({type(exc).__name__}: {exc}); refusing to place the "
+                "single-instance lock beside a file the engine may not open"
+            ) from exc
         if engine_file != raw_file:
             raise DatabaseFileUnresolvableError(
                 f"DATABASE_URL {_redact_url_credentials(url)!r} resolves to "

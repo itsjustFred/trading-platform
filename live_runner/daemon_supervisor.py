@@ -403,7 +403,9 @@ async def shutdown_cleanup(
             and 0 < cleanup_timeout <= DEFAULT_CLEANUP_TIMEOUT_SECONDS
             else DEFAULT_CLEANUP_TIMEOUT_SECONDS
         )
-        budgets = {name: per_phase for name in SHUTDOWN_PHASE_NAMES}
+        budgets = {
+            name: per_phase for name in sorted(SHUTDOWN_PHASE_NAMES)
+        }
         if not 0 < drain_timeout <= DEFAULT_DRAIN_TIMEOUT_SECONDS:
             drain_timeout = DEFAULT_DRAIN_TIMEOUT_SECONDS
     else:
