@@ -131,7 +131,7 @@ RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: fast with ``WorkerJoinUnsupportedError`` rather than hang startup. Public
 #: so an embedder on a very slow host can widen it without monkeypatching;
 #: like the other budgets it is a ceiling on a wait, not a spend.
-WORKER_JOIN_PROBE_TIMEOUT_SECONDS = 5.0
+WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS = 5.0
 
 #: The ordered shutdown phases and their budgets: name -> seconds. The order
 #: is the contract - ``tests/test_shutdown_budget_contract.py`` pins it, and
@@ -145,10 +145,11 @@ SHUTDOWN_PHASE_BUDGETS: tuple[tuple[str, float], ...] = (
     ("release_reactor", RELEASE_REACTOR_BUDGET_SECONDS),
 )
 
-#: The phase names ``shutdown_cleanup`` looks up in the budgets mapping - the
-#: guard's spelling of the phase contract, kept as a module constant so
-#: ``test_shutdown_phase_names_match_the_budget_table`` can pin it against
-#: :data:`SHUTDOWN_PHASE_BUDGETS` at test time. Deriving the guard's expected
+#: The phase names ``shutdown_cleanup`` looks up in the budgets mapping -
+#: the guard's spelling of the phase contract, an independent list from the
+#: :data:`SHUTDOWN_PHASE_BUDGETS` table keys kept as a module constant so
+#: ``test_shutdown_phase_names_match_the_budget_table`` can pin the two
+#: spellings against each other at test time. Deriving the guard's expected
 #: set from ``SHUTDOWN_PHASE_BUDGETS`` itself would make the check
 #: tautological: a renamed phase would pass validation and then fail as a
 #: ``KeyError`` halfway through the sequence, after the drain.
@@ -875,7 +876,7 @@ async def require_verifiable_worker_join() -> None:
         # a foreign loop violating it is the documented residual risk.
         await asyncio.wait_for(
             loop.run_in_executor(None, lambda: None),
-            timeout=WORKER_JOIN_PROBE_TIMEOUT_SECONDS,
+            timeout=WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS,
         )
         executor = getattr(loop, "_default_executor", None)
         if executor is None or not all(
@@ -889,14 +890,14 @@ async def require_verifiable_worker_join() -> None:
         # this is the object ``join_default_executor`` will shut down.
         await asyncio.wait_for(
             loop.run_in_executor(executor, lambda: None),
-            timeout=WORKER_JOIN_PROBE_TIMEOUT_SECONDS,
+            timeout=WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS,
         )
     except WorkerJoinUnsupportedError:
         raise
     except asyncio.TimeoutError as exc:
         raise WorkerJoinUnsupportedError(
             "the event loop's default executor probe did not finish within "
-            f"{WORKER_JOIN_PROBE_TIMEOUT_SECONDS}s, so the shutdown worker "
+            f"{WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS}s, so the shutdown worker "
             "join cannot be verified"
         ) from exc
     except Exception as exc:  # except-kind: propagate - becomes a fail-closed startup refusal

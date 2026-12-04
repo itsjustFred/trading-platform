@@ -1320,7 +1320,7 @@ class TestWorkerJoin:
                 asyncio, "get_running_loop", lambda: _HungExecutorLoop()
             )
             monkeypatch.setattr(
-                supervisor, "WORKER_JOIN_PROBE_TIMEOUT_SECONDS", 0.05
+                supervisor, "WORKER_JOIN_STARTUP_PROBE_TIMEOUT_SECONDS", 0.05
             )
             with pytest.raises(
                 supervisor.WorkerJoinUnsupportedError, match="did not finish"
@@ -1612,7 +1612,16 @@ class TestRunDaemonRefusal:
 
 
 class TestEngineParity:
-    """The resolved path must equal the file the engine actually creates."""
+    """The resolved path must equal the file the engine actually creates.
+
+    ``file:`` URIs are the deliberate exemption from the startup
+    ``make_url`` parity check in ``shared.database.database_file_for_url``:
+    the resolver decodes them the way the sqlite driver does, which
+    ``make_url`` deliberately does not - comparing the two would
+    false-positive. This class is their enforcement instead: every pinned
+    spelling here creates a real engine and asserts the lock sits beside
+    the file SQLite really opens.
+    """
 
     @pytest.mark.parametrize(
         "url_template",
