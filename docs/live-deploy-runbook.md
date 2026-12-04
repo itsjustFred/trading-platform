@@ -204,6 +204,19 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   stop is never cancelled in order to move it. The replace and the adapter's order sweeps (STOP
   flatten, cancel of exposure-opening orders, orphan cleanup) are serialised per adapter, so a
   flatten never misses a stop that was replaced under it.
+- Wrong side of the market: an amendment is never sent at or beyond the latest close — a long's
+  stop has to sit below it and a short's above it. A catch-up (after a restart, or after the
+  stop-quantity pause below) replays every close it skipped, so a peak the market has since
+  fallen through would trail the stop onto the wrong side: the broker refuses it (and the retry
+  loop would end in give-up) or it fills at the market on the spot. The amendment goes to the
+  last trailed level that stays clear of the last close, and the closes it stops at stay
+  unprocessed and are replayed on the next pass, so no close is applied to a stop that would
+  cross and no trailed peak is lost — it is applied as soon as the market is back above it. That
+  holds only while the deferred peak stays inside the 50-bar market-data window
+  (`TRAILING_BAR_LOOKBACK`); a peak that ages out of the window during a long deferral is dropped
+  silently. A stop the broker already holds on the wrong side of the market is left exactly as it
+  is. This never loosens a stop: the broker's own stop stays in force until a better one is
+  confirmed.
 - Shutdown: an amendment that is already in flight when SIGINT/SIGTERM arrives is drained (30 s)
   before the daemon's loops are cancelled, so the daemon always learns whether the stop moved; a
   new amendment is refused once the stop flag is set and retried on the next start (the previous
@@ -224,20 +237,46 @@ opt-in is refused the same way. There is no path where the mode is silently igno
   Failures no retry can fix (an unservable timeframe, an adapter without market data) are never
   probed and last until the entry signal or the position changes (a daemon restart also starts
   counting again). The broker-side stop stays at its last level while given up.
-  This includes a trailed stop the market has already fallen through since the bar closed: the
-  broker refuses it, the old stop keeps protecting the position, and the replay backtest would
-  have exited on that bar instead.
+  A trailed stop the market has already fallen through since the bar closed is not amended at
+  all (see "Wrong side of the market" above): no replace is sent, the bars stay unprocessed and
+  the old stop keeps protecting the position, while the replay backtest would have exited on
+  that bar instead.
 - Restart: nothing needs to be restored. The current stop is read from the broker on every pass
   and the trailing config from the persisted entry signal (`live_signals.metadata`,
   `trailing_sl_config`). After a restart the trail continues from the broker's stop, catches up on
-  up to 50 closed bars, and cannot move a stop backwards.
+  up to 50 closed bars, and cannot move a stop backwards. The catch-up is bounded by the "wrong
+  side of the market" rule above: a peak the market has fallen through is not applied until the
+  market is back above it.
 - Cleanup: in-memory progress is dropped as soon as the position is gone at the broker (stop or
   take profit hit, exit signal, manual close) or its deployment is no longer ACTIVE. A partial
-  exit keeps the trail on the remaining quantity.
-- Stop quantity: an amendment moves the price only. After a partial exit a bracket stop leg can
-  still be sized to the original entry; the loop logs a WARNING once per position when the stop
-  covers more than the position holds, but does not resize it. What Alpaca does when such a stop
-  triggers (cap, oversell, reject) has **not** been verified on paper.
+  exit keeps the trail on the remaining quantity — see the stop-quantity rule below for the one
+  case where it pauses. A partially filled bracket parent is the same shape: while its stop leg
+  keeps the *order* quantity (which is what a partial parent fill leaves behind), the trail is
+  paused for the whole trade, not just for the filled part, and only a resize of that leg ends
+  it. Whether Alpaca sizes a partially filled bracket's stop leg to the filled quantity or to the
+  order quantity is unverified — it is part of the paper run the "Paper verification pending"
+  note below is waiting for.
+- Stop quantity: an amendment moves a stop's price, never its quantity. After a partial exit a
+  bracket stop leg can still be sized to the original entry, and what Alpaca does when such a stop
+  triggers (cap, oversell, reject) has **not** been verified on paper (#258). A stop whose
+  quantity the broker reports as larger than the position holds is therefore left **untrailed**:
+  the loop reports it (`Protective stop quantity exceeds the open position; the stop is left
+  untrailed until it is resized to the quantity held`, with account, symbol, signal, stop order
+  id, stop quantity and position quantity) as an ERROR (which Sentry captures,
+  `component=live_trailing_stops`) on every transition into the mismatch — so a second partial
+  exit after a resize is reported again — and amends nothing. The pause covers the whole trade,
+  not only the over-covered part: while the stop cannot sell the position it protects, nothing
+  about it is trusted, so no close is trailed at all until the leg is resized. A repeat while the
+  mismatch lasts is silent: the state has not changed and one report per transition is the alert.
+  Only a manual resize ends the pause, which is why the transition is an ERROR rather than a
+  WARNING: nobody reads a warning that says a live position is no longer trailed. It is not a
+  failure: no retry, no give-up, and no bar is consumed, so the moment the stop is resized to the
+  quantity held (by hand today) the trail resumes and applies every close it skipped (up to 50).
+  The pause also ends any failure run that was recorded before it, and clears a
+  give-up: the pass that finds the oversized stop did reach the broker, so it counts as a success
+  like any other pass.
+  A stop the broker reports no quantity for is trailed as usual. Resizing the stop on the trail
+  itself (a replace carrying `qty=`) is the follow-up, gated on the paper probe of #258.
 
 **Limits to know when operating it**
 
@@ -358,6 +397,16 @@ clean-up.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
+- Still **not** covered (#258): a replace that carries `qty=` on that `held` stop leg, and whether
+  the replacement is still visible as a held leg / open order after a second amend. Until that
+  probe runs (a bracket entry, a partial exit, then a trail trigger, in market hours), a stop that
+  covers more than the position holds is left untrailed rather than resized — see "Stop quantity"
+  above.
+- Still **not** covered (#258): how a *partially filled* bracket parent sizes its stop leg — to the
+  quantity that filled or to the quantity that was ordered. The first pauses the trail for the whole
+  trade (the leg covers more than the position holds) and only a resize ends it; the second leaves
+  the leg matching the position and the trail continues. The probe above has to observe it, so the
+  bracket entry of that run is filled in two parts.
 
 ## Internal strategy live runner (#348)
 
@@ -595,6 +644,50 @@ close and intent kind. Within a process the runner tracks the newest
 processed bar per deployment+symbol; across a restart the same closed bar
 re-evaluates to the same key, and the adapter's `save_live_signal` dedupe
 returns the persisted row instead of placing a second broker order.
+
+**STOPPED on a shared account (#422).** Several deployments may share one
+broker account, so the STOPPED sweep cannot always flatten the whole account.
+When the stopped deployment's account also holds an `ACTIVE`/`PAUSED`
+deployment, the daemon first asks the adapter to prove the account hedges
+(`account_type() == "hedged"`; unreadable or anything else fails closed):
+
+- On a proven-hedged cTrader account the sweep is *scoped* to the stopped
+  deployment: it cancels only that deployment's own order refs — every entry
+  signal it ever persisted (a partially filled entry's resting remainder must
+  still be named; refs for already-dead orders simply match nothing) plus
+  every exit signal's refs — then closes only the positions whose
+  opening orders resolve **exclusively** to that deployment's own entry
+  signals — the same exclusive-opener rule hedged exits use, never "by
+  symbol". A position that cannot be proven foreign-or-owned counts as
+  outstanding: the deployment stays unstamped (`stopped_enforced_at` stays
+  empty) and the sweep retries next tick. A working order a ref names but
+  the broker will not let us cancel (e.g. a MARKET entry resting on a
+  partial fill) is reported `unknown` and keeps the deployment unstamped
+  until it resolves - fail closed, retried each tick.
+
+  **Operator note:** any manual or unattributed position on a shared hedged
+  account blocks *every* scoped stop on that account until an operator
+  closes it - the sweep cannot prove it foreign, so it counts as outstanding
+  and no deployment on that account gets stamped. The blockers
+  (`alert=stopped_scoped_unresolved`,
+  `alert=stopped_scoped_cancel_incomplete`) log a WARNING each pass and
+  escalate to a single ERROR per STOPPED episode after
+  `SCOPED_STOP_BLOCKED_ESCALATION_PASSES` passes, so a persistent blocker does
+  not spam the log but is never silent. The orphaned-protection sweep is
+  unchanged — it only touches protections whose position is already gone.
+- On a netted or unproven account the account-wide refusal stands: nothing
+  is cancelled or closed, the deployment stays unstamped, and one ERROR with
+  `alert=stopped_shared_account_refused` (naming the deployment, account and
+  reason) is logged per STOPPED episode instead of every tick. Flatten the
+  deployment's own exposure at the broker, or wait for the netted own-symbol
+  follow-up. Note the cTrader adapter negatively caches an *unreadable*
+  `account_type` for 60 s (`_ACCOUNT_TYPE_RETRY_SECONDS`), so after a broker
+  outage the refusal can lag a recovered read by up to a minute; a proven
+  read is cached permanently.
+
+A lone deployment on its account — or any non-shared account — keeps the
+account-wide cancel/flatten exactly as before, and the kill switch's FLATTEN
+halt is account-wide by design in every case.
 
 ## Periodic Broker Reconciliation (#303)
 

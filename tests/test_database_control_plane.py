@@ -575,3 +575,164 @@ def test_adapter_state_rejects_pipe_in_key_parts(isolated_db_sandbox) -> None:
         database.get_live_adapter_state("a|b", "c")
     with pytest.raises(ValueError, match="must not contain"):
         database.get_live_adapter_state("a", "b|c")
+
+
+def _scoped_stop_signal_row(
+    signal_id: str,
+    symbol: str = "AAPL",
+    *,
+    deployment_id: str = "dep-1",
+    source: str = "internal",
+    broker_order_id: str = "",
+    metadata: dict | None = None,
+):
+    """One ``live_signals`` row for the scoped-STOPPED ref helpers (#422)."""
+    from shared.database import LiveSignalModel
+
+    return LiveSignalModel(
+        id=signal_id,
+        deployment_id=deployment_id,
+        symbol=symbol,
+        action="buy",
+        theoretical_price=100.0,
+        timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        source=source,
+        broker_order_id=broker_order_id,
+        metadata_json=metadata or {},
+    )
+
+
+def _seed_scoped_stop_signals(database) -> None:
+    """Entry, exit-only and broker-close rows on two symbols for dep-1."""
+    from tests.conftest import seed_live_deployments
+
+    database.init_db()
+    seed_live_deployments(database, ["dep-1", "dep-2"], account_id="acct-1")
+    with database.get_session() as session:
+        session.add_all(
+            [
+                _scoped_stop_signal_row(
+                    "sig-entry", broker_order_id="BRK-ENTRY"
+                ),
+                _scoped_stop_signal_row(
+                    "sig-entry-2",
+                    "MSFT",
+                    broker_order_id="BRK-ENTRY-2",
+                ),
+                _scoped_stop_signal_row(
+                    "sig-exit",
+                    "AAPL",
+                    broker_order_id="BRK-EXIT",
+                    metadata={"exit_only": True},
+                ),
+                # A broker-side close is a synthetic ledger record of a fill
+                # that already happened: its broker_order_id names a dead
+                # closing order, never a working one (#422 S4).
+                _scoped_stop_signal_row(
+                    "sig-close",
+                    "AAPL",
+                    source="broker_close",
+                    broker_order_id="BRK-CLOSE",
+                ),
+                # An exit-only broker_close row still counts as an exit
+                # signal: its refs belong in the cancel set.
+                _scoped_stop_signal_row(
+                    "sig-close-exit",
+                    "MSFT",
+                    source="broker_close",
+                    broker_order_id="BRK-CLOSE-EXIT",
+                    metadata={"exit_only": True},
+                ),
+                # Another deployment's rows must never leak into dep-1's set.
+                _scoped_stop_signal_row(
+                    "sig-other",
+                    deployment_id="dep-2",
+                    broker_order_id="BRK-OTHER",
+                ),
+            ]
+        )
+        session.commit()
+
+
+def test_order_refs_by_symbol_groups_entries_and_exits(isolated_db_sandbox) -> None:
+    """One grouped query returns every working-order ref per symbol (#422 S1).
+
+    Entry and exit signals contribute their id and ``broker_order_id``;
+    ``broker_close`` rows that are not exit signals contribute nothing -
+    after an account repoint their stale numeric ids could collide with a
+    sibling's live order.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed_scoped_stop_signals(database)
+
+    refs, unattributed = database.list_live_deployment_order_refs_by_symbol(
+        "dep-1"
+    )
+
+    assert unattributed == set()
+    assert refs == {
+        "AAPL": {"sig-entry", "BRK-ENTRY", "sig-exit", "BRK-EXIT"},
+        "MSFT": {
+            "sig-entry-2",
+            "BRK-ENTRY-2",
+            "sig-close-exit",
+            "BRK-CLOSE-EXIT",
+        },
+    }
+
+
+def test_order_refs_by_symbol_surfaces_blank_symbol_rows_as_unattributed(
+    isolated_db_sandbox,
+) -> None:
+    """A persisted row with a blank symbol cannot be grouped; its refs come
+    back unattributed so the caller reports them ``unknown`` - dropping them
+    would let a stamp land over a still-working order (#422)."""
+    database, _, _ = isolated_db_sandbox
+    _seed_scoped_stop_signals(database)
+    with database.get_session() as session:
+        session.add(
+            _scoped_stop_signal_row(
+                "sig-blank",
+                symbol="",
+                broker_order_id="BRK-BLANK",
+            )
+        )
+        session.commit()
+
+    refs, unattributed = database.list_live_deployment_order_refs_by_symbol(
+        "dep-1"
+    )
+
+    assert "sig-blank" not in {ref for symbol_refs in refs.values() for ref in symbol_refs}
+    assert unattributed == {"sig-blank", "BRK-BLANK"}
+
+
+def test_entry_signal_ids_exclude_exits_and_broker_closes(
+    isolated_db_sandbox,
+) -> None:
+    """The owned-position attribution set is entry signals only (#422).
+
+    An exit or a broker-side close resolving as an "entry" would let a
+    position the deployment did not open be attributed to it and closed.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed_scoped_stop_signals(database)
+
+    assert database.list_live_deployment_entry_signal_ids("dep-1") == {
+        "sig-entry",
+        "sig-entry-2",
+    }
+
+
+def test_scoped_stop_helpers_reject_an_empty_deployment_id(
+    isolated_db_sandbox,
+) -> None:
+    """An empty id must raise, never silently match every deployment (#29)."""
+    database, _, _ = isolated_db_sandbox
+    database.init_db()
+
+    for bad in ("", "   ", None):
+        with pytest.raises(ValueError, match="deployment id"):
+            database.list_live_deployment_entry_signal_ids(bad)
+        with pytest.raises(ValueError, match="deployment id"):
+            database.list_live_deployment_order_refs_by_symbol(bad)
