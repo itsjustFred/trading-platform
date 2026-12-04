@@ -150,6 +150,16 @@ def test_main_rejects_mixed_or_missing_selection(capsys):
     rc = fetch_ohlcv.main(["--dest", ".cache/ohlcv", "--dry-run"])
     assert rc == 2
     assert "--pairs" in capsys.readouterr().err
+    # --symbols and --timeframes are a pair: either one alone is rejected.
+    for extra in (
+        ["--symbols", "XAUUSD"],
+        ["--timeframes", "1h"],
+    ):
+        rc = fetch_ohlcv.main(
+            ["--dest", ".cache/ohlcv", "--dry-run", *extra]
+        )
+        assert rc == 2
+        assert "both --symbols and --timeframes" in capsys.readouterr().err
 
 
 def test_expected_files_selects_base_and_segments_only(tmp_path):

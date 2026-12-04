@@ -7,7 +7,8 @@ test must fail loudly in CI, never skip silently. The fetch list is the union
 of:
 
 - the native goldens' ``job.symbols``/``job.timeframes`` (via
-  ``scripts.ci.native_golden_requirements``), and
+  ``scripts.ci.native_golden_requirements``) and the
+  ``tests/strategies/ohlcv_slice_pins.json`` window pins, and
 - every ``tests/strategies/test_*.py`` module that declares the data gate's
   ``TEST_SYMBOL``/``TEST_TIMEFRAME`` constants as string literals — a
   computed declaration fails the requirements run rather than silently
@@ -60,6 +61,7 @@ from shared import ohlcv_store  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 STRATEGY_TESTS_GLOB = "tests/strategies/test_*.py"
+SLICE_PINS_PATH = "tests/strategies/ohlcv_slice_pins.json"
 
 #: Tokens the weekly Dukascopy job publishes (``convert.TIMEFRAMES`` mapped
 #: through the store's file-token spelling). Scoped ``--timeframes`` runs can
@@ -86,20 +88,8 @@ def _bound_names(target: ast.expr) -> set[str]:
     return set()
 
 
-def _module_dataset_requirement(path: Path) -> tuple[str, str] | None:
-    """The ``(symbol, timeframe)`` a test module's data gate declares.
-
-    Mirrors ``tests/strategies/conftest.py``: the module-scope fixture only
-    engages when BOTH ``TEST_SYMBOL`` and ``TEST_TIMEFRAME`` are set, so a
-    module missing either one is not dataset-gated here either. A gate name
-    bound to anything but a string literal raises: the runtime gate would
-    still engage on the computed value while this scan saw nothing, which
-    would silently drop the module's pair from the fetch set.
-    """
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError):
-        return None
+def _gate_assignments(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
+    """Split top-level gate bindings into literals and non-literal names."""
     declared: dict[str, str] = {}
     nonliteral: set[str] = set()
     for node in tree.body:
@@ -122,6 +112,27 @@ def _module_dataset_requirement(path: Path) -> tuple[str, str] | None:
                 declared[target.id] = literal
             else:
                 nonliteral |= bound
+    return declared, nonliteral
+
+
+def _module_dataset_requirement(path: Path) -> tuple[str, str] | None:
+    """The ``(symbol, timeframe)`` a test module's data gate declares.
+
+    Mirrors ``tests/strategies/conftest.py``: the module-scope fixture only
+    engages when BOTH ``TEST_SYMBOL`` and ``TEST_TIMEFRAME`` are set, so a
+    module missing either one is not dataset-gated here either. A gate name
+    bound to anything but a string literal raises: the runtime gate would
+    still engage on the computed value while this scan saw nothing, which
+    would silently drop the module's pair from the fetch set.
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError) as exc:
+        # A syntax error also fails pytest collection loudly; an OS-level
+        # read failure would otherwise drop the module without a trace.
+        print(f"warning: cannot scan {path}: {exc}", file=sys.stderr)
+        return None
+    declared, nonliteral = _gate_assignments(tree)
     if nonliteral:
         raise ValueError(
             f"{path}: {' and '.join(sorted(nonliteral))} must be assigned a "
@@ -148,6 +159,23 @@ def strategy_test_requirements(root: Path = ROOT) -> dict[str, str]:
     return found
 
 
+def slice_pin_pairs(root: Path = ROOT) -> set[tuple[str, str]]:
+    """``(symbol, timeframe)`` pairs pinned by ``ohlcv_slice_pins.json``.
+
+    The pins test consumes the synced dataset without declaring the data
+    gate's constants, so its pairs join the fetch list directly — like the
+    goldens, a pinned window that is not fetched fails the strict run.
+    """
+    path = root / SLICE_PINS_PATH
+    if not path.exists():
+        return set()
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    return {
+        (str(s["symbol"]).upper(), str(s["timeframe"]).lower())
+        for s in payload.get("slices") or []
+    }
+
+
 def _published(symbol: str, timeframe: str) -> bool:
     """Whether the weekly Dukascopy mirror can serve ``symbol``/``timeframe``."""
     if symbol.upper() not in instruments.CANONICAL_SYMBOLS:
@@ -161,7 +189,9 @@ def _published(symbol: str, timeframe: str) -> bool:
 
 def requirements(root: Path = ROOT) -> dict[str, Any]:
     """``pairs`` to fetch plus ``uncovered`` gated modules the mirror lacks."""
-    pairs = set(native_golden_requirements.pairs(root))
+    pairs = (
+        set(native_golden_requirements.pairs(root)) | slice_pin_pairs(root)
+    )
     pair_strings = {f"{symbol}:{timeframe}" for symbol, timeframe in pairs}
     uncovered: dict[str, str] = {}
     for module, pair in strategy_test_requirements(root).items():

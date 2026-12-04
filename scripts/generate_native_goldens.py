@@ -410,9 +410,9 @@ def regenerate(
                     "check the window and strategy produced trades before "
                     "re-baselining",
                 )
-        # Validate the exact payload about to be written — the regenerated
-        # block included — before it is serialized: a non-finite stat must
-        # fail here with the key named, not inside json.dumps.
+        # Validate the exact payload before it is serialized or diffed: a
+        # non-finite number must fail here with the key named, not inside
+        # json.dumps.
         validate_golden(new_payload, path)
         new_text = canonical_golden_text(new_payload)
         if old_text == new_text:

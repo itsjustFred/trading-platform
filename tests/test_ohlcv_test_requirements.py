@@ -116,6 +116,37 @@ def _stage_repo(root: Path) -> None:
     (tests_dir / "test_ungated.py").write_text("def test_x(): pass\n")
 
 
+def test_requirements_includes_slice_pin_pairs(tmp_path: Path) -> None:
+    """``ohlcv_slice_pins.json`` windows are consumed by the synced dataset
+    without declaring the gate constants, so their pairs must be fetched
+    even when no golden or gated module names them."""
+    _stage_repo(tmp_path)
+    pins = tmp_path / "tests" / "strategies" / "ohlcv_slice_pins.json"
+    pins.write_text(
+        json.dumps(
+            {
+                "slices": [
+                    {
+                        "source": "dukascopy",
+                        "symbol": "eurusd",
+                        "timeframe": "4H",
+                        "start": "2025-01-01",
+                        "end": "2025-03-31",
+                        "sha256": "0" * 64,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    req = reqs.requirements(tmp_path)
+    assert "EURUSD:4h" in req["pairs"]
+    assert req["uncovered"] == {
+        "tests/strategies/test_unpublished_symbol.py": "AAPL:1d",
+        "tests/strategies/test_unpublished_tf.py": "XAUUSD:30m",
+    }
+
+
 def test_requirements_classifies_against_the_published_set(tmp_path: Path) -> None:
     _stage_repo(tmp_path)
     req = reqs.requirements(tmp_path)
