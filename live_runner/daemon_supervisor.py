@@ -103,7 +103,10 @@ CANCEL_LISTENERS_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 STOP_SCHEDULER_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: Budget for disconnecting every broker adapter concurrently.
 DISCONNECT_ADAPTERS_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
-#: Budget for flushing and closing the raw-signal archive.
+#: Budget for flushing and closing the raw-signal archive. The phase's inner
+#: deadline is deliberately tighter (``min(5.0, budget)``): the archive writer
+#: is a daemon thread, so an overrun cannot hold the interpreter open - the
+#: leftover records are named by the archive-loss check instead.
 CLOSE_ARCHIVE_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 #: Budget for releasing the Twisted reactor's thread pool (cTrader).
 RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
@@ -831,6 +834,15 @@ def join_default_executor(timeout: float) -> None:
                 "the event loop does not expose a default executor, so the "
                 "daemon's worker threads cannot be verified stopped"
             )
+        # ``None`` means CPython has not created the executor yet - no
+        # ``to_thread`` work was ever submitted, so there are no worker
+        # threads to join. Logged so an operator can tell "never used" from
+        # "join already ran" when auditing a shutdown.
+        logger.debug(
+            "Live daemon worker join: loop has no default executor yet; "
+            "no worker threads exist to join",
+            extra={"data": {"loop_type": type(loop).__name__}},
+        )
         return
     finished = threading.Event()
     failure: list[BaseException] = []

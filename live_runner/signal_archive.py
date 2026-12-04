@@ -145,16 +145,23 @@ class SignalArchive:
                 self._queue.put_nowait(dict(record))
                 self.enqueued += 1
         except queue.Full:
-            self.dropped += 1
-            if self.dropped == 1 or self.dropped % 1000 == 0:
+            # Every counter moves under ``_state_lock``: ``record`` runs on
+            # producer threads, so an unguarded ``+= 1`` is a read-modify-write
+            # that can lose an increment - and the shutdown loss check reads
+            # these deltas to decide whether records were lost.
+            with self._state_lock:
+                self.dropped += 1
+                dropped_total = self.dropped
+            if dropped_total == 1 or dropped_total % 1000 == 0:
                 logger.warning(
                     "Signal archive queue is full; dropping records "
                     "(the archive must never delay the signal path)",
-                    extra={"data": {"dropped_total": self.dropped}},
+                    extra={"data": {"dropped_total": dropped_total}},
                 )
             return
         except Exception as exc:  # pragma: no cover - defensive  # except-kind: loop-survival
-            self.enqueue_errors += 1
+            with self._state_lock:
+                self.enqueue_errors += 1
             logger.warning(
                 "Signal archive could not enqueue a record",
                 extra={"data": {"error": str(exc)}},
@@ -238,7 +245,8 @@ class SignalArchive:
             try:
                 line = json.dumps(record, default=str, separators=(",", ":"))
             except Exception as exc:  # except-kind: loop-survival
-                self.write_errors += 1
+                with self._state_lock:
+                    self.write_errors += 1
                 logger.warning(
                     "Signal archive could not serialize a record",
                     extra={"data": {"error": str(exc)}},
@@ -271,9 +279,11 @@ class SignalArchive:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-                self.written += len(lines)
+                with self._state_lock:
+                    self.written += len(lines)
             except Exception as exc:  # except-kind: loop-survival
-                self.write_errors += len(lines)
+                with self._state_lock:
+                    self.write_errors += len(lines)
                 logger.warning(
                     "Signal archive could not write records",
                     extra={"data": {"path": str(path), "error": str(exc)}},
@@ -310,29 +320,27 @@ class SignalArchive:
             thread.join(timeout)
 
     def stats(self) -> dict[str, int]:
-        # ``enqueued`` and ``completed`` are the pair ``pending`` subtracts,
-        # and both now move under ``_state_lock`` - producers at enqueue,
-        # the writer per batch - so reading them under the same lock gives a
-        # consistent snapshot instead of a torn one. The other counters are
-        # single-domain updates (producers or the one writer thread) whose
-        # int reads cannot tear.
+        # Every counter moves under ``_state_lock`` - producers in record(),
+        # the writer thread in _write_batch/_writer_loop - so the whole
+        # snapshot is read under the same lock. The shutdown loss check
+        # diffs these values against a baseline; a mixed-time read could
+        # hide a loss that landed between two unlocked reads.
         with self._state_lock:
-            enqueued = self.enqueued
-            completed = self.completed
-        return {
-            "written": self.written,
-            "dropped": self.dropped,
-            "write_errors": self.write_errors,
-            "enqueue_errors": self.enqueue_errors,
-            "queued": self._queue.qsize(),
-            # Records accepted but not yet finished by the writer. ``queued``
-            # alone cannot answer "what would exit lose": it also counts the
-            # close sentinel, which is not a record. ``max`` stays as a floor
-            # against counter drift; with both counters locked it is exact at
-            # every read, including while the writer is mid-batch.
-            "pending": max(0, enqueued - completed),
-            "closed_refused": self.closed_refused,
-        }
+            return {
+                "written": self.written,
+                "dropped": self.dropped,
+                "write_errors": self.write_errors,
+                "enqueue_errors": self.enqueue_errors,
+                "queued": self._queue.qsize(),
+                # Records accepted but not yet finished by the writer.
+                # ``queued`` alone cannot answer "what would exit lose": it
+                # also counts the close sentinel, which is not a record.
+                # ``max`` stays as a floor against counter drift; with both
+                # counters locked it is exact at every read, including while
+                # the writer is mid-batch.
+                "pending": max(0, self.enqueued - self.completed),
+                "closed_refused": self.closed_refused,
+            }
 
 
 _ARCHIVE: SignalArchive | None = None

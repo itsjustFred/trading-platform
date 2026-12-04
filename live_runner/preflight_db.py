@@ -70,8 +70,11 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
 
     An explicit empty path is still explicit: it names no file and fails the existence check,
     rather than quietly checking the default database instead. Every branch resolves to the
-    real file (``shared.database.database_file_for_url``), the same path the daemon's
-    single-instance lock sits beside - so a symlinked database is checked where it really is.
+    real file: ``DATABASE_URL`` and ``DATA_DIR`` branches go through
+    ``shared.database.database_file_for_url`` (a symlinked database is checked
+    where it really is); an explicit path resolves with ``Path.resolve()``,
+    which follows symlinks but applies no URL decoding - an explicit value is
+    a filesystem path, not a URL.
     """
     if explicit is not None:
         return Path(explicit).resolve()

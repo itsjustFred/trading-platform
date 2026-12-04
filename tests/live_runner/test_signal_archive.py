@@ -220,6 +220,26 @@ def test_stats_reads_the_counters_under_the_state_lock(
     assert result, "stats() never completed after the lock was released"
 
 
+def test_dropped_counts_every_full_queue_record_under_concurrency(
+    archive: SignalArchive,
+) -> None:
+    """``dropped`` is a producer-side counter: concurrent ``record()`` calls
+    hitting a full queue must each land their increment. An unguarded
+    ``+= 1`` is a read-modify-write that loses updates, and the shutdown
+    loss check diffs this counter - a lost drop is a hidden record loss."""
+    for i in range(archive._queue.maxsize):
+        archive._queue.put_nowait({"type": "filler", "i": i})
+    threads = [
+        threading.Thread(target=archive.record, args=({"type": "x"},), daemon=True)
+        for _ in range(50)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert archive.stats()["dropped"] == 50
+
+
 def test_unwritable_dir_counts_errors_not_raises(monkeypatch, tmp_path) -> None:
     # Point DATA_DIR at a path that cannot be created as a directory.
     blocker = tmp_path / "blocker"
