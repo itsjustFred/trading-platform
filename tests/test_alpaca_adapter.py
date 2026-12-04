@@ -11937,3 +11937,68 @@ def test_cancel_that_settles_expired_still_reprotects_the_fill() -> None:
     asyncio.run(_adapter(client).cancel_orders({entry_id}, symbol="NVDA"))
 
     assert [float(o.qty) for o in client.submitted] == [40.0]
+
+
+# #562 pre-mortem (ed07911c): the pending-cancel sweeps run outside the
+# daemon's ``_broker_mutation`` gate, so the re-protection submit inside
+# ``cancel_orders`` must consult the adapter's own bound gate — once
+# shutdown is requested no new order goes out, and the unprotected fill is
+# a CRITICAL alert rather than a silent skip.
+def _shutdown_gate():
+    import contextlib
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        yield False
+
+    return _gate
+
+
+def test_reprotect_submit_is_refused_once_shutdown_is_requested(
+    caplog: Any,
+) -> None:
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    adapter = _adapter(client)
+    adapter.mutation_gate = _shutdown_gate()
+
+    with caplog.at_level("WARNING"):
+        outcome = asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert outcome.completed == 1
+    assert client.submitted == []
+    assert any(
+        record.levelname == "CRITICAL" and "unprotected" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_reprotect_submit_runs_under_an_admitting_gate() -> None:
+    import contextlib
+
+    admitted: list[bool] = []
+
+    @contextlib.asynccontextmanager
+    async def _gate():
+        admitted.append(True)
+        yield True
+
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+    client = _FakeTradingClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+    adapter = _adapter(client)
+    adapter.mutation_gate = _gate
+
+    asyncio.run(adapter.cancel_orders({entry_id}, symbol="NVDA"))
+
+    assert admitted == [True]
+    assert [float(o.qty) for o in client.submitted] == [40.0]

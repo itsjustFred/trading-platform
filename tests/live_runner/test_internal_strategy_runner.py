@@ -5323,3 +5323,74 @@ def test_outstanding_expiry_cancel_stays_counted_and_refuses(
     assert sent == [], (
         f"re-arm submitted over a may-have-filled expired pending: {sent}"
     )
+
+
+def test_bar_count_expiry_on_session_bound_symbol_warns_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#527 contract: bar-count expiry on a session-bound symbol approximates
+    session gaps on the nominal bar grid — the divergence is surfaced as a
+    warning, once per deployment per symbol, not silently."""
+
+    def strategy(df: pd.DataFrame, params: dict[str, Any]):
+        entries = pd.Series(False, index=df.index)
+        exits = pd.Series(False, index=df.index)
+        entries.iloc[-1] = True
+        indicators = _indicators(
+            sl_price=[95.0] * 30,
+            tp_price=[110.0] * 30,
+            direction=["LONG"] * 30,
+            entry_stop=[105.0] * 30,
+            entry_expiry_bars=[2] * 30,
+        )
+        return entries, exits, indicators, []
+
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(submit, path=path, module=_module_with(strategy))
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"stop"}))
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            runner.run_once(
+                [_deployment()],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert len(sent) == 1
+    warnings = [
+        record
+        for record in caplog.records
+        if "bar-count expiry" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+def test_pending_type_the_adapter_lacks_is_skipped_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#527: the capability check is per order type — an adapter declaring
+    only ``limit`` must skip a stop pending loudly, not degrade it to a
+    market entry or let it reach the broker."""
+    path = _strategy_file(tmp_path, META)
+    sent, submit = _collect()
+    runner = _runner(
+        submit, path=path, module=_module_with(_pending_entry_strategy)
+    )
+    adapter = FakeAdapter(pending_entry_order_types=frozenset({"limit"}))
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            runner.run_once(
+                [_deployment()],
+                {"acct-1": adapter},
+                now=BASE + timedelta(seconds=70),
+            )
+        )
+
+    assert sent == []
+    assert any(
+        "cannot carry" in record.getMessage() for record in caplog.records
+    )

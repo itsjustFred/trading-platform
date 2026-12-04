@@ -3997,8 +3997,12 @@ async def _cancel_pending_entries_for_one_deployment(
     adapter: BaseLiveAdapter,
     deployment_id: str,
     working: set[str] | None,
-) -> bool:
-    """Cancel one tripped deployment's resting pendings; True when attempted."""
+) -> tuple[bool, bool]:
+    """Cancel one tripped deployment's resting pendings.
+
+    Returns ``(attempted, clean)`` like ``sweep_pending_entry_cancels``: the
+    caller's summary must not claim a retirement a failed group left due.
+    """
     try:
         orders = await asyncio.to_thread(
             list_live_deployment_pending_entry_orders, deployment_id
@@ -4015,12 +4019,11 @@ async def _cancel_pending_entries_for_one_deployment(
                 }
             },
         )
-        return False
+        return False, False
     by_symbol = pending_cancel_targets_by_symbol(orders, working)
-    attempted, _clean = await sweep_pending_entry_cancels(
+    return await sweep_pending_entry_cancels(
         account_id, adapter, by_symbol, deployment_id=deployment_id
     )
-    return attempted
 
 
 async def _cancel_pending_entries_for_tripped_loss_breakers(
@@ -4050,13 +4053,28 @@ async def _cancel_pending_entries_for_tripped_loss_breakers(
     except Exception:  # except-kind: money-decision
         working = None
     cancelled_any = False
+    all_clean = True
     for deployment in affected:
-        cancelled_any |= await _cancel_pending_entries_for_one_deployment(
+        attempted, clean = await _cancel_pending_entries_for_one_deployment(
             account_id, adapter, str(deployment.id), working
         )
-    if cancelled_any:
+        cancelled_any |= attempted
+        all_clean &= clean
+    if cancelled_any and all_clean:
         logger.warning(
             "Loss breaker tripped: resting pending entries cancelled",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "breached_scopes": sorted(breached),
+                    "deployments": [str(d.id) for d in affected],
+                }
+            },
+        )
+    elif cancelled_any:
+        logger.warning(
+            "Loss breaker tripped: pending-entry cancellation incomplete; "
+            "the sweep retries on the next poll",
             extra={
                 "data": {
                     "account_id": account_id,
@@ -5783,6 +5801,10 @@ async def _ensure_adapter_for_active_account(
                 },
             )
             return
+        # #562: the adapter's own submits that run outside the daemon's
+        # chokepoints (the pending-entry re-protection inside ``cancel_orders``)
+        # consult this same drain guard once shutdown is requested.
+        adapter.mutation_gate = _broker_mutation
         active_adapters[account_id] = adapter
 
     try:
