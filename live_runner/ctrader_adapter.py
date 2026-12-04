@@ -1545,6 +1545,10 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         self._position_orders_cache: dict[
             int, tuple[float, Any, int | None, int | None]
         ] = {}
+        # position_ids already warned about an unreadable openTimestamp: the
+        # timestamp can never heal, so the warning fires once per position
+        # per process instead of every sweep pass (#422 review).
+        self._unreadable_open_ts_warned: set[int] = set()
         # ``ProtoOAAccountType`` name ("hedged"/"netted"/"spread_betting"),
         # cached after the first successful ``_fetch_trader`` read. An
         # unreadable read is negatively cached for
@@ -2976,11 +2980,11 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # behind WARNINGs while the account cannot be read at all.
                 raise
             except Exception as exc:  # except-kind: money-decision
-                # WARNING, not ERROR: this fires once per position per pass
-                # while the broker read stays broken, and the daemon-level
-                # ``stopped_scoped_unresolved`` escalation already owns the
-                # once-per-episode ERROR for the blocked stamp.
-                logger.warning(
+                # INFO, not WARNING: this fires once per position per pass
+                # while the broker read stays broken, and the unresolved
+                # label plus the daemon-level ``stopped_scoped_unresolved``
+                # escalation already carry the signal at the right severity.
+                logger.info(
                     "cTrader could not attribute position %s for the scoped "
                     "STOPPED sweep: %r",
                     position_id,
@@ -3031,8 +3035,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             foreign_position_ids=tuple(foreign_ids),
         )
 
-    @staticmethod
-    def _position_order_window(position: Any) -> tuple[int, int] | None:
+    def _position_order_window(self, position: Any) -> tuple[int, int] | None:
         """The explicit ``(from, to)`` ms window for one position's order list.
 
         Built from the position's own ``tradeData.openTimestamp`` minus
@@ -3053,12 +3056,18 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             else None
         )
         if open_ms is None or open_ms <= 0:
-            logger.warning(
-                "cTrader position %s has no readable tradeData.openTimestamp; "
-                "its order list falls back to the broker default window - a "
-                "missed opener leaves the position unresolved",
-                getattr(position, "positionId", "?"),
+            position_id = self._positive_int(
+                getattr(position, "positionId", None)
             )
+            if position_id is None or position_id not in self._unreadable_open_ts_warned:
+                if position_id is not None:
+                    self._unreadable_open_ts_warned.add(position_id)
+                logger.warning(
+                    "cTrader position %s has no readable tradeData.openTimestamp; "
+                    "its order list falls back to the broker default window - a "
+                    "missed opener leaves the position unresolved",
+                    getattr(position, "positionId", "?"),
+                )
             return None
         now_ms = int(time.time() * 1000)
         return (max(0, int(open_ms) - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS), now_ms)

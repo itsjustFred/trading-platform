@@ -7027,6 +7027,31 @@ def test_cancel_orders_by_symbol_skips_position_protections(monkeypatch) -> None
     assert outcome.failed == ()
 
 
+def test_cancel_orders_by_symbol_refused_cancel_is_failed_not_dropped(
+    monkeypatch,
+) -> None:
+    """A broker refusal inside the grouped sweep lands in ``failed`` and the
+    remaining refs are still attempted - same contract as the per-symbol path."""
+    adapter, cancelled = _cancel_test_adapter(
+        monkeypatch,
+        [_book_order(1), _book_order(2)],
+    )
+
+    async def _cancel(order_id: int) -> None:
+        if order_id == 1:
+            raise CTraderApiError("TRADING_BAD_VOLUME", "refused")
+        cancelled.append(order_id)
+
+    adapter._cancel_order_id = _cancel
+
+    outcome = asyncio.run(adapter.cancel_orders_by_symbol({"EURUSD": {"1", "2"}}))
+
+    assert cancelled == [2]
+    assert outcome.completed == 1
+    assert outcome.failed == ("1",)
+    assert outcome.complete is False
+
+
 def test_cancel_orders_still_cancels_through_the_grouped_sweep(monkeypatch) -> None:
     """The per-symbol entry point delegates to the grouped pass."""
     adapter, cancelled = _cancel_test_adapter(
