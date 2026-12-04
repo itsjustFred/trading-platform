@@ -167,6 +167,35 @@ def _freeze_clock(monkeypatch: pytest.MonkeyPatch, day: str) -> None:
     monkeypatch.setattr(gen, "datetime", _Clock)
 
 
+def test_regenerate_rerun_same_reason_keeps_trade_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#563: a re-baseline records how far the pin moved. Re-running the write
+    with the same reason on unchanged content (a full run after a
+    ``--strategy`` run) must keep that record, not recount it against the
+    already re-baselined file and show "3 -> 3"."""
+    golden_path = _stage_fake_golden(tmp_path)  # 1 trade
+    _stub_regenerate_io(monkeypatch, tmp_path)
+    _freeze_clock(monkeypatch, "2026-01-02")
+
+    def _three(path: str | Path, data_root: object, **kwargs: object) -> dict:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        payload["expected"]["trades"] = [
+            {**payload["expected"]["trades"][0], "trade_id": i} for i in range(3)
+        ]
+        payload["expected"]["stats"]["total_trades"] = 3
+        return payload
+
+    monkeypatch.setattr(gen, "build_golden_payload", _three)
+    assert gen.regenerate(data_root=tmp_path, check=False, reason="engine fix") == 0
+    first = golden_path.read_text(encoding="utf-8")
+    assert json.loads(first)["regenerated"]["trades_before"] == 1
+    assert json.loads(first)["regenerated"]["trades_after"] == 3
+    _freeze_clock(monkeypatch, "2026-01-03")
+    assert gen.regenerate(data_root=tmp_path, check=False, reason="engine fix") == 0
+    assert golden_path.read_text(encoding="utf-8") == first
+
+
 def test_regenerate_write_records_reason_in_golden(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

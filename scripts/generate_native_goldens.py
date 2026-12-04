@@ -392,6 +392,15 @@ def regenerate(
                 and previous.get("reason") == write_reason
                 and isinstance(previous.get("date"), str)
             )
+            # A same-reason rerun on unchanged content is the same re-baseline:
+            # keep its recorded counts. Recounting would compare the file
+            # against its own already re-baselined self and erase how far the
+            # pin moved (e.g. 1 -> 3 would become 3 -> 3).
+            keep_counts = keep_date and all(
+                isinstance(previous.get(key), int)
+                and not isinstance(previous.get(key), bool)
+                for key in ("trades_before", "trades_after")
+            )
             new_payload["regenerated"] = {
                 "reason": write_reason,
                 "date": (
@@ -399,8 +408,16 @@ def regenerate(
                     if keep_date
                     else datetime.now(timezone.utc).date().isoformat()
                 ),
-                "trades_before": _trade_count(old_payload),
-                "trades_after": _trade_count(new_payload),
+                "trades_before": (
+                    previous["trades_before"]
+                    if keep_counts
+                    else _trade_count(old_payload)
+                ),
+                "trades_after": (
+                    previous["trades_after"]
+                    if keep_counts
+                    else _trade_count(new_payload)
+                ),
             }
             if not new_payload["expected"]["trades"]:
                 _fail(
