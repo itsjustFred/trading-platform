@@ -4837,7 +4837,7 @@ async def _enforce_one_stopped_deployment_scoped(
             "Scoped STOPPED sweep could not attribute every open position; "
             "this deployment's own positions were still closed but it stays "
             "unstamped: %s",
-            ", ".join(resolution.unresolved),
+            ", ".join(str(item) for item in resolution.unresolved),
             extra_data={"unresolved": list(resolution.unresolved)},
         )
         return False

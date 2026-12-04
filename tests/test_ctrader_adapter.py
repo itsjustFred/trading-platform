@@ -6994,9 +6994,11 @@ def test_close_positions_reports_a_refused_close_as_failed() -> None:
     assert outcome.complete is False
 
 
-def test_close_positions_rebuilds_book_maps_when_the_post_close_refetch_fails() -> None:
-    """A failed post-close refetch falls back to the pre-close snapshot minus
-    this sweep's own closes - position 10 drops out, 11 survives."""
+def test_close_positions_clears_book_maps_when_the_post_close_refetch_fails() -> None:
+    """A failed post-close refetch must not reuse the known-stale pre-close
+    snapshot: a sibling may have flattened a position during the close
+    round-trips, and a lingering id could pin an exit to a dead - or
+    volume-coincidentally-live - position. The maps fail closed empty."""
     positions = [
         _open_position(position_id=10, volume=5000),
         _open_position(position_id=11, volume=6000),
@@ -7016,8 +7018,8 @@ def test_close_positions_rebuilds_book_maps_when_the_post_close_refetch_fails() 
     outcome = asyncio.run(adapter.close_positions([10]))
 
     assert outcome.complete
-    assert adapter._position_ids_by_symbol == {"EURUSD": (11,)}
-    assert adapter._position_volumes == {11: 6000}
+    assert adapter._position_ids_by_symbol == {}
+    assert adapter._position_volumes == {}
 
 
 def test_position_order_window_anchors_at_the_open_timestamp() -> None:

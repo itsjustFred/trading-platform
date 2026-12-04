@@ -3012,6 +3012,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             else None
         )
         if open_ms is None or open_ms <= 0:
+            logger.warning(
+                "cTrader position %s has no readable tradeData.openTimestamp; "
+                "its order list falls back to the broker default window - a "
+                "missed opener leaves the position unresolved",
+                getattr(position, "positionId", "?"),
+            )
             return None
         now_ms = int(time.time() * 1000)
         return (max(0, int(open_ms) - BROKER_CLOSE_RECONCILE_OPEN_MARGIN_MS), now_ms)
@@ -6740,26 +6746,23 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         # Rebuild the book maps from the freshest position read available: a
         # post-close fetch reflects sibling opens/closes that landed during
         # this sweep's close round-trips, which the pre-close snapshot cannot
-        # see. On a failed refetch fall back to that snapshot minus this
-        # sweep's own closes - subtracting only our closes is what let a
-        # sibling-flattened id linger as a stale open before.
+        # see.
         try:
             book_positions = await self._fetch_open_positions()
         except Exception as exc:  # except-kind: money-decision
-            # The fallback cannot see sibling opens/closes that landed during
-            # the close round-trips; the next sweep's resolve refreshes the
-            # maps anyway, but the divergence is worth a log line.
+            # The pre-close snapshot is known-stale here: a sibling may have
+            # flattened a position during the close round-trips, and keeping
+            # it could pin a sibling's exit to a dead id - or worse, to a
+            # live one whose volume coincidentally matches. Fail closed
+            # instead: empty maps make exits report "no broker position"
+            # until the next refresh, which resolve/get_positions performs
+            # on every pass anyway.
             logger.warning(
-                "cTrader post-close position refetch failed; rebuilding the "
-                "book maps from the pre-close snapshot minus own closes: %r",
+                "cTrader post-close position refetch failed; clearing the "
+                "book maps rather than reuse a stale snapshot: %r",
                 exc,
             )
-            book_positions = [
-                position
-                for position in positions
-                if self._positive_int(getattr(position, "positionId", 0))
-                not in closed_ids
-            ]
+            book_positions = []
         symbol_id_to_name = {
             symbol_id: name
             for name, symbol_id in self._symbol_name_to_id.items()
