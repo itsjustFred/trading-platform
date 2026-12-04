@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from runner.approval_gate import require_generated_strategy_approval
 from runner.cli import get_engine
+from runner.job_grid import cell_job_spec, run_cell_job
 from runner.run_request import EngineRunRequest, build_backtest_config
 from shared.constants import DATA_DIR
 from shared.database import get_grid_results
@@ -53,6 +54,29 @@ def _run_grid_cell(
     """Run a single grid cell and classify it as success / no_trades / error."""
     try:
         require_generated_strategy_approval(strategy_path)
+        # Expressible cells run through the job-spec entry point (#556):
+        # same manifest pinning, fills enforcement and canonical stats as
+        # every other platform backtest. ``cell_job_spec`` returns None for
+        # runs the spec cannot express (non-native engine, unresolvable
+        # strategy, missing/single-price data) — those keep the legacy
+        # direct engine path below.
+        spec = cell_job_spec(
+            engine_name=str(getattr(engine, "name", "") or ""),
+            strategy=strategy_slug,
+            symbol=symbol,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            capital=capital,
+            risk_per_trade_pct=risk_per_trade_pct,
+        )
+        if spec is not None:
+            job_result = run_cell_job(spec)
+            return _cell_from_stats(
+                job_result.stats,
+                has_trades=job_result.trade_count > 0,
+                trade_count=job_result.trade_count,
+            )
         # Shared request->config builder (#556); ``signal_exit_fill`` stays
         # unset so the builder declares the engine default — the legacy
         # close fill on frozen engines, next_open on native.

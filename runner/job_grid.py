@@ -1,0 +1,217 @@
+"""Grid/matrix cell runs through the job-spec entry point (#556).
+
+``runner.job.run_job`` is the single backtest entry point; the grid and
+matrix cell runners used to invoke ``engine.run`` directly. This module is
+the adapter between the two worlds: it expresses ONE symbol×timeframe cell
+as a single-job :class:`runner.job.JobSpec` and runs it through
+:func:`runner.job.run_job`, so a grid cell gets the same manifest pinning,
+``fills: bid_ask`` enforcement, parameter resolution and canonical-stats
+pipeline as every other platform backtest.
+
+A cell is only expressible as a job spec when ALL of these hold; otherwise
+``cell_job_spec`` returns ``None`` and the caller keeps its legacy direct
+engine path (the spec contract must never silently degrade a run the
+legacy path could execute):
+
+- the engine is ``native`` — the spec's ``platform`` engine (#490). Frozen
+  engines (``lean``/``pynecore``) and test doubles stay on the legacy path
+  until the spec grows engine coverage.
+- the strategy resolves through the registry (slug/alias or the
+  ``strategies/<slug>/<slug>.py`` convention) — arbitrary ``.py`` paths are
+  refused by design (#541).
+- the symbol/timeframe dataset exists under a source whose
+  ``manifest.json`` can be hashed for the spec's ``data`` pin.
+- the loaded frame is two-sided — ``fills: bid_ask`` is enforced, so a
+  single-price feed stays on the legacy path rather than failing loudly.
+- the window parses as ISO dates.
+
+Callers that need per-cell error isolation (grid semantics) run
+``run_job`` per expanded job themselves — ``run_jobs`` is fail-fast and
+would abort the whole grid on the first bad cell.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from runner.engines._shared import frame_has_ask_side
+from runner.job import (
+    JobData,
+    JobDateRange,
+    JobResult,
+    JobSpec,
+    JobSpecError,
+    manifest_sha256,
+    run_job,
+)
+from shared import ohlcv_store
+from shared.constants import DATA_DIR
+from shared.strategy_registry import (
+    DEFAULT_STRATEGIES_DIR,
+    find_strategy_entry,
+    iter_strategy_entries,
+)
+
+#: Engine names the job spec can express. ``platform`` is the spec spelling
+#: of the registry's ``native`` adapter; ``native`` is accepted so callers
+#: holding the engine-registry name don't have to translate.
+_JOB_EXPRESSIBLE_ENGINES = frozenset({"native", "platform"})
+
+
+def _spec_strategy_slug(strategy: str) -> str | None:
+    """The registry slug a cell's ``strategy`` value resolves to, or None.
+
+    Accepts a registry slug/alias directly, or a path inside the strategies
+    tree (matched against each entry's resolved file path) so callers that
+    only hold ``strategy_file`` paths — ``backtest_grid``, walk-forward —
+    can still express the run. Anything else is inexpressible: the spec
+    deliberately refuses arbitrary ``.py`` paths (#541).
+    """
+    text = str(strategy or "").strip()
+    if not text:
+        return None
+    entry = find_strategy_entry(text)
+    if entry is not None:
+        return entry.slug
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        candidate = (Path.cwd() / candidate)
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved.is_file():
+        return None
+    for entry in iter_strategy_entries(DEFAULT_STRATEGIES_DIR):
+        try:
+            if entry.file_path.resolve() == resolved:
+                return entry.slug
+        except OSError:
+            continue
+    return None
+
+
+def _iso_date(value: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(value or "").strip())
+    except ValueError:
+        return None
+
+
+def cell_job_spec(
+    *,
+    engine_name: str,
+    strategy: str,
+    symbol: str,
+    timeframe: str,
+    start: str,
+    end: str,
+    params: dict[str, Any] | None = None,
+    capital: float = 100_000.0,
+    risk_per_trade_pct: float | None = None,
+    max_position_exposure_pct: float | None = None,
+    max_leverage: float | None = None,
+    modeling_resolution: str = "main_timeframe",
+    data_root: str | Path = "",
+) -> JobSpec | None:
+    """Express one grid cell as a single-job spec, or ``None``.
+
+    ``None`` means "the spec cannot express this run" — the caller must
+    keep its legacy direct engine path. Data-shape problems the spec
+    WOULD refuse (missing dataset, single-price frame, unreadable
+    manifest) also return ``None`` so the legacy path produces its own
+    error/success exactly as before; only genuinely spec-expressible,
+    two-sided, pinned runs take the job path.
+
+    ``modeling_resolution`` defaults to ``"main_timeframe"`` — the
+    ``EngineRunRequest`` default the grid/matrix cell runners have always
+    used — NOT the ``JobSpec`` field default (``"open_close"``), so a
+    migrated cell keeps its exact engine config.
+    """
+    if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
+        return None
+    slug = _spec_strategy_slug(strategy)
+    if slug is None:
+        return None
+    range_start = _iso_date(start)
+    range_end = _iso_date(end)
+    if range_start is None or range_end is None:
+        return None
+
+    root = Path(data_root) if str(data_root or "").strip() else DATA_DIR
+    try:
+        entry = ohlcv_store.find_dataset(root, symbol, timeframe)
+    except (ValueError, OSError):
+        return None
+    if entry is None:
+        return None
+    source = str(entry.source or "").strip()
+    if not source:
+        return None
+    try:
+        manifest_sha = manifest_sha256(root, source)
+    except JobSpecError:
+        return None
+    # ``fills: bid_ask`` is enforced by run_job; probe the same frame now so
+    # a single-price feed keeps the legacy path instead of failing the cell.
+    # An empty frame is not a refusal (the engine reports no-data itself).
+    try:
+        probe = ohlcv_store.read_frame(
+            entry,
+            start=range_start.isoformat(),
+            end=range_end.isoformat(),
+        )
+    except (ValueError, OSError):
+        return None
+    if not probe.empty and not frame_has_ask_side(probe):
+        return None
+
+    try:
+        return JobSpec.model_validate(
+            {
+                "version": 1,
+                "strategy": slug,
+                "engine": "platform",
+                "params": dict(params or {}),
+                "symbols": [str(symbol)],
+                "timeframes": [str(timeframe)],
+                "range": {
+                    "from": range_start.isoformat(),
+                    "to": range_end.isoformat(),
+                },
+                "data": {"source": source, "manifest_sha": manifest_sha},
+                "fills": "bid_ask",
+                "initial_capital": float(capital),
+                "risk_per_trade_pct": risk_per_trade_pct,
+                "max_position_exposure_pct": max_position_exposure_pct,
+                "max_leverage": max_leverage,
+                "modeling_resolution": modeling_resolution,
+            }
+        )
+    except (JobSpecError, ValueError, TypeError):
+        return None
+
+
+def run_cell_job(
+    spec: JobSpec,
+    *,
+    data_dir: str | Path = "",
+    strategies_dir: str | Path = DEFAULT_STRATEGIES_DIR,
+) -> JobResult:
+    """Run one cell spec through :func:`run_job` into a scratch directory.
+
+    Grid callers consume ``JobResult.stats``/``trade_count`` (and, for
+    artifact-producing grids, the persisted ``result.json`` before this
+    helper's temporary directory is removed — callers that need the
+    artifacts should call ``run_job`` themselves with their own ``out_dir``).
+    """
+    with tempfile.TemporaryDirectory(prefix="tp_grid_job_") as scratch:
+        return run_job(
+            spec,
+            scratch,
+            data_dir=data_dir,
+            strategies_dir=strategies_dir,
+        )
