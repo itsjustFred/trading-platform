@@ -483,7 +483,7 @@ async def supervise_loop_tasks(
             pending.discard(task)
             try:
                 task.result()  # re-raise a crashed loop, exactly like gather did
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001  # except-kind: loop-survival - collected, then re-raised after the batch is drained
                 # Keep retrieving the rest of the batch before re-raising: a
                 # second crashed loop must not be left "never retrieved" for
                 # the interpreter to warn about at shutdown.
@@ -500,7 +500,7 @@ async def supervise_loop_tasks(
         pending.discard(task)
         try:
             task.result()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001  # except-kind: loop-survival - collected, then re-raised after the drain
             if failure is None:
                 failure = exc
     if failure is not None:
