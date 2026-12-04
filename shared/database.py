@@ -7941,7 +7941,6 @@ def _apply_loss_breaker_observation(
     row: LiveLossBreakerStateModel,
     *,
     equity_value: float,
-    utc_day: str,
     observed_naive: datetime,
     anchor_value: float | None,
 ) -> None:
@@ -8070,7 +8069,6 @@ def _observe_live_loss_breaker_row(
                 _apply_loss_breaker_observation(
                     row,
                     equity_value=equity_value,
-                    utc_day=utc_day,
                     observed_naive=observed_naive,
                     anchor_value=anchor_value,
                 )

@@ -397,9 +397,9 @@ class NativeAdapter(EngineAdapter):
                     "sum a corrupted refusal count as zero"
                 )
             broker_volume_refusals += raw_refusals
-            for key, accumulator in (
-                (contract.LOSS_BREAKER_TRIPS_KEY, "trips"),
-                (contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY, "refused"),
+            for key in (
+                contract.LOSS_BREAKER_TRIPS_KEY,
+                contract.LOSS_BREAKER_REFUSED_ENTRIES_KEY,
             ):
                 raw = symbol_stats.get(key, 0)
                 if not isinstance(raw, int):
@@ -408,7 +408,7 @@ class NativeAdapter(EngineAdapter):
                         "refusing to sum a corrupted loss-breaker count "
                         "as zero"
                     )
-                if accumulator == "trips":
+                if key == contract.LOSS_BREAKER_TRIPS_KEY:
                     loss_breaker_trips += raw
                 else:
                     loss_breaker_refused_entries += raw

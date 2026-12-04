@@ -66,6 +66,8 @@ from runner.engines.rules import (
 from runner.fees import resolve_fee_model
 from runner.slippage import EXTERNAL_SPREAD_PARAMS, resolve_slippage_model
 from shared.loss_breaker import (
+    DEFAULT_DAILY_LOSS_FRACTION,
+    DEFAULT_MAX_DRAWDOWN_FRACTION,
     LossBreakerLimits,
     LossBreakerSeries,
     loss_breaker_baseline_usable,
@@ -500,11 +502,15 @@ class TradeEngine:
                 field_name="rules.loss_breaker.enabled",
             ),
             daily_loss_fraction=strict_fraction(
-                getattr(rule, "daily_loss_fraction", 0.05),
+                getattr(
+                    rule, "daily_loss_fraction", DEFAULT_DAILY_LOSS_FRACTION
+                ),
                 field_name="rules.loss_breaker.daily_loss_fraction",
             ),
             max_drawdown_fraction=strict_fraction(
-                getattr(rule, "max_drawdown_fraction", 0.20),
+                getattr(
+                    rule, "max_drawdown_fraction", DEFAULT_MAX_DRAWDOWN_FRACTION
+                ),
                 field_name="rules.loss_breaker.max_drawdown_fraction",
             ),
         )

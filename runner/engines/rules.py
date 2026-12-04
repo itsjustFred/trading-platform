@@ -61,6 +61,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from shared.loss_breaker import (
+    DEFAULT_DAILY_LOSS_FRACTION,
+    DEFAULT_MAX_DRAWDOWN_FRACTION,
+)
+
 BrokerVolumeMode = Literal["refuse", "round_up"]
 
 
@@ -121,12 +126,15 @@ class LossBreakerRule(BaseModel):
 
     enabled: bool = True
     #: Fraction of start-of-day equity (live ``daily_loss_fraction``).
+    #: The default is ``shared.loss_breaker.DEFAULT_DAILY_LOSS_FRACTION``
+    #: — live's own default, not a restated copy of it.
     daily_loss_fraction: float = Field(
-        default=0.05, gt=0, le=1, allow_inf_nan=False
+        default=DEFAULT_DAILY_LOSS_FRACTION, gt=0, le=1, allow_inf_nan=False
     )
-    #: Fraction of peak equity (live ``max_drawdown_fraction``).
+    #: Fraction of peak equity (live ``max_drawdown_fraction``), default
+    #: ``shared.loss_breaker.DEFAULT_MAX_DRAWDOWN_FRACTION``.
     max_drawdown_fraction: float = Field(
-        default=0.20, gt=0, le=1, allow_inf_nan=False
+        default=DEFAULT_MAX_DRAWDOWN_FRACTION, gt=0, le=1, allow_inf_nan=False
     )
     #: Prop-firm option with no live equivalent: close all positions at
     #: the trip bar's close and cancel resting entry orders on a new
