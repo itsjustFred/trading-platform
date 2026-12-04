@@ -480,10 +480,11 @@ def test_attribution_without_the_order_placement_lock_is_refused(
     _siblings(monkeypatch, [deployment, _other_deployment()])
     _entry_ids(monkeypatch, ["entry-signal-1"])
 
+    unlocked = daemon.prepare_order_with_risk(
+        adapter, deployment, _signal(deployment)
+    )
     with pytest.raises(daemon.DeploymentAttributionError, match="without the account"):
-        asyncio.run(
-            daemon.prepare_order_with_risk(adapter, deployment, _signal(deployment))
-        )
+        asyncio.run(unlocked)
 
     assert adapter.lock_held == []
 
@@ -509,9 +510,10 @@ def test_omitted_deployment_count_cannot_guess_the_cap() -> None:
     )
     assert under_both.metadata["qty"] > 0
 
+    signal = _signal(deployment)
     with pytest.raises(ValueError, match="deployment_positions is required"):
         daemon.size_live_signal_for_submission(
-            _signal(deployment),
+            signal,
             deployment,
             account_balance=100_000.0,
             current_positions=2,
@@ -551,9 +553,10 @@ def test_slow_attribution_refuses_rather_than_stretching_the_lock(
     monkeypatch.setattr(adapter, "resolve_owned_positions", _slow)
     monkeypatch.setattr(daemon, "PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS", 0.05)
 
+    slow_entry = _prepare_async(adapter, deployment)
     with caplog.at_level(logging.WARNING):
         with pytest.raises(daemon.DeploymentAttributionError, match="exceeded"):
-            asyncio.run(_prepare_async(adapter, deployment))
+            asyncio.run(slow_entry)
 
     alerts = [
         getattr(record, "data", {}).get("alert")
