@@ -1007,10 +1007,17 @@ What counts as "this deployment's" depends on the book:
   could not be classified - such a position understates this deployment's cap,
   so an operator who set `max_deployment_positions` should be able to see it.
 - Attribution that cannot be read — the adapter lacks
-  `resolve_owned_positions`, or the read fails — refuses the entry with
-  `DeploymentAttributionError` and an ERROR alert
+  `resolve_owned_positions`, the read fails, or it outruns the 30 s bound the
+  other broker reads use — refuses the entry with `DeploymentAttributionError`
+  and an ERROR alert
   (`alert=deployment_position_attribution_unreadable`), the same fail-closed
-  rule as the unreadable-quantity case above.
+  rule as the unreadable-quantity case above. The bound matters because
+  attribution costs one broker round-trip per open position and runs inside the
+  account's order-placement section: a very large book refuses this
+  deployment's entries rather than stretching the section long enough to
+  refuse the account's exits too. A caller that supplies the account count
+  without the per-deployment one is refused outright rather than having the
+  cap skipped or the account count substituted for it.
 
 Both caps are validated when the deployment is written
 (`risk/live.py::deployment_position_limits`), so a malformed value is

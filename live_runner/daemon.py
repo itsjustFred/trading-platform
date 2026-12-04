@@ -814,14 +814,28 @@ def size_live_signal_for_submission(
             field_name="deployment_positions",
             minimum=0,
         )
-    elif current_positions is not None and limits.deployment < limits.account:
+    elif (
+        current_positions is not None
+        and limits.deployment < limits.account
+        and trusted_positions >= limits.deployment
+    ):
         # A caller that measured the account but not this deployment's share
-        # still gets the cap it configured: the account count is the
-        # conservative reading (it can only over-count THIS deployment, which
-        # is the same rule a netted book applies), so a configured deployment
-        # cap is never silently skipped because an argument was omitted.
-        trusted_deployment_positions = trusted_positions
-        deployment_positions_basis = ACCOUNT_COUNT_BASIS
+        # cannot have its cake both ways, and this is exactly where it shows:
+        # the deployment cap is configured to bind and the account count has
+        # reached it. Substituting the account count would be right on a netted
+        # book and wrong on a shared hedged one, where it charges siblings' and
+        # manual positions to this deployment and refuses its entries while it
+        # holds none of its own; skipping the check would leave the configured
+        # cap silently unenforced. Neither is guessable here - the book shape is
+        # a broker read - so the omission is refused loudly instead of being
+        # resolved into one of the two wrong answers. Production always passes
+        # the count, so this can only be a caller bug.
+        raise ValueError(
+            "deployment_positions is required when max_deployment_positions "
+            "is below max_positions: this deployment's own open-position "
+            "count cannot be derived from the account count, which on a book "
+            "that can be split per deployment also counts its siblings'"
+        )
     if trusted_deployment_positions is not None and (
         trusted_deployment_positions >= limits.deployment
     ):

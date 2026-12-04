@@ -488,34 +488,78 @@ def test_attribution_without_the_order_placement_lock_is_refused(
     assert adapter.lock_held == []
 
 
-def test_omitted_deployment_count_still_checks_the_deployment_cap() -> None:
-    """A caller that measures the account but not this deployment's share
+def test_omitted_deployment_count_cannot_guess_the_cap() -> None:
+    """A caller that measured the account but not this deployment's share.
 
-    still gets the cap it configured: the account count is the conservative
-    reading (it can only over-count THIS deployment, the same rule a netted
-    book applies), so omitting an argument cannot silently disable
-    ``max_deployment_positions``."""
+    Neither answer to that omission is safe: substituting the account count is
+    right on a netted book and wrong on a shared hedged one (where it charges
+    siblings' and manual positions to this deployment and refuses its entries
+    while it holds none of its own), and skipping the check leaves a configured
+    cap silently unenforced. So the omission is refused, loudly, instead of
+    being resolved into one of the two wrong answers."""
     deployment = _deployment(max_positions=5, max_deployment_positions=2)
-    # One open position: under both caps, so the entry is sized normally.
-    sized = daemon.size_live_signal_for_submission(
+
+    # The account count ALONE is still enough for the account cap: omitting
+    # the deployment count is only a problem when the deployment cap binds.
+    under_both = daemon.size_live_signal_for_submission(
         _signal(deployment),
         deployment,
         account_balance=100_000.0,
         current_positions=1,
     )
-    assert sized.metadata["qty"] > 0
+    assert under_both.metadata["qty"] > 0
 
-    # Two open positions: above the DEPLOYMENT cap (2) while the account cap (5)
-    # still has room, so the cap that was configured to bind first still binds.
-    with pytest.raises(daemon.PositionLimitError) as excinfo:
+    with pytest.raises(ValueError, match="deployment_positions is required"):
         daemon.size_live_signal_for_submission(
             _signal(deployment),
             deployment,
             account_balance=100_000.0,
             current_positions=2,
         )
-    assert excinfo.value.scope == "deployment"
-    assert excinfo.value.count == 2
+
+    # A deployment cap at or above the account cap never needs the count.
+    loose = daemon.size_live_signal_for_submission(
+        _signal(_deployment(max_positions=2, max_deployment_positions=2)),
+        _deployment(max_positions=2, max_deployment_positions=2),
+        account_balance=100_000.0,
+        current_positions=1,
+    )
+    assert loose.metadata["qty"] > 0
+
+
+def test_slow_attribution_refuses_rather_than_stretching_the_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Attribution costs one broker round-trip per open position.
+
+    It runs inside the account's order-placement section, so a large hedged
+    book must not stretch that section: the bound the other broker reads use
+    applies here too, and a timeout is a fail-closed refusal that carries the
+    documented alert - not a lock held long enough to refuse this account's
+    exits."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=3)
+    adapter = _shared_hedged(monkeypatch, deployment, owned=(100,))
+    adapter.resolve_error = None
+
+    async def _slow(_ids: Any) -> OwnedPositionsResolution:
+        await asyncio.sleep(5.0)
+        return OwnedPositionsResolution(
+            owned_position_ids=(100,), unresolved=()
+        )
+
+    monkeypatch.setattr(adapter, "resolve_owned_positions", _slow)
+    monkeypatch.setattr(daemon, "PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS", 0.05)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(daemon.DeploymentAttributionError, match="exceeded"):
+            asyncio.run(_prepare_async(adapter, deployment))
+
+    alerts = [
+        getattr(record, "data", {}).get("alert")
+        for record in caplog.records
+    ]
+    assert "deployment_position_attribution_unreadable" in alerts
 
 
 def test_attribution_accounts_for_every_open_position(

@@ -95,6 +95,14 @@ class EntryGate:
     would resume on stale state. The post-broker methods
     (``check_halt_recheck``/``check_pre_submit_caps``) run on gate
     instances that never ran ``check()`` and must not read that state.
+
+    Which step owns which member matters for that rule: only
+    ``_step_broker_exposure`` sets ``_open_positions_count``,
+    ``_deployment_positions_count`` and ``_deployment_positions_basis`` (the
+    two position counts and how the deployment one was measured),
+    ``__init__`` sets none of them, and ``_step_sizing`` is the only reader -
+    so a step or a post-broker re-check that wants the position counts has to
+    be a step after ``_step_broker_exposure``, never a fresh instance's helper.
     """
 
     # The ordered entry checks, exactly as ``prepare_order_with_risk`` ran
@@ -317,27 +325,32 @@ class EntryGate:
         # read rather than sizing on a guess. It fails closed like the
         # unreadable-quantity case above either way.
         try:
-            (
-                self._deployment_positions_count,
-                self._deployment_positions_basis,
-            ) = await asyncio.wait_for(
-                daemon._deployment_open_positions_count(
-                    self.adapter,
-                    self.deployment,
-                    account_positions_count=self._open_positions_count,
-                ),
-                timeout=daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,
-            )
-        except TimeoutError as exc:
-            # ``wait_for``'s own timeout, not an attribution failure: it must
-            # still take the documented fail-closed path, or the operator gets
-            # an anonymous refusal with an empty reason and no alert.
-            raise daemon.DeploymentAttributionError(
-                f"Reading this deployment's share of the open book on account "
-                f"'{self.deployment.account_id}' exceeded "
-                f"{daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS:g}s; the "
-                "per-deployment position cap cannot be measured."
-            ) from exc
+            try:
+                (
+                    self._deployment_positions_count,
+                    self._deployment_positions_basis,
+                ) = await asyncio.wait_for(
+                    daemon._deployment_open_positions_count(
+                        self.adapter,
+                        self.deployment,
+                        account_positions_count=self._open_positions_count,
+                    ),
+                    timeout=daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,
+                )
+            except TimeoutError as exc:
+                # ``wait_for``'s own timeout, not an attribution failure - and a
+                # sibling handler of the same ``try`` would NOT see the
+                # exception this raises. It is re-raised as a
+                # DeploymentAttributionError inside an inner ``try`` so the
+                # documented fail-closed alert below still fires, instead of
+                # the operator getting an anonymous refusal with an empty
+                # reason.
+                raise daemon.DeploymentAttributionError(
+                    f"Reading this deployment's share of the open book on "
+                    f"account '{self.deployment.account_id}' exceeded "
+                    f"{daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS:g}s; the "
+                    "per-deployment position cap cannot be measured."
+                ) from exc
         except daemon.DeploymentAttributionError as exc:
             daemon.logger.error(
                 "ALERT: per-deployment position attribution is unreadable; "
