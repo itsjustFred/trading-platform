@@ -68,7 +68,8 @@ logger = get_logger("live-runner")
 def daemon_lock_path() -> Path:
     """The single-instance lock file: a sibling of the SQLite file this daemon trades (#310).
 
-    Resolved through ``shared.database.live_db_path`` - the file SQLAlchemy really opens
+    Resolved through ``shared.database.live_db_path`` and
+    ``shared.database.database_lock_path`` - the file SQLAlchemy really opens
     (``DATABASE_URL`` when it names a SQLite file, ``DATA_DIR/backtests.db`` when no
     ``DATABASE_URL`` is set), already canonicalised through ``realpath`` so a symlinked
     database or data directory selects one lock, not two. A ``DATABASE_URL`` that names no
@@ -486,6 +487,10 @@ async def shutdown_cleanup(
     # here degrades the baseline to ``{}``: every delta lookup in the final
     # check then raises inside its ``except Exception`` and the run fails
     # closed - an unverifiable baseline is itself unverified loss state.
+    # ``stats()`` cannot fail transiently (a lock acquisition plus int
+    # reads, no I/O), so ``{}`` only ever means the archive itself is
+    # broken - exactly the state this gate exists to report, not a false
+    # alert: skipping the deltas would re-open the hole the check closes.
     try:
         archive_baseline = get_signal_archive().stats()
     except Exception as exc:  # except-kind: money-decision - unverifiable baseline fails closed

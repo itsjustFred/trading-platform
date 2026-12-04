@@ -571,7 +571,9 @@ class TestPhaseBudgets:
         mapping without ``dropped`` must fail the run closed with the loss
         alert, not read as zero and pass silently - and not propagate a
         ``KeyError`` out of the shutdown ``finally``, where it would mask an
-        in-flight crash's verdict."""
+        in-flight crash's verdict. The real ``stats()`` always builds all
+        keys, so this pins the fail-closed boundary against a broken archive
+        rather than a reachable production state."""
 
         class _IncompleteArchive:
             def close(self, timeout: float | None = None) -> None:
