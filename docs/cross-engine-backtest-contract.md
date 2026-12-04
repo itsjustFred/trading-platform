@@ -196,8 +196,9 @@ submit), skips the new entry when the cancel cannot be proven complete, and
 sweeps expiry on every evaluation pass — wall-clock expiry even without a
 new bar. Documented divergences from the engine: on session-bound symbols
 a bar-count expiry is converted on the NOMINAL bar grid, approximating
-session gaps rather than counting trading bars (warned once per symbol;
-operators who need the engine's exact semantics there should emit
+session gaps rather than counting trading bars (warned once per
+deployment per symbol; operators who need the engine's exact semantics
+there should emit
 `pending_entry_expiry_time` instead), and cTrader's relative SL/TP
 distances anchor at the fill, so the absolute levels can sit up to ~1 tick
 tighter than the strategy's while the risk distance is preserved or

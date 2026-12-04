@@ -4807,6 +4807,8 @@ def _unfilled_entry_row_metadata(
     quantity. An unreadable requested quantity fails closed — the row is
     still listed, because it cannot be shown to be done.
     """
+    from live_runner.pending_entries import PENDING_ENTRY_ORDER_TYPE_KEY
+
     if not str(symbol or "").strip():
         return None
     metadata_dict = metadata if isinstance(metadata, dict) else {}
@@ -4817,7 +4819,7 @@ def _unfilled_entry_row_metadata(
     if is_close:
         return None
     filled_qty = filled_by_signal.get(str(signal_id), 0.0)
-    if metadata_dict.get("pending_entry_order_type") is not None:
+    if metadata_dict.get(PENDING_ENTRY_ORDER_TYPE_KEY) is not None:
         requested_qty = _requested_signal_qty(metadata_dict)
         if requested_qty is None or filled_qty < requested_qty - _EXIT_FILL_TOLERANCE:
             return metadata_dict
@@ -4911,6 +4913,8 @@ def list_live_deployment_pending_entry_orders(
     normalized_deployment_id = str(deployment_id or "").strip()
     if not normalized_deployment_id:
         raise ValueError("A deployment id is required for the pending entry orders")
+    from live_runner.pending_entries import PENDING_ENTRY_ORDER_TYPE_KEY
+
     normalized_symbol = str(symbol or "").strip().upper()
     signal_rows, filled_by_signal = _unfilled_entry_signal_rows(
         normalized_deployment_id, normalized_symbol
@@ -4923,7 +4927,7 @@ def list_live_deployment_pending_entry_orders(
         )
         if metadata_dict is None:
             continue
-        if metadata_dict.get("pending_entry_order_type") is None:
+        if metadata_dict.get(PENDING_ENTRY_ORDER_TYPE_KEY) is None:
             continue
         orders.append(
             LivePendingEntryOrder(

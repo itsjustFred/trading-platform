@@ -149,6 +149,11 @@ from live_runner.exit_signals import (
 from live_runner.kill_switch import sweep_pending_entry_cancels
 from live_runner.ledger.flag_grace import UnresolvedFlagGrace
 from live_runner.pending_entries import (
+    PENDING_ENTRY_BAR_OPEN_KEY,
+    PENDING_ENTRY_EXPIRY_BARS_KEY,
+    PENDING_ENTRY_EXPIRY_TIME_KEY,
+    PENDING_ENTRY_LEVEL_KEY,
+    PENDING_ENTRY_ORDER_TYPE_KEY,
     PendingEntrySpec,
     is_pending_entry_signal,
     pending_cancel_targets_by_symbol,
@@ -2247,8 +2252,8 @@ class InternalStrategyRunner:
                     # pending order — never the signal bar's close.
                     entry_reference = level
                     pending_metadata = {
-                        "pending_entry_order_type": pending_order_type.value,
-                        "pending_entry_level": level,
+                        PENDING_ENTRY_ORDER_TYPE_KEY: pending_order_type.value,
+                        PENDING_ENTRY_LEVEL_KEY: level,
                     }
                     expires_index = pending_spec[2]
                     bar_count_expiry: pd.Timestamp | None = None
@@ -2271,8 +2276,10 @@ class InternalStrategyRunner:
                         continue
                     if expires_index is not None:
                         expiry_bars = int(expires_index - position)
-                        pending_metadata["pending_entry_expiry_bars"] = expiry_bars
-                        pending_metadata["pending_entry_bar_open"] = _iso(
+                        pending_metadata[PENDING_ENTRY_EXPIRY_BARS_KEY] = (
+                            expiry_bars
+                        )
+                        pending_metadata[PENDING_ENTRY_BAR_OPEN_KEY] = _iso(
                             open_time
                         )
                         # #527 review: bar-count expiry is converted to an
@@ -2320,7 +2327,7 @@ class InternalStrategyRunner:
                         # The engine expires at the EARLIEST bound: the
                         # persisted absolute instant is the minimum of the
                         # bar-count conversion and the explicit expiry.
-                        pending_metadata["pending_entry_expiry_time"] = _iso(
+                        pending_metadata[PENDING_ENTRY_EXPIRY_TIME_KEY] = _iso(
                             min(effective_expiries)
                         )
                 try:
