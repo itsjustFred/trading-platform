@@ -5803,8 +5803,10 @@ async def _ensure_adapter_for_active_account(
             return
         # #562: the adapter's own submits that run outside the daemon's
         # chokepoints (the pending-entry re-protection inside ``cancel_orders``)
-        # consult this same drain guard once shutdown is requested.
-        adapter.mutation_gate = _broker_mutation
+        # consult this same drain guard once shutdown is requested. Duck-typed
+        # test doubles are not BaseLiveAdapter subclasses and have no slot.
+        if isinstance(adapter, BaseLiveAdapter):
+            adapter.mutation_gate = _broker_mutation
         active_adapters[account_id] = adapter
 
     try:
