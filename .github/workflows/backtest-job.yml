@@ -1,0 +1,106 @@
+name: backtest-job
+
+# Run one runner.job spec on a configurable runner (#556 part 4, #470).
+#
+# The maintainer decision on #556: platform backtests run on GitHub-hosted
+# runners for now; once self-hosted runners are set up the switch is the
+# repository variable `BACKTEST_RUNNER` (Settings -> Secrets and variables ->
+# Actions -> Variables) — one config change, no workflow edit.
+#
+# The `spec` input is inline YAML/JSON or a path to a committed spec file
+# (docs/backtest_job_spec.md). `scripts/ci/backtest_job_inputs.py` validates
+# it through runner.job and emits the (symbols, timeframes, source) the
+# fetch-ohlcv action syncs — only the slices the spec needs, read-only from
+# the tp-ohlcv R2 mirror, same secrets/environment as the parity workflows.
+#
+# Results upload as the `backtest-job-results` artifact: the run_job output
+# contract (job dirs + summary.json). OHLCV data, secrets and env are NEVER
+# uploaded — the repository is public.
+
+on:
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: >-
+          Job spec: inline YAML/JSON, or a path to a committed spec file
+          (e.g. specs/my_job.yaml).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backtest-job-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: backtest job
+    runs-on: ${{ vars.BACKTEST_RUNNER || 'ubuntu-latest' }}
+    environment: cloudflare_r2
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.10.4"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-extras --no-install-project --no-build
+
+      - name: Resolve job spec and fetch plan
+        id: spec
+        env:
+          SPEC_INPUT: ${{ inputs.spec }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync --no-build python -m scripts.ci.backtest_job_inputs plan \
+            --input "$SPEC_INPUT" --spec-out job-spec.yaml \
+            --github-output >> "$GITHUB_OUTPUT"
+          # Echo the resolved spec into the log: the committed file for a
+          # path input, the materialized job-spec.yaml for inline input.
+          if [ -f "$SPEC_INPUT" ]; then
+            cat "$SPEC_INPUT"
+          elif [ -f job-spec.yaml ]; then
+            cat job-spec.yaml
+          fi
+
+      - name: Sync OHLCV slice from R2
+        id: ohlcv
+        uses: ./.github/actions/fetch-ohlcv
+        with:
+          symbols: ${{ steps.spec.outputs.symbols }}
+          timeframes: ${{ steps.spec.outputs.timeframes }}
+          dest: .cache/ohlcv
+          source: ${{ steps.spec.outputs.source }}
+          r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          r2-endpoint: ${{ secrets.R2_ENDPOINT }}
+
+      - name: Run job spec
+        env:
+          DATA_ROOT: ${{ steps.ohlcv.outputs.data-root }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync --no-build python -m runner.job run \
+            --spec "${{ steps.spec.outputs.spec }}" \
+            --out backtest-results \
+            --data-dir "$DATA_ROOT"
+
+      - name: Upload job results
+        # always(): run_jobs still writes summary.json (with failed_jobs)
+        # when a job raises, so a partial result tree stays downloadable.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backtest-job-results
+          path: backtest-results
+          if-no-files-found: warn
+          retention-days: 14
