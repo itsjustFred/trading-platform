@@ -1229,12 +1229,19 @@ class BrokerReconciliationManager:
 
         positions_by_id: dict[int, Mapping[str, Any]] = {}
         anonymous_rows: list[Mapping[str, Any]] = []
+        duplicated_position_ids: list[int] = []
         for row in snapshot.positions:
             if not isinstance(row, Mapping):
                 continue
             row_position_id = self._position_row_id(row)
             if row_position_id is None:
                 anonymous_rows.append(row)
+            elif row_position_id in positions_by_id:
+                # Two rows for one position id (aggregate plus detail, a doubled
+                # adapter read): keeping either would drop a whole position
+                # from the pass silently, so the duplication is reported
+                # instead of being overwritten.
+                duplicated_position_ids.append(row_position_id)
             else:
                 positions_by_id[row_position_id] = row
 
@@ -1243,6 +1250,21 @@ class BrokerReconciliationManager:
 
         findings: list[ReconciliationFinding] = []
         claims: dict[int, list[dict[str, Any]]] = {}
+        findings.extend(
+            _finding(
+                "position_attribution_unreadable",
+                account_id=account_id,
+                symbol=str(positions_by_id[duplicate_id].get("symbol") or "")
+                .strip()
+                .upper(),
+                broker_position_id=duplicate_id,
+                error=(
+                    "the broker reported more than one row for position "
+                    f"{duplicate_id}; attribution is ambiguous"
+                ),
+            )
+            for duplicate_id in sorted(set(duplicated_position_ids))
+        )
         # The resolver may read a position's order list at the broker, so the
         # pass carries the same bounded-read contract as the per-order
         # state-lookup phase: a lookup cap, one phase deadline, shielded reads
@@ -1362,6 +1384,32 @@ class BrokerReconciliationManager:
                         **base_detail,
                         broker_position_id=position_id,
                         resolved_via=resolved_via,
+                    )
+                )
+                continue
+            position_symbol = (
+                str(position_row.get("symbol") or "").strip().upper()
+            )
+            if position_symbol != symbol:
+                # A lot may only ever claim a position of its own symbol. The
+                # persisted ``broker_position_id`` is the one answer that is
+                # not scoped by symbol (#577 records what the fill's deal
+                # carried), so a recording bug or swapped sibling ids would
+                # otherwise claim another symbol's position whenever the
+                # quantities happen to match - the exact attribution error
+                # this pass exists to surface, and the exit path would pin its
+                # close to the same wrong id.
+                findings.append(
+                    _finding(
+                        "position_lot_missing",
+                        **base_detail,
+                        broker_position_id=position_id,
+                        resolved_via=resolved_via,
+                        reason=(
+                            f"recorded position {position_id} is open on "
+                            f"{position_symbol or 'an unknown symbol'}, not "
+                            f"{symbol}"
+                        ),
                     )
                 )
                 continue
@@ -1756,11 +1804,16 @@ class BrokerReconciliationManager:
             reports[account_id] = report
         # Accounts no longer reconciled (deployments deleted, stopped, or moved)
         # must not keep a streak or a served report: a recreated deployment
-        # would otherwise inherit the old account's mismatch count.
+        # would otherwise inherit the old account's mismatch count. The
+        # in-flight read set goes with them, or an account whose broker read
+        # hung before it left would hand a recreated deployment an unreadable
+        # first pass it did nothing to earn.
         for account_id in [a for a in self._streaks if a not in by_account]:
             self._streaks.pop(account_id, None)
         for account_id in [a for a in self._reports if a not in by_account]:
             self._reports.pop(account_id, None)
+        for account_id in [a for a in self._pending_reads if a not in by_account]:
+            self._pending_reads.pop(account_id, None)
         self.write_report()
         return reports
 

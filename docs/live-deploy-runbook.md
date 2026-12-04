@@ -834,6 +834,16 @@ lots the budget cannot reach are reported as
 than silently passing, and the report returns to clean once the legacy lots
 close.
 
+A claim is only trusted when the position it names is an open position of the
+lot's own symbol, whichever answer named it. A persisted
+`broker_position_id` pointing at another symbol's position is reported as
+`position_lot_missing` (a recording bug, or swapped ids): a same-symbol swap
+between two lots of one deployment is the documented limit of the cost rule -
+both PR body and this section name it, and an opener read is what would catch
+it. Two broker rows for one position id are reported as
+`position_attribution_unreadable` rather than letting one position vanish
+from the pass.
+
 Settings live in deployment `settings` (see `live_deployments.example.yaml`).
 Broker state is account-level, so the strictest values across an account's
 deployments win:

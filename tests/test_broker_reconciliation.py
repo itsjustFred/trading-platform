@@ -1991,6 +1991,128 @@ def test_position_resolver_reads_are_bounded_and_fail_closed(isolated_db, tmp_pa
     assert report.entries_halted_deployment_ids == ()
 
 
+def test_persisted_id_from_another_symbol_is_not_trusted(
+    isolated_db, tmp_path
+) -> None:
+    """A persisted ``broker_position_id`` that names another symbol's open
+    position is not this lot's position: the claim is refused, so a recording
+    bug cannot leave the report green while the exit path pins its close to
+    the same wrong id."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0, symbol="MSFT")],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    missing = [
+        f for f in report.position_findings if f.kind == "position_lot_missing"
+    ]
+    assert len(missing) == 1
+    assert missing[0].detail["symbol"] == "AAPL"
+    assert missing[0].detail["broker_position_id"] == 101
+    assert "MSFT" in missing[0].detail["reason"]
+    assert report.ok is False
+
+
+def test_same_symbol_swapped_ids_stay_blind_by_design(
+    isolated_db, tmp_path
+) -> None:
+    """Two sibling lots of ONE deployment whose persisted ids name each
+    other's positions, quantities matching.
+
+    The #422 step-5 cost rule trusts a persisted ``broker_position_id``
+    without an opener cross-check. Inside one symbol and one deployment a swap
+    produces no evidence the pass can act on, so it stays invisible: this test
+    pins that limit on purpose - an opener read of both positions is what would
+    catch it, and that is the cost the brief refuses to pay (the PR body and
+    the runbook both name it).
+    """
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    lot_a = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+    lot_b = _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-b", position_id=None
+    )
+    _fill_position(lot_a, broker_order_id="ord-a-attr", qty=0.0, position_id=102)
+    _fill_position(lot_b, broker_order_id="ord-b-attr", qty=0.0, position_id=101)
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0), _position_row(102, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings == ()
+    assert report.ok is True
+
+
+def test_duplicate_broker_position_rows_are_reported(
+    isolated_db, tmp_path
+) -> None:
+    """Two broker rows for one position id: reporting it beats overwriting it,
+    which would drop a whole position from the pass silently."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[
+            _position_row(101, 10.0),
+            _position_row(101, 10.0),
+        ],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    unreadable = [
+        f
+        for f in report.position_findings
+        if f.kind == "position_attribution_unreadable"
+    ]
+    assert len(unreadable) == 1
+    assert unreadable[0].detail["broker_position_id"] == 101
+    assert "more than one row" in unreadable[0].detail["error"]
+    assert report.ok is False
+
+
+def test_reconcile_once_forgets_an_account_that_left(
+    isolated_db, tmp_path
+) -> None:
+    """An account that stops being reconciled does not keep its in-flight read
+    set: a recreated deployment on that id must not inherit an unreadable first
+    pass it did nothing to earn."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    manager = _manager(tmp_path, [])
+    manager._pending_reads[ACCOUNT_ID] = set()
+
+    _reconcile(manager, [], {})
+
+    assert manager._pending_reads == {}
+
+
 def test_position_mismatches_never_feed_the_streak_or_the_halt(
     isolated_db, tmp_path
 ) -> None:
