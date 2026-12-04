@@ -382,4 +382,9 @@ def test_default_out_uses_spec_stem_and_data_dir(tmp_path) -> None:
 
 def test_default_out_inline_spec() -> None:
     out = dj._default_out(_spec_json())
-    assert out.name == "inline-spec"
+    # Content-hashed so different inline specs never share the default dir.
+    assert out.name.startswith("inline-spec-")
+    assert out.name != "inline-spec"
+    other = dict(_VALID_SPEC)
+    other["params"] = {"lookback": 99}
+    assert dj._default_out(json.dumps(other)).name != out.name

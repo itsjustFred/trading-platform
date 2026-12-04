@@ -29,6 +29,7 @@ Run from the repository root::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import secrets
@@ -273,6 +274,11 @@ def _default_out(spec_input: str) -> Path:
         slug = _SAFE_NAME_RE.sub("_", candidate.stem).strip("_")
         if slug:
             name = slug
+    else:
+        # Inline specs have no filename to derive a directory from; hash the
+        # content so two different inline dispatches never share --out.
+        digest = hashlib.sha256(spec_input.strip().encode()).hexdigest()[:8]
+        name = f"inline-spec-{digest}"
     return _constants.DATA_DIR / "backtest_jobs" / name
 
 

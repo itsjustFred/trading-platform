@@ -58,7 +58,7 @@ from shared import ohlcv_store  # noqa: E402
 #: Suffixes ``load_spec`` accepts; a dispatch input naming one of these and
 #: an existing file is treated as a committed spec path, anything else is
 #: parsed as inline YAML/JSON.
-SPEC_FILE_SUFFIXES = frozenset({".yaml", ".yml", ".json"})
+SPEC_FILE_SUFFIXES = (".yaml", ".yml", ".json")
 
 
 def _spec_file_candidate(text: str) -> Path | None:

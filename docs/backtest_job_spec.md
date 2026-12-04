@@ -363,7 +363,9 @@ fails here for free), then runs `gh workflow run` with a random
 never "the newest unseen run", so a concurrent dispatch of the same
 workflow cannot be mistaken for ours — watches it and downloads the
 artifact into the same layout `run_job` writes locally
-(`<DATA_DIR>/backtest_jobs/<spec-name>` by default, or `--out DIR`). A
+(`<DATA_DIR>/backtest_jobs/<spec-name>` by default — inline specs get an
+`inline-spec-<hash>` name so different specs never share a directory — or
+`--out DIR`). A
 failed run still uploads its partial tree (`if: always()`), so the script
 downloads it, prints the `failed_jobs` summary and exits non-zero; every
 downloaded `job.json` is checked against the dispatched spec and a
