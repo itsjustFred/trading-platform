@@ -230,15 +230,46 @@ def test_dropped_counts_every_full_queue_record_under_concurrency(
     loss check diffs this counter - a lost drop is a hidden record loss."""
     for i in range(archive._queue.maxsize):
         archive._queue.put_nowait({"type": "filler", "i": i})
+    # A barrier releases every producer into ``record()`` at once: without
+    # ``_state_lock`` around ``dropped += 1`` the read-modify-write loses
+    # updates under exactly this contention, and mutation testing showed a
+    # small thread count does not reliably expose it.
+    barrier = threading.Barrier(200)
+
+    def _hit_full_queue() -> None:
+        barrier.wait()
+        archive.record({"type": "x"})
+
     threads = [
-        threading.Thread(target=archive.record, args=({"type": "x"},), daemon=True)
-        for _ in range(50)
+        threading.Thread(target=_hit_full_queue, daemon=True) for _ in range(200)
     ]
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=10)
-    assert archive.stats()["dropped"] == 50
+        t.join(timeout=30)
+    assert archive.stats()["dropped"] == 200
+
+
+def test_close_puts_the_writer_sentinel(
+    archive: SignalArchive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``close`` must enqueue the sentinel under ``_state_lock``: it is what
+    wakes the writer to drain and exit. Without it the writer only notices
+    ``_closed`` on its next queue poll, and a record accepted in the gap
+    could be stranded past process exit."""
+    archive.record({"type": "warmup"})  # start the writer thread
+    seen: list[object] = []
+    real_put = archive._queue.put_nowait
+
+    def _spy(item: object) -> None:
+        seen.append(item)
+        real_put(item)
+
+    monkeypatch.setattr(archive._queue, "put_nowait", _spy)
+    archive.close(timeout=5.0)
+    assert sa._SENTINEL in seen, "close() never enqueued the writer sentinel"
+    assert archive._thread is not None
+    assert not archive._thread.is_alive()
 
 
 def test_a_raising_write_batch_still_completes_and_counts_write_errors(

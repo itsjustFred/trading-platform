@@ -804,6 +804,30 @@ class TestBoundedPhaseAndCancel:
 
         assert asyncio.run(_probe()) is False
 
+    def test_bounded_phase_cancels_the_hung_task_on_timeout(self) -> None:
+        """A phase that overruns its budget must not keep running: the
+        timeout path cancels the task, so nothing keeps working - or holding
+        broker connections - past the documented worst case."""
+
+        async def _hang() -> None:
+            await asyncio.sleep(3600)
+
+        async def _probe() -> asyncio.Task[None]:
+            task = asyncio.ensure_future(_hang())
+            await asyncio.sleep(0)  # let the task reach its sleep first
+            assert (
+                await supervisor.bounded_phase(task, timeout=0.05, phase="probe")
+                is False
+            )
+            assert task.cancelling() >= 1, (
+                "the timed-out phase task was never cancelled"
+            )
+            await asyncio.wait({task}, timeout=1.0)
+            return task
+
+        task = asyncio.run(_probe())
+        assert task.cancelled()
+
     def test_bounded_phase_reports_an_internal_timeout_as_failed(self) -> None:
         """``cancel_and_wait`` and the bounded reactor release report their own
         deadline as ``TimeoutError``: that is a timed-out phase, not a crash -
