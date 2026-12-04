@@ -6330,6 +6330,38 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         cTrader has no accepted-but-may-fill cancel state: a cancel is confirmed by its
         execution event, and an answer that cannot be classified is ``unknown`` (which already
         blocks ``complete``), so ``pending_cancel`` is always empty here.
+
+        The rules and the honesty of the report live in
+        :meth:`_cancel_working_detached_orders`, shared with :meth:`flatten_symbols`; this is
+        that sweep with no symbol scope.
+        """
+        return await self._cancel_working_detached_orders()
+
+    async def _cancel_working_detached_orders(
+        self, wanted: Collection[str] | None = None
+    ) -> ControlOutcome:
+        """Cancel working *detached* orders, scoped to ``wanted``' symbols.
+
+        ``wanted=None`` cancels every working detached order on the account -
+        what :meth:`cancel_open_orders` is. A named symbol set scopes the
+        sweep to those symbols: the netted shared-account STOPPED sweep names
+        the symbols a stopped deployment may flatten, and an order on any
+        other symbol is never touched.
+
+        One ruleset for both callers, so the two sweeps cannot drift apart:
+        the type gate (``STOP_LOSS_TAKE_PROFIT`` is never cancellable here - it
+        is a live position's stop and target), the working-order gate, and
+        the per-item honesty rules: a refusal is ``failed``, an answer that
+        cannot be classified is ``unknown`` - never done, never refused - and
+        an order with no readable id is ``unidentified``. Under a symbol
+        scope an order whose symbol cannot be resolved is ``unknown`` too: it
+        cannot be proven foreign to the wanted symbols, so it keeps the
+        caller's stamp closed instead of reading as "already flat".
+
+        Not merely cosmetic: one refusal does not strand the rest, and
+        everything this sweep could not cancel is in the outcome, because a
+        caller cannot tell a complete sweep from a partial one by the count
+        alone.
         """
         reconcile_res = await self._reconcile_state()
 
@@ -6353,6 +6385,16 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 continue
             if not self._is_working_order(order):
                 continue
+            if wanted is not None:
+                order_symbol = self._order_symbol_name(order)
+                if not order_symbol:
+                    # Cannot prove this working order is foreign to the
+                    # wanted symbols: record it unknown so the caller's
+                    # stamp stays closed.
+                    unknown.append(f"order:{getattr(order, 'orderId', None)!r}")
+                    continue
+                if order_symbol not in wanted:
+                    continue
             order_id = self._positive_int(getattr(order, "orderId", 0))
             if order_id is None:
                 unidentified.append(f"order:{getattr(order, 'orderId', None)!r}")
@@ -6375,8 +6417,8 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             except CTraderUnknownOutcomeError as exc:
                 # The broker answered in a way that cannot be classified: the
                 # cancel may or may not have landed. Record it unknown -
-                # never done, never refused - and keep cancelling: leaving the
-                # other orders resting is the unsafe direction.
+                # never done, never refused - and keep cancelling: leaving
+                # the other orders resting is the unsafe direction.
                 unknown.append(str(order_id))
                 logger.warning(
                     "cTrader cancel of order %s returned an execution event "
@@ -6393,6 +6435,28 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             failed=tuple(failed),
             unknown=tuple(unknown),
         )
+
+    def _order_symbol_name(self, order: Any) -> str:
+        """The order's symbol name, or ``""`` when it cannot be resolved.
+
+        Reads the ``tradeData`` the order states: an order with none, or a
+        ``symbolId`` outside the symbol cache, resolves to no symbol. An
+        unmapped id raises out of ``_symbol_name_for_id`` (#80) rather than
+        being guessed at, and the caller decides what an unreadable symbol
+        means - for the symbol-scoped sweeps, "cannot be proven foreign".
+        """
+        trade_data = getattr(order, "tradeData", None)
+        symbol_id = (
+            self._positive_int(getattr(trade_data, "symbolId", 0))
+            if trade_data is not None
+            else None
+        )
+        if symbol_id is None:
+            return ""
+        try:
+            return self._symbol_name_for_id(symbol_id).strip().upper()
+        except ValueError:
+            return ""
 
     async def cancel_orders(
         self, order_refs: Collection[str], *, symbol: str
@@ -6909,14 +6973,16 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         """Flatten only the named symbols; see :meth:`BaseLiveAdapter.flatten_symbols`.
 
         The netted shared-account counterpart of :meth:`close_all_positions`:
-        one ``_reconcile_state`` snapshot cancels every working detached order
-        whose symbol is in ``symbols`` (the same type gate and per-item
+        :meth:`_cancel_working_detached_orders` cancels the working detached
+        orders on the wanted symbols (the same type gate and per-item
         honesty rules as :meth:`cancel_open_orders` - ``STOP_LOSS_TAKE_PROFIT``
         protections are never touched here; the orphaned-protection sweep owns
-        them once their position is gone), then every open position whose
-        symbol is in ``symbols`` is closed at market through
-        :meth:`_close_position_proto`. Positions and orders on every other
-        symbol are untouched.
+        them once their position is gone) and
+        :meth:`_close_positions_on_symbols` closes every open position on them
+        at market through :meth:`_close_position_proto`. Positions and orders
+        on every other symbol are untouched, and both halves are summed into
+        the one outcome the caller stamps against: a wanted symbol still
+        holding an order or a position keeps the deployment unenforced.
 
         An order or position whose symbol id cannot be resolved is reported
         ``unknown`` rather than skipped: it cannot be proven foreign, and a
@@ -6932,80 +6998,39 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         if not wanted:
             return ControlOutcome()
 
-        cancelled = 0
-        unidentified: list[str] = []
-        failed: list[str] = []
-        unknown: list[str] = []
+        cancelled = await self._cancel_working_detached_orders(wanted)
+        closed, closed_ids = await self._close_positions_on_symbols(wanted)
+        # The post-close fetch reflects sibling opens/closes that landed
+        # during this sweep's close round-trips, which the pre-close
+        # snapshot cannot see - the same rebuild close_positions runs.
+        await self._rebuild_position_book_maps(closed_ids)
+        return ControlOutcome(
+            completed=cancelled.completed + closed.completed,
+            unidentified=cancelled.unidentified + closed.unidentified,
+            failed=cancelled.failed + closed.failed,
+            unknown=cancelled.unknown + closed.unknown,
+        )
 
-        # Phase 1: cancel working detached orders on the wanted symbols.
-        reconcile_res = await self._reconcile_state()
-        cancellable = {
-            int(self._ProtoOAOrderType.LIMIT),
-            int(self._ProtoOAOrderType.STOP),
-            int(self._ProtoOAOrderType.STOP_LIMIT),
-        }
-        for order in getattr(reconcile_res, "order", []) or []:
-            try:
-                order_type = int(getattr(order, "orderType", 0) or 0)
-            except (TypeError, ValueError):
-                order_type = 0
-            if order_type not in cancellable:
-                continue
-            if not self._is_working_order(order):
-                continue
-            order_id = self._positive_int(getattr(order, "orderId", 0))
-            order_label = (
-                f"order:{order_id if order_id is not None else getattr(order, 'orderId', None)!r}"
-            )
-            trade_data = getattr(order, "tradeData", None)
-            symbol_id = (
-                self._positive_int(getattr(trade_data, "symbolId", 0))
-                if trade_data is not None
-                else None
-            )
-            try:
-                order_symbol = (
-                    self._symbol_name_for_id(symbol_id).strip().upper()
-                    if symbol_id is not None
-                    else ""
-                )
-            except ValueError:
-                order_symbol = ""
-            if not order_symbol:
-                # Cannot prove this working order is foreign to the wanted
-                # symbols: report it unknown so the stamp is refused.
-                unknown.append(order_label)
-                continue
-            if order_symbol not in wanted:
-                continue
-            if order_id is None:
-                unidentified.append(order_label)
-                continue
-            try:
-                await self._cancel_order_id(order_id)
-            except CTraderApiError as exc:
-                self._raise_terminal_auth_from_api_error(exc)
-                failed.append(str(order_id))
-                logger.warning(
-                    "cTrader refused to cancel order %s during the symbol "
-                    "flatten: %s. Continuing the sweep.",
-                    order_id,
-                    exc,
-                )
-                continue
-            except CTraderUnknownOutcomeError as exc:
-                unknown.append(str(order_id))
-                logger.warning(
-                    "cTrader cancel of order %s during the symbol flatten "
-                    "returned an execution event whose outcome cannot be "
-                    "classified: %s. Recording it unknown and continuing.",
-                    order_id,
-                    exc,
-                )
-                continue
-            cancelled += 1
+    async def _close_positions_on_symbols(
+        self, wanted: Collection[str]
+    ) -> tuple[ControlOutcome, set[int]]:
+        """Close every open position whose symbol is in ``wanted`` at market.
 
-        # Phase 2: close every open position on the wanted symbols.
+        The scoped counterpart of :meth:`close_all_positions`: every other
+        position on the account is untouched. A position whose symbol id
+        cannot be resolved is reported ``unknown`` rather than skipped - it
+        cannot be proven foreign, and a skipped item must never read as
+        "already flat" while a stamp could still land. Per item the honest
+        buckets :meth:`_close_position_proto` reports everywhere apply: an
+        unaddressable position is ``unidentified``, a broker refusal is
+        ``failed``, and an answer that cannot be classified is ``unknown`` -
+        the position may still be open, so the other close that follows is
+        still attempted.
+
+        Returns ``(outcome, the position ids this call closed)``: the ids are
+        what the book-map rebuild must evict, and an outcome's counts cannot
+        name them.
+        """
         positions = await self._fetch_open_positions()
         symbol_id_to_name = {
             symbol_id: name
@@ -7013,22 +7038,12 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         closed = 0
         closed_ids: set[int] = set()
+        unidentified: list[str] = []
+        failed: list[str] = []
+        unknown: list[str] = []
         for position in positions:
             position_id = self._positive_int(getattr(position, "positionId", 0))
-            trade_data = getattr(position, "tradeData", None)
-            symbol_id = (
-                self._positive_int(getattr(trade_data, "symbolId", 0))
-                if trade_data is not None
-                else None
-            )
-            resolved_name = (
-                symbol_id_to_name.get(symbol_id)
-                if symbol_id is not None
-                else None
-            )
-            position_symbol = (
-                resolved_name.strip().upper() if resolved_name else ""
-            )
+            position_symbol = self._position_symbol_name(position, symbol_id_to_name)
             if not position_symbol:
                 position_ref = (
                     position_id
@@ -7050,13 +7065,40 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 failed.append(label)
             else:
                 unknown.append(label)
-        await self._rebuild_position_book_maps(closed_ids)
-        return ControlOutcome(
-            completed=cancelled + closed,
-            unidentified=tuple(unidentified),
-            failed=tuple(failed),
-            unknown=tuple(unknown),
+        return (
+            ControlOutcome(
+                completed=closed,
+                unidentified=tuple(unidentified),
+                failed=tuple(failed),
+                unknown=tuple(unknown),
+            ),
+            closed_ids,
         )
+
+    def _position_symbol_name(
+        self, position: Any, symbol_id_to_name: Mapping[int, str]
+    ) -> str:
+        """The position's symbol name, or ``""`` when it cannot be resolved.
+
+        The symbol-cache lookup ``get_positions`` applies, kept beside the
+        order path it mirrors (``_order_symbol_name``) because a position's
+        ``tradeData`` shape is its own: an unmapped id cannot be guessed at
+        (#80), and the caller decides what an unreadable symbol means - which
+        for the symbol-scoped sweeps cannot be "not one of the wanted
+        symbols", the only answer that would make the item skippable.
+        """
+        trade_data = getattr(position, "tradeData", None)
+        symbol_id = (
+            self._positive_int(getattr(trade_data, "symbolId", 0))
+            if trade_data is not None
+            else None
+        )
+        resolved = (
+            symbol_id_to_name.get(symbol_id) if symbol_id is not None else None
+        )
+        if not resolved:
+            return ""
+        return str(resolved).strip().upper()
 
     async def get_positions(self) -> list[dict[str, Any]]:
         """Return open positions with signed qty for exposure limits and exit-only sizing.

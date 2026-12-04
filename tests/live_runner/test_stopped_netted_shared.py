@@ -12,6 +12,7 @@ network, service or production database is touched.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -21,7 +22,7 @@ import live_runner.daemon as daemon
 from live_runner.base_adapter import ControlOutcome
 from live_runner.runtime import current_runtime
 from shared.database import list_stopped_enforced_deployment_ids
-from shared.models import LiveAccountConfig
+from shared.models import LiveAccountConfig, LiveDeploymentConfig
 from tests.live_runner.test_stopped_shared_hedged import (
     ACCOUNT_ID,
     DEPLOYMENT_ID,
@@ -338,3 +339,207 @@ def test_netted_stop_without_flatten_capability_refuses(
     errors = [r for r in _refusals(caplog) if r.levelname == "ERROR"]
     assert len(errors) == 1
     assert "flatten_symbols" in errors[0].data["reason"]
+
+
+def test_netted_stop_refuses_a_symbol_a_sibling_only_configures(
+    isolated_db_sandbox,
+) -> None:
+    """A symbol on a sibling's configured list is shared before it signals.
+
+    A sibling can still attract orders on a symbol it has not signalled yet,
+    so a configured-but-unsignalled symbol counts as shared: the stopped
+    deployment's own exposure on it stays, and nothing on it is touched.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    adapter = _NettedAdapter()
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == []
+    assert ledger == set()
+    assert not _stamped(database)
+
+
+def test_netted_stop_refuses_a_symbol_only_a_case_and_space_apart(
+    isolated_db_sandbox,
+) -> None:
+    """Symbol spelling never decides what is exclusive.
+
+    The sibling's configured symbols and the persisted signal symbols are
+    normalized the same way (stripped, upper-cased) before the split, so a
+    sibling configured for ``" aapl "`` shares this deployment's ``"AAPL"``.
+    Reading them as two different symbols would close a sibling's netted
+    position.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=[" aapl "])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    adapter = _NettedAdapter()
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == []
+    assert ledger == set()
+    assert not _stamped(database)
+
+
+def test_netted_stop_counts_an_unreadable_sibling_status_as_trading(
+    isolated_db_sandbox,
+) -> None:
+    """A sibling status outside the known three counts as trading.
+
+    ``normalize_deployment_status`` folds every unrecognised status into
+    ``UNKNOWN``, which cannot be proven terminal - it may still hold
+    positions opened before its status went bad - so it counts as trading
+    and every own symbol is refused.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, SIBLING_ID, symbol="AAPL", broker_order_id="BRK-B-1")
+    stopped = LiveDeploymentConfig.model_construct(
+        id=DEPLOYMENT_ID,
+        strategy_name="stopped",
+        account_id=ACCOUNT_ID,
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="STOPPED",
+    )
+    # A status the daemon cannot read must reach the plan, so it is
+    # constructed as a stored row can hold it; the deployment models are
+    # Literal-typed and such a row is refused on load.
+    sibling = LiveDeploymentConfig.model_construct(
+        id=SIBLING_ID,
+        strategy_name="sibling",
+        account_id=ACCOUNT_ID,
+        symbols=["AAPL"],
+        timeframe="1h",
+        status="draining",
+    )
+
+    plan = asyncio.run(
+        daemon._stopped_netted_symbol_plan(stopped, [stopped, sibling])
+    )
+
+    assert plan.shared_symbols == frozenset({"AAPL"})
+    assert plan.exclusive_symbols == frozenset()
+    assert not plan.has_unattributed_signals
+
+
+def test_netted_stop_refuses_everything_when_a_sibling_signal_has_no_symbol(
+    isolated_db_sandbox,
+) -> None:
+    """A sibling's blank-symbol signal makes no own symbol exclusive.
+
+    A signal row with no symbol could be on ANY symbol, so not one of this
+    deployment's symbols can be proven exclusive: the sweep refuses the
+    whole set rather than close a symbol the sibling may be trading.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    with database.get_session() as session:
+        session.add(
+            database.LiveSignalModel(
+                id="sig-sibling-blank",
+                deployment_id=SIBLING_ID,
+                symbol="",
+                action="buy",
+                theoretical_price=100.0,
+                timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+                source="internal",
+                broker_order_id="BRK-SIBLING-BLANK",
+                metadata_json={},
+            )
+        )
+        session.commit()
+    adapter = _NettedAdapter()
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == []
+    assert ledger == set()
+    assert not _stamped(database)
+
+
+def test_netted_stop_logs_both_a_shared_symbol_and_an_unattributed_signal(
+    isolated_db_sandbox,
+    caplog,
+) -> None:
+    """A shared symbol and an unmappable signal are both named.
+
+    The shared-symbol refusal and the unattributed-signal blocker are
+    independent reasons the stamp is withheld, so an operator chasing a
+    deployment that never stamps sees both instead of only the one that
+    happened to be checked first.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database, symbols=["AAPL"])
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    _entry_signal(database, DEPLOYMENT_ID, symbol="TSLA", broker_order_id="BRK-T-1")
+    with database.get_session() as session:
+        session.add(
+            database.LiveSignalModel(
+                id="sig-blank",
+                deployment_id=DEPLOYMENT_ID,
+                symbol="",
+                action="buy",
+                theoretical_price=100.0,
+                timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+                source="internal",
+                broker_order_id="BRK-BLANK",
+                metadata_json={},
+            )
+        )
+        session.commit()
+    adapter = _NettedAdapter()
+
+    with caplog.at_level("WARNING"):
+        ledger = _enforce_shared(database, adapter)
+
+    assert adapter.flattened_symbols == [frozenset({"TSLA"})]
+    assert ledger == set()
+    assert not _stamped(database)
+    assert [r for r in _refusals(caplog) if r.levelname == "ERROR"]
+    unattributed = [
+        record
+        for record in caplog.records
+        if getattr(record, "data", {}).get("alert")
+        == "stopped_netted_unattributed"
+    ]
+    assert unattributed, "the unmappable signal row is named, not swallowed"
+
+
+def test_netted_stop_flatten_raises_still_sweeps_protections_and_stays_unstamped(
+    isolated_db_sandbox,
+    caplog,
+) -> None:
+    """A flatten that raises mid-sweep leaves the protections swept.
+
+    Closes may already have landed before the raise, and a resting
+    protection on a closed position can still trigger, so the sweep runs
+    anyway - but the deployment stays unenforced and the raise is logged.
+    """
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1")
+    adapter = _NettedAdapter(flatten_error=RuntimeError("broker hung up"))
+
+    with caplog.at_level("WARNING"):
+        ledger = _enforce_shared(database, adapter)
+
+    assert ledger == set()
+    assert "orphan" in adapter.calls, "the orphaned-protection sweep still runs"
+    assert not _stamped(database)
+    assert any(
+        "broker hung up" in str(getattr(record, "data", {}).get("error", ""))
+        for record in caplog.records
+    ), "the raise is logged with its repr rather than swallowed"

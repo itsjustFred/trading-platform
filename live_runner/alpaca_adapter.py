@@ -6192,25 +6192,25 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 client, symbol, position_qty=position_qty, skip_close=skip_close
             )
 
-    async def _flatten_symbol_locked(
-        self,
-        client: Any,
-        symbol: str,
-        *,
-        position_qty: float | None = None,
-        skip_close: bool = False,
-    ) -> str | None:
-        """Cancel this symbol's working orders, then close its position.
+    async def _disarm_symbol_orders(
+        self, client: Any, symbol: str
+    ) -> tuple[str | None, float | None, bool]:
+        """Cancel this symbol's working orders, confirm the book is clear.
 
-        Returns ``None`` on success, or a short reason for the failure.
+        Returns ``(problem, stop_price, cancelled_any)``. ``problem`` is
+        ``None`` when nothing rests on the symbol afterwards and a short
+        reason when it does; ``stop_price`` is the best stop the cancelled
+        book had, so the caller can restore it if its close fails; and
+        ``cancelled_any`` says a protection was cancelled, which is what
+        makes restoring it the caller's job - an unprotected position must
+        never be left behind by a sweep that failed next.
 
         The cancel is not optional. Alpaca reserves the quantity of every
         reducing-side order - a bracket's stop leg included, even though only the
         filled parent lists it - so `close_position` is refused with "insufficient
         qty available" while the SL/TP legs are still working. That is the one
         place where "keep the protections until the flatten succeeds" cannot
-        hold - the protections are exactly what blocks the flatten - so the stop
-        is re-placed on every failure after a protection was removed.
+        hold - the protections are exactly what blocks the flatten.
 
         Nothing here is sized from the position the flatten was handed: every
         decision - which orders still rest, and the quantity and side a restored
@@ -6224,12 +6224,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         for order in on_symbol:
             order_id = _control_order_id(_order_attr(order, "id"))
             if order_id is None:
-                return await self._abandon_flatten(
-                    client,
-                    symbol,
-                    stop_price,
+                return (
                     f"unreadable-order:{_order_attr(order, 'id', None)!r}",
-                    removed_protection=cancelled_any,
+                    stop_price,
+                    cancelled_any,
                 )
             try:
                 await self._cancel_one(client, order_id)
@@ -6241,12 +6239,10 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 if await self._cancel_already_gone(client, order_id):
                     cancelled_any = True
                     continue
-                return await self._abandon_flatten(
-                    client,
-                    symbol,
-                    stop_price,
+                return (
                     f"cancel:{order_id}:{exc}",
-                    removed_protection=cancelled_any,
+                    stop_price,
+                    cancelled_any,
                 )
             cancelled_any = True
 
@@ -6263,24 +6259,47 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 lambda orders: bool(orders),
             )
         except Exception as exc:  # except-kind: money-decision
-            return await self._abandon_flatten(
-                client,
-                symbol,
-                stop_price,
-                f"verify:{exc}",
-                removed_protection=cancelled_any,
-            )
+            return f"verify:{exc}", stop_price, cancelled_any
         still_working = [
             _control_order_id(_order_attr(order, "id"))
             for order in remaining_orders
         ]
         if still_working:
+            return (
+                "orders-still-working:"
+                + ",".join(str(order_id) for order_id in still_working),
+                stop_price,
+                cancelled_any,
+            )
+        return None, stop_price, cancelled_any
+
+    async def _flatten_symbol_locked(
+        self,
+        client: Any,
+        symbol: str,
+        *,
+        position_qty: float | None = None,
+        skip_close: bool = False,
+    ) -> str | None:
+        """Close this symbol's position once :meth:`_disarm_symbol_orders` cleared it.
+
+        Returns ``None`` on success, or the reason the flatten was abandoned -
+        which is also the reason a stopped stop is restored: the disarm disarms
+        the flatten's blocking legs and nothing else, and the position it was
+        protecting is about to be closed. ``skip_close`` stops before the close
+        for a symbol the caller verified has no position: the sweep's job was
+        the order cancel alone, and ``close_position`` on a flat symbol would
+        only report a failure that can never resolve.
+        """
+        problem, stop_price, cancelled_any = await self._disarm_symbol_orders(
+            client, symbol
+        )
+        if problem is not None:
             return await self._abandon_flatten(
                 client,
                 symbol,
                 stop_price,
-                "orders-still-working:"
-                + ",".join(str(order_id) for order_id in still_working),
+                problem,
                 removed_protection=cancelled_any,
             )
 
@@ -6414,22 +6433,16 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         if not wanted:
             return ControlOutcome()
 
-        qty_by_symbol: dict[str, float] = {}
-        for position in await self.get_positions():
-            symbol = str(position.get("symbol") or "").strip().upper()
-            qty = _position_qty(position)
-            if symbol in wanted and not _is_flat(qty):
-                qty_by_symbol[symbol] = qty
+        qty_by_symbol = await self._position_qty_on_symbols(wanted)
 
         failed: list[str] = []
         flattened_symbols = 0
         for symbol in sorted(wanted):
-            has_position = symbol in qty_by_symbol
             problem = await self._flatten_symbol(
                 client,
                 symbol,
                 position_qty=qty_by_symbol.get(symbol),
-                skip_close=not has_position,
+                skip_close=symbol not in qty_by_symbol,
             )
             if problem is not None:
                 failed.append(f"{symbol}:{problem}")
@@ -6437,9 +6450,50 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
                 flattened_symbols += 1
 
         # The broker's acknowledgement is not proof the symbols are flat or
-        # clear. Re-read positions and each wanted symbol's working book (held
-        # legs included, exactly as the per-symbol flatten resolves them): a
-        # wanted symbol still holding either keeps the deployment unenforced.
+        # clear: the re-read reports a wanted symbol still holding a position
+        # or a working order, which keeps the deployment unenforced.
+        failed.extend(await self._still_holding_symbols(client, wanted, failed))
+        return ControlOutcome(
+            completed=flattened_symbols,
+            failed=tuple(failed),
+        )
+
+    async def _position_qty_on_symbols(
+        self, wanted: Collection[str]
+    ) -> dict[str, float]:
+        """The non-flat position quantity per wanted symbol, or no entry.
+
+        Read once before any cancel: the per-symbol flatten sizes its close
+        from the quantity it is handed, so a read taken mid-sweep is a
+        quantity that no longer exists. A symbol with no open position is
+        absent from the result, which is how ``flatten_symbols`` knows to skip
+        the close on it. ``_is_flat`` and not the presence of the row decides:
+        a broker that reports a zero-quantity position is flat, and closing
+        it would only report a failure that can never resolve.
+        """
+        qty_by_symbol: dict[str, float] = {}
+        for position in await self.get_positions():
+            symbol = str(position.get("symbol") or "").strip().upper()
+            qty = _position_qty(position)
+            if symbol in wanted and not _is_flat(qty):
+                qty_by_symbol[symbol] = qty
+        return qty_by_symbol
+
+    async def _still_holding_symbols(
+        self, client: Any, wanted: Collection[str], failed: Collection[str]
+    ) -> list[str]:
+        """Wanted symbols still holding a position or a working order.
+
+        The broker's acknowledgement of a cancel or a close is not proof
+        either landed, so re-read the positions and each wanted symbol's
+        working book (held legs included, exactly as the per-symbol flatten
+        resolves them) and name every symbol still holding either. Alpaca
+        paper keeps an accepted cancel listed for ~0.5-1.0 s (#569), which is
+        why an order that can still trigger is caught here rather than
+        stamped over. A symbol this pass already reported a problem for is
+        skipped, so one symbol is never reported twice.
+        """
+        still_holding: list[str] = []
         remaining_positions = {
             str(position.get("symbol") or "").strip().upper()
             for position in await self.get_positions()
@@ -6447,22 +6501,19 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
             and not _is_flat(_position_qty(position))
         }
         for symbol in sorted(wanted):
-            if any(item.startswith(f"{symbol}:") or item == symbol for item in failed):
+            if any(item.startswith(f"{symbol}:") for item in failed):
                 continue
             if symbol in remaining_positions:
-                failed.append(symbol)
+                still_holding.append(symbol)
                 continue
             try:
                 still_working = await self._working_book_on_symbol(client, symbol)
             except Exception as exc:  # except-kind: money-decision
-                failed.append(f"{symbol}:verify-orders:{exc}")
+                still_holding.append(f"{symbol}:verify-orders:{exc}")
                 continue
             if still_working:
-                failed.append(f"{symbol}:orders-still-working")
-        return ControlOutcome(
-            completed=flattened_symbols,
-            failed=tuple(failed),
-        )
+                still_holding.append(f"{symbol}:orders-still-working")
+        return still_holding
 
     async def cancel_orphaned_protections(self) -> ControlOutcome:
         """Cancel orders on flat symbols; see :meth:`_cancel_orphaned_protections_locked`."""

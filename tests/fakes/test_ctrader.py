@@ -792,15 +792,36 @@ def test_client_disconnect_clears_pending_deferreds_without_errbacking() -> None
 # ─-) the adapter seam (subprocess: the reactor must be clean) ────────────────
 
 
+def _run_adapter_script(code: str, repo: Path) -> None:
+    """Run one adapter script in its own interpreter and require it to pass.
+
+    The single place these tests spawn a child, for the reason every one of
+    them needs a subprocess: ``ctrader_open_api`` binds
+    ``twisted.internet.reactor`` at import, so a second in-process run against
+    another fake broker would reuse the first one's connection instead of the
+    one this scenario installed. The child gets ``sandboxed_env()`` - it
+    imports ``shared.constants``, which would otherwise load the checkout's
+    real ``.env`` (AGENTS.md). A non-zero exit or a missing ``ok`` fails the
+    test with the child's own output.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=str(repo),
+        env=sandboxed_env(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
+
+
 def test_fake_ctrader_transport_drives_a_real_adapter_connect() -> None:
     """``connect`` must run auth -> symbols -> symbol props -> reconcile on the fake.
 
     Runs in a subprocess for the same reason the account-discovery reactor
-    tests do: ``ctrader_open_api`` binds ``twisted.internet.reactor`` at
-    import, and only a fresh interpreter guarantees the asyncio reactor the
-    adapter installs is the one the client package binds. The child gets
-    ``sandboxed_env()`` - the child imports ``shared.constants``, which would
-    otherwise load the checkout's real ``.env`` (AGENTS.md).
+    tests do: only a fresh interpreter guarantees the asyncio reactor the
+    adapter installs is the one the client package binds.
     """
     repo = Path(__file__).resolve().parents[2]
     code = textwrap.dedent(
@@ -843,16 +864,7 @@ def test_fake_ctrader_transport_drives_a_real_adapter_connect() -> None:
         print("ok")
         """
     ).format(repo=str(repo))
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        cwd=str(repo),
-        env=sandboxed_env(),
-    )
-    assert result.returncode == 0, result.stderr
-    assert "ok" in result.stdout
+    _run_adapter_script(code, repo)
 
 
 def test_the_real_adapter_submits_and_closes_through_the_fake() -> None:
@@ -928,16 +940,7 @@ def test_the_real_adapter_submits_and_closes_through_the_fake() -> None:
         print("ok")
         """
     ).format(repo=str(repo))
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        cwd=str(repo),
-        env=sandboxed_env(),
-    )
-    assert result.returncode == 0, result.stderr
-    assert "ok" in result.stdout
+    _run_adapter_script(code, repo)
 
 
 def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol() -> None:
@@ -983,6 +986,8 @@ def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol() -> None:
                     "side": 1,
                     "volume": 60_000,
                     "entry_price": 1.3,
+                    "stop_loss": 1.20,
+                    "take_profit": 1.40,
                 }},
             ],
         )
@@ -1006,22 +1011,16 @@ def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol() -> None:
                 positions = await adapter.get_positions()
                 symbols = sorted(str(p["symbol"]) for p in positions)
                 assert symbols == ["GBPUSD"], symbols
+                survivor = broker.positions[500002].proto
+                assert float(survivor.stopLoss) == 1.20
+                assert float(survivor.takeProfit) == 1.40
                 await adapter.disconnect()
 
             asyncio.run(main())
         print("ok")
         """
     ).format(repo=str(repo))
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        cwd=str(repo),
-        env=sandboxed_env(),
-    )
-    assert result.returncode == 0, result.stderr
-    assert "ok" in result.stdout
+    _run_adapter_script(code, repo)
 
 
 def test_the_fakes_serial_guard_refuses_parallel_spellings() -> None:

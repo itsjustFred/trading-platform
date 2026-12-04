@@ -1069,3 +1069,48 @@ def test_flatten_symbols_scopes_the_sweep_to_the_named_symbol(
         assert len(client.working_orders("MSFT")) == 1
 
     asyncio.run(run())
+
+
+def test_flatten_symbols_cancels_a_flat_symbols_orders_without_closing(
+    monkeypatch,
+) -> None:
+    """``flatten_symbols`` disarms a flat symbol and leaves its close to the broker.
+
+    The netted shared-account STOPPED sweep names the symbols a stopped
+    deployment may flatten, including one whose position is already gone:
+    a resting order there can still trigger, so the cancel is not optional -
+    while ``close_position`` on a symbol the read already reported flat could
+    only report a failure that can never resolve.
+    """
+    from live_runner.alpaca_adapter import AlpacaLiveAdapter
+
+    client = FakeAlpacaTradingClient(
+        mark_prices={AAPL: 100.0, "MSFT": 100.0}, fill_seconds=0.0
+    )
+    adapter = AlpacaLiveAdapter(
+        api_key="k", secret_key="s", paper=True, account_id="acc"
+    )
+    wire_alpaca_adapter(adapter, client)
+    _patched_signal_store(monkeypatch)
+
+    async def run() -> None:
+        client.submit_order(_buy("MSFT"))  # MSFT market -> fills
+        client.submit_order(_buy(limit_price=105.0))  # AAPL resting buy
+        client.advance(30.0)
+        assert client.position("MSFT") == 10.0
+        assert client.position(AAPL) == 0.0
+        assert len(client.working_orders(AAPL)) == 1
+
+        outcome = await adapter.flatten_symbols([AAPL, "MSFT"])
+        assert outcome.failed == ()
+        client.advance(30.0)
+
+        assert client.close_calls == ["MSFT"], (
+            "the flat symbol's orders are cancelled, but nothing is closed "
+            "on it"
+        )
+        assert client.position("MSFT") == 0.0
+        assert client.working_orders(AAPL) == []
+        assert client.working_orders("MSFT") == []
+
+    asyncio.run(run())

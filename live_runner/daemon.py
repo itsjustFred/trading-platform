@@ -4348,6 +4348,18 @@ async def _enforce_stopped_deployments(
             if not scoped and netted_plan is None:
                 runtime = current_runtime()
                 refusal_key = (deployment_id, str(deployment.account_id))
+                # One payload for both cadences: the ERROR names the refusal
+                # the first time this STOPPED episode sees it, and every
+                # later pass logs a WARNING with the same data, because a
+                # refused stop leaves this deployment's own orders and
+                # positions live - loud every tick, ERROR once per episode,
+                # the same cadence the scoped blockers use.
+                data = {
+                    "alert": "stopped_shared_account_refused",
+                    "deployment_id": deployment_id,
+                    "account_id": deployment.account_id,
+                    "reason": shared_refusal_reason,
+                }
                 if refusal_key not in runtime.shared_account_stop_refusals:
                     runtime.shared_account_stop_refusals.add(refusal_key)
                     logger.error(
@@ -4360,22 +4372,9 @@ async def _enforce_stopped_deployments(
                         deployment_id,
                         deployment.account_id,
                         shared_refusal_reason,
-                        extra={
-                            "data": {
-                                "alert": "stopped_shared_account_refused",
-                                "deployment_id": deployment_id,
-                                "account_id": deployment.account_id,
-                                "reason": shared_refusal_reason,
-                            }
-                        },
+                        extra={"data": data},
                     )
                 else:
-                    # The episode's first refusal already logged ERROR (the
-                    # ``shared_account_stop_refusals`` gate above); every
-                    # later pass keeps a WARNING because a refused stop
-                    # leaves this deployment's own orders and positions
-                    # live - loud every tick, ERROR once per episode, the
-                    # same cadence the scoped blockers use.
                     logger.warning(
                         "STOPPED deployment %s still unenforced: shared "
                         "account %s cannot prove per-position ownership "
@@ -4383,14 +4382,7 @@ async def _enforce_stopped_deployments(
                         deployment_id,
                         deployment.account_id,
                         shared_refusal_reason,
-                        extra={
-                            "data": {
-                                "alert": "stopped_shared_account_refused",
-                                "deployment_id": deployment_id,
-                                "account_id": deployment.account_id,
-                                "reason": shared_refusal_reason,
-                            }
-                        },
+                        extra={"data": data},
                     )
                 continue
 
@@ -4420,20 +4412,11 @@ async def _enforce_stopped_deployments(
                 continue
             try:
                 async with _account_order_placement(deployment.account_id):
-                    enforced = (
-                        await _enforce_one_stopped_deployment_scoped(
-                            deployment, adapter
-                        )
-                        if scoped
-                        else (
-                            await _enforce_one_stopped_deployment_netted(
-                                deployment, adapter, netted_plan
-                            )
-                            if netted_plan is not None
-                            else await _enforce_one_stopped_deployment(
-                                deployment, adapter
-                            )
-                        )
+                    enforced = await _enforce_stopped_deployment_by_path(
+                        deployment,
+                        adapter,
+                        scoped=scoped,
+                        netted_plan=netted_plan,
                     )
             except AccountOrderLockTimeoutError as exc:
                 logger.error(
@@ -4452,6 +4435,41 @@ async def _enforce_stopped_deployments(
             if not enforced:
                 continue
             already_enforced.add(deployment_id)
+
+
+async def _enforce_stopped_deployment_by_path(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    *,
+    scoped: bool,
+    netted_plan: _NettedStopPlan | None,
+) -> bool:
+    """Run the STOPPED sweep this deployment's account situation allows.
+
+    Three paths, decided by the caller before it takes the account
+    order-placement lock and registers the broker mutation:
+
+    - ``scoped`` - a proven-hedged account whose adapter can name this
+      deployment's own orders and positions, so the sweep is scoped by
+      signal ownership (#573);
+    - ``netted_plan`` - a netted or unproven account, where per-position
+      ownership is unknowable and the sweep is scoped by symbol instead
+      (#590);
+    - neither - a deployment that owns its account, where the
+      account-wide cancel/flatten touches no other book.
+
+    An ``if`` chain rather than a nested conditional: the three sweeps
+    differ in which of a sibling's orders they are allowed to name, and a
+    reviewer of this money-path decision should read it as a list instead
+    of unpacking a conditional expression.
+    """
+    if scoped:
+        return await _enforce_one_stopped_deployment_scoped(deployment, adapter)
+    if netted_plan is not None:
+        return await _enforce_one_stopped_deployment_netted(
+            deployment, adapter, netted_plan
+        )
+    return await _enforce_one_stopped_deployment(deployment, adapter)
 
 
 async def _enforce_one_stopped_deployment(
@@ -5108,79 +5126,22 @@ async def _enforce_one_stopped_deployment_netted(
     refusal while a sibling trades them, so the deployment keeps escalating
     exactly like the old account-wide refusal did.
     """
-    deployment_id = str(deployment.id)
     if plan.shared_symbols:
         _log_netted_shared_refusal(deployment, plan.shared_symbols)
 
-    flattened: ControlOutcome | None = None
-    flatten_error: Exception | None = None
-    attempted = bool(plan.exclusive_symbols)
-    if attempted:
-        try:
-            flattened = await adapter.flatten_symbols(plan.exclusive_symbols)
-        except NotImplementedError:
-            flattened = None
-        except Exception as exc:  # except-kind: money-decision
-            # Still sweep below: closes may already have landed before the
-            # raise, and a resting protection on a closed position can
-            # still trigger.
-            flatten_error = exc
-            logger.error(
-                "Failed to flatten this deployment's exclusive symbols for "
-                "the netted STOPPED sweep",
-                extra={
-                    "data": {
-                        "deployment_id": deployment_id,
-                        "account_id": deployment.account_id,
-                        "symbols": sorted(plan.exclusive_symbols),
-                        "error": repr(exc),
-                    }
-                },
-            )
-    else:
-        flattened = ControlOutcome()
-
-    flatten_incomplete = (
-        flatten_error is not None
-        or flattened is None
-        or not flattened.complete
+    flattened, flatten_error = await _flatten_exclusive_symbols(
+        deployment, adapter, plan
     )
-    if (
-        plan.shared_symbols
-        or plan.has_unattributed_signals
-        or flatten_incomplete
-    ):
+    if _netted_sweep_blocked(plan, flattened, flatten_error):
         # Whatever was closed above may have orphaned protections; sweep
         # them even though this pass cannot stamp. The sweep is
         # account-wide but only touches protections whose position is
         # gone, so a sibling's live protections are never hit.
-        if attempted:
+        if plan.exclusive_symbols:
             await _sweep_orphaned_protections(deployment, adapter, scoped=True)
-        if plan.has_unattributed_signals and not plan.shared_symbols:
-            _log_scoped_stop_blocked(
-                deployment,
-                "stopped_netted_unattributed",
-                "Netting STOPPED sweep cannot map every persisted signal to "
-                "a symbol; the deployment stays unstamped until the "
-                "unattributed rows resolve",
-            )
-        if flatten_error is None and flattened is None and attempted:
-            _log_scoped_stop_blocked(
-                deployment,
-                "stopped_netted_flatten_unsupported",
-                "Adapter cannot flatten named symbols; the netted STOPPED "
-                "sweep closed nothing",
-                extra_data={"adapter": type(adapter).__name__},
-            )
-        elif flatten_error is None and flattened is not None and not flattened.complete:
-            _log_scoped_stop_blocked(
-                deployment,
-                "stopped_netted_flatten_incomplete",
-                "Netting STOPPED symbol flatten was incomplete; keeping the "
-                "deployment unenforced and retrying: %s",
-                flattened.describe(),
-                extra_data={"flatten": flattened.describe()},
-            )
+        _log_netted_blocked_reason(
+            deployment, adapter, plan, flattened, flatten_error
+        )
         return False
 
     # ``flattened`` doubles as the cancel outcome: ``flatten_symbols``
@@ -5197,6 +5158,113 @@ async def _enforce_one_stopped_deployment_netted(
         cancel_error=flatten_error,
         scoped=True,
     )
+
+
+async def _flatten_exclusive_symbols(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    plan: _NettedStopPlan,
+) -> tuple[ControlOutcome | None, Exception | None]:
+    """Flatten the plan's exclusive symbols; ``(outcome, error)``.
+
+    ``outcome`` is ``None`` when the adapter cannot flatten named symbols at
+    all - ``flatten_symbols`` raising ``NotImplementedError`` - so the sweep
+    closed nothing, which the blocker log below names; and an empty
+    ``ControlOutcome`` when there is nothing to flatten. A raise mid-sweep
+    comes back in ``error`` rather than being swallowed: closes may already
+    have landed before it, and a resting protection on a closed position can
+    still trigger, so the caller sweeps protections anyway.
+    """
+    if not plan.exclusive_symbols:
+        return ControlOutcome(), None
+    try:
+        return await adapter.flatten_symbols(plan.exclusive_symbols), None
+    except NotImplementedError:
+        return None, None
+    except Exception as exc:  # except-kind: money-decision
+        logger.error(
+            "Failed to flatten this deployment's exclusive symbols for "
+            "the netted STOPPED sweep",
+            extra={
+                "data": {
+                    "deployment_id": str(deployment.id),
+                    "account_id": deployment.account_id,
+                    "symbols": sorted(plan.exclusive_symbols),
+                    "error": repr(exc),
+                }
+            },
+        )
+        return None, exc
+
+
+def _netted_sweep_blocked(
+    plan: _NettedStopPlan,
+    flattened: ControlOutcome | None,
+    flatten_error: Exception | None,
+) -> bool:
+    """Whether the netted sweep may not stamp this pass.
+
+    Three independent reasons, any one of which withholds the stamp: a
+    symbol a trading sibling shares (refused for as long as the sibling
+    trades it), an own signal whose blank symbol can never be cancelled by
+    symbol, and a flatten that was not complete - including one that raised
+    or one the adapter cannot perform at all. Folded into one predicate so
+    the sweep reads as a question about its own outcome instead of a chain
+    of conditions any caller has to re-derive.
+    """
+    return (
+        bool(plan.shared_symbols)
+        or plan.has_unattributed_signals
+        or flatten_error is not None
+        or flattened is None
+        or not flattened.complete
+    )
+
+
+def _log_netted_blocked_reason(
+    deployment: LiveDeploymentConfig,
+    adapter: BaseLiveAdapter,
+    plan: _NettedStopPlan,
+    flattened: ControlOutcome | None,
+    flatten_error: Exception | None,
+) -> None:
+    """Name every reason the netted sweep withheld the stamp.
+
+    More than one can hold at once, and an operator chasing "why is this
+    deployment still not stopped?" needs all of them: the shared-symbol
+    refusal is logged by the sweep itself, so this names what else stands in
+    the way - the unmappable signal rows, an adapter that cannot flatten
+    named symbols at all, and a flatten that reported outstanding items.
+    Each is logged under its own alert so the scoped-stop escalation ledger
+    counts them separately.
+    """
+    if plan.has_unattributed_signals:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_unattributed",
+            "Netting STOPPED sweep cannot map every persisted signal to "
+            "a symbol; the deployment stays unstamped until the "
+            "unattributed rows resolve",
+        )
+    if flatten_error is not None:
+        return
+    if flattened is None:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_flatten_unsupported",
+            "Adapter cannot flatten named symbols; the netted STOPPED "
+            "sweep closed nothing",
+            extra_data={"adapter": type(adapter).__name__},
+        )
+    elif not flattened.complete:
+        _log_scoped_stop_blocked(
+            deployment,
+            "stopped_netted_flatten_incomplete",
+            "Netting STOPPED symbol flatten was incomplete; keeping the "
+            "deployment unenforced and retrying: %s",
+            flattened.describe(),
+            extra_data={"flatten": flattened.describe()},
+        )
 
 
 async def _sweep_orphaned_protections(
