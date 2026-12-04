@@ -66,6 +66,7 @@ import shared  # noqa: F401
 from runner.cli import get_engine
 from runner.engines.base import resolve_strategy_parameters
 from runner.run_request import EngineRunRequest, build_backtest_config
+from runner.slippage import slippage_declared
 from runner.stats import compute_stats_for_result
 from shared import ohlcv_store
 from shared.database import (
@@ -324,17 +325,27 @@ def _db_path_for_data_dir(data_dir: Path, *, require_exists: bool) -> Path:
 
 
 def _ensure_sqlite_schema(db_path: Path) -> None:
-    """Create the current SQLModel schema in ``db_path`` if it is absent."""
+    """Create the current schema in ``db_path``, then run the app migrations.
+
+    ``create_all`` alone leaves an older database without the columns the
+    migration steps own (stat columns, ``tags``, ``equity_curve``, ...), so
+    the row copy would fail on INSERT. ``_migrate_schema`` — the same path
+    ``init_db`` uses — brings an unmigrated target up first, so a manual
+    restore into an older DB gets both halves.
+    """
     from sqlalchemy import create_engine
     from sqlmodel import SQLModel
+
+    from shared import database as database_module
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(
         f"sqlite:///{db_path.as_posix()}",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "timeout": 30.0},
     )
     try:
         SQLModel.metadata.create_all(engine)
+        database_module._migrate_schema(engine)
     finally:
         engine.dispose()
 
@@ -457,13 +468,16 @@ def _is_backtest_snapshot(db_path: Path) -> bool:
 def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
     """Locate the SQLite snapshot inside ``resolved_backup_dir``.
 
-    Snapshots are named ``DB_FILENAME``; pre-#570 snapshots were named after
-    the live engine's file (e.g. ``engine.db``), so any ``*.db`` carrying the
-    backtest schema is accepted. Multiple valid candidates prefer the
-    canonical name; a directory whose ``*.db`` files are all bogus refuses
-    rather than restoring the JSON half against an empty database.
+    Current snapshots are named ``DB_FILENAME``; pre-#570 snapshots were
+    named ``db_path.name`` — the ``DATABASE_URL`` file, which need not end
+    in ``.db`` — so every regular file carrying the backtest schema is a
+    candidate, not just ``*.db``. Multiple valid candidates prefer the
+    canonical name; a directory whose files are all bogus refuses rather
+    than restoring the JSON half against an empty database.
     """
-    candidates = sorted(resolved_backup_dir.glob("*.db"))
+    candidates = sorted(
+        path for path in resolved_backup_dir.glob("*") if path.is_file()
+    )
     if not candidates:
         return None
     valid = [path for path in candidates if _is_backtest_snapshot(path)]
@@ -479,7 +493,7 @@ def _find_backup_db(resolved_backup_dir: Path) -> Path | None:
         return valid[0]
     raise SystemExit(
         f"Refusing backup: {resolved_backup_dir} holds {len(candidates)} "
-        "database file(s) but none is a backtest snapshot"
+        "file(s) but none is a backtest snapshot"
     )
 
 
@@ -615,6 +629,46 @@ def _engine_declares_sizing(engine_name: str, parameters: dict[str, Any]) -> boo
         return False
 
 
+_FEE_COST_KEYS = ("fee_model", "fee_rate", "fee_flat_per_trade")
+_SLIPPAGE_COST_KEYS = (
+    "slippage_model",
+    "slippage",
+    "slippage_bps",
+    "slippage_default_bps",
+    "slippage_defaults",
+)
+
+
+def _declared_cost_keys(parameters: dict[str, Any]) -> list[str]:
+    """Cost-model keys in ``parameters`` that the gross override would hide.
+
+    Mirrors what ``runner.fees.resolve_fee_model`` and
+    ``runner.slippage.slippage_declared`` treat as a declared cost. Gross-
+    equivalent spellings (``fees='zero'``, ``slippage='none'``) agree with
+    the override and are not conflicts; anything costed is.
+    """
+    keys: list[str] = []
+    for key in _FEE_COST_KEYS:
+        # resolve_fee_model keys off presence for the rate keys (even a
+        # None value builds a NotionalFeeModel) and off non-None for
+        # fee_model.
+        if key == "fee_model":
+            if parameters.get(key) is not None:
+                keys.append(key)
+        elif key in parameters:
+            keys.append(key)
+    fees = parameters.get("fees")
+    if fees is not None and str(fees).strip().lower() != "zero":
+        keys.append("fees")
+    if slippage_declared(parameters):
+        keys.extend(
+            key
+            for key in _SLIPPAGE_COST_KEYS
+            if parameters.get(key) is not None and parameters.get(key) != {}
+        )
+    return keys
+
+
 def _run_strategy(
     entry: dict[str, str],
     strategy_path: Path,
@@ -627,6 +681,14 @@ def _run_strategy(
     strategy_name = entry["strategy"]
     engine = get_engine(engine_name)
     parameters = resolve_strategy_parameters(strategy_path, {})
+    declared_cost_keys = _declared_cost_keys(parameters)
+    if declared_cost_keys:
+        raise BacktestRunError(
+            f"{strategy_name}: STRATEGY_META.parameters declares its own cost "
+            f"model ({', '.join(declared_cost_keys)}); regeneration forces the "
+            "gross-parity declarations fees='zero'/slippage='none' and refuses "
+            "to override them silently"
+        )
     # #84: explicit no-cost declaration — regeneration preserves the
     # canonical gross-parity artifacts until a realistic fee model lands.
     # ``slippage: "none"`` is the matching explicit opt-out (#130): the
