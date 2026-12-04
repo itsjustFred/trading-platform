@@ -1393,7 +1393,9 @@ def test_spec_table_suppression_logs_the_reason(caplog):
     assert "EURUSD" in caplog.text
 
 
-def _run_stub_adapter(tmp_path, monkeypatch, *, stats, meta_data):
+def _run_stub_adapter(
+    tmp_path, monkeypatch, *, stats, meta_data, symbols=("AAA",)
+):
     """``NativeAdapter.run`` against a stub engine returning fixed output."""
     from types import SimpleNamespace
 
@@ -1402,9 +1404,10 @@ def _run_stub_adapter(tmp_path, monkeypatch, *, stats, meta_data):
     from tests.builders import make_backtest_config
 
     frame = _ohlcv_frame(_flat_bars(40))
-    ohlcv_store.write_frame(
-        tmp_path, "test_source", "AAA", "1h", frame, asset_class="forex"
-    )
+    for symbol in symbols:
+        ohlcv_store.write_frame(
+            tmp_path, "test_source", symbol, "1h", frame, asset_class="forex"
+        )
     strategy_path = tmp_path / "two_symbol_entry.py"
     strategy_path.write_text(_TWO_SYMBOL_STRATEGY)
 
@@ -1424,7 +1427,7 @@ def _run_stub_adapter(tmp_path, monkeypatch, *, stats, meta_data):
 
     config = make_backtest_config(
         strategy_name="two_symbol_entry",
-        symbols=["AAA"],
+        symbols=list(symbols),
         timeframe="1h",
         start_date="2024-01-01",
         end_date="2024-01-10",
@@ -1481,6 +1484,36 @@ def test_adapter_refuses_a_non_integer_refusals_stat(tmp_path, monkeypatch):
             stats={BROKER_VOLUME_REFUSALS_KEY: "many"},
             meta_data={"rules": {"broker_volume": {"AAA": {}}}},
         )
+
+
+def test_adapter_publishes_dropped_key_only_for_multi_symbol(
+    tmp_path, monkeypatch
+):
+    # The replay drop counter exists only when the shared-equity replay
+    # runs (``len(symbols) > 1``) — pin the presence asymmetry so a
+    # consumer knows to ``.get()`` it.
+    from runner.engines.contract import BROKER_VOLUME_DROPPED_KEY
+
+    meta_rules = {
+        "rules": {"broker_volume": {symbol: {} for symbol in ("AAA", "BBB")}}
+    }
+    stats = {BROKER_VOLUME_REFUSALS_KEY: 0}
+    multi = _run_stub_adapter(
+        tmp_path / "multi",
+        monkeypatch,
+        stats=dict(stats),
+        meta_data=meta_rules,
+        symbols=("AAA", "BBB"),
+    )
+    assert multi.stats[BROKER_VOLUME_DROPPED_KEY] == 0
+
+    single = _run_stub_adapter(
+        tmp_path / "single",
+        monkeypatch,
+        stats=dict(stats),
+        meta_data={"rules": {"broker_volume": {"AAA": {}}}},
+    )
+    assert BROKER_VOLUME_DROPPED_KEY not in single.stats
 
 
 def test_replay_fine_volume_step_survives_the_quantity_rounding():
@@ -1628,3 +1661,31 @@ def test_lot_run_on_a_spec_symbol_does_not_warn_about_base_units(caplog):
             rules={"broker_volume": {"mode": "refuse"}},
         )
     assert "applies VERBATIM in base units" not in caplog.text
+
+
+def test_unlisted_symbol_non_lot_run_warns_about_base_unit_grid(caplog):
+    # Pre-mortem: the base-unit warning must not depend on a spec-table
+    # entry — an unlisted symbol (GBPUSD) has no verified lot convention,
+    # so lot-style overrides on a non-lot run are just as ambiguous.
+    import logging
+
+    config = {
+        "strategy_name": "test",
+        "symbols": ["GBPUSD"],
+        "timeframe": "1m",
+        "start_date": "2024-01-01",
+        "end_date": "2024-01-02",
+        "initial_capital": 100_000.0,
+        "risk_per_trade_pct": 0.01,
+        "parameters": {"fees": "zero", "slippage": "none"},
+        "rules": {
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+            }
+        },
+    }
+    with caplog.at_level(logging.WARNING):
+        TradeEngine(BacktestConfig(**config), symbol="GBPUSD")
+    assert "applies VERBATIM in base units" in caplog.text

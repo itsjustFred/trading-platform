@@ -1008,19 +1008,21 @@ class TradeEngine:
             and pip_value > 0
             else 1.0
         )
-        if (
-            spec_units_per_lot is not None
-            and not math.isclose(spec_units_per_lot, 1.0, rel_tol=1e-12)
-            and math.isclose(conv, 1.0, rel_tol=1e-12, abs_tol=1e-12)
+        if math.isclose(conv, 1.0, rel_tol=1e-12, abs_tol=1e-12) and (
+            spec_units_per_lot is None
+            or not math.isclose(spec_units_per_lot, 1.0, rel_tol=1e-12)
         ):
-            # The symbol HAS a lot spec but this run is not
-            # lot-denominated, so ``conv`` is 1 and the resolved grid —
-            # whatever its source — applies verbatim in BASE units on
-            # every sizing path. Overrides or ``min_lot``/``lot_step``
-            # params written in the lot convention (0.01) then enforce
-            # ~units_per_lot× too little while the result still claims
-            # the broker grid. Warn: the values may be intentional
-            # base units, but the ambiguity must be visible.
+            # ``conv`` is 1, so the resolved grid — whatever its source —
+            # applies verbatim in BASE units on every sizing path. On a
+            # symbol whose lot differs from one base unit (every spec
+            # symbol but the 1.0-unit index CFDs, and every unlisted
+            # symbol whose convention is unknown), overrides or
+            # ``min_lot``/``lot_step`` params written in the lot
+            # convention (0.01) then enforce ~lot-size× too little while
+            # the result still claims the broker grid. Warn: the values
+            # may be intentional base units, but the ambiguity must be
+            # visible. ``units_per_lot == 1`` symbols are exempt — lot
+            # and base unit coincide there, so nothing is ambiguous.
             logger.warning(
                 "rules.broker_volume: %s is not lot-denominated — the "
                 "resolved grid (min_volume=%.6g, volume_step=%.6g) "
@@ -1106,18 +1108,24 @@ class TradeEngine:
             field_sources[field_name] = "override"
             return float(override)
         if spec_value is not None:
+            shadowed = ""
             if params.get(param_name) is not None:
                 # The spec outranks the strategy's own declared grid —
-                # surface it: a silent shadow would size the run on a
-                # grid the strategy's broker does not use.
+                # surface it in the warning AND the resolution log: a
+                # silent shadow would size the run on a grid the
+                # strategy's broker does not use.
+                shadowed_value = _sizing_value(
+                    param_name, params.get(param_name), 0.0
+                )
                 logger.warning(
                     "rules.broker_volume: the MT5 spec table overrides "
                     "the strategy's declared %s=%.6g for %s",
                     param_name,
-                    _sizing_value(param_name, params.get(param_name), 0.0),
+                    shadowed_value,
                     self.symbol,
                 )
-            sources.append(f"{field_name}=spec")
+                shadowed = f"(shadows {param_name}={shadowed_value:.6g})"
+            sources.append(f"{field_name}=spec{shadowed}")
             field_sources[field_name] = "spec"
             return float(spec_value)
         sources.append(f"{field_name}=param:{param_name}")
@@ -2166,9 +2174,9 @@ class TradeEngine:
         )
         # F21 (D2): the realized-cash basis this quantity was computed from. It
         # travels with the order because the quantity that survives to the fill
-        # is not always recomputed there — a MARKET order whose only stop is the
-        # sizing fallback keeps its creation-time estimate (D4), so re-reading
-        # the ledger at fill time could record a basis the quantity never saw.
+        # is recomputed there from the fill price — the fill re-size records
+        # the basis it actually used, so this creation-time value is only the
+        # estimate's provenance until then.
         order._sizing_equity = float(self._sizing_equity)
         # #525: an entry signal supersedes resting pendings only once the
         # new order is actually created — a signal that fails validation or
@@ -2230,6 +2238,17 @@ class TradeEngine:
         # sizing call — the last one wins, matching the quantity that
         # actually reached the fill.
         applied_volume_grid = order.applied_volume_grid
+        if self._broker_volume is not None and applied_volume_grid is None:
+            # Every fill re-sizes through ``_calculate_position_size``,
+            # which stamps the applied grid on the order — a ruled
+            # position reaching here without one means a sizing/fill path
+            # bypassed the stamp, and the shared-equity replay could not
+            # re-floor its volume. Fail loudly instead.
+            raise RuntimeError(
+                f"{self.symbol}: ruled engine opened a position without "
+                "an applied_volume_grid stamp — a sizing path bypassed "
+                "the broker_volume grid recording"
+            )
         if applied_volume_grid is not None:
             position_meta["broker_volume"] = {
                 "mode": applied_volume_grid.mode,
