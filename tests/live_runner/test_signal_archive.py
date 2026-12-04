@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -230,24 +231,59 @@ def test_dropped_counts_every_full_queue_record_under_concurrency(
     loss check diffs this counter - a lost drop is a hidden record loss."""
     for i in range(archive._queue.maxsize):
         archive._queue.put_nowait({"type": "filler", "i": i})
-    # A barrier releases every producer into ``record()`` at once: without
+    # Two barrier-released storms under a tiny GIL switch interval: without
     # ``_state_lock`` around ``dropped += 1`` the read-modify-write loses
-    # updates under exactly this contention, and mutation testing showed a
-    # small thread count does not reliably expose it.
-    barrier = threading.Barrier(200)
+    # updates under exactly this contention - mutation testing showed a
+    # single small storm does not reliably expose it on every host.
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
 
-    def _hit_full_queue() -> None:
+    def _hit_full_queue(barrier: threading.Barrier) -> None:
         barrier.wait()
         archive.record({"type": "x"})
 
-    threads = [
-        threading.Thread(target=_hit_full_queue, daemon=True) for _ in range(200)
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=30)
-    assert archive.stats()["dropped"] == 200
+    try:
+        for _ in range(2):
+            barrier = threading.Barrier(200)
+            threads = [
+                threading.Thread(
+                    target=_hit_full_queue, args=(barrier,), daemon=True
+                )
+                for _ in range(200)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+    finally:
+        sys.setswitchinterval(old_interval)
+    assert archive.stats()["dropped"] == 400
+
+
+def test_completed_counts_only_after_the_write_returns(
+    archive: SignalArchive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``completed`` must move only after ``_write_batch`` returns: a batch
+    still being written is still losable, so ``pending`` has to count it.
+    Incrementing first would let a shutdown read ``pending == 0`` while the
+    write was still in flight - and the ``write_errors`` delta has not
+    landed yet either, so the loss check would see a clean archive
+    mid-write."""
+    seen: dict[str, int] = {}
+
+    def _spy_write(batch: list) -> None:
+        seen["pending_during_write"] = archive.stats()["pending"]
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(archive, "_write_batch", _spy_write)
+    archive.record({"type": "x"})
+    deadline = time.monotonic() + 5
+    while "pending_during_write" not in seen and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert seen["pending_during_write"] == 1, (
+        "completed moved before the write returned; pending read "
+        f"{seen.get('pending_during_write')!r} mid-write"
+    )
 
 
 def test_close_puts_the_writer_sentinel(

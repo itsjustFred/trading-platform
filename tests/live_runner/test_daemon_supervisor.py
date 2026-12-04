@@ -1493,6 +1493,23 @@ class TestLockPath:
 
         assert supervisor.daemon_lock_path() == real_db.with_name("live.db.lock")
 
+    def test_database_file_for_url_returns_the_resolved_file(
+        self, tmp_path: Path
+    ) -> None:
+        """The resolver's own contract is a resolved path: callers comparing
+        or auditing the file must see the real path, not the symlink alias.
+        ``database_lock_path`` re-resolves downstream, but that does not
+        excuse the resolver's own return value."""
+        from shared.database import database_file_for_url
+
+        real_db = tmp_path / "live.db"
+        real_db.touch()
+        alias_db = tmp_path / "alias.db"
+        alias_db.symlink_to(real_db)
+
+        resolved = database_file_for_url(f"sqlite:///{alias_db.as_posix()}")
+        assert resolved == real_db.resolve()
+
     def test_file_uri_with_uri_mode(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         db = tmp_path / "live.db"
         monkeypatch.setenv("DATABASE_URL", f"sqlite:///file:{db.as_posix()}?uri=true")
