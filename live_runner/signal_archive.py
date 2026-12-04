@@ -194,7 +194,17 @@ class SignalArchive:
                     break
             try:
                 self._write_batch(batch)
-                self.completed += sum(1 for item in batch if item is not _SENTINEL)
+                # ``completed`` moves under ``_state_lock`` like ``enqueued``:
+                # ``pending`` is their difference, and a writer that incremented
+                # outside the lock could land ``completed`` inside the
+                # ``put_nowait``/``enqueued += 1`` window and mask a genuinely
+                # pending record as zero. Once per batch, not per record - the
+                # lock is held by producers per ``record()`` call, so the
+                # contention cost is one acquisition per written batch.
+                with self._state_lock:
+                    self.completed += sum(
+                        1 for item in batch if item is not _SENTINEL
+                    )
             finally:
                 for _ in batch:
                     self._queue.task_done()
@@ -211,7 +221,8 @@ class SignalArchive:
                     try:
                         if item is not _SENTINEL:
                             self._write_batch([item])
-                            self.completed += 1
+                            with self._state_lock:
+                                self.completed += 1
                     finally:
                         self._queue.task_done()
                 return
@@ -299,6 +310,15 @@ class SignalArchive:
             thread.join(timeout)
 
     def stats(self) -> dict[str, int]:
+        # ``enqueued`` and ``completed`` are the pair ``pending`` subtracts,
+        # and both now move under ``_state_lock`` - producers at enqueue,
+        # the writer per batch - so reading them under the same lock gives a
+        # consistent snapshot instead of a torn one. The other counters are
+        # single-domain updates (producers or the one writer thread) whose
+        # int reads cannot tear.
+        with self._state_lock:
+            enqueued = self.enqueued
+            completed = self.completed
         return {
             "written": self.written,
             "dropped": self.dropped,
@@ -307,13 +327,10 @@ class SignalArchive:
             "queued": self._queue.qsize(),
             # Records accepted but not yet finished by the writer. ``queued``
             # alone cannot answer "what would exit lose": it also counts the
-            # close sentinel, which is not a record. ``max`` because the writer
-            # does not take ``_state_lock``: it can finish a record in the
-            # window between ``put_nowait`` and ``enqueued += 1``, making the
-            # raw difference transiently negative - so ``pending`` is a
-            # best-effort lower bound, exact once the writer has drained
-            # (which ``close_archive`` waits for before this is read).
-            "pending": max(0, self.enqueued - self.completed),
+            # close sentinel, which is not a record. ``max`` stays as a floor
+            # against counter drift; with both counters locked it is exact at
+            # every read, including while the writer is mid-batch.
+            "pending": max(0, enqueued - completed),
             "closed_refused": self.closed_refused,
         }
 

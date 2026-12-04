@@ -305,16 +305,16 @@ def database_file_for_url(url: str) -> Path:
             f"(scheme {scheme!r}); there is no SQLite file for the daemon's "
             "single-instance lock to sit beside"
         )
-    raw_file = sqlite_url_file(url)
-    if raw_file == ":memory:" or (
-        not raw_file and _sqlite_url_requests_memory_db(url)
+    extracted_path = sqlite_url_file(url)
+    if extracted_path == ":memory:" or (
+        not extracted_path and _sqlite_url_requests_memory_db(url)
     ):
         raise DatabaseFileUnresolvableError(
             f"DATABASE_URL {_redact_url_credentials(url)!r} is an in-memory "
             "SQLite database; the live daemon needs a file so its "
             "single-instance lock has somewhere to sit"
         )
-    if not raw_file:
+    if not extracted_path:
         if _sqlite_url_has_non_localhost_authority(url):
             raise DatabaseFileUnresolvableError(
                 f"DATABASE_URL {_redact_url_credentials(url)!r} names a "
@@ -346,14 +346,14 @@ def database_file_for_url(url: str) -> Path:
                 f"({type(exc).__name__}: {exc}); refusing to place the "
                 "single-instance lock beside a file the engine may not open"
             ) from exc
-        if engine_file != raw_file:
+        if engine_file != extracted_path:
             raise DatabaseFileUnresolvableError(
                 f"DATABASE_URL {_redact_url_credentials(url)!r} resolves to "
-                f"{raw_file!r} here but SQLAlchemy's parser hands the driver "
+                f"{extracted_path!r} here but SQLAlchemy's parser hands the driver "
                 f"{engine_file!r}; refusing to place the single-instance lock "
                 "beside a file the engine may not open"
             )
-    return Path(raw_file).resolve()
+    return Path(extracted_path).resolve()
 
 
 def database_lock_path(db_path: Path) -> Path:

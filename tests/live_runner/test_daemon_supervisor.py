@@ -10,6 +10,7 @@ The lock path is the file SQLAlchemy really opens, resolved fail-closed.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import os
 import threading
@@ -551,6 +552,31 @@ class TestPhaseBudgets:
         with pytest.raises(KeyError):
             asyncio.run(_cleanup())
 
+    def test_signal_archive_close_raising_fails_the_phase(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``close()`` that raises is a failed ``close_archive`` phase, not
+        a swallowed warning: the phase machinery records it (with the
+        traceback) and ``ok`` goes false, so the operator sees the phase
+        failure and the archive-loss check still names any records the
+        failed flush left behind."""
+
+        class _ExplodingArchive:
+            def close(self, timeout: float | None = None) -> None:
+                raise RuntimeError("archive close exploded")
+
+            def stats(self) -> dict[str, int]:
+                return _empty_archive_stats()
+
+        monkeypatch.setattr(
+            supervisor, "get_signal_archive", lambda: _ExplodingArchive()
+        )
+
+        assert asyncio.run(_cleanup()) is False
+        assert "close_archive" in phase_log.phase_errors, (
+            f"no ERROR record naming close_archive; saw {phase_log.phase_errors}"
+        )
+
     def test_signal_archive_write_errors_during_cleanup_fail_the_run(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1045,7 +1071,7 @@ class TestWorkerJoin:
 
     def test_require_verifiable_worker_join_accepts_the_running_loop(self) -> None:
         async def _probe() -> None:
-            supervisor.require_verifiable_worker_join()
+            await supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
 
@@ -1064,16 +1090,16 @@ class TestWorkerJoin:
         _ForeignLoop.__module__ = "uvloop.loop"
 
         async def _probe() -> None:
-            # Patched only around the synchronous check: no ``await`` between
-            # the patch and the call, so the runner's own loop machinery is
-            # never asked for a running loop it did not create.
+            # Patched only around the check: the refusal lands before the
+            # function's first ``await``, so the runner's own loop machinery
+            # is never asked for a running loop it did not create.
             monkeypatch.setattr(
                 asyncio, "get_running_loop", lambda: _ForeignLoop()
             )
             with pytest.raises(
                 supervisor.WorkerJoinUnsupportedError, match="default executor"
             ):
-                supervisor.require_verifiable_worker_join()
+                await supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
 
@@ -1081,12 +1107,29 @@ class TestWorkerJoin:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The contract is the executor attribute the join reads, not the
-        loop's module name: a foreign-looking loop that exposes
-        ``_default_executor`` passes, and an ``asyncio.*``-named loop without
-        it is refused - the module-name heuristic could get both wrong."""
+        loop's module name: a foreign-looking loop that lazily creates a
+        working ``_default_executor`` passes, and an ``asyncio.*``-named loop
+        without it is refused - the module-name heuristic could get both
+        wrong."""
 
         class _ExecutorLoop:
-            _default_executor = None
+            """Mimics CPython: ``_default_executor`` is ``None`` until the
+            first ``run_in_executor(None, ...)`` populates it."""
+
+            def __init__(self, real_loop: asyncio.AbstractEventLoop) -> None:
+                self._real_loop = real_loop
+                self._default_executor: Any = None
+
+            async def run_in_executor(
+                self, executor: Any, func: Any, *args: Any
+            ) -> Any:
+                if executor is None:
+                    if self._default_executor is None:
+                        self._default_executor = concurrent.futures.ThreadPoolExecutor(
+                            max_workers=1
+                        )
+                    executor = self._default_executor
+                return await self._real_loop.run_in_executor(executor, func, *args)
 
         _ExecutorLoop.__module__ = "uvloop.loop"
 
@@ -1096,17 +1139,51 @@ class TestWorkerJoin:
         _AsyncioNamedLoop.__module__ = "asyncio.base_events"
 
         async def _probe() -> None:
+            real_loop = asyncio.get_running_loop()
             monkeypatch.setattr(
-                asyncio, "get_running_loop", lambda: _ExecutorLoop()
+                asyncio,
+                "get_running_loop",
+                lambda: _ExecutorLoop(real_loop),
             )
-            supervisor.require_verifiable_worker_join()  # must not raise
+            await supervisor.require_verifiable_worker_join()  # must not raise
             monkeypatch.setattr(
                 asyncio, "get_running_loop", lambda: _AsyncioNamedLoop()
             )
             with pytest.raises(
                 supervisor.WorkerJoinUnsupportedError, match="default executor"
             ):
-                supervisor.require_verifiable_worker_join()
+                await supervisor.require_verifiable_worker_join()
+
+        asyncio.run(_probe())
+
+    def test_require_verifiable_worker_join_refuses_a_broken_executor(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The attribute existing is not enough - its contents are the
+        contract. A loop whose ``_default_executor`` is present but not a
+        working executor must be refused at boot: discovering it at shutdown
+        would mean the lock is already held and positions are open when the
+        join fails closed."""
+
+        class _BrokenExecutorLoop:
+            _default_executor = object()  # present, but no submit/shutdown
+
+            async def run_in_executor(
+                self, executor: Any, func: Any, *args: Any
+            ) -> Any:
+                return None
+
+        _BrokenExecutorLoop.__module__ = "asyncio.base_events"
+
+        async def _probe() -> None:
+            monkeypatch.setattr(
+                asyncio, "get_running_loop", lambda: _BrokenExecutorLoop()
+            )
+            with pytest.raises(
+                supervisor.WorkerJoinUnsupportedError,
+                match="not a working executor",
+            ):
+                await supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
 

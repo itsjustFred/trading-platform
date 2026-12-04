@@ -138,6 +138,13 @@ SHUTDOWN_PHASE_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# The two spellings are kept independent on purpose (see above), so they are
+# pinned against each other here at import: a phase renamed on only one side
+# fails the module load, not a ``KeyError`` halfway through a shutdown.
+assert SHUTDOWN_PHASE_NAMES == frozenset(
+    name for name, _ in SHUTDOWN_PHASE_BUDGETS
+), "SHUTDOWN_PHASE_NAMES drifted from SHUTDOWN_PHASE_BUDGETS"
+
 
 def shutdown_phase_budgets(cleanup_timeout: float | None) -> dict[str, float]:
     """The per-phase budget mapping :func:`shutdown_cleanup` spends.
@@ -564,19 +571,14 @@ async def shutdown_cleanup(
     #    bounded phase as everything else. The 5 s handed to close() is the
     #    archive's own flush deadline - deliberately tighter than the phase
     #    budget, which stays the outer bound if the archive ignores it.
-    #    Best-effort like the daemon's own shutdown: a failed flush is logged,
-    #    never fatal to the exit code.
+    #    A close() that raises is a failed phase, not a warning: the phase
+    #    machinery records it (with the traceback) and the archive-loss check
+    #    at the end still names any records the failed flush left behind.
     async def _close_signal_archive() -> None:
-        try:
-            await asyncio.to_thread(
-                get_signal_archive().close,
-                timeout=min(5.0, budgets["close_archive"]),
-            )
-        except Exception:  # except-kind: loop-survival
-            logger.warning(
-                "Signal archive close failed during shutdown",
-                exc_info=True,
-            )
+        await asyncio.to_thread(
+            get_signal_archive().close,
+            timeout=min(5.0, budgets["close_archive"]),
+        )
 
     ok &= await bounded_phase(
         _close_signal_archive(),
@@ -733,7 +735,7 @@ class WorkerJoinUnsupportedError(RuntimeError):
     """
 
 
-def require_verifiable_worker_join() -> None:
+async def require_verifiable_worker_join() -> None:
     """Refuse to run the daemon on a loop whose workers the join cannot verify.
 
     ``join_default_executor`` reads the loop's ``_default_executor`` at
@@ -746,13 +748,14 @@ def require_verifiable_worker_join() -> None:
     single-instance lock until process death, so the check runs once here,
     at ``run_daemon`` entry before the lock.
 
-    The attribute itself is the contract, not the loop's module name: any
-    loop that exposes a default executor the join can shut down and verify
-    is acceptable, and a look-alike module name proves nothing. The join
-    re-verifies at shutdown regardless: ``executor.shutdown(wait=True)``
-    runs inside the join and its failure is relayed and raised, so an
-    attribute that exists but is not a working executor fails loudly there
-    rather than releasing the lock unverified.
+    The attribute alone is not the contract - its *contents* are: the check
+    probes the executor the join will later shut down, so an attribute that
+    exists but is ``None``, missing ``submit``/``shutdown``, or otherwise
+    broken is refused at boot rather than discovered at shutdown with the
+    lock already held and positions open. ``run_in_executor(None, ...)``
+    doubles as the CPython lazy-creation path: the first such call is what
+    populates ``_default_executor`` on a real loop, so the probe both
+    creates and exercises the pool the join will verify.
     """
     loop = asyncio.get_running_loop()
     if not hasattr(loop, "_default_executor"):
@@ -764,6 +767,28 @@ def require_verifiable_worker_join() -> None:
             "validated against the shutdown worker join before the daemon "
             "runs under it"
         )
+    try:
+        # Populate and exercise the default executor the way the daemon's
+        # own ``to_thread`` calls will.
+        await loop.run_in_executor(None, lambda: None)
+        executor = getattr(loop, "_default_executor", None)
+        if executor is None or not all(
+            hasattr(executor, method) for method in ("submit", "shutdown")
+        ):
+            raise WorkerJoinUnsupportedError(
+                "the event loop's ``_default_executor`` is not a working "
+                "executor the shutdown join can verify"
+            )
+        # Submit through the attribute itself, not the ``None`` shortcut:
+        # this is the object ``join_default_executor`` will shut down.
+        await loop.run_in_executor(executor, lambda: None)
+    except WorkerJoinUnsupportedError:
+        raise
+    except Exception as exc:
+        raise WorkerJoinUnsupportedError(
+            "the event loop's default executor probe failed, so the "
+            "shutdown worker join cannot be verified"
+        ) from exc
 
 
 def join_default_executor(timeout: float) -> None:

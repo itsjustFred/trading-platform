@@ -151,14 +151,73 @@ def test_pending_counts_records_the_writer_has_not_finished(
 def test_pending_never_reads_negative_when_the_writer_races_a_record(
     archive: SignalArchive,
 ) -> None:
-    """The writer thread does not take ``_state_lock``: it can finish a record
-    in the window between the producer's ``put_nowait`` and ``enqueued += 1``,
-    so ``enqueued - completed`` can go transiently negative. ``pending`` is
-    the count a shutdown gate reads for in-flight loss - it must never report
-    a negative number."""
+    """``enqueued`` and ``completed`` both move under ``_state_lock`` now,
+    so ``pending`` is exact at every read - the ``max`` floor only guards
+    counter drift, never a torn snapshot. Pin the floor anyway: a negative
+    raw difference must still report 0, not a negative count."""
     archive.enqueued = 0
-    archive.completed = 1  # the writer won the race the lock does not cover
+    archive.completed = 1  # counter drift the floor exists for
     assert archive.stats()["pending"] == 0
+
+
+def test_completed_counts_only_under_the_state_lock(
+    archive: SignalArchive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``completed`` increments under ``_state_lock`` like ``enqueued``:
+    ``pending`` is their difference, so a writer finishing a record while a
+    producer holds the lock must not move ``completed`` - otherwise the pair
+    can cancel out and mask a genuinely pending record as zero."""
+    write_done = threading.Event()
+    proceed = threading.Event()
+    real_write = archive._write_batch
+
+    def _spy_write(batch: list) -> None:
+        real_write(batch)
+        write_done.set()
+        proceed.wait(timeout=10)
+
+    monkeypatch.setattr(archive, "_write_batch", _spy_write)
+    archive.record({"type": "x"})
+    assert write_done.wait(timeout=5), "writer never reached _write_batch"
+    archive._state_lock.acquire()
+    try:
+        proceed.set()
+        # The writer is back from the spy and heading for the ``completed``
+        # increment; with the lock held it must wait there.
+        time.sleep(0.3)
+        assert archive.completed == 0, (
+            "completed moved while _state_lock was held"
+        )
+    finally:
+        archive._state_lock.release()
+        proceed.set()
+    assert archive.flush(timeout=5.0)
+    assert archive.stats()["pending"] == 0
+
+
+def test_stats_reads_the_counters_under_the_state_lock(
+    archive: SignalArchive,
+) -> None:
+    """``pending`` subtracts ``enqueued`` and ``completed``; both move under
+    ``_state_lock``, so ``stats`` reads them under the same lock. A caller
+    holding the lock must see ``stats`` wait rather than tear a snapshot
+    across a concurrent increment."""
+    archive._state_lock.acquire()
+    result: list[dict[str, int]] = []
+    try:
+        reader = threading.Thread(
+            target=lambda: result.append(archive.stats()), daemon=True
+        )
+        reader.start()
+        reader.join(timeout=0.5)
+        assert not result, "stats() read the counters without the state lock"
+    finally:
+        archive._state_lock.release()
+    # Let the blocked reader finish so the fixture teardown is not racing it.
+    deadline = time.monotonic() + 5
+    while not result and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert result, "stats() never completed after the lock was released"
 
 
 def test_unwritable_dir_counts_errors_not_raises(monkeypatch, tmp_path) -> None:

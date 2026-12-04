@@ -5505,8 +5505,10 @@ async def run_daemon(
     )
     # ``join_default_executor`` reads the loop's ``_default_executor`` at
     # shutdown and fails closed when it is absent - refuse a loop whose
-    # workers cannot be verified once at boot, before the lock.
-    require_verifiable_worker_join()
+    # workers cannot be verified once at boot, before the lock. The probe is
+    # async: it runs a trivial task on the executor the join will later
+    # verify, so a present-but-broken attribute is refused here too.
+    await require_verifiable_worker_join()
     initialize_runtime()
     # Ops alert channel (#304): ERROR records and explicit `alert=` records are
     # pushed to OPS_ALERT_WEBHOOK_URL when configured; unset disables it and the
