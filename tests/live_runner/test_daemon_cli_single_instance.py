@@ -465,6 +465,41 @@ class TestShutdownJoin:
         SingleInstanceLock(daemon.daemon_lock_path()).acquire().release()
 
     @pytest.mark.timeout(60)
+    def test_shutdown_cleanup_runs_on_the_named_phase_budgets(
+        self, monkeypatch: Any, tmp_data_dir: Path
+    ) -> None:
+        """``run_daemon`` must pass ``cleanup_timeout=None`` so
+        ``SHUTDOWN_PHASE_BUDGETS`` - the budget the runbook documents - is the
+        one the daemon counts, not a uniform override."""
+        from live_runner import daemon
+
+        adapter = _StreamAdapterStub(releases=True)
+        _stub_the_daemons_loops(monkeypatch, adapter)
+        recorded: dict[str, Any] = {}
+
+        from live_runner import daemon_supervisor
+
+        async def _spy_cleanup(**kwargs: Any) -> bool:
+            recorded.update(kwargs)
+            # Delegate so the disconnect that releases the stream thread still
+            # runs - a bare stub would leave the worker join waiting 30s.
+            return await daemon_supervisor.shutdown_cleanup(**kwargs)
+
+        monkeypatch.setattr(daemon, "shutdown_cleanup", _spy_cleanup)
+
+        try:
+            with pytest.raises(_LoopsStopped):
+                asyncio.run(daemon.run_daemon())
+        finally:
+            adapter.release()
+
+        assert recorded["cleanup_timeout"] is None, (
+            "run_daemon must leave cleanup_timeout unset so the named per-phase "
+            "budgets apply; got "
+            f"{recorded.get('cleanup_timeout')!r}"
+        )
+
+    @pytest.mark.timeout(60)
     def test_a_worker_thread_that_never_returns_costs_the_daemon_its_join_budget(
         self, monkeypatch: Any, tmp_data_dir: Path
     ) -> None:
