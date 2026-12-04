@@ -77,6 +77,13 @@ MIN_RECONCILIATION_INTERVAL_SECONDS = 30
 MAX_RECONCILIATION_INTERVAL_SECONDS = 86_400
 MAX_CONSECUTIVE_MISMATCHES = 10
 RECONCILIATION_REPORT_FILENAME = "broker_reconciliation_report.json"
+#: How the per-position pass answered which broker position a ledger lot
+#: owns. Persisted: the ``broker_position_id`` its fills recorded (#577),
+#: trusted without an order-list cross-check (the #422 step-5 cost rule).
+#: Resolver: the adapter's opener resolver, the #382 order-list read. Named
+#: constants so a typo cannot split one logical value across findings.
+RESOLVED_VIA_PERSISTED = "persisted"
+RESOLVED_VIA_RESOLVER = "resolver"
 #: Upper bound on one broker read (positions, working orders, protective
 #: stops). A hung call must surface as an unreadable pass, not stall the loop
 #: forever with a stale report and no alert.
@@ -219,12 +226,19 @@ class AccountReconciliationReport:
 
     @property
     def mismatches(self) -> bool:
-        # Deliberately wider than the streak input (``mismatched`` in
-        # ``reconcile_account``): the served flag means "this pass found
-        # drift", the streak means "the net-per-symbol floor found drift"
-        # and is what halts entries. Only per-symbol findings move
-        # ``consecutive_mismatches``; ``position_findings`` alert and mark the
-        # report and stop there (#422 step 5).
+        """Whether this pass found ANY drift - served as the report's
+        ``mismatches`` flag.
+
+        Deliberately wider than the streak input (``mismatched`` in
+        ``reconcile_account``): this flag means "this pass found drift", the
+        streak means "the net-per-symbol floor found drift" and is what halts
+        entries. Only per-symbol findings move ``consecutive_mismatches`` and
+        engage the entry halt; ``position_findings`` (per-position drift on a
+        proven-hedged account, #422 step 5) alert and mark the report and stop
+        there. A reader must not treat ``mismatches: true`` as "entries are
+        being halted" - ``consecutive_mismatches`` and
+        ``entries_halted_deployment_ids`` are the halt-bearing fields.
+        """
         return (
             self.unreadable
             or bool(self.findings)
@@ -1244,7 +1258,7 @@ class BrokerReconciliationManager:
             }
             persisted = sorted(persisted_by_signal.get(signal_id, ()))
             position_id: int | None = None
-            resolved_via = "persisted"
+            resolved_via = RESOLVED_VIA_PERSISTED
             if len(persisted) > 1:
                 findings.append(
                     _finding(
@@ -1257,7 +1271,7 @@ class BrokerReconciliationManager:
             if persisted:
                 position_id = persisted[0]
             else:
-                resolved_via = "resolver"
+                resolved_via = RESOLVED_VIA_RESOLVER
                 resolver_budget_left = resolver_deadline - loop.time()
                 if (
                     resolver_lookups >= MAX_POSITION_RESOLVER_LOOKUPS
