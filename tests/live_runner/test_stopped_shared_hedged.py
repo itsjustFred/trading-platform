@@ -783,3 +783,37 @@ def test_scoped_stop_uses_one_grouped_cancel_when_supported(
     }
     assert ledger == {DEPLOYMENT_ID}
     assert _stamped(database)
+
+
+def test_control_outcome_unidentified_blocks_complete() -> None:
+    """An unidentified ref is outstanding work: the episode is not complete."""
+    outcome = ControlOutcome(unidentified=("order:x",))
+    assert not outcome.complete
+    assert outcome.outstanding
+
+
+def test_scoped_stop_without_position_attribution_closes_nothing(
+    isolated_db_sandbox,
+) -> None:
+    """``resolve_owned_positions`` returning None means the adapter cannot
+    attribute the book at all: no close is attempted and nothing is stamped."""
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+
+    class _NoResolve(_ScopedAdapter):
+        async def resolve_owned_positions(self, owned_entry_signal_ids):
+            self.calls.append("resolve")
+            return None
+
+    adapter = _NoResolve(owned_ids=(101,))
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert "close_positions" not in adapter.calls
+    assert adapter.closed_ids == []
+    assert ledger == set()
+    assert not _stamped(database)

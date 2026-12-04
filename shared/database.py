@@ -4762,10 +4762,9 @@ def list_live_deployment_order_refs_by_symbol(
         if not normalized_symbol:
             continue
         metadata_dict = metadata if isinstance(metadata, dict) else {}
-        if not (
-            is_exit_only_signal_metadata(metadata_dict)
-            or str(source or "") != BROKER_CLOSE_SIGNAL_SOURCE
-        ):
+        if not is_exit_only_signal_metadata(
+            metadata_dict
+        ) and str(source or "") == BROKER_CLOSE_SIGNAL_SOURCE:
             continue
         refs = refs_by_symbol.setdefault(normalized_symbol, set())
         refs.add(str(signal_id))

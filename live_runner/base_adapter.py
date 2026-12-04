@@ -971,6 +971,13 @@ class BaseLiveAdapter(ABC):
         ``orderId`` or its ``clientOrderId`` on its own symbol, and position
         protections are never touched. Raises NotImplementedError when the
         broker cannot cancel a named subset in one pass.
+
+        An adapter whose per-symbol :meth:`cancel_orders` delegates here may
+        do so safely: this method's NotImplementedError propagates through
+        the delegate unchanged, so the caller's per-symbol fallback re-raises
+        it instead of recursing. An implementation serving the grouped form
+        must still raise - never return a partial outcome - when it cannot
+        match every symbol in one snapshot.
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot cancel named orders by symbol"
@@ -1009,7 +1016,8 @@ class BaseLiveAdapter(ABC):
         been this deployment's position that closed in the sub-second window
         since resolution, and "not seen" must never read as "already flat"
         while a stamp could still land. An id that is not a usable positive
-        integer is reported ``unidentified`` instead. Raises
+        integer is reported ``unidentified`` instead (``bool`` included - it
+        is an ``int`` subclass, not a position id). Raises
         NotImplementedError when the broker cannot close a named subset.
         """
         raise NotImplementedError(
