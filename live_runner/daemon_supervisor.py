@@ -648,6 +648,11 @@ async def shutdown_cleanup(
         # directly, the rest as deltas against ``archive_baseline``. A stats
         # mapping without one must fail loudly here, not read as zero and
         # pass the loss check silently.
+        # ``pending`` is a gauge, not a cumulative counter: records accepted
+        # but not yet finished by the writer *right now*. Non-zero at the end
+        # of the cleanup means close_archive failed to drain them - the phase
+        # that was supposed to flush them already failed, and they are lost
+        # at process exit.
         pending = archive_stats["pending"]
         # The counters are cumulative for the process, so each is a delta
         # across this cleanup: a record lost before the stop was already
@@ -694,8 +699,9 @@ async def shutdown_cleanup(
         # ``finally`` where it would mask an in-flight crash's verdict or
         # skip the rest of the check.
         logger.error(
-            "Signal archive stats could not be read completely; treating "
-            "the shutdown as having lost records",
+            "Signal archive loss check could not read complete stats "
+            "(missing counter, failed baseline, or stats() error); "
+            "treating the shutdown as having lost records",
             extra={
                 "data": {
                     "phase": "close_archive",
