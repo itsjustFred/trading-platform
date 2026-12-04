@@ -84,5 +84,6 @@ runs:
           --bucket "$FETCH_BUCKET")"
         case "$data_root" in
           *$'\n'*|*$'\r'*) echo "fetch_ohlcv returned a multi-line data root" >&2; exit 1 ;;
+          *) ;;
         esac
         echo "data-root=${data_root}" >> "$GITHUB_OUTPUT"

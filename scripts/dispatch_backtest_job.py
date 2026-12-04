@@ -62,6 +62,7 @@ from scripts.ci import backtest_job_inputs as _inputs  # noqa: E402
 
 WORKFLOW = "backtest-job.yml"
 ARTIFACT_NAME = "backtest-job-results"
+SUMMARY_JSON = "summary.json"
 DEFAULT_REF = "main"
 
 #: How long to wait for the dispatched run to appear in `gh run list`, and
@@ -173,10 +174,10 @@ def _find_result_root(base: Path) -> Path | None:
     ``upload-artifact`` may or may not keep the ``backtest-results`` top-level
     directory depending on how the path was written, so both layouts resolve.
     """
-    if (base / "summary.json").is_file():
+    if (base / SUMMARY_JSON).is_file():
         return base
     for child in sorted(base.iterdir()):
-        if child.is_dir() and (child / "summary.json").is_file():
+        if child.is_dir() and (child / SUMMARY_JSON).is_file():
             return child
     return None
 
@@ -199,7 +200,7 @@ def _download(run_id: int, out_dir: Path, repo: str) -> Path:
         if root is None:
             raise JobSpecError(
                 f"artifact {ARTIFACT_NAME!r} of run {run_id} contains no "
-                "summary.json — the job produced no result tree"
+                f"{SUMMARY_JSON} — the job produced no result tree"
             )
         # --out is the operator's chosen destination (default under DATA_DIR,
         # legitimately outside the checkout); artifact entry names come from
@@ -232,7 +233,7 @@ def _verify_downloaded_jobs(out_dir: Path, spec: JobSpec) -> None:
             canonical = JobSpec.model_validate(payload).model_dump_json(
                 by_alias=True
             )
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             raise JobSpecError(
                 f"downloaded {job_json} is not a valid job spec: {exc}"
             ) from exc
@@ -248,7 +249,7 @@ def _report_failed_jobs(out_dir: Path) -> None:
     """Print the ``failed_jobs`` entries of a downloaded ``summary.json``."""
     try:
         payload = json.loads(
-            (out_dir / "summary.json").read_text(encoding="utf-8")
+            (out_dir / SUMMARY_JSON).read_text(encoding="utf-8")
         )
     except (OSError, json.JSONDecodeError):
         return

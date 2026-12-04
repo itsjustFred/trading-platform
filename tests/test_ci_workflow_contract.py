@@ -179,7 +179,8 @@ def test_backtest_job_workflow_stamps_correlation_id_and_sanitizes_upload() -> N
     assert sanitize_at is not None, (
         "no step strips per-bar series from result.json before upload"
     )
-    assert upload_at is not None and sanitize_at < upload_at, (
+    assert upload_at is not None, "no upload-artifact step found"
+    assert sanitize_at < upload_at, (
         "the sanitize step must run before upload-artifact"
     )
     assert steps[sanitize_at].get("if") == "always()", (
