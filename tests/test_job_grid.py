@@ -7,6 +7,7 @@ payload as the legacy direct ``engine.run`` path on identical inputs.
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -228,6 +229,84 @@ def test_cell_job_spec_none_when_intrabar_lives_under_other_source(tmp_path):
     )
 
 
+def test_cell_job_spec_forwards_every_cell_knob(store):
+    """Every risk/cost knob the legacy cell path forwards must reach the
+    spec. The ``cell_job_spec`` mapping is hand-written, so a new
+    ``CellRequest``/``EngineRunRequest`` knob wired only into the legacy
+    config would silently run the routed cell uncapped."""
+    data_root, _sha = store
+    spec = cell_job_spec(
+        **_cell_kwargs(
+            data_root,
+            params={"fees": "zero", "fast_period": 7},
+            capital=50_000.0,
+            risk_per_trade_pct=0.02,
+            max_position_exposure_pct=0.4,
+            max_leverage=2.5,
+            modeling_resolution="open_close",
+            warmup_start="2023-12-15",
+        )
+    )
+    assert spec is not None
+    assert spec.initial_capital == 50_000.0
+    assert spec.risk_per_trade_pct == 0.02
+    assert spec.max_position_exposure_pct == 0.4
+    assert spec.max_leverage == 2.5
+    assert spec.modeling_resolution == "open_close"
+    assert spec.warmup_start == "2023-12-15"
+    assert isinstance(spec.params, dict)
+    assert spec.params["fees"] == "zero"
+    assert spec.params["fast_period"] == 7
+    assert spec.fills == "bid_ask"
+
+
+def test_cell_request_fields_are_all_accounted_for_in_cell_job_spec():
+    """Structural guard for the hand-written ``CellRequest`` →
+    ``cell_job_spec`` mapping: every ``CellRequest`` field must either
+    reach the spec (under its spec-side name) or be explicitly excluded
+    as a cell-lifecycle knob that never touches engine config. A new
+    ``CellRequest`` field fails here until someone decides which side
+    it belongs to — the routed cell cannot silently drop a knob the
+    legacy ``EngineRunRequest`` would have honoured."""
+    import dataclasses
+
+    import runner.backtest_grid as grid_module
+
+    spec_params = set(inspect.signature(cell_job_spec).parameters)
+    # CellRequest field -> cell_job_spec kwarg (renames allowed).
+    forwarded = {
+        "strategy": "strategy",
+        "symbol": "symbol",
+        "timeframe": "timeframe",
+        "start": "start",
+        "end": "end",
+        "engine": "engine_name",
+        "capital": "capital",
+        "risk_pct": "risk_per_trade_pct",
+        "max_position_exposure_pct": "max_position_exposure_pct",
+        "max_leverage": "max_leverage",
+        "intrabar_resolution": "modeling_resolution",
+        "params": "params",
+        "data_dir": "data_root",
+    }
+    # Fields that shape the cell artifact/run, never the engine config:
+    # output path, resume/skip, sqlite persistence, indicator retention,
+    # and the deprecated max_position_pct alias (folded into
+    # max_position_exposure_pct before CellRequest construction; the
+    # field itself is never populated — see run_grid_cell).
+    excluded = {
+        "output_dir",
+        "skip_existing",
+        "save_sqlite",
+        "keep_indicators",
+        "max_position_pct",
+    }
+    fields = {f.name for f in dataclasses.fields(grid_module.CellRequest)}
+    assert fields == set(forwarded) | excluded
+    for cell_field, spec_kwarg in forwarded.items():
+        assert spec_kwarg in spec_params, (cell_field, spec_kwarg)
+
+
 def test_cell_job_spec_allows_intrabar_under_pinned_source(tmp_path):
     """Same layout but the 1m dataset sits under the pinned source: the
     spec expresses exactly what the legacy cell loads."""
@@ -421,8 +500,18 @@ def test_grid_cell_payload_matches_legacy(monkeypatch):
         "risk_per_trade_pct": 0.01,
     }
 
+    stats_calls: list[object] = []
+    real_cell_stats = grid_tester_module.cell_stats
+
+    def _spy_cell_stats(jr):
+        stats_calls.append(jr)
+        return real_cell_stats(jr)
+
+    monkeypatch.setattr(grid_tester_module, "cell_stats", _spy_cell_stats)
+
     routed = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
     assert routed["status"] == "success", routed
+    assert len(stats_calls) == 1
 
     monkeypatch.setattr(grid_tester_module, "cell_job_spec", lambda **kw: None)
     legacy = grid_tester_module._run_grid_cell(engine, strategy_path, **kwargs)
@@ -447,6 +536,15 @@ def test_matrix_cell_payloads_match_legacy(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
 
+    stats_calls: list[object] = []
+    real_cell_stats = matrix_module.cell_stats
+
+    def _spy_cell_stats(jr):
+        stats_calls.append(jr)
+        return real_cell_stats(jr)
+
+    monkeypatch.setattr(matrix_module, "cell_stats", _spy_cell_stats)
+
     def _run_grid():
         return matrix_module.run_strategy_grid(
             strategy_slug="example_sma",
@@ -460,6 +558,7 @@ def test_matrix_cell_payloads_match_legacy(monkeypatch, tmp_path):
     routed = _run_grid()
     routed_cell = routed["results"]["JGRIDMX"]["1h"]
     assert routed_cell["status"] == "success", routed_cell
+    assert len(stats_calls) == 1
 
     monkeypatch.setattr(matrix_module, "cell_job_spec", lambda **kw: None)
     legacy = _run_grid()
@@ -891,6 +990,27 @@ def test_backtest_grid_cell_attaches_daily_equity_exactly_once(
     assert calls == 1
 
 
+def test_no_engine_source_writes_equity_frequency_marker():
+    """``_run_backtest_in_process_body`` skips ``attach_daily_equity`` when
+    ``meta.data["equity_frequency"]`` is already present; only
+    ``runner.daily_equity`` may write that key. An engine writing it
+    would silently suppress the attach on legacy cells too."""
+    import runner.engine_pkg
+    import runner.engines
+
+    roots = [
+        Path(runner.engines.__file__).parent,
+        Path(runner.engine_pkg.__file__).parent,
+    ]
+    offenders = [
+        path
+        for root in roots
+        for path in root.rglob("*.py")
+        if "equity_frequency" in path.read_text()
+    ]
+    assert offenders == []
+
+
 def test_routed_cell_strips_venue_inputs_from_execution_context(
     store, tmp_path, monkeypatch
 ):
@@ -1103,6 +1223,16 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
     # run timestamp and the provenance block are identical.
     assert legacy_payload["trades"] == job_payload["trades"]
     assert legacy_payload.get("equity_curve") == job_payload.get("equity_curve")
+    # Venue resolution must see the SAME inputs on both artifacts — the
+    # routed artifact's provenance block may carry venue keys, but the
+    # stripped ``execution_context`` plus identical ``meta.data``
+    # fallbacks must resolve identically (annualisation parity).
+    from runner.stats import _result_venue_context
+    from shared.models import BacktestResult
+
+    assert _result_venue_context(
+        BacktestResult.load(legacy_record["output"])
+    ) == _result_venue_context(BacktestResult.load(job_record["output"]))
     legacy_meta = dict(legacy_payload["meta"])
     job_meta = dict(job_payload["meta"])
     legacy_meta.pop("created_at")

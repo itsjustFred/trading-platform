@@ -57,7 +57,12 @@ from shared.strategy_registry import (
 
 #: Engine names the job spec can express. ``platform`` is the spec spelling
 #: of the registry's ``native`` adapter; ``native`` is accepted so callers
-#: holding the engine-registry name don't have to translate.
+#: holding the engine-registry name don't have to translate. Eligibility
+#: also requires the engine to resolve its data through ``ohlcv_store``
+#: (the manifest pin and ``_pinned_source_matches_legacy`` assume it) —
+#: an engine reading data elsewhere (e.g. a project directory) is
+#: ineligible until the spec grows engine coverage, and each addition
+#: needs its own routed-vs-legacy differential.
 _JOB_EXPRESSIBLE_ENGINES = frozenset({"native", "platform"})
 
 
