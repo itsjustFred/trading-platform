@@ -9,11 +9,15 @@ The workflow itself lives at ``.github/workflows/backtest-job.yml``; its
 always dispatches the spec *contents* (a ``--spec`` file is read and sent
 inline), so the file does not need to be committed to the dispatched ``--ref``.
 
-After ``gh workflow run`` the script waits for the new run, watches it to
-completion and downloads the ``backtest-job-results`` artifact into
-``--out`` — the same layout ``python -m runner.job run --spec ... --out DIR``
-writes locally (job directories plus ``summary.json``). The default ``--out``
-is ``<DATA_DIR>/backtest_jobs/<spec-name>``.
+After ``gh workflow run`` the script waits for the run carrying its
+correlation id (a random token passed as the ``correlation_id`` input and
+stamped into the workflow's ``run-name``), watches it to completion and
+downloads the ``backtest-job-results`` artifact into ``--out`` — the same
+layout ``python -m runner.job run --spec ... --out DIR`` writes locally
+(job directories plus ``summary.json``). A failed run still uploads its
+partial tree, so the script downloads it, prints the ``failed_jobs``
+summary and exits non-zero. The default ``--out`` is
+``<DATA_DIR>/backtest_jobs/<spec-name>``.
 
 Run from the repository root::
 
@@ -27,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -52,7 +57,7 @@ import import_origin as _guard
 _guard.ensure_own_checkout("dispatch_backtest_job")
 # --- end import-origin guard ---
 import shared  # noqa: F401,E402
-from runner.job import JobSpecError, expand_jobs  # noqa: E402
+from runner.job import JobSpec, JobSpecError, expand_jobs  # noqa: E402
 from scripts.ci import backtest_job_inputs as _inputs  # noqa: E402
 
 WORKFLOW = "backtest-job.yml"
@@ -83,7 +88,9 @@ def _repo_args(repo: str) -> list[str]:
     return ["-R", repo] if repo else []
 
 
-def _dispatch(spec_input: str, ref: str, repo: str) -> None:
+def _dispatch(
+    spec_input: str, ref: str, repo: str, correlation_id: str
+) -> None:
     _gh(
         [
             "workflow",
@@ -93,12 +100,15 @@ def _dispatch(spec_input: str, ref: str, repo: str) -> None:
             ref,
             "-f",
             f"spec={spec_input}",
+            "-f",
+            f"correlation_id={correlation_id}",
             *_repo_args(repo),
         ]
     )
 
 
-def _run_ids(ref: str, repo: str) -> set[int]:
+def _run_titles(ref: str, repo: str) -> dict[int, str]:
+    """``{run_id: displayTitle}`` for recent ``workflow_dispatch`` runs."""
     out = _gh(
         [
             "run",
@@ -112,12 +122,12 @@ def _run_ids(ref: str, repo: str) -> set[int]:
             "--limit",
             "50",
             "--json",
-            "databaseId",
+            "databaseId,displayTitle",
             *_repo_args(repo),
         ]
     )
     return {
-        int(item["databaseId"])
+        int(item["databaseId"]): str(item.get("displayTitle") or "")
         for item in json.loads(out or "[]")
         if isinstance(item, dict) and item.get("databaseId") is not None
     }
@@ -128,26 +138,27 @@ def _sleep(seconds: float) -> None:
 
 
 def _wait_for_run(
-    before_ids: set[int],
+    correlation_id: str,
     ref: str,
     repo: str,
     *,
     polls: int = _RUN_APPEAR_POLLS,
     interval: float = _RUN_APPEAR_INTERVAL,
 ) -> int:
-    """Poll ``gh run list`` until a run id appears that was not there before.
+    """Poll ``gh run list`` until the run stamped with ``correlation_id`` appears.
 
-    Ids are taken before dispatch so a concurrent or older dispatch of the
-    same workflow can never be mistaken for ours; the newest new id wins.
+    The workflow's ``run-name`` carries the id, so the match is on
+    ``displayTitle`` — never "the newest run that was not there before",
+    which a concurrent dispatch of the same workflow would win.
     """
     for _ in range(polls):
-        new_ids = _run_ids(ref, repo) - before_ids
-        if new_ids:
-            return max(new_ids)
+        for run_id, title in _run_titles(ref, repo).items():
+            if correlation_id in title:
+                return run_id
         _sleep(interval)
     raise TimeoutError(
-        f"no new {WORKFLOW} run appeared on {ref} within "
-        f"{polls * interval:.0f}s of dispatch"
+        f"no {WORKFLOW} run carrying correlation id {correlation_id!r} "
+        f"appeared on {ref} within {polls * interval:.0f}s of dispatch"
     )
 
 
@@ -201,6 +212,52 @@ def _download(run_id: int, out_dir: Path, repo: str) -> Path:
             else:
                 shutil.copy2(child, target)
     return out_dir
+
+
+def _verify_downloaded_jobs(out_dir: Path, spec: JobSpec) -> None:
+    """Fail loudly when a downloaded ``job.json`` is not one of our jobs.
+
+    The correlation id already ties the artifact to this dispatch, but the
+    check is cheap insurance against a mislabeled or hand-copied result
+    tree: every ``job.json`` under ``out_dir`` must re-validate to a job
+    ``expand_jobs(spec)`` produces. Both sides are compared as canonical
+    ``model_dump_json`` payloads, the same serialization ``run_job`` writes.
+    """
+    expected = {
+        job.model_dump_json(by_alias=True) for job in expand_jobs(spec)
+    }
+    for job_json in sorted(out_dir.glob("*/job.json")):
+        try:
+            payload = json.loads(job_json.read_text(encoding="utf-8"))
+            canonical = JobSpec.model_validate(payload).model_dump_json(
+                by_alias=True
+            )
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise JobSpecError(
+                f"downloaded {job_json} is not a valid job spec: {exc}"
+            ) from exc
+        if canonical not in expected:
+            raise JobSpecError(
+                f"downloaded {job_json} does not match the dispatched spec "
+                "(strategy/symbol/timeframe/params differ) — refusing to "
+                "keep results that may belong to another run"
+            )
+
+
+def _report_failed_jobs(out_dir: Path) -> None:
+    """Print the ``failed_jobs`` entries of a downloaded ``summary.json``."""
+    try:
+        payload = json.loads(
+            (out_dir / "summary.json").read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return
+    for entry in payload.get("failed_jobs") or []:
+        print(
+            f"failed job: {entry.get('strategy')} {entry.get('symbol')} "
+            f"{entry.get('timeframe')}: {entry.get('error')}",
+            file=sys.stderr,
+        )
 
 
 def _default_out(spec_input: str) -> Path:
@@ -272,14 +329,28 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     out_dir = args.out if args.out is not None else _default_out(args.spec)
+    correlation_id = secrets.token_hex(8)
     try:
-        before = _run_ids(args.ref, args.repo)
-        _dispatch(dispatch_input, args.ref, args.repo)
-        print(f"dispatched {WORKFLOW} on {args.ref}")
-        run_id = _wait_for_run(before, args.ref, args.repo)
+        _dispatch(dispatch_input, args.ref, args.repo, correlation_id)
+        print(f"dispatched {WORKFLOW} on {args.ref} (correlation {correlation_id})")
+        run_id = _wait_for_run(correlation_id, args.ref, args.repo)
         print(f"run {run_id} started; watching")
-        _watch(run_id, args.repo)
     except (subprocess.CalledProcessError, OSError) as exc:
+        print(f"error: dispatch/run lookup failed: {exc}", file=sys.stderr)
+        return 1
+
+    watch_failed = False
+    try:
+        _watch(run_id, args.repo)
+    except subprocess.CalledProcessError:
+        # The workflow uploads its artifact with `if: always()`, so a failed
+        # run still has a partial tree worth downloading before exiting 1.
+        watch_failed = True
+        print(
+            f"run {run_id} did not succeed; downloading its partial results",
+            file=sys.stderr,
+        )
+    except OSError as exc:
         print(f"error: dispatch/watch failed: {exc}", file=sys.stderr)
         return 1
 
@@ -287,6 +358,23 @@ def main(argv: list[str] | None = None) -> int:
         _download(run_id, out_dir, args.repo)
     except (subprocess.CalledProcessError, JobSpecError, OSError) as exc:
         print(f"error: result download failed: {exc}", file=sys.stderr)
+        return 1
+
+    verify_error: JobSpecError | None = None
+    try:
+        _verify_downloaded_jobs(out_dir, spec)
+    except JobSpecError as exc:
+        verify_error = exc
+
+    if watch_failed or verify_error is not None:
+        _report_failed_jobs(out_dir)
+        if verify_error is not None:
+            print(f"error: {verify_error}", file=sys.stderr)
+        if watch_failed:
+            print(
+                f"error: run {run_id} failed; partial results are in {out_dir}",
+                file=sys.stderr,
+            )
         return 1
     print(f"results downloaded to {out_dir}")
     return 0

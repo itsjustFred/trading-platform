@@ -331,10 +331,22 @@ the path must stay inside the checkout, and an inline spec is written to
    sync cannot weaken it.
 3. Runs `python -m runner.job run --spec <spec> --out backtest-results
    --data-dir <synced root>`.
-4. Uploads `backtest-results` (the job directories plus `summary.json`) as
-   the `backtest-job-results` artifact, `if: always()` so a failed job set
-   still yields its `failed_jobs` summary. OHLCV data, secrets and env are
-   never uploaded — the repository is public.
+4. Strips the per-bar `indicators` series from every `result.json`
+   (`scripts/ci/sanitize_backtest_results.py`) — those are one value per
+   bar derived from the OHLCV frame, and the artifact is public.
+5. Uploads `backtest-results` as the `backtest-job-results` artifact,
+   `if: always()` so a failed job set still yields its `failed_jobs`
+   summary. OHLCV data, secrets and env are never uploaded — the
+   repository is public.
+
+**Artifact contents.** Each job directory carries `trades.parquet`,
+`stats.json`, `job.json` and `result.json`; the output root carries
+`summary.json`. `result.json` is the full `BacktestResult` *minus* the
+`indicators` list: trades, stats, meta, drawings and the equity curve are
+kept, the per-bar indicator series (SMA overlays and friends, computed
+from the synced OHLCV) are not. That is deliberately stricter than a raw
+local `run_job` output and matches the parity workflow's policy of never
+publishing per-bar price-derived series.
 
 **Runner selection** follows the maintainer decision on #556: hosted
 runners for now, self-hosted later. The job runs on
@@ -346,10 +358,16 @@ then.
 
 **Dispatching from a checkout** — `scripts/dispatch_backtest_job.py`
 validates the spec locally first (a spec that would fail on the runner
-fails here for free), then runs `gh workflow run`, waits for the new run,
-watches it and downloads the artifact into the same layout `run_job`
-writes locally (`<DATA_DIR>/backtest_jobs/<spec-name>` by default, or
-`--out DIR`):
+fails here for free), then runs `gh workflow run` with a random
+`correlation_id`, waits for the run whose `run-name` carries that id —
+never "the newest unseen run", so a concurrent dispatch of the same
+workflow cannot be mistaken for ours — watches it and downloads the
+artifact into the same layout `run_job` writes locally
+(`<DATA_DIR>/backtest_jobs/<spec-name>` by default, or `--out DIR`). A
+failed run still uploads its partial tree (`if: always()`), so the script
+downloads it, prints the `failed_jobs` summary and exits non-zero; every
+downloaded `job.json` is checked against the dispatched spec and a
+mismatch fails loudly.
 
 ```bash
 python -m scripts.dispatch_backtest_job --spec specs/my_job.yaml

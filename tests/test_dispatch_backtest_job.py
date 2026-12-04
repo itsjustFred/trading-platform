@@ -1,9 +1,9 @@
 """Tests for ``scripts/dispatch_backtest_job.py`` — the Actions dispatch helper (#556).
 
 ``gh`` is fully mocked: no test dispatches a real workflow run. The fake
-records argv and simulates the run appearing in ``gh run list`` only after
-``gh workflow run`` was called, so the before/after run-id matching is
-exercised for real.
+records argv and answers ``gh run list`` with display titles, so the
+correlation-id run matching is exercised for real — including a decoy run
+dispatched by someone else in the same window.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from runner.job import JobSpec, expand_jobs
 from scripts import dispatch_backtest_job as dj
 
 _VALID_SPEC = {
@@ -29,25 +30,73 @@ _VALID_SPEC = {
     "fills": "bid_ask",
 }
 
+
+def _job_json_payload() -> str:
+    """The ``job.json`` a real run writes for the single expanded job."""
+    spec = JobSpec.model_validate(_VALID_SPEC)
+    job = expand_jobs(spec)[0]
+    return job.model_dump_json(by_alias=True)
+
+
 _ARTIFACT_FILES = {
     "summary.json": '{"run_status": "completed"}\n',
     "gold_momentum__EURUSD__H1__abcdef/stats.json": "{}\n",
     "gold_momentum__EURUSD__H1__abcdef/trades.parquet": "PAR1",
+    "gold_momentum__EURUSD__H1__abcdef/job.json": _job_json_payload(),
+}
+
+_FAILED_ARTIFACT_FILES = {
+    "summary.json": json.dumps(
+        {
+            "run_status": "failed",
+            "jobs": [],
+            "failed_jobs": [
+                {
+                    "status": "failed",
+                    "strategy": "gold_momentum",
+                    "symbol": "EURUSD",
+                    "timeframe": "H1",
+                    "engine": "platform",
+                    "fills": "bid_ask",
+                    "params": {"lookback": 20},
+                    "error": "RuntimeError: boom",
+                }
+            ],
+        }
+    )
+    + "\n",
 }
 
 
 class FakeGh:
     """Stands in for ``dispatch_backtest_job._gh``; records every call."""
 
-    def __init__(self, *, artifact_files=None, watch_fails=False, new_run=True):
+    def __init__(
+        self,
+        *,
+        artifact_files=None,
+        watch_fails=False,
+        new_run=True,
+        decoy_run=True,
+    ):
         self.calls: list[list[str]] = []
         self.dispatched = False
         self.run_id = 424242
+        self.decoy_run_id = 777777
         self.artifact_files = (
             dict(_ARTIFACT_FILES) if artifact_files is None else artifact_files
         )
         self.watch_fails = watch_fails
         self.new_run = new_run
+        self.decoy_run = decoy_run
+
+    def _correlation_id(self) -> str:
+        for call in reversed(self.calls):
+            if call[:2] == ["workflow", "run"]:
+                for arg in call:
+                    if arg.startswith("correlation_id="):
+                        return arg.split("=", 1)[1]
+        return ""
 
     def __call__(self, args: list[str]) -> str:
         self.calls.append(list(args))
@@ -56,10 +105,24 @@ class FakeGh:
             self.dispatched = True
             return ""
         if head == ["run", "list"]:
-            ids = [1000]
+            # gh returns newest first: the decoy (someone else's concurrent
+            # dispatch) is newer than ours, so a "max new id" strategy
+            # would pick it.
+            entries = []
+            if self.dispatched and self.decoy_run:
+                entries.append(
+                    {
+                        "databaseId": self.decoy_run_id,
+                        "displayTitle": "backtest-job [dec0deced00dec0d]",
+                    }
+                )
             if self.dispatched and self.new_run:
-                ids.append(self.run_id)
-            return json.dumps([{"databaseId": i} for i in ids])
+                cid = self._correlation_id()
+                entries.append(
+                    {"databaseId": self.run_id, "displayTitle": f"backtest-job [{cid}]"}
+                )
+            entries.append({"databaseId": 1000, "displayTitle": "backtest-job"})
+            return json.dumps(entries)
         if head == ["run", "watch"]:
             if self.watch_fails:
                 raise subprocess.CalledProcessError(1, ["gh", *args])
@@ -120,9 +183,16 @@ def test_dispatch_sends_spec_contents_and_downloads(tmp_path, fake_gh, capsys) -
     spec_arg = argv[argv.index("-f") + 1]
     assert spec_arg.startswith("spec=")
     assert json.loads(spec_arg[len("spec="):])["strategy"] == "gold_momentum"
+    # The correlation id is dispatched alongside the spec so the workflow's
+    # run-name can carry it back.
+    cid_arg = argv[argv.index("-f", argv.index("-f") + 1) + 1]
+    assert cid_arg.startswith("correlation_id=")
+    assert len(cid_arg.split("=", 1)[1]) >= 8
     assert "-R" in argv
     assert "o/r" in argv
 
+    # The run matched by correlation id is ours (424242), not the newer
+    # decoy run (777777) `gh run list` returns first.
     watch = fake.calls_matching("run", "watch")
     assert watch
     assert watch[0][2] == str(fake.run_id)
@@ -152,21 +222,57 @@ def test_file_spec_is_read_and_sent_inline(tmp_path, fake_gh, monkeypatch) -> No
     assert yaml.safe_load(payload)["strategy"] == "gold_momentum"
 
 
-def test_run_list_before_dispatch_primes_the_id_set(tmp_path, fake_gh) -> None:
+def test_run_list_queries_display_titles(tmp_path, fake_gh) -> None:
     fake = fake_gh()
     dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
     lists = fake.calls_matching("run", "list")
-    # One listing before dispatch, at least one after.
-    assert len(lists) >= 2
+    assert lists
+    assert "databaseId,displayTitle" in lists[0]
 
 
-def test_failed_run_returns_1_and_skips_download(tmp_path, fake_gh, capsys) -> None:
-    fake = fake_gh(watch_fails=True)
+def test_failed_run_downloads_partial_results_then_returns_1(
+    tmp_path, fake_gh, capsys
+) -> None:
+    fake = fake_gh(watch_fails=True, artifact_files=dict(_FAILED_ARTIFACT_FILES))
     out = tmp_path / "out"
     rc = dj.main(["--spec", _spec_json(), "--out", str(out)])
     assert rc == 1
-    assert fake.calls_matching("run", "download") == []
-    assert "dispatch/watch failed" in capsys.readouterr().err
+    # The workflow uploads with if: always(), so the partial tree — including
+    # the failed_jobs summary — must still be fetched before exiting.
+    assert fake.calls_matching("run", "download")
+    assert (out / "summary.json").is_file()
+    captured = capsys.readouterr()
+    assert "failed job" in captured.err
+    assert "gold_momentum" in captured.err
+    assert "RuntimeError: boom" in captured.err
+    assert "partial results" in captured.err
+
+
+def test_failed_run_without_artifact_still_returns_1(tmp_path, fake_gh, capsys) -> None:
+    # watch fails AND the artifact is gone (run died before upload): the
+    # download error is reported and the exit stays non-zero.
+    fake_gh(watch_fails=True, artifact_files={"unrelated.txt": "x"})
+    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    assert rc == 1
+    assert "download failed" in capsys.readouterr().err
+
+
+def test_downloaded_job_json_must_match_dispatched_spec(tmp_path, fake_gh, capsys) -> None:
+    # A run that is not ours (or a stale artifact) shows up as a job.json
+    # whose canonical payload is not in expand_jobs(spec).
+    foreign_job = dict(_VALID_SPEC)
+    foreign_job["strategy"] = "other_strategy"
+    foreign_spec = JobSpec.model_validate(foreign_job)
+    foreign_job_json = expand_jobs(foreign_spec)[0].model_dump_json(by_alias=True)
+    fake_gh(
+        artifact_files={
+            "summary.json": '{"run_status": "completed"}\n',
+            "other_strategy__EURUSD__H1__abcdef/job.json": foreign_job_json,
+        }
+    )
+    rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
+    assert rc == 1
+    assert "does not match the dispatched spec" in capsys.readouterr().err
 
 
 def test_missing_artifact_summary_is_an_error(tmp_path, fake_gh, capsys) -> None:
@@ -193,13 +299,13 @@ def test_artifact_with_top_level_dir_still_resolves(tmp_path, fake_gh) -> None:
 
 
 def test_run_never_appearing_times_out(tmp_path, fake_gh, monkeypatch, capsys) -> None:
-    fake = fake_gh(new_run=False)
+    fake = fake_gh(new_run=False, decoy_run=True)
     monkeypatch.setattr(dj, "_RUN_APPEAR_POLLS", 3)
     monkeypatch.setattr(dj, "_RUN_APPEAR_INTERVAL", 0.0)
     rc = dj.main(["--spec", _spec_json(), "--out", str(tmp_path / "out")])
     assert rc == 1
     assert fake.calls_matching("run", "watch") == []
-    assert "dispatch/watch failed" in capsys.readouterr().err
+    assert "dispatch/run lookup failed" in capsys.readouterr().err
 
 
 def test_find_result_root_layouts(tmp_path) -> None:

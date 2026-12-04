@@ -182,3 +182,67 @@ def test_cli_plan_invalid_spec_exits_1(capsys) -> None:
     rc = bj.main(["plan", "--input", "not: [a, mapping"])
     assert rc == 1
     assert "error:" in capsys.readouterr().err
+
+
+def _spec_json_with_source(source: str) -> str:
+    payload = dict(_VALID_SPEC)
+    payload["data"] = {"source": source, "manifest_sha": "a" * 64}
+    return json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Shell metacharacters: the plan's source= line feeds a composite
+        # action's run: block, so anything outside the store's component
+        # rule must be refused before it reaches GITHUB_OUTPUT.
+        'dukascopy"; echo PWNED',
+        "dukascopy'$(id)'",
+        "dukascopy`id`",
+        # A newline would inject an extra GITHUB_OUTPUT key.
+        "dukascopy\nspec=/etc/passwd",
+        "dukascopy\r\njobs=0",
+        "not a source",
+        "",
+    ],
+)
+def test_cli_plan_github_output_rejects_unsafe_source(
+    source, tmp_path, capsys
+) -> None:
+    rc = bj.main(
+        [
+            "plan",
+            "--input",
+            _spec_json_with_source(source),
+            "--spec-out",
+            str(tmp_path / "s.yaml"),
+            "--github-output",
+        ]
+    )
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "source=" not in out
+
+
+def test_fetch_plan_normalizes_source_to_store_spelling() -> None:
+    spec, _ = bj.resolve_spec_input(_spec_json_with_source("Dukascopy"))
+    assert bj.fetch_plan(spec, Path("s.yaml"))["source"] == "dukascopy"
+
+
+def test_github_output_refuses_newline_in_any_value(tmp_path, monkeypatch, capsys) -> None:
+    # Every value written to GITHUB_OUTPUT must be single-line: a newline in
+    # any of them (here the materialized spec path) is an output injection.
+    monkeypatch.chdir(tmp_path)
+    weird = tmp_path / "job\nspec.yaml"
+    rc = bj.main(
+        [
+            "plan",
+            "--input",
+            json.dumps(_VALID_SPEC),
+            "--spec-out",
+            str(weird),
+            "--github-output",
+        ]
+    )
+    assert rc == 1
+    assert "spec=" not in capsys.readouterr().out

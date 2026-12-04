@@ -53,6 +53,7 @@ from runner.job import (  # noqa: E402
     expand_jobs,
     load_spec,
 )
+from shared import ohlcv_store  # noqa: E402
 
 #: Suffixes ``load_spec`` accepts; a dispatch input naming one of these and
 #: an existing file is treated as a committed spec path, anything else is
@@ -168,12 +169,25 @@ def fetch_plan(spec: JobSpec, spec_path: Path) -> dict[str, Any]:
     deduplicated by ``JobSpec`` validation) — the full cartesian product is
     what ``expand_jobs`` would fetch per job anyway. ``timeframes`` stay in
     platform spelling, which ``fetch-ohlcv`` accepts directly.
+
+    ``source`` is normalized through ``ohlcv_store.source_name`` — the same
+    component rule every store path applies — so a spec value that is not a
+    valid source name (shell metacharacters, whitespace, newlines) fails
+    here, before it can reach ``$GITHUB_OUTPUT`` and the fetch step that
+    holds the R2 credentials.
     """
+    try:
+        source = ohlcv_store.source_name(spec.data.source)
+    except ValueError as exc:
+        raise JobSpecError(
+            f"data.source {spec.data.source!r} is not a valid OHLCV source "
+            f"name: {exc}"
+        ) from exc
     return {
         "spec": str(spec_path),
         "symbols": list(spec.symbols),
         "timeframes": list(spec.timeframes),
-        "source": spec.data.source,
+        "source": source,
         "jobs": len(expand_jobs(spec)),
     }
 
@@ -206,23 +220,44 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _github_output_lines(plan: dict[str, Any]) -> list[str]:
+    """The ``key=value`` lines for ``--github-output``, newline-checked.
+
+    Every value must be single-line: a ``\\n`` or ``\\r`` inside one would
+    inject an extra ``$GITHUB_OUTPUT`` key (or split the value), so any
+    offender fails the plan instead of reaching the workflow.
+    """
+    lines = [
+        f"spec={plan['spec']}",
+        f"symbols={' '.join(plan['symbols'])}",
+        f"timeframes={' '.join(plan['timeframes'])}",
+        f"source={plan['source']}",
+        f"jobs={plan['jobs']}",
+    ]
+    for line in lines:
+        key, _, value = line.partition("=")
+        if "\n" in value or "\r" in value:
+            raise JobSpecError(
+                f"fetch plan value for {key} contains a newline; refusing "
+                "to write it to GITHUB_OUTPUT"
+            )
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "plan":
         try:
             spec, path = materialize_spec_input(args.input, args.spec_out)
+            plan = fetch_plan(spec, path)
+            if args.github_output:
+                for line in _github_output_lines(plan):
+                    print(line)
+            else:
+                print(json.dumps(plan, indent=2, sort_keys=True))
         except JobSpecError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        plan = fetch_plan(spec, path)
-        if args.github_output:
-            print(f"spec={plan['spec']}")
-            print(f"symbols={' '.join(plan['symbols'])}")
-            print(f"timeframes={' '.join(plan['timeframes'])}")
-            print(f"source={plan['source']}")
-            print(f"jobs={plan['jobs']}")
-        else:
-            print(json.dumps(plan, indent=2, sort_keys=True))
         return 0
     return 2  # pragma: no cover - argparse guarantees a command
 

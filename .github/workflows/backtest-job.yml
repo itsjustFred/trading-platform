@@ -14,8 +14,17 @@ name: backtest-job
 # the tp-ohlcv R2 mirror, same secrets/environment as the parity workflows.
 #
 # Results upload as the `backtest-job-results` artifact: the run_job output
-# contract (job dirs + summary.json). OHLCV data, secrets and env are NEVER
-# uploaded — the repository is public.
+# contract (job dirs + summary.json) minus the per-bar indicator series —
+# `result.json` keeps trades, stats, meta, the equity curve and drawings,
+# but the `indicators` list (one value per bar, derived from OHLCV) is
+# stripped by scripts/ci/sanitize_backtest_results.py before upload, the
+# same policy the parity workflow applies. OHLCV data, secrets and env are
+# NEVER uploaded — the repository is public.
+#
+# `correlation_id` is stamped into `run-name` so
+# scripts/dispatch_backtest_job.py can find ITS run in `gh run list`
+# instead of guessing at "the newest unseen run" — a concurrent dispatch
+# of this workflow cannot be mistaken for ours.
 
 on:
   workflow_dispatch:
@@ -26,6 +35,17 @@ on:
           (e.g. specs/my_job.yaml).
         required: true
         type: string
+      correlation_id:
+        description: >-
+          Optional correlation token; dispatch_backtest_job.py sets it and
+          finds its run by the run-name it produces.
+        required: false
+        type: string
+        default: ""
+
+run-name: >-
+  backtest-job${{ inputs.correlation_id != '' &&
+  format(' [{0}]', inputs.correlation_id) || '' }}
 
 permissions:
   contents: read
@@ -90,6 +110,15 @@ jobs:
             --spec "$SPEC_PATH" \
             --out backtest-results \
             --data-dir "$DATA_ROOT"
+
+      - name: Strip per-bar series from results
+        # always(): a failed job set still uploads its partial tree, and the
+        # public artifact must never carry per-bar indicator series derived
+        # from OHLCV — strip them from every result.json first.
+        if: always()
+        run: >-
+          uv run --no-sync --no-build python -m
+          scripts.ci.sanitize_backtest_results backtest-results
 
       - name: Upload job results
         # always(): run_jobs still writes summary.json (with failed_jobs)
