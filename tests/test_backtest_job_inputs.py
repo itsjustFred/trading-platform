@@ -216,8 +216,12 @@ def _spec_json_with_source(source: str) -> str:
     ],
 )
 def test_cli_plan_github_output_rejects_unsafe_source(
-    source, tmp_path, capsys
+    source, tmp_path, monkeypatch, capsys
 ) -> None:
+    # chdir matters: --spec-out must resolve INSIDE the working directory or
+    # _check_within_workdir rejects the call before fetch_plan ever sees the
+    # source — the unsafe-source cases would pass for the wrong reason.
+    monkeypatch.chdir(tmp_path)
     rc = bj.main(
         [
             "plan",
@@ -231,6 +235,28 @@ def test_cli_plan_github_output_rejects_unsafe_source(
     assert rc == 1
     out = capsys.readouterr().out
     assert "source=" not in out
+
+
+def test_cli_plan_github_output_accepts_valid_source(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    # Positive control for the unsafe-source cases: with chdir applied, a
+    # valid source must actually reach the plan and emit source=dukascopy —
+    # proving the rejections above come from the source check, not an
+    # earlier --spec-out containment failure.
+    monkeypatch.chdir(tmp_path)
+    rc = bj.main(
+        [
+            "plan",
+            "--input",
+            _spec_json_with_source("dukascopy"),
+            "--spec-out",
+            str(tmp_path / "s.yaml"),
+            "--github-output",
+        ]
+    )
+    assert rc == 0
+    assert "source=dukascopy" in capsys.readouterr().out
 
 
 def test_fetch_plan_normalizes_source_to_store_spelling() -> None:
