@@ -392,8 +392,12 @@ clean-up.
   immediately after the cancels, while an accepted cancel stays listed as `new` for ~0.5-1.0 s
   on paper - every bracket flatten was refused and a stop restored instead. That fails closed
   (the position keeps a stop), but a STOPPED deployment or a kill-switch FLATTEN could not
-  flatten Alpaca. Fixed by the bounded verify re-read (#569); the flatten still needs
-  re-verification on paper after that fix.
+  flatten Alpaca. Fixed by the bounded verify re-read (#569). Re-verified on paper on
+  2026-12-04 (#322): the cancels and the verify re-read cleared on both runs and the symbol was
+  flat with no orders 3 s later, but `close_all_positions()` still reported
+  `refused ['SPY']` because its post-close position read ran before the market close filled -
+  fixed by the same bounded re-read on the position listing (#591). One more paper run after
+  that fix closes #322.
 - `PATCH /v2/orders/{id}` on the `held` stop leg is accepted: the response is a new order id,
   `held`, with the new `stop_price`; the parent's `legs` then show the new stop and the unchanged
   take-profit leg. Through the adapter the stop moved 11.35 -> 11.52 with the take profit intact.
