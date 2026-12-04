@@ -446,3 +446,239 @@ def test_frozen_engine_refuses_a_loss_breaker_rule_set():
     )
     with pytest.raises(ValueError, match="does not apply backtest rules"):
         build_backtest_config(request, engine=LeanAdapter())
+
+
+# ─── Hardening: equity recovery, flatten's cancelled orders, aggregation ────
+
+
+def test_unusable_equity_clears_on_the_next_usable_bar():
+    # Live's entry gate fails closed on an unusable equity read and clears
+    # on the next usable poll; the backtest must not latch the failure
+    # forever (a permanently refused run would be a silent stop).
+    closes = [100.0] * 3 + [-300.0] * 2 + [100.0] * 6
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        for i in (0, 4, 6):
+            out.loc[i, "entries"] = True
+        return out
+
+    result = _engine(
+        rules={"loss_breaker": {"daily_loss_fraction": 0.05}}
+    ).run(_frame(closes), strategy_fn)
+    # Bar 0 trades; bar 4 is refused (the bar-3/4 equity is unusable);
+    # bar 6 trades again once a usable bar has been observed.
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 0
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 1
+    assert len(result.trades) == 2
+
+
+def test_flatten_drops_resting_entry_orders():
+    # A flatten that left a working stop entry would re-open the exposure
+    # the prop-firm rule just removed: every pending entry order is dropped
+    # and counted, and the order never fills later in the run.
+    closes = DECLINE_TO_90
+    highs = [c + 0.2 for c in closes]
+    lows = [c - 0.2 for c in closes]
+
+    def strategy_fn(df: pd.DataFrame, params: dict):
+        out = pd.DataFrame(index=df.index)
+        out["entries"] = False
+        out["exits"] = False
+        out["direction"] = "LONG"
+        # Three market entries build the losing position that trips the
+        # breaker; the stop entry below rests long before the trip bar.
+        for i in (0, 1, 2):
+            out.loc[i, "entries"] = True
+        out.loc[3, "entries"] = True
+        out.loc[3, "entry_order_type"] = "stop"
+        out.loc[3, "entry_price"] = 105.0
+        out["entry_order_type"] = out["entry_order_type"].astype(object)
+        out["entry_price"] = pd.to_numeric(out["entry_price"], errors="coerce")
+        return out
+
+    result = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "flatten_on_trip": True,
+            }
+        }
+    ).run(_frame(closes, highs=highs, lows=lows), strategy_fn)
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    # Every open position closed at the trip bar's close by the flatten.
+    assert len(result.trades) == 3
+    assert all(t.exits[-1].reason == "loss_breaker" for t in result.trades)
+    # The resting stop was dropped, not filled: it cannot open a position
+    # after the flatten.
+    assert result.stats["pending_entry_orders"]["cancelled"] == 1
+    assert not [
+        t
+        for t in result.trades
+        if (t.meta.get("entry_fill") or {}).get("order_type") == "stop"
+    ]
+
+
+_TWO_SYMBOL_ENTRY_STRATEGY = '''
+import pandas as pd
+
+def generate_signals(df, params):
+    out = pd.DataFrame(index=df.index)
+    out["entries"] = False
+    out["exits"] = False
+    out["direction"] = "LONG"
+    # Three entries build the trip; one more lands inside the latch and must
+    # be refused by every symbol's engine.
+    for i in (0, 1, 2, 3, 20):
+        out.loc[i, "entries"] = True
+    return out
+'''
+
+
+def test_multi_symbol_run_sums_loss_breaker_counters(tmp_path):
+    # The per-symbol engines each run their own series; the run reports the
+    # summed trips/refusals once, like the broker-volume counters. A summed
+    # counter of zero on a run that tripped both symbols would read as a
+    # clean run.
+    from runner.engines.native_adapter import NativeAdapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    stamps = pd.date_range("2024-01-01", periods=len(DECLINE_TO_90), freq="h", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "timestamp": stamps,
+            "open": list(DECLINE_TO_90),
+            "high": [c + 0.2 for c in DECLINE_TO_90],
+            "low": [c - 0.2 for c in DECLINE_TO_90],
+            "close": list(DECLINE_TO_90),
+            "volume": [1000.0] * len(DECLINE_TO_90),
+        }
+    )
+    for symbol in ("AAA", "BBB"):
+        ohlcv_store.write_frame(
+            tmp_path, "test_source", symbol, "1h", frame, asset_class="forex"
+        )
+    strategy_path = tmp_path / "two_symbol_decline.py"
+    strategy_path.write_text(_TWO_SYMBOL_ENTRY_STRATEGY)
+
+    config = make_backtest_config(
+        strategy_name="two_symbol_decline",
+        symbols=["AAA", "BBB"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        max_leverage=10.0,
+        parameters={"fees": "zero", "slippage": "none"},
+        # Only the daily leg trips: the equity ends 20 % under the open, so a
+        # default 20 % drawdown limit would latch both kinds on the same
+        # observation and halve what this test says about aggregation.
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "max_drawdown_fraction": 0.50,
+            }
+        },
+        data_dir=str(tmp_path),
+    )
+    result = NativeAdapter().run(config, str(strategy_path))
+    # The same scenario single-symbol: each symbol's engine must report the
+    # same counters the run sums.
+    single = _engine(
+        rules={
+            "loss_breaker": {
+                "daily_loss_fraction": 0.05,
+                "max_drawdown_fraction": 0.50,
+            }
+        }
+    )
+    single_result = single.run(
+        _frame(DECLINE_TO_90), _strategy({0, 1, 2, 3, 20})
+    )
+    assert single_result.stats[LOSS_BREAKER_TRIPS_KEY] == 1
+    assert result.stats[LOSS_BREAKER_TRIPS_KEY] == 2 * single_result.stats[
+        LOSS_BREAKER_TRIPS_KEY
+    ]
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] == 2 * single_result.stats[
+        LOSS_BREAKER_REFUSED_ENTRIES_KEY
+    ]
+    assert result.stats[LOSS_BREAKER_REFUSED_ENTRIES_KEY] > 0
+    limits = result.meta.data["rules"]["loss_breaker"]
+    assert set(limits) == {"AAA", "BBB"}
+
+
+def test_adapter_refuses_a_ruled_run_whose_engine_did_not_publish_counters(
+    tmp_path, monkeypatch
+):
+    # A run whose engines silently skipped the breaker must not be reported
+    # as rule-clean: the adapter refuses to publish a zeroed counter.
+    from types import SimpleNamespace
+
+    import runner.engines.native_adapter as native_adapter
+    from shared import ohlcv_store
+    from tests.builders import make_backtest_config
+
+    frame_stamps = pd.date_range("2024-01-01", periods=40, freq="h", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "timestamp": frame_stamps,
+            "open": [100.0] * 40,
+            "high": [100.2] * 40,
+            "low": [99.8] * 40,
+            "close": [100.0] * 40,
+            "volume": [1000.0] * 40,
+        }
+    )
+    ohlcv_store.write_frame(
+        tmp_path, "test_source", "AAA", "1h", frame, asset_class="forex"
+    )
+    strategy_path = tmp_path / "one_symbol_entry.py"
+    strategy_path.write_text(_TWO_SYMBOL_ENTRY_STRATEGY)
+
+    class _StubEngine:
+        def __init__(self, *args, **kwargs):
+            self.slippage_model = SimpleNamespace(describe=lambda: {})
+
+        def run(self, data, strategy_fn):
+            # ``meta`` publishes the rule, ``stats`` does not: the adapter's
+            # ruled-run guard must catch the missing counters.
+            return SimpleNamespace(
+                stats={"total_trades": 0},
+                meta=SimpleNamespace(
+                    data={
+                        "rules": {
+                            "loss_breaker": {
+                                "AAA": {
+                                    "enabled": True,
+                                    "daily_loss_fraction": 0.05,
+                                    "max_drawdown_fraction": 0.20,
+                                    "flatten_on_trip": False,
+                                }
+                            }
+                        }
+                    }
+                ),
+                trades=[],
+                drawings=[],
+            )
+
+    monkeypatch.setattr(native_adapter, "TradeEngine", _StubEngine)
+    config = make_backtest_config(
+        strategy_name="one_symbol_entry",
+        symbols=["AAA"],
+        timeframe="1h",
+        start_date="2024-01-01",
+        end_date="2024-01-03",
+        initial_capital=100_000.0,
+        risk_per_trade_pct=0.01,
+        parameters={"fees": "zero", "slippage": "none"},
+        rules={"loss_breaker": {"daily_loss_fraction": 0.20}},
+        data_dir=str(tmp_path),
+    )
+    with pytest.raises(RuntimeError, match="loss_breaker"):
+        native_adapter.NativeAdapter().run(config, str(strategy_path))
