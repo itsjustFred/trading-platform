@@ -2111,11 +2111,16 @@ def test_reconcile_once_forgets_an_account_that_left(
     manager._position_pending_reads[ACCOUNT_ID] = set()
     manager._pending_reads["gone-net"] = set()
     manager._position_pending_reads["gone-position"] = set()
+    manager._position_finding_signatures["gone-alerts"] = "[]"
 
     _reconcile(manager, [], {})
 
     assert manager._pending_reads == {}
     assert manager._position_pending_reads == {}
+    # The dedupe memory goes too: a recreated deployment on the same account id
+    # must not inherit a remembered finding set, or its first drifted pass
+    # would read as "unchanged" and never raise the ERROR alert.
+    assert manager._position_finding_signatures == {}
 
     async def prune_with_a_read_still_running() -> None:
         still_running: set[asyncio.Task] = {
@@ -2553,6 +2558,55 @@ def test_a_hung_resolver_read_never_makes_the_net_pass_unreadable(
         "position_attribution_unreadable",
         "position_without_ledger_lot",
     }
+
+
+def test_a_hung_account_type_read_cannot_stall_the_loop(
+    isolated_db, tmp_path, caplog, monkeypatch
+) -> None:
+    """``account_type()`` is a broker read: bounded by its own timeout and
+    tracked, so a hang there skips the per-position check (fail closed) instead
+    of never returning from ``reconcile_account`` and stalling every later
+    account's pass behind it."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    class _HangingAccountType(FakeHedgedAdapter):
+        async def account_type(self) -> str | None:
+            await asyncio.sleep(1.0)
+            return "hedged"
+
+    deployment = _deployment()
+    adapter = _HangingAccountType(
+        positions=[_position_row(101, 10.0)], orders=[], stops_supported=False
+    )
+    manager = _manager(tmp_path, [])
+
+    import live_runner.broker_reconciliation as broker_reconciliation_module
+
+    monkeypatch.setattr(
+        broker_reconciliation_module, "BROKER_READ_TIMEOUT_SECONDS", 0.05
+    )
+
+    with caplog.at_level("WARNING"):
+        report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    # The pass completed: the account type read as unreadable, the
+    # per-position check is skipped with the account_type alert, and the
+    # net-per-symbol check ran as usual.
+    assert report.findings == ()
+    assert report.position_findings == ()
+    assert report.ok is True
+    assert any(
+        getattr(record, "data", {}).get("alert")
+        == "broker_reconciliation_account_type_unreadable"
+        for record in caplog.records
+    )
+
+    # Let the orphaned read finish so the loop closes cleanly.
+    asyncio.run(asyncio.sleep(1.1))
 
 
 def test_hedged_adapter_without_the_resolver_stays_per_symbol_only(

@@ -1165,7 +1165,15 @@ class BrokerReconciliationManager:
         if not snapshot.readable:
             return []
         try:
-            account_type = await adapter.account_type()
+            # A broker read like any other: bounded by its own timeout and
+            # tracked in the report-only phase's in-flight set. An unshielded
+            # hang here would not just skip the per-position check, it would
+            # never return from ``reconcile_account`` - and the loop catches
+            # exceptions, not a hang - so every later account's pass, streak
+            # and report would stall behind this one with no log naming it.
+            account_type = await _shielded_read(
+                adapter.account_type(), BROKER_READ_TIMEOUT_SECONDS, pending
+            )
         except Exception:  # except-kind: money-decision
             account_type = None
         if account_type is None and adapter_implements(
@@ -1255,10 +1263,17 @@ class BrokerReconciliationManager:
 
         persisted_by_signal: dict[str, set[int]] = {}
         deployments_by_position: dict[int, set[str]] = {}
+        unparseable_attribution_rows = 0
         for row in attributions:
             try:
                 attr_position_id = int(row.get("broker_position_id") or 0)
             except (TypeError, ValueError):
+                # The DB helper filters non-positive ids, so a row that fails
+                # to parse here means the ledger itself disagrees about what a
+                # fill recorded. Dropping it silently would send that lot down
+                # the resolver path instead of reading as ambiguous, so it is
+                # counted and surfaced in the pass's shape line.
+                unparseable_attribution_rows += 1
                 continue
             if attr_position_id <= 0:
                 continue
@@ -1588,6 +1603,7 @@ class BrokerReconciliationManager:
                     "account_id": account_id,
                     "open_lots": len(ordered_lots),
                     "attribution_rows": len(attributions),
+                    "attribution_rows_unparseable": unparseable_attribution_rows,
                     "resolver_lookups": resolver_lookups,
                     "claims_via_persisted_id": claims_via_persisted,
                     "claims_via_opener_resolver": claims_via_resolver,
@@ -1825,6 +1841,12 @@ class BrokerReconciliationManager:
             # re-firing every pass and training the operator to ignore the
             # alert class. A finding set that appears again after a clean pass
             # is a change, so it alerts again.
+            # The dedupe key carries only the findings' stable identity
+            # fields (kind, symbol, signal/deployment/position ids, reason).
+            # A per-pass-varying value - a broker price, a generated timestamp,
+            # a jittering float - would flip "changed" every pass and re-fire
+            # the alert at every interval, which is the fatigue this shape is
+            # here to avoid; keep such values out of the finding details.
             signature = json.dumps(
                 [finding.to_dict() for finding in position_findings],
                 sort_keys=True,
@@ -1921,6 +1943,15 @@ class BrokerReconciliationManager:
                 if a not in by_account and all(task.done() for task in reads[a])
             ]:
                 reads.pop(account_id, None)
+        for account_id in [
+            a
+            for a in self._position_finding_signatures
+            if a not in by_account
+        ]:
+            # A recreated deployment on the same account id must not inherit
+            # the remembering set: the first drifted pass of a fresh account
+            # has to read as a CHANGE, or its ERROR alert would never fire.
+            self._position_finding_signatures.pop(account_id, None)
         self.write_report()
         return reports
 
