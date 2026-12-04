@@ -814,22 +814,23 @@ def size_live_signal_for_submission(
             field_name="deployment_positions",
             minimum=0,
         )
-    elif (
-        current_positions is not None
-        and limits.deployment < limits.account
-        and trusted_positions >= limits.deployment
-    ):
+    elif current_positions is not None and limits.deployment < limits.account:
         # A caller that measured the account but not this deployment's share
-        # cannot have its cake both ways, and this is exactly where it shows:
-        # the deployment cap is configured to bind and the account count has
-        # reached it. Substituting the account count would be right on a netted
-        # book and wrong on a shared hedged one, where it charges siblings' and
-        # manual positions to this deployment and refuses its entries while it
-        # holds none of its own; skipping the check would leave the configured
-        # cap silently unenforced. Neither is guessable here - the book shape is
-        # a broker read - so the omission is refused loudly instead of being
-        # resolved into one of the two wrong answers. Production always passes
-        # the count, so this can only be a caller bug.
+        # cannot have its cake both ways. Substituting the account count would
+        # be right on a netted book and wrong on a shared hedged one, where it
+        # charges siblings' and manual positions to this deployment and refuses
+        # its entries while it holds none of its own; skipping the check would
+        # leave a configured cap silently unenforced. Neither is guessable here
+        # - the book shape is a broker read - so the omission is refused loudly
+        # instead of being resolved into one of the two wrong answers.
+        #
+        # Keyed off the CAP rather than off the count, deliberately: a
+        # count-keyed branch is "unreachable" on the production path (the gate
+        # always passes both counts), and an unreachable branch is exactly the
+        # one a later edit drops. A cap-keyed one is a contract every caller of
+        # the public sizing function has to satisfy whatever the count is, so
+        # it fails loudly the day a caller forgets instead of silently skipping
+        # a configured cap.
         raise ValueError(
             "deployment_positions is required when max_deployment_positions "
             "is below max_positions: this deployment's own open-position "
@@ -2346,9 +2347,16 @@ async def _deployment_open_positions_count(
     if not others:
         return account_positions_count, ACCOUNT_COUNT_BASIS
     if not adapter_implements(adapter, BaseLiveAdapter.resolve_owned_positions):
+        # The sibling rows are named: "the book is shared" is only actionable if
+        # an operator can see which row makes it shared, and a retired or
+        # quarantined row is exactly the one nobody thinks to look at.
+        sibling_ids = ", ".join(
+            f"{row.strategy_name or row.id} ({row.id}, {row.status})"
+            for row in others
+        )
         raise DeploymentAttributionError(
             f"Account '{deployment.account_id}' is a proven hedging book shared "
-            f"by {len(others) + 1} deployments and adapter "
+            f"by {len(others) + 1} deployments ({sibling_ids}) and adapter "
             f"'{type(adapter).__name__}' cannot attribute positions to entry "
             "signals; the per-deployment position cap cannot be measured."
         )
@@ -2383,7 +2391,31 @@ async def _deployment_open_positions_count(
     # count can come out higher. Enforcing the documented "attributed <=
     # account" invariant here rather than only asserting it in a comment keeps
     # both caps measured on the account cap's own rule.
-    owned_count = min(len(resolution.owned_position_ids), account_positions_count)
+    raw_owned_count = len(resolution.owned_position_ids)
+    owned_count = min(raw_owned_count, account_positions_count)
+    if raw_owned_count > account_positions_count:
+        # The clamp is normally the zero-quantity rule, but a broker fill that
+        # lands between the account count's read and attribution's fresh read
+        # lands here too. Say so, so the cap is never measured on a number no
+        # single read supports without anyone knowing.
+        logger.warning(
+            "Per-deployment position attribution reports more owned positions "
+            "than the account count: %d attributed against %d open "
+            "(deployment %s, account %s); the count is clamped to the account "
+            "count",
+            raw_owned_count,
+            account_positions_count,
+            str(deployment.id),
+            deployment.account_id,
+            extra={
+                "data": {
+                    "deployment_id": str(deployment.id),
+                    "account_id": deployment.account_id,
+                    "attributed_positions": raw_owned_count,
+                    "account_positions": account_positions_count,
+                }
+            },
+        )
     # An unresolved position cannot be proven this deployment's, so the
     # documented rule charges it to the account cap only - which understates
     # this deployment's cap by it. That is a choice, not a rounding detail, so

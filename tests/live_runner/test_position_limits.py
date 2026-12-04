@@ -500,16 +500,6 @@ def test_omitted_deployment_count_cannot_guess_the_cap() -> None:
     being resolved into one of the two wrong answers."""
     deployment = _deployment(max_positions=5, max_deployment_positions=2)
 
-    # The account count ALONE is still enough for the account cap: omitting
-    # the deployment count is only a problem when the deployment cap binds.
-    under_both = daemon.size_live_signal_for_submission(
-        _signal(deployment),
-        deployment,
-        account_balance=100_000.0,
-        current_positions=1,
-    )
-    assert under_both.metadata["qty"] > 0
-
     signal = _signal(deployment)
     with pytest.raises(ValueError, match="deployment_positions is required"):
         daemon.size_live_signal_for_submission(
@@ -519,14 +509,22 @@ def test_omitted_deployment_count_cannot_guess_the_cap() -> None:
             current_positions=2,
         )
 
-    # A deployment cap at or above the account cap never needs the count.
+    # A deployment cap at or above the account cap never needs the count: the
+    # two caps are the same number, so the account count already measures both.
+    equal_caps = _deployment(max_positions=2, max_deployment_positions=2)
     loose = daemon.size_live_signal_for_submission(
-        _signal(_deployment(max_positions=2, max_deployment_positions=2)),
-        _deployment(max_positions=2, max_deployment_positions=2),
+        _signal(equal_caps),
+        equal_caps,
         account_balance=100_000.0,
         current_positions=1,
     )
     assert loose.metadata["qty"] > 0
+
+    # ... and neither does an account count that is not supplied at all.
+    unmeasured = daemon.size_live_signal_for_submission(
+        _signal(equal_caps), equal_caps, account_balance=100_000.0
+    )
+    assert unmeasured.metadata["qty"] > 0
 
 
 def test_slow_attribution_refuses_rather_than_stretching_the_lock(
