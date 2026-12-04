@@ -97,6 +97,7 @@ async def _cleanup(
     active_adapters: dict[str, Any] | None = None,
     scheduler: Any = None,
     coordinator: ShutdownCoordinator | None = None,
+    cleanup_timeout: float | None = PHASE_BUDGET,
 ) -> bool:
     coordinator = coordinator if coordinator is not None else _new_coordinator()
     coordinator.bind(asyncio.get_running_loop())
@@ -107,7 +108,7 @@ async def _cleanup(
         scheduler=scheduler if scheduler is not None else _RecordingScheduler(),
         shutdown=coordinator,
         drain_timeout=DRAIN_BUDGET,
-        cleanup_timeout=PHASE_BUDGET,
+        cleanup_timeout=cleanup_timeout,
     )
 
 
@@ -340,6 +341,39 @@ class TestPhaseBudgets:
         _assert_bounded_and_named(phase_log, "release_reactor", started)
         assert coordinator.reactor_release_abandoned is True
 
+    @pytest.mark.timeout(30)
+    def test_cleanup_timeout_none_uses_the_named_phase_budgets(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The production path - ``cleanup_timeout=None`` - must take the named
+        budgets from ``SHUTDOWN_PHASE_BUDGETS``, not wait forever."""
+        release = asyncio.Event()
+
+        class _HangingScheduler:
+            async def stop(self) -> None:
+                await release.wait()
+
+        async def _probe() -> tuple[bool, _RecordingAdapter]:
+            adapter = _RecordingAdapter()
+            scaled = tuple(
+                (name, PHASE_BUDGET) for name, _ in supervisor.SHUTDOWN_PHASE_BUDGETS
+            )
+            monkeypatch.setattr(supervisor, "SHUTDOWN_PHASE_BUDGETS", scaled)
+            ok = await _cleanup(
+                scheduler=_HangingScheduler(),
+                active_adapters={ACCOUNT_ID: adapter},
+                cleanup_timeout=None,
+            )
+            release.set()
+            await asyncio.sleep(0.1)
+            return ok, adapter
+
+        started = time.monotonic()
+        ok, adapter = asyncio.run(_probe())
+        assert ok is False
+        _assert_bounded_and_named(phase_log, "stop_scheduler", started)
+        assert adapter.disconnect_calls == 1, "later phases must still run"
+
 
 class TestSuperviseLoopTasks:
     def test_a_crashed_loop_propagates_and_stops_the_watch(self) -> None:
@@ -479,6 +513,26 @@ class TestLockPath:
         monkeypatch.setenv("DATABASE_URL", url)
         with pytest.raises(DatabaseFileUnresolvableError):
             supervisor.daemon_lock_path()
+
+
+class TestRunDaemonRefusal:
+    """``run_daemon`` fails closed on a ``DATABASE_URL`` naming no file."""
+
+    def test_an_unresolvable_url_refuses_before_any_lock(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The refusal is logged and the error propagates: ``daemon.main``
+        maps it to ``EXIT_CRASH`` - a misconfiguration is loud, not a guess."""
+        import live_runner.daemon as daemon
+        from shared.database import DatabaseFileUnresolvableError
+
+        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/trading")
+        with pytest.raises(DatabaseFileUnresolvableError):
+            asyncio.run(daemon.run_daemon())
+        assert any(
+            "Refusing to start" in record.getMessage()
+            for record in phase_log.records
+        ), "the refusal must reach the operator log"
 
 
 class TestEngineParity:

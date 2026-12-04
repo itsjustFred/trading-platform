@@ -519,6 +519,22 @@ def _hold_flock(path: Path):
         handle.close()
 
 
+def test_daemon_lock_path_is_the_shared_single_spelling(db_path: Path) -> None:
+    """The backup probes the same lock file the daemon takes (#313, G21).
+
+    ``db_backup.daemon_lock_path`` and ``daemon_supervisor.daemon_lock_path``
+    both resolve through ``shared.database.database_lock_path``: one formula,
+    so a rename cannot leave the restore probing a file no daemon holds.
+    """
+    from shared.database import database_lock_path
+
+    assert db_backup.daemon_lock_path(db_path) == database_lock_path(db_path)
+    resolved = db_path.resolve()
+    assert db_backup.daemon_lock_path(db_path) == resolved.with_name(
+        f"{resolved.name}.lock"
+    )
+
+
 def test_lock_probe_sees_a_held_lock(db_path: Path, tmp_path: Path) -> None:
     lock_path = db_backup.daemon_lock_path(db_path)
     held, _authoritative = db_backup.probe_single_instance_lock(lock_path)

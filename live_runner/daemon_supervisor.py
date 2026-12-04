@@ -47,7 +47,7 @@ from live_runner.shutdown import (
     release_twisted_reactor_threads_bounded,
 )
 from live_runner.signal_archive import get_signal_archive
-from shared.database import list_services, live_db_path
+from shared.database import database_lock_path, list_services, live_db_path
 from shared.logging import get_logger
 
 if TYPE_CHECKING:
@@ -67,8 +67,7 @@ def daemon_lock_path() -> Path:
     ``DatabaseFileUnresolvableError``: the daemon refuses to start rather than take a lock
     beside a database it is not trading.
     """
-    resolved = live_db_path()
-    return resolved.with_name(f"{resolved.name}.lock")
+    return database_lock_path(live_db_path())
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +100,8 @@ CLOSE_ARCHIVE_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 
 #: The ordered shutdown phases and their budgets: name -> seconds. The order
-#: is the contract - ``tests/test_shutdown_budget_contract.py`` pins it.
+#: is the contract - ``tests/test_shutdown_budget_contract.py`` pins it, and
+#: pins the values against ``WORST_CASE_SHUTDOWN_SECONDS``.
 SHUTDOWN_PHASE_BUDGETS: tuple[tuple[str, float], ...] = (
     ("cancel_loops", CANCEL_LOOPS_BUDGET_SECONDS),
     ("cancel_listeners", CANCEL_LISTENERS_BUDGET_SECONDS),
@@ -110,8 +110,6 @@ SHUTDOWN_PHASE_BUDGETS: tuple[tuple[str, float], ...] = (
     ("close_archive", CLOSE_ARCHIVE_BUDGET_SECONDS),
     ("release_reactor", RELEASE_REACTOR_BUDGET_SECONDS),
 )
-
-_PHASE_BUDGETS = dict(SHUTDOWN_PHASE_BUDGETS)
 
 
 async def bounded_phase(
@@ -254,8 +252,10 @@ async def shutdown_cleanup(
     broker mutations a shutdown lets run are ones the daemon had already started
     before the stop flag - and it lets them finish.
     """
+    # Built at call time, not import time: a test or embedder that scales the
+    # named budgets must see its values here.
     budgets = (
-        _PHASE_BUDGETS
+        dict(SHUTDOWN_PHASE_BUDGETS)
         if cleanup_timeout is None
         else {name: cleanup_timeout for name, _ in SHUTDOWN_PHASE_BUDGETS}
     )
@@ -357,8 +357,11 @@ async def shutdown_cleanup(
     # 6. (close_archive) Flush the raw-signal archive: records still queued by
     #    the just-cancelled listeners must reach disk before exit. Off the
     #    event loop: close() joins the writer thread, so it runs under the same
-    #    bounded phase as everything else. Best-effort like the daemon's own
-    #    shutdown: a failed flush is logged, never fatal to the exit code.
+    #    bounded phase as everything else. The 5 s handed to close() is the
+    #    archive's own flush deadline - deliberately tighter than the phase
+    #    budget, which stays the outer bound if the archive ignores it.
+    #    Best-effort like the daemon's own shutdown: a failed flush is logged,
+    #    never fatal to the exit code.
     async def _close_signal_archive() -> None:
         try:
             await asyncio.to_thread(get_signal_archive().close, timeout=5.0)

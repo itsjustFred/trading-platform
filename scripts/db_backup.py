@@ -309,11 +309,12 @@ def backup_db(
 def daemon_lock_path(db_path: Path) -> Path:
     """``<db>.lock`` - the path ``live_runner.daemon_supervisor.daemon_lock_path`` uses (#313).
 
-    Resolved through the real database file so a symlinked data directory and its target select
-    one lock file, matching the daemon's own resolution.
+    Delegates to ``shared.database.database_lock_path``, the one spelling of the lock's
+    name and place, so a rename cannot leave the backup probing a file no daemon holds.
     """
-    resolved = Path(db_path).resolve()
-    return resolved.with_name(f"{resolved.name}.lock")
+    from shared.database import database_lock_path
+
+    return database_lock_path(db_path)
 
 
 def _lock_exclusive_nonblocking(handle: IO[bytes]) -> None:

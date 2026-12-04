@@ -252,6 +252,20 @@ def database_file_for_url(url: str) -> Path:
     return Path(raw_file).resolve()
 
 
+def database_lock_path(db_path: Path) -> Path:
+    """``<db>.lock`` - the single-instance lock file beside a SQLite database.
+
+    The one spelling of the lock's name and place: the daemon's
+    ``live_runner.daemon_supervisor.daemon_lock_path`` and the backup tool's
+    ``scripts/db_backup.daemon_lock_path`` both resolve through here, so a
+    rename cannot leave one of them probing a file no daemon holds. The path
+    is canonicalised through ``realpath`` first: a symlink can rename as well
+    as redirect, and two spellings of one database must not be two locks.
+    """
+    resolved = Path(db_path).resolve()
+    return resolved.with_name(f"{resolved.name}.lock")
+
+
 def live_db_path() -> Path:
     """The live database file this process trades.
 
