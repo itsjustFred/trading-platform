@@ -738,13 +738,22 @@ def test_a_sandboxed_child_guards_the_real_data_dir_not_its_own_sandbox(
     assert child_roots == suite_conftest._REAL_DATA_DIRS
 
 
-def _child_real_data_dir_roots(env: dict[str, str]) -> frozenset[Path]:
-    """The ``_REAL_DATA_DIRS`` a sandboxed child ends up guarding, as root paths."""
+def _child_real_data_dir_roots(
+    env_updates: dict[str, str] | None = None,
+) -> frozenset[Path]:
+    """The ``_REAL_DATA_DIRS`` a sandboxed child ends up guarding, as root paths.
+
+    *env_updates* edits the mapping after ``sandboxed_env()`` returns - the shape
+    a test that wants to weaken (or widen) the handoff takes.
+    """
     probe = (
         "import json\n"
         "import tp_test_conftest as conftest\n"
         "print(json.dumps(sorted(str(p) for p in conftest._REAL_DATA_DIRS)))\n"
     )
+    env = sandboxed_env()
+    if env_updates:
+        env.update(env_updates)
     completed = subprocess.run(
         [sys.executable, "-c", probe],
         cwd=str(_PROJECT_ROOT),
@@ -768,9 +777,9 @@ def test_a_sandboxed_child_unions_handed_real_data_dirs_with_its_own(
     from the child's guard - the child unions the handed set with the roots it
     resolves itself."""
     decoy = tmp_path / "handed-only-root"
-    env = sandboxed_env()
-    env[suite_conftest.REAL_DATA_DIRS_ENV_VAR] = json.dumps([str(decoy)])
-    child_roots = _child_real_data_dir_roots(env)
+    child_roots = _child_real_data_dir_roots(
+        {suite_conftest.REAL_DATA_DIRS_ENV_VAR: json.dumps([str(decoy)])}
+    )
     assert decoy in child_roots
     # The child's own resolution always covers the repo data dir; a replaced
     # (rather than unioned) handoff would have dropped it.
@@ -789,7 +798,7 @@ def test_a_real_data_dir_root_containing_a_colon_survives_the_handoff(
         "_REAL_DATA_DIRS",
         frozenset({colon_root, suite_conftest.REPO_DATA_DIR}),
     )
-    child_roots = _child_real_data_dir_roots(sandboxed_env())
+    child_roots = _child_real_data_dir_roots()
     assert colon_root in child_roots
 
 
