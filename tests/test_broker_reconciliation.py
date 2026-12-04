@@ -1542,3 +1542,428 @@ def test_missing_order_state_capability_keeps_findings_untouched(tmp_path) -> No
     assert kept == findings
     assert "broker_order_state" not in kept[0].detail
     assert "expected_orders_terminal_at_broker" not in summary
+
+
+class FakeHedgedAdapter(FakeAdapter):
+    """A FakeAdapter on a proven-hedging cTrader account (#422 step 5).
+
+    ``position_targets`` maps an entry signal id to the broker position id
+    ``resolve_exit_position_target`` returns for it - the order-list opener
+    fallback the reconciler must only pay for when no persisted
+    ``broker_position_id`` answers first.
+    """
+
+    # cTrader declares no stop-amendment capability, so the reconciler never
+    # asks it for protective stops (#168).
+    supports_stop_amendment = False
+
+    def __init__(
+        self,
+        *,
+        account_type: str | None = "hedged",
+        position_targets: dict[str, int] | None = None,
+        resolve_error: Exception | None = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._account_type = account_type
+        self.position_targets = dict(position_targets or {})
+        self.resolve_error = resolve_error
+        self.resolve_calls: list[tuple[str, str]] = []
+
+    async def account_type(self) -> str | None:
+        return self._account_type
+
+    async def resolve_exit_position_target(self, symbol, entry_signal_id):
+        self.resolve_calls.append((str(symbol), str(entry_signal_id)))
+        if self.resolve_error is not None:
+            raise self.resolve_error
+        return self.position_targets.get(str(entry_signal_id))
+
+
+def _fill_position(
+    signal_id: str,
+    *,
+    broker_order_id: str,
+    qty: float,
+    position_id: int | None,
+) -> None:
+    save_live_execution(
+        LiveExecution(
+            signal_id=UUID(signal_id),
+            actual_price=100.0,
+            filled_qty=qty,
+            commission=0.0,
+            timestamp=datetime.now(timezone.utc),
+            broker_order_id=broker_order_id,
+            broker_position_id=position_id,
+        )
+    )
+
+
+def _entry_signal(
+    deployment_id: str,
+    *,
+    symbol: str = "AAPL",
+    action: str = "buy",
+    qty: float = 10.0,
+    broker_order_id: str,
+    position_id: int | None = None,
+    metadata: dict | None = None,
+) -> str:
+    signal_id, _ = save_live_signal(
+        make_live_signal(
+            id=uuid4(),
+            deployment_id=deployment_id,
+            symbol=symbol,
+            action=action,
+            theoretical_price=100.0,
+            timestamp=datetime.now(timezone.utc),
+            metadata={"broker_order_id": broker_order_id, "qty": qty, **(metadata or {})},
+        )
+    )
+    _fill_position(
+        signal_id,
+        broker_order_id=broker_order_id,
+        qty=qty,
+        position_id=position_id,
+    )
+    return signal_id
+
+
+def _second_deployment(database) -> str:
+    deployment_id = str(uuid4())
+    seed_live_deployments(database, [deployment_id], account_id=ACCOUNT_ID)
+    update_live_deployment_status(deployment_id, "ACTIVE")
+    return deployment_id
+
+
+def _position_row(position_id: int, qty: float, symbol: str = "AAPL") -> dict:
+    return {"symbol": symbol, "qty": qty, "position_id": position_id}
+
+
+def test_hedged_missing_and_extra_positions_are_findings(isolated_db, tmp_path) -> None:
+    """Net per symbol matches (+10 vs +10) but the ledger's lot points at a
+    position that is not open and the broker holds a position no ledger lot
+    claims - only the per-position pass can see the drift (#422 step 5)."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    first = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+    second = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})
+    report = second[ACCOUNT_ID]
+
+    assert report.findings == ()
+    assert report.consecutive_mismatches == 0
+    # Per-position findings alert and mark the report, but never feed the
+    # entry-halt streak on their own.
+    assert report.entries_halted_deployment_ids == ()
+    assert report.ok is False
+    kinds = {finding.kind for finding in report.position_findings}
+    assert kinds == {"position_lot_missing", "position_without_ledger_lot"}
+    missing = next(
+        f for f in report.position_findings if f.kind == "position_lot_missing"
+    )
+    assert missing.detail["deployment_id"] == DEPLOYMENT_ID
+    assert missing.detail["symbol"] == "AAPL"
+    assert missing.detail["broker_position_id"] == 999
+    extra = next(
+        f for f in report.position_findings if f.kind == "position_without_ledger_lot"
+    )
+    assert extra.detail["broker_position_id"] == 101
+    assert first[ACCOUNT_ID].position_findings == report.position_findings
+
+
+def test_hedged_cross_attribution_is_reported_per_deployment(
+    isolated_db, tmp_path
+) -> None:
+    """Two same-side lots on two deployments both recorded position 101: the
+    symbol nets out (+20 vs +20) yet the position cannot belong to both - the
+    per-position pass names the deployments and the position id."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    deployment_b = _second_deployment(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+    _entry_signal(
+        deployment_b, qty=10.0, broker_order_id="ord-b", position_id=101
+    )
+
+    deployments = [_deployment(), _deployment(deployment_id=deployment_b)]
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0), _position_row(102, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, deployments, {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.findings == ()
+    cross = [
+        f for f in report.position_findings if f.kind == "position_cross_attribution"
+    ]
+    assert len(cross) == 1
+    detail = cross[0].detail
+    assert detail["symbol"] == "AAPL"
+    assert detail["broker_position_id"] == 101
+    assert set(detail["deployment_ids"]) == {DEPLOYMENT_ID, deployment_b}
+    extra = [
+        f for f in report.position_findings if f.kind == "position_without_ledger_lot"
+    ]
+    assert [f.detail["broker_position_id"] for f in extra] == [102]
+
+
+def test_hedged_volume_mismatch_behind_a_clean_net(isolated_db, tmp_path) -> None:
+    """Deployment B's position is 2 lots short at the broker while an
+    unattributed extra position makes the symbol net match exactly - the
+    per-symbol floor stays silent, the per-position pass does not."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    deployment_b = _second_deployment(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+    _entry_signal(
+        deployment_b, qty=10.0, broker_order_id="ord-b", position_id=102
+    )
+
+    deployments = [_deployment(), _deployment(deployment_id=deployment_b)]
+    adapter = FakeHedgedAdapter(
+        positions=[
+            _position_row(101, 10.0),
+            _position_row(102, 8.0),
+            _position_row(103, 2.0),
+        ],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, deployments, {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.findings == ()
+    mismatch = [
+        f for f in report.position_findings if f.kind == "position_lot_qty_mismatch"
+    ]
+    assert len(mismatch) == 1
+    detail = mismatch[0].detail
+    assert detail["deployment_id"] == deployment_b
+    assert detail["symbol"] == "AAPL"
+    assert detail["broker_position_id"] == 102
+    assert detail["broker_qty"] == pytest.approx(8.0)
+    assert detail["ledger_qty"] == pytest.approx(10.0)
+    extra = [
+        f for f in report.position_findings if f.kind == "position_without_ledger_lot"
+    ]
+    assert [f.detail["broker_position_id"] for f in extra] == [103]
+
+
+def test_hedged_attributed_position_without_a_lot(isolated_db, tmp_path) -> None:
+    """The ledger shows the entry fully exited but the broker position is
+    still open: attributed to the deployment through its recorded fills,
+    claimed by no lot."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=101
+    )
+    exit_signal_id, _ = save_live_signal(
+        make_live_signal(
+            id=uuid4(),
+            deployment_id=DEPLOYMENT_ID,
+            symbol="AAPL",
+            action="sell",
+            theoretical_price=100.0,
+            timestamp=datetime.now(timezone.utc),
+            metadata={
+                "broker_order_id": "ord-x",
+                "qty": 10.0,
+                "exit_only": True,
+            },
+        )
+    )
+    _fill_position(
+        exit_signal_id, broker_order_id="ord-x", qty=10.0, position_id=101
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    extra = [
+        f for f in report.position_findings if f.kind == "position_without_ledger_lot"
+    ]
+    assert len(extra) == 1
+    assert extra[0].detail["broker_position_id"] == 101
+    assert extra[0].detail["attributed_deployment_ids"] == [DEPLOYMENT_ID]
+
+
+def test_netted_account_keeps_per_symbol_reconciliation_only(
+    isolated_db, tmp_path
+) -> None:
+    """A proven-netted account runs exactly the per-symbol check: the same
+    drift the hedged pass reports produces no position findings."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        account_type="netted",
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings == ()
+    assert report.ok is True
+
+
+def test_unproven_account_type_keeps_per_symbol_reconciliation_only(
+    isolated_db, tmp_path
+) -> None:
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=999
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        account_type=None,
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert report.position_findings == ()
+    assert report.ok is True
+
+
+def test_persisted_position_id_skips_the_order_list_read(isolated_db, tmp_path) -> None:
+    """A lot whose fills recorded ``broker_position_id`` resolves without an
+    order-list read; only the legacy row pays for the opener resolver."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=5.0, broker_order_id="ord-a", position_id=101
+    )
+    legacy_signal_id = _entry_signal(
+        DEPLOYMENT_ID, qty=5.0, broker_order_id="ord-b", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 5.0), _position_row(102, 5.0)],
+        orders=[],
+        stops_supported=False,
+        position_targets={legacy_signal_id: 102},
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    assert adapter.resolve_calls == [("AAPL", legacy_signal_id)]
+    assert report.position_findings == ()
+    assert report.ok is True
+
+
+def test_hedged_lot_without_a_position_is_a_finding(isolated_db, tmp_path) -> None:
+    """No persisted id and the opener resolver proves no open position:
+    the lot is missing its position even though the symbol nets out."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+        position_targets={},
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    kinds = {finding.kind for finding in report.position_findings}
+    assert "position_lot_missing" in kinds
+    assert report.ok is False
+
+
+def test_hedged_attribution_error_is_a_finding(isolated_db, tmp_path) -> None:
+    """An unreadable order list during opener resolution fails closed as a
+    position finding, not a crashed pass."""
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    _entry_signal(
+        DEPLOYMENT_ID, qty=10.0, broker_order_id="ord-a", position_id=None
+    )
+
+    deployment = _deployment()
+    adapter = FakeHedgedAdapter(
+        positions=[_position_row(101, 10.0)],
+        orders=[],
+        stops_supported=False,
+        resolve_error=ValueError("order list unreadable"),
+    )
+    manager = _manager(tmp_path, [])
+
+    report = _reconcile(manager, [deployment], {ACCOUNT_ID: adapter})[ACCOUNT_ID]
+
+    kinds = {finding.kind for finding in report.position_findings}
+    assert "position_attribution_unreadable" in kinds
+    assert report.ok is False
+
+
+def test_list_live_broker_position_attributions(isolated_db) -> None:
+    """The batch query returns each recorded (signal, deployment, position)
+    triple once, across deployments and fill types on the account."""
+    from shared.database import list_live_broker_position_attributions
+
+    database, _engine, _data_dir = isolated_db
+    _seed_db(database)
+    deployment_b = _second_deployment(database)
+    signal_a = _entry_signal(
+        DEPLOYMENT_ID, qty=5.0, broker_order_id="ord-a", position_id=101
+    )
+    signal_b = _entry_signal(
+        deployment_b, qty=5.0, broker_order_id="ord-b", position_id=102
+    )
+
+    rows = list_live_broker_position_attributions(ACCOUNT_ID)
+    triples = {
+        (row["signal_id"], row["deployment_id"], row["broker_position_id"])
+        for row in rows
+    }
+    assert (signal_a, DEPLOYMENT_ID, 101) in triples
+    assert (signal_b, deployment_b, 102) in triples

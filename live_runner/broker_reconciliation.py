@@ -51,7 +51,9 @@ from shared.database import (
     ENTRIES_HALT_ACTOR,
     get_account_net_filled_qty_by_deployment,
     list_live_account_filled_symbols,
+    list_live_account_open_position_lots,
     list_live_account_order_expectations,
+    list_live_broker_position_attributions,
     list_live_deployments,
     live_deployment_entries_halt_marker,
     record_live_control_audit,
@@ -189,10 +191,19 @@ class AccountReconciliationReport:
     required_mismatches: int = DEFAULT_CONSECUTIVE_MISMATCHES
     entries_halted_deployment_ids: tuple[str, ...] = ()
     resume_failed_deployment_ids: tuple[str, ...] = ()
+    #: Per-deployment, per-position findings on proven-hedged accounts (#422
+    #: step 5). Report-only by design: they alert and mark the pass not-ok
+    #: but never feed ``consecutive_mismatches`` or the entry halt - the
+    #: net-per-symbol floor keeps that blast radius.
+    position_findings: tuple[ReconciliationFinding, ...] = ()
 
     @property
     def mismatches(self) -> bool:
-        return self.unreadable or bool(self.findings)
+        return (
+            self.unreadable
+            or bool(self.findings)
+            or bool(self.position_findings)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -206,6 +217,9 @@ class AccountReconciliationReport:
             "entries_halted_deployment_ids": list(self.entries_halted_deployment_ids),
             "resume_failed_deployment_ids": list(self.resume_failed_deployment_ids),
             "findings": [finding.to_dict() for finding in self.findings],
+            "position_findings": [
+                finding.to_dict() for finding in self.position_findings
+            ],
         }
 
 
@@ -1019,6 +1033,305 @@ class BrokerReconciliationManager:
             )
         return kept
 
+    @staticmethod
+    def _position_row_qty(row: Mapping[str, Any]) -> float | None:
+        raw = row.get("qty")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            qty = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return qty if math.isfinite(qty) else None
+
+    @staticmethod
+    def _position_row_id(row: Mapping[str, Any]) -> int | None:
+        raw = row.get("position_id")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            position_id = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return position_id if position_id > 0 else None
+
+    async def _position_findings(
+        self,
+        *,
+        account_id: str,
+        adapter: BaseLiveAdapter,
+        snapshot: BrokerStateSnapshot,
+        config: BrokerReconciliationConfig,
+    ) -> list[ReconciliationFinding]:
+        """Per-deployment, per-position check on proven-hedged accounts (#422).
+
+        The net-per-symbol floor cannot see a same-side position attributed
+        to the wrong deployment, a lot whose position vanished under an
+        equal-sized replacement, or volume drift another position
+        compensates. On a hedged book every entry is its own broker
+        position, so each open ledger lot must map to exactly one open
+        position: via the ``broker_position_id`` its fills persisted (#577),
+        else the adapter's opener resolver (the #382 order-list path, served
+        by its bounded cache). Findings alert and mark the report but never
+        feed the entry-halt streak - the floor keeps that blast radius.
+        Netted accounts, unreadable account types and adapters without the
+        resolver keep the per-symbol check only.
+        """
+        if not snapshot.readable:
+            return []
+        try:
+            account_type = await adapter.account_type()
+        except Exception:  # except-kind: money-decision
+            account_type = None
+        if account_type != "hedged":
+            return []
+        if not adapter_implements(
+            adapter, BaseLiveAdapter.resolve_exit_position_target
+        ):
+            return []
+        try:
+            lots = await asyncio.to_thread(
+                list_live_account_open_position_lots, account_id
+            )
+            attributions = await asyncio.to_thread(
+                list_live_broker_position_attributions, account_id
+            )
+        except Exception as exc:  # except-kind: money-decision
+            return [
+                _finding(
+                    "position_attribution_unreadable",
+                    account_id=account_id,
+                    error=f"ledger read failed: {exc}",
+                )
+            ]
+
+        persisted_by_signal: dict[str, set[int]] = {}
+        deployments_by_position: dict[int, set[str]] = {}
+        for row in attributions:
+            try:
+                attr_position_id = int(row.get("broker_position_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if attr_position_id <= 0:
+                continue
+            persisted_by_signal.setdefault(str(row.get("signal_id") or ""), set()).add(
+                attr_position_id
+            )
+            deployments_by_position.setdefault(attr_position_id, set()).add(
+                str(row.get("deployment_id") or "")
+            )
+
+        positions_by_id: dict[int, Mapping[str, Any]] = {}
+        anonymous_rows: list[Mapping[str, Any]] = []
+        for row in snapshot.positions:
+            if not isinstance(row, Mapping):
+                continue
+            row_position_id = self._position_row_id(row)
+            if row_position_id is None:
+                anonymous_rows.append(row)
+            else:
+                positions_by_id[row_position_id] = row
+
+        def tolerance_for(symbol: str) -> float:
+            return _position_qty_tolerance(
+                adapter,
+                symbol,
+                config.qty_tolerance,
+                include_adapter_default=config.qty_tolerance_includes_adapter_default,
+            )
+
+        findings: list[ReconciliationFinding] = []
+        claims: dict[int, list[dict[str, Any]]] = {}
+        ordered_lots = sorted(
+            lots,
+            key=lambda lot: (
+                str(lot.get("symbol") or "").strip().upper(),
+                str(lot.get("deployment_id") or ""),
+                str(lot.get("signal_id") or ""),
+            ),
+        )
+        for lot in ordered_lots:
+            symbol = str(lot.get("symbol") or "").strip().upper()
+            deployment_id = str(lot.get("deployment_id") or "")
+            signal_id = str(lot.get("signal_id") or "")
+            action = str(lot.get("action") or "").strip().lower()
+            try:
+                lot_qty = float(lot.get("qty") or 0.0)
+            except (TypeError, ValueError):
+                lot_qty = 0.0
+            base_detail: dict[str, Any] = {
+                "account_id": account_id,
+                "deployment_id": deployment_id,
+                "symbol": symbol,
+                "signal_id": signal_id,
+                "lot_qty": lot_qty,
+            }
+            persisted = sorted(persisted_by_signal.get(signal_id, ()))
+            position_id: int | None = None
+            resolved_via = "persisted"
+            if len(persisted) > 1:
+                findings.append(
+                    _finding(
+                        "position_attribution_ambiguous",
+                        **base_detail,
+                        broker_position_ids=persisted,
+                    )
+                )
+                continue
+            if persisted:
+                position_id = persisted[0]
+            else:
+                resolved_via = "resolver"
+                try:
+                    resolved = await adapter.resolve_exit_position_target(
+                        symbol, signal_id
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    findings.append(
+                        _finding(
+                            "position_attribution_unreadable",
+                            **base_detail,
+                            error=str(exc),
+                        )
+                    )
+                    continue
+                if resolved is None:
+                    findings.append(
+                        _finding(
+                            "position_lot_missing",
+                            **base_detail,
+                            broker_position_id=None,
+                        )
+                    )
+                    continue
+                try:
+                    position_id = int(resolved)
+                except (TypeError, ValueError):
+                    position_id = 0
+                if position_id <= 0:
+                    findings.append(
+                        _finding(
+                            "position_lot_missing",
+                            **base_detail,
+                            broker_position_id=None,
+                        )
+                    )
+                    continue
+            position_row = positions_by_id.get(position_id)
+            if position_row is None:
+                findings.append(
+                    _finding(
+                        "position_lot_missing",
+                        **base_detail,
+                        broker_position_id=position_id,
+                        resolved_via=resolved_via,
+                    )
+                )
+                continue
+            claims.setdefault(position_id, []).append(
+                {"deployment_id": deployment_id, "signal_id": signal_id}
+            )
+            broker_qty = self._position_row_qty(position_row)
+            expected_qty = (
+                lot_qty
+                if action == "buy"
+                else (-lot_qty if action == "sell" else None)
+            )
+            tolerance = tolerance_for(symbol)
+            if (
+                expected_qty is None
+                or broker_qty is None
+                or abs(broker_qty - expected_qty) > tolerance
+            ):
+                findings.append(
+                    _finding(
+                        "position_lot_qty_mismatch",
+                        **base_detail,
+                        broker_position_id=position_id,
+                        broker_qty=broker_qty,
+                        ledger_qty=expected_qty,
+                        qty_tolerance=tolerance,
+                    )
+                )
+
+        cross_claimed: dict[int, dict[str, Any]] = {}
+        for position_id, claimants in claims.items():
+            claimant_deployments = {
+                str(claimant["deployment_id"]) for claimant in claimants
+            }
+            persisted_deployments = deployments_by_position.get(position_id, set())
+            reasons: list[str] = []
+            if len(claimants) > 1:
+                reasons.append("multiple_lots")
+            if persisted_deployments - claimant_deployments:
+                reasons.append("persisted_other_deployment")
+            if len(persisted_deployments) > 1:
+                reasons.append("persisted_multiple_deployments")
+            if not reasons:
+                continue
+            position_row = positions_by_id.get(position_id)
+            cross_claimed[position_id] = {
+                "symbol": str(position_row.get("symbol") or "").strip().upper()
+                if position_row is not None
+                else "",
+                "deployment_ids": sorted(
+                    claimant_deployments | persisted_deployments
+                ),
+                "signal_ids": sorted(
+                    str(claimant["signal_id"]) for claimant in claimants
+                ),
+                "reasons": reasons,
+                "broker_qty": (
+                    self._position_row_qty(position_row)
+                    if position_row is not None
+                    else None
+                ),
+            }
+        for position_id in sorted(cross_claimed):
+            info = cross_claimed[position_id]
+            findings.append(
+                _finding(
+                    "position_cross_attribution",
+                    account_id=account_id,
+                    symbol=info["symbol"],
+                    broker_position_id=position_id,
+                    deployment_ids=info["deployment_ids"],
+                    signal_ids=info["signal_ids"],
+                    reasons=info["reasons"],
+                    broker_qty=info["broker_qty"],
+                )
+            )
+
+        claimed_ids = set(claims)
+        for position_id in sorted(positions_by_id):
+            if position_id in claimed_ids:
+                continue
+            position_row = positions_by_id[position_id]
+            findings.append(
+                _finding(
+                    "position_without_ledger_lot",
+                    account_id=account_id,
+                    symbol=str(position_row.get("symbol") or "").strip().upper(),
+                    broker_position_id=position_id,
+                    broker_qty=self._position_row_qty(position_row),
+                    attributed_deployment_ids=sorted(
+                        deployments_by_position.get(position_id, ())
+                    ),
+                )
+            )
+        findings.extend(
+            _finding(
+                "position_without_ledger_lot",
+                account_id=account_id,
+                symbol=str(row.get("symbol") or "").strip().upper(),
+                broker_position_id=None,
+                broker_qty=self._position_row_qty(row),
+                attributed_deployment_ids=[],
+            )
+            for row in anonymous_rows
+        )
+        return findings
+
     async def reconcile_account(
         self,
         *,
@@ -1029,6 +1342,7 @@ class BrokerReconciliationManager:
     ) -> AccountReconciliationReport:
         generated_at = _utcnow()
         resume_failures: list[str] = []
+        position_findings: list[ReconciliationFinding] = []
         if adapter is None:
             findings = [
                 _finding("broker_state_unreadable", account_id=account_id, error="no adapter")
@@ -1084,6 +1398,32 @@ class BrokerReconciliationManager:
             findings = await self._resolve_terminal_missing_orders(
                 account_id, adapter, findings, summary, pending
             )
+            if not any(f.kind == "broker_state_unreadable" for f in findings):
+                try:
+                    position_findings = await self._position_findings(
+                        account_id=account_id,
+                        adapter=adapter,
+                        snapshot=snapshot,
+                        config=config,
+                    )
+                except Exception as exc:  # except-kind: money-decision
+                    logger.warning(
+                        "Broker reconciliation per-position check failed",
+                        extra={
+                            "data": {
+                                "alert": "broker_reconciliation_position_check_failed",
+                                "account_id": account_id,
+                                "error": str(exc),
+                            }
+                        },
+                    )
+                    position_findings = [
+                        _finding(
+                            "position_attribution_unreadable",
+                            account_id=account_id,
+                            error=f"position check failed: {exc}",
+                        )
+                    ]
 
         mismatched = bool(findings)
         streak = self._streaks.get(account_id, 0) + 1 if mismatched else 0
@@ -1190,6 +1530,22 @@ class BrokerReconciliationManager:
                     }
                 },
             )
+        if position_findings:
+            # Per-position drift on a hedged book (#422): reported like a
+            # mismatch but deliberately outside the streak/halt path - the
+            # net-per-symbol floor alone decides entry halts.
+            logger.error(
+                "Broker reconciliation found per-position mismatches",
+                extra={
+                    "data": {
+                        "alert": "broker_reconciliation_position_mismatch",
+                        "account_id": account_id,
+                        "findings": [
+                            finding.to_dict() for finding in position_findings
+                        ],
+                    }
+                },
+            )
         elif streak == 0 and account_id in self._reports:
             logger.info(
                 "Broker reconciliation recovered",
@@ -1199,13 +1555,18 @@ class BrokerReconciliationManager:
         report = AccountReconciliationReport(
             account_id=account_id,
             generated_at=generated_at,
-            ok=not mismatched and not resume_failures,
+            ok=(
+                not mismatched
+                and not position_findings
+                and not resume_failures
+            ),
             unreadable=any(f.kind == "broker_state_unreadable" for f in findings),
             findings=tuple(findings),
             consecutive_mismatches=streak,
             required_mismatches=config.consecutive_mismatches,
             entries_halted_deployment_ids=tuple(halted),
             resume_failed_deployment_ids=tuple(resume_failures),
+            position_findings=tuple(position_findings),
         )
         self._reports[account_id] = report
         return report

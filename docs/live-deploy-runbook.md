@@ -792,6 +792,32 @@ unreadable states keep it. Accounts holding positions or orders placed
 for them; flatten or adopt them at the broker before relying on a clean
 report.
 
+On a **proven-hedging cTrader account** (`account_type()` reports `hedged`)
+the reconciler additionally runs a per-deployment, per-position pass (#422):
+the net-per-symbol check above stays the floor, and on top of it every open
+ledger lot must map to exactly one open broker position. A lot resolves its
+position through the `broker_position_id` its entry fills persisted (#577),
+falling back to the adapter's opener resolver (the #382 order-list read,
+served by its bounded cache) for rows that predate the column. The pass
+reports, per deployment and position id:
+
+- `position_lot_missing` - a ledger lot has no open broker position;
+- `position_without_ledger_lot` - an open broker position no ledger lot
+  claims, with the deployments its recorded fills attribute it to;
+- `position_lot_qty_mismatch` - the claimed position's volume/side differs
+  from the lot's residual beyond the configured tolerance;
+- `position_cross_attribution` - one position claimed by several lots, or
+  recorded under several deployments' fills;
+- `position_attribution_ambiguous` / `position_attribution_unreadable` -
+  the ledger recorded several position ids for one entry, or the opener
+  resolver could not answer (fail closed).
+
+These findings alert (`alert=broker_reconciliation_position_mismatch`) and
+mark the report `ok: false` / `mismatches: true`, but they deliberately do
+**not** feed `consecutive_mismatches` or the entry halt: only the
+net-per-symbol floor keeps that blast radius. Netted accounts, Alpaca and
+accounts whose type cannot be proven reconcile per-symbol only.
+
 Settings live in deployment `settings` (see `live_deployments.example.yaml`).
 Broker state is account-level, so the strictest values across an account's
 deployments win:
