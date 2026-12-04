@@ -4719,6 +4719,27 @@ async def _enforce_one_stopped_deployment_scoped(
         )
         return False
 
+    # Account for the whole open book every pass: owned positions are closed
+    # below, unresolved ones block the stamp, and provably-foreign ones are
+    # named here so a skip is never silent.
+    logger.info(
+        "Scoped STOPPED sweep attributed positions for deployment %s: "
+        "%d owned, %d unresolved, %d foreign",
+        deployment_id,
+        len(resolution.owned_position_ids),
+        len(resolution.unresolved),
+        len(getattr(resolution, "foreign_position_ids", ())),
+        extra={
+            "data": {
+                "deployment_id": deployment_id,
+                "account_id": deployment.account_id,
+                "owned": len(resolution.owned_position_ids),
+                "unresolved": len(resolution.unresolved),
+                "foreign": len(getattr(resolution, "foreign_position_ids", ())),
+            }
+        },
+    )
+
     try:
         flattened = (
             await adapter.close_positions(resolution.owned_position_ids)

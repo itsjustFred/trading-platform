@@ -486,27 +486,31 @@ class OwnedPositionsResolution:
     list, an opener no persisted signal claims (alone or alongside resolved
     ones), an owned opener mixed with anything else, or no opening order at
     all. Only positions whose openers ALL resolve to signals outside the
-    owned set are absent from both - they are provably not ours.
+    owned set are provably not ours - they land in ``foreign_position_ids``
+    so the sweep can account for every open position, not silently skip them.
     """
 
     owned_position_ids: tuple[int, ...]
     unresolved: tuple[str, ...]
+    foreign_position_ids: tuple[int, ...] = ()
 
     @property
     def blocks_stamp(self) -> bool:
-        """Whether any non-owned bucket is non-empty.
+        """Whether any non-owned, non-foreign bucket is non-empty.
 
         Field-driven so a future resolution bucket cannot be silently ignored
         by the stamp gate: anything this build could not classify blocks
-        enforcement until it is resolved. ``owned_position_ids`` is the only
-        bucket excluded today; a future bucket that is provably *not* ours
-        (e.g. ``foreign_position_ids``) must be excluded here explicitly,
-        and one that is merely unresolved must be left in.
+        enforcement until it is resolved. ``owned_position_ids`` and
+        ``foreign_position_ids`` are the only buckets excluded today - both
+        are fully accounted for - and a future bucket must be classified the
+        same way: provably-not-ours buckets excluded explicitly, anything
+        unresolved left in.
         """
         return any(
             bool(getattr(self, field_info.name))
             for field_info in fields(self)
-            if field_info.name != "owned_position_ids"
+            if field_info.name
+            not in {"owned_position_ids", "foreign_position_ids"}
         )
 
 

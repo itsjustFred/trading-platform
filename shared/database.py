@@ -4784,11 +4784,10 @@ def list_live_deployment_exit_order_refs(
     the ledger believes are fully filled: persisted fill accounting can say
     "done" while the broker order still works, and only the broker's
     working-order list decides what can still be cancelled - dead refs cost
-    nothing.
+    nothing. The exit predicate is :func:`is_exit_only_signal_metadata`, the
+    same one the ledger's open-entry counts use, so an exit marked only by
+    ``exit_only`` is named too.
     """
-    # Lazy: keeps shared/ free of an import-time dependency on live_runner.
-    from live_runner.base_adapter import EXIT_ONLY_RISK_SIZING_MODE
-
     normalized_deployment_id = str(deployment_id or "").strip()
     normalized_symbol = str(symbol or "").strip().upper()
     if not normalized_deployment_id or not normalized_symbol:
@@ -4808,7 +4807,7 @@ def list_live_deployment_exit_order_refs(
     refs: set[str] = set()
     for signal_id, broker_order_id, metadata in signal_rows:
         metadata_dict = metadata if isinstance(metadata, dict) else {}
-        if str(metadata_dict.get("risk_sizing_mode") or "") != EXIT_ONLY_RISK_SIZING_MODE:
+        if not is_exit_only_signal_metadata(metadata_dict):
             continue
         refs.add(str(signal_id))
         if broker_order_id:

@@ -6703,6 +6703,10 @@ def test_resolve_owned_positions_unproven_positions_are_outstanding(
         "position-id:15:no-opening-order",
         "position-id:16:unattributed-opener",
     }
+    # The one provably-foreign position is named, not silently skipped, and
+    # does not itself block the stamp - the unresolved ones do.
+    assert resolution.foreign_position_ids == (12,)
+    assert resolution.blocks_stamp
 
 
 def test_resolve_owned_positions_scale_in_same_signal_is_owned(

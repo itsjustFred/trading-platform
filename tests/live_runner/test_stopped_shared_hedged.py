@@ -548,6 +548,10 @@ def test_owned_positions_resolution_blocks_stamp_on_any_non_owned_bucket() -> No
     assert not OwnedPositionsResolution(
         owned_position_ids=(1,), unresolved=()
     ).blocks_stamp
+    # Provably-foreign positions are accounted for, not outstanding.
+    assert not OwnedPositionsResolution(
+        owned_position_ids=(1,), unresolved=(), foreign_position_ids=(2, 3)
+    ).blocks_stamp
     assert OwnedPositionsResolution(
         owned_position_ids=(1,), unresolved=("position:2:x",)
     ).blocks_stamp

@@ -2889,6 +2889,7 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         self._position_volumes = observed_volumes
         owned_ids: list[int] = []
         unresolved: list[str] = []
+        foreign_ids: list[int] = []
         for position in positions:
             raw_id = getattr(position, "positionId", None)
             position_id = self._positive_int(raw_id)
@@ -2934,10 +2935,15 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
                 # whose order->signal mapping is missing - so it blocks the
                 # stamp like any other unresolvable position.
                 unresolved.append(f"{label}:unattributed-opener")
-            # else: every opener resolved to a signal outside the owned set -
-            # provably not this deployment's, so it is skipped entirely.
+            else:
+                # Every opener resolved to a signal outside the owned set -
+                # provably not this deployment's. Named, not silently
+                # skipped, so the sweep accounts for the whole open book.
+                foreign_ids.append(position_id)
         return OwnedPositionsResolution(
-            owned_position_ids=tuple(owned_ids), unresolved=tuple(unresolved)
+            owned_position_ids=tuple(owned_ids),
+            unresolved=tuple(unresolved),
+            foreign_position_ids=tuple(foreign_ids),
         )
 
     def _requested_exit_position_id(self, metadata: Mapping[str, Any]) -> int | None:
