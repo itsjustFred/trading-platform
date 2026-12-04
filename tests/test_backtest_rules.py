@@ -1867,3 +1867,33 @@ def test_replay_exit_legs_stay_on_the_stamped_grid():
     leg_steps = leg_qty / 0.00003
     assert leg_steps == pytest.approx(round(leg_steps))
     assert leg_qty == pytest.approx(trades[1].quantity)
+
+
+def test_replay_nan_shared_equity_drops_the_ruled_trade():
+    """Code-review SHOULD-FIX on ``cb21d6a7``: NaN must not crash replay.
+
+    A NaN leg PnL propagates into ``shared`` equity; the next ruled
+    proportional trade's re-scale is then NaN, which ``new_qty <= 0``
+    cannot catch (NaN comparisons are False) and ``floor_qty_to_step``
+    would reject with ``ValueError`` — failing the whole multi-symbol
+    run. The trade must drop like a non-positive re-scale instead.
+    """
+    from runner.engines._shared import replay_shared_equity
+
+    first = _replay_trade(
+        1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00", exit_price=float("nan"),
+    )
+    second = _replay_trade(
+        2, "BBB", 2000.0, "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+00:00", exit_price=100.25,
+        grid={
+            "mode": "refuse",
+            "min_volume": 0.01,
+            "volume_step": 0.01,
+        },
+    )
+    trades, _, summary = replay_shared_equity([first, second], 100_000.0)
+    assert len(trades) == 1
+    assert trades[0].id == 1
+    assert summary["broker_volume_dropped"] == 1

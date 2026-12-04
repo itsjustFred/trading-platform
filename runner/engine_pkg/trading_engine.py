@@ -1223,7 +1223,13 @@ class TradeEngine:
         the pct path name its base-unit minimum; the fixed-risk path
         defaults to the resolved grid's.
         """
-        assert self._broker_volume is not None  # callers hold the rule
+        if self._broker_volume is None:
+            # ``assert`` would be compiled out under ``python -O`` — this
+            # is the last line of defense for a refusal path that must
+            # never run without a resolved grid.
+            raise RuntimeError(
+                "broker_volume refusal counted with no resolved rule"
+            )
         self._broker_volume_refusals += 1
         effective_min = (
             self._broker_volume.min_volume

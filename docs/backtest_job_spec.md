@@ -173,9 +173,10 @@ shared config builder rather than silently ignored. The strategy's
 `max_lot` below `volume_step` floors to 0 and the engine warns at
 startup.
 
-Only a real sub-minimum volume is refused and counted: a positive
-post-cap size below the minimum, or a positive risk-accepted size the
-broker grid floored to 0. A RiskEngine rejection (`missing_stop`,
+Only a real sub-minimum volume is refused and counted — the same
+post-cap check runs on both the fixed-risk and pct sizing paths: a
+positive post-cap size below the minimum, or a positive
+risk-accepted size the broker grid floored to 0. A RiskEngine rejection (`missing_stop`,
 `max_positions`, …) returns before the rule runs — `round_up` cannot
 resurrect it at the minimum and `refuse` does not count it — and a zero
 produced by the leverage/free-margin clamp is a margin rejection, not a
@@ -197,7 +198,9 @@ unit, the resolved grid applies verbatim in base units on every sizing
 path: the engine warns at startup and the meta entry carries
 `"unit_ambiguous": true`, because lot-convention values (e.g. a 0.01
 minimum) then enforce far less than the broker minimum while still
-claiming the broker grid. Every ruled position also carries
+claiming the broker grid. The warning is expected noise when
+base-unit overrides are deliberate — it fires on the unit convention,
+not on the values' provenance. Every ruled position also carries
 the applied grid on `trade.meta["broker_volume"]` (in the quantity's own
 unit): on a multi-symbol run the shared-equity replay re-scales
 percent-sized quantities by the running portfolio equity — a raw ratio

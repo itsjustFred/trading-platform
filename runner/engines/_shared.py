@@ -441,7 +441,10 @@ def replay_shared_equity(
             new_qty = unit_coeff * shared
             if volume_grid is not None:
                 grid_mode, grid_min, grid_step = volume_grid
-                if new_qty <= 0:
+                if not math.isfinite(new_qty) or new_qty <= 0:
+                    # A NaN shared equity propagates a NaN re-scale —
+                    # drop like a non-positive volume instead of crashing
+                    # ``floor_qty_to_step``.
                     broker_volume_dropped += 1
                     continue
                 new_qty = floor_qty_to_step(new_qty, grid_step)
