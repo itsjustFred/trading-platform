@@ -159,6 +159,42 @@ def test_cell_job_spec_none_for_single_price_store(single_price_store):
     assert cell_job_spec(**_cell_kwargs(single_price_store)) is None
 
 
+def _intrabar_store(data_root: Path, intrabar_source: str) -> Path:
+    """PARITY 1h two-sided under ``base_src``; 1m two-sided under
+    ``intrabar_source`` — the layout where the job spec's pinned
+    ``data.source`` cannot express the legacy cell's intrabar lookup."""
+    ohlcv_store.write_frame(
+        data_root, "base_src", "PARITY", "1h", _two_sided_frame(),
+        asset_class="equities",
+    )
+    ohlcv_store.write_frame(
+        data_root, intrabar_source, "PARITY", "1m", _two_sided_frame(400),
+        asset_class="equities",
+    )
+    return data_root
+
+
+def test_cell_job_spec_none_when_intrabar_lives_under_other_source(tmp_path):
+    """``modeling_resolution="1m"`` with the 1m dataset only under a
+    different source: the legacy cell loads it unfiltered, the job spec
+    pins ``data.source`` — inexpressible, so the cell keeps legacy."""
+    data_root = _intrabar_store(tmp_path, "other_src")
+    assert (
+        cell_job_spec(**_cell_kwargs(data_root, modeling_resolution="1m"))
+        is None
+    )
+
+
+def test_cell_job_spec_allows_intrabar_under_pinned_source(tmp_path):
+    """Same layout but the 1m dataset sits under the pinned source: the
+    spec expresses exactly what the legacy cell loads."""
+    data_root = _intrabar_store(tmp_path, "base_src")
+    spec = cell_job_spec(**_cell_kwargs(data_root, modeling_resolution="1m"))
+    assert spec is not None
+    assert spec.data.source == "base_src"
+    assert spec.modeling_resolution == "1m"
+
+
 @pytest.mark.parametrize(
     "start,end",
     [("", "2024-06-30"), ("2024-01-01", ""), ("not-a-date", "2024-06-30")],
@@ -429,6 +465,58 @@ def test_backtest_grid_cell_routes_through_run_job(store, tmp_path, monkeypatch)
     # The cell record surfaces the canonical stats read back from the
     # persisted artifact, exactly like the legacy path.
     assert record["total_trades"] == len(payload.get("trades", []))
+
+
+@pytest.mark.parametrize("intrabar_source", ["other_src", "base_src"])
+def test_backtest_grid_cell_intrabar_timeframes_match_legacy(
+    tmp_path, monkeypatch, intrabar_source
+):
+    """``intrabar_resolution="1m"`` must load the 1m frame exactly like the
+    legacy cell — whether it lives under the pinned source or another.
+
+    With the 1m dataset under ``other_src`` the spec is inexpressible and
+    the cell takes the legacy path; under ``base_src`` it routes through
+    ``run_job``. Either way ``meta.data.timeframes`` lists BOTH frames —
+    the job path used to silently drop the intrabar walk."""
+    import runner.backtest_grid as bg
+
+    data_root = _intrabar_store(tmp_path, intrabar_source)
+    monkeypatch.setattr(bg, "ensure_backtest_data", lambda **kwargs: {})
+    strategy_path = str(rjob.resolve_strategy_path("example_sma"))
+
+    run_job_calls: list[rjob.JobSpec] = []
+    real_run_job = bg.run_job
+
+    def _spy(spec, out, **kwargs):
+        run_job_calls.append(spec)
+        return real_run_job(spec, out, **kwargs)
+
+    monkeypatch.setattr(bg, "run_job", _spy)
+
+    request = bg.CellRequest(
+        strategy=strategy_path,
+        symbol="PARITY",
+        timeframe="1h",
+        start="2024-01-01",
+        end="2024-03-31",
+        engine="native",
+        capital=100_000.0,
+        risk_pct=0.01,
+        intrabar_resolution="1m",
+        params={"fees": "zero"},
+        output_dir=tmp_path / "cells",
+        data_dir=str(data_root),
+        save_sqlite=False,
+    )
+    record = bg.run_one_backtest_in_process(request)
+
+    assert record["status"] == "ok", record.get("error")
+    if intrabar_source == "base_src":
+        assert len(run_job_calls) == 1
+    else:
+        assert run_job_calls == []
+    payload = json.loads(Path(record["output"]).read_text())
+    assert payload["meta"]["data"]["timeframes"] == ["1h", "1m"]
 
 
 def test_backtest_grid_cell_falls_back_for_non_native_engine(

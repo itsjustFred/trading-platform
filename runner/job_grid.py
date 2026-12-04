@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from runner.engines._shared import frame_has_ask_side
+from runner.engines.contract import resolve_intrabar_timeframe
 from runner.job import (
     JobResult,
     JobSpec,
@@ -192,6 +193,29 @@ def cell_job_spec(
     if pin is None:
         return None
     source, manifest_sha = pin
+
+    # A job spec pins ONE data source; the legacy cell resolves every
+    # timeframe unfiltered. The spec can only express the run when the
+    # pinned source selects the SAME dataset the legacy path would load —
+    # for the base timeframe AND for the intrabar timeframe
+    # ``modeling_resolution`` selects. Without this check a 1m intrabar
+    # stored only under another source would be silently dropped on the
+    # job path (``native_adapter`` filters by ``data_source``), changing
+    # fills while reporting success.
+    intrabar_timeframe = resolve_intrabar_timeframe(timeframe, modeling_resolution)
+    candidates = [timeframe] + ([intrabar_timeframe] if intrabar_timeframe else [])
+    try:
+        for candidate in dict.fromkeys(candidates):
+            legacy_entry = ohlcv_store.find_dataset(root, symbol, candidate)
+            if legacy_entry is None:
+                continue  # no dataset anywhere: both paths see no frame
+            pinned_entry = ohlcv_store.find_dataset(
+                root, symbol, candidate, data_source=source
+            )
+            if pinned_entry is None or pinned_entry.path != legacy_entry.path:
+                return None
+    except (ValueError, OSError):
+        return None
 
     try:
         return JobSpec.model_validate(
