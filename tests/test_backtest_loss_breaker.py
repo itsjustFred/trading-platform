@@ -680,5 +680,8 @@ def test_adapter_refuses_a_ruled_run_whose_engine_did_not_publish_counters(
         rules={"loss_breaker": {"daily_loss_fraction": 0.20}},
         data_dir=str(tmp_path),
     )
+    # Built outside the assertion block: only the run itself may raise here,
+    # so a failure in the adapter's construction cannot pass as the guard.
+    adapter = native_adapter.NativeAdapter()
     with pytest.raises(RuntimeError, match="loss_breaker"):
-        native_adapter.NativeAdapter().run(config, str(strategy_path))
+        adapter.run(config, str(strategy_path))
