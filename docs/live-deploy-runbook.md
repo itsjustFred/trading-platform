@@ -623,7 +623,7 @@ deployment, the daemon first asks the adapter to prove the account hedges
   (`alert=stopped_scoped_unresolved`,
   `alert=stopped_scoped_cancel_incomplete`) log a WARNING each pass and
   escalate to a single ERROR per STOPPED episode after
-  `PENDING_CANCEL_ESCALATION_PASSES` passes, so a persistent blocker does
+  `SCOPED_STOP_BLOCKED_ESCALATION_PASSES` passes, so a persistent blocker does
   not spam the log but is never silent. The orphaned-protection sweep is
   unchanged — it only touches protections whose position is already gone.
 - On a netted or unproven account the account-wide refusal stands: nothing

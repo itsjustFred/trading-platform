@@ -249,7 +249,7 @@ def test_scoped_stop_blocked_escalates_to_one_error_per_episode(
     would be thousands of identical ERRORs a day. The count lives on the
     runtime and resets when the deployment leaves STOPPED.
     """
-    from live_runner.kill_switch import PENDING_CANCEL_ESCALATION_PASSES
+    from live_runner.kill_switch import SCOPED_STOP_BLOCKED_ESCALATION_PASSES
 
     database, _, _ = isolated_db_sandbox
     _seed(database)
@@ -262,7 +262,7 @@ def test_scoped_stop_blocked_escalates_to_one_error_per_episode(
     )
 
     with caplog.at_level("WARNING"):
-        for _ in range(PENDING_CANCEL_ESCALATION_PASSES - 1):
+        for _ in range(SCOPED_STOP_BLOCKED_ESCALATION_PASSES - 1):
             _enforce_shared(database, adapter)
         errors_before = [
             record
@@ -287,7 +287,7 @@ def test_scoped_stop_blocked_escalates_to_one_error_per_episode(
         if record.levelname == "WARNING"
         and record.data.get("alert") == "stopped_scoped_unresolved"
     ]
-    assert len(warnings) == PENDING_CANCEL_ESCALATION_PASSES
+    assert len(warnings) == SCOPED_STOP_BLOCKED_ESCALATION_PASSES
     assert not _stamped(database)
 
 
@@ -295,7 +295,7 @@ def test_scoped_stop_escalation_resets_when_the_episode_ends(
     isolated_db_sandbox, caplog
 ) -> None:
     """Leaving STOPPED drops the blocked-pass count: a new episode re-escalates."""
-    from live_runner.kill_switch import PENDING_CANCEL_ESCALATION_PASSES
+    from live_runner.kill_switch import SCOPED_STOP_BLOCKED_ESCALATION_PASSES
 
     database, _, _ = isolated_db_sandbox
     _seed(database)
@@ -315,12 +315,12 @@ def test_scoped_stop_escalation_resets_when_the_episode_ends(
             session.commit()
 
     with caplog.at_level("WARNING"):
-        for _ in range(PENDING_CANCEL_ESCALATION_PASSES):
+        for _ in range(SCOPED_STOP_BLOCKED_ESCALATION_PASSES):
             _enforce_shared(database, adapter)
         _set_status("ACTIVE")
         _enforce_shared(database, adapter)
         _set_status("STOPPED")
-        for _ in range(PENDING_CANCEL_ESCALATION_PASSES):
+        for _ in range(SCOPED_STOP_BLOCKED_ESCALATION_PASSES):
             _enforce_shared(database, adapter)
 
     errors = [

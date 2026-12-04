@@ -121,6 +121,7 @@ from live_runner.internal_strategy_runner import (
 )
 from live_runner.kill_switch import (
     PENDING_CANCEL_ESCALATION_PASSES,
+    SCOPED_STOP_BLOCKED_ESCALATION_PASSES,
     KillSwitchMode,
     KillSwitchState,
     LiveHaltError,
@@ -1343,7 +1344,10 @@ async def _adapter_proven_hedged(adapter: BaseLiveAdapter) -> bool:
     "Proven" means the broker explicitly reported ``"hedged"``; only that
     answer counts. Every other adapter, an unreadable read, a raised read and
     a non-hedging account all answer ``False`` - the netted sizing behaviour
-    then applies unchanged.
+    then applies unchanged. Any caching of an unreadable read is the
+    adapter's own responsibility (``CTraderLiveAdapter`` negatively caches
+    for ``_ACCOUNT_TYPE_RETRY_SECONDS``); this probe calls ``account_type()``
+    on every pass and does not cache itself.
     """
     if not adapter_implements(adapter, BaseLiveAdapter.account_type):
         return False
@@ -4696,7 +4700,7 @@ def _log_scoped_stop_blocked(
     poll interval that is thousands of identical ERRORs a day. The pass count
     lives on the runtime (G28) and resets when the deployment leaves STOPPED,
     so a blocker that persists still reaches ERROR exactly once per episode
-    after ``PENDING_CANCEL_ESCALATION_PASSES`` passes.
+    after ``SCOPED_STOP_BLOCKED_ESCALATION_PASSES`` passes.
     """
     runtime = current_runtime()
     deployment_id = str(deployment.id)
@@ -4711,7 +4715,7 @@ def _log_scoped_stop_blocked(
     log = (
         logger.error
         if runtime.scoped_stop_blocked_escalation_due(
-            deployment_id, kind, PENDING_CANCEL_ESCALATION_PASSES
+            deployment_id, kind, SCOPED_STOP_BLOCKED_ESCALATION_PASSES
         )
         else logger.warning
     )
