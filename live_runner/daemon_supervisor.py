@@ -784,7 +784,7 @@ async def require_verifiable_worker_join() -> None:
         await loop.run_in_executor(executor, lambda: None)
     except WorkerJoinUnsupportedError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # except-kind: propagate - becomes a fail-closed startup refusal
         raise WorkerJoinUnsupportedError(
             "the event loop's default executor probe failed, so the "
             "shutdown worker join cannot be verified"
