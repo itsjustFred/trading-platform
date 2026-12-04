@@ -31,13 +31,13 @@
 # (the run step's `quota` output: 'true' only on the mid-run quota path).
 set -euo pipefail
 
-if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] || [ -n "$(git status --porcelain)" ]; then
-  if [ "${QUOTA:-}" = "true" ]; then
+if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]] || [[ -n "$(git status --porcelain)" ]]; then
+  if [[ "${QUOTA:-}" = "true" ]]; then
     echo "::warning::The agent run ended on quota and left the checkout modified; reverting it so the 'not run: quota' result can post."
     git status --porcelain
     git reset --hard "$HEAD_SHA"
     git clean -fd
-    if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] || [ -n "$(git status --porcelain)" ]; then
+    if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]] || [[ -n "$(git status --porcelain)" ]]; then
       echo "::error::The checkout was still modified after the quota revert; not posting."
       git status --porcelain
       git diff
