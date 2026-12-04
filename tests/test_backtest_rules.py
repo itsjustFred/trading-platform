@@ -799,6 +799,7 @@ def test_round_up_requires_min_volume_on_the_volume_step_grid():
 def test_spec_table_matches_the_mt5_parity_constants():
     # The table claims MT5-verified values — pin it to the constants it
     # cites so an unverified edit cannot drift silently.
+    from runner.engines.rules import _INSTRUMENT_VOLUME_SPECS
     from scripts.regenerate_mt5_parity_artifacts import (
         MT5_CONTRACT_SIZES,
         MT5_LOT_STEPS,
@@ -807,11 +808,18 @@ def test_spec_table_matches_the_mt5_parity_constants():
         MT5_SYMBOL_SP500,
     )
 
+    # The table may only contain symbols with MT5 parity constants — a
+    # guessed fourth entry would fail here instead of shipping an
+    # unverified "live parity" grid.
     mt5_symbols = {
         "EURUSD": "EURUSD",
         "USATECH.IDX": MT5_SYMBOL_NAS100,
         "USA500.IDX": MT5_SYMBOL_SP500,
     }
+    assert set(_INSTRUMENT_VOLUME_SPECS) == set(mt5_symbols)
+    assert {mt5_symbols[s] for s in _INSTRUMENT_VOLUME_SPECS} == set(
+        MT5_MIN_LOTS
+    )
     for symbol, mt5_symbol in mt5_symbols.items():
         spec = instrument_volume_spec(symbol)
         assert spec is not None
@@ -1689,3 +1697,95 @@ def test_unlisted_symbol_non_lot_run_warns_about_base_unit_grid(caplog):
     with caplog.at_level(logging.WARNING):
         TradeEngine(BacktestConfig(**config), symbol="GBPUSD")
     assert "applies VERBATIM in base units" in caplog.text
+
+
+def test_fill_time_risk_rejection_is_not_resurrected_or_counted():
+    """The pct-path RiskEngine gate must hold on the fill-time call.
+
+    ``creation_estimate=False`` is the fill-time signature — the rule is
+    active there, but a RiskEngine rejection must return 0 BEFORE the
+    rule block: ``round_up`` must not resurrect the rejected size at the
+    broker minimum and ``refuse`` must not count it as a volume refusal
+    (mutation survivors on ``d8f6c49f``: removing the gate either way
+    survived the suite because every existing rejection test exercises
+    only the creation-time estimate, where the rule is already skipped).
+    """
+    from runner.engine_pkg.orders import Position
+    from runner.engine_pkg.trading_engine import TRADE_ENGINE_MAX_POSITIONS
+
+    for mode in ("round_up", "refuse"):
+        engine = _engine(
+            {},
+            rules={
+                "broker_volume": {
+                    "mode": mode,
+                    "min_volume": 500.0,
+                    "volume_step": 100.0,
+                }
+            },
+        )
+        # Fill-time state: the book is full, so RiskEngine rejects the
+        # sizing decision on ``max_positions`` — exactly what a fill-time
+        # re-size sees when positions opened between creation and fill.
+        for i in range(TRADE_ENGINE_MAX_POSITIONS):
+            engine.positions.append(
+                Position(
+                    symbol="EURUSD",
+                    direction="LONG",
+                    entry_index=i,
+                    entry_time="2024-01-01T00:00:00+00:00",
+                    entry_price=100.0,
+                    order_type="market",
+                    quantity=1.0,
+                    remaining_qty=1.0,
+                    stop_loss=90.0,
+                )
+            )
+        quantity = engine._calculate_position_size(
+            entry_price=100.0, stop_loss_price=99.0, direction="LONG"
+        )
+        assert quantity == 0.0, mode
+        assert engine._broker_volume_refusals == 0, mode
+
+
+def test_unit_ambiguous_grid_is_flagged_in_result_meta():
+    """The warn-only unit ambiguity must also reach ``result.json``.
+
+    A consumer of ``meta.data["rules"]`` — not only the WARNING log —
+    needs to see that the applied grid may be lot-convention values
+    enforced verbatim in base units (pre-mortem on ``d8f6c49f``).
+    """
+    ambiguous = _engine(
+        {},
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+            }
+        },
+    )
+    entry = ambiguous._build_result().meta.data["rules"]["broker_volume"][
+        "EURUSD"
+    ]
+    assert entry["unit_ambiguous"] is True
+
+    # Lot-denominated: fixed-risk sizing with the declared MT5 tick pair
+    # converts the grid (``pip_value == units_per_lot``), so the applied
+    # unit is unambiguous and the flag stays absent.
+    lot = _engine(
+        {
+            "fixed_risk_amount": 500.0,
+            "tick_value": 1.0,
+            "tick_size": 0.00001,
+        },
+        rules={
+            "broker_volume": {
+                "mode": "refuse",
+                "min_volume": 0.01,
+                "volume_step": 0.01,
+            }
+        },
+    )
+    entry = lot._build_result().meta.data["rules"]["broker_volume"]["EURUSD"]
+    assert "unit_ambiguous" not in entry

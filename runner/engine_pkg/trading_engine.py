@@ -434,6 +434,7 @@ class TradeEngine:
         # refused (mode ``"refuse"``) and is published on
         # ``result.stats["broker_volume_refusals"]``.
         self._broker_volume_pct_grid: BrokerVolumeGrid | None = None
+        self._broker_volume_unit_ambiguous = False
         self._broker_volume = self._resolve_broker_volume_rule()
         self._broker_volume_refusals = 0
         # The grid the most recent ``_calculate_position_size`` applied, in
@@ -1008,10 +1009,13 @@ class TradeEngine:
             and pip_value > 0
             else 1.0
         )
-        if math.isclose(conv, 1.0, rel_tol=1e-12, abs_tol=1e-12) and (
+        unit_ambiguous = math.isclose(
+            conv, 1.0, rel_tol=1e-12, abs_tol=1e-12
+        ) and (
             spec_units_per_lot is None
             or not math.isclose(spec_units_per_lot, 1.0, rel_tol=1e-12)
-        ):
+        )
+        if unit_ambiguous:
             # ``conv`` is 1, so the resolved grid — whatever its source —
             # applies verbatim in BASE units on every sizing path. On a
             # symbol whose lot differs from one base unit (every spec
@@ -1034,6 +1038,10 @@ class TradeEngine:
                 min_volume,
                 volume_step,
             )
+        # Published into ``meta.data["rules"]`` below so a consumer of
+        # ``result.json`` — not only the log — can see the applied grid
+        # may be lot-convention values enforced verbatim in base units.
+        self._broker_volume_unit_ambiguous = unit_ambiguous
         self._broker_volume_pct_grid = (
             BrokerVolumeGrid(
                 mode=grid.mode,
@@ -4162,6 +4170,8 @@ class TradeEngine:
                 entry["pct_volume_step"] = (
                     self._broker_volume_pct_grid.volume_step
                 )
+            if self._broker_volume_unit_ambiguous:
+                entry["unit_ambiguous"] = True
             result.meta.data["rules"] = {
                 "broker_volume": {self.symbol: entry}
             }

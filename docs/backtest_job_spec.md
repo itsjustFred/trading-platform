@@ -190,7 +190,14 @@ fill produced no trade); a MARKET fill-time drop is logged but not in
 the pending-entry stats. The
 resolved grid and its per-field provenance are published on
 `result.meta.data["rules"]["broker_volume"][symbol]` so two ruled runs
-are comparable from the result alone. Every ruled position also carries
+are comparable from the result alone. When the run is not
+lot-denominated (`tick_value / tick_size` absent or equal to 1 — the
+quantity-units bridge) on a symbol whose lot differs from one base
+unit, the resolved grid applies verbatim in base units on every sizing
+path: the engine warns at startup and the meta entry carries
+`"unit_ambiguous": true`, because lot-convention values (e.g. a 0.01
+minimum) then enforce far less than the broker minimum while still
+claiming the broker grid. Every ruled position also carries
 the applied grid on `trade.meta["broker_volume"]` (in the quantity's own
 unit): on a multi-symbol run the shared-equity replay re-scales
 percent-sized quantities by the running portfolio equity — a raw ratio
