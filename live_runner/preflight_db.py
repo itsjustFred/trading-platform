@@ -19,7 +19,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from live_runner.deployment_policy import (
     KNOWN_SIGNAL_SOURCES,
@@ -80,13 +79,12 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
 
     url = os.environ.get("DATABASE_URL", "").strip()
     if url:
-        parsed = urlparse(url)
-        if not parsed.scheme.lower().startswith("sqlite"):
-            raise ValueError(f"DB preflight supports SQLite only, got {parsed.scheme!r}.")
         # ``database_file_for_url`` refuses the URLs that name no file - an
         # in-memory database is not a missing file: the daemon would trade
         # ACTIVE rows no on-disk path can show - with a ValueError this
-        # read-only check reports like the other refusals below.
+        # read-only check reports like the other refusals below. Its
+        # ``DatabaseFileUnresolvableError`` is the same type the daemon's own
+        # resolution raises, so one misconfiguration has one exception.
         return database_file_for_url(url)
     from shared import constants
 

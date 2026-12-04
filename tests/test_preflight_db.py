@@ -576,17 +576,26 @@ def test_empty_explicit_db_path_is_not_the_default(tmp_path: Path, monkeypatch) 
 
 
 def test_resolve_db_path_refuses_an_in_memory_url(monkeypatch) -> None:
-    """An in-memory database is not a file the check can read, and it is not empty either."""
+    """An in-memory database is not a file the check can read, and it is not empty either.
+    The refusal is the shared resolver's own exception - one type for one
+    misconfiguration, whichever entry point reports it."""
+    from shared.database import DatabaseFileUnresolvableError
+
     monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
 
-    with pytest.raises(ValueError, match="in-memory"):
+    with pytest.raises(DatabaseFileUnresolvableError, match="in-memory SQLite"):
         resolve_db_path()
 
 
 def test_resolve_db_path_refuses_a_non_sqlite_url(monkeypatch) -> None:
+    """A non-SQLite ``DATABASE_URL`` raises ``DatabaseFileUnresolvableError`` -
+    the same type ``database_file_for_url`` raises - not a preflight-local
+    ``ValueError`` spelling."""
+    from shared.database import DatabaseFileUnresolvableError
+
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@localhost/trading")
 
-    with pytest.raises(ValueError, match="SQLite"):
+    with pytest.raises(DatabaseFileUnresolvableError, match="scheme"):
         resolve_db_path()
 
 

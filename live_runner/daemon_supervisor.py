@@ -19,9 +19,10 @@ every wait is bounded:
   :class:`WorkerJoinTimeout` and the single-instance lock stays held - a
   worker that may still write must never share the database with the next
   daemon. It reads CPython's private ``_default_executor`` to find the
-  ``to_thread`` pool: production is CPython-only, and a foreign loop simply
-  skips the join (``to_thread`` work would not sit on a default executor
-  there anyway).
+  ``to_thread`` pool: production runs CPython only (an assumption, not an
+  enforced constraint), and a foreign loop fails closed the same way - the
+  join cannot verify its workers are done, so the lock stays held rather
+  than releasing unverified.
 * :func:`daemon_lock_path` derives the lock file from the database file
   ``shared.database.live_db_path`` resolves - the file SQLAlchemy really
   opens - and refuses URLs that name no file unambiguously.
@@ -115,6 +116,24 @@ SHUTDOWN_PHASE_BUDGETS: tuple[tuple[str, float], ...] = (
     ("disconnect_adapters", DISCONNECT_ADAPTERS_BUDGET_SECONDS),
     ("close_archive", CLOSE_ARCHIVE_BUDGET_SECONDS),
     ("release_reactor", RELEASE_REACTOR_BUDGET_SECONDS),
+)
+
+#: The phase names ``shutdown_cleanup`` looks up in the budgets mapping - the
+#: guard's spelling of the phase contract, kept as a module constant so
+#: ``test_shutdown_phase_names_match_the_budget_table`` can pin it against
+#: :data:`SHUTDOWN_PHASE_BUDGETS` at test time. Deriving the guard's expected
+#: set from ``SHUTDOWN_PHASE_BUDGETS`` itself would make the check
+#: tautological: a renamed phase would pass validation and then fail as a
+#: ``KeyError`` halfway through the sequence, after the drain.
+SHUTDOWN_PHASE_NAMES: frozenset[str] = frozenset(
+    {
+        "cancel_loops",
+        "cancel_listeners",
+        "stop_scheduler",
+        "disconnect_adapters",
+        "close_archive",
+        "release_reactor",
+    }
 )
 
 
@@ -315,15 +334,7 @@ async def shutdown_cleanup(
     # phase names in ``SHUTDOWN_PHASE_BUDGETS``: a rename on one side must fail
     # here, before the drain, not as a ``KeyError`` halfway through the sequence.
     # A real raise, not ``assert``: an ``-O`` run must not strip the guard.
-    expected_phases = {
-        "cancel_loops",
-        "cancel_listeners",
-        "stop_scheduler",
-        "disconnect_adapters",
-        "close_archive",
-        "release_reactor",
-    }
-    if set(budgets) != expected_phases:
+    if set(budgets) != SHUTDOWN_PHASE_NAMES:
         raise ValueError(
             f"shutdown phase budgets out of sync with shutdown_cleanup: "
             f"{sorted(budgets)}"

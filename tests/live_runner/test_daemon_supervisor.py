@@ -166,6 +166,30 @@ class TestDrainBudget:
         assert asyncio.run(_probe()) is False
         _assert_bounded_and_named(phase_log, "drain", started)
 
+    def test_a_drain_failure_is_not_reset_by_later_phase_success(
+        self,
+    ) -> None:
+        """``ok`` accumulates across the whole sequence: a drain timeout means
+        broker work was left with an unknown outcome, and every phase after it
+        succeeding must not report the shutdown as clean - the exit code is
+        the operator's only signal."""
+
+        async def _probe() -> bool:
+            coordinator = _new_coordinator()
+            coordinator.bind(asyncio.get_running_loop())
+            coordinator.begin_submission()  # never ended: the drain cannot finish
+            return await supervisor.shutdown_cleanup(
+                loop_tasks=(),
+                active_listener_tasks={},
+                active_adapters={},
+                scheduler=_RecordingScheduler(),
+                shutdown=coordinator,
+                drain_timeout=DRAIN_BUDGET,
+                cleanup_timeout=PHASE_BUDGET,
+            )
+
+        assert asyncio.run(_probe()) is False
+
 
 class TestPhaseBudgets:
     """One test per shutdown phase: hang it, prove the budget holds and the
@@ -542,6 +566,15 @@ class TestShutdownGuards:
 
         asyncio.run(_probe())
 
+    def test_shutdown_phase_names_match_the_budget_table(self) -> None:
+        """``SHUTDOWN_PHASE_NAMES`` is the guard's spelling of the phase
+        contract: it must name exactly the phases ``SHUTDOWN_PHASE_BUDGETS``
+        budgets, so a phase added to one side and not the other fails here at
+        test time rather than only inside ``shutdown_cleanup``."""
+        assert set(dict(supervisor.SHUTDOWN_PHASE_BUDGETS)) == set(
+            supervisor.SHUTDOWN_PHASE_NAMES
+        )
+
 
 class TestSuperviseLoopTasks:
     def test_a_crashed_loop_propagates_and_stops_the_watch(self) -> None:
@@ -753,12 +786,47 @@ class TestLockPath:
     def test_database_file_for_url_refuses_a_non_sqlite_url_directly(self) -> None:
         """The fail-closed guard lives in ``database_file_for_url`` itself, not
         only in the ``live_db_path`` wrapper: a non-SQLite URL must raise, with
-        credentials redacted from the message."""
+        credentials redacted from the message and the offending scheme named
+        so the operator sees *why* it was refused."""
         from shared.database import DatabaseFileUnresolvableError, database_file_for_url
 
         with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
             database_file_for_url("postgresql://user:pw@localhost/trading")
-        assert "pw" not in str(excinfo.value)
+        message = str(excinfo.value)
+        assert "pw" not in message
+        assert "not a SQLite URL" in message
+        assert "scheme" in message
+        assert "postgresql" in message
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "sqlite:///:memory:",
+            "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true",
+        ],
+    )
+    def test_database_file_for_url_names_in_memory_urls(
+        self, url: str
+    ) -> None:
+        """An in-memory URL is refused with its own reason - "in-memory" - so
+        an operator testing with ``:memory:`` is told the live daemon needs a
+        file, not that the URL is malformed."""
+        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+
+        with pytest.raises(DatabaseFileUnresolvableError, match="in-memory SQLite"):
+            database_file_for_url(url)
+
+    def test_database_file_for_url_keeps_the_no_file_path_reason(
+        self,
+    ) -> None:
+        """A bare ``sqlite://`` names no file for a different reason than
+        ``:memory:``: the message must not call it in-memory."""
+        from shared.database import DatabaseFileUnresolvableError, database_file_for_url
+
+        with pytest.raises(DatabaseFileUnresolvableError) as excinfo:
+            database_file_for_url("sqlite://")
+        assert "no SQLite file path" in str(excinfo.value)
+        assert "in-memory" not in str(excinfo.value)
 
     def test_database_lock_path_resolves_a_symlinked_database(
         self, tmp_path: Path

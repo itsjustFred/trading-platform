@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import parse_qsl, unquote, urlparse
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from sqlalchemy import (
@@ -230,6 +230,21 @@ class DatabaseFileUnresolvableError(ValueError):
     """
 
 
+def _sqlite_url_requests_memory_db(url: str) -> bool:
+    """True when the URL query asks SQLite for ``mode=memory``.
+
+    ``sqlite_url_file`` already returns ``""`` for a ``file:`` URI in
+    ``uri=true`` mode carrying ``mode=memory``; this distinguishes that named
+    in-memory database (and ``sqlite://?mode=memory``) from a bare
+    ``sqlite://`` that simply names no path.
+    """
+    _, _, query = url.partition("?")
+    return any(
+        key == "mode" and value.strip().lower() == "memory"
+        for key, value in parse_qsl(query.partition("#")[0], keep_blank_values=True)
+    )
+
+
 def database_file_for_url(url: str) -> Path:
     """The SQLite file ``url`` makes SQLAlchemy open, resolved to its real path.
 
@@ -248,16 +263,25 @@ def database_file_for_url(url: str) -> Path:
     """
     url = url.strip()
     if not _is_sqlite_url(url):
+        scheme = urlparse(url).scheme or "(no scheme)"
         raise DatabaseFileUnresolvableError(
-            f"DATABASE_URL {_redact_url_credentials(url)!r} is not a SQLite URL; "
-            "there is no SQLite file for the daemon's single-instance lock to sit beside"
+            f"DATABASE_URL {_redact_url_credentials(url)!r} is not a SQLite URL "
+            f"(scheme {scheme!r}); there is no SQLite file for the daemon's "
+            "single-instance lock to sit beside"
         )
     raw_file = sqlite_url_file(url)
-    if not raw_file or raw_file == ":memory:":
+    if raw_file == ":memory:" or (
+        not raw_file and _sqlite_url_requests_memory_db(url)
+    ):
+        raise DatabaseFileUnresolvableError(
+            f"DATABASE_URL {_redact_url_credentials(url)!r} is an in-memory "
+            "SQLite database; the live daemon needs a file so its "
+            "single-instance lock has somewhere to sit"
+        )
+    if not raw_file:
         raise DatabaseFileUnresolvableError(
             f"DATABASE_URL {_redact_url_credentials(url)!r} has no SQLite file "
-            "path (in-memory databases and empty paths have no file); refusing "
-            "to guess one"
+            "path; refusing to guess one"
         )
     return Path(raw_file).resolve()
 

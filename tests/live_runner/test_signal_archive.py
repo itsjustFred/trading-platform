@@ -148,6 +148,19 @@ def test_pending_counts_records_the_writer_has_not_finished(
         release.set()
 
 
+def test_pending_never_reads_negative_when_the_writer_races_a_record(
+    archive: SignalArchive,
+) -> None:
+    """The writer thread does not take ``_state_lock``: it can finish a record
+    in the window between the producer's ``put_nowait`` and ``enqueued += 1``,
+    so ``enqueued - completed`` can go transiently negative. ``pending`` is
+    the count a shutdown gate reads for in-flight loss - it must never report
+    a negative number."""
+    archive.enqueued = 0
+    archive.completed = 1  # the writer won the race the lock does not cover
+    assert archive.stats()["pending"] == 0
+
+
 def test_unwritable_dir_counts_errors_not_raises(monkeypatch, tmp_path) -> None:
     # Point DATA_DIR at a path that cannot be created as a directory.
     blocker = tmp_path / "blocker"
