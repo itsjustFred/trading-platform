@@ -7170,3 +7170,15 @@ def test_resolve_owned_positions_owned_plus_unattributed_opener_is_unresolved(
 
     assert resolution.owned_position_ids == ()
     assert resolution.unresolved == ("position-id:11:openers-not-exclusive",)
+
+
+def test_close_positions_rejects_boolean_ids() -> None:
+    """``bool`` is an ``int`` subclass, not a position id: True/False are
+    unidentified and no ClosePositionReq is sent."""
+    adapter, sent = _close_positions_adapter([_open_position(position_id=1)])
+
+    outcome = asyncio.run(adapter.close_positions([True, False]))
+
+    assert outcome.unidentified == ("position-id:True", "position-id:False")
+    assert outcome.completed == 0
+    assert sent == []

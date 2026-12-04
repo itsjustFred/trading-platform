@@ -817,3 +817,58 @@ def test_scoped_stop_without_position_attribution_closes_nothing(
     assert adapter.closed_ids == []
     assert ledger == set()
     assert not _stamped(database)
+
+
+def test_scoped_stop_cancel_exception_still_closes_but_never_stamps(
+    isolated_db_sandbox,
+) -> None:
+    """A raising order cancel does not stop the close (money-safe progress),
+    but the deployment can never stamp while ``cancelled`` is absent."""
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+
+    class _CancelRaises(_ScopedAdapter):
+        async def cancel_orders(self, order_refs, *, symbol):
+            self.calls.append("cancel_orders")
+            raise RuntimeError("broker refused")
+
+    adapter = _CancelRaises(owned_ids=(101,))
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert "close_positions" in adapter.calls
+    assert adapter.closed_ids == [(101,)]
+    assert DEPLOYMENT_ID not in ledger
+    assert not _stamped(database)
+
+
+def test_scoped_stop_incomplete_close_blocks_the_stamp(
+    isolated_db_sandbox,
+) -> None:
+    """A close that reports failures leaves the deployment unstamped: the
+    next tick retries rather than stamping over surviving exposure."""
+    database, _, _ = isolated_db_sandbox
+    _seed(database)
+    _add_sibling(database)
+    _entry_signal(
+        database, DEPLOYMENT_ID, symbol="AAPL", broker_order_id="BRK-A-1"
+    )
+
+    class _IncompleteClose(_ScopedAdapter):
+        async def close_positions(self, position_ids):
+            self.calls.append("close_positions")
+            ids = tuple(int(position_id) for position_id in position_ids)
+            self.closed_ids.append(ids)
+            return ControlOutcome(completed=0, failed=("position:101",))
+
+    adapter = _IncompleteClose(owned_ids=(101,))
+
+    ledger = _enforce_shared(database, adapter)
+
+    assert adapter.closed_ids == [(101,)]
+    assert DEPLOYMENT_ID not in ledger
+    assert not _stamped(database)
