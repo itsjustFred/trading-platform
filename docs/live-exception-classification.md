@@ -145,6 +145,7 @@ These broad handlers landed on main while this classification was in review, and
 | `daemon.py` | crash handler in `_run_daemon_locked` (logs, captures, re-raises) | money-decision | ERROR record + Sentry capture, exception propagates |
 | `daemon.py` | signal-archive close in the `_run_daemon_locked` shutdown `finally` | loop-survival | WARNING logged during shutdown, nothing trades after |
 | `signal_archive.py` | archive enqueue/serialize/write/record, outcome sink | loop-survival | archive is observational; a dropped record trades nothing |
+| `ctrader_adapter.py` | `_build_order_label` deployment/sibling DB reads | money-decision | deliberate degrade-to-prefix: the label is advisory broker-side decoration and must never block or shape the entry it rides on, so the handler fails open to the bare deployment-id prefix (the safe continuation is the *absence* of the decoration, not a fabricated one) |
 
 ## `runner/` and `risk/` handlers
 
