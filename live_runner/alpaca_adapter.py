@@ -6565,9 +6565,9 @@ class AlpacaLiveAdapter(BaseLiveAdapter):
         qty = _floor_to_whole_shares(filled)
         if qty < 1.0:
             logger.critical(
-                "ALERT: Alpaca pending entry on %s filled %s shares - below "
-                "one whole share, so the cancel's re-protection cannot be "
-                "sized; the position may be unprotected",
+                "ALERT: Alpaca pending entry on %s settled with a final fill "
+                "of %s shares - below one whole share, so no re-protection "
+                "can be sized; the position may be unprotected",
                 symbol,
                 filled,
                 extra={

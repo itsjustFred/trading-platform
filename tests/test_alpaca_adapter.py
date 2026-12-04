@@ -5917,7 +5917,40 @@ def test_reprotect_sub_share_fill_alerts_and_places_nothing(caplog) -> None:
 
     assert outcome.completed == 1
     assert client.submitted == []
-    assert any(record.levelname == "CRITICAL" for record in caplog.records)
+    assert any(
+        record.levelname == "CRITICAL"
+        and "the cancel's re-protection cannot be sized" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_reprotect_ocho_is_capped_at_the_live_position() -> None:
+    """The settled fill can exceed the position the broker reports now
+    (shares closed while the cancel settled): the OCO is capped at the
+    actual position quantity, never sized past it (#562 review)."""
+    entry_id = str(uuid4())
+    parent = _pending_bracket_parent(filled=40.0, client_order_id=entry_id)
+
+    class _FillOutrunsPositionClient(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str) -> None:
+            for order in self.orders:
+                if order.id == order_id:
+                    order.filled_qty = 100.0
+            super().cancel_order_by_id(order_id)
+
+    client = _FillOutrunsPositionClient(
+        orders=[parent],
+        positions=[_FakePosition("NVDA", 40.0)],
+        faithful_leg_nesting=True,
+    )
+
+    outcome = asyncio.run(
+        _adapter(client).cancel_orders({entry_id}, symbol="NVDA")
+    )
+
+    assert outcome.completed == 1
+    assert len(client.submitted) == 1
+    assert client.submitted[0].qty == pytest.approx(40.0)
 
 
 def test_reprotect_carries_a_stop_limit_leg() -> None:
