@@ -339,6 +339,19 @@ class SignalArchive:
         # diffs these values against a baseline; a mixed-time read could
         # hide a loss that landed between two unlocked reads.
         with self._state_lock:
+            pending = self.enqueued - self.completed
+            if pending < 0:
+                # ``enqueued`` and ``completed`` move under this same lock,
+                # one-for-one with the records they count, so ``completed``
+                # exceeding ``enqueued`` is impossible unless a counter
+                # update was lost - which is itself record loss. Raise
+                # rather than floor at zero: the shutdown loss check reads
+                # ``stats`` inside its fail-closed guard, so a drifted
+                # archive reports the alert instead of a clean pending=0.
+                raise RuntimeError(
+                    "signal archive counter drift: completed "
+                    f"({self.completed}) exceeds enqueued ({self.enqueued})"
+                )
             return {
                 "written": self.written,
                 "dropped": self.dropped,
@@ -348,10 +361,7 @@ class SignalArchive:
                 # Records accepted but not yet finished by the writer.
                 # ``queued`` alone cannot answer "what would exit lose": it
                 # also counts the close sentinel, which is not a record.
-                # ``max`` stays as a floor against counter drift; with both
-                # counters locked it is exact at every read, including while
-                # the writer is mid-batch.
-                "pending": max(0, self.enqueued - self.completed),
+                "pending": pending,
                 "closed_refused": self.closed_refused,
             }
 

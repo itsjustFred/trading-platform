@@ -148,18 +148,6 @@ def test_pending_counts_records_the_writer_has_not_finished(
         release.set()
 
 
-def test_pending_never_reads_negative_when_the_writer_races_a_record(
-    archive: SignalArchive,
-) -> None:
-    """``enqueued`` and ``completed`` both move under ``_state_lock`` now,
-    so ``pending`` is exact at every read - the ``max`` floor only guards
-    counter drift, never a torn snapshot. Pin the floor anyway: a negative
-    raw difference must still report 0, not a negative count."""
-    archive.enqueued = 0
-    archive.completed = 1  # counter drift the floor exists for
-    assert archive.stats()["pending"] == 0
-
-
 def test_completed_counts_only_under_the_state_lock(
     archive: SignalArchive, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -218,6 +206,17 @@ def test_stats_reads_the_counters_under_the_state_lock(
     while not result and time.monotonic() < deadline:
         time.sleep(0.01)
     assert result, "stats() never completed after the lock was released"
+
+
+def test_stats_fails_loudly_on_counter_drift(archive: SignalArchive) -> None:
+    """``completed`` can never legitimately exceed ``enqueued`` - both move
+    under ``_state_lock`` one-for-one with the records they count. If it
+    ever does, a bug is masking record loss and a ``pending`` floor of zero
+    would hide it; ``stats`` must raise so the shutdown loss check fails
+    closed instead of reading a clean zero."""
+    archive.completed = archive.enqueued + 1
+    with pytest.raises(RuntimeError, match="counter drift"):
+        archive.stats()
 
 
 def test_dropped_counts_every_full_queue_record_under_concurrency(

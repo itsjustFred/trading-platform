@@ -117,6 +117,12 @@ CLOSE_ARCHIVE_INNER_DEADLINE_SECONDS = 5.0
 #: Budget for releasing the Twisted reactor's thread pool (cTrader).
 RELEASE_REACTOR_BUDGET_SECONDS = DEFAULT_CLEANUP_TIMEOUT_SECONDS
 
+#: Deadline for each ``run_in_executor`` call inside
+#: :func:`require_verifiable_worker_join`. The probe runs before the lock is
+#: taken, so an executor that accepts work but never finishes it must fail
+#: fast with ``WorkerJoinUnsupportedError`` rather than hang startup.
+_WORKER_JOIN_PROBE_TIMEOUT_SECONDS = 5.0
+
 #: The ordered shutdown phases and their budgets: name -> seconds. The order
 #: is the contract - ``tests/test_shutdown_budget_contract.py`` pins it, and
 #: pins the values against ``WORST_CASE_SHUTDOWN_SECONDS``.
@@ -855,8 +861,13 @@ async def require_verifiable_worker_join() -> None:
         )
     try:
         # Populate and exercise the default executor the way the daemon's
-        # own ``to_thread`` calls will.
-        await loop.run_in_executor(None, lambda: None)
+        # own ``to_thread`` calls will. Each call is bounded: an executor
+        # that hangs would otherwise stall startup forever, before the
+        # lock is taken, with no refusal an operator can act on.
+        await asyncio.wait_for(
+            loop.run_in_executor(None, lambda: None),
+            timeout=_WORKER_JOIN_PROBE_TIMEOUT_SECONDS,
+        )
         executor = getattr(loop, "_default_executor", None)
         if executor is None or not all(
             hasattr(executor, method) for method in ("submit", "shutdown")
@@ -867,9 +878,18 @@ async def require_verifiable_worker_join() -> None:
             )
         # Submit through the attribute itself, not the ``None`` shortcut:
         # this is the object ``join_default_executor`` will shut down.
-        await loop.run_in_executor(executor, lambda: None)
+        await asyncio.wait_for(
+            loop.run_in_executor(executor, lambda: None),
+            timeout=_WORKER_JOIN_PROBE_TIMEOUT_SECONDS,
+        )
     except WorkerJoinUnsupportedError:
         raise
+    except asyncio.TimeoutError as exc:
+        raise WorkerJoinUnsupportedError(
+            "the event loop's default executor probe did not finish within "
+            f"{_WORKER_JOIN_PROBE_TIMEOUT_SECONDS}s, so the shutdown worker "
+            "join cannot be verified"
+        ) from exc
     except Exception as exc:  # except-kind: propagate - becomes a fail-closed startup refusal
         raise WorkerJoinUnsupportedError(
             "the event loop's default executor probe failed, so the "

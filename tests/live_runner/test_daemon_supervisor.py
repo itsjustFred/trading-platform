@@ -1294,6 +1294,41 @@ class TestWorkerJoin:
 
         asyncio.run(_probe())
 
+    def test_require_verifiable_worker_join_times_out_a_hung_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An executor that accepts work but never finishes it must not hang
+        startup: the probe is bounded, and an overrun is the same fail-closed
+        refusal as a missing executor - an operator gets a clear exit-5
+        refusal, not a stuck process holding nothing."""
+
+        class _HungExecutorLoop:
+            _default_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1
+            )
+
+            async def run_in_executor(
+                self, executor: Any, func: Any, *args: Any
+            ) -> Any:
+                await asyncio.sleep(3600)
+                return None
+
+        _HungExecutorLoop.__module__ = "asyncio.base_events"
+
+        async def _probe() -> None:
+            monkeypatch.setattr(
+                asyncio, "get_running_loop", lambda: _HungExecutorLoop()
+            )
+            monkeypatch.setattr(
+                supervisor, "_WORKER_JOIN_PROBE_TIMEOUT_SECONDS", 0.05
+            )
+            with pytest.raises(
+                supervisor.WorkerJoinUnsupportedError, match="did not finish"
+            ):
+                await supervisor.require_verifiable_worker_join()
+
+        asyncio.run(_probe())
+
     def test_disconnect_adapter_is_checked_at_import_time(self) -> None:
         """The disconnect helper lives in this module, not ``daemon``:
         ``daemon`` imports this module, so a helper the shutdown phase needs
