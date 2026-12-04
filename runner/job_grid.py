@@ -168,9 +168,11 @@ def cell_job_spec(
     two-sided, pinned runs take the job path.
 
     ``modeling_resolution`` defaults to ``"main_timeframe"`` — the
-    ``EngineRunRequest`` default the grid/matrix cell runners have always
-    used — NOT the ``JobSpec`` field default (``"open_close"``), so a
-    migrated cell keeps its exact engine config.
+    ``EngineRunRequest`` default the ``grid_tester``/``backtest_matrix``
+    cell runners have always used (``backtest_grid`` passes its own
+    ``intrabar_resolution or "open_close"`` explicitly) — NOT the
+    ``JobSpec`` field default (``"open_close"``), so a migrated cell keeps
+    its exact engine config.
     """
     if str(engine_name or "").strip().lower() not in _JOB_EXPRESSIBLE_ENGINES:
         return None
@@ -222,10 +224,12 @@ def run_cell_job(
 ) -> JobResult:
     """Run one cell spec through :func:`run_job` into a scratch directory.
 
-    Grid callers consume ``JobResult.stats``/``trade_count`` (and, for
-    artifact-producing grids, the persisted ``result.json`` before this
-    helper's temporary directory is removed — callers that need the
-    artifacts should call ``run_job`` themselves with their own ``out_dir``).
+    Callers consume ``JobResult.stats``/``trade_count`` ONLY: the
+    ``JobResult`` artifact paths (``result_path``, ``stats_path``,
+    ``trades_path``) point into the temporary directory, which is deleted
+    before this function returns. Callers that need the persisted
+    artifacts should call :func:`run_job` themselves with their own
+    ``out_dir`` — ``runner.backtest_grid`` does exactly that.
     """
     with tempfile.TemporaryDirectory(prefix="tp_grid_job_") as scratch:
         return run_job(

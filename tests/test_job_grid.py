@@ -183,7 +183,12 @@ def test_job_cell_matches_legacy_engine_run(store, tmp_path):
     """
     data_root, _sha = store
     strategy_path = rjob.resolve_strategy_path("example_sma")
-    kwargs = _cell_kwargs(data_root)
+    # ``fast_length`` overrides a STRATEGY_META default: the job path must
+    # resolve it exactly like the legacy ``resolve_strategy_parameters``
+    # call, so a dropped/duplicated params merge changes the trades.
+    kwargs = _cell_kwargs(
+        data_root, params={"fees": "zero", "fast_length": 5}
+    )
 
     legacy = _legacy_cell_run(data_root, strategy_path, kwargs)
 
@@ -380,6 +385,9 @@ def test_backtest_grid_cell_routes_through_run_job(store, tmp_path, monkeypatch)
     assert record["status"] == "ok", record.get("error")
     assert len(calls) == 1
     assert calls[0].data.source == "testsrc"
+    # CellRequest's intrabar_resolution default must reach the spec — the
+    # job path must not silently fall back to the JobSpec "main_timeframe".
+    assert calls[0].modeling_resolution == "open_close"
 
     artifact = Path(record["output"])
     assert artifact.name == f"{record['run_id']}.trades.json"
@@ -595,3 +603,99 @@ def test_backtest_grid_cell_artifact_and_sqlite_match_legacy(
         assert job_stats_col.get(key) == value, key
     assert set(job_stats_col) - set(legacy_stats_col) <= {"price_basis"}
     assert legacy_row == job_row
+
+
+# ─── backtest_matrix.run_strategy_grid routing ────────────────────────────────
+
+
+def test_matrix_run_strategy_grid_routes_expressible_cell_through_run_job(
+    monkeypatch, tmp_path
+):
+    """``backtest_matrix.run_strategy_grid`` (the multi-strategy wrapper's
+    legacy quick grid) must express an eligible cell as a spec and run it
+    through ``run_cell_job`` — the routing guard the mutation run flagged
+    as untested."""
+    import runner.backtest_matrix as matrix_module
+
+    _write_data_dir_store()
+    calls: list[rjob.JobSpec] = []
+    real_run_cell_job = job_grid.run_cell_job
+
+    def _spy(spec, **kwargs):
+        calls.append(spec)
+        return real_run_cell_job(spec, **kwargs)
+
+    monkeypatch.setattr(matrix_module, "run_cell_job", _spy)
+    monkeypatch.setattr(
+        matrix_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
+    )
+    monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
+
+    result = matrix_module.run_strategy_grid(
+        strategy_slug="example_sma",
+        symbols=["JGRID"],
+        timeframes=["1h"],
+        start="2024-01-01",
+        end="2024-03-31",
+        engine_name="native",
+    )
+
+    assert len(calls) == 1
+    assert calls[0].strategy == "example_sma"
+    assert calls[0].data.source == "jobgrid_src"
+    # No fee declaration reaches the spec (the matrix signature has no
+    # params), so the engine refuses the cell — the same all-error outcome
+    # the legacy direct path produced.
+    cell = result["results"]["JGRID"]["1h"]
+    assert cell["status"] == "error"
+
+
+def test_matrix_run_strategy_grid_never_calls_run_cell_job_for_fake_engine(
+    monkeypatch, tmp_path
+):
+    """A cell the spec cannot express (non-native engine) must keep the
+    legacy engine path — ``run_cell_job`` is never invoked."""
+    from types import SimpleNamespace
+
+    import runner.backtest_matrix as matrix_module
+
+    _write_data_dir_store("JGRID3")
+
+    class FakeEngine:
+        name = "fake_engine"
+
+        def run(self, config, strategy_path, progress_callback=None):
+            raise RuntimeError("fake engine marker")
+
+    strategy_file = tmp_path / "strategies" / "example_sma.py"
+    strategy_file.parent.mkdir(parents=True, exist_ok=True)
+    strategy_file.write_text("STRATEGY_META = {'name': 'example_sma'}\n")
+
+    monkeypatch.setattr(
+        matrix_module,
+        "find_strategy_entry",
+        lambda slug: SimpleNamespace(slug=slug, file_path=strategy_file),
+    )
+    monkeypatch.setattr(matrix_module, "get_engine", lambda name: FakeEngine())
+    monkeypatch.setattr(
+        matrix_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
+    )
+    monkeypatch.setattr(matrix_module, "save_grid_result", lambda **kw: None)
+
+    def _no_run_cell_job(*args, **kwargs):  # pragma: no cover - must not be called
+        raise AssertionError("run_cell_job must not run for a non-native engine")
+
+    monkeypatch.setattr(matrix_module, "run_cell_job", _no_run_cell_job)
+
+    result = matrix_module.run_strategy_grid(
+        strategy_slug="example_sma",
+        symbols=["JGRID3"],
+        timeframes=["1h"],
+        start="2024-01-01",
+        end="2024-03-31",
+        engine_name="fake_engine",
+    )
+
+    cell = result["results"]["JGRID3"]["1h"]
+    assert cell["status"] == "error"
+    assert "fake engine marker" in cell["error"]
