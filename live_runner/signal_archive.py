@@ -310,7 +310,9 @@ class SignalArchive:
             # close sentinel, which is not a record. ``max`` because the writer
             # does not take ``_state_lock``: it can finish a record in the
             # window between ``put_nowait`` and ``enqueued += 1``, making the
-            # raw difference transiently negative.
+            # raw difference transiently negative - so ``pending`` is a
+            # best-effort lower bound, exact once the writer has drained
+            # (which ``close_archive`` waits for before this is read).
             "pending": max(0, self.enqueued - self.completed),
             "closed_refused": self.closed_refused,
         }

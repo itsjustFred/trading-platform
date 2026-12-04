@@ -697,7 +697,11 @@ def require_verifiable_worker_join() -> None:
 
     The attribute itself is the contract, not the loop's module name: any
     loop that exposes a default executor the join can shut down and verify
-    is acceptable, and a look-alike module name proves nothing.
+    is acceptable, and a look-alike module name proves nothing. The join
+    re-verifies at shutdown regardless: ``executor.shutdown(wait=True)``
+    runs inside the join and its failure is relayed and raised, so an
+    attribute that exists but is not a working executor fails loudly there
+    rather than releasing the lock unverified.
     """
     loop = asyncio.get_running_loop()
     if not hasattr(loop, "_default_executor"):
