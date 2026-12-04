@@ -328,6 +328,16 @@ class EntryGate:
                 ),
                 timeout=daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS,
             )
+        except TimeoutError as exc:
+            # ``wait_for``'s own timeout, not an attribution failure: it must
+            # still take the documented fail-closed path, or the operator gets
+            # an anonymous refusal with an empty reason and no alert.
+            raise daemon.DeploymentAttributionError(
+                f"Reading this deployment's share of the open book on account "
+                f"'{self.deployment.account_id}' exceeded "
+                f"{daemon.PRE_SUBMIT_CAPS_FETCH_TIMEOUT_SECONDS:g}s; the "
+                "per-deployment position cap cannot be measured."
+            ) from exc
         except daemon.DeploymentAttributionError as exc:
             daemon.logger.error(
                 "ALERT: per-deployment position attribution is unreadable; "

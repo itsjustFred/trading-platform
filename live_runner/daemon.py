@@ -807,22 +807,33 @@ def size_live_signal_for_submission(
             deployment_id=str(deployment.id),
             symbol=signal.symbol,
         )
+    trusted_deployment_positions: int | None = None
     if deployment_positions is not None:
         trusted_deployment_positions = coerce_setting_int(
             deployment_positions,
             field_name="deployment_positions",
             minimum=0,
         )
-        if trusted_deployment_positions >= limits.deployment:
-            raise PositionLimitError(
-                scope="deployment",
-                count=trusted_deployment_positions,
-                limit=limits.deployment,
-                account_id=deployment.account_id,
-                deployment_id=str(deployment.id),
-                symbol=signal.symbol,
-                basis=deployment_positions_basis,
-            )
+    elif current_positions is not None and limits.deployment < limits.account:
+        # A caller that measured the account but not this deployment's share
+        # still gets the cap it configured: the account count is the
+        # conservative reading (it can only over-count THIS deployment, which
+        # is the same rule a netted book applies), so a configured deployment
+        # cap is never silently skipped because an argument was omitted.
+        trusted_deployment_positions = trusted_positions
+        deployment_positions_basis = ACCOUNT_COUNT_BASIS
+    if trusted_deployment_positions is not None and (
+        trusted_deployment_positions >= limits.deployment
+    ):
+        raise PositionLimitError(
+            scope="deployment",
+            count=trusted_deployment_positions,
+            limit=limits.deployment,
+            account_id=deployment.account_id,
+            deployment_id=str(deployment.id),
+            symbol=signal.symbol,
+            basis=deployment_positions_basis,
+        )
     resolved_timeframe = (
         str(metadata.get("timeframe") or deployment.timeframe).strip() or deployment.timeframe
     )
@@ -2327,6 +2338,20 @@ async def _deployment_open_positions_count(
             f"'{type(adapter).__name__}' cannot attribute positions to entry "
             "signals; the per-deployment position cap cannot be measured."
         )
+    # The precondition the prose above states, made executable: this call rewrites
+    # the adapter's position maps, so it belongs inside the account's
+    # order-placement section. It cannot take the lock itself (both production
+    # callers already hold it, and the lock is non-reentrant), so an unlocked
+    # caller is refused loudly here instead of silently racing a sibling
+    # submission's exit resolver against a half-rewritten map.
+    if not account_order_lock(deployment.account_id).locked():
+        raise DeploymentAttributionError(
+            f"Position attribution for deployment '{deployment.id}' on account "
+            f"'{deployment.account_id}' ran without the account "
+            "order-placement lock held; refusing rather than reading and "
+            "rewriting the adapter's position maps outside the serialized "
+            "section."
+        )
     try:
         owned_signal_ids = await asyncio.to_thread(
             list_live_deployment_entry_signal_ids, str(deployment.id)
@@ -2368,6 +2393,7 @@ async def _deployment_open_positions_count(
                 "owned_positions": owned_count,
                 "unresolved_positions": len(resolution.unresolved),
                 "foreign_positions": len(resolution.foreign_position_ids),
+                "account_positions": account_positions_count,
                 "account_cap": limits.account,
                 "deployment_cap": limits.deployment,
             }

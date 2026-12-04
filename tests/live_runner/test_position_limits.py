@@ -33,7 +33,7 @@ from uuid import uuid4
 import pytest
 
 import live_runner.daemon as daemon
-from live_runner.account_order_lock import account_order_lock
+from live_runner.account_order_lock import account_order_lock, account_order_placement
 from live_runner.base_adapter import (
     BaseLiveAdapter,
     LivePipValue,
@@ -163,10 +163,19 @@ class _UnattributingAdapter(_Adapter):
     resolve_owned_positions = BaseLiveAdapter.resolve_owned_positions
 
 
+async def _prepare_async(adapter: _Adapter, deployment: LiveDeploymentConfig):
+    # Production shape: the callers of ``prepare_order_with_risk`` hold the
+    # account order-placement lock around it, and "attribution" asserts it. The
+    # helper runs under the lock too, so a lock-free call fails here instead of
+    # silently reaching a live path that requires it.
+    async with account_order_placement(ACCOUNT):
+        return await daemon.prepare_order_with_risk(
+            adapter, deployment, _signal(deployment)
+        )
+
+
 def _prepare(adapter: _Adapter, deployment: LiveDeploymentConfig):
-    return asyncio.run(
-        daemon.prepare_order_with_risk(adapter, deployment, _signal(deployment))
-    )
+    return asyncio.run(_prepare_async(adapter, deployment))
 
 
 def _siblings(monkeypatch: pytest.MonkeyPatch, deployments: list[LiveDeploymentConfig]) -> None:
@@ -449,6 +458,102 @@ class _LockProbeAdapter(_Adapter):
         self.lock_held.append(account_order_lock(ACCOUNT).locked())
         return await super().resolve_owned_positions(owned_entry_signal_ids)
 
+
+def test_attribution_without_the_order_placement_lock_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock requirement is executable, not prose.
+
+    ``resolve_owned_positions`` rewrites the adapter's position maps, and a
+    concurrent exit resolver or STOPPED sweep could pin a close to a position
+    id from a half-rewritten map. A caller that skips the account's
+    order-placement section is refused loudly here, before any map is touched,
+    instead of racing in production."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=2)
+    adapter = _LockProbeAdapter(
+        positions=_positions(1.0),
+        account_type_value="hedged",
+        resolution=OwnedPositionsResolution(
+            owned_position_ids=(100,), unresolved=()
+        ),
+    )
+    _siblings(monkeypatch, [deployment, _other_deployment()])
+    _entry_ids(monkeypatch, ["entry-signal-1"])
+
+    with pytest.raises(daemon.DeploymentAttributionError, match="without the account"):
+        asyncio.run(
+            daemon.prepare_order_with_risk(adapter, deployment, _signal(deployment))
+        )
+
+    assert adapter.lock_held == []
+
+
+def test_omitted_deployment_count_still_checks_the_deployment_cap() -> None:
+    """A caller that measures the account but not this deployment's share
+
+    still gets the cap it configured: the account count is the conservative
+    reading (it can only over-count THIS deployment, the same rule a netted
+    book applies), so omitting an argument cannot silently disable
+    ``max_deployment_positions``."""
+    deployment = _deployment(max_positions=5, max_deployment_positions=2)
+    # One open position: under both caps, so the entry is sized normally.
+    sized = daemon.size_live_signal_for_submission(
+        _signal(deployment),
+        deployment,
+        account_balance=100_000.0,
+        current_positions=1,
+    )
+    assert sized.metadata["qty"] > 0
+
+    # Two open positions: above the DEPLOYMENT cap (2) while the account cap (5)
+    # still has room, so the cap that was configured to bind first still binds.
+    with pytest.raises(daemon.PositionLimitError) as excinfo:
+        daemon.size_live_signal_for_submission(
+            _signal(deployment),
+            deployment,
+            account_balance=100_000.0,
+            current_positions=2,
+        )
+    assert excinfo.value.scope == "deployment"
+    assert excinfo.value.count == 2
+
+
+def test_attribution_accounts_for_every_open_position(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every open position is classified exactly once.
+
+    ``owned + unresolved + foreign`` is the account count the caps are both
+    measured against, so a position can neither be double-counted nor vanish:
+    a silent gap here would widen the difference between this deployment's cap
+    and its real count of open positions."""
+    deployment = _deployment(max_positions=10, max_deployment_positions=3)
+    adapter = _shared_hedged(
+        monkeypatch,
+        deployment,
+        owned=(100,),
+        foreign=(101,),
+        unresolved=("position-id:102:no-opening-order",),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _prepare(adapter, deployment)
+
+    attribution_logs = [
+        getattr(record, "data", {})
+        for record in caplog.records
+        if "Per-deployment position attribution" in record.getMessage()
+    ]
+    assert len(attribution_logs) == 1
+    logged = attribution_logs[0]
+    assert (
+        logged["owned_positions"]
+        + logged["unresolved_positions"]
+        + logged["foreign_positions"]
+        == logged["account_positions"]
+        == 3
+    )
 
 def test_attribution_runs_under_the_account_order_placement_lock(
     monkeypatch: pytest.MonkeyPatch,
