@@ -565,11 +565,13 @@ class TestPhaseBudgets:
         )
 
     def test_signal_archive_stats_missing_a_counter_fails_loudly(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Every counter the loss check reads is load-bearing: a stats
-        mapping without ``dropped`` must raise, not read as zero and pass
-        the check silently - the same contract ``pending`` already has."""
+        mapping without ``dropped`` must fail the run closed with the loss
+        alert, not read as zero and pass silently - and not propagate a
+        ``KeyError`` out of the shutdown ``finally``, where it would mask an
+        in-flight crash's verdict."""
 
         class _IncompleteArchive:
             def close(self, timeout: float | None = None) -> None:
@@ -584,8 +586,16 @@ class TestPhaseBudgets:
             supervisor, "get_signal_archive", lambda: _IncompleteArchive()
         )
 
-        with pytest.raises(KeyError):
-            asyncio.run(_cleanup())
+        assert asyncio.run(_cleanup()) is False
+        assert any(
+            record.levelno >= logging.ERROR
+            and getattr(record, "data", {}).get("alert")
+            == "signal_archive_records_lost"
+            for record in phase_log.records
+        ), (
+            "no ERROR record with the signal_archive_records_lost alert key; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
 
     def test_signal_archive_close_raising_fails_the_phase(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch

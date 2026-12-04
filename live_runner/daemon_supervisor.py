@@ -614,49 +614,68 @@ async def shutdown_cleanup(
     # the phase that was supposed to flush it fails the run. ``pending`` (not
     # ``queued``) is the count: the queue can also hold the close sentinel,
     # which is not a record.
-    archive_stats = get_signal_archive().stats()
-    # Every counter the check reads is load-bearing: ``pending`` directly,
-    # the rest as deltas against ``archive_baseline``. A stats mapping
-    # without one must fail loudly here, not read as zero and pass the loss
-    # check silently - ``[]``, never ``.get``.
-    pending = archive_stats["pending"]
-    # The counters are cumulative for the process, so each is a delta across
-    # this cleanup: a record lost before the stop was already logged when it
-    # happened, and a flat counter must not re-fire the alert on every later
-    # shutdown. ``write_errors`` is a delta rather than ``pending`` because a
-    # record whose write fails is still counted ``completed`` by the writer;
-    # ``dropped`` is a delta for the same reason it cannot be ``pending`` - a
-    # record refused by the full queue never entered it. A positive ``dropped``
-    # delta fails the run like a write error: a queue that filled during this
-    # shutdown's drain is loss this shutdown caused, not backlog still
-    # draining. ``closed_refused`` stays loud-not-fatal: a record refused
-    # because the archive was already closed is dropped by design, but it is
-    # still audit-trail loss, so it gets its own ERROR - without the ``alert``
-    # key, which marks this shutdown's unrecovered loss for monitoring.
-    # ``enqueue_errors`` is a delta for the same reason ``dropped`` is: a
-    # ``record()`` that fails before the queue never enters ``pending`` and
-    # is neither a drop nor a write error, so without its own delta the loss
-    # would report clean.
-    write_errors = (
-        archive_stats["write_errors"] - archive_baseline["write_errors"]
-    )
-    dropped = archive_stats["dropped"] - archive_baseline["dropped"]
-    enqueue_errors = (
-        archive_stats["enqueue_errors"]
-        - archive_baseline["enqueue_errors"]
-    )
-    closed_refused = (
-        archive_stats["closed_refused"] - archive_baseline["closed_refused"]
-    )
-    archive_data = {
-        "phase": "close_archive",
-        "pending": pending,
-        "write_errors": write_errors,
-        "dropped": dropped,
-        "enqueue_errors": enqueue_errors,
-        "closed_refused": closed_refused,
-        "written": archive_stats["written"],
-    }
+    try:
+        archive_stats = get_signal_archive().stats()
+        # Every counter the check reads is load-bearing: ``pending``
+        # directly, the rest as deltas against ``archive_baseline``. A stats
+        # mapping without one must fail loudly here, not read as zero and
+        # pass the loss check silently.
+        pending = archive_stats["pending"]
+        # The counters are cumulative for the process, so each is a delta
+        # across this cleanup: a record lost before the stop was already
+        # logged when it happened, and a flat counter must not re-fire the
+        # alert on every later shutdown. ``write_errors`` is a delta rather
+        # than ``pending`` because a record whose write fails is still
+        # counted ``completed`` by the writer; ``dropped`` is a delta for the
+        # same reason it cannot be ``pending`` - a record refused by the full
+        # queue never entered it. A positive ``dropped`` delta fails the run
+        # like a write error: a queue that filled during this shutdown's
+        # drain is loss this shutdown caused, not backlog still draining.
+        # ``closed_refused`` stays loud-not-fatal: a record refused because
+        # the archive was already closed is dropped by design, but it is
+        # still audit-trail loss, so it gets its own ERROR - without the
+        # ``alert`` key, which marks this shutdown's unrecovered loss for
+        # monitoring. ``enqueue_errors`` is a delta for the same reason
+        # ``dropped`` is: a ``record()`` that fails before the queue never
+        # enters ``pending`` and is neither a drop nor a write error, so
+        # without its own delta the loss would report clean.
+        write_errors = (
+            archive_stats["write_errors"] - archive_baseline["write_errors"]
+        )
+        dropped = archive_stats["dropped"] - archive_baseline["dropped"]
+        enqueue_errors = (
+            archive_stats["enqueue_errors"]
+            - archive_baseline["enqueue_errors"]
+        )
+        closed_refused = (
+            archive_stats["closed_refused"]
+            - archive_baseline["closed_refused"]
+        )
+        archive_data = {
+            "phase": "close_archive",
+            "pending": pending,
+            "write_errors": write_errors,
+            "dropped": dropped,
+            "enqueue_errors": enqueue_errors,
+            "closed_refused": closed_refused,
+            "written": archive_stats["written"],
+        }
+    except KeyError as exc:
+        # This runs inside the shutdown ``finally``: a missing counter must
+        # fail the run closed, not propagate a KeyError that would mask an
+        # in-flight crash's verdict or skip the rest of the check.
+        logger.error(
+            "Signal archive stats are missing a counter the loss check "
+            "requires; treating the shutdown as having lost records",
+            extra={
+                "data": {
+                    "phase": "close_archive",
+                    "missing_key": str(exc),
+                    "alert": "signal_archive_records_lost",
+                }
+            },
+        )
+        return False
     if pending or write_errors or dropped or enqueue_errors:
         ok = False
         logger.error(
