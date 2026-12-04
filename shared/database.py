@@ -35,7 +35,7 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 from sqlmodel.sql.expression import SelectOfScalar
@@ -2048,7 +2048,7 @@ def _describe_foreign_key_violations(connection: Connection, violations: list) -
 
 
 @contextmanager
-def _schema_migration_connection(engine: Any | None = None) -> Iterator[Connection]:
+def _schema_migration_connection(engine: Engine | None = None) -> Iterator[Connection]:
     """Run SQLite schema changes with FK DDL disabled, then validate before commit.
 
     ``engine`` defaults to the process-wide ``get_engine()``; callers
@@ -3044,7 +3044,7 @@ def _migrate_live_submission_claim_uniqueness(connection: Connection) -> None:
     )
 
 
-def _migrate_schema(engine: Any | None = None) -> None:
+def _migrate_schema(engine: Engine | None = None) -> None:
     with _schema_migration_connection(engine) as connection:
         # The column migrations must stay ahead of the backfill: `_backfill_smoke_deployments`
         # inserts a `live_deployments` row naming `signal_source`, `settings` and friends, which do

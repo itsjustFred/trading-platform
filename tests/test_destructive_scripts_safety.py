@@ -450,6 +450,51 @@ def test_declared_slippage_without_listed_key_still_refused(monkeypatch):
     ]
 
 
+def test_declared_fee_without_listed_key_still_refused(monkeypatch):
+    """Fee-side mirror of the slippage placeholder: ``fee_declared`` lives
+    next to ``resolve_fee_model`` and can recognise a declaration the
+    script's mirrored key list does not name yet."""
+    from scripts import regenerate_backtests as script
+
+    monkeypatch.setattr(
+        script, "fee_declared", lambda params: "fee_per_lot" in params
+    )
+
+    assert script._declared_cost_keys({"fee_per_lot": 1.0}) == ["fee (declared)"]
+
+
+def test_plan_regeneration_flags_unresolvable_strategy_parameters(
+    monkeypatch, tmp_path
+):
+    """A strategy whose parameters cannot be resolved cannot be proven
+    cost-clean: the plan flags it so the run refuses before the purge
+    instead of discovering the failure after the corpus is gone."""
+    from scripts import regenerate_backtests as script
+
+    strategy_dir = tmp_path / "strategies" / "broken_strategy"
+    strategy_dir.mkdir(parents=True)
+    strategy_path = strategy_dir / "broken_strategy.py"
+    strategy_path.write_text("STRATEGY_META = {\n", encoding="utf-8")
+
+    monkeypatch.setattr(script, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(script, "detect_strategy_type", lambda _p, _root: object())
+    monkeypatch.setattr(script, "load_strategy_meta", lambda _p, _root: {"tags": {}})
+    monkeypatch.setattr(
+        script, "_build_symbol_index", lambda _d: {"EURUSD": {"1h": [tmp_path / "x.parquet"]}}
+    )
+    monkeypatch.setattr(
+        script, "_read_parquet_date_range", lambda _p: ("2024-01-01", "2024-02-01")
+    )
+    monkeypatch.setattr(script, "_count_sqlite_backtests", lambda: 0)
+
+    plan = script.plan_regeneration(strategies=[str(strategy_path)])
+
+    assert [entry["strategy"] for entry in plan.entries] == ["broken_strategy"]
+    assert len(plan.cost_conflicts) == 1
+    assert "broken_strategy" in plan.cost_conflicts[0]
+    assert "could not resolve" in plan.cost_conflicts[0]
+
+
 def test_regenerate_refuses_cost_declaring_strategy_before_purge(
     isolated_db, monkeypatch, tmp_path
 ):

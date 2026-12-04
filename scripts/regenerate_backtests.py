@@ -69,6 +69,7 @@ _guard.ensure_own_checkout("regenerate_backtests")
 import shared  # noqa: F401
 from runner.cli import get_engine
 from runner.engines.base import resolve_strategy_parameters
+from runner.fees import fee_declared
 from runner.run_request import EngineRunRequest, build_backtest_config
 from runner.slippage import slippage_declared
 from runner.stats import compute_stats_for_result
@@ -607,7 +608,12 @@ def plan_regeneration(
 
     for entry in plan.entries:
         cost_keys = _strategy_declared_cost_keys(Path(entry["path"]))
-        if cost_keys:
+        if cost_keys is None:
+            plan.cost_conflicts.append(
+                f"{entry['strategy']}: could not resolve STRATEGY_META.parameters "
+                "for the cost-model check"
+            )
+        elif cost_keys:
             plan.cost_conflicts.append(
                 f"{entry['strategy']}: STRATEGY_META.parameters declares its own "
                 f"cost model ({', '.join(cost_keys)})"
@@ -645,7 +651,8 @@ def _engine_declares_sizing(engine_name: str, parameters: dict[str, Any]) -> boo
         return False
 
 
-_FEE_COST_KEYS = ("fee_model", "fee_rate", "fee_flat_per_trade")
+_FEE_MODEL_KEY = "fee_model"
+_FEE_RATE_KEYS = ("fee_rate", "fee_flat_per_trade")
 _SLIPPAGE_COST_KEYS = (
     "slippage_model",
     "slippage",
@@ -655,54 +662,60 @@ _SLIPPAGE_COST_KEYS = (
 )
 
 
-def _strategy_declared_cost_keys(strategy_path: Path) -> list[str]:
-    """Declared cost keys for planning, before anything is destroyed.
+def _declared_fee_keys(parameters: dict[str, Any]) -> list[str]:
+    """The ``fee_model``/rate/``fees`` entries present in ``parameters``."""
+    matched: list[str] = []
+    if parameters.get(_FEE_MODEL_KEY) is not None:
+        matched.append(_FEE_MODEL_KEY)
+    matched.extend(key for key in _FEE_RATE_KEYS if key in parameters)
+    fees = parameters.get("fees")
+    if fees is not None and str(fees).strip().lower() != "zero":
+        matched.append("fees")
+    return matched
 
-    Parameters that cannot be resolved stay a run-time failure inside
-    ``_run_strategy`` — the plan only refuses conflicts it can prove.
-    """
-    try:
-        parameters = resolve_strategy_parameters(strategy_path, {})
-    except (OSError, RuntimeError, ValueError, KeyError, ImportError):
-        return []
-    return _declared_cost_keys(parameters)
+
+def _declared_slippage_keys(parameters: dict[str, Any]) -> list[str]:
+    """The ``_SLIPPAGE_COST_KEYS`` entries carrying a value in ``parameters``."""
+    return [
+        key
+        for key in _SLIPPAGE_COST_KEYS
+        if parameters.get(key) is not None and parameters.get(key) != {}
+    ]
 
 
 def _declared_cost_keys(parameters: dict[str, Any]) -> list[str]:
     """Cost-model keys in ``parameters`` that the gross override would hide.
 
-    Mirrors what ``runner.fees.resolve_fee_model`` and
-    ``runner.slippage.slippage_declared`` treat as a declared cost. Gross-
-    equivalent spellings (``fees='zero'``, ``slippage='none'``) agree with
-    the override and are not conflicts; anything costed is.
+    Detects the same cost-model keys that ``runner.fees.resolve_fee_model``
+    and ``runner.slippage.slippage_declared`` treat as declarations;
+    validation is left to the run-time resolvers. Gross-equivalent
+    spellings (``fees='zero'``, ``slippage='none'``) agree with the
+    override and are not conflicts; anything costed is. When a resolver
+    oracle (``fee_declared``/``slippage_declared``) recognises a
+    declaration that none of the mirrored keys name — a cost key added to
+    a resolver later — the conflict is still reported under a placeholder
+    rather than silently overridden.
     """
     keys: list[str] = []
-    for key in _FEE_COST_KEYS:
-        # resolve_fee_model keys off presence for the rate keys (even a
-        # None value builds a NotionalFeeModel) and off non-None for
-        # fee_model.
-        if key == "fee_model":
-            if parameters.get(key) is not None:
-                keys.append(key)
-        elif key in parameters:
-            keys.append(key)
-    fees = parameters.get("fees")
-    if fees is not None and str(fees).strip().lower() != "zero":
-        keys.append("fees")
+    if fee_declared(parameters):
+        keys.extend(_declared_fee_keys(parameters) or ["fee (declared)"])
     if slippage_declared(parameters):
-        matched = [
-            key
-            for key in _SLIPPAGE_COST_KEYS
-            if parameters.get(key) is not None and parameters.get(key) != {}
-        ]
-        keys.extend(matched)
-        if not matched:
-            # ``slippage_declared`` recognised a declaration that none of the
-            # mirrored keys name (a tuning key added to the resolver later):
-            # refuse under a placeholder rather than let the gross-parity
-            # override silently discard it.
-            keys.append("slippage (declared)")
+        keys.extend(_declared_slippage_keys(parameters) or ["slippage (declared)"])
     return keys
+
+
+def _strategy_declared_cost_keys(strategy_path: Path) -> list[str] | None:
+    """Declared cost keys for planning, before anything is destroyed.
+
+    ``None`` when the parameters cannot be resolved: such a strategy
+    cannot be proven cost-clean either, so the plan reports it as a
+    conflict rather than discovering the failure after the purge.
+    """
+    try:
+        parameters = resolve_strategy_parameters(strategy_path, {})
+    except (OSError, RuntimeError, ValueError, KeyError, ImportError):
+        return None
+    return _declared_cost_keys(parameters)
 
 
 def _run_strategy(

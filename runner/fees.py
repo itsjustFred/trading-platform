@@ -154,3 +154,27 @@ def resolve_fee_model(params: dict[str, Any] | None) -> FeeModel:
         "Missing fee/slippage config: pass fee_rate/fee_flat_per_trade, "
         "an explicit fee_model, or fees='zero' to declare a no-cost run."
     )
+
+
+def fee_declared(params: dict[str, Any] | None) -> bool:
+    """True when ``params`` declare a fee cost ``fees='zero'`` would hide.
+
+    The boolean oracle ``resolve_fee_model`` does not expose — the same
+    role ``runner.slippage.slippage_declared`` plays for slippage. Callers
+    that overlay a gross declaration (backtest regeneration) need it so a
+    cost declaration added to the resolver later cannot be silently
+    discarded; keep it next to ``resolve_fee_model`` so the two cannot
+    drift apart.
+
+    Mirrors the resolver's own rules: ``fee_model`` counts on a non-``None``
+    value, ``fee_rate``/``fee_flat_per_trade`` on key *presence* (even a
+    ``None`` value builds a ``NotionalFeeModel``), and ``fees`` on any
+    spelling other than ``'zero'``.
+    """
+    params = dict(params or {})
+    if params.get("fee_model") is not None:
+        return True
+    if "fee_rate" in params or "fee_flat_per_trade" in params:
+        return True
+    fees = params.get("fees")
+    return fees is not None and str(fees).strip().lower() != "zero"
