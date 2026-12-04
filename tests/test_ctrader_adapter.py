@@ -6709,6 +6709,40 @@ def test_resolve_owned_positions_unproven_positions_are_outstanding(
     assert resolution.blocks_stamp
 
 
+def test_resolve_owned_positions_unbuildable_row_is_unresolved_not_fatal(
+    monkeypatch,
+) -> None:
+    """A position whose row cannot be built (unmapped symbol id) marks only
+    itself unresolved - it must not abort attribution for the whole book."""
+    import uuid as _uuid
+
+    a, b = str(_uuid.uuid4()), str(_uuid.uuid4())
+    unmapped = _open_position(position_id=20, volume=500)
+    unmapped.tradeData.symbolId = 999
+    adapter = _positions_adapter(
+        [
+            _open_position(position_id=10, volume=500),
+            unmapped,
+            _open_position(position_id=12, volume=500),
+        ]
+    )
+    _stub_resolver(
+        monkeypatch,
+        adapter,
+        {
+            10: _position_orders(_position_order(100, a)),
+            12: _position_orders(_position_order(100, b)),
+        },
+    )
+
+    resolution = asyncio.run(adapter.resolve_owned_positions({a}))
+
+    assert resolution.owned_position_ids == (10,)
+    assert resolution.unresolved == ("position-id:20:row-unreadable",)
+    assert resolution.foreign_position_ids == (12,)
+    assert resolution.blocks_stamp
+
+
 def test_resolve_owned_positions_scale_in_same_signal_is_owned(
     monkeypatch,
 ) -> None:

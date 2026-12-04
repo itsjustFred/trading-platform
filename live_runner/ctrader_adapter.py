@@ -2874,8 +2874,19 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
         }
         observed_position_ids: dict[str, list[int]] = {}
         observed_volumes: dict[int, int] = {}
+        row_unreadable: set[int] = set()
         for position in positions:
-            row = self._position_row(position, symbol_id_to_name)
+            try:
+                row = self._position_row(position, symbol_id_to_name)
+            except Exception:  # except-kind: money-decision
+                # One unbuildable row (e.g. a foreign position on a symbol id
+                # the cache has not loaded) must not abort attribution for
+                # the whole book; the classification loop marks it unresolved.
+                raw_id = getattr(position, "positionId", None)
+                position_id = self._positive_int(raw_id)
+                if position_id is not None:
+                    row_unreadable.add(position_id)
+                continue
             if row is None or row["position_id"] <= 0:
                 continue
             observed_position_ids.setdefault(row["symbol"], []).append(
@@ -2900,6 +2911,9 @@ class CTraderLiveAdapter(BaseLiveAdapter, CTraderBrokerCloseScan):
             )
             if position_id is None:
                 unresolved.append(f"{label}:unreadable-id")
+                continue
+            if position_id in row_unreadable:
+                unresolved.append(f"{label}:row-unreadable")
                 continue
             try:
                 orders = await self._position_orders_for_exit_target(position_id)
