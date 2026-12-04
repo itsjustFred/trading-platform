@@ -258,7 +258,11 @@ def cmd_run(args):
                     args, "intrabar_resolution", "open_close"
                 )
                 or "open_close",
-                signal_exit_fill=getattr(args, "signal_exit_fill", None),
+                # argparse uses "" for "flag not given"; the builder treats
+                # only None as unset and fails loudly on a blank string.
+                signal_exit_fill=(
+                    getattr(args, "signal_exit_fill", None) or None
+                ),
                 data_dir=args.data_dir or "",
                 parameters=resolved_parameters,
             ),
