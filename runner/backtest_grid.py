@@ -710,6 +710,11 @@ def _run_backtest_in_process_body(request: CellRequest) -> dict[str, Any]:
         else {}
     )
     backtest_result.meta.data = {**meta_data, GRID_IDENTITY_KEY: identity}
+    if pin_fallback:
+        # The cell record flag lives in the grid row; stamp the artifact
+        # too so a persisted trades.json shows on its own that the run
+        # was unpinned — no cross-referencing grid_summary.json needed.
+        backtest_result.meta.data["pin_fallback"] = True
     # #130: engines outside the slippage scope record an explicit "not
     # modeled" note on every cell artifact — the same record `runner.cli
     # run` writes — never silence. Slippage-capable engines (native)
@@ -1090,6 +1095,12 @@ def run_backtest_grid(
     summary["ok"] = sum(1 for row in rows if row.get("status") == "ok")
     summary["failed"] = sum(1 for row in rows if row.get("status") == "failed")
     summary["skipped_existing"] = sum(1 for row in rows if row.get("status") == "skipped_existing")
+    # Cells whose manifest/content pin failed mid-run and degraded to the
+    # unpinned legacy path — a nonzero count means the grid ran partly
+    # without the #556 pin guarantee.
+    summary["pin_fallback_cells"] = sum(
+        1 for row in rows if row.get("pin_fallback")
+    )
     summary["matrix_csv"] = str(write_matrix_csv(output_dir, rows))
 
     summary_path = output_dir / "grid_summary.json"

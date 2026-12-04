@@ -220,6 +220,15 @@ def run_strategy_grid(
         "timeframes": timeframes,
         "results": results_matrix,
         "engine": engine_name,
+        # Cells whose manifest/content pin failed mid-run and degraded to
+        # the unpinned legacy path — a nonzero count means the grid ran
+        # partly without the #556 pin guarantee.
+        "pin_fallback_cells": sum(
+            1
+            for cells in results_matrix.values()
+            for cell in cells.values()
+            if cell.get("pin_fallback")
+        ),
     }
 
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -713,6 +722,11 @@ def run_backtest_matrix(
         "failed_cells": sum(1 for row in all_rows if row.get("status") == "failed"),
         "skipped_existing_cells": sum(
             1 for row in all_rows if row.get("status") == "skipped_existing"
+        ),
+        # Cells degraded to the unpinned legacy path after a mid-run pin
+        # failure — see ``backtest_grid``'s ``pin_fallback_cells``.
+        "pin_fallback_cells": sum(
+            1 for row in all_rows if row.get("pin_fallback")
         ),
         "daily_equity_rows": len(all_daily_rows),
         "matrix_csv": str(matrix_csv),

@@ -379,6 +379,36 @@ def test_run_job_detects_dataset_content_change_mid_run(
         run_job(spec, tmp_path / "out", data_dir=data_root)
 
 
+def test_dataset_content_pin_refuses_foreign_source_entry(
+    store, monkeypatch
+):
+    """``find_dataset`` can match by asset-class/region and return an
+    entry whose declared ``source`` differs from the pinned source — the
+    files the engine reads are then outside the pinned manifest, so the
+    content pin must refuse rather than silently skip the frame (an
+    in-place rewrite of it would pass the re-verify)."""
+    from types import SimpleNamespace
+
+    data_root, _sha = store
+    real_find = ohlcv_store.find_dataset
+
+    def _foreign(root, symbol, timeframe, *, data_source=None, **kwargs):
+        entry = real_find(
+            root, symbol, timeframe, data_source=data_source, **kwargs
+        )
+        if entry is None:
+            return None
+        return SimpleNamespace(
+            source="other-src",
+            segments=entry.segments,
+            path=entry.path,
+        )
+
+    monkeypatch.setattr(ohlcv_store, "find_dataset", _foreign)
+    with pytest.raises(ManifestMismatchError, match="cannot fingerprint"):
+        rjob._dataset_content_pin(data_root, "PARITY", "1h", "testsrc")
+
+
 def test_run_job_missing_dataset_under_pinned_source(store, tmp_path):
     data_root, sha = store
     spec = _spec(sha, symbols=["NOTTHERE"])

@@ -743,6 +743,54 @@ def test_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
     )
 
 
+def test_grid_payload_counts_pin_fallback_cells(
+    monkeypatch, tmp_path, caplog, isolated_db
+):
+    """``grid_tester.run_strategy_grid`` folds the degraded-pin count
+    into the persisted payload — the grid record, not just per-cell
+    WARNING logs, shows the run went out partly unpinned."""
+    import logging
+
+    import runner.grid_tester as grid_tester_module
+
+    _write_data_dir_store("JGRIDFB3")
+
+    def _boom(spec, **kwargs):
+        raise rjob.ManifestMismatchError("manifest changed mid-run")
+
+    class FakeEngine:
+        name = "native"
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, config, strategy_path, progress_callback=None):
+            self.calls += 1
+            return SimpleNamespace(stats={"total_trades": 0}, trades=[])
+
+    engine = FakeEngine()
+    monkeypatch.setattr(grid_tester_module, "run_cell_job", _boom)
+    monkeypatch.setattr(grid_tester_module, "get_engine", lambda name: engine)
+    monkeypatch.setattr(
+        grid_tester_module, "GRID_RESULTS_DIR", tmp_path / "grid_results"
+    )
+
+    with caplog.at_level(logging.INFO, logger="runner.grid_tester"):
+        result = grid_tester_module.run_strategy_grid(
+            strategy_slug="example_sma",
+            symbols=["JGRIDFB3"],
+            timeframes=["1h"],
+            start="2024-01-01",
+            end="2024-03-31",
+            engine_name="native",
+        )
+
+    assert engine.calls == 1
+    cell = result["results"]["JGRIDFB3"]["1h"]
+    assert cell["pin_fallback"] is True
+    assert result["pin_fallback_cells"] == 1
+
+
 def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
     monkeypatch, tmp_path, caplog
 ):
@@ -792,6 +840,9 @@ def test_matrix_cell_falls_back_to_legacy_on_manifest_mismatch(
     assert cell["status"] == "success"
     assert cell["total_trades"] == 0.0
     assert cell["pin_fallback"] is True
+    # The degraded count is folded into the persisted grid payload —
+    # not just per-cell WARNING logs.
+    assert result["pin_fallback_cells"] == 1
     assert any(
         "fell back to the legacy path" in record.getMessage()
         and record.levelno == logging.WARNING
@@ -952,6 +1003,10 @@ def test_backtest_grid_cell_falls_back_to_legacy_on_manifest_mismatch(
     assert record["status"] == "ok", record.get("error")
     assert record["pin_fallback"] is True
     assert Path(record["output"]).is_file()
+    # The persisted artifact is stamped too — a trades.json shows on its
+    # own that the run was unpinned.
+    artifact = json.loads(Path(record["output"]).read_text())
+    assert artifact["meta"]["data"]["pin_fallback"] is True
 
 
 def test_backtest_grid_cell_attaches_daily_equity_exactly_once(
@@ -1085,6 +1140,17 @@ def test_no_runner_reads_canonical_stats_off_a_job_result():
         assert not re.search(r"run_cell_job\([^)]*\)\.stats\b", source), (
             module.__name__
         )
+        # Renaming the local must not evade the guard: bind every name
+        # assigned from ``run_job``/``run_cell_job`` and assert ``.stats``
+        # is never read off it — ``JobResult.stats`` is the canonical
+        # venue-annualised merge, not the engine's own stats.
+        for bound in re.findall(
+            r"(\w+)\s*=\s*(?:run_job|run_cell_job)\(", source
+        ):
+            assert not re.search(rf"\b{bound}\.stats\b", source), (
+                module.__name__,
+                bound,
+            )
     # The two runners that build cell payloads from a JobResult must go
     # through ``cell_stats`` — the single stats-convention decision
     # point. (``backtest_grid`` re-persists the full artifact instead;
@@ -1171,6 +1237,16 @@ def test_routed_cell_strips_venue_inputs_from_execution_context(
     for key in VENUE_CONTEXT_KEYS:
         assert key not in execution_context, key
     assert execution_context.get("symbols")
+    # The TOP-LEVEL venue fallbacks must be absent too:
+    # ``_result_venue_context``/``book_asset_class`` read
+    # ``meta.data["asset_class"]``/``["data_dir"]`` when
+    # ``execution_context`` lacks them, so a routed artifact carrying
+    # one the legacy artifact never wrote would flip the annualisation
+    # convention. (``source``/``timeframes``/``symbols`` exist on BOTH
+    # paths identically — the engine writes them — so they are pinned
+    # by the routed-vs-legacy artifact-parity differential instead.)
+    for key in ("asset_class", "data_dir"):
+        assert key not in payload["meta"]["data"], key
 
 
 def test_backtest_grid_cell_falls_back_for_non_native_engine(

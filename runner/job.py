@@ -608,11 +608,22 @@ def _dataset_content_pin(
             )
         except (ValueError, OSError):
             continue
-        if (
-            entry is None
-            or str(entry.source).strip().lower() != source.strip().lower()
-        ):
+        if entry is None:
+            # No dataset resolved for this timeframe — there is no file
+            # to fingerprint and the engine's own load will fail loudly.
             continue
+        if str(entry.source).strip().lower() != source.strip().lower():
+            # ``find_dataset`` matched by asset-class/region and returned
+            # a FOREIGN-source entry: the files the engine may read are
+            # not covered by the pinned source manifest, and skipping
+            # them would leave that frame unfingerprinted — an in-place
+            # rewrite would pass the re-verify. Refuse the pin instead,
+            # same as the base-timeframe refusal in ``run_job``.
+            raise ManifestMismatchError(
+                f"OHLCV dataset for {symbol} {candidate} resolved to "
+                f"source {entry.source!r}, not pinned source {source!r} "
+                "— cannot fingerprint the files the engine reads"
+            )
         for path in list(entry.segments) or [entry.path]:
             try:
                 stat = path.stat()

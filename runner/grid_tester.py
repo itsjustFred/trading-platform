@@ -229,6 +229,15 @@ def _grid_payload(
         "timeframes": timeframes,
         "results": results_matrix,
         "engine": engine_name,
+        # Cells whose manifest/content pin failed mid-run and degraded to
+        # the unpinned legacy path — a nonzero count means the grid ran
+        # partly without the #556 pin guarantee.
+        "pin_fallback_cells": sum(
+            1
+            for cells in results_matrix.values()
+            for cell in cells.values()
+            if cell.get("pin_fallback")
+        ),
     }
 
 
