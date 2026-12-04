@@ -147,6 +147,27 @@ class TestArgumentParsing:
         assert migration_calls == []
         _assert_nothing_was_written(tmp_data_dir)
 
+    def test_an_unverifiable_worker_join_gets_the_start_refused_exit_code(
+        self, monkeypatch: Any, capsys: Any
+    ) -> None:
+        """A loop that cannot expose a verifiable default executor is a
+        permanent start refusal, not a crash: it maps to ``EXIT_START_REFUSED``
+        (exit 5) so ``RestartPreventExitStatus=5`` stops systemd retrying a
+        condition that cannot succeed - the same contract as an
+        unresolvable ``DATABASE_URL``."""
+        from live_runner import daemon, daemon_supervisor
+
+        async def _refusing_run_daemon(**_kwargs: Any) -> None:
+            raise daemon_supervisor.WorkerJoinUnsupportedError(
+                "the event loop does not expose a default executor"
+            )
+
+        monkeypatch.setattr(daemon, "run_daemon", _refusing_run_daemon)
+        monkeypatch.setattr(daemon, "_leave_the_process", lambda code: None)
+
+        assert daemon_cli.main([]) == daemon_cli.EXIT_START_REFUSED
+        assert "default executor" in capsys.readouterr().err
+
 
 class TestSingleInstanceGuard:
     """The guard sits in ``run_daemon``: before the first database touch and every connect."""

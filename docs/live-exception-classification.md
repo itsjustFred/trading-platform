@@ -138,12 +138,13 @@ These broad handlers landed on main while this classification was in review, and
 | `pre_submit_caps.py` | broker-facts gather (quote/pip/balance/leverage) | money-decision | cancels siblings, refuses the order |
 | `pre_submit_caps.py` | `_record_cap_audit` audit write | loop-survival | observational; the cap decision stands |
 | `daemon_supervisor.py` | `join_default_executor` joiner-thread relay of `executor.shutdown` failures | loop-survival | infrastructure relay; re-raised on the loop thread |
+| `daemon_supervisor.py` | `require_verifiable_worker_join` refusal (`WorkerJoinUnsupportedError`) | money-decision | refuses the start before the lock; `daemon_cli` maps it to exit 5 (`EXIT_START_REFUSED`) so `RestartPreventExitStatus=5` stops systemd retrying a loop policy that cannot succeed |
 | `daemon.py` | `run_daemon` worker-join `BaseException` (interrupted or budget-expired join) | money-decision | keeps the single-instance lock and re-raises rather than handing it to a second daemon while DB writes may be in flight |
 | `broker_order_conflicts.py` | `pause_live_deployment_for_order_conflict` write failure | loop-survival | ERROR alert logged, remaining deployments still re-halted |
 | `daemon_supervisor.py` | `enforce_broker_order_conflict_halts` call in `sync_services_loop` | loop-survival | ERROR alert logged, next tick retries |
 | `daemon.py` | startup failure in `_run_daemon_locked` (logs and re-raises) | money-decision | ERROR record for the alert sink, exception propagates |
 | `daemon.py` | crash handler in `_run_daemon_locked` (logs, captures, re-raises) | money-decision | ERROR record + Sentry capture, exception propagates |
-| `daemon.py` | signal-archive close in the `_run_daemon_locked` shutdown `finally` | loop-survival | close_archive phase budget; records still pending at cleanup end fail the run (exit 1), records refused after close or dropped on a full queue log ERROR |
+| `daemon.py` | signal-archive close in the `_run_daemon_locked` shutdown `finally` | loop-survival | close_archive phase budget; records still pending, write errors, or queue-full drops *during this cleanup* (counter deltas) fail the run (exit 1) with the `signal_archive_records_lost` alert; records refused after close log ERROR without the alert |
 | `signal_archive.py` | archive enqueue/serialize/write/record, outcome sink | loop-survival | archive is observational; a dropped record trades nothing |
 
 ## `runner/` and `risk/` handlers

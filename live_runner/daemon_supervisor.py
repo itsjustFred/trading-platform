@@ -38,12 +38,14 @@ helpers - moving them verbatim is a separate, larger split.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 import time
 from collections.abc import Awaitable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from live_runner.base_adapter import BaseLiveAdapter, adapter_implements
 from live_runner.broker_order_conflicts import enforce_broker_order_conflict_halts
 from live_runner.shutdown import (
     CLEANUP_PHASE_COUNT,
@@ -58,7 +60,6 @@ from shared.database import database_lock_path, list_services, live_db_path
 from shared.logging import get_logger
 
 if TYPE_CHECKING:
-    from live_runner.base_adapter import BaseLiveAdapter
     from scheduler.scheduler import ServiceScheduler
 
 logger = get_logger("live-runner")
@@ -330,6 +331,45 @@ async def cancel_and_wait(tasks: Iterable[asyncio.Task[None]], *, timeout: float
         raise failures[0]
 
 
+async def disconnect_adapter(
+    adapter: BaseLiveAdapter,
+    *,
+    account_id: str,
+    reason: str,
+) -> bool:
+    """Disconnect one adapter. Returns ``False`` if the disconnect failed.
+
+    A failure is logged here and reported to the caller: the deployment sync
+    path only wants the log, while the shutdown counts it as a failed phase (a
+    session that did not close is not a clean stop).
+
+    Lives in this module, not ``live_runner.daemon``: ``daemon`` imports this
+    module, so a helper the shutdown phase needs cannot live on the far side
+    of that import without a function-local import that is only resolved at
+    shutdown time - a rename would then break every stop, not the import.
+    """
+    if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
+        return True
+    try:
+        result = adapter.disconnect()
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:  # except-kind: loop-survival
+        logger.warning(
+            "Adapter disconnect failed",
+            extra={
+                "data": {
+                    "account_id": account_id,
+                    "adapter": type(adapter).__name__,
+                    "reason": reason,
+                    "error": str(exc),
+                }
+            },
+        )
+        return False
+    return True
+
+
 async def shutdown_cleanup(
     *,
     loop_tasks: tuple[asyncio.Task[None], ...],
@@ -488,15 +528,11 @@ async def shutdown_cleanup(
         # single slow session spent the whole budget and left the rest connected.
         # The dict is cleared first so a timeout cannot make the caller think the
         # adapters are still live.
-        # Function-local import: ``live_runner.daemon`` imports this module, so
-        # the disconnect helper cannot be imported at module level.
-        from live_runner.daemon import _disconnect_adapter
-
         adapters = list(active_adapters.items())
         active_adapters.clear()
         results = await asyncio.gather(
             *(
-                _disconnect_adapter(adapter, account_id=account_id, reason="shutdown")
+                disconnect_adapter(adapter, account_id=account_id, reason="shutdown")
                 for account_id, adapter in adapters
             ),
             return_exceptions=True,
@@ -574,53 +610,55 @@ async def shutdown_cleanup(
     # ``queued``) is the count: the queue can also hold the close sentinel,
     # which is not a record.
     archive_stats = get_signal_archive().stats()
-    # ``pending`` is the load-bearing key: a stats mapping without it must
-    # fail loudly here, not read as zero and pass the loss check silently.
+    # Every counter the check reads is load-bearing: ``pending`` directly,
+    # the rest as deltas against ``archive_baseline``. A stats mapping
+    # without one must fail loudly here, not read as zero and pass the loss
+    # check silently - ``[]``, never ``.get``.
     pending = archive_stats["pending"]
-    # ``write_errors`` is a delta across this cleanup, not the cumulative
-    # counter: a record whose write fails is still counted ``completed`` by
-    # the writer, so ``pending`` reads zero while the audit trail lost it.
-    # Only errors raised during this shutdown fail the run - one lost before
-    # the stop was already ERROR-logged when it happened. The ``alert`` key
-    # gives monitoring a distinct event class: exit 1 keeps meaning "broker
-    # outcome may be unknown", this one means "audit trail only".
+    # The counters are cumulative for the process, so each is a delta across
+    # this cleanup: a record lost before the stop was already logged when it
+    # happened, and a flat counter must not re-fire the alert on every later
+    # shutdown. ``write_errors`` is a delta rather than ``pending`` because a
+    # record whose write fails is still counted ``completed`` by the writer;
+    # ``dropped`` is a delta for the same reason it cannot be ``pending`` - a
+    # record refused by the full queue never entered it. A positive ``dropped``
+    # delta fails the run like a write error: a queue that filled during this
+    # shutdown's drain is loss this shutdown caused, not backlog still
+    # draining. ``closed_refused`` stays loud-not-fatal: a record refused
+    # because the archive was already closed is dropped by design, but it is
+    # still audit-trail loss, so it gets its own ERROR - without the ``alert``
+    # key, which marks this shutdown's unrecovered loss for monitoring.
     write_errors = (
-        archive_stats.get("write_errors", 0)
-        - archive_baseline.get("write_errors", 0)
+        archive_stats["write_errors"] - archive_baseline["write_errors"]
     )
-    closed_refused = archive_stats.get("closed_refused", 0)
-    dropped = archive_stats.get("dropped", 0)
+    dropped = archive_stats["dropped"] - archive_baseline["dropped"]
+    closed_refused = (
+        archive_stats["closed_refused"] - archive_baseline["closed_refused"]
+    )
     archive_data = {
         "phase": "close_archive",
         "pending": pending,
         "write_errors": write_errors,
-        "closed_refused": closed_refused,
         "dropped": dropped,
-        "written": archive_stats.get("written", 0),
-        "alert": "signal_archive_records_lost",
+        "closed_refused": closed_refused,
+        "written": archive_stats["written"],
     }
-    if pending or write_errors:
+    if pending or write_errors or dropped:
         ok = False
         logger.error(
             "Shutdown lost signal archive records",
+            extra={
+                "data": {
+                    **archive_data,
+                    "alert": "signal_archive_records_lost",
+                }
+            },
+        )
+    elif closed_refused:
+        logger.error(
+            "Signal archive refused records after it was closed during shutdown",
             extra={"data": archive_data},
         )
-    else:
-        # Records refused because the archive was already closed, or dropped
-        # while its queue was full, are lost by design - but they are still
-        # records the audit trail lost: loud, without failing a shutdown that
-        # otherwise completed (exit 1 is reserved for work that may still be
-        # in flight at the broker).
-        if closed_refused:
-            logger.error(
-                "Signal archive refused records after it was closed during shutdown",
-                extra={"data": archive_data},
-            )
-        if dropped:
-            logger.error(
-                "Signal archive dropped records while its queue was full",
-                extra={"data": archive_data},
-            )
     return ok
 
 
@@ -682,6 +720,19 @@ class WorkerJoinTimeout(RuntimeError):
     """
 
 
+class WorkerJoinUnsupportedError(RuntimeError):
+    """The event loop cannot expose a default executor the worker join can verify.
+
+    Raised by ``require_verifiable_worker_join`` at ``run_daemon`` entry: a
+    loop without ``_default_executor`` (a foreign implementation such as
+    uvloop) would turn every graceful stop into a ``WorkerJoinTimeout`` that
+    keeps the single-instance lock until process death. ``daemon.main``
+    re-raises it and ``daemon_cli`` maps it to ``EXIT_START_REFUSED`` - a
+    permanent refusal, not a crash, so ``RestartPreventExitStatus=5`` stops
+    systemd retrying a condition that cannot succeed.
+    """
+
+
 def require_verifiable_worker_join() -> None:
     """Refuse to run the daemon on a loop whose workers the join cannot verify.
 
@@ -705,7 +756,7 @@ def require_verifiable_worker_join() -> None:
     """
     loop = asyncio.get_running_loop()
     if not hasattr(loop, "_default_executor"):
-        raise RuntimeError(
+        raise WorkerJoinUnsupportedError(
             "the live daemon requires an event loop that exposes a default "
             "executor for ``asyncio.to_thread`` work; got "
             f"{type(loop).__module__}.{type(loop).__qualname__} - a loop "

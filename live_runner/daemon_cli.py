@@ -122,6 +122,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         # return is safe - the same shape as the single-instance refusal.
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_START_REFUSED
+    except daemon.WorkerJoinUnsupportedError as exc:
+        # Also a permanent start refusal: the loop policy cannot change on a
+        # retry, so it shares exit 5 and ``RestartPreventExitStatus=5`` keeps
+        # systemd from looping on it. Nothing was started and no worker
+        # thread was abandoned, so a plain return is safe here too.
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_START_REFUSED
     except KeyboardInterrupt:
         # A second Ctrl-C can land while the join is still waiting on the abandoned worker
         # threads: by the time it reaches here the daemon's own cleanup has run (or given up,

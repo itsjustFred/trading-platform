@@ -73,10 +73,11 @@ ExecStart=${PROJECT_ROOT}/.venv/bin/python -m live_runner.daemon
 Restart=always
 RestartSec=5
 # A refused start (live_runner.daemon_cli.EXIT_START_REFUSED, exit 5) means the
-# DATABASE_URL itself is unusable: every retry fails identically, so restarting
-# would loop every RestartSec and turn one misconfiguration into an alert
-# storm. Other exits keep restarting - a second-instance refusal self-heals
-# the moment the lock holder dies.
+# DATABASE_URL itself is unusable or the event loop cannot expose a verifiable
+# default executor: every retry fails identically, so restarting would loop
+# every RestartSec and turn one misconfiguration into an alert storm. Other
+# exits keep restarting - a second-instance refusal self-heals the moment the
+# lock holder dies.
 RestartPreventExitStatus=5
 TimeoutStopSec=240
 

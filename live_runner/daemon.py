@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import inspect
 import logging
 import math
 import os
@@ -74,7 +73,9 @@ from live_runner.brokers.ctrader import resolve_credentials as _resolve_ctrader_
 from live_runner.ctrader_adapter import CTraderAuthTerminalError
 from live_runner.daemon_supervisor import (
     WorkerJoinTimeout,
+    WorkerJoinUnsupportedError,
     daemon_lock_path,
+    disconnect_adapter,
     join_default_executor,
     require_verifiable_worker_join,
     shutdown_cleanup,
@@ -3515,40 +3516,6 @@ async def _run_adapter(account_id: str, adapter: BaseLiveAdapter) -> None:
     await adapter.listen_executions()
 
 
-async def _disconnect_adapter(
-    adapter: BaseLiveAdapter,
-    *,
-    account_id: str,
-    reason: str,
-) -> bool:
-    """Disconnect one adapter. Returns ``False`` if the disconnect failed.
-
-    A failure is logged here and reported to the caller: the deployment sync
-    path only wants the log, while the shutdown counts it as a failed phase (a
-    session that did not close is not a clean stop).
-    """
-    if not adapter_implements(adapter, BaseLiveAdapter.disconnect):
-        return True
-    try:
-        result = adapter.disconnect()
-        if inspect.isawaitable(result):
-            await result
-    except Exception as exc:  # except-kind: loop-survival
-        logger.warning(
-            "Adapter disconnect failed",
-            extra={
-                "data": {
-                    "account_id": account_id,
-                    "adapter": type(adapter).__name__,
-                    "reason": reason,
-                    "error": str(exc),
-                }
-            },
-        )
-        return False
-    return True
-
-
 async def _disconnect_inactive_adapters(
     active_adapters: dict[str, BaseLiveAdapter],
     active_account_ids: set[str],
@@ -3558,7 +3525,7 @@ async def _disconnect_inactive_adapters(
         adapter = active_adapters.pop(account_id, None)
         if adapter is None:
             continue
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="inactive_deployment",
@@ -3602,7 +3569,7 @@ async def _handle_terminal_balance_error(
     _block_ctrader_account(account_id, exc)
     adapters.pop(account_id, None)
     _log_terminal_balance_auth_failure(account_id, adapter, exc)
-    await _disconnect_adapter(
+    await disconnect_adapter(
         adapter,
         account_id=account_id,
         reason="terminal_auth_failure",
@@ -4854,7 +4821,7 @@ async def _ensure_adapter_for_active_account(
         )
         stale = active_adapters.pop(account_id, None)
         if stale is not None:
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 stale,
                 account_id=account_id,
                 reason="unknown_account",
@@ -4872,7 +4839,7 @@ async def _ensure_adapter_for_active_account(
             },
         )
         active_adapters.pop(account_id, None)
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="non_demo_adapter",
@@ -4918,7 +4885,7 @@ async def _ensure_adapter_for_active_account(
         if _is_terminal_ctrader_runtime_error(exc):
             _block_ctrader_account(account_id, exc)
             active_adapters.pop(account_id, None)
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 adapter,
                 account_id=account_id,
                 reason="terminal_auth_failure",
@@ -5011,7 +4978,7 @@ async def _rotate_changed_ctrader_adapters(
         adapter = active_adapters.pop(account_id, None)
         if adapter is None:
             continue
-        await _disconnect_adapter(
+        await disconnect_adapter(
             adapter,
             account_id=account_id,
             reason="credentials_changed",
@@ -5047,7 +5014,7 @@ async def _disconnect_blocked_adapters(
     for blocked_account_id in sorted(blocked_account_ids):
         adapter = active_adapters.pop(blocked_account_id, None)
         if adapter is not None:
-            await _disconnect_adapter(
+            await disconnect_adapter(
                 adapter,
                 account_id=blocked_account_id,
                 reason="terminal_auth_blocked",
@@ -5743,13 +5710,20 @@ def main() -> None:
         loop.close()
     if crashed is not None:
         if isinstance(
-            crashed, (SingleInstanceError, WorkerJoinTimeout, DatabaseFileUnresolvableError)
+            crashed,
+            (
+                SingleInstanceError,
+                WorkerJoinTimeout,
+                WorkerJoinUnsupportedError,
+                DatabaseFileUnresolvableError,
+            ),
         ):
             # Not a crash: the caller maps these to their own exit codes
             # (``daemon_cli``: 3 for a held lock, 4 for an incomplete worker
             # join, 5 for a DATABASE_URL that names no unambiguous SQLite
-            # file). The bounded close above already ran, so re-raising here
-            # cannot strand the loop's leftovers on the interpreter.
+            # file or a loop whose workers cannot be verified). The bounded
+            # close above already ran, so re-raising here cannot strand the
+            # loop's leftovers on the interpreter.
             raise crashed
         # Before the flush, because ``logging.shutdown`` closes the handlers and
         # ``os._exit`` runs no ``sys.excepthook``: without this line a crashed

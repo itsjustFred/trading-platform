@@ -1094,19 +1094,19 @@ its in-flight database work, so the lock is never handed on while its own writes
 running; if a worker thread is still stuck after the budget the daemon logs CRITICAL and exits 4
 with the lock held until the process dies. The daemon requires CPython's `asyncio` loop: the
 worker join reads CPython's private `_default_executor`, and a foreign loop policy (e.g.
-`uvloop`, already in `requirements.txt` for other components) makes every shutdown fail closed
-- exit 4, lock kept - so `Restart=always` would loop a daemon that can never stop cleanly. Do
-not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build does
+`uvloop`, already in `requirements.txt` for other components) has no executor the join can
+verify, so the daemon refuses to start at all - `WorkerJoinUnsupportedError`, exit 5, before
+the lock is taken. Do not install a loop policy for the live daemon. `systemctl stop` sends SIGTERM, which this build does
 not handle: the daemon dies immediately with no drain (graceful SIGTERM shutdown is a separate
 change). Deploy this build as stop, deploy, start - the first rollout is **not** protected against
 a daemon already running an older, lockless build: stop the old daemon before starting this one.
 A systemd unit with `Restart=always` (see `scripts/setup_services.sh`)
 therefore retries a second-instance refusal (exit 3) every `RestartSec` and logs it each time:
 that is the signal to find and stop the other daemon, not to delete the lock file - the file is a
-handle, the lock is the kernel's. A start refused for an unresolvable `DATABASE_URL` (exit 5,
+handle, the lock is the kernel's. A start refused for an unresolvable `DATABASE_URL` or an unverifiable worker join (exit 5,
 `live_runner/daemon_cli.py::EXIT_START_REFUSED`) is different: the unit sets
 `RestartPreventExitStatus=5`, so systemd does not retry a configuration that cannot succeed - fix
-the `DATABASE_URL` and `systemctl start` again.
+the `DATABASE_URL` or the loop policy and `systemctl start` again.
 
 **A newer build runs data migrations.** Starting a build whose schema or one-time data migrations
 the running build does not have yet applies them on startup (see "Commission sign migration

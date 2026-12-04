@@ -395,22 +395,30 @@ class TestPhaseBudgets:
     def test_signal_archive_records_refused_after_close_are_loud_not_fatal(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A record refused because the archive was already closed is dropped
-        by design - but it is still a record the audit trail lost, so the
-        shutdown says so at ERROR without failing a cleanup that completed."""
+        """A record refused because the archive was already closed during
+        this cleanup is dropped by design - but it is still a record the
+        audit trail lost, so the shutdown says so at ERROR without failing
+        a cleanup that completed. The counter is cumulative, so only the
+        delta across this cleanup counts: refusals from before the stop
+        were already logged when they happened."""
 
         class _RefusingArchive:
+            def __init__(self) -> None:
+                self.calls = 0
+
             def close(self, timeout: float | None = None) -> None:
                 pass
 
             def stats(self) -> dict[str, int]:
+                self.calls += 1
                 stats = _empty_archive_stats()
-                stats["closed_refused"] = 2
+                # Baseline read at cleanup start: clean. Final read: two
+                # records refused after the archive closed mid-cleanup.
+                stats["closed_refused"] = 0 if self.calls == 1 else 2
                 return stats
 
-        monkeypatch.setattr(
-            supervisor, "get_signal_archive", lambda: _RefusingArchive()
-        )
+        archive = _RefusingArchive()
+        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
 
         assert asyncio.run(_cleanup()) is True
         assert any(
@@ -422,15 +430,80 @@ class TestPhaseBudgets:
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
 
-    def test_signal_archive_dropped_records_are_loud_not_fatal(
+    def test_signal_archive_refusals_from_before_cleanup_do_not_refire(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Records dropped while the archive queue was full are lost by
-        design - but like post-close refusals they are still audit-trail
-        loss, so the shutdown says so at ERROR without failing a cleanup
-        that completed (exit 1 stays reserved for in-flight broker work)."""
+        """``closed_refused`` is cumulative for the process: a flat counter
+        means the refusals happened before this stop and were already
+        logged then - the shutdown must not page again on every later
+        stop."""
+
+        class _HistoricallyRefusingArchive:
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                stats = _empty_archive_stats()
+                stats["closed_refused"] = 3
+                return stats
+
+        monkeypatch.setattr(
+            supervisor,
+            "get_signal_archive",
+            lambda: _HistoricallyRefusingArchive(),
+        )
+
+        assert asyncio.run(_cleanup()) is True
+        assert not any(
+            "refused" in record.getMessage() for record in phase_log.records
+        ), (
+            "a pre-cleanup refusal count re-fired at shutdown; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
+
+    def test_signal_archive_dropped_records_during_cleanup_fail_the_run(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A record dropped because the queue was full *during this
+        cleanup* is audit-trail loss this shutdown caused - unlike a
+        pre-existing count it cannot have been reported already, so the
+        run fails with the same alert class as write errors."""
 
         class _DroppingArchive:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                self.calls += 1
+                stats = _empty_archive_stats()
+                stats["dropped"] = 0 if self.calls == 1 else 4
+                return stats
+
+        archive = _DroppingArchive()
+        monkeypatch.setattr(supervisor, "get_signal_archive", lambda: archive)
+
+        assert asyncio.run(_cleanup()) is False
+        assert any(
+            record.levelno >= logging.ERROR
+            and getattr(record, "data", {}).get("alert")
+            == "signal_archive_records_lost"
+            for record in phase_log.records
+        ), (
+            "no ERROR record with the signal_archive_records_lost alert key; "
+            f"saw {[r.getMessage() for r in phase_log.records]}"
+        )
+
+    def test_signal_archive_dropped_records_from_before_cleanup_do_not_fail(
+        self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``dropped`` is cumulative: a flat counter means the queue-full
+        losses happened before this stop and were already logged when they
+        happened - they must not fail every later shutdown."""
+
+        class _HistoricallyDroppingArchive:
             def close(self, timeout: float | None = None) -> None:
                 pass
 
@@ -440,18 +513,43 @@ class TestPhaseBudgets:
                 return stats
 
         monkeypatch.setattr(
-            supervisor, "get_signal_archive", lambda: _DroppingArchive()
+            supervisor,
+            "get_signal_archive",
+            lambda: _HistoricallyDroppingArchive(),
         )
 
         assert asyncio.run(_cleanup()) is True
-        assert any(
-            record.levelno >= logging.ERROR
-            and "dropped" in record.getMessage()
+        assert not any(
+            getattr(record, "data", {}).get("alert")
+            == "signal_archive_records_lost"
             for record in phase_log.records
         ), (
-            "no ERROR record for the dropped records; "
+            "a pre-cleanup drop count fired the loss alert; "
             f"saw {[r.getMessage() for r in phase_log.records]}"
         )
+
+    def test_signal_archive_stats_missing_a_counter_fails_loudly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every counter the loss check reads is load-bearing: a stats
+        mapping without ``dropped`` must raise, not read as zero and pass
+        the check silently - the same contract ``pending`` already has."""
+
+        class _IncompleteArchive:
+            def close(self, timeout: float | None = None) -> None:
+                pass
+
+            def stats(self) -> dict[str, int]:
+                stats = _empty_archive_stats()
+                del stats["dropped"]
+                return stats
+
+        monkeypatch.setattr(
+            supervisor, "get_signal_archive", lambda: _IncompleteArchive()
+        )
+
+        with pytest.raises(KeyError):
+            asyncio.run(_cleanup())
 
     def test_signal_archive_write_errors_during_cleanup_fail_the_run(
         self, phase_log: _PhaseLogCapture, monkeypatch: pytest.MonkeyPatch
@@ -972,7 +1070,9 @@ class TestWorkerJoin:
             monkeypatch.setattr(
                 asyncio, "get_running_loop", lambda: _ForeignLoop()
             )
-            with pytest.raises(RuntimeError, match="default executor"):
+            with pytest.raises(
+                supervisor.WorkerJoinUnsupportedError, match="default executor"
+            ):
                 supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
@@ -1003,10 +1103,23 @@ class TestWorkerJoin:
             monkeypatch.setattr(
                 asyncio, "get_running_loop", lambda: _AsyncioNamedLoop()
             )
-            with pytest.raises(RuntimeError, match="default executor"):
+            with pytest.raises(
+                supervisor.WorkerJoinUnsupportedError, match="default executor"
+            ):
                 supervisor.require_verifiable_worker_join()
 
         asyncio.run(_probe())
+
+    def test_disconnect_adapter_is_checked_at_import_time(self) -> None:
+        """The disconnect helper lives in this module, not ``daemon``:
+        ``daemon`` imports this module, so a helper the shutdown phase needs
+        on the far side of that import would need a function-local import
+        resolved only at shutdown time - a rename would break every stop,
+        not the import. ``daemon`` re-exports the same object, so its own
+        call sites share one definition."""
+        import live_runner.daemon as daemon
+
+        assert daemon.disconnect_adapter is supervisor.disconnect_adapter
 
 
 class TestLockPath:
