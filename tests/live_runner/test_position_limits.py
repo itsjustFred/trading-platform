@@ -396,10 +396,9 @@ def test_unresolved_position_leaves_the_account_cap_the_real_bound(
     assert qty > 0
 
     full_account = _deployment(max_positions=3, max_deployment_positions=1)
+    full_adapter = _shared_hedged(monkeypatch, full_account, **shared_book)
     with pytest.raises(daemon.PositionLimitError) as excinfo:
-        _prepare(
-            _shared_hedged(monkeypatch, full_account, **shared_book), full_account
-        )
+        _prepare(full_adapter, full_account)
 
     assert excinfo.value.scope == "account"
     assert excinfo.value.count == 3
