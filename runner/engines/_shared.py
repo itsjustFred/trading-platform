@@ -464,15 +464,13 @@ def replay_shared_equity(
         new_pnl = 0.0
         for leg in trade.exits or []:
             leg_qty = float(leg.quantity or 0.0) * scale
-            if volume_grid is not None and leg_qty > 0:
-                # Each exit leg is its own order volume: re-floor the
-                # re-scaled leg onto the stamped broker step like the
-                # position quantity, instead of the 4-decimal round that
-                # pushes a step finer than 1e-4 back off the grid.
-                leg_qty = floor_qty_to_step(leg_qty, volume_grid[2])
-            leg.quantity = (
-                leg_qty if volume_grid is not None else round(leg_qty, 4)
-            )
+            # Exit legs are bookkeeping, not entry orders: they scale by
+            # the same equity ratio as the position and must sum back to
+            # it. Flooring each leg onto the broker step independently
+            # can zero a sub-step partial leg — erasing its PnL — and
+            # break ``sum(legs) == quantity``, so legs keep the legacy
+            # 4-decimal round like every non-ruled trade.
+            leg.quantity = round(leg_qty, 4)
             leg_pnl = sign * (float(leg.price or 0.0) - float(trade.entry_price or 0.0)) * leg_qty
             leg.pnl = round(leg_pnl, 2)
             new_pnl += leg_pnl

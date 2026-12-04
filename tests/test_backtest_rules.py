@@ -1838,35 +1838,59 @@ def test_shadowed_lot_params_are_never_validated_when_the_rule_binds():
     ) == pytest.approx(1000.0)
 
 
-def test_replay_exit_legs_stay_on_the_stamped_grid():
-    """Code-review SHOULD-FIX on ``5955f978``: exit-leg rounding.
+def test_replay_exit_legs_scale_with_the_floored_position():
+    """Exit legs are bookkeeping: they scale with the position, not the grid.
 
-    The replay re-floors a grid-stamped quantity but used to
-    ``round(leg_qty, 4)`` every exit leg — pushing a step finer than
-    1e-4 back off the broker grid. Each exit leg is its own order
-    volume and must re-floor onto the stamped step like the position.
+    Flooring each leg independently can zero a sub-step partial leg —
+    erasing its PnL — and break ``sum(legs) == quantity`` (pre-mortem on
+    ``dda27fa9``). Legs keep the legacy 4-decimal round; the invariant
+    is that they track the floored position quantity and preserve PnL.
     """
     from runner.engines._shared import replay_shared_equity
+    from shared.models import TradeExit
 
     first = _replay_trade(
         1, "AAA", 1000.0, "2024-01-01T00:00:00+00:00",
         "2024-01-02T00:00:00+00:00", exit_price=100.0,
     )
     second = _replay_trade(
-        2, "BBB", 0.123457, "2024-01-03T00:00:00+00:00",
+        2, "BBB", 0.146, "2024-01-03T00:00:00+00:00",
         "2024-01-04T00:00:00+00:00", exit_price=100.25,
         grid={
             "mode": "refuse",
-            "min_volume": 0.00003,
-            "volume_step": 0.00003,
+            "min_volume": 0.01,
+            "volume_step": 0.01,
         },
     )
+    # Split into a sub-step partial leg (0.005 < the 0.01 broker step —
+    # flooring it independently would publish quantity 0 and erase its
+    # PnL) plus the final leg; quantities sum to the position.
+    second.exits = [
+        TradeExit(
+            time="2024-01-04T00:00:00+00:00",
+            price=100.1,
+            quantity=0.005,
+            pnl=0.0,
+        ),
+        TradeExit(
+            time="2024-01-04T12:00:00+00:00",
+            price=100.25,
+            quantity=0.141,
+            pnl=0.0,
+        ),
+    ]
     trades, _, _ = replay_shared_equity([first, second], 100_000.0)
     assert len(trades) == 2
-    leg_qty = trades[1].exits[0].quantity
-    leg_steps = leg_qty / 0.00003
-    assert leg_steps == pytest.approx(round(leg_steps))
-    assert leg_qty == pytest.approx(trades[1].quantity)
+    replayed = trades[1]
+    leg_sum = sum(float(leg.quantity or 0.0) for leg in replayed.exits)
+    # Both legs survive the re-scale (neither floors to zero) and track
+    # the floored position quantity within the 4-decimal round.
+    assert all(float(leg.quantity or 0.0) > 0 for leg in replayed.exits)
+    assert leg_sum == pytest.approx(replayed.quantity, abs=1e-3)
+    # PnL is re-derived from the scaled legs, not erased with a leg.
+    assert replayed.pnl == pytest.approx(
+        sum(float(leg.pnl or 0.0) for leg in replayed.exits), abs=0.02
+    )
 
 
 def test_replay_nan_shared_equity_drops_the_ruled_trade():
@@ -1897,3 +1921,45 @@ def test_replay_nan_shared_equity_drops_the_ruled_trade():
     assert len(trades) == 1
     assert trades[0].id == 1
     assert summary["broker_volume_dropped"] == 1
+
+
+def test_broker_volume_refuse_guard_raises_without_a_rule():
+    """Mutation gap on ``dda27fa9``: the refusal guard must fail closed.
+
+    ``_broker_volume_refuse`` is only reachable with a resolved rule
+    today, but if a future path bypassed that check a ``return 0.0``
+    mutant would silently swallow the refusal — the RuntimeError is
+    the last line of defense and must actually raise.
+    """
+    engine = _engine({})
+    with pytest.raises(RuntimeError, match="no resolved rule"):
+        engine._broker_volume_refuse(1.0, "LONG")
+
+
+def test_replay_refloor_uses_the_step_not_the_minimum():
+    """Mutation gap on ``dda27fa9``: floor to ``volume_step``, not min.
+
+    All MT5-verified grids have ``min_volume == volume_step``, which
+    masks a swap of the two arguments to ``floor_qty_to_step``. A
+    broker grid with distinct values (min 0.05, step 0.01) re-scales
+    0.146 -> 0.073 and must floor to 0.07 — flooring by the minimum
+    would publish 0.05, a volume the step grid cannot express.
+    """
+    from runner.engines._shared import replay_shared_equity
+
+    trade = _replay_trade(
+        1, "AAA", 0.146, "2024-01-01T00:00:00+00:00",
+        "2024-01-02T00:00:00+00:00", exit_price=100.25,
+        grid={
+            "mode": "refuse",
+            "min_volume": 0.05,
+            "volume_step": 0.01,
+        },
+    )
+    # Shared equity is half the recorded basis, so the re-scale halves
+    # the quantity: 0.146 -> 0.073 -> floor(0.01) = 0.07.
+    trade.meta["equity_at_entry"] = 200_000.0
+    trades, _, summary = replay_shared_equity([trade], 100_000.0)
+    assert len(trades) == 1
+    assert trades[0].quantity == pytest.approx(0.07)
+    assert summary["broker_volume_dropped"] == 0

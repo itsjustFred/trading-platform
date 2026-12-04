@@ -122,10 +122,12 @@ documented here.
   shared-equity replay, an unclamped fixed-risk
   quantity stays absolute-$ while a clamp-bound one is marked
   equity-proportional and re-scaled; a re-scaled ruled quantity is
-  re-floored onto the grid stamped on `trade.meta["broker_volume"]` —
-  exit legs re-floor onto the same step — (a
+  re-floored onto the grid stamped on `trade.meta["broker_volume"]` (a
   `refuse`-mode trade landing below the minimum is dropped, counted on
-  `meta.data["shared_equity"]["broker_volume_dropped"]`).
+  `meta.data["shared_equity"]["broker_volume_dropped"]`; exit legs
+  scale by the same ratio but keep the legacy 4-decimal round — they
+  are bookkeeping that must sum back to the position quantity, not
+  entry orders the broker grid governs).
   The `rules.broker_volume` run rule (#431, `docs/backtest_job_spec.md`
   "Rule sets") can replace that raise with live parity: `mode: refuse`
   floors the sized volume onto the broker step grid and skips — counting
